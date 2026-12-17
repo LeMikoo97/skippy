@@ -94,6 +94,38 @@ fn nonempty_direct_batch_collects_queued_commands_to_its_target() {
 }
 
 #[test]
+fn coalesce_uses_active_prefill_wait_while_scheduled_request_runs() {
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    worker.active_runtime_sessions = 1;
+    let (reply, _events) = std_mpsc::channel();
+    worker.submit(ScheduledRequest {
+        id: "scheduled".into(),
+        priority: 0,
+        prompt_tokens: vec![1, 2],
+        max_tokens: 4,
+        sampling: None,
+        chat_sampling_metadata: None,
+        generated_tokens: vec![3],
+        runtime_configured: true,
+        retain_runtime: true,
+        reply,
+    });
+    worker
+        .direct_iterations
+        .push_back(tests::direct_iteration("prompt-1", 64));
+    commands
+        .send(SchedulerCommand::ExecuteIteration(Box::new(
+            tests::direct_iteration("prompt-2", 64),
+        )))
+        .unwrap();
+
+    assert!(worker.coalesce_direct_iterations());
+    assert_eq!(worker.direct_iterations.len(), 1);
+    assert_eq!(worker.direct_iterations[0].session_id, "prompt-1");
+}
+
+#[test]
 fn planned_work_reaches_runtime_admission_without_coalescing_an_empty_direct_queue() {
     let (commands, receiver) = std_mpsc::channel();
     let mut worker = worker(receiver);
@@ -151,4 +183,36 @@ fn verification_interrupts_direct_gather_without_waiting_for_its_target() {
     ));
     worker.iteration_interval = Duration::from_secs(1);
     assert!(worker.wait_iteration_interval());
+}
+
+#[test]
+fn coalesce_excludes_inline_runtime_work_from_wait_window() {
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    worker.active_runtime_sessions = 2;
+    let _generating = DirectSession::enter(&worker.direct_sessions, DirectRole::Generating);
+    let mut first = tests::direct_iteration("first", 1);
+    first.work = IterationWork::Generation;
+    worker.direct_iterations.push_back(first);
+    let (operation, result) = runtime_operation("save-prefix", |_| {
+        std::thread::sleep(Duration::from_millis(6));
+        Ok(())
+    });
+    let worker_commands = commands.clone();
+    worker_commands
+        .send(SchedulerCommand::ExecuteRuntime(operation))
+        .unwrap();
+    let follower = std::thread::spawn(move || {
+        result.recv().unwrap().unwrap();
+        worker_commands
+            .send(SchedulerCommand::ExecuteIteration(Box::new(
+                tests::direct_iteration("second", 7),
+            )))
+            .unwrap();
+    });
+
+    assert!(worker.coalesce_direct_iterations());
+    follower.join().unwrap();
+    assert_eq!(worker.direct_iterations.len(), 2);
+    assert_eq!(worker.direct_iterations[1].session_id, "second");
 }

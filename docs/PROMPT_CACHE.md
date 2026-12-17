@@ -165,8 +165,8 @@ the L1 `skippy.kv.lookup` event.
 
 Each recurrent checkpoint reports a `stage.openai_kv_record_decision`:
 `skippy.kv.decision` is the boundary (`chat_prefix_checkpoint`,
-`system_prefix_checkpoint`, `shared_prefill_checkpoint`, `final_prefill_state`
-or `post_decode_checkpoint`)
+`system_prefix_checkpoint`, `shared_prefill_checkpoint`, `prompt_end_checkpoint`,
+`final_prefill_state` or `post_decode_checkpoint`)
 followed by `_recorded`, `_already_cached`, `_skipped` or `_error`, with
 `skippy.kv.checkpoint_token_count`. A skip names its `skippy.kv.skip_reason`.
 At debug level, a `checkpoint_boundary` decision shows the deferred prefill's

@@ -1415,3 +1415,104 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
     commands.send(SchedulerCommand::Shutdown).unwrap();
     worker.join().unwrap();
 }
+
+#[test]
+fn execute_decode_stream_preserves_stop_completion_when_cancelled_during_drain() {
+    let (commands, receiver) = std_mpsc::sync_channel(4);
+    let scheduler = IterationScheduler {
+        shared: Arc::new(IterationSchedulerShared {
+            commands,
+            max_direct_iteration_tokens: 8,
+            uses_step_planner: false,
+            direct_sessions: Arc::default(),
+            owner_count: AtomicUsize::new(1),
+            worker: Mutex::new(None),
+        }),
+    };
+    let cancellation = skippy_inference_api::CancellationToken::new();
+    let (stopped_tx, stopped_rx) = std_mpsc::channel();
+    let driver = thread::spawn(move || {
+        let SchedulerCommand::ExecuteIteration(req) = receiver.recv().unwrap() else {
+            panic!("expected ExecuteIteration");
+        };
+        let outcome = |predicted| SchedulerIterationOutcome {
+            predicted,
+            consumed_tokens: 1,
+            log_probabilities: Vec::new(),
+            output: ActivationFrame {
+                desc: skippy_runtime::ActivationDesc {
+                    version: 0,
+                    producer_stage_index: 0,
+                    layer_start: 0,
+                    layer_end: 0,
+                    token_count: 1,
+                    sequence_count: 1,
+                    part_count: 0,
+                    payload_bytes: 0,
+                    frontier_identity: Default::default(),
+                    parts: Default::default(),
+                },
+                payload: Vec::new(),
+            },
+            batch_size: 1,
+            batch_wait_ms: 0.0,
+            runtime_lock_wait_ms: 0.0,
+            runtime_lock_hold_ms: 0.0,
+            session_alignment: None,
+        };
+        let next_1 = req
+            .reply
+            .send_and_advance(
+                req.session_id,
+                req.sampling,
+                req.step_meta,
+                req.deadline,
+                req.cancellation,
+                outcome(11),
+                false,
+            )
+            .expect("first step should advance");
+        let next_2 = next_1
+            .reply
+            .send_and_advance(
+                next_1.session_id,
+                next_1.sampling,
+                next_1.step_meta,
+                next_1.deadline,
+                next_1.cancellation,
+                outcome(12),
+                false,
+            )
+            .expect("in-flight second step should advance");
+        stopped_rx.recv().unwrap();
+        let mut queue = VecDeque::from([next_2]);
+        direct_execution::drop_inactive(&mut queue);
+        assert!(queue.is_empty());
+    });
+
+    let mut delivered = Vec::new();
+    let undelivered = scheduler
+        .execute_decode_stream(
+            DirectDecodeStreamRequest {
+                session_id: "stop-then-cancel",
+                initial_token: 10,
+                max_steps: 4,
+                sampling: None,
+                ignore_eos: false,
+                step_meta: StepRequestMeta::default(),
+                cancellation: Some(&cancellation),
+                before_execute: None,
+            },
+            |outcome| {
+                delivered.push(outcome.predicted);
+                cancellation.cancel();
+                stopped_tx.send(()).unwrap();
+                Ok(TokenControl::Stop)
+            },
+        )
+        .expect("cancellation after Stop during drain must not turn completion into an error");
+
+    assert_eq!(delivered, vec![11]);
+    assert_eq!(undelivered, vec![12]);
+    driver.join().unwrap();
+}

@@ -217,7 +217,6 @@ impl KvStageIntegration {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stats = radix.stats();
-        let candidates = radix.resident_eviction_candidates();
         #[cfg(test)]
         let mut used_tokens = if runtime.is_modelless_for_test() {
             active_tokens.saturating_add(stats.resident_tokens)
@@ -260,18 +259,6 @@ impl KvStageIntegration {
         let required_eviction_tokens = occupied_after_request
             .saturating_add(target_free)
             .saturating_sub(eviction_capacity);
-        let mut ranked = candidates
-            .iter()
-            .filter(|candidate| Some(candidate.value.seq_id) != protected_seq_id)
-            .map(|candidate| EvictableCacheEntry {
-                id: candidate.value.seq_id.to_string(),
-                units: resident_candidate_units(candidate),
-                recompute_cost: candidate.value.recompute_cost,
-                last_used: candidate.last_used,
-                retention_priority: candidate.value.retention_priority,
-            })
-            .collect::<Vec<_>>();
-        rank_eviction_candidates(&mut ranked);
         let mut decision = ResidentCapacityDecision {
             enabled: true,
             capacity_known: true,
@@ -288,15 +275,29 @@ impl KvStageIntegration {
             ..ResidentCapacityDecision::default()
         };
         let mut sequences = lock_resident_sequences(&self.resident_sequences);
-        for ranked_victim in ranked {
-            if used_tokens
-                .saturating_add(request_tokens)
-                .saturating_add(target_free)
-                <= eviction_capacity
-            {
+        while used_tokens
+            .saturating_add(request_tokens)
+            .saturating_add(target_free)
+            > eviction_capacity
+        {
+            let candidates = radix.resident_eviction_candidates_excluding(|entry| {
+                Some(entry.seq_id) == protected_seq_id
+            });
+            let mut ranked = candidates
+                .iter()
+                .map(|candidate| EvictableCacheEntry {
+                    id: candidate.value.seq_id.to_string(),
+                    units: resident_candidate_units(candidate, EvictionUnitBasis::KvTokens),
+                    recompute_cost: resident_candidate_marginal_recompute_cost(candidate),
+                    last_used: candidate.last_used,
+                    retention_priority: candidate.value.retention_priority,
+                })
+                .collect::<Vec<_>>();
+            if ranked.is_empty() {
                 break;
             }
-            let victim_id = &ranked_victim.id;
+            rank_eviction_candidates(&mut ranked);
+            let victim_id = &ranked[0].id;
             let Some(victim) = candidates
                 .iter()
                 .find(|candidate| candidate.value.seq_id.to_string() == *victim_id)
@@ -335,7 +336,7 @@ impl KvStageIntegration {
                 .saturating_add(used_tokens.saturating_sub(used_after));
             decision.predicted_recompute_cost = decision
                 .predicted_recompute_cost
-                .saturating_add(removed.value.recompute_cost);
+                .saturating_add(resident_candidate_marginal_recompute_cost(victim));
             used_tokens = used_after;
         }
         decision.projected_free_tokens =
@@ -494,10 +495,13 @@ impl KvStageIntegration {
         let mut evicted_tokens = 0u64;
         while evicted_tokens < target_tokens {
             // Live requests need the KV now, whichever tier stored it.
-            let Some(removed) =
-                evict_one_resident(&mut radix, &mut sequences, u64::MAX, |victim| {
-                    self.release_native_prefix(runtime, session_id, victim)
-                })?
+            let Some(removed) = evict_one_resident(
+                &mut radix,
+                &mut sequences,
+                u64::MAX,
+                EvictionUnitBasis::KvTokens,
+                |victim| self.release_native_prefix(runtime, session_id, victim),
+            )?
             else {
                 break;
             };
@@ -587,25 +591,39 @@ impl KvStageIntegration {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvictionUnitBasis {
+    CheckpointBytes,
+    EntrySlots,
+    KvTokens,
+}
+
 /// Evict the best resident victim whose retention is at most
 /// `max_victim_retention`, so a record never displaces a higher tier's entry.
 fn evict_one_resident(
     radix: &mut skippy_cache::UnifiedRadixCache<RadixResidentEntry, super::RadixExactEntry>,
     sequences: &mut ResidentSequencePool,
     max_victim_retention: u64,
+    basis: EvictionUnitBasis,
     mut drop_native: impl FnMut(&skippy_cache::RadixEvictionCandidate<RadixResidentEntry>) -> Result<()>,
 ) -> Result<Option<skippy_cache::RadixEviction<RadixResidentEntry>>> {
-    let mut candidates = radix.resident_eviction_candidates();
-    candidates.retain(|candidate| candidate.value.retention_priority <= max_victim_retention);
+    let candidates = radix.resident_eviction_candidates_excluding(|entry| {
+        entry.retention_priority > max_victim_retention
+    });
     if candidates.is_empty() {
         return Ok(None);
     }
+    let component = match basis {
+        EvictionUnitBasis::CheckpointBytes => "resident-checkpoint-bytes",
+        EvictionUnitBasis::EntrySlots => "resident-entry-slots",
+        EvictionUnitBasis::KvTokens => "resident-kv-tokens",
+    };
     let plan = plan_component_capacity(
         &ComponentCapacitySnapshot {
-            component: "resident-kv-tokens".to_string(),
+            component: component.to_string(),
             capacity_units: candidates
                 .iter()
-                .map(resident_candidate_units)
+                .map(|candidate| resident_candidate_units(candidate, basis))
                 .fold(0u64, u64::saturating_add),
             active_units: 0,
             pinned_cache_units: 0,
@@ -613,8 +631,8 @@ fn evict_one_resident(
                 .iter()
                 .map(|candidate| EvictableCacheEntry {
                     id: candidate.value.seq_id.to_string(),
-                    units: resident_candidate_units(candidate),
-                    recompute_cost: candidate.value.recompute_cost,
+                    units: resident_candidate_units(candidate, basis),
+                    recompute_cost: resident_candidate_marginal_recompute_cost(candidate),
                     last_used: candidate.last_used,
                     retention_priority: candidate.value.retention_priority,
                 })
@@ -643,13 +661,42 @@ fn evict_one_resident(
     Ok(Some(removed))
 }
 
-fn resident_candidate_units(
+fn resident_candidate_marginal_tokens(
     candidate: &skippy_cache::RadixEvictionCandidate<RadixResidentEntry>,
 ) -> u64 {
-    candidate
+    let total_tokens = candidate
         .value
         .token_count
         .max(candidate.tokens.len() as u64)
+        .max(1);
+    total_tokens
+        .saturating_sub(candidate.ancestor_resident_tokens as u64)
+        .max(1)
+}
+
+fn resident_candidate_marginal_recompute_cost(
+    candidate: &skippy_cache::RadixEvictionCandidate<RadixResidentEntry>,
+) -> u64 {
+    let total_tokens = candidate
+        .value
+        .token_count
+        .max(candidate.tokens.len() as u64)
+        .max(1);
+    let marginal_tokens = resident_candidate_marginal_tokens(candidate);
+    ((u128::from(candidate.value.recompute_cost) * u128::from(marginal_tokens))
+        / u128::from(total_tokens))
+    .max(1) as u64
+}
+
+fn resident_candidate_units(
+    candidate: &skippy_cache::RadixEvictionCandidate<RadixResidentEntry>,
+    basis: EvictionUnitBasis,
+) -> u64 {
+    match basis {
+        EvictionUnitBasis::CheckpointBytes => candidate.logical_bytes.max(1),
+        EvictionUnitBasis::EntrySlots => 1,
+        EvictionUnitBasis::KvTokens => resident_candidate_marginal_tokens(candidate),
+    }
 }
 
 fn insert_saved_resident(
@@ -803,6 +850,97 @@ mod proactive_eviction_tests {
         );
     }
 
+    #[test]
+    fn admit_resident_capacity_evicts_unpinned_ancestor_when_single_leaf_is_protected() {
+        let config = StageConfig {
+            ctx_size: 12,
+            lane_count: 1,
+            kv_cache: Some(StageKvCacheConfig {
+                exact_max_bytes: None,
+                mode: StageKvCacheMode::LookupRecord,
+                max_entries: 4,
+                max_bytes: 0,
+                l2_max_bytes: 0,
+                l1_checkpoint_max_bytes: None,
+                codec: skippy_protocol::StageKvCacheCodec::Native,
+                min_tokens: 1,
+                shared_prefix_stride_tokens: 1,
+                shared_prefix_record_limit: 1,
+                prefill_admission: Default::default(),
+                retention: Default::default(),
+            }),
+            ..StageConfig::default()
+        };
+        let integration = KvStageIntegration::from_loaded_model(
+            &config,
+            Some(ModelStateKind::Dense),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident_attention: true,
+                resident_checkpoint: false,
+                resident: true,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            None,
+        )
+        .unwrap()
+        .expect("resident cache should be enabled");
+
+        let mut sequences = lock_resident_sequences(&integration.resident_sequences);
+        let ancestor_seq_id = sequences.allocate().unwrap();
+        let leaf_seq_id = sequences.allocate().unwrap();
+        drop(sequences);
+
+        {
+            let mut radix = integration.radix.lock().unwrap();
+            radix
+                .insert_resident(
+                    "stage",
+                    &[1, 2, 3, 4],
+                    4,
+                    RadixResidentEntry {
+                        page_id: "ancestor".to_string(),
+                        seq_id: ancestor_seq_id,
+                        token_count: 4,
+                        recompute_cost: 4,
+                        retention_priority: 0,
+                    },
+                )
+                .unwrap();
+            radix
+                .insert_resident(
+                    "stage",
+                    &[1, 2, 3, 4, 5, 6, 7, 8],
+                    8,
+                    RadixResidentEntry {
+                        page_id: "leaf".to_string(),
+                        seq_id: leaf_seq_id,
+                        token_count: 8,
+                        recompute_cost: 8,
+                        retention_priority: 0,
+                    },
+                )
+                .unwrap();
+        }
+
+        let mut runtime =
+            crate::runtime_state::RuntimeState::new_modelless_with_capacity_for_test(1, 12);
+        let decision = integration
+            .admit_resident_capacity(&mut runtime, "session", 4, 0, 0, Some(leaf_seq_id))
+            .unwrap();
+
+        assert!(decision.admitted);
+        assert_eq!(decision.evicted_entries, 1);
+        assert_eq!(decision.evicted_tokens, 4);
+        let mut radix = integration.radix.lock().unwrap();
+        assert!(radix.resident_exact("stage", &[1, 2, 3, 4]).is_none());
+        assert!(
+            radix
+                .resident_exact("stage", &[1, 2, 3, 4, 5, 6, 7, 8])
+                .is_some()
+        );
+    }
+
     /// A pool with room still sheds retention over the budget; what it keeps
     /// is the budget, and the request is admitted against the whole pool.
     #[test]
@@ -909,9 +1047,13 @@ mod proactive_eviction_tests {
             )
             .unwrap();
 
-        let error = evict_one_resident(&mut radix, &mut sequences, u64::MAX, |_| {
-            anyhow::bail!("native drop failed")
-        })
+        let error = evict_one_resident(
+            &mut radix,
+            &mut sequences,
+            u64::MAX,
+            EvictionUnitBasis::KvTokens,
+            |_| anyhow::bail!("native drop failed"),
+        )
         .unwrap_err();
 
         assert_eq!(error.to_string(), "native drop failed");
@@ -941,10 +1083,16 @@ mod proactive_eviction_tests {
         radix.acquire_resident("stage", &[1, 2, 3]).unwrap();
         let mut dropped = false;
 
-        let removed = evict_one_resident(&mut radix, &mut sequences, u64::MAX, |_| {
-            dropped = true;
-            Ok(())
-        })
+        let removed = evict_one_resident(
+            &mut radix,
+            &mut sequences,
+            u64::MAX,
+            EvictionUnitBasis::KvTokens,
+            |_| {
+                dropped = true;
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert!(removed.is_none());
@@ -973,11 +1121,17 @@ mod proactive_eviction_tests {
             .unwrap();
         let mut dropped = None;
 
-        let removed = evict_one_resident(&mut radix, &mut sequences, u64::MAX, |victim| {
-            let seq_id = victim.value.seq_id;
-            dropped = Some(seq_id);
-            Ok(())
-        })
+        let removed = evict_one_resident(
+            &mut radix,
+            &mut sequences,
+            u64::MAX,
+            EvictionUnitBasis::KvTokens,
+            |victim| {
+                let seq_id = victim.value.seq_id;
+                dropped = Some(seq_id);
+                Ok(())
+            },
+        )
         .unwrap()
         .expect("zero-metadata resident entry should remain evictable");
 
@@ -1064,11 +1218,17 @@ mod proactive_eviction_tests {
             .unwrap();
         let mut dropped = None;
 
-        let removed = evict_one_resident(&mut radix, &mut sequences, u64::MAX, |victim| {
-            let seq_id = victim.value.seq_id;
-            dropped = Some(seq_id);
-            Ok(())
-        })
+        let removed = evict_one_resident(
+            &mut radix,
+            &mut sequences,
+            u64::MAX,
+            EvictionUnitBasis::KvTokens,
+            |victim| {
+                let seq_id = victim.value.seq_id;
+                dropped = Some(seq_id);
+                Ok(())
+            },
+        )
         .unwrap()
         .unwrap();
 

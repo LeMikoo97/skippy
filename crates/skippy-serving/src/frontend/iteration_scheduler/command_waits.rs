@@ -107,7 +107,9 @@ impl SchedulerWorker {
         let Gather { target, window } = self.batch_policy.gather(&BatchView::of(
             &self.direct_iterations,
             self.awaited_sessions(),
-            self.direct_sessions.generating(),
+            self.direct_sessions
+                .generating()
+                .saturating_add(self.requests.len()),
             self.batch_limits(),
         ));
         let queued_before = self.direct_iterations.len();
@@ -120,7 +122,7 @@ impl SchedulerWorker {
             "stage.scheduler_coalesce",
             SpanLevel::Debug,
         );
-        let deadline = Instant::now() + window;
+        let mut remaining = window;
         let mut timed_out = false;
         let mut running = true;
         while running
@@ -129,16 +131,18 @@ impl SchedulerWorker {
             && self.verifications.is_empty()
             && self.direct_iterations.len() < target
         {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if remaining.is_zero() {
                 timed_out = true;
                 break;
-            };
+            }
+            let wait_started = Instant::now();
             match self.commands.recv_timeout(remaining) {
                 Ok(SchedulerCommand::Shutdown) => {
                     self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                     running = false;
                 }
                 Ok(command) => {
+                    remaining = remaining.saturating_sub(wait_started.elapsed());
                     self.handle_command(command);
                     self.admit_into_wave_while_coalescing();
                 }

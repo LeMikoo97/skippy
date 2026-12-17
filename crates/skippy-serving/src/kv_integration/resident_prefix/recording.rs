@@ -120,10 +120,13 @@ impl KvStageIntegration {
         let seq_id = match sequences.allocate() {
             Ok(sequence) => sequence,
             Err(error) => {
-                let removed =
-                    evict_one_resident(&mut radix, &mut sequences, retention, |victim| {
-                        self.release_native_prefix(runtime, session_id, victim)
-                    })?;
+                let removed = evict_one_resident(
+                    &mut radix,
+                    &mut sequences,
+                    retention,
+                    EvictionUnitBasis::EntrySlots,
+                    |victim| self.release_native_prefix(runtime, session_id, victim),
+                )?;
                 let Some(removed) = removed else {
                     // The evictable sequences hold higher tiers' prefixes: keep them.
                     if radix
@@ -163,6 +166,7 @@ impl KvStageIntegration {
             tokens: tokens.to_vec(),
             logical_bytes: 0,
             last_used: 0,
+            ancestor_resident_tokens: 0,
             value: entry.clone(),
         };
         let bytes = match runtime.resident_prefix_bytes(session_id, seq_id) {
@@ -308,8 +312,21 @@ fn make_record_room(
     mut drop_native: impl FnMut(&skippy_cache::RadixEvictionCandidate<RadixResidentEntry>) -> Result<()>,
 ) -> Result<bool> {
     while resident_index_over_capacity(config, radix.stats(), bytes) {
-        let Some(removed) =
-            evict_one_resident(radix, sequences, incoming_retention, &mut drop_native)?
+        let stats = radix.stats();
+        let basis = if config.max_bytes > 0
+            && stats.resident_logical_bytes.saturating_add(bytes) > config.max_bytes
+        {
+            EvictionUnitBasis::CheckpointBytes
+        } else {
+            EvictionUnitBasis::EntrySlots
+        };
+        let Some(removed) = evict_one_resident(
+            radix,
+            sequences,
+            incoming_retention,
+            basis,
+            &mut drop_native,
+        )?
         else {
             return Ok(false);
         };
@@ -600,5 +617,139 @@ mod checkpoint_budget_tests {
         );
         assert_eq!(radix.stats().resident_entries, 1);
         assert_eq!(sequences.stats().0, 1);
+    }
+
+    #[test]
+    fn post_decode_leaves_evict_before_prompt_checkpoints_under_cap() {
+        const PROMPT_COUNT: usize = 18;
+        const PROMPT_TOKENS: usize = 517;
+        const POST_DECODE_TOKENS: usize = 651;
+        const QUERY_TOKENS: usize = 523;
+        const STATE_BYTES: u64 = 1024 * 1024;
+        const LAYERS: u64 = 32;
+
+        let caps = [
+            skippy_cache::ResidentCacheConfig {
+                max_entries: PROMPT_COUNT + 1,
+                max_bytes: 0,
+                min_tokens: 1,
+                reserved_seq_count: 64,
+                max_resident_tokens: 0,
+            },
+            skippy_cache::ResidentCacheConfig {
+                max_entries: 64,
+                max_bytes: (PROMPT_COUNT as u64 + 1) * STATE_BYTES,
+                min_tokens: 1,
+                reserved_seq_count: 64,
+                max_resident_tokens: 0,
+            },
+        ];
+
+        for cap in caps {
+            let mut radix = skippy_cache::UnifiedRadixCache::new();
+            let mut sequences = ResidentSequencePool::new(64);
+            let mut evicted = (0usize, 0u64);
+            let mut prompts = Vec::with_capacity(PROMPT_COUNT);
+
+            for idx in 0..PROMPT_COUNT {
+                let mut prompt = vec![100_000 + idx as i32; PROMPT_TOKENS];
+                prompt[0] = 1;
+                let mut post_decode = prompt.clone();
+                post_decode.resize(POST_DECODE_TOKENS, 200_000 + idx as i32);
+
+                assert!(
+                    make_record_room(
+                        cap,
+                        &mut radix,
+                        &mut sequences,
+                        STATE_BYTES,
+                        0,
+                        &mut evicted,
+                        |_| Ok(())
+                    )
+                    .unwrap()
+                );
+                let prompt_seq = sequences.allocate().unwrap();
+                radix
+                    .insert_resident(
+                        "model",
+                        &prompt,
+                        STATE_BYTES,
+                        RadixResidentEntry {
+                            page_id: format!("prompt-{idx}"),
+                            seq_id: prompt_seq,
+                            token_count: PROMPT_TOKENS as u64,
+                            recompute_cost: PROMPT_TOKENS as u64 * LAYERS,
+                            retention_priority: 0,
+                        },
+                    )
+                    .unwrap();
+
+                assert!(
+                    make_record_room(
+                        cap,
+                        &mut radix,
+                        &mut sequences,
+                        STATE_BYTES,
+                        0,
+                        &mut evicted,
+                        |_| Ok(())
+                    )
+                    .unwrap()
+                );
+                let decode_seq = sequences.allocate().unwrap();
+                radix
+                    .insert_resident(
+                        "model",
+                        &post_decode,
+                        STATE_BYTES,
+                        RadixResidentEntry {
+                            page_id: format!("post-decode-{idx}"),
+                            seq_id: decode_seq,
+                            token_count: POST_DECODE_TOKENS as u64,
+                            recompute_cost: POST_DECODE_TOKENS as u64 * LAYERS,
+                            retention_priority: 0,
+                        },
+                    )
+                    .unwrap();
+
+                prompts.push((prompt, post_decode));
+            }
+
+            let last_evicted = evict_one_resident(
+                &mut radix,
+                &mut sequences,
+                u64::MAX,
+                if cap.max_bytes > 0 {
+                    EvictionUnitBasis::CheckpointBytes
+                } else {
+                    EvictionUnitBasis::EntrySlots
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .expect("final post-decode leaf should be evicted");
+            assert_eq!(last_evicted.tokens.len(), POST_DECODE_TOKENS);
+            assert_eq!(radix.stats().resident_entries, PROMPT_COUNT);
+
+            for (idx, (prompt, post_decode)) in prompts.iter().enumerate() {
+                assert!(
+                    radix.resident_exact("model", post_decode).is_none(),
+                    "post-decode leaf {idx} should have been evicted"
+                );
+                assert!(
+                    radix.resident_exact("model", prompt).is_some(),
+                    "prompt checkpoint {idx} should remain resident"
+                );
+                let mut query = prompt.clone();
+                query.resize(QUERY_TOKENS, 300_000 + idx as i32);
+                let hit = radix
+                    .acquire_resident_checkpoint("model", &query)
+                    .expect("523-token query must hit 517-token prompt checkpoint");
+                assert_eq!(hit.matched_tokens, PROMPT_TOKENS);
+                assert_eq!(hit.stored_tokens.len(), PROMPT_TOKENS);
+                assert!(radix.release_resident("model", &hit.stored_tokens));
+            }
+        }
     }
 }
