@@ -1,5 +1,6 @@
 //! Unsampled causal iterations share the normal direct-iteration queue.
 
+use super::iteration_work::PromptStart;
 use super::*;
 use skippy_inference_api::CancellationToken;
 
@@ -7,10 +8,13 @@ use skippy_inference_api::CancellationToken;
 /// row is read; an empty selection computes KV/frontier state without logits.
 pub(crate) struct ReadoutIteration<'a> {
     pub session_id: &'a str,
+    /// The readout this step belongs to, shared by all of its steps.
+    pub prompt: PromptStart,
     pub position: u64,
     pub tokens: &'a [i32],
     pub selected_tokens: &'a [i32],
     pub input: Option<ActivationFrame>,
+    pub reservation: Option<StageReservation>,
     pub cancellation: Option<CancellationToken>,
 }
 
@@ -43,8 +47,9 @@ impl IterationScheduler {
         let mut enqueue_error = None;
         for request in wave {
             let (sender, receiver) = std_mpsc::sync_channel(1);
-            let result = self.enqueue_command(SchedulerCommand::ExecuteIteration(Box::new(
-                DirectIteration {
+            let cancellation = request.cancellation.clone();
+            let result = self.enqueue_command(
+                SchedulerCommand::ExecuteIteration(Box::new(DirectIteration {
                     session_id: request.session_id.to_owned(),
                     target_token_count: Some(request.position),
                     token_ids: request.tokens.to_vec(),
@@ -53,13 +58,20 @@ impl IterationScheduler {
                     input: request.input,
                     sample_last: false,
                     selected_tokens: Some(request.selected_tokens.to_vec()),
-                    phase: IterationBatchPhase::Prefill,
+                    work: IterationWork::Prompt(request.prompt),
+                    step_meta: StepRequestMeta::default(),
                     deadline: None,
                     cancellation: request.cancellation,
+                    before_execute: None,
+                    reservation: request.reservation,
                     enqueued_at: Instant::now(),
                     reply: sender.into(),
+                })),
+                WhenQueueFull::Wait {
+                    deadline: None,
+                    cancellation: cancellation.as_ref(),
                 },
-            )));
+            );
             if let Err(error) = result {
                 enqueue_error = Some(error);
                 break;

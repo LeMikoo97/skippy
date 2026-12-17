@@ -14,7 +14,12 @@ impl IterationScheduler {
             operation(runtime);
             Ok(())
         });
-        self.enqueue_command(SchedulerCommand::ExecuteRuntime(operation))?;
+        // Callers may queue from the worker itself, and they report a refusal
+        // rather than fail on it, so detached work never waits for room.
+        self.enqueue_command(
+            SchedulerCommand::ExecuteRuntime(operation),
+            WhenQueueFull::Refuse,
+        )?;
         drop(result);
         Ok(())
     }
@@ -43,7 +48,13 @@ impl IterationScheduler {
             cancellation,
             |runtime, _control| operation(runtime),
         );
-        self.enqueue_command(SchedulerCommand::ExecuteRuntime(runtime_operation))?;
+        self.enqueue_command(
+            SchedulerCommand::ExecuteRuntime(runtime_operation),
+            WhenQueueFull::Wait {
+                deadline: Some(deadline),
+                cancellation,
+            },
+        )?;
         wait_for_cache_runtime(result, &control)
     }
 }

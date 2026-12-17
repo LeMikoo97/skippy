@@ -1,0 +1,384 @@
+From de65a40fb817e09225f0b226266a0c6ed85ecd7f Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Mon, 30 Nov 2026 21:20:10 +1100
+Subject: [PATCH] common: sample a top-k chain from its largest logits only
+
+set_logits wrote all n_vocab candidates before every draw, and the
+chain's top-k then scanned them again. For qwen35's 248320 tokens that
+is 3 MiB written and read per sequence per step before any sampler has
+done useful work.
+
+When nothing but logit biases runs before the chain's top-k, the top-k
+needs only the largest top_k + n_biased raw logits and the biased tokens
+themselves: outside them, every token has top_k unbiased tokens above
+it. set_logits now keeps just those. It walks the logits in chunks of
+64 and counts first how many beat the smallest logit kept so far, which
+the compiler vectorizes, so most chunks are skipped whole. On one x86
+core the test times a draw at 65 us in place of 450.
+
+The whole vocabulary stays for a grammar, a reasoning budget, requested
+probabilities and a token biased twice: logit-bias applies only the
+first of a token's biases once candidates are no longer indexed by
+token. A tie with the k-th logit can resolve to another token, as the
+full array's partial sort leaves it unspecified too.
+
+skippy-sample-top-candidates checks that both paths keep the same
+candidates and draw the same token over 288 trials.
+
+On main's pin this applies as it was: set_logits, the chain's stage
+names and the logprobs patch (model_support 0010) read the candidates
+the same way, and the backend-sampled path is untouched.
+
+skippy-sample-top-candidates is built with the stage tests, so ctest
+finds it.
+---
+ common/sampling.cpp                        |  89 +++++++++++-
+ common/sampling.h                          |   5 +
+ src/CMakeLists.txt                         |   7 +
+ src/skippy/tests/sample_top_candidates.cpp | 151 +++++++++++++++++++++
+ 4 files changed, 246 insertions(+), 6 deletions(-)
+ create mode 100644 src/skippy/tests/sample_top_candidates.cpp
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 8ac63d67264137d2cf0eaf5c344cc123d49ae3ed..cdf5439243acd6dd758126485964cffbd79239ef 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -12,7 +12,9 @@
+ #include <cmath>
+ #include <cstring>
+ #include <random>
++#include <iterator>
+ #include <memory>
++#include <numeric>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -156,9 +158,13 @@ struct common_sampler {
+         } else {
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
+-            cur.resize(n_vocab);
+-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
++            if (top_k_prefix > 0 && top_k_prefix < (size_t) n_vocab) {
++                common_sampler_top_candidates(logits, n_vocab, top_k_prefix, biased, cur);
++            } else {
++                cur.resize(n_vocab);
++                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
++                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
++                }
+             }
+         }
+ 
+@@ -170,8 +176,65 @@ struct common_sampler {
+     }
+ 
+     mutable int64_t t_total_us = 0;
++
++    size_t                   top_k_prefix = 0;
++    std::vector<llama_token> biased = {};
+ };
+ 
++void common_sampler_top_candidates(
++        const float * logits, int32_t n_vocab, size_t keep, const std::vector<llama_token> & biased,
++        std::vector<llama_token_data> & out) {
++    const auto larger = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
++    const auto offer  = [&](const float & logit) {
++        const llama_token id = (llama_token) (&logit - logits);
++        if (out.size() < keep) {
++            out.push_back({ id, logit, 0.0f });
++            std::push_heap(out.begin(), out.end(), larger);
++        } else if (logit > out.front().logit) {
++            std::pop_heap(out.begin(), out.end(), larger);
++            out.back() = { id, logit, 0.0f };
++            std::push_heap(out.begin(), out.end(), larger);
++        }
++    };
++    out.clear();
++    out.reserve(keep + biased.size());
++    constexpr size_t chunk = 64;
++    std::vector<size_t> chunks(((size_t) n_vocab + chunk - 1) / chunk);
++    std::iota(chunks.begin(), chunks.end(), (size_t) 0);
++    std::for_each(chunks.begin(), chunks.end(), [&](size_t c) {
++        const float * first = logits + c*chunk;
++        const float * last  = logits + std::min((size_t) n_vocab, (c + 1)*chunk);
++        const bool    full  = out.size() == keep;
++        const float   floor = full ? out.front().logit : -INFINITY;
++        if (!full || std::count_if(first, last, [floor](float logit) { return logit > floor; }) > 0) {
++            std::for_each(first, last, offer);
++        }
++    });
++    std::vector<llama_token> kept(out.size());
++    std::transform(out.begin(), out.end(), kept.begin(), [](const llama_token_data & d) { return d.id; });
++    std::sort(kept.begin(), kept.end());
++    std::vector<llama_token> missing;
++    std::set_difference(biased.begin(), biased.end(), kept.begin(), kept.end(), std::back_inserter(missing));
++    std::for_each(missing.begin(), missing.end(), [&](llama_token id) {
++        if (id >= 0 && id < n_vocab) {
++            out.push_back({ id, logits[id], 0.0f });
++        }
++    });
++}
++
++static size_t common_sampler_top_k_prefix(llama_sampler * chain, int32_t top_k, size_t n_biased) {
++    if (top_k <= 0) {
++        return 0;
++    }
++    std::vector<int32_t> stages(llama_sampler_chain_n(chain));
++    std::iota(stages.begin(), stages.end(), 0);
++    const auto name = [&](int32_t i) { return std::string(llama_sampler_name(llama_sampler_chain_get(chain, i))); };
++    const auto first = std::find_if(stages.begin(), stages.end(), [&](int32_t i) {
++        return name(i).rfind('?', 0) != 0 && name(i) != "logit-bias";
++    });
++    return first != stages.end() && name(*first) == "top-k" ? (size_t) top_k + n_biased : 0;
++}
++
+ std::string common_params_sampling::print() const {
+     char result[1024];
+ 
+@@ -338,6 +401,8 @@ struct common_sampler * common_sampler_init(
+     }
+ 
+     // logit bias: user biases + model suppress tokens (-INFINITY)
++    std::vector<llama_token> biased;
++    bool                     biased_unique = true;
+     {
+         std::vector<llama_logit_bias> merged = params.logit_bias;
+ 
+@@ -347,6 +412,11 @@ struct common_sampler * common_sampler_init(
+             merged.push_back({ suppress[i], -INFINITY });
+         }
+ 
++        biased.resize(merged.size());
++        std::transform(merged.begin(), merged.end(), biased.begin(), [](const llama_logit_bias & lb) { return lb.token; });
++        std::sort(biased.begin(), biased.end());
++        biased_unique = std::adjacent_find(biased.begin(), biased.end()) == biased.end();
++
+         if (!merged.empty()) {
+             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+         }
+@@ -454,6 +524,9 @@ struct common_sampler * common_sampler_init(
+         // mix it, the chain and the draft are seeded from this one too
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+     };
++    const bool whole_vocab = grmr || rbudget || params.n_probs > 0 || !biased_unique;
++    result->top_k_prefix   = whole_vocab ? 0 : common_sampler_top_k_prefix(chain, params.top_k, biased.size());
++    result->biased         = std::move(biased);
+ 
+     return result;
+     } catch (...) {
+@@ -548,7 +621,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
+     };
+-    result->cur_p.data = gsmpl->cur_p.data ? result->cur.data() : nullptr;
++    result->cur_p.data   = gsmpl->cur_p.data ? result->cur.data() : nullptr;
++    result->top_k_prefix = gsmpl->top_k_prefix;
++    result->biased       = gsmpl->biased;
+     grmr.release();
+     rbudget.release();
+     chain.release();
+@@ -572,8 +647,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     dst->cur        = src->cur;
+     dst->cur_p      = src->cur_p;
+     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+-    dst->rng        = src->rng;
+-    dst->t_total_us = src->t_total_us;
++    dst->rng          = src->rng;
++    dst->t_total_us   = src->t_total_us;
++    dst->top_k_prefix = src->top_k_prefix;
++    dst->biased       = src->biased;
+ }
+ 
+ int64_t common_sampler_elapsed_us(const struct common_sampler * gsmpl) {
+diff --git a/common/sampling.h b/common/sampling.h
+index 97b4c278a2c7c7e4e79b157c92c3dc2004df92a5..aa3199a38011b295c7d9bf7512fdf680ddd5a4e8 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -34,6 +34,11 @@
+ 
+ struct common_sampler;
+ 
++// the `keep` largest logits, then the `biased` tokens (sorted, unique) not among them
++LLAMA_API void common_sampler_top_candidates(
++        const float * logits, int32_t n_vocab, size_t keep, const std::vector<llama_token> & biased,
++        std::vector<llama_token_data> & out);
++
+ // llama_sampler API overloads
+ 
+ // note: can mutate params in some cases
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index e4eb7e03d622a2185cd81ee8770a4e7229c9dcd0..948696eb53ea5cd3c0a67a650c5bac9cb1d0e8f8 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -563,6 +563,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
+         COMMAND skippy-concurrent-sampling "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf")
+     set_tests_properties(skippy_concurrent_sampling_qwen35 PROPERTIES FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture)
+ 
++    add_executable(skippy-sample-top-candidates skippy/tests/sample_top_candidates.cpp)
++    target_include_directories(skippy-sample-top-candidates PRIVATE ../common)
++    target_compile_features(skippy-sample-top-candidates PRIVATE cxx_std_17)
++    target_link_libraries(skippy-sample-top-candidates PRIVATE llama)
++    add_dependencies(skippy-noalloc-graph-planning skippy-sample-top-candidates)
++    add_test(NAME skippy_sample_top_candidates COMMAND skippy-sample-top-candidates)
++
+     add_test(
+         NAME skippy_generate_qwen3_fixture
+         COMMAND skippy-model-fixture-generator
+diff --git a/src/skippy/tests/sample_top_candidates.cpp b/src/skippy/tests/sample_top_candidates.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b50594e16658ccca724ea90e11f1f4847f0f4fcc
+--- /dev/null
++++ b/src/skippy/tests/sample_top_candidates.cpp
+@@ -0,0 +1,151 @@
++#include "sampling.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <iterator>
++#include <memory>
++#include <numeric>
++#include <random>
++#include <utility>
++#include <vector>
++
++#define CHECK(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "CHECK failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::exit(1); } } while (0)
++
++namespace {
++
++using chain_ptr = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
++
++chain_ptr make_chain(int32_t n_vocab, const std::vector<llama_logit_bias> & biases, int32_t k, uint32_t seed, bool tail) {
++    chain_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
++    llama_sampler_chain_add(chain.get(), llama_sampler_init_logit_bias(n_vocab, (int32_t) biases.size(), biases.data()));
++    llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(k));
++    if (tail) {
++        llama_sampler_chain_add(chain.get(), llama_sampler_init_top_p(0.95f, 0));
++        llama_sampler_chain_add(chain.get(), llama_sampler_init_min_p(0.05f, 0));
++        llama_sampler_chain_add(chain.get(), llama_sampler_init_temp_ext(0.8f, 0.0f, 1.0f));
++        llama_sampler_chain_add(chain.get(), llama_sampler_init_dist(seed));
++    }
++    return chain;
++}
++
++std::vector<llama_token_data> all_candidates(const std::vector<float> & logits) {
++    std::vector<llama_token_data> cur(logits.size());
++    std::transform(logits.begin(), logits.end(), cur.begin(), [&](const float & logit) {
++        return llama_token_data { (llama_token) (&logit - logits.data()), logit, 0.0f };
++    });
++    return cur;
++}
++
++std::vector<llama_token_data> top_candidates(const std::vector<float> & logits, size_t keep, const std::vector<llama_token> & biased) {
++    std::vector<llama_token_data> cur;
++    common_sampler_top_candidates(logits.data(), (int32_t) logits.size(), keep, biased, cur);
++    return cur;
++}
++
++struct outcome {
++    std::vector<std::pair<llama_token, float>> kept;
++    llama_token                                token;
++};
++
++outcome run(llama_sampler * chain, std::vector<llama_token_data> cur) {
++    llama_token_data_array arr = { cur.data(), cur.size(), -1, false };
++    llama_sampler_apply(chain, &arr);
++    outcome res;
++    res.kept.resize(arr.size);
++    std::transform(arr.data, arr.data + arr.size, res.kept.begin(),
++            [](const llama_token_data & d) { return std::make_pair(d.id, d.logit); });
++    std::sort(res.kept.begin(), res.kept.end());
++    res.token = arr.selected >= 0 ? arr.data[arr.selected].id : LLAMA_TOKEN_NULL;
++    return res;
++}
++
++struct trial {
++    int32_t  n_vocab;
++    int32_t  k;
++    uint32_t seed;
++};
++
++void check(const trial & t) {
++    std::mt19937 rng(t.seed);
++    std::vector<float> logits(t.n_vocab);
++    std::iota(logits.begin(), logits.end(), 0.0f);
++    std::transform(logits.begin(), logits.end(), logits.begin(), [&](float i) { return -10.0f + 20.0f*i/t.n_vocab; });
++    std::shuffle(logits.begin(), logits.end(), rng);
++    std::uniform_int_distribution<int32_t> any(0, t.n_vocab - 1);
++    std::vector<int32_t> masked(8);
++    std::generate(masked.begin(), masked.end(), [&] { return any(rng); });
++    std::for_each(masked.begin(), masked.end(), [&](int32_t i) { logits[i] = -INFINITY; });
++
++    std::vector<int32_t> order(t.n_vocab);
++    std::iota(order.begin(), order.end(), 0);
++    std::partial_sort(order.begin(), order.begin() + t.k + 2, order.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
++    std::vector<llama_logit_bias> biases = {
++        { order[0], -INFINITY }, { order[3], -INFINITY }, { order[t.k], 0.25f }, { order[t.k - 1], -0.25f },
++        { any(rng), 30.123457f }, { any(rng), 30.765433f }, { any(rng), 0.51234567f }, { any(rng), -2.718282f },
++    };
++    const auto by_token = [](const llama_logit_bias & a, const llama_logit_bias & b) { return a.token < b.token; };
++    std::stable_sort(biases.begin(), biases.end(), by_token);
++    biases.erase(std::unique(biases.begin(), biases.end(),
++            [](const llama_logit_bias & a, const llama_logit_bias & b) { return a.token == b.token; }), biases.end());
++    std::vector<llama_token> biased(biases.size());
++    std::transform(biases.begin(), biases.end(), biased.begin(), [](const llama_logit_bias & lb) { return lb.token; });
++
++    const size_t keep = (size_t) t.k + biased.size();
++    const auto   cut  = [&](bool tail) { return make_chain(t.n_vocab, biases, t.k, t.seed, tail); };
++    const outcome full_kept   = run(cut(false).get(), all_candidates(logits));
++    const outcome prefix_kept = run(cut(false).get(), top_candidates(logits, keep, biased));
++    CHECK(full_kept.kept == prefix_kept.kept);
++
++    const outcome full_draw   = run(cut(true).get(), all_candidates(logits));
++    const outcome prefix_draw = run(cut(true).get(), top_candidates(logits, keep, biased));
++    CHECK(full_draw.token != LLAMA_TOKEN_NULL);
++    CHECK(full_draw.token == prefix_draw.token);
++}
++
++template <typename F>
++double median_us(int reps, F && f) {
++    std::vector<double> us(reps);
++    std::generate(us.begin(), us.end(), [&] {
++        const auto t0 = std::chrono::steady_clock::now();
++        f();
++        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
++    });
++    std::nth_element(us.begin(), us.begin() + reps/2, us.end());
++    return us[reps/2];
++}
++
++} // namespace
++
++int main() {
++    std::vector<trial> trials;
++    const std::vector<int32_t> vocabs = { 1000, 248320 };
++    const std::vector<int32_t> ks     = { 1, 40, 100, 200 };
++    std::for_each(vocabs.begin(), vocabs.end(), [&](int32_t n_vocab) {
++        std::for_each(ks.begin(), ks.end(), [&](int32_t k) {
++            std::vector<uint32_t> seeds(n_vocab > 10000 ? 8 : 64);
++            std::iota(seeds.begin(), seeds.end(), 1u);
++            std::transform(seeds.begin(), seeds.end(), std::back_inserter(trials),
++                    [&](uint32_t seed) { return trial { n_vocab, k, seed * 7919u + (uint32_t) k }; });
++        });
++    });
++    std::for_each(trials.begin(), trials.end(), check);
++
++    const int32_t n_vocab = 248320;
++    std::mt19937 rng(42);
++    std::normal_distribution<float> normal(0.0f, 3.0f);
++    std::vector<float> logits(n_vocab);
++    std::generate(logits.begin(), logits.end(), [&] { return normal(rng); });
++    const std::vector<llama_logit_bias> biases = { { 7, -INFINITY } };
++    const std::vector<llama_token>      biased = { 7 };
++    const chain_ptr chain = make_chain(n_vocab, biases, 40, 1, true);
++    const double full   = median_us(41, [&] { run(chain.get(), all_candidates(logits)); });
++    const double prefix = median_us(41, [&] { run(chain.get(), top_candidates(logits, 40 + biased.size(), biased)); });
++
++    std::printf("SAMPLE_TOP_CANDIDATES trials=%zu full_us=%.1f prefix_us=%.1f\n", trials.size(), full, prefix);
++    return 0;
++}

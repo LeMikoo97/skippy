@@ -9,33 +9,34 @@ pub(super) fn selection(input: &str) -> Option<&str> {
     (arg.is_empty() || arg.starts_with(char::is_whitespace)).then(|| arg.trim())
 }
 
+/// Lists the served models, or selects `target` when it names one. A failed
+/// listing and an unknown ID are errors: the caller decides whether the session
+/// can carry on with the model it already had.
 pub(super) fn select(
     client: &Client,
     endpoint: &str,
     selected: &mut String,
     target: &str,
 ) -> Result<()> {
-    let models = match list(client, endpoint) {
-        Ok(models) => models,
-        Err(error) => {
-            console::write_status(&format!("Could not list models. {error:#}"))?;
-            return Ok(());
-        }
-    };
+    let models = list(client, endpoint)?;
     if target.is_empty() {
         for model in models {
             let marker = if model.id == *selected { "*" } else { " " };
             console::write_line(&format!("  {marker} {}", model.id))?;
         }
-    } else if models.into_iter().any(|model| model.id == target) {
-        *selected = target.to_owned();
-        console::write_status(&format!("Using {selected}."))?;
-    } else {
-        console::write_status(&format!(
-            "No served model named {target:?}. Type :model to list models."
-        ))?;
+        return Ok(());
     }
+    *selected = served(&models, target)?.to_owned();
+    console::write_status(&format!("Using {selected}."))?;
     Ok(())
+}
+
+fn served<'a>(models: &'a [Model], target: &str) -> Result<&'a str> {
+    models
+        .iter()
+        .map(|model| model.id.as_str())
+        .find(|id| *id == target)
+        .with_context(|| format!("no served model named {target:?}; type :model to list models"))
 }
 
 pub(super) fn first(client: &Client, endpoint: &str) -> Result<String> {
@@ -69,7 +70,7 @@ struct Model {
 
 #[cfg(test)]
 mod tests {
-    use super::selection;
+    use super::{Model, selection, served};
 
     #[test]
     fn model_command_preserves_exact_model_ids() {
@@ -79,5 +80,13 @@ mod tests {
             Some("Qwen/Qwen3-0.6B-GGUF:Q8_0")
         );
         assert_eq!(selection(":models"), None);
+    }
+
+    #[test]
+    fn selecting_a_model_needs_an_exact_served_id() {
+        let models = ["qwen", "clef"].map(|id| Model { id: id.to_owned() });
+        assert_eq!(served(&models, "clef").unwrap(), "clef");
+        let error = served(&models, "Clef").unwrap_err();
+        assert!(error.to_string().contains("no served model named \"Clef\""));
     }
 }

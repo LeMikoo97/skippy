@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 use skippy_inference_api::{
-    InferenceError, InferenceResult, SystemOneAnswer, SystemOneJson, SystemOneQuestion,
-    SystemOneRequest, SystemOneResponse, SystemOneUsage,
+    CancellationToken, InferenceError, InferenceResult, SystemOneAnswer, SystemOneJson,
+    SystemOneQuestion, SystemOneRequest, SystemOneResponse, SystemOneUsage,
 };
 use skippy_runtime::{
-    DecisionError, DecisionModel, DecisionOutput, DecisionQuestion, DecisionQuestionKind,
-    DecisionRequest, DecisionValue,
+    DecisionCancellation, DecisionError, DecisionModel, DecisionOutput, DecisionQuestion,
+    DecisionQuestionKind, DecisionRequest, DecisionValue,
 };
 
 use crate::frontend::{InferenceBackendMode, StageOpenAiBackend};
@@ -25,6 +25,17 @@ mod decision_model;
 pub use decision_model::DecisionModelBackend;
 pub use decision_model::DecisionModelBackend as LayaSystemOneBackend;
 
+/// Cancels backend work when its frontend future is abandoned.
+struct CancelDecisionOnDrop(Option<CancellationToken>);
+
+impl Drop for CancelDecisionOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancellation) = self.0.take() {
+            cancellation.cancel();
+        }
+    }
+}
+
 /// Jev's bounds on options per question.
 const MAX_CHOICES: usize = 26;
 const MAX_SCORE_LEVELS: usize = 10;
@@ -33,29 +44,36 @@ impl StageOpenAiBackend {
     pub(super) fn run_system_one(
         &self,
         request: SystemOneRequest,
+        cancelled: CancellationToken,
     ) -> InferenceResult<SystemOneResponse> {
         self.validate_system_one_request(&request)?;
         let decision = decision_request(&request)?;
-        let output = self
-            .iteration_scheduler
-            .execute_runtime("system-one-read", move |runtime| {
-                runtime.model.decide(&decision).map_err(decision_error)
-            })?;
+        let output =
+            self.iteration_scheduler
+                .execute_runtime("system-one-read", move |runtime| {
+                    let is_cancelled = || cancelled.is_cancelled();
+                    runtime
+                        .model
+                        .decide_cancellable(&decision, DecisionCancellation::new(&is_cancelled))
+                        .map_err(decision_error)
+                })?;
         response(request, output)
     }
 
     fn validate_system_one_request(&self, request: &SystemOneRequest) -> InferenceResult<()> {
         validate_request_fields(request, &self.model_id)?;
-        match &self.mode {
-            InferenceBackendMode::LocalRuntime => Ok(()),
-            InferenceBackendMode::EmbeddedStageZero { config, .. }
-                if config.downstream.is_none() =>
-            {
-                Ok(())
-            }
-            InferenceBackendMode::EmbeddedStageZero { .. } => Err(InferenceError::unsupported(
+        if !self.has_complete_system_one_model() {
+            return Err(InferenceError::unsupported(
                 "System One reads currently require a complete model on one Skippy worker",
-            )),
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_complete_system_one_model(&self) -> bool {
+        match &self.mode {
+            InferenceBackendMode::LocalRuntime => true,
+            InferenceBackendMode::EmbeddedStageZero { config, .. } => config.downstream.is_none(),
         }
     }
 }
@@ -65,17 +83,32 @@ fn run_on_model(
     model: &dyn DecisionModel,
     model_id: &str,
     request: SystemOneRequest,
+    cancelled: CancellationToken,
 ) -> InferenceResult<SystemOneResponse> {
+    let is_cancelled = || cancelled.is_cancelled();
+    let cancellation = DecisionCancellation::new(&is_cancelled);
+    cancellation.checkpoint().map_err(decision_error)?;
     validate_request_fields(&request, model_id)?;
     let decision = decision_request(&request)?;
-    let output = model.decide(&decision).map_err(decision_error)?;
+    let output = model
+        .decide_cancellable(&decision, cancellation)
+        .map_err(decision_error)?;
     response(request, output)
 }
 
 /// Checks the request fields every System One backend shares: the model name
 /// or a Jev alias, a non-empty question set, and the one-read text-only subset.
 fn validate_request_fields(request: &SystemOneRequest, model_id: &str) -> InferenceResult<()> {
-    const ALIASES: &[&str] = &["openjev-latest", "openjev-0.1", "jev-latest", "jev-preview"];
+    // Names Strands/Jev clients may carry for "the model you serve": the
+    // frontend resolves an omitted model to the served identity, and these
+    // aliases cover clients that hard-code their reference server's name.
+    const ALIASES: &[&str] = &[
+        "openjev-latest",
+        "openjev-0.1",
+        "jev-latest",
+        "jev-preview",
+        "strands-decider-latest",
+    ];
     if request.model != model_id && !ALIASES.contains(&request.model.as_str()) {
         return Err(InferenceError::invalid_request(format!(
             "model {:?} is not loaded; use {:?} or openjev-latest",
@@ -201,6 +234,9 @@ fn decision_value(value: &SystemOneJson) -> DecisionValue {
 }
 
 fn decision_error(error: DecisionError) -> InferenceError {
+    if error.is_cancelled() {
+        return InferenceError::cancelled(error.to_string());
+    }
     match error {
         DecisionError::InvalidRequest(message) => InferenceError::invalid_request(message),
         DecisionError::Unsupported(message) => InferenceError::unsupported(message),

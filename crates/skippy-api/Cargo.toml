@@ -9,10 +9,21 @@ repository = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [features]
-default = []
+default = ["trace"]
+trace = [
+    "skippy-serving/trace",
+    "skippy-inference-api/trace",
+    "skippy-protocol/trace",
+]
+tracy = ["trace", "skippy-serving/tracy"]
+onnx = ["dep:skippy-onnx", "dep:axum", "dep:async-trait", "skippy-onnx/live-transcription"]
+onnx-coreml = ["onnx", "skippy-onnx/coreml"]
 dynamic-native-runtime = ["skippy-runtime/dynamic-native-runtime", "skippy-serving/dynamic-native-runtime"]
 
 [dependencies]
+async-trait = { version = "0.1", optional = true }
+axum = { version = "0.8", optional = true }
+skippy-onnx = { path = "../skippy-onnx", version = "0.80.0", optional = true }
 skippy-topology = { path = "../skippy-topology", version = "0.80.0" }
 skippy-coordinator = { path = "../skippy-coordinator", version = "0.80.0" }
 skippy-subprocess = { path = "../../tools/process-supervision", version = "0.80.0" }
@@ -22,15 +33,15 @@ reqwest = { version = "0.13", features = ["json"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 skippy-config = { path = "../skippy-config", version = "0.80.0" }
 skippy-cache = { path = "../skippy-cache", version = "0.80.0" }
-skippy-serving = { path = "../skippy-serving", version = "0.80.0" }
+skippy-serving = { path = "../skippy-serving", version = "0.80.0", default-features = false }
 skippy-native-runtime = { path = "../skippy-native-runtime", version = "0.80.0" }
 skippy-runtime-install = { path = "../skippy-runtime-install", version = "0.80.0" }
-skippy-inference-api = { path = "../skippy-inference-api", version = "0.80.0" }
+skippy-inference-api = { path = "../skippy-inference-api", version = "0.80.0", default-features = false }
 anyhow.workspace = true
 hex = "0.4"
 sha2.workspace = true
 skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.0" }
-skippy-protocol = { path = "../skippy-protocol", version = "0.80.0" }
+skippy-protocol = { path = "../skippy-protocol", version = "0.80.0", default-features = false }
 skippy-runtime = { path = "../skippy-runtime", version = "0.80.0" }
 serde.workspace = true
 serde_json.workspace = true

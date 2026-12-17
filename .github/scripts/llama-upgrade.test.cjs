@@ -83,7 +83,7 @@ test('preparation and the shared repair implementation keep Goose on native JY',
     assert.match(definition, /run: gh --version/);
     assert.match(definition, /GOOSE_MODE: auto/);
     assert.match(definition, /run: just automation-run upgrade runner-check/);
-    assert.match(definition, /id: prepare\n        if: .+\n        env:\n          GOOSE_MODEL: glm-5\.3\n          GOOSE_THINKING_EFFORT: high\n/);
+    assert.match(definition, /id: prepare\n        if: .+\n        env:\n          GOOSE_PROVIDER: custom_llama-upgrade\n          GOOSE_MODEL: z-ai\/glm-5\.3\n          GOOSE_THINKING_EFFORT: high\n/);
     const fallback = definition.match(/SKIPPY_UPGRADE_REPAIR_COMMAND: .*\|\| '([^']+)'/);
     assert.deepEqual(JSON.parse(fallback[1]), ['goose', 'run', '--with-builtin', 'developer', '--text']);
   }
@@ -113,7 +113,7 @@ test('changed-pin preparation requires isolated publisher authentication first',
   assert.match(preflight, /outputs\.validate == 'true' && needs\.resolve\.outputs\.changed == 'true'/);
   assert.match(preflight, /bash scripts\/check-upgrade-publisher\.sh/);
   assert.match(preflight, /SKIPPY_UPGRADE_APP_KEY_CONFIGURED: \$\{\{ secrets\.SKIPPY_UPGRADE_APP_PRIVATE_KEY != '' \}\}/);
-  assert.match(preflight, /actions\/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349/);
+  assert.match(preflight, /actions\/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc/);
   assert.match(preflight, /repositories: skippy/);
   assert.match(preflight, /permission-contents: write/);
   assert.match(preflight, /permission-pull-requests: write/);

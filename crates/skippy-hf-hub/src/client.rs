@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
-use tracing::debug;
 use url::Url;
 
 use crate::constants;
 use crate::error::{HFError, HFResult, HttpErrorContext, NotFoundContext};
 use crate::retry::{self, RetryConfig};
+use tracing::debug;
 
 /// Append `path` to `url` as percent-encoded URL path segments.
 ///
@@ -75,7 +75,7 @@ pub fn split_id(id: &str) -> (&str, &str) {
 /// Whether a `Location` header value is a relative reference (no scheme, no
 /// host), like `/Snowflake/repo/resolve/main/config.json`. Protocol-relative
 /// URLs (`//host/path`) carry a host and are treated as absolute.
-#[cfg(test)]
+#[cfg(any(test, not(target_family = "wasm")))]
 fn is_relative_location(location: &str) -> bool {
     Url::parse(location) == Err(url::ParseError::RelativeUrlWithoutBase)
         && !location.starts_with("//")
@@ -91,7 +91,7 @@ fn is_relative_location(location: &str) -> bool {
 /// ```rust,no_run
 /// use hf_hub::HFClient;
 ///
-/// // Reads token and settings from the environment (HF_TOKEN, HF_ENDPOINT, …).
+/// // Uses the default Hugging Face environment configuration.
 /// let client = HFClient::new()?;
 ///
 /// // Or configure explicitly:
@@ -174,14 +174,13 @@ impl HFClientBuilder {
         }
     }
 
-    /// Overrides the Hub base URL (default: `https://huggingface.co`, or `HF_ENDPOINT` env var).
+    /// Overrides the Hub base URL (default: `https://huggingface.co`).
     pub fn endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.endpoint = Some(endpoint.into());
         self
     }
 
-    /// Sets the authentication token. Without this, the client falls back to the `HF_TOKEN` env
-    /// var and the cached token file written by `huggingface-cli login`.
+    /// Sets the authentication token. Defaults to the token from the environment or token file.
     pub fn token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
         self
@@ -278,10 +277,9 @@ impl HFClientBuilder {
         let mut default_headers = self.headers.unwrap_or_default();
 
         let user_agent = self.user_agent.unwrap_or_else(|| {
-            let ua_origin = std::env::var(constants::HF_HUB_USER_AGENT_ORIGIN).ok();
-            match ua_origin {
-                Some(origin) => format!("hf-hub/{}; {origin}", env!("CARGO_PKG_VERSION")),
-                None => format!("hf-hub/{}", env!("CARGO_PKG_VERSION")),
+            match std::env::var(constants::HF_HUB_USER_AGENT_ORIGIN) {
+                Ok(origin) => format!("hf-hub/{}; {origin}", env!("CARGO_PKG_VERSION")),
+                Err(_) => format!("hf-hub/{}", env!("CARGO_PKG_VERSION")),
             }
         });
         default_headers.insert(
@@ -291,6 +289,7 @@ impl HFClientBuilder {
             })?,
         );
 
+        #[cfg(not(target_family = "wasm"))]
         let configure = |builder: reqwest::ClientBuilder| {
             if let Some(timeout) = self.request_timeout {
                 builder
@@ -300,6 +299,9 @@ impl HFClientBuilder {
                 builder
             }
         };
+        #[cfg(target_family = "wasm")]
+        let configure = |builder: reqwest::ClientBuilder| builder;
+
         let client = match (self.client, &self.client_builder) {
             (Some(c), _) => c,
             (None, Some(make)) => make().build()?,
@@ -352,7 +354,7 @@ impl HFClientBuilder {
     /// Returns an error if the endpoint URL is not a valid URL, if the `reqwest` client
     /// cannot be constructed (e.g., an invalid `User-Agent` string was provided), or if the
     /// tokio runtime handle could not be correctly created for the blocking client.
-    #[cfg(feature = "blocking")]
+    #[cfg(all(feature = "blocking", not(target_family = "wasm")))]
     #[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
     pub fn build_sync(self) -> HFResult<crate::blocking::HFClientSync> {
         let async_client = self.build()?;
@@ -368,8 +370,8 @@ impl Default for HFClientBuilder {
 }
 
 impl HFClient {
-    /// Creates a client with default settings, reading the token and endpoint from the
-    /// environment. Equivalent to `HFClient::builder().build()`.
+    /// Creates a client with default settings, including any token resolved from
+    /// the environment or token file. Equivalent to `HFClient::builder().build()`.
     ///
     /// # Errors
     ///
@@ -399,8 +401,7 @@ impl HFClient {
     /// Hub base URL this client targets, with any trailing slash trimmed.
     ///
     /// Resolved at [`build`](HFClientBuilder::build) time from
-    /// [`HFClientBuilder::endpoint`] → `HF_ENDPOINT` → the default
-    /// (`https://huggingface.co`).
+    /// [`HFClientBuilder::endpoint`] or the default (`https://huggingface.co`).
     pub fn endpoint(&self) -> &str {
         &self.inner.endpoint
     }
@@ -408,9 +409,8 @@ impl HFClient {
     /// Local cache directory used for downloaded files.
     ///
     /// Resolved at [`build`](HFClientBuilder::build) time from
-    /// [`HFClientBuilder::cache_dir`] → `HF_HUB_CACHE` → `$HF_HOME/hub` →
-    /// `~/.cache/huggingface/hub`. Returned even when caching is disabled —
-    /// see [`cache_enabled`](Self::cache_enabled) to check that.
+    /// [`HFClientBuilder::cache_dir`] or the Hugging Face cache environment. Returned even when caching is disabled — see
+    /// [`cache_enabled`](Self::cache_enabled) to check that.
     pub fn cache_dir(&self) -> &std::path::Path {
         &self.inner.cache_dir
     }
@@ -472,6 +472,41 @@ impl HFClient {
         format!("{}/api/buckets/{}", self.endpoint(), bucket_id)
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn head_with_relative_redirects(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+    ) -> HFResult<reqwest::Response> {
+        const MAX_RELATIVE_REDIRECTS: usize = 10;
+        let mut url = Url::parse(url)?;
+        for _ in 0..=MAX_RELATIVE_REDIRECTS {
+            let response = retry::retry(self.retry_config(), || {
+                self.no_redirect_client()
+                    .head(url.clone())
+                    .headers(headers.clone())
+                    .send()
+            })
+            .await?;
+            if response.status().is_redirection()
+                && let Some(location) = response.headers().get(reqwest::header::LOCATION)
+                && let Ok(location) = location.to_str()
+                && is_relative_location(location)
+            {
+                let redirected = url.join(location)?;
+                if redirected.origin() == url.origin() {
+                    url = redirected;
+                    continue;
+                }
+            }
+            return Ok(response);
+        }
+        Err(HFError::malformed_response_at(
+            "too many relative redirects",
+            url.to_string(),
+        ))
+    }
+
     /// Check an HTTP response and map error status codes to HFError variants.
     /// Returns the response on success (2xx).
     ///
@@ -492,7 +527,7 @@ impl HFClient {
         }
 
         let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            crate::error::parse_retry_after(response.headers())
+            crate::error::parse_rate_limit_wait(response.headers())
         } else {
             None
         };
@@ -627,12 +662,56 @@ fn resolve_token() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use serial_test::serial;
     use url::Url;
 
     use super::{
         HFClientBuilder, append_path_segments, encode_ref, is_relative_location, split_id,
     };
+
+    /// A `resolve` URL built from a bracketed filename must still be redirect-followable.
+    /// reqwest delegates redirect handling to `tower-http`, which before 0.6.9 resolved
+    /// `Location` against the request URI with a strict RFC 3986 parser and silently
+    /// returned the 3xx unfollowed when the request path contained characters the WHATWG
+    /// URL standard leaves unencoded but RFC 3986 forbids (`[`, `]`, `^`, `|`) — the
+    /// caller saw a bare `302 Found` instead of the file. Guards the `tower-http >= 0.6.9`
+    /// floor in Cargo.toml.
+    #[tokio::test]
+    async fn redirect_is_followed_for_a_filename_with_brackets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let responses = [
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/cdn\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\npayload!"
+                    .to_string(),
+            ];
+            for response in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut [0u8; 2048]).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, response.as_bytes()).await;
+            }
+        });
+
+        let mut url =
+            Url::parse(&format!("http://{addr}/datasets/owner/repo/resolve/main")).unwrap();
+        append_path_segments(&mut url, "[artist] name.png").unwrap();
+
+        let response = reqwest::Client::new()
+            .get(url.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            200,
+            "redirect was not followed, landed on {}",
+            response.url()
+        );
+        assert_eq!(response.text().await.unwrap(), "payload!");
+    }
 
     #[test]
     fn append_path_segments_encodes_special_chars() {
@@ -804,16 +883,6 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(client.cache_dir(), std::path::Path::new("/tmp/my-cache"));
-    }
-
-    // `#[serial]` because the precedence tests below mutate `HF_HOME`, and the default
-    // cache dir is derived from it.
-    #[test]
-    #[serial]
-    fn test_builder_cache_dir_default() {
-        let client = HFClientBuilder::new().build().unwrap();
-        let path_str = client.cache_dir().to_string_lossy();
-        assert!(path_str.contains("huggingface") && path_str.ends_with("hub"));
     }
 
     #[test]

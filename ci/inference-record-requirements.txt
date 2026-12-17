@@ -1,0 +1,2 @@
+# The tracking server's own MLflow version: a client ahead of it can send what the server refuses.
+mlflow==3.17.1

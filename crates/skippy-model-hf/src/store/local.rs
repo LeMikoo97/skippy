@@ -1,6 +1,7 @@
 use hf_hub::cache::{CachedFileInfo, CachedRepoInfo, CachedRevisionInfo, HFCacheInfo};
 use hf_hub::{RepoType, RepoTypeModel};
 use sha2::{Digest, Sha256};
+use skippy_model_artifact::onnx::{OnnxBundle, is_onnx_selector};
 use skippy_model_ref::{
     format_model_ref, gguf_matches_quant_selector, normalize_gguf_distribution_id,
 };
@@ -727,11 +728,28 @@ fn find_hf_cache_model_ref_path(
     // single-model lookup walk every other cached repository, which is the whole
     // cost of a lookup when the cache is large or on network storage.
     let repo = hf_hub::cache::scan_cached_repo(root, &model.repo, RepoTypeModel)?;
+    let selector = model.selector.as_deref();
     let mut candidates = Vec::new();
+    let mut onnx_candidates = Vec::new();
     for revision in &repo.revisions {
         if let Some(wanted_revision) = model.revision.as_deref()
             && revision.commit_hash != wanted_revision
         {
+            continue;
+        }
+        if selector.is_none_or(is_onnx_selector) {
+            let snapshot = root
+                .join(crate::huggingface_repo_folder_name(
+                    &model.repo,
+                    RepoTypeModel,
+                ))
+                .join("snapshots")
+                .join(&revision.commit_hash);
+            if let Some(bundle) = OnnxBundle::in_directory(&snapshot, selector) {
+                onnx_candidates.push(snapshot.join(bundle.primary()));
+            }
+        }
+        if selector.is_some_and(is_onnx_selector) {
             continue;
         }
         let files = revision
@@ -740,25 +758,42 @@ fn find_hf_cache_model_ref_path(
             .map(|file| skippy_model_artifact::ModelArtifactFile::new(&file.file_name))
             .collect::<Vec<_>>();
         for file in &revision.files {
-            if !skippy_model_artifact::selection::is_gguf_model_candidate(&file.file_name, &files) {
-                continue;
-            }
             let matches = match model.selector.as_deref() {
+                Some(selector) if skippy_model_ref::is_speech_ggml_reference(selector) => {
+                    // A speech reference names one exact whisper.cpp file;
+                    // GGUF candidate ranking does not apply to `.bin` files.
+                    let selector_lower = selector.to_ascii_lowercase();
+                    Path::new(&file.file_name)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.to_ascii_lowercase() == selector_lower)
+                }
                 Some(selector) => {
-                    file.file_name == selector
+                    skippy_model_artifact::selection::is_gguf_model_candidate(
+                        &file.file_name,
+                        &files,
+                    ) && (file.file_name == selector
                         || gguf_matches_quant_selector(&file.file_name, selector)
                         || normalize_gguf_distribution_id(&file.file_name).as_deref()
-                            == Some(selector)
+                            == Some(selector))
                 }
-                None => true,
+                None => skippy_model_artifact::selection::is_gguf_model_candidate(
+                    &file.file_name,
+                    &files,
+                ),
             };
             if matches {
                 candidates.push(cache_scanned_file_path(root, &repo, revision, file));
             }
         }
     }
-    candidates.sort_by_key(|path| model_ref_path_preference_key_for_cache_root(root, path));
-    candidates.into_iter().next()
+    let mut preferred = if candidates.is_empty() {
+        onnx_candidates
+    } else {
+        candidates
+    };
+    preferred.sort_by_key(|path| model_ref_path_preference_key_for_cache_root(root, path));
+    preferred.into_iter().next()
 }
 
 fn find_synthetic_local_gguf_path(
@@ -845,7 +880,7 @@ pub fn split_gguf_base_name(stem: &str) -> Option<&str> {
     Some(&stem[..dash])
 }
 
-/// Find a GGUF model file by canonical model ref in the Hugging Face cache.
+/// Find a model's entry file by canonical model ref in the Hugging Face cache.
 /// For split GGUFs, finds the first part (name-00001-of-NNNNN.gguf).
 pub fn find_model_path(model_ref: &str) -> PathBuf {
     if let Some(path) = remembered_model_ref_path(model_ref) {

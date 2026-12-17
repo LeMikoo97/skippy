@@ -1,5 +1,7 @@
 """Offline regression tests for native recipe transitions in JY build caches."""
 
+import fcntl
+import hashlib
 import os
 import unittest
 from contextlib import chdir
@@ -7,6 +9,8 @@ from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+from lib import inference_cache, inference_inputs
 
 
 BUILD = run_path(str(Path(__file__).resolve().parents[1] / "inference-build.py"))
@@ -61,6 +65,114 @@ class NativeCacheTests(unittest.TestCase):
         self.assertEqual(compiler["SCCACHE_EXTRAFILES"].split(os.pathsep)[0], "/existing/input")
         self.assertTrue(compiler["SCCACHE_EXTRAFILES"].endswith("target/inference-native-inputs.json"))
         self.assertNotIn("SCCACHE_RECACHE", compiler)
+
+
+class CacheEvictionTests(unittest.TestCase):
+    def _make_hex_dir(self, root, digit, size, mtime):
+        name = digit * 64
+        entry = root / name
+        entry.mkdir()
+        (entry / "blob").write_bytes(b"x" * size)
+        os.utime(entry, (mtime, mtime))
+        return name, entry
+
+    def test_prune_evicts_oldest_unlocked_entries_and_preserves_staging(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oldest, p_old = self._make_hex_dir(root, "1", 100, 1000)
+            locked, p_locked = self._make_hex_dir(root, "2", 100, 2000)
+            middle, p_mid = self._make_hex_dir(root, "3", 100, 3000)
+            newest, p_new = self._make_hex_dir(root, "4", 100, 4000)
+            staging = root / "publish-inflight"
+            staging.mkdir()
+
+            with (root / f"{locked}.lock").open("a+b") as hold:
+                fcntl.flock(hold, fcntl.LOCK_EX)
+                evicted = inference_cache.prune_cache(root, keep={newest}, max_entries=2)
+
+            self.assertEqual(evicted, [oldest, middle])
+            self.assertFalse(p_old.exists())
+            self.assertTrue(p_locked.exists())
+            self.assertFalse(p_mid.exists())
+            self.assertTrue(p_new.exists())
+            self.assertTrue(staging.exists())
+
+    def test_prune_evicts_until_free_disk_floor_and_byte_cap_hold(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, _ = self._make_hex_dir(root, "a", 500, 1000)
+            b, _ = self._make_hex_dir(root, "b", 500, 2000)
+            c, _ = self._make_hex_dir(root, "c", 500, 3000)
+            free_values = iter([100, 600, 1100])
+            evicted = inference_cache.prune_cache(
+                root, keep={c}, max_bytes=2000, min_free_bytes=1000,
+                free_bytes_fn=lambda: next(free_values),
+            )
+            self.assertEqual(evicted, [a, b])
+
+    def test_prune_build_caches_reaps_legacy_v1_and_old_cargo_trees(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            builds = base / "inference-build-v2"
+            cargo = base / "cargo-v2"
+            builds.mkdir()
+            cargo.mkdir()
+            (base / "inference-build-v1").mkdir()
+            (base / "cargo-v1").mkdir()
+            old_b, _ = self._make_hex_dir(builds, "1", 10, 1000)
+            new_b, _ = self._make_hex_dir(builds, "2", 10, 2000)
+            old_c, _ = self._make_hex_dir(cargo, "a", 10, 1000)
+            new_c, _ = self._make_hex_dir(cargo, "b", 10, 2000)
+            with patch.dict(os.environ, {
+                "SKIPPY_INFERENCE_BUILD_CACHE_MAX_ENTRIES": "1",
+                "SKIPPY_INFERENCE_CARGO_CACHE_MAX_ENTRIES": "1",
+                "SKIPPY_INFERENCE_CACHE_MIN_FREE_BYTES": "0",
+            }):
+                BUILD["prune_build_caches"](builds, keep_build={new_b}, keep_cargo={new_c})
+            self.assertFalse((base / "inference-build-v1").exists())
+            self.assertFalse((base / "cargo-v1").exists())
+            self.assertFalse((builds / old_b).exists())
+            self.assertTrue((builds / new_b).exists())
+            self.assertFalse((cargo / old_c).exists())
+            self.assertTrue((cargo / new_c).exists())
+
+    def test_admit_evicts_old_models_before_copy_and_keeps_active_shards(self):
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            home = Path(tmp) / "home"
+            local = home / ".cache/skippy/inference-models"
+            local.mkdir(parents=True)
+            stale_sha = "0" * 64
+            stale = local / stale_sha
+            stale.write_bytes(b"s" * 50)
+            os.utime(stale, (1000, 1000))
+
+            src_dir = Path(tmp) / "src"
+            src_dir.mkdir()
+            s1_bytes, s2_bytes = b"a" * 40, b"b" * 40
+            s1_sha = hashlib.sha256(s1_bytes).hexdigest()
+            s2_sha = hashlib.sha256(s2_bytes).hexdigest()
+            (src_dir / "part1.gguf").write_bytes(s1_bytes)
+            (src_dir / "part2.gguf").write_bytes(s2_bytes)
+
+            model = {
+                "repo": "org/model",
+                "revision": "f" * 40,
+                "files": [
+                    {"path": "part1.gguf", "sha256": s1_sha, "size": len(s1_bytes)},
+                    {"path": "part2.gguf", "sha256": s2_sha, "size": len(s2_bytes)},
+                ],
+            }
+            with patch.dict(os.environ, {
+                "HOME": str(home),
+                "SKIPPY_INFERENCE_MODEL_CACHE_MAX_BYTES": "60",
+                "SKIPPY_INFERENCE_CACHE_MIN_FREE_BYTES": "0",
+            }), patch.object(inference_inputs, "download", side_effect=lambda row, _: src_dir / row["path"]):
+                first = inference_inputs.admit("multi", model)
+
+            self.assertTrue(first.is_file())
+            self.assertFalse(stale.exists())
+            self.assertTrue((local / s1_sha).is_file())
+            self.assertTrue((local / s2_sha).is_file())
 
 
 if __name__ == "__main__":

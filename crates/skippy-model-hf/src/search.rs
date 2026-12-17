@@ -18,12 +18,14 @@ use crate::HfModelRepository;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArtifactFilter {
     Gguf,
+    Onnx,
 }
 
 impl ArtifactFilter {
-    fn hub_filter(self) -> &'static str {
+    pub fn hub_filter(self) -> &'static str {
         match self {
             Self::Gguf => "gguf",
+            Self::Onnx => "onnx",
         }
     }
 }
@@ -60,6 +62,8 @@ pub async fn search_repositories(
 ) -> Result<Vec<ModelInfo>> {
     let repo_limit = match sort {
         Sort::ParametersDesc | Sort::ParametersAsc => (limit.saturating_mul(5)).clamp(1, 100),
+        // Hub tags include ONNX exports whose task files Skippy cannot load.
+        _ if filter == ArtifactFilter::Onnx => limit.saturating_mul(5).clamp(1, 100),
         _ => limit.clamp(1, 100),
     };
     let client = HfModelRepository::from_env()?.api;

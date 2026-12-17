@@ -81,11 +81,19 @@ pub(super) async fn dispatch_models_command(command: &ModelsCommand) -> Result<(
         ModelsCommand::Search {
             query,
             gguf: _,
+            onnx,
             catalog,
             limit,
             sort,
             json,
-        } => run_model_search(query, *catalog, *limit, *sort, *json).await?,
+        } => {
+            let filter = if *onnx {
+                skippy_model_hf::search::SearchArtifactFilter::Onnx
+            } else {
+                skippy_model_hf::search::SearchArtifactFilter::Gguf
+            };
+            run_model_search(query, filter, *catalog, *limit, *sort, *json).await?;
+        }
         ModelsCommand::Show { model, json } => run_model_show(model, *json).await?,
         ModelsCommand::Download {
             model,

@@ -21,7 +21,7 @@ runs:
     - name: Upload compiler cache statistics
       if: ${{ !cancelled() && inputs.artifact-prefix != '' && steps.capture.outcome == 'success' }}
       continue-on-error: true
-      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ inputs.artifact-prefix }}-sccache-${{ github.run_attempt }}
         path: target/ci-evidence/sccache-${{ inputs.phase }}.json

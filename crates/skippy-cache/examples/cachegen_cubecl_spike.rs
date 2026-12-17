@@ -1,4 +1,4 @@
-//! CubeCL feasibility spike for the CacheGen hot kernels (#1652).
+//! CubeCL feasibility spike for the CacheGen hot kernels.
 //!
 //! Evidence, not commitment: this example is feature-gated behind
 //! `cachegen-spike`; nothing in the library links CubeCL. Per the agreed

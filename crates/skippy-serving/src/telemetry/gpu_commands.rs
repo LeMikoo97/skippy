@@ -16,7 +16,7 @@ use skippy_runtime::native_tracing::gpu_commands::{
 };
 
 use super::{
-    Telemetry, resource_metrics,
+    Telemetry, native_spans, resource_metrics,
     trace_context::{self, Frame},
 };
 
@@ -34,8 +34,10 @@ pub(super) fn emit_pending(telemetry: &Telemetry) {
 fn emit(telemetry: &Telemetry, timing: &GpuCommandTiming) {
     record_busy(timing);
     let prefix = span_prefix(timing.backend);
-    let frame = Frame::under(trace_context::context_for_tag(timing.tag));
-    idle_gaps::emit(telemetry, &prefix, frame.context(), timing);
+    let frame = Frame::under(trace_context::context_for_tag(native_spans::exported_tag(
+        timing.tag,
+    )));
+    idle_gaps::emit(telemetry, &prefix, frame.context().clone(), timing);
     attention_path::record(&frame, timing);
     let (start, end) = span_window(timing);
     telemetry.emit_debug_frame_span(
@@ -52,7 +54,7 @@ fn emit(telemetry: &Telemetry, timing: &GpuCommandTiming) {
     }
     for (phase, start, end) in phases(timing) {
         telemetry.emit_debug_span_under(
-            frame.context(),
+            frame.context().clone(),
             &format!("{prefix}.{phase}"),
             BTreeMap::new(),
             start,
@@ -399,7 +401,7 @@ mod tests {
     #[test]
     fn phases_nest_under_the_command_buffer_under_the_call() {
         let (telemetry, rx) = Telemetry::captured(capture_stage_config(), TelemetryLevel::Debug);
-        let call = Frame::child();
+        let call = native_spans::call_frame();
         emit(
             &telemetry,
             &GpuCommandTiming {
@@ -424,7 +426,7 @@ mod tests {
                 "mtl.execute"
             ]
         );
-        let (buffer, buffer_parent) = spans[0].1;
+        let (ref buffer, buffer_parent) = spans[0].1;
         assert_eq!(buffer_parent, Some(call.context().span_id));
         for (_, (_, parent)) in &spans[1..] {
             assert_eq!(*parent, Some(buffer.span_id));

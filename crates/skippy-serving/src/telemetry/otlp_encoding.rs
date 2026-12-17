@@ -1,15 +1,18 @@
 //! Encoding of Skippy telemetry records as OTLP trace messages.
 
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::collections::BTreeMap;
 
 use opentelemetry_proto::tonic::{
-    common::v1::{AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList, any_value},
+    common::v1::{InstrumentationScope, KeyValue},
     resource::v1::Resource,
-    trace::v1::{ResourceSpans, ScopeSpans, Span, span},
+    trace::v1::{ResourceSpans, ScopeSpans, Span},
 };
-use serde_json::{Value, json};
-use skippy_metrics::metric;
+use serde_json::Value;
 use skippy_protocol::StageConfig;
+use skippy_trace::{
+    AttrValue,
+    sinks::otlp_encoding::{encode_span, key_values as typed_key_values},
+};
 
 use super::{
     TelemetryCounters, resource_attrs::resource_attrs, sink::SpanRecord, span_components::component,
@@ -57,87 +60,36 @@ fn resource_spans(config: &StageConfig, service: &str, spans: Vec<Span>) -> Reso
 }
 
 pub(super) fn event_to_span(event: &SpanRecord, stats: &TelemetryCounters) -> Span {
-    let mut attributes = event.attributes.clone();
-    attributes.insert(
-        metric::OTEL_DROPPED_EVENTS.to_string(),
-        json!(stats.dropped.load(Ordering::Relaxed)),
-    );
-    attributes.insert(
-        metric::OTEL_EXPORT_ERRORS.to_string(),
-        json!(stats.export_errors.load(Ordering::Relaxed)),
-    );
-    Span {
-        trace_id: event.context.trace_id.to_vec(),
-        span_id: event.context.span_id.to_vec(),
-        trace_state: String::new(),
-        parent_span_id: event
-            .parent
-            .map(|parent| parent.to_vec())
-            .unwrap_or_default(),
-        flags: 1,
-        name: event.name.clone(),
-        kind: span::SpanKind::Internal as i32,
-        start_time_unix_nano: event.start_time_unix_nanos,
-        end_time_unix_nano: event.end_time_unix_nanos,
-        attributes: key_values(attributes),
-        dropped_attributes_count: 0,
-        events: event
-            .events
-            .iter()
-            .map(|recorded| span::Event {
-                time_unix_nano: recorded.time_unix_nanos,
-                name: recorded.name.clone(),
-                attributes: key_values(recorded.attributes.clone()),
-                dropped_attributes_count: 0,
-            })
-            .collect(),
-        dropped_events_count: 0,
-        links: event
-            .links
-            .iter()
-            .map(|linked| span::Link {
-                trace_id: linked.trace_id.to_vec(),
-                span_id: linked.span_id.to_vec(),
-                trace_state: String::new(),
-                attributes: vec![],
-                dropped_attributes_count: 0,
-                flags: 1,
-            })
-            .collect(),
-        dropped_links_count: 0,
-        status: None,
-    }
+    encode_span(event, stats)
 }
 
 pub(super) fn key_values(attributes: BTreeMap<String, Value>) -> Vec<KeyValue> {
-    attributes
+    let typed = attributes
         .into_iter()
-        .map(|(key, value)| KeyValue {
-            key,
-            value: Some(json_to_any_value(value)),
-            ..Default::default()
-        })
-        .collect()
+        .map(|(key, value)| (key, AttrValue::from_json(value)))
+        .collect();
+    typed_key_values(typed)
 }
 
-fn json_to_any_value(value: Value) -> AnyValue {
-    let value = match value {
-        Value::String(value) => any_value::Value::StringValue(value),
-        Value::Bool(value) => any_value::Value::BoolValue(value),
-        Value::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                any_value::Value::IntValue(value)
-            } else {
-                any_value::Value::DoubleValue(value.as_f64().unwrap_or_default())
-            }
-        }
-        Value::Array(values) => any_value::Value::ArrayValue(ArrayValue {
-            values: values.into_iter().map(json_to_any_value).collect(),
-        }),
-        Value::Object(values) => any_value::Value::KvlistValue(KeyValueList {
-            values: key_values(values.into_iter().collect()),
-        }),
-        Value::Null => any_value::Value::StringValue(String::new()),
-    };
-    AnyValue { value: Some(value) }
+#[cfg(test)]
+mod tests {
+    use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
+
+    use super::*;
+    use crate::telemetry::{sink::SpanStatus, trace_context::Frame};
+
+    #[test]
+    fn a_failed_span_exports_error_status() {
+        let mut record =
+            SpanRecord::of_frame(&Frame::child(), "stage.request", BTreeMap::new(), 1, 2);
+        let counters = TelemetryCounters::default();
+        assert_eq!(event_to_span(&record, &counters).status, None);
+
+        record.status = SpanStatus::Error;
+        let status = event_to_span(&record, &counters).status;
+        assert_eq!(
+            status.map(|status| status.code),
+            Some(StatusCode::Error as i32)
+        );
+    }
 }

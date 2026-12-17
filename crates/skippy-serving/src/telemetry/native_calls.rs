@@ -21,7 +21,8 @@ struct NativeCallSpans(Telemetry);
 
 impl NativeCallObserver for NativeCallSpans {
     fn begin(&self, _symbol: &'static str) -> u64 {
-        let frame = Frame::child();
+        let frame = native_spans::call_frame();
+        frame.register_tag();
         let tag = frame.tag();
         OPEN_CALLS.with(|open| open.borrow_mut().push(frame));
         tag
@@ -96,6 +97,6 @@ mod tests {
         let span = rx.try_recv().expect("native span captured");
         assert_eq!(span.event, "native.skippy_iteration_batch_sampled");
         let (context, _) = span.span.expect("an exported span");
-        assert_eq!(u64::from_be_bytes(context.span_id), tag);
+        assert_eq!(context.span_id.to_nonzero_u64().get(), tag);
     }
 }

@@ -9,13 +9,15 @@ using namespace clang::ast_matchers;
 namespace clang::tidy::skippy {
 
 void NoRawPointerCheck::registerMatchers(MatchFinder* Finder) {
-    Finder->addMatcher(
-        declaratorDecl(hasType(pointerType()), unless(isExpansionInSystemHeader())).bind("decl"),
-        this);
+    Finder->addMatcher(declaratorDecl(hasType(pointerType()), unless(isImplicit()),
+                                      unless(isExpansionInSystemHeader()))
+                           .bind("decl"),
+                       this);
     // A raw pointer return type is the same violation at the signature level.
-    Finder->addMatcher(
-        functionDecl(returns(pointerType()), unless(isExpansionInSystemHeader())).bind("decl"),
-        this);
+    Finder->addMatcher(functionDecl(returns(pointerType()), unless(isImplicit()),
+                                    unless(isExpansionInSystemHeader()))
+                           .bind("decl"),
+                       this);
 }
 
 void NoRawPointerCheck::check(const MatchFinder::MatchResult& Result) {
@@ -34,7 +36,8 @@ void NoRawPointerCheck::check(const MatchFinder::MatchResult& Result) {
     if (Names_.match(Spelling)) return;
     const SourceManager& SM = *Result.SourceManager;
     const PresumedLoc Presumed = SM.getPresumedLoc(SM.getExpansionLoc(Decl->getLocation()));
-    if (Presumed.isValid() && Files_.match(Presumed.getFilename())) return;
+    if (!Presumed.isValid()) return;
+    if (Files_.match(Presumed.getFilename())) return;
 
     diag(Decl->getLocation(),
          "raw pointer '%0' outside an owning cell: use a span/string_view/reference (a view), "

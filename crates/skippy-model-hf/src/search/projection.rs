@@ -33,7 +33,7 @@ pub fn search_catalog_json_payload(
         .collect();
     json!({
         "query": query,
-        "filter": search_filter_name(filter),
+        "filter": filter.hub_filter(),
         "sort": search_sort_name(sort),
         "source": "catalog",
         "machine": local_capacity_json(fit_budget_bytes),
@@ -51,10 +51,12 @@ pub fn search_huggingface_json_payload(
     let payload_results: Vec<Value> = results
         .iter()
         .map(|result| {
+            let mut capabilities = capabilities_json(result.capabilities);
+            capabilities["text"] = (filter == SearchArtifactFilter::Gguf).into();
             json!({
                 "repo_id": result.repo_id,
                 "repo_url": huggingface_repo_url(&result.repo_id),
-                "type": "gguf",
+                "type": filter.hub_filter(),
                 "variant_count": result.variant_count,
                 "size": result.size_label,
                 "downloads": result.downloads,
@@ -64,7 +66,7 @@ pub fn search_huggingface_json_payload(
                     .as_deref()
                     .and_then(|size| fit_code_for_size_label(size, fit_budget_bytes)),
                 "ref": result.exact_ref,
-                "capabilities": capabilities_json(result.capabilities),
+                "capabilities": capabilities,
                 "catalog": result.catalog.as_ref().map(|model| {
                     json!({
                         "name": model.name,
@@ -77,18 +79,12 @@ pub fn search_huggingface_json_payload(
         .collect();
     json!({
         "query": query,
-        "filter": search_filter_name(filter),
+        "filter": filter.hub_filter(),
         "sort": search_sort_name(sort),
         "source": "huggingface",
         "machine": local_capacity_json(fit_budget_bytes),
         "results": payload_results,
     })
-}
-
-fn search_filter_name(filter: SearchArtifactFilter) -> &'static str {
-    match filter {
-        SearchArtifactFilter::Gguf => "gguf",
-    }
 }
 
 fn search_sort_name(sort: SearchSort) -> &'static str {

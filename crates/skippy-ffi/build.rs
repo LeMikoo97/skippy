@@ -13,18 +13,23 @@ fn main() {
 // `src/bindings/`. Modes come from `SKIPPY_FFI_BINDGEN`:
 //
 // - unset: emit rerun inputs only; compile the committed bindings as-is.
-// - `regen`: regenerate the committed bindings in place (write-if-changed).
-// - `check`: regenerate to memory and fail the build on any diff against the
-//   committed files. CI uses this to prove bindings match the pinned
-//   headers. With `SKIPPY_FFI_BINDGEN_SELFTEST=1`, also runs a mutation
-//   probe proving that changing a consumed native struct's layout changes
-//   the generated bindings (the pre-runtime regression gate).
+// - `regen`: regenerate the committed bindings in place when the canonical ABI
+//   differs (write-if-changed), preserving generated doc comments.
+// - `check`: regenerate to memory and fail the build on any canonical ABI AST
+//   diff (ignoring `#[doc]` attributes and formatting) against the committed
+//   files. CI uses this to prove bindings match the pinned headers across
+//   libclang/rustfmt versions. With `SKIPPY_FFI_BINDGEN_SELFTEST=1`, also runs
+//   a mutation probe proving that narrowing a consumed native struct's field
+//   changes the canonical ABI while doc/whitespace edits do not.
 // ---------------------------------------------------------------------------
 
 fn bindings_main() {
     println!("cargo:rerun-if-env-changed=SKIPPY_FFI_BINDGEN");
     println!("cargo:rerun-if-env-changed=SKIPPY_FFI_BINDGEN_SELFTEST");
     println!("cargo:rerun-if-env-changed=LLAMA_WORKDIR");
+    println!("cargo:rerun-if-env-changed=LIBCLANG_PATH");
+    println!("cargo:rerun-if-env-changed=CLANG_PATH");
+    println!("cargo:rerun-if-env-changed=LLVM_CONFIG_PATH");
 
     let manifest_dir = std::path::PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"),
@@ -142,9 +147,18 @@ fn bindings_main() {
         "check" => {
             let mut stale = Vec::new();
             for (path, content) in &committed {
-                let current = std::fs::read_to_string(path).unwrap_or_default();
-                if current != *content {
-                    stale.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let generated_abi =
+                    generator::canonical_abi(content, &format!("generated {file_name}"))
+                        .unwrap_or_else(|error| panic!("{error}"));
+                let matches = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|current| {
+                        generator::canonical_abi(&current, &format!("committed {file_name}")).ok()
+                    })
+                    .is_some_and(|current_abi| current_abi == generated_abi);
+                if !matches {
+                    stale.push(file_name);
                 }
             }
             if !stale.is_empty() {
@@ -251,6 +265,28 @@ fn bindings_mutation_probe(
     committed: &[(std::path::PathBuf, String)],
 ) {
     let committed_skippy = &committed[0].1;
+    let committed_skippy_abi = generator::canonical_abi(committed_skippy, "committed skippy.rs")
+        .unwrap_or_else(|error| panic!("mutation probe cannot canonicalise skippy.rs: {error}"));
+
+    // Prove doc-comment and whitespace insensitivity (e.g. LLVM 22 vs 23 macro
+    // doc comments and host rustfmt differences do not trip check mode).
+    let doc_anchor = "pub const SKIPPY_ABI_VERSION_MAJOR:";
+    assert!(
+        committed_skippy.contains(doc_anchor),
+        "mutation probe lost its doc-insensitivity anchor `{doc_anchor}`"
+    );
+    let doc_mutated = committed_skippy.replacen(
+        doc_anchor,
+        "#[doc = \"synthetic clang-23 macro doc\"]\n\n\n    pub const SKIPPY_ABI_VERSION_MAJOR:",
+        1,
+    );
+    let doc_mutated_abi = generator::canonical_abi(&doc_mutated, "doc-mutated skippy.rs")
+        .unwrap_or_else(|error| panic!("mutation probe cannot canonicalise doc mutation: {error}"));
+    assert_eq!(
+        doc_mutated_abi, committed_skippy_abi,
+        "mutation probe: doc-comment or whitespace change altered canonical ABI"
+    );
+
     let overlay =
         std::env::temp_dir().join(format!("skippy-ffi-bindgen-probe-{}", std::process::id()));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -292,20 +328,26 @@ fn bindings_mutation_probe(
         let probe = generator::BindingGenerator::new(&overlay)
             .generate()
             .unwrap_or_else(|error| panic!("mutation probe generation failed: {error}"));
+        let probe_abi = generator::canonical_abi(&probe.skippy, "mutated skippy.rs")
+            .unwrap_or_else(|error| panic!("mutation probe canonicalisation failed: {error}"));
         assert_ne!(
-            probe.skippy, *committed_skippy,
+            probe_abi, committed_skippy_abi,
             "mutation probe: narrowing a consumed native struct field did not \
-             change the generated bindings; check mode is no longer sensitive \
+             change the canonical ABI; check mode is no longer sensitive \
              to layout drift"
         );
 
         // Prove the probe setup is sound: the untouched checkout regenerates
-        // the committed bindings byte-for-byte.
+        // the same canonical ABI as the committed bindings.
         let restored = generator::BindingGenerator::new(llama_root)
             .generate()
             .unwrap_or_else(|error| panic!("mutation probe restore check failed: {error}"));
+        let restored_abi = generator::canonical_abi(&restored.skippy, "restored skippy.rs")
+            .unwrap_or_else(|error| {
+                panic!("mutation probe restore canonicalisation failed: {error}")
+            });
         assert_eq!(
-            restored.skippy, *committed_skippy,
+            restored_abi, committed_skippy_abi,
             "the llama.cpp checkout does not regenerate the committed bindings; \
              run check mode without the selftest to see the real diff first"
         );

@@ -19,8 +19,8 @@ std::expected<StageChain, StagedFailure> StageChain::open(const std::string& pat
     // temporary backend that produced them.
 
     StageChain chain;
-    chain.stages_.reserve(lease->configs.size());
-    for (const StageLoadConfig& config : lease->configs) {
+    chain.stages_.reserve(lease->configs().size());
+    for (const StageLoadConfig& config : lease->configs()) {
         auto model = StagedModel::open(path, own(config));
         if (!model) return std::unexpected(model.error());
         auto session = model->create_session();

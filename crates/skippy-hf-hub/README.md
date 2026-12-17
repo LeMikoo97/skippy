@@ -1,30 +1,16 @@
 # Skippy HF Hub client
 
-This is the Skippy-owned generic HF client, imported from the Apache-2.0
-Hugging Face `hf-hub` lineage through the Mesh-LLM fork at
-`c47b78835eeb98b7339718f8701adf80b8685446` (`hf-hub/`, published as
-`mesh-llm-hf-hub` 1.0.2). The original license is included as `LICENSE`.
-`SOURCE_PROVENANCE.json` records original and imported source hashes and local
-changes. The import uses workspace versioning; the upstream source version
-remains 1.0.2 in that provenance record.
+Skippy maintains this Apache-2.0 client for model and package acquisition.
+The current import comes from the Mesh-LLM fork at
+[`d6411b8`](https://github.com/Mesh-LLM/hf-hub/commit/d6411b8c05284f617b96d00af91eef39a996cc8d),
+which includes Hugging Face upstream main at `68a489d`. The original license
+is included as `LICENSE`. `SOURCE_PROVENANCE.json` records the exact source
+revision, source and import hashes, and local changes.
 
-Production changes beyond rustfmt are limited to boxing four inner download
-futures before awaiting them, removing an uncalled private HEAD helper, and
-treating empty or blank endpoint, home and cache variables as unset.
-The public finishers remain async methods; their future representation and
-allocation change. This restores the retained future-size tests, which also
-failed against the unchanged pinned source on this toolchain. The relative
-location predicate remains test-only with its classification test.
-
-Token-precedence tests use
-child-process environments instead of mutating the parent test environment;
-all eight original precedence cases remain covered. The `hf_hub` library name
-keeps consumer import paths and upstream examples intact; the actual Cargo
-package identity and path dependency are `skippy-hf-hub`.
-
-This source import does not establish standalone model acquisition acceptance.
-Real download, cache reuse/removal, blocking/async and failure-path validation
-remain part of the Skippy extraction acceptance gate.
+Skippy retains Hugging Face environment defaults, resumable HTTP and Xet
+downloads, cache path admission and locking, and the request configuration
+used by its model acquisition code. The Rust import remains `hf_hub` and the
+workspace and crates.io package remain `skippy-hf-hub`.
 
 ## Original client documentation
 

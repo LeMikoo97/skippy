@@ -2,7 +2,8 @@
 
 The input contains one measurement per run, configuration, workload, and metric.
 A reference value comes from the pinned Hugging Face snapshot. Qualification
-supplies the verdict after applying the configured tolerance.
+supplies the verdict after applying the configured tolerance or, for nightly
+runs, the series' noise band.
 """
 
 from html import escape
@@ -10,7 +11,7 @@ from math import isfinite
 import re
 
 from .inference_charts import METRICS as CHART_METRICS, dataset_charts, health_charts, image_path
-from .inference_baselines import TOLERANCE, DIRECTION
+from .inference_baselines import DIRECTION
 from .inference_health import health_view, ordered_runs, utc
 from .inference_labels import configuration_label, workload_label
 
@@ -20,6 +21,8 @@ METRICS = {
     "prefill_tok_s": ("Prefill throughput", "tok/s"),
     "decode_tok_s": ("Decode throughput", "tok/s"),
     "output_tok_s": ("Output throughput", "tok/s"),
+    "ttft_ms_p50": ("Time to first token (p50)", "ms"),
+    "itl_ms_p50": ("Time between tokens (p50)", "ms"),
     "ttft_p95_ms": ("Time to first token (p95)", "ms"),
     "itl_p95_ms": ("Time between tokens (p95)", "ms"),
     "requests": ("Requests", ""),
@@ -37,6 +40,8 @@ VERDICTS = {
     "regressed": "Regression",
     "improved": "Improvement",
     "inconclusive": "Inconclusive",
+    "noise": "Within noise",
+    "unconfirmed": "Unconfirmed regression",
 }
 SHA = re.compile(r"[0-9a-f]{40}")
 HTTPS = re.compile(r"https://[a-zA-Z0-9.-]+[/a-zA-Z0-9_.~%?&=#:+-]*")
@@ -93,6 +98,16 @@ def delta(metric, current, reference):
     return f"{(difference / reference) * 100:+.2f}%"
 
 
+def noise_band(row):
+    band = row.get("noise_band")
+    if band is None:
+        return UNAVAILABLE
+    changes = f'{band["changes"]} change' + ("" if band["changes"] == 1 else "s")
+    if band["band"] is None:
+        return f"Too little history ({changes})"
+    return f'±{number(band["band"]) * 100:.2f}% from {changes}'
+
+
 def comparison(row):
     metric, measured = row["metric"], row["measured"]
     reference = row.get("reference")
@@ -129,7 +144,88 @@ def comparison(row):
 
 
 
-HEALTH_LABELS = {None: "New series", "passed": "Within tolerance", "improved": "Improved", "regressed": "Regressed"}
+HEALTH_LABELS = {None: "New series", "passed": "Within tolerance", "improved": "Improved", "regressed": "Regressed",
+                 "inconclusive": "Inconclusive", "noise": "Within noise",
+                 "unconfirmed": "Unconfirmed regression"}
+
+
+def run_label(run):
+    return link(plain(run["id"]), run.get("url"))
+
+
+def outcome_table(run):
+    with_workload = any(config.get("workload") for config in run["configurations"])
+    headers = ["Configuration"]
+    if with_workload:
+        headers.append("Workload")
+    results = []
+    for config in run["configurations"]:
+        labels = [plain(configuration_label(config["id"]))]
+        if with_workload:
+            labels.append(plain(workload_label(config["workload"])))
+        results.append([
+            *labels, OUTCOMES[config["outcome"]],
+            link("Lab record", config.get("url")) if config.get("url") else UNAVAILABLE,
+        ])
+    return table([*headers, "Qualification", "Evidence"], results)
+
+
+def controlled_sections(run, heading):
+    sections = [
+        f'**{OUTCOMES[run["outcome"]]}** · {plain(run["profile"])} profile · '
+        f'{sha(run["source_sha"])} · {utc(run["started_at"]):%Y-%m-%d %H:%M UTC} · Run {run_label(run)}',
+    ]
+    if run.get("baseline_revision"):
+        revision = run["baseline_revision"]
+        sections.extend([
+            "", "Published baseline snapshot " + link(
+                sha(revision), f"{HF_DATASET}/blob/{revision}/baselines.json",
+            ),
+        ])
+    if run.get("note"):
+        sections.extend(["", plain(run["note"])])
+    if not run["configurations"]:
+        if run["outcome"] != "skipped" and not run.get("note"):
+            sections.extend(["", "Configuration evidence unavailable."])
+        return sections
+
+    sections.extend(["", f"{heading} Lab outcomes", "", *outcome_table(run)])
+    workloads = {}
+    updates = []
+    seen = set()
+    bands = any("noise_band" in row for config in run["configurations"] for row in config["metrics"])
+    for config in run["configurations"]:
+        for row in config["metrics"]:
+            workload, config_id, metric = row["workload"], config["id"], row["metric"]
+            key = (workload, config_id, metric)
+            if key in seen:
+                raise ValueError(f"duplicate qualification measurement: {key!r}")
+            seen.add(key)
+            display_config = plain(configuration_label(config_id))
+            cells = comparison(row)
+            if bands:
+                cells.insert(-1, noise_band(row))
+            workloads.setdefault(workload, []).append([display_config, *cells])
+            if row.get("baseline_update"):
+                if run.get("published") is not True or config["outcome"] != "passed":
+                    raise ValueError("baseline updates require a published run and passing configuration")
+                action = {"seeded": "Seeded", "promoted": "Promoted"}[row["baseline_update"]]
+                updates.append([
+                    display_config, plain(workload_label(workload)), METRICS[metric][0], action,
+                    measurement(metric, row["measured"]),
+                ])
+    for workload, rows in workloads.items():
+        sections.extend([
+            "", f"{heading} {plain(workload_label(workload))}", "",
+            *table(["Configuration", "Metric", "This run", "Saved baseline", "Baseline commit",
+                    "Change vs saved", *(["Noise band"] if bands else []), "Comparison"], rows),
+        ])
+    if updates:
+        sections.extend([
+            "", f"{heading} Baseline updates", "",
+            *table(["Configuration", "Workload", "Metric", "Action", "New baseline"], updates),
+        ])
+    return sections
 
 
 def health_measurement(metric, value):
@@ -183,6 +279,8 @@ def latest_tables(view):
                 annotation = HEALTH_LABELS[verdict]
                 if row["change_pct"] is not None:
                     annotation = f'{row["change_pct"]:+.2f}% · {annotation}'
+                if row.get("noise_band") is not None:
+                    annotation += f" · {noise_band(row)}"
                 cells.append(f"{value} ({annotation})")
             rows.append(cells)
         lines.extend(["### " + heading, "", *table(headers, rows), ""])
@@ -191,7 +289,7 @@ def latest_tables(view):
 
 def health_sections(view, charts, image_base_url=None, chart_format="png"):
     run, counts = view["run"], view["counts"]
-    tolerance = f"{TOLERANCE * 100:.0f}%"
+    tolerance = f'{view["tolerance"] * 100:.0f}%'
     lines = [
         f'**{counts.get("regressed", 0)} regressions · {counts.get("improved", 0)} improvements · '
         f'{counts.get("passed", 0)} within tolerance · {counts.get("new", 0)} first measurements**', "",
@@ -293,6 +391,8 @@ def dataset_card(report, charts=None):
         lines.extend(["**Preview.** Values, dates and commit IDs on this card are illustrative.", ""])
     if view is None:
         lines.append("Awaiting the first nightly publication.")
+    elif view["run"]["profile"] == "nightly-performance":
+        lines.extend(controlled_sections(view["run"], "###"))
     else:
         lines.extend(health_sections(view, health_charts(view) if charts is None else charts))
     return "\n".join([*lines, ""])

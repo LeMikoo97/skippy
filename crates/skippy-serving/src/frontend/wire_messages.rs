@@ -1,10 +1,23 @@
 use skippy_inference_api::InferenceError;
+use skippy_inference_api::InferenceRequestClass;
 use skippy_inference_api::InferenceResult;
 use skippy_protocol::binary::LLAMA_TOKEN_NULL;
 use skippy_protocol::binary::StageSamplingConfig as WireSamplingConfig;
 use skippy_protocol::binary::StageStateHeader;
 use skippy_protocol::binary::StageWireMessage;
 use skippy_protocol::binary::WireMessageKind;
+
+fn current_wire_trace_context() -> Option<skippy_protocol::binary::StageTraceContext> {
+    #[cfg(feature = "trace")]
+    {
+        crate::telemetry::trace_context::current_frame()
+            .map(|frame| skippy_protocol::binary::StageTraceContext::from(frame.context()))
+    }
+    #[cfg(not(feature = "trace"))]
+    {
+        None
+    }
+}
 
 pub(super) struct DecodeMessageArgs {
     pub(super) request_id: u64,
@@ -16,6 +29,8 @@ pub(super) struct DecodeMessageArgs {
     pub(super) sampling: Option<WireSamplingConfig>,
     /// Native MTP drafts the final stage should propose; zero asks for none.
     pub(super) native_mtp_draft_tokens: usize,
+    /// The tier and cache partition of the request this decode serves.
+    pub(super) request_class: InferenceRequestClass,
 }
 
 pub(super) fn embedded_decode_message(
@@ -29,6 +44,7 @@ pub(super) fn embedded_decode_message(
         sampling: args.sampling,
         sideband_capacity: 1,
         native_mtp_draft_tokens: args.native_mtp_draft_tokens,
+        request_class: args.request_class,
     })?;
     message.update_at_pos(
         args.decode_step,
@@ -47,6 +63,9 @@ pub(super) struct ReusableDecodeMessageArgs {
     pub(super) sampling: Option<WireSamplingConfig>,
     pub(super) sideband_capacity: usize,
     pub(super) native_mtp_draft_tokens: usize,
+    /// Stamped on every decode, since a downstream stage records the prompt
+    /// on the first one.
+    pub(super) request_class: InferenceRequestClass,
 }
 
 pub(super) struct ReusableDecodeMessage {
@@ -63,6 +82,7 @@ impl ReusableDecodeMessage {
         state.prompt_token_count = i32::try_from(args.prompt_token_count)
             .map_err(|_| InferenceError::backend("prompt token count exceeds i32"))?;
         state.source_stage_index = -1;
+        crate::stage_request_class::stamp_request_class(&mut state, args.request_class);
         Ok(Self {
             message: StageWireMessage {
                 kind: WireMessageKind::DecodeEmbd,
@@ -79,6 +99,7 @@ impl ReusableDecodeMessage {
                 activation: Vec::new(),
                 readout_tokens: Vec::new(),
                 raw_bytes: Vec::new(),
+                trace_context: current_wire_trace_context(),
             },
             base_pos_start: args.base_pos_start,
         })
@@ -119,6 +140,7 @@ impl ReusableDecodeMessage {
         self.message.state.current_token = current;
         self.message.tokens.clear();
         self.message.tokens.extend_from_slice(tokens);
+        self.message.trace_context = current_wire_trace_context();
         Ok(&self.message)
     }
 
@@ -143,6 +165,7 @@ pub(super) struct VerifyWindowMessageArgs<'a> {
     pub(super) tokens: &'a [i32],
     pub(super) sampling: Option<WireSamplingConfig>,
     pub(super) native_mtp_draft_tokens: usize,
+    pub(super) request_class: InferenceRequestClass,
 }
 
 /// Construct a verification-window request with coordinator-owned identity.
@@ -166,6 +189,7 @@ pub(super) fn embedded_verify_window_message(
         .map_err(|_| InferenceError::backend("decode step exceeds i32"))?;
     state.current_token = args.tokens[0];
     state.source_stage_index = -1;
+    crate::stage_request_class::stamp_request_class(&mut state, args.request_class);
     Ok(StageWireMessage {
         kind: WireMessageKind::VerifyWindow,
         pos_start: i32::try_from(args.pos_start)
@@ -182,7 +206,20 @@ pub(super) fn embedded_verify_window_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: current_wire_trace_context(),
     })
+}
+
+/// Ends a request's stage session. It carries the request's class because a
+/// downstream stage records the prompt it accumulated when the session stops.
+pub(super) fn stop_message(
+    request_id: u64,
+    session_id: u64,
+    request_class: InferenceRequestClass,
+) -> StageWireMessage {
+    let mut message = StageWireMessage::stop_with_identity(request_id, session_id);
+    crate::stage_request_class::stamp_request_class(&mut message.state, request_class);
+    message
 }
 
 /// Invalidates verify windows `min_window_id..=max_window_id` for a request
@@ -215,6 +252,7 @@ pub(super) fn discard_stale_windows_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     })
 }
 
@@ -242,6 +280,7 @@ pub(super) fn retire_verify_window_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     })
 }
 
@@ -270,6 +309,7 @@ pub(super) struct OpenAiPrefillChunk<'a> {
     pub(super) tokens: &'a [i32],
     pub(super) request_id: u64,
     pub(super) session_id: u64,
+    pub(super) request_class: InferenceRequestClass,
 }
 
 /// Construct a prefill request with its prompt, activation and sampling metadata.
@@ -286,6 +326,7 @@ pub(super) fn embedded_prefill_message(
         .last()
         .ok_or_else(|| InferenceError::backend("prefill chunk is empty"))?;
     state.source_stage_index = -1;
+    crate::stage_request_class::stamp_request_class(&mut state, chunk.request_class);
     Ok(StageWireMessage {
         kind: WireMessageKind::PrefillEmbd,
         pos_start: i32::try_from(chunk.pos_start)
@@ -302,6 +343,7 @@ pub(super) fn embedded_prefill_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: current_wire_trace_context(),
     })
 }
 
@@ -311,12 +353,14 @@ pub(super) fn embedded_prefix_cache_message(
     tokens: &[i32],
     request_id: u64,
     session_id: u64,
+    request_class: InferenceRequestClass,
 ) -> InferenceResult<StageWireMessage> {
     let mut state = StageStateHeader::new(kind);
     state.prompt_token_count = i32::try_from(tokens.len())
         .map_err(|_| InferenceError::backend("prefix token count exceeds i32"))?;
     state.current_token = tokens.last().copied().unwrap_or(LLAMA_TOKEN_NULL);
     state.source_stage_index = -1;
+    crate::stage_request_class::stamp_request_class(&mut state, request_class);
     Ok(StageWireMessage {
         kind,
         pos_start: 0,
@@ -332,6 +376,7 @@ pub(super) fn embedded_prefix_cache_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     })
 }
 
@@ -346,6 +391,7 @@ pub(super) struct RestorePrefillDecodeMessageArgs<'a> {
     pub(super) sampling: Option<WireSamplingConfig>,
     pub(super) chat_sampling_metadata: Option<&'a str>,
     pub(super) native_mtp_draft_tokens: usize,
+    pub(super) request_class: InferenceRequestClass,
 }
 
 /// Construct a fused restore/prefill/decode request preserving generation metadata.
@@ -364,6 +410,7 @@ pub(super) fn embedded_restore_prefill_decode_message(
     let mut tokens = Vec::with_capacity(args.prefix_tokens.len().saturating_add(1));
     tokens.extend_from_slice(args.prefix_tokens);
     tokens.push(args.current);
+    crate::stage_request_class::stamp_request_class(&mut state, args.request_class);
     Ok(StageWireMessage {
         kind: WireMessageKind::TryRestorePrefillDecode,
         pos_start: i32::try_from(args.pos_start)
@@ -379,6 +426,7 @@ pub(super) fn embedded_restore_prefill_decode_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: current_wire_trace_context(),
     })
 }
 
@@ -400,6 +448,7 @@ pub(super) struct MultimodalPrefillArgs {
     pub(super) positions: Vec<i32>,
     pub(super) sampling: Option<WireSamplingConfig>,
     pub(super) final_chunk: bool,
+    pub(super) request_class: InferenceRequestClass,
 }
 
 /// Construct a prefill request carrying multimodal positions and activation data.
@@ -417,6 +466,7 @@ pub(super) fn multimodal_prefill_message(
         .map_err(|_| InferenceError::backend("multimodal prefill token count exceeds i32"))?;
     state.current_token = LLAMA_TOKEN_NULL;
     state.source_stage_index = -1;
+    crate::stage_request_class::stamp_request_class(&mut state, args.request_class);
     Ok(StageWireMessage {
         kind,
         pos_start: i32::try_from(args.pos_start)
@@ -433,5 +483,115 @@ pub(super) fn multimodal_prefill_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: current_wire_trace_context(),
     })
+}
+
+#[cfg(all(test, feature = "trace"))]
+mod tests {
+    use super::*;
+    use crate::telemetry::trace_context::{Frame, SpanContext};
+
+    fn sample_context() -> SpanContext {
+        SpanContext::from_traceparent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            None,
+        )
+        .expect("valid traceparent")
+    }
+
+    #[test]
+    fn compute_wire_messages_stamp_active_trace_context_only_when_entered() {
+        assert!(current_wire_trace_context().is_none());
+
+        let unentered = embedded_prefill_message(OpenAiPrefillChunk {
+            seq_id: 0,
+            pos_start: 0,
+            prefill_token_count: 1,
+            tokens: &[1],
+            request_id: 1,
+            session_id: 2,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("prefill");
+        assert!(unentered.trace_context.is_none());
+
+        let frame = Frame::from_remote_parent(sample_context());
+        let expected = skippy_protocol::binary::StageTraceContext::from(frame.context());
+        let _entered = frame.enter();
+
+        let mut reusable = ReusableDecodeMessage::new(ReusableDecodeMessageArgs {
+            request_id: 1,
+            session_id: 2,
+            prompt_token_count: 4,
+            base_pos_start: 4,
+            sampling: None,
+            sideband_capacity: 1,
+            native_mtp_draft_tokens: 0,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("reusable");
+        assert_eq!(reusable.message.trace_context, Some(expected));
+
+        let updated = reusable.update(0, 9).expect("update");
+        assert_eq!(updated.trace_context, Some(expected));
+
+        let prefill = embedded_prefill_message(OpenAiPrefillChunk {
+            seq_id: 0,
+            pos_start: 0,
+            prefill_token_count: 1,
+            tokens: &[1],
+            request_id: 1,
+            session_id: 2,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("prefill");
+        assert_eq!(prefill.trace_context, Some(expected));
+
+        let verify = embedded_verify_window_message(VerifyWindowMessageArgs {
+            window_id: 1,
+            request_id: 1,
+            session_id: 2,
+            prompt_token_count: 4,
+            pos_start: 4,
+            decode_step: 0,
+            tokens: &[5],
+            sampling: None,
+            native_mtp_draft_tokens: 0,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("verify");
+        assert_eq!(verify.trace_context, Some(expected));
+
+        let restore = embedded_restore_prefill_decode_message(RestorePrefillDecodeMessageArgs {
+            request_id: 1,
+            session_id: 2,
+            prompt_token_count: 4,
+            pos_start: 4,
+            decode_step: 0,
+            prefix_tokens: &[1, 2],
+            current: 3,
+            sampling: None,
+            chat_sampling_metadata: None,
+            native_mtp_draft_tokens: 0,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("restore");
+        assert_eq!(restore.trace_context, Some(expected));
+
+        let multimodal = multimodal_prefill_message(MultimodalPrefillArgs {
+            request_id: 1,
+            session_id: 2,
+            prompt_token_count: 2,
+            pos_start: 0,
+            token_count: 1,
+            tokens: vec![1],
+            positions: vec![0],
+            sampling: None,
+            final_chunk: true,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("multimodal");
+        assert_eq!(multimodal.trace_context, Some(expected));
+    }
 }

@@ -9,7 +9,7 @@ use skippy_api::serving::{
     residency::{CapacityBudget, Loader, LocalResidency, ResidencyPolicy, Startup},
 };
 use skippy_api::speculative::PreparedDraft;
-use skippy_inference_api::{ModelObject, model_dispatch::BackendLease};
+use skippy_inference_api::ModelObject;
 
 use crate::cli::{ServeCommandArgs, ServeOpenAiArgs};
 
@@ -94,13 +94,9 @@ pub async fn serve(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .load_request(crate::serve::model_open_events())?;
         let started = Instant::now();
-        let result = match &draft {
-            Some(draft) => request.load_with_default_draft(draft),
-            None => request.load(),
-        };
+        let result = request.load_served(draft.as_ref());
         crate::serve::record_model_load(&load_id, started.elapsed(), result.is_ok());
-        let loaded = Arc::new(result?);
-        Ok(BackendLease::new(loaded.backend.clone(), loaded))
+        Ok(result?.into_lease())
     });
     let residency = LocalResidency::start(
         ModelObject::try_new(id)?,

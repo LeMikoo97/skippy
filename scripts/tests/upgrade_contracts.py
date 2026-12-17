@@ -58,29 +58,51 @@ class Repair(unittest.TestCase):
             checkout.mkdir()
             self.checkout(checkout)
             # JY names Goose provider files after the selected provider.
-            profile = root / "config/custom_providers/custom_zai.json"
+            profile = root / "config/custom_providers/custom_llama-upgrade.json"
             profile.parent.mkdir(parents=True)
-            flash = {"name": "glm-5.3-flash"}
-            profile.write_text(json.dumps({"name": "custom_zai", "engine": "anthropic", "models": [flash]}))
+            flash = {"name": "z-ai/glm-5.3-flash"}
+            profile.write_text(json.dumps({"name": "custom_llama-upgrade", "engine": "openai", "models": [flash]}))
 
             def agent(*_args, **_kwargs):
                 self.assertEqual(read_json(profile)["models"], [
-                    flash, {"name": "glm-5.3", "request_params": {"output_config": {"effort": "high"}}},
+                    flash, {"name": "z-ai/glm-5.3", "request_params": {"reasoning": {"effort": "high"}}},
                 ])
                 (checkout / "llama_cpp/patches").mkdir()
                 (checkout / "llama_cpp/patches/0001-fix.patch").write_text("repair fixture")
 
             with patch.dict(os.environ, {
-                "GOOSE_PATH_ROOT": str(root), "GOOSE_PROVIDER": "custom_zai",
-                "GOOSE_MODEL": "glm-5.3", "GOOSE_THINKING_EFFORT": "high",
+                "GOOSE_PATH_ROOT": str(root), "GOOSE_PROVIDER": "custom_llama-upgrade",
+                "GOOSE_MODEL": "z-ai/glm-5.3", "GOOSE_THINKING_EFFORT": "high",
                 "SKIPPY_UPGRADE_REPAIR_COMMAND": '["goose","run","--text"]',
             }), patch("lib.upgrade_repair.command", side_effect=agent) as launch:
-                with self.assertRaisesRegex(ValueError, "grant must include glm-5.3"):
+                with self.assertRaisesRegex(ValueError, "profile must include z-ai/glm-5.3"):
                     repair(checkout, root)
                 launch.assert_not_called()
-                profile.write_text(json.dumps({**read_json(profile), "models": [flash, {"name": "glm-5.3"}]}))
+                profile.write_text(json.dumps({**read_json(profile), "models": [flash, {"name": "z-ai/glm-5.3"}]}))
                 repair(checkout, root)
                 launch.assert_called_once()
+
+    def test_dynamic_jy_profile_adds_only_the_selected_model_effort(self):
+        from lib.upgrade_repair import _configure_jy_glm_effort
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "config/custom_providers/custom_llama-upgrade.json"
+            profile.parent.mkdir(parents=True)
+            other = {"name": "other-model", "request_params": {"temperature": 0.5}}
+            original = {"name": "custom_llama-upgrade", "engine": "openai",
+                        "base_url": "https://gateway.invalid/providers/llama-upgrade/v1/chat/completions",
+                        "api_key_env": "JIANYANG_GATEWAY_TOKEN", "dynamic_models": True,
+                        "models": [other]}
+            profile.write_text(json.dumps(original))
+            with patch.dict(os.environ, {
+                "GOOSE_PATH_ROOT": str(root), "GOOSE_PROVIDER": "custom_llama-upgrade",
+                "GOOSE_MODEL": "z-ai/glm-5.3", "GOOSE_THINKING_EFFORT": "high",
+            }):
+                _configure_jy_glm_effort()
+                _configure_jy_glm_effort()
+            self.assertEqual(read_json(profile), {**original, "models": [other, {
+                "name": "z-ai/glm-5.3", "request_params": {"reasoning": {"effort": "high"}},
+            }]})
 
     def test_packaged_recipe_has_source_identity_without_an_architecture_roster(self):
         from lib.native_recipe import write_native_recipe

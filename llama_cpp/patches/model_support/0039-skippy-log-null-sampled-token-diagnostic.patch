@@ -1,0 +1,222 @@
+From e950050db0823b40c3410810818b543858a61dd2 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 9 Dec 2026 22:20:51 +1100
+Subject: [PATCH] skippy: log null sampled token diagnostic
+
+Emit LLAMA_LOG_ERROR with seq_id and request context whenever skippy_store_sampled_token rejects LLAMA_TOKEN_NULL, so native sampling failures are never silent.
+---
+ src/skippy/execution-batch.cpp      |  7 ++++++-
+ src/skippy/execution-single.cpp     | 15 +++++++++-----
+ src/skippy/sampling_internal.h      |  8 +++++++-
+ src/skippy/sampling_vocab.cpp       | 31 ++++++++++++++++++++++++++++-
+ src/skippy/session.cpp              |  3 ++-
+ src/skippy/speculative_decoding.cpp |  9 ++++++---
+ src/skippy/verification.cpp         |  3 ++-
+ 7 files changed, 63 insertions(+), 13 deletions(-)
+
+diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
+index 83c290ee273c9c104a67d9345404f10e485adee8..ef02f3c044b5f225e42ce6a2756836d139ef5894 100644
+--- a/src/skippy/execution-batch.cpp
++++ b/src/skippy/execution-batch.cpp
+@@ -507,7 +507,12 @@ enum skippy_status skippy_iteration_batch_sampled(
+     const std::vector<llama_token> sampled = skippy_sample_requests(samples);
+     const auto exhausted = std::find_if(sampled.begin(), sampled.end(), [](llama_token token) { return token < 0; });
+     if (exhausted != sampled.end()) {
+-        return skippy_store_sampled_token(*exhausted, out_predicted_tokens, out_error);
++        const size_t sample_index = static_cast<size_t>(exhausted - sampled.begin());
++        const auto & failed = samples[sample_index];
++        return skippy_store_sampled_token(
++                *exhausted, out_predicted_tokens, out_error,
++                failed.session, __func__, failed.logits_index,
++                static_cast<int32_t>(sample_request_indexes[sample_index]));
+     }
+     std::copy(sampled.begin(), sampled.end(), out_predicted_tokens);
+     std::copy(sample_request_indexes.begin(), sample_request_indexes.end(), out_sampled_request_indexes);
+diff --git a/src/skippy/execution-single.cpp b/src/skippy/execution-single.cpp
+index 9658800712be5cf26a689ecdd871bae6db0b6345..88ceda2a23fea412dd5119a12ae37396dfd54068 100644
+--- a/src/skippy/execution-single.cpp
++++ b/src/skippy/execution-single.cpp
+@@ -120,7 +120,8 @@ enum skippy_status skippy_decode_step_sampled(
+ 
+     if (out_predicted_token != nullptr) {
+         return skippy_store_sampled_token(
+-                skippy_sample_token(session, sampling), out_predicted_token, out_error);
++                skippy_sample_token(session, sampling), out_predicted_token, out_error,
++                session, __func__);
+     }
+ 
+     return skippy_success(out_error);
+@@ -258,7 +259,8 @@ enum skippy_status skippy_decode_batch_sampled(
+         skippy_record_tokens(session, &token_ids[i], 1);
+         const skippy_sampling_config * request_sampling = sampling != nullptr ? sampling[i] : nullptr;
+         const skippy_status sample_status = skippy_store_sampled_token(
+-                skippy_sample_token_ith(session, request_sampling, i), &out_predicted_tokens[i], out_error);
++                skippy_sample_token_ith(session, request_sampling, i), &out_predicted_tokens[i], out_error,
++                session, __func__, i, i);
+         if (sample_status != SKIPPY_STATUS_OK) {
+             return sample_status;
+         }
+@@ -310,7 +312,8 @@ enum skippy_status skippy_verify_tokens(
+         const int32_t n_tokens = static_cast<int32_t>(token_count);
+         for (int32_t i = 0; i < n_tokens; ++i) {
+             status = skippy_store_sampled_token(
+-                    skippy_greedy_sample_ith(session, i), &output_tokens[i], out_error);
++                    skippy_greedy_sample_ith(session, i), &output_tokens[i], out_error,
++                    session, __func__, i);
+             if (status != SKIPPY_STATUS_OK) {
+                 *out_token_count = 0;
+                 return status;
+@@ -401,7 +404,8 @@ static enum skippy_status skippy_prefill_chunk_frame_impl(
+         *out_predicted_token = -1;
+         if (skippy_runtime_is_terminal_stage(&session->stage_model->config)) {
+             status = skippy_store_sampled_token(
+-                    skippy_sample_token(session, sampling), out_predicted_token, out_error);
++                    skippy_sample_token(session, sampling), out_predicted_token, out_error,
++                    session, __func__);
+             if (status != SKIPPY_STATUS_OK) {
+                 return status;
+             }
+@@ -600,7 +604,8 @@ enum skippy_status skippy_decode_step_frame_sampled(
+         *out_predicted_token = -1;
+         if (skippy_runtime_is_terminal_stage(&session->stage_model->config)) {
+             status = skippy_store_sampled_token(
+-                    skippy_sample_token(session, sampling), out_predicted_token, out_error);
++                    skippy_sample_token(session, sampling), out_predicted_token, out_error,
++                    session, __func__);
+             if (status != SKIPPY_STATUS_OK) {
+                 return status;
+             }
+diff --git a/src/skippy/sampling_internal.h b/src/skippy/sampling_internal.h
+index 9847f95f0aa6ee724ae0f1c0843d94580b36b811..a52b723a6250200eebac20f5a8b12bd5bb4f1803 100644
+--- a/src/skippy/sampling_internal.h
++++ b/src/skippy/sampling_internal.h
+@@ -48,7 +48,13 @@ llama_token skippy_greedy_sample_allowed_logits(
+ llama_token skippy_greedy_sample_ith(skippy_session * session, int32_t index);
+ // Keep exhausted sampling out of public outputs and subsequent decode inputs.
+ enum skippy_status skippy_store_sampled_token(
+-        llama_token token, llama_token * output, skippy_error ** out_error);
++        llama_token token,
++        llama_token * output,
++        skippy_error ** out_error,
++        const skippy_session * session = nullptr,
++        const char * context = nullptr,
++        int32_t logits_index = -1,
++        int32_t request_index = -1);
+ std::vector<llama_logit_bias> skippy_add_vocab_suppress_token_biases(
+         std::vector<llama_logit_bias> biases,
+         const llama_token * suppress_tokens,
+diff --git a/src/skippy/sampling_vocab.cpp b/src/skippy/sampling_vocab.cpp
+index baf83db4466ee03c9d58cb4e966f4643f9584b6e..108fe097bfa7c00793ce329ed9ba5e3eda1e1f54 100644
+--- a/src/skippy/sampling_vocab.cpp
++++ b/src/skippy/sampling_vocab.cpp
+@@ -1,6 +1,8 @@
+ #include "skippy/sampling_internal.h"
+ #include "skippy/errors.h"
++#include "skippy/runtime_types.h"
+ 
++#include "llama-impl.h"
+ #include "llama.h"
+ 
+ #include <algorithm>
+@@ -10,8 +12,35 @@
+ #include <vector>
+ 
+ enum skippy_status skippy_store_sampled_token(
+-        llama_token token, llama_token * output, skippy_error ** out_error) {
++        llama_token token,
++        llama_token * output,
++        skippy_error ** out_error,
++        const skippy_session * session,
++        const char * context,
++        int32_t logits_index,
++        int32_t request_index) {
+     if (token < 0) {
++        const char * caller = context != nullptr ? context : __func__;
++        if (session != nullptr) {
++            LLAMA_LOG_ERROR(
++                    "%s: sampling produced no allowed token (token=%d, seq_id=%d, n_past=%d, logits_index=%d, request_index=%d, backend_sampling=%d, grammar=%d, reset_required=%d)\n",
++                    caller,
++                    token,
++                    session->seq_id,
++                    session->n_past,
++                    logits_index,
++                    request_index,
++                    session->sampling_backend_enabled ? 1 : 0,
++                    session->sampling_has_grammar ? 1 : 0,
++                    session->reset_required ? 1 : 0);
++        } else {
++            LLAMA_LOG_ERROR(
++                    "%s: sampling produced no allowed token (token=%d, logits_index=%d, request_index=%d)\n",
++                    caller,
++                    token,
++                    logits_index,
++                    request_index);
++        }
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "sampling produced no allowed token");
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
+diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
+index a08cd599f3f1bf507c2abf3336ddbeea8d987d8a..98a3d4439ca9392e7c9db17e7c9b20283f129381 100644
+--- a/src/skippy/session.cpp
++++ b/src/skippy/session.cpp
+@@ -299,7 +299,8 @@ enum skippy_status skippy_session_sample_current(
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+     return skippy_store_sampled_token(
+-            skippy_sample_token(session, sampling), out_predicted_token, out_error);
++            skippy_sample_token(session, sampling), out_predicted_token, out_error,
++            session, __func__);
+ }
+ 
+ enum skippy_status skippy_session_configure_chat_sampling(
+diff --git a/src/skippy/speculative_decoding.cpp b/src/skippy/speculative_decoding.cpp
+index 8a53ceb51250d70a1f6d47d3d08314069355fc3f..e05fcb42471fb46b705cbdcffd7b6a7c781e5069 100644
+--- a/src/skippy/speculative_decoding.cpp
++++ b/src/skippy/speculative_decoding.cpp
+@@ -409,7 +409,8 @@ enum skippy_status skippy_mtp_sync_target_inputs(
+             }
+             const skippy_status sample_status = skippy_store_sampled_token(
+                     skippy_greedy_sample_context(llama_get_model(mtp_ctx), mtp_ctx, -1),
+-                    &batch.token[n_decode - 1], out_error);
++                    &batch.token[n_decode - 1], out_error,
++                    session, __func__);
+             if (sample_status != SKIPPY_STATUS_OK) {
+                 skippy_mtp_clear_session_state(session);
+                 std::free(batch.token);
+@@ -609,7 +610,8 @@ enum skippy_status skippy_mtp_propose_next(
+             }
+ 
+             token = skippy_greedy_sample_context(llama_get_model(mtp_ctx), mtp_ctx, -1);
+-            const skippy_status sample_status = skippy_store_sampled_token(token, &token, out_error);
++            const skippy_status sample_status = skippy_store_sampled_token(
++                    token, &token, out_error, session, __func__);
+             if (sample_status != SKIPPY_STATUS_OK) {
+                 skippy_mtp_clear_session_state(session);
+                 return sample_status;
+@@ -679,7 +681,8 @@ enum skippy_status skippy_mtp_propose_next(
+             }
+ 
+             token = skippy_greedy_sample_context(llama_get_model(mtp_ctx), mtp_ctx, -1);
+-            const skippy_status sample_status = skippy_store_sampled_token(token, &token, out_error);
++            const skippy_status sample_status = skippy_store_sampled_token(
++                    token, &token, out_error, session, __func__);
+             if (sample_status != SKIPPY_STATUS_OK) {
+                 skippy_mtp_clear_session_state(session);
+                 std::free(batch.token);
+diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
+index 2e9b20c48db9a617880c692499079ee1652f1a78..bf0d54d52d4d12e1c16e915bdfce129312c28906 100644
+--- a/src/skippy/verification.cpp
++++ b/src/skippy/verification.cpp
+@@ -217,7 +217,8 @@ enum skippy_status skippy_verify_tokens_frame_sampled(
+             skippy_record_tokens(session, &token_ids[i], 1);
+             const int32_t logits_index = static_cast<int32_t>(i);
+             status = skippy_store_sampled_token(
+-                    skippy_sample_token_ith(session, sampling, logits_index), &output_tokens[i], out_error);
++                    skippy_sample_token_ith(session, sampling, logits_index), &output_tokens[i], out_error,
++                    session, __func__, logits_index);
+             if (status != SKIPPY_STATUS_OK) {
+                 *out_token_count = 0;
+                 return status;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -114,12 +114,14 @@ pub(super) fn recurrent_test_backend_with_lanes(
             max_entries: 8,
             max_bytes: 0,
             l2_max_bytes: RECURRENT_TEST_CHECKPOINT_RAM_BYTES,
+            l1_checkpoint_max_bytes: std::num::NonZeroU64::new(RECURRENT_TEST_CHECKPOINT_RAM_BYTES),
             codec: skippy_protocol::StageKvCacheCodec::Native,
             min_tokens: 1,
             shared_prefix_stride_tokens: 1,
             shared_prefix_record_limit: 0,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            persistence: None,
         }),
         native_mtp_enabled: false,
         load_mode: LoadMode::RuntimeSlice,
@@ -191,6 +193,7 @@ pub(super) fn recurrent_test_backend_with_lanes(
         linear_proposal_ingress: None,
         kv: Some(kv),
         iteration_scheduler,
+        decision_calibration: None,
     };
     Ok((backend, speculative))
 }
@@ -277,8 +280,8 @@ fn loaded_runtime_admission_uses_aggregate_pool_across_frontends() -> Result<()>
     let mut runtime = backend.runtime.lock().unwrap();
     let per_lane = runtime.context_tokens_per_lane() as usize;
     assert_eq!(runtime.kv_pool_tokens() as usize, per_lane * 2);
-    let first = GenerationTokenBudget::shared_for_runtime(&mut runtime, per_lane);
-    let second = GenerationTokenBudget::shared_for_runtime(&mut runtime, per_lane);
+    let first = GenerationTokenBudget::shared_for_runtime(&mut runtime, per_lane, 0);
+    let second = GenerationTokenBudget::shared_for_runtime(&mut runtime, per_lane, 0);
     assert!(Arc::ptr_eq(&first, &second));
     let _reservation = first
         .try_reserve(GenerationTokenBudgetRequest::new(per_lane + 1, 0))?

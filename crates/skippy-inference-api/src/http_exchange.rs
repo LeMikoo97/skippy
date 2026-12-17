@@ -78,6 +78,59 @@ pub trait HttpExchangePolicy: Send + Sync + 'static {
     ) -> HttpExchangeAdmission;
 }
 
+/// One Responses WebSocket turn, admitted through the host's policy as the
+/// `POST /v1/responses` it stands for. The upgrade itself carries no turn, so
+/// each turn is checked on its own; otherwise a socket would bypass the
+/// policy that every HTTP turn passes.
+#[derive(Default)]
+pub(crate) struct WebSocketTurnAdmission {
+    pub(crate) observer: Option<Arc<dyn WireBytesObserver>>,
+    pub(crate) denial: Option<InferenceError>,
+    observation_id: Option<String>,
+    exchange_id: Option<String>,
+}
+
+impl WebSocketTurnAdmission {
+    pub(crate) async fn admit(
+        policy: Option<&Arc<dyn HttpExchangePolicy>>,
+        headers: &HeaderMap,
+        body: &[u8],
+        request_id: RequestId,
+    ) -> Self {
+        let Some(policy) = policy else {
+            return Self::default();
+        };
+        if !policy.is_enabled().await {
+            return Self::default();
+        }
+        let admission = policy
+            .received("POST", "/v1/responses", headers, body, request_id)
+            .await;
+        Self {
+            observer: admission.observer,
+            denial: admission.denial,
+            observation_id: admission.observation_id,
+            exchange_id: admission.exchange_id,
+        }
+    }
+
+    /// Run a turn with the host's exchange and observation ids in scope, as
+    /// the HTTP middleware does for a request.
+    pub(crate) async fn scope<F: std::future::Future>(&self, call: F) -> F::Output {
+        let exchange_id = self.exchange_id.clone();
+        let call = async move {
+            match exchange_id {
+                Some(id) => HTTP_EXCHANGE_ID.scope(id, call).await,
+                None => call.await,
+            }
+        };
+        match self.observation_id.clone() {
+            Some(id) => HTTP_EXCHANGE_OBSERVATION.scope(id, call).await,
+            None => call.await,
+        }
+    }
+}
+
 pub(crate) async fn http_exchange_middleware(
     State(state): State<FrontendState>,
     request: Request<Body>,
@@ -89,10 +142,14 @@ pub(crate) async fn http_exchange_middleware(
     if !policy.is_enabled().await {
         return next.run(request).await;
     }
-    if !matches!(
-        request.uri().path(),
-        "/v1/chat/completions" | "/v1/completions" | "/v1/responses"
-    ) {
+    // `GET /v1/responses` is the WebSocket upgrade, which carries no turn;
+    // each of its turns is admitted on its own (`WebSocketTurnAdmission`).
+    if request.method() != axum::http::Method::POST
+        || !matches!(
+            request.uri().path(),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/responses/compact"
+        )
+    {
         return next.run(request).await;
     }
     let request_id = request

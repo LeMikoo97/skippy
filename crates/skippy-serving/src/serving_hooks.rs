@@ -8,6 +8,7 @@ use crate::{
         LinearProposalIngressConfig,
     },
     kv_integration::KvLifecycleObserver,
+    stage_coordinator::StageCoordinator,
     tokenizer::TokenizerCapability,
 };
 
@@ -42,9 +43,21 @@ pub struct ModelServingHooks {
     generation_lifecycle: Option<GenerationLifecycleConfig>,
     linear_proposal_ingress: Option<LinearProposalIngressConfig>,
     kv_lifecycle_observer: Option<Arc<dyn KvLifecycleObserver>>,
+    stage_coordinator: Option<Arc<dyn StageCoordinator>>,
 }
 
 impl ModelServingHooks {
+    /// Require host authorization before dispatching split inference work.
+    #[must_use]
+    pub fn with_stage_coordinator(mut self, coordinator: Arc<dyn StageCoordinator>) -> Self {
+        self.stage_coordinator = Some(coordinator);
+        self
+    }
+
+    pub fn stage_coordinator(&self) -> Option<Arc<dyn StageCoordinator>> {
+        self.stage_coordinator.clone()
+    }
+
     #[must_use]
     pub fn with_generation_receipt(mut self, config: GenerationReceiptConfig) -> Self {
         self.generation_receipt = Some(config);
@@ -100,6 +113,10 @@ impl fmt::Debug for ModelServingHooks {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ModelServingHooks")
+            .field(
+                "stage_coordinator",
+                &self.stage_coordinator.as_ref().map(|_| "configured"),
+            )
             .field(
                 "generation_receipt",
                 &self.generation_receipt.as_ref().map(|_| "configured"),

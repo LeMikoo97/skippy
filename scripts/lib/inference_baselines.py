@@ -6,12 +6,15 @@ import re
 
 from .inference_nightly_metrics import metric_value
 from .inference_comparability import contracts_match
+from . import inference_noise_band as noise
 
 DATASET = "meshllm/skippy-inference-qualification"
 HISTORY_LIMIT = 64
 RUN_PATH = re.compile(r"runs/([1-9][0-9]*)/([1-9][0-9]*)\.parquet")
 TOLERANCE = Decimal("0.01")
+NIGHTLY_TOLERANCE = Decimal("0.05")
 DIRECTION = {
+    "ttft_ms_p50": -1, "itl_ms_p50": -1,
     "prefill_tok_s": 1, "decode_tok_s": 1, "output_tok_s": 1,
     "ttft_p95_ms": -1, "itl_p95_ms": -1,
 }
@@ -53,20 +56,37 @@ def baseline_index(baselines):
     return result
 
 
-def classify(metric, measured, saved):
+FLAT = object()
+
+
+def classify(metric, measured, saved, band=FLAT, *, tolerance=TOLERANCE):
+    """Judge a change against the band; a None band means too little history.
+
+    Without a band the change is judged against the flat tolerance alone.
+    """
     current, baseline = Decimal(str(measured)), Decimal(str(saved))
     signed = DIRECTION[metric] * (current - baseline)
-    budget = baseline * TOLERANCE
-    if signed < -budget:
-        return "regressed"
-    if signed > budget:
-        return "improved"
-    return "passed"
+    if abs(signed) <= baseline * tolerance:
+        return "passed"
+    if band is FLAT:
+        return "improved" if signed > 0 else "regressed"
+    if band is None:
+        return "improved" if signed > 0 else "inconclusive"
+    if abs(signed) <= baseline * Decimal(str(band)):
+        return "noise"
+    return "improved" if signed > 0 else "regressed"
 
 
-def apply_baselines(run, baselines, *, read_only=False):
+def apply_baselines(run, baselines, history=None, *, read_only=False):
+    """Compare with saved baselines; newest-first history enables noise bands."""
     result = deepcopy(run)
     active = baseline_index(deepcopy(baselines))
+    changes = previous = None
+    if history is not None:
+        history = noise.earlier_runs(history, result["id"])
+        changes = noise.nightly_changes(history, DIRECTION)
+        previous = noise.latest_measurements(history, DIRECTION)
+    tolerance = NIGHTLY_TOLERANCE if changes is not None else TOLERANCE
     regression = False
     for config in result["configurations"]:
         if config["outcome"] != "passed" or config.get("benchmark_compatible") is False:
@@ -89,14 +109,23 @@ def apply_baselines(run, baselines, *, read_only=False):
                 row["baseline_update"] = "seeded"
             else:
                 row["reference"] = {"value": saved["value"], "source_sha": saved["source_sha"]}
-                verdict = classify(metric, current, saved["value"])
+                band = tolerance
+                if changes is not None:
+                    row["noise_band"] = noise.noise_band(changes.get(key, []), tolerance)
+                    band = row["noise_band"]["band"]
+                verdict = classify(metric, current, saved["value"], band, tolerance=tolerance)
+                if verdict == "regressed" and previous is not None and noise.CONFIRM:
+                    prior_contract, prior = previous.get(key, (None, None))
+                    if (prior_contract != contract
+                            or classify(metric, prior, saved["value"], band, tolerance=tolerance) != "regressed"):
+                        verdict = "unconfirmed"
                 row["verdict"] = verdict
                 if verdict == "regressed":
                     regression = True
                     continue
-                if read_only:
+                if read_only or verdict in ("inconclusive", "unconfirmed"):
                     continue
-                if verdict == "passed" or saved["source_sha"] == result["source_sha"]:
+                if verdict in ("passed", "noise") or saved["source_sha"] == result["source_sha"]:
                     saved["latest_passing"] = latest
                     continue
                 row["baseline_update"] = "promoted"

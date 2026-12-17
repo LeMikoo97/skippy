@@ -99,7 +99,7 @@ pub(crate) fn prepare_openai_stage(args: &ServeOpenAiArgs) -> Result<StageConfig
                 parallel_override: args.generation_concurrency,
                 cache_type_k: &options.cache_type_k,
                 cache_type_v: &options.cache_type_v,
-            });
+            })?;
             if let Some(id) = &args.gpu_id {
                 let breakdown = plan
                     .breakdown

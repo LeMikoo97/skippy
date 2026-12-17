@@ -267,7 +267,7 @@ pub fn check_head_on_every_row(
     let reader = Reader {
         weights,
         head: &head,
-        profiles: audit::checked_profiles(family, tensor.ggml_type)?,
+        profiles: audit::checked_head_profiles(family, tensor.ggml_type)?,
         scales: &scale_candidates(weights),
     };
     OutputHead::prefetch(weights)?;

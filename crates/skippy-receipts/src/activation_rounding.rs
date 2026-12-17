@@ -7,6 +7,21 @@
 //! partials for a kernel that rounds q ([`crate::attention`]), so the
 //! rounding is the same arithmetic on both sides.
 
+/// How a kernel transforms dequantized weights before multiplying them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeightRounding {
+    /// Exact reference dequantization (`dequantize_row`).
+    Exact,
+    /// Metal `dequantize_*` into `float4x4`: identical to [`Self::Exact`]
+    /// except `Q4_0` and `Q4_1` divide `xb->d` by `16.h` in half precision
+    /// for the upper nibbles.
+    MetalF32,
+    /// Metal `dequantize_*` into `half4x4`: [`Self::MetalF32`] rounded to
+    /// `f16` (used by `kernel_mul_mm`, `kernel_mul_mm_tensor`, and the MoE
+    /// `mul_mm_id` kernels).
+    MetalF16,
+}
+
 /// How a backend rounds the f32 activation before it meets the weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -14,6 +29,22 @@ pub enum Profile {
     F16,
     /// Rounded to bf16, as CPU bf16 dot products and cuBLAS bf16 do.
     Bf16,
+    /// Truncated to TF32 round-toward-zero (`bits & 0xFFFF_E000`), as Apple
+    /// Metal 4's `mpp::tensor_ops::matmul2d` does on an `f32` activation
+    /// tensor against `half` or `bfloat` weights.
+    Tf32Rtz,
+    /// Metal few-row MMA (`kernel_mul_mv_mma_gen`): raw `f32` activation
+    /// with [`WeightRounding::MetalF32`] weights.
+    MetalMmaRaw,
+    /// Metal `kernel_mul_mm` and `kernel_mul_mm_id*`: `f16`-rounded
+    /// activation with [`WeightRounding::MetalF16`] weights.
+    MetalF16,
+    /// Metal `kernel_mul_mm_tensor` on pre-M5 GPUs (`GGML_METAL_TENSOR_ENABLE=1`):
+    /// raw `f32` activation with [`WeightRounding::MetalF16`] weights.
+    MetalF16Raw,
+    /// Metal 4 Tensor API (`kernel_mul_mm_tensor`): [`Self::Tf32Rtz`]
+    /// activation with [`WeightRounding::MetalF16`] weights.
+    MetalTf32Rtz,
     /// CUDA `quantize_q8_1` (MMVQ): d = amax/127, q = round(x/d), d stored as f16.
     Q8DivHalf,
     /// CUDA `quantize_mmq_q8_1` (MMQ): q = round(x·127/amax), d stored as f16
@@ -44,6 +75,11 @@ impl Profile {
             Self::Raw => "raw",
             Self::F16 => "f16",
             Self::Bf16 => "bf16",
+            Self::Tf32Rtz => "tf32_rtz",
+            Self::MetalMmaRaw => "metal_mma_raw",
+            Self::MetalF16 => "metal_f16",
+            Self::MetalF16Raw => "metal_f16_raw",
+            Self::MetalTf32Rtz => "metal_tf32_rtz",
             Self::Q8DivHalf => "q8_32_div_dh",
             Self::Q8MulHalf => "q8_32_mul_dh",
             Self::Q8MulHalfSums => "q8_32_mul_dh_sums",
@@ -65,10 +101,22 @@ impl Profile {
         }
     }
 
+    /// How this profile's kernel transforms dequantized weights before
+    /// multiplying them with the activation.
+    pub(crate) fn weight_rounding(self) -> WeightRounding {
+        match self {
+            Self::MetalMmaRaw => WeightRounding::MetalF32,
+            Self::MetalF16 | Self::MetalF16Raw | Self::MetalTf32Rtz => WeightRounding::MetalF16,
+            _ => WeightRounding::Exact,
+        }
+    }
+
     pub fn apply(self, x: &[f32]) -> Vec<f64> {
         match self {
-            Self::Raw => x.iter().map(|&v| f64::from(v)).collect(),
-            Self::F16 => x
+            Self::Raw | Self::MetalMmaRaw | Self::MetalF16Raw => {
+                x.iter().map(|&v| f64::from(v)).collect()
+            }
+            Self::F16 | Self::MetalF16 => x
                 .iter()
                 .map(|&v| f64::from(half::f16::from_f32(v).to_f32()))
                 .collect(),
@@ -76,6 +124,7 @@ impl Profile {
                 .iter()
                 .map(|&v| f64::from(half::bf16::from_f32(v).to_f32()))
                 .collect(),
+            Self::Tf32Rtz | Self::MetalTf32Rtz => x.iter().map(|&v| tf32_rtz(v)).collect(),
             Self::Q8DivHalf | Self::Q8MulHalf | Self::CpuQ8 => quantize_q8_blocks(self, x),
             // the MMQ kernels with block sums quantize the activation as
             // the ones without
@@ -85,6 +134,11 @@ impl Profile {
             Self::CpuQ8K => quantize_q8_k(x),
         }
     }
+}
+
+/// Truncates `v` to TF32 (1 sign, 8 exponent, 10 mantissa bits) toward zero.
+fn tf32_rtz(v: f32) -> f64 {
+    f64::from(f32::from_bits(v.to_bits() & 0xFFFF_E000))
 }
 
 fn quantize_q8_blocks(profile: Profile, x: &[f32]) -> Vec<f64> {
@@ -222,6 +276,23 @@ mod tests {
                     .zip(&x)
                     .all(|(a, b)| (a - f64::from(*b)).abs() < 5e-3)
             );
+        }
+    }
+
+    #[test]
+    fn tf32_rtz_truncates_lower_thirteen_mantissa_bits_toward_zero() {
+        let cases = [
+            (0x3f80_1fffu32, 0x3f80_0000u32),
+            (0x3f80_2000u32, 0x3f80_2000u32),
+            (0xbf80_1fffu32, 0xbf80_0000u32),
+            (0x47c3_5000u32, 0x47c3_4000u32), // 100000.0 (> f16 max) -> 99968.0
+            (0x3586_37bdu32, 0x3586_2000u32), // 1e-6 (< f16 min normal) keeps f32 exponent
+        ];
+        for (input, expected) in cases {
+            let x = [f32::from_bits(input)];
+            let want = f64::from(f32::from_bits(expected));
+            assert_eq!(Profile::Tf32Rtz.apply(&x), vec![want], "{input:#x}");
+            assert_eq!(Profile::MetalTf32Rtz.apply(&x), vec![want], "{input:#x}");
         }
     }
 }

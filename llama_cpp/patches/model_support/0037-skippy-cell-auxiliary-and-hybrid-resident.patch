@@ -1,0 +1,819 @@
+From 77533b8b3bd4d6ffc394b7f318693320e30277f4 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Fri, 11 Dec 2026 11:16:22 +1100
+Subject: [PATCH] skippy: cell_auxiliary cell tier, attention-cache adapters,
+ hybrid_idx seq_cp_kv, and in-VRAM RESIDENT admission
+
+llm_graph_context::build_cpy_aux stores one ubatch of indexer key rows through cpy_k and registers the write and the read of the whole cache under the new skippy_state_kind::cell_auxiliary; DSA, MSA and hybrid-idx builders (deepseek32, dots3note, glm-dsa, hy-v4, minimax-m3, mistral-large4, qwen4exp) use it, and minimax-m3 and qwen4exp also register their K/V writes and reads. Public stage-plan descriptors map cell_auxiliary to SKIPPY_STAGE_PLAN_STATE_DERIVED_PERSISTENT so the ABI keeps naming only the public kinds.
+
+skippy_memory_attention_caches is exported and returns every attention cell tier a memory owns with nulls removed, hybrid_idx included; resident_prefix.cpp routes its copy, drop, occupancy and boundary checks through it and llama_memory_hybrid_idx::seq_cp_kv copies the attention and indexer caches together and clears the destination's stale layout.
+
+skippy_memory_cache_capabilities admits RESIDENT (without KV_RECURRENT, which a shared indexer page cannot cover) for hybrid_idx with an indexer, DSA and MSA memories; an unknown llama_memory_hybrid_idx subclass still reports FULL_STATE only.
+---
+ src/llama-graph.cpp                      |   7 ++
+ src/llama-graph.h                        |   3 +
+ src/llama-memory-hybrid-idx.cpp          |   9 ++
+ src/llama-memory-hybrid-idx.h            |   5 +
+ src/models/deepseek32.cpp                |   3 +-
+ src/models/dots3note.cpp                 |   3 +-
+ src/models/glm-dsa.cpp                   |   3 +-
+ src/models/hy-v4.cpp                     |   5 +-
+ src/models/minimax-m3.cpp                |  15 ++-
+ src/models/mistral-large4.cpp            |   3 +-
+ src/models/qwen4exp.cpp                  |  18 ++--
+ src/skippy/resident_prefix.cpp           | 129 ++++++++++-------------
+ src/skippy/stage_plan.cpp                |   8 +-
+ src/skippy/state_effects.cpp             |   1 +
+ src/skippy/state_effects.h               |   2 +
+ src/skippy/state_memory.cpp              |  63 ++++++-----
+ src/skippy/state_memory.h                |   3 +
+ src/skippy/tests/graph_contract_checks.h |   3 +
+ tests/test-skippy-kv-page-export.cpp     |  96 +++++++++++++++++
+ 19 files changed, 254 insertions(+), 125 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8d502e9078cabb2679422e41f29ec796c2536c90..e7c5ea2a859849528948529f9352baa7dc1e8fab 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2224,6 +2224,13 @@ void llm_graph_context::state_read_rotation(const std::vector<ggml_tensor *> & r
+     }
+ }
+ 
++void llm_graph_context::build_cpy_aux(const llama_kv_cache_context * mctx, ggml_tensor * cur, ggml_tensor * idxs, int il) const {
++    ggml_tensor * write = mctx->cpy_k(ctx0, cur, idxs, il);
++    ggml_build_forward_expand(gf, write);
++    state_write(skippy_state_kind::cell_auxiliary, write, write, il);
++    state_read(skippy_state_kind::cell_auxiliary, write, il);
++}
++
+ void llm_graph_context::request_inputs(llm_graph_input_attn_no_cache * input) const {
+     request_attn_mask(input->self_attn_mask, "attention.mask");
+     request_attn_mask(input->self_attn_mask_swa, "attention.swa.mask");
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 22d7180957033d8fb1b5887a8ce7c91d2fe7ed9f..51a15d6705bac5839cd3ace93aa7300983f48197 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1406,6 +1406,9 @@ struct llm_graph_context {
+     void request_input(ggml_tensor * tensor, const char * identity) const;
+     void request_attn_mask(const llm_attn_mask & mask, const char * identity) const;
+     void state_read_rotation(const std::vector<ggml_tensor *> & rot) const;
++    // stores one ubatch of rows of a cell-indexed side cache of the attention memory, such as an
++    // indexer key cache, and registers the write and the read of the whole cache
++    void build_cpy_aux(const llama_kv_cache_context * mctx, ggml_tensor * cur, ggml_tensor * idxs, int il) const;
+     void request_inputs(llm_graph_input_attn_no_cache * input) const;
+     void request_inputs(llm_graph_input_attn_kv * input) const;
+     void request_inputs(llm_graph_input_attn_k * input) const;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index a7f6f9d848bb43e04110777ab57ccb44a0449b1a..3f709c20f280da1ac9f1e61fdf658c2b088192f4 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -205,6 +205,15 @@ bool llama_memory_hybrid_idx::seq_rm_kv(llama_seq_id seq_id, llama_pos p0, llama
+     return get_mem_attn()->seq_rm(seq_id, p0, p1);
+ }
+ 
++void llama_memory_hybrid_idx::seq_cp_kv(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
++    get_mem_attn()->seq_cp(seq_id_src, seq_id_dst, p0, p1);
++
++    if (mem_idx) {
++        mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
++        mem_idx_stale_set(seq_id_dst, 0);
++    }
++}
++
+ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
+     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index d32ea0c7b1f32442d214396d7a16bf0eac08d956..28f9285087ae9cbce96a9ee4a7ff3b88685aea39 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -70,6 +70,11 @@ public:
+     // recurrent state from a snapshot of its own. The pool layout regroups from p0.
+     bool seq_rm_kv(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+ 
++    // Copies [p0, p1) between the attention and indexer caches only, for a caller that copies or
++    // checkpoints the recurrent state on its own. Like a whole sequence copy, the destination
++    // rebuilds its pool layout and re-pools into the rows the source shares with it.
++    void seq_cp_kv(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
++
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
+     // state write/load
+diff --git a/src/models/deepseek32.cpp b/src/models/deepseek32.cpp
+index 522dd68e56544f583b7bdbb200fe08bc434d0ebb..8e86a311536d306237223e06875b64276badf11d 100644
+--- a/src/models/deepseek32.cpp
++++ b/src/models/deepseek32.cpp
+@@ -255,8 +255,7 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
+ 
+                 // store indexer keys to KV cache
+                 const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();
+-                const auto & k_idxs_lid = inp_attn_dsa->get_k_idxs_lid();
+-                ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, indexer_k, k_idxs_lid, il));
++                build_cpy_aux(mctx_lid, indexer_k, inp_attn_dsa->get_k_idxs_lid(), il);
+ 
+                 // prepare indexer weights
+                 ggml_tensor * indexer_weights = build_lora_mm(model.layers[il].indexer_proj, cur);
+diff --git a/src/models/dots3note.cpp b/src/models/dots3note.cpp
+index 206557b12205b3c9034204e12b1894ee3a048adc..4c141dc5950fbbac0b00cdca09ad0db3647c67fa 100644
+--- a/src/models/dots3note.cpp
++++ b/src/models/dots3note.cpp
+@@ -240,8 +240,7 @@ llama_model_dots3note::graph::graph(const llm_graph_params & params) :
+ 
+                 // store indexer keys to KV cache
+                 const auto * mctx_lid = inp_attn->get_dsa()->mctx->get_lid();
+-                const auto & k_idxs_lid = inp_attn->get_dsa()->get_k_idxs_lid();
+-                ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, indexer_k, k_idxs_lid, il));
++                build_cpy_aux(mctx_lid, indexer_k, inp_attn->get_dsa()->get_k_idxs_lid(), il);
+ 
+                 ggml_tensor * indexer_weights = build_lora_mm(model.layers[il].indexer_proj, cur);
+                 cb(indexer_weights, "indexer_weights", il);
+diff --git a/src/models/glm-dsa.cpp b/src/models/glm-dsa.cpp
+index 998a8f98f870c2e9806d52c8647b2f355d0e492d..c27a61999b6aef4c6a4ed7b2eaa8ab5b17284e36 100644
+--- a/src/models/glm-dsa.cpp
++++ b/src/models/glm-dsa.cpp
+@@ -354,8 +354,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
+ 
+                 // store indexer keys to KV cache
+                 const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();
+-                const auto & k_idxs_lid = inp_attn_dsa->get_k_idxs_lid();
+-                ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, indexer_k, k_idxs_lid, il));
++                build_cpy_aux(mctx_lid, indexer_k, inp_attn_dsa->get_k_idxs_lid(), il);
+ 
+                 // prepare indexer weights
+                 ggml_tensor * indexer_weights = build_lora_mm(model.layers[il].indexer_proj, cur);
+diff --git a/src/models/hy-v4.cpp b/src/models/hy-v4.cpp
+index 88465f70fef6b6aed710427c275ccc662bfab839..0a47c9f927869e2419de64d44801053dc396ddaa 100644
+--- a/src/models/hy-v4.cpp
++++ b/src/models/hy-v4.cpp
+@@ -376,9 +376,8 @@ ggml_tensor * llama_model_hy_v4::graph::build_indexer_top_k(
+     // the reference applies a Hadamard rotation here, but it only helps its FP8 kernels.
+     // it is orthogonal, so it does not change q.k and we can skip it.
+ 
+-    const auto * mctx_lid   = inp_attn_dsa->mctx->get_lid();
+-    const auto & k_idxs_lid = inp_attn_dsa->get_k_idxs_lid();
+-    ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, ik, k_idxs_lid, il));
++    const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();
++    build_cpy_aux(mctx_lid, ik, inp_attn_dsa->get_k_idxs_lid(), il);
+ 
+     ggml_tensor * iw = build_lora_mm(layer.indexer_proj, cur);
+ 
+diff --git a/src/models/minimax-m3.cpp b/src/models/minimax-m3.cpp
+index 18bdd1cc5fc5db39687a49bad7b70689ba28e41e..b4816589212a051b69e3528a73b7cefbfdf1d1ef 100644
+--- a/src/models/minimax-m3.cpp
++++ b/src/models/minimax-m3.cpp
+@@ -376,9 +376,8 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
+ 
+                 const auto * mctx_msa_l = static_cast<const llama_kv_cache_msa_context *>(mctx);
+                 const auto * mctx_cur = mctx_msa_l->get_base();
+-                const auto * mctx_idx = mctx_msa_l->get_idx();
+-                ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ik, inp_attn->get_k_idxs_idx(), il));
+-                ggml_tensor * ik_kv = mctx_idx->get_k(ctx0, il);
++                build_cpy_aux(mctx_msa_l->get_idx(), ik, inp_attn->get_k_idxs_idx(), il);
++                ggml_tensor * ik_kv = mctx_msa_l->get_idx()->get_k(ctx0, il);
+ 
+                 if (inp_attn->self_k_rot[il]) {
+                     Qcur = llama_mul_mat_hadamard(ctx0, Qcur, inp_attn->self_k_rot[il]);
+@@ -392,10 +391,16 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
+                 ggml_build_forward_expand(gf, Qcur);
+                 ggml_build_forward_expand(gf, Kcur);
+                 ggml_build_forward_expand(gf, Vcur);
+-                ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
+-                ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
++                ggml_tensor * k_write = mctx_cur->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il);
++                ggml_tensor * v_write = mctx_cur->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il);
++                ggml_build_forward_expand(gf, k_write);
++                ggml_build_forward_expand(gf, v_write);
++                state_write(skippy_state_kind::kv_key,   k_write, k_write, il);
++                state_write(skippy_state_kind::kv_value, v_write, v_write, il);
+                 ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+                 ggml_tensor * v = mctx_cur->get_v(ctx0, il);
++                state_read(skippy_state_kind::kv_key,   k, il);
++                state_read(skippy_state_kind::kv_value, v, il);
+                 GGML_ASSERT(!(v->nb[1] > v->nb[2]) && "MSA assumes v_trans=false (FA on)");
+ 
+                 const int64_t D   = k->ne[0];
+diff --git a/src/models/mistral-large4.cpp b/src/models/mistral-large4.cpp
+index 952313804d55ef0422b72986ea57298d4ed053a7..4be2014ed08fe49dcc4f5197213158ade2d411a5 100644
+--- a/src/models/mistral-large4.cpp
++++ b/src/models/mistral-large4.cpp
+@@ -272,8 +272,7 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
+ 
+                 // store indexer keys to KV cache
+                 const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();
+-                const auto & k_idxs_lid = inp_attn_dsa->get_k_idxs_lid();
+-                ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, indexer_k, k_idxs_lid, il));
++                build_cpy_aux(mctx_lid, indexer_k, inp_attn_dsa->get_k_idxs_lid(), il);
+ 
+                 ggml_tensor * indexer_weights = build_lora_mm(layer.indexer_proj, cur);
+                 cb(indexer_weights, "indexer_weights", il);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index a3cd1cb97f4ad80806144c4a19924e752c72e22b..e882f2069103e58ce1692b3a1c0b7776646f5aac 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -825,8 +825,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         ggml_tensor *                           cur,
+         ggml_tensor *                           inp_pos,
+         int                                     il) {
+-    const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+-
+     const int64_t idx_dim = hparams.indexer_head_size;
+     const int64_t n_idx_h = hparams.indexer_n_head;
+     const int64_t kpool   = inp_kpool->kpool;
+@@ -841,7 +839,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+ 
+     ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+     ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
+-    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
++    build_cpy_aux(mctx_hyb->get_idx(), packed, inp_kpool->k_idxs, il);
+ 
+     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
+     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+@@ -866,7 +864,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+ 
+     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+     // the older pools come from the rows earlier ubatches wrote
+-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
++    ggml_tensor * pool_write = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
++    ggml_build_forward_expand(gf, pool_write);
++    state_write(skippy_state_kind::cell_auxiliary, pool_write, pool_write, il);
+     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+     cb(pooled, "indexer_k", il);
+@@ -991,13 +991,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         const auto & k_idxs = inp->get_k_idxs();
+         const auto & v_idxs = inp->get_v_idxs();
+ 
+-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
++        ggml_tensor * k_write = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
++        ggml_tensor * v_write = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
++        ggml_build_forward_expand(gf, k_write);
++        ggml_build_forward_expand(gf, v_write);
++        state_write(skippy_state_kind::kv_key,   k_write, k_write, il);
++        state_write(skippy_state_kind::kv_value, v_write, v_write, il);
+     }
+ 
+     ggml_tensor * q = q_cur;
+     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
++    state_read(skippy_state_kind::kv_key,   k, il);
++    state_read(skippy_state_kind::kv_value, v, il);
+ 
+     // the selection replaces the kq_mask: split it into the streams of the K view
+     const int64_t n_stream = k->ne[3];
+diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
+index 2cbda5c66862abfbd1d7b8e9fcd131481928de9d..932dfc0b57adeb37e5e32434d64d3c8f1577e463 100644
+--- a/src/skippy/resident_prefix.cpp
++++ b/src/skippy/resident_prefix.cpp
+@@ -8,12 +8,7 @@
+ #include "llama-io.h"
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+-#include "llama-kv-cache-dsa.h"
+-#include "llama-kv-cache-dsa-iswa.h"
+-#include "llama-kv-cache-dsv4.h"
+-#include "llama-kv-cache-msa.h"
+-#include "llama-memory-hybrid.h"
+-#include "llama-memory-hybrid-iswa.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ #include "ggml-backend.h"
+ #include "skippy/trace_scope.h"
+@@ -58,29 +53,39 @@ void skippy_checkpoint_pool_note_allocation(size_t count) {
+ 
+ namespace {
+ 
+-// These adapters cover complete memory objects, not model-family names. Never
+-// silently drop auxiliary state belonging to an unknown derived memory type.
+-llama_memory_t attention_memory(llama_memory_t memory) {
+-    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+-        return hybrid->get_mem_attn();
++// A hybrid stage whose layer range holds no attention layers keeps attention
++// cells with no rows; its recurrent state checkpoints it alone.
++bool holds_attention_rows(llama_memory_t memory) {
++    for (auto * cache : skippy_memory_attention_caches(memory)) {
++        if (!cache->get_layer_ids().empty()) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// A resident prefix shares every cell tier of its memory, [0, count) of the source's cells.
++void copy_attention_prefix(llama_memory_t memory, llama_seq_id source, llama_seq_id destination, llama_pos count) {
++    // only the memory's own methods keep the pool layout of its indexer in step with the cells
++    if (auto * hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
++        hybrid_idx->seq_cp_kv(source, destination, 0, count);
++        return;
+     }
+-    if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
+-        return hybrid->get_mem_attn();
++    for (auto * cache : skippy_memory_attention_caches(memory)) {
++        cache->seq_cp(source, destination, 0, count);
+     }
+-    return skippy_memory_recurrent_adapter(memory) ? nullptr : memory;
+ }
+ 
+-// A hybrid stage whose layer range holds no attention layers keeps attention
+-// cells with no rows; its recurrent state checkpoints it alone.
+-bool holds_attention_rows(llama_memory_t memory) {
+-    auto * attention = attention_memory(memory);
+-    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(attention)) {
+-        return !iswa->get_base()->get_layer_ids().empty() || !iswa->get_swa()->get_layer_ids().empty();
++// false when a tier refused the removal
++bool drop_attention_prefix(llama_memory_t memory, llama_seq_id sequence) {
++    if (auto * hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
++        return hybrid_idx->seq_rm_kv(sequence, -1, -1);
+     }
+-    if (auto * kv = dynamic_cast<llama_kv_cache *>(attention)) {
+-        return !kv->get_layer_ids().empty();
++    bool dropped = true;
++    for (auto * cache : skippy_memory_attention_caches(memory)) {
++        dropped &= cache->seq_rm(sequence, -1, -1);
+     }
+-    return attention != nullptr;
++    return dropped;
+ }
+ 
+ const char * describe_parts(uint32_t parts) {
+@@ -105,7 +110,7 @@ skippy_status validate_session(skippy_session * session, int32_t cache_seq_id,
+     }
+     auto * memory = session->ctx->get_memory();
+     if (!(skippy_model_memory_cache_capabilities(session->stage_model) & SKIPPY_MEMORY_CACHE_RESIDENT)
+-            || (attention_memory(memory) && !session->ctx->get_cparams().kv_unified)) {
++            || (!skippy_memory_attention_caches(memory).empty() && !session->ctx->get_cparams().kv_unified)) {
+         skippy_set_error(error, SKIPPY_STATUS_UNSUPPORTED, "memory does not support complete shared resident prefixes");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+@@ -200,10 +205,11 @@ skippy_status validate_checkpoint(skippy_session * session, int32_t cache_seq_id
+         skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident prefix identity or exact recurrent boundary does not match");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    auto * attention = attention_memory(session->ctx->get_memory());
+-    if (attention && count && attention->seq_pos_max(cache_seq_id) < static_cast<llama_pos>(count - 1)) {
+-        skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident attention prefix is incomplete");
+-        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    for (auto * cache : skippy_memory_attention_caches(session->ctx->get_memory())) {
++        if (count && !cache->get_layer_ids().empty() && cache->seq_pos_max(cache_seq_id) < static_cast<llama_pos>(count - 1)) {
++            skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident attention prefix is incomplete");
++            return SKIPPY_STATUS_INVALID_ARGUMENT;
++        }
+     }
+     return SKIPPY_STATUS_OK;
+ }
+@@ -239,9 +245,7 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
+                 }
+             }
+         }
+-        if (auto * attention = attention_memory(memory)) {
+-            if (count) { attention->seq_cp(cache_seq_id, session->seq_id, 0, static_cast<llama_pos>(count)); }
+-        }
++        if (count) { copy_attention_prefix(memory, cache_seq_id, session->seq_id, static_cast<llama_pos>(count)); }
+     } catch (...) {
+         memory->seq_rm(session->seq_id, -1, -1);
+         session->n_past = 0;
+@@ -262,39 +266,15 @@ skippy_status native_error(skippy_error ** error, const std::exception & excepti
+     return SKIPPY_STATUS_RUNTIME_ERROR;
+ }
+ 
++// The largest occupancy of the memory's cell tiers; a recurrent memory has none, an unknown type reports nothing.
+ bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
+     if (!memory) { *cells = 0; return true; }
+-    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
+-        *cells = std::max(dsa->get_mla()->get_used_cells(), dsa->get_lid()->get_used_cells());
+-        return true;
+-    }
+-    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
+-        uint64_t dsa_cells = 0;
+-        if (!used_attention_cells(dsa_iswa->get_dsa(), &dsa_cells)) { return false; }
+-        *cells = std::max(dsa_cells, static_cast<uint64_t>(dsa_iswa->get_swa()->get_used_cells()));
+-        return true;
+-    }
+-    if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory)) {
+-        *cells = std::max(msa->get_base()->get_used_cells(), msa->get_idx()->get_used_cells());
+-        return true;
+-    }
+-    if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory)) {
+-        uint64_t raw_cells = 0;
+-        if (!used_attention_cells(dsv4->get_raw(), &raw_cells)) { return false; }
+-        *cells = std::max({raw_cells, static_cast<uint64_t>(dsv4->get_csa()->get_used_cells()),
+-                static_cast<uint64_t>(dsv4->get_hca()->get_used_cells()),
+-                static_cast<uint64_t>(dsv4->get_lid()->get_used_cells())});
+-        return true;
+-    }
+-    if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) {
+-        *cells = kv->get_used_cells();
+-        return true;
+-    }
+-    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory)) {
+-        *cells = std::max(iswa->get_base()->get_used_cells(), iswa->get_swa()->get_used_cells());
+-        return true;
++    const auto caches = skippy_memory_attention_caches(memory);
++    *cells = 0;
++    for (auto * cache : caches) {
++        *cells = std::max(*cells, static_cast<uint64_t>(cache->get_used_cells()));
+     }
+-    return false;
++    return !caches.empty() || skippy_memory_recurrent_adapter(memory) != nullptr;
+ }
+ 
+ // A lane whose cell holds its state outright, with no rollback pending, shares
+@@ -381,17 +361,17 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
+         // the unpublished map node.
+         auto [entry, inserted] = checkpoints.try_emplace(cache_seq_id);
+         GGML_ASSERT(inserted);
+-        auto * attention = attention_memory(memory);
++        const bool attention = !skippy_memory_attention_caches(memory).empty();
+         try {
+             if (recurrent) {
+                 capture_recurrent(session, *recurrent, cache_seq_id, checkpoint);
+             }
+             if (attention) {
+-                attention->seq_cp(session->seq_id, cache_seq_id, 0, static_cast<llama_pos>(token_count));
++                copy_attention_prefix(memory, session->seq_id, cache_seq_id, static_cast<llama_pos>(token_count));
+             }
+             entry->second = std::move(checkpoint);
+         } catch (...) {
+-            if (attention) { attention->seq_rm(cache_seq_id, -1, -1); }
++            if (attention) { drop_attention_prefix(memory, cache_seq_id); }
+             release_recurrent(*session->stage_model, recurrent, cache_seq_id, checkpoint.recurrent);
+             checkpoints.erase(entry);
+             throw;
+@@ -432,15 +412,14 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
+         if (status != SKIPPY_STATUS_OK) { return status; }
+         std::lock_guard<std::mutex> lock(session->stage_model->resident_prefix_mutex);
+         skippy_synchronize_context_if_pending(session->stage_model);
+-        if (auto * attention = attention_memory(session->ctx->get_memory())) {
+-            if (!attention->seq_rm(cache_seq_id, -1, -1)) {
+-                skippy_set_error(error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to drop resident attention prefix");
+-                return SKIPPY_STATUS_RUNTIME_ERROR;
+-            }
++        auto * memory = session->ctx->get_memory();
++        if (!skippy_memory_attention_caches(memory).empty() && !drop_attention_prefix(memory, cache_seq_id)) {
++            skippy_set_error(error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to drop resident attention prefix");
++            return SKIPPY_STATUS_RUNTIME_ERROR;
+         }
+         auto & checkpoints = session->stage_model->resident_prefixes;
+         if (const auto found = checkpoints.find(cache_seq_id); found != checkpoints.end()) {
+-            release_recurrent(*session->stage_model, skippy_memory_recurrent_adapter(session->ctx->get_memory()),
++            release_recurrent(*session->stage_model, skippy_memory_recurrent_adapter(memory),
+                     cache_seq_id, found->second.recurrent);
+             checkpoints.erase(found);
+         }
+@@ -488,7 +467,7 @@ enum skippy_status skippy_session_memory_used_cells(skippy_session * session, ui
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+     *output = 0;
+-    if (!used_attention_cells(attention_memory(session->ctx->get_memory()), output)) {
++    if (!used_attention_cells(session->ctx->get_memory(), output)) {
+         skippy_set_error(error, SKIPPY_STATUS_UNSUPPORTED, "attention occupancy is unavailable for this memory type");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+@@ -539,8 +518,12 @@ enum skippy_status skippy_import_recurrent_state(skippy_session * session, const
+             throw std::runtime_error("recurrent checkpoint has trailing data");
+         }
+         auto * memory = session->ctx->get_memory();
+-        if (holds_attention_rows(memory)
+-                && attention_memory(memory)->seq_pos_max(session->seq_id) != recurrent->seq_pos_max(session->seq_id)) {
++        const llama_pos recurrent_end = recurrent->seq_pos_max(session->seq_id);
++        const auto caches = skippy_memory_attention_caches(memory);
++        const auto ends_elsewhere = [&](llama_kv_cache * cache) {
++            return !cache->get_layer_ids().empty() && cache->seq_pos_max(session->seq_id) != recurrent_end;
++        };
++        if (std::any_of(caches.begin(), caches.end(), ends_elsewhere)) {
+             memory->seq_rm(session->seq_id, -1, -1);
+             skippy_session_set_position(session, 0, nullptr);
+             skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT,
+diff --git a/src/skippy/stage_plan.cpp b/src/skippy/stage_plan.cpp
+index 0c4ab443bfffbbb5a9ab6b501f46b076edd82b3e..22bb67c614190e85468dfd5c17965891ac5a8fd1 100644
+--- a/src/skippy/stage_plan.cpp
++++ b/src/skippy/stage_plan.cpp
+@@ -220,6 +220,12 @@ bool build_execution_contract(skippy_stage_plan & plan, const skippy_stage_plann
+     return true;
+ }
+ 
++// The public descriptor names no cell tier of its own: one reads as the derived state it was
++// split from, which a stage that holds it still snapshots whole.
++int32_t descriptor_state_kind(skippy_state_kind kind) {
++    return kind == skippy_state_kind::cell_auxiliary ? SKIPPY_STAGE_PLAN_STATE_DERIVED_PERSISTENT : static_cast<int32_t>(kind);
++}
++
+ bool build_descriptors(skippy_stage_plan & plan, std::string & error) {
+     if (!skippy_build_stage_plan_identity(plan.package_id, plan.guarded, plan.plan_id, error)) {
+         return false;
+@@ -265,7 +271,7 @@ bool build_descriptors(skippy_stage_plan & plan, std::string & error) {
+             output.states.push_back({SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION,
+                 sizeof(skippy_stage_plan_state_desc_v1),
+                 plan.add_string(profile.slice.state_effect_identities[index]),
+-                static_cast<int32_t>(effect.kind), static_cast<int32_t>(effect.access),
++                descriptor_state_kind(effect.kind), static_cast<int32_t>(effect.access),
+                 effect.layer, static_cast<int32_t>(effect.residency), effect.write_ordinal});
+         }
+         plan.profiles.push_back(std::move(output));
+diff --git a/src/skippy/state_effects.cpp b/src/skippy/state_effects.cpp
+index 3b5690fc348052f6282c5c90082bf04978a67180..7874464d604b6145cbfac31e9fc0d74eff947bc0 100644
+--- a/src/skippy/state_effects.cpp
++++ b/src/skippy/state_effects.cpp
+@@ -44,6 +44,7 @@ static bool state_kind_known(skippy_state_kind kind) {
+         case skippy_state_kind::recurrent_conv:
+         case skippy_state_kind::recurrent_ssm:
+         case skippy_state_kind::derived_persistent:
++        case skippy_state_kind::cell_auxiliary:
+             return true;
+     }
+     return false;
+diff --git a/src/skippy/state_effects.h b/src/skippy/state_effects.h
+index 5bb6b779b6c03a49447ec9dc5d1bb52128edf1d8..322d8a95a6036fcde8c984e479aa55f41c711a06 100644
+--- a/src/skippy/state_effects.h
++++ b/src/skippy/state_effects.h
+@@ -24,6 +24,8 @@ enum class skippy_state_kind : int32_t {
+     recurrent_conv = 2,
+     recurrent_ssm  = 3,
+     derived_persistent = 4,
++    // one row per attention cell of a side cache the attention memory owns, such as an indexer key cache
++    cell_auxiliary = 5,
+ };
+ 
+ enum class skippy_state_access : int32_t {
+diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
+index a8a3757cadb42e1afdca0e996961b15b00dbec71..90db165f6ef5cad30c1ae041817ed11d14809740 100644
+--- a/src/skippy/state_memory.cpp
++++ b/src/skippy/state_memory.cpp
+@@ -9,6 +9,7 @@
+ #include "llama-kv-cache-dsv4.h"
+ #include "llama-kv-cache-msa.h"
+ #include "llama-memory-hybrid.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+ #include "llama-graph.h"
+@@ -30,30 +31,28 @@ llama_kv_cache * skippy_memory_kv_adapter(llama_memory_t memory) {
+     return nullptr;
+ }
+ 
+-// Every attention cache a memory owns, composite memories included; entries may be null.
+-static std::vector<llama_kv_cache *> skippy_memory_attention_caches(llama_memory_t memory) {
++std::vector<llama_kv_cache *> skippy_memory_attention_caches(llama_memory_t memory) {
++    std::vector<llama_kv_cache *> caches;
+     if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
+-        return { dsa->get_mla(), dsa->get_lid() };
+-    }
+-    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
++        caches = { dsa->get_mla(), dsa->get_lid() };
++    } else if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
+         auto * dsa = dsa_iswa->get_dsa();
+-        return { dsa ? dsa->get_mla() : nullptr, dsa ? dsa->get_lid() : nullptr, dsa_iswa->get_swa() };
+-    }
+-    if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory)) {
+-        return { msa->get_base(), msa->get_idx() };
+-    }
+-    if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory)) {
++        caches = { dsa ? dsa->get_mla() : nullptr, dsa ? dsa->get_lid() : nullptr, dsa_iswa->get_swa() };
++    } else if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory)) {
++        caches = { msa->get_base(), msa->get_idx() };
++    } else if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory)) {
+         auto * raw = dsv4->get_raw();
+-        return { raw ? raw->get_base() : nullptr, raw ? raw->get_swa() : nullptr,
++        caches = { raw ? raw->get_base() : nullptr, raw ? raw->get_swa() : nullptr,
+                  dsv4->get_csa(), dsv4->get_hca(), dsv4->get_lid() };
+-    }
+-    if (auto * iswa = skippy_memory_iswa_adapter(memory)) {
+-        return { iswa->get_base(), iswa->get_swa() };
+-    }
+-    if (auto * kv = skippy_memory_kv_adapter(memory)) {
+-        return { kv };
+-    }
+-    return {};
++    } else if (auto * hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
++        caches = { hybrid_idx->get_mem_attn(), hybrid_idx->get_mem_idx() };
++    } else if (auto * iswa = skippy_memory_iswa_adapter(memory)) {
++        caches = { iswa->get_base(), iswa->get_swa() };
++    } else if (auto * kv = skippy_memory_kv_adapter(memory)) {
++        caches = { kv };
++    }
++    caches.erase(std::remove(caches.begin(), caches.end(), nullptr), caches.end());
++    return caches;
+ }
+ 
+ void skippy_apply_kv_memory_config(llama_memory_t memory, const skippy_runtime_config * config) {
+@@ -65,9 +64,6 @@ void skippy_apply_kv_memory_config(llama_memory_t memory, const skippy_runtime_c
+     const bool release_pages = config->kv_release_pages != SKIPPY_TRISTATE_FALSE;
+     const std::vector<llama_kv_cache *> caches = skippy_memory_attention_caches(memory);
+     std::for_each(caches.begin(), caches.end(), [&](llama_kv_cache * cache) {
+-        if (cache == nullptr) {
+-            return;
+-        }
+         if (!lazy_clear) {
+             cache->clear_eagerly();
+         }
+@@ -113,13 +109,21 @@ uint32_t skippy_memory_cache_capabilities(llama_memory_t memory) {
+         return skippy_memory_recurrent_adapter(memory)
+                 ? SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT | SKIPPY_MEMORY_CACHE_KV_RECURRENT | SKIPPY_MEMORY_CACHE_FULL_STATE : SKIPPY_MEMORY_CACHE_FULL_STATE;
+     }
+-    if (type == typeid(llama_memory_hybrid) || type == typeid(llama_memory_hybrid_iswa)) {
+-        return skippy_memory_recurrent_adapter(memory) &&
+-                (skippy_memory_kv_adapter(memory) || skippy_memory_iswa_adapter(memory))
+-                ? SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION | SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT | SKIPPY_MEMORY_CACHE_KV_RECURRENT | SKIPPY_MEMORY_CACHE_FULL_STATE : SKIPPY_MEMORY_CACHE_FULL_STATE;
++    if (type == typeid(llama_kv_cache_dsa) || type == typeid(llama_kv_cache_dsa_iswa) || type == typeid(llama_kv_cache_msa)) {
++        return SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION | SKIPPY_MEMORY_CACHE_FULL_STATE;
++    }
++    if (type == typeid(llama_memory_hybrid) || type == typeid(llama_memory_hybrid_iswa) || type == typeid(llama_memory_hybrid_idx)) {
++        if (!skippy_memory_recurrent_adapter(memory) ||
++                !(skippy_memory_kv_adapter(memory) || skippy_memory_iswa_adapter(memory))) {
++            return SKIPPY_MEMORY_CACHE_FULL_STATE;
++        }
++        // An indexer key cache shares the attention cells, which a resident prefix copies whole, but
++        // not their KV page: away from the cells only whole state covers such a memory.
++        const bool indexed = type == typeid(llama_memory_hybrid_idx) && static_cast<llama_memory_hybrid_idx *>(memory)->get_mem_idx() != nullptr;
++        return SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION | SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT |
++                (indexed ? 0 : SKIPPY_MEMORY_CACHE_KV_RECURRENT) | SKIPPY_MEMORY_CACHE_FULL_STATE;
+     }
+-    // DSA/MSA memories include an indexer tier. Until a real-model resident
+-    // save/restore proves that tier survives, use complete state snapshots.
++    // DSv4 copies whole sequences only, which no prefix copy preserves.
+     return SKIPPY_MEMORY_CACHE_FULL_STATE;
+ }
+ 
+@@ -146,6 +150,7 @@ uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result) {
+         switch (effect.kind) {
+             case skippy_state_kind::kv_key:
+             case skippy_state_kind::kv_value:
++            case skippy_state_kind::cell_auxiliary:
+                 break;
+             case skippy_state_kind::recurrent_conv:
+             case skippy_state_kind::recurrent_ssm:
+diff --git a/src/skippy/state_memory.h b/src/skippy/state_memory.h
+index 84e5d9c61654dd2bc27d2606ef39a485e7709fb9..58e6bba00869d368900bb6c99e3c67f86c83906f 100644
+--- a/src/skippy/state_memory.h
++++ b/src/skippy/state_memory.h
+@@ -2,6 +2,7 @@
+ 
+ #include "../llama-memory.h"
+ #include <cstdint>
++#include <vector>
+ 
+ class llama_kv_cache;
+ class llama_kv_cache_iswa;
+@@ -12,6 +13,8 @@ class llm_graph_result;
+ llama_kv_cache * skippy_memory_kv_adapter(llama_memory_t memory);
+ llama_kv_cache_iswa * skippy_memory_iswa_adapter(llama_memory_t memory);
+ llama_memory_recurrent * skippy_memory_recurrent_adapter(llama_memory_t memory);
++// Every attention cell tier a memory owns, an indexer key cache included; empty without attention cells.
++std::vector<llama_kv_cache *> skippy_memory_attention_caches(llama_memory_t memory);
+ uint32_t skippy_memory_cache_capabilities(llama_memory_t memory);
+ 
+ struct skippy_runtime_config;
+diff --git a/src/skippy/tests/graph_contract_checks.h b/src/skippy/tests/graph_contract_checks.h
+index 69844b1f896bf4b4b40cc5202246f195b5668220..73dcd1abfade0dd1118fb718abca41f149673201 100644
+--- a/src/skippy/tests/graph_contract_checks.h
++++ b/src/skippy/tests/graph_contract_checks.h
+@@ -52,6 +52,9 @@ static void check_state_ownership(const skippy_stage_plan * plan, bool causal =
+                 (state.layer < desc.layer_start || state.layer >= desc.layer_end)) {
+                 throw std::runtime_error("stage accesses foreign layer-local state");
+             }
++            if (state.kind < 0 || state.kind > SKIPPY_STAGE_PLAN_STATE_DERIVED_PERSISTENT) {
++                throw std::runtime_error("state descriptor carries a kind the public ABI does not name");
++            }
+             auto identity = contract_string(plan, state.identity);
+             if (identity.empty()) { throw std::runtime_error("state identity is empty"); }
+             (state.access == SKIPPY_STAGE_PLAN_STATE_READ ? reads : writes).insert(identity);
+diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
+index fd33f881d13d0d4f32cb333338e3bbf8b836f802..d2370cdd1c4284c02963ace652506e6f0d3f631f 100644
+--- a/tests/test-skippy-kv-page-export.cpp
++++ b/tests/test-skippy-kv-page-export.cpp
+@@ -7,8 +7,11 @@
+ 
+ #include "../src/llama-batch.h"
+ #include "../src/llama-kv-cache.h"
++#include "../src/llama-kv-cache-dsa.h"
++#include "../src/llama-kv-cache-msa.h"
+ #include "../src/llama-model.h"
+ #include "../src/llama-graph.h"
++#include "../src/llama-memory-hybrid-idx.h"
+ 
+ #include <cstdio>
+ #include <memory>
+@@ -21,6 +24,11 @@ public:
+     using llama_kv_cache::llama_kv_cache;
+ };
+ 
++class unknown_hybrid_idx_memory : public llama_memory_hybrid_idx {
++public:
++    using llama_memory_hybrid_idx::llama_memory_hybrid_idx;
++};
++
+ static bool graph_cache_capabilities_cover_complete_state() {
+     ggml_init_params params = {ggml_tensor_overhead() * 16 + 2 * ggml_graph_overhead_custom(32, false), nullptr, true};
+     ggml_context_ptr ctx(ggml_init(params));
+@@ -51,6 +59,7 @@ static bool graph_cache_capabilities_cover_complete_state() {
+             capabilities(skippy_state_kind::kv_value) != admitted ||
+             capabilities(skippy_state_kind::recurrent_conv) != admitted ||
+             capabilities(skippy_state_kind::recurrent_ssm) != admitted ||
++            capabilities(skippy_state_kind::cell_auxiliary) != admitted ||
+             capabilities(skippy_state_kind::derived_persistent) != SKIPPY_MEMORY_CACHE_FULL_STATE) {
+         return false;
+     }
+@@ -134,6 +143,89 @@ static bool relative_position_indices_follow_kv_rows() {
+     return matches;
+ }
+ 
++// A hybrid memory's indexer cache shares the attention cells: the memory copies and drops both together.
++static bool hybrid_indexer_follows_the_attention_cells() {
++    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
++    if (!model) return false;
++    llama_hparams & hparams = model->hparams;
++    hparams.n_layer_all = 2;
++    hparams.n_embd_head_k_full = hparams.n_embd_head_v_full = 4;
++    hparams.n_embd_head_k_swa = hparams.n_embd_head_v_swa = 4;
++    hparams.n_embd_head_k_mla_impl = hparams.n_embd_head_v_mla_impl = 4;
++    hparams.n_head_arr[0] = hparams.n_head_arr[1] = 1;
++    hparams.n_head_kv_arr[0] = hparams.n_head_kv_arr[1] = 1;
++    hparams.indexer_head_size = 4;
++    hparams.indexer_kpool = 2;
++    hparams.n_embd_r_impl = 4;
++    hparams.ssm_d_state = 2;
++    hparams.ssm_d_inner = 2;
++
++    const llama_memory_i::layer_filter_cb attention = [](int32_t il) { return il == 0; };
++    const llama_memory_i::layer_filter_cb recurrent = [](int32_t il) { return il == 1; };
++    llama_memory_hybrid_idx plain(*model, false, GGML_TYPE_F32, GGML_TYPE_F32, true, 8, 0, LLAMA_SWA_TYPE_NONE,
++            GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, 0, false, false, true, attention, recurrent, nullptr);
++    llama_memory_hybrid_idx indexed(*model, false, GGML_TYPE_F32, GGML_TYPE_F32, true, 8, 0, LLAMA_SWA_TYPE_NONE,
++            GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, 0, false, false, true, attention, recurrent, attention);
++    unknown_hybrid_idx_memory unknown(*model, false, GGML_TYPE_F32, GGML_TYPE_F32, true, 8, 0, LLAMA_SWA_TYPE_NONE,
++            GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, 0, false, false, true, attention, recurrent, nullptr);
++    llama_kv_cache_dsa dsa(*model, false, GGML_TYPE_F32, GGML_TYPE_F32, true, false, true, 8, 2, 0, LLAMA_SWA_TYPE_NONE,
++            attention, attention, nullptr);
++    llama_kv_cache_msa msa(*model, false, GGML_TYPE_F32, GGML_TYPE_F32, true, false, true, 8, 2, 0, LLAMA_SWA_TYPE_NONE,
++            attention, attention, nullptr);
++
++    const uint32_t resident = SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION |
++            SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT | SKIPPY_MEMORY_CACHE_KV_RECURRENT | SKIPPY_MEMORY_CACHE_FULL_STATE;
++    // An indexer shares the attention cells but not their KV page: such memories share cells in VRAM
++    // and are covered away from them by whole state alone, never by a page.
++    const uint32_t resident_without_page = SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION |
++            SKIPPY_MEMORY_CACHE_FULL_STATE;
++    if (skippy_memory_cache_capabilities(&plain) != resident ||
++            skippy_memory_cache_capabilities(&indexed) != (resident_without_page | SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT) ||
++            skippy_memory_cache_capabilities(&dsa) != resident_without_page ||
++            skippy_memory_cache_capabilities(&msa) != resident_without_page ||
++            skippy_memory_cache_capabilities(&unknown) != SKIPPY_MEMORY_CACHE_FULL_STATE ||
++            skippy_memory_attention_caches(&plain) != std::vector<llama_kv_cache *>{ plain.get_mem_attn() } ||
++            skippy_memory_attention_caches(&indexed) != std::vector<llama_kv_cache *>{ indexed.get_mem_attn(), indexed.get_mem_idx() } ||
++            skippy_memory_attention_caches(&dsa) != std::vector<llama_kv_cache *>{ dsa.get_mla(), dsa.get_lid() } ||
++            skippy_memory_attention_caches(&msa) != std::vector<llama_kv_cache *>{ msa.get_base(), msa.get_idx() }) {
++        return false;
++    }
++
++    llama_pos positions[] = {0, 1, 2, 3};
++    llama_seq_id sequence = 0;
++    llama_seq_id * sequences[] = {&sequence, &sequence, &sequence, &sequence};
++    int32_t counts[] = {1, 1, 1, 1};
++    llama_ubatch batch = {};
++    batch.b_equal_seqs = 1;
++    batch.n_tokens = batch.n_pos = batch.n_seq_tokens = 4;
++    batch.n_seqs = batch.n_seqs_unq = 1;
++    batch.pos = positions;
++    batch.n_seq_id = counts;
++    batch.seq_id = sequences;
++    batch.seq_id_unq = &sequence;
++    llama_kv_cache::slot_info slot = {};
++    slot.s0 = slot.s1 = 0;
++    slot.strm = {0};
++    slot.idxs = {{0, 1, 2, 3}};
++    indexed.get_mem_attn()->apply_ubatch(slot, batch);
++    indexed.get_mem_idx()->apply_ubatch(slot, batch);
++
++    // the copied range holds on both tiers, and the destination re-pools the layout it rebuilds
++    indexed.seq_cp_kv(0, 1, 0, 3);
++    indexed.kpool_layout_update();
++    if (indexed.get_mem_attn()->seq_pos_max(1) != 2 || indexed.get_mem_idx()->seq_pos_max(1) != 2 ||
++            indexed.mem_idx_stale_get()[1] != 0) {
++        return false;
++    }
++
++    if (!indexed.seq_rm_kv(1, -1, -1) || indexed.get_mem_attn()->seq_pos_max(1) != -1 ||
++            indexed.get_mem_idx()->seq_pos_max(1) != -1) {
++        return false;
++    }
++    indexed.kpool_layout_update();
++    return true;
++}
++
+ int main() {
+     if (!relative_position_indices_follow_kv_rows()) {
+         fprintf(stderr, "relative positions do not follow fused KV row order and padding\n");
+@@ -143,6 +235,10 @@ int main() {
+         fprintf(stderr, "graph cache capabilities do not cover complete state\n");
+         return 1;
+     }
++    if (!hybrid_indexer_follows_the_attention_cells()) {
++        fprintf(stderr, "a hybrid indexer memory does not share every attention cell tier\n");
++        return 1;
++    }
+     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+     if (!model) {
+         fprintf(stderr, "failed to create test model\n");
+-- 
+2.54.0 (Apple Git-157)
+

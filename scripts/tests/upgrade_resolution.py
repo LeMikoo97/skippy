@@ -100,6 +100,49 @@ class Resolution(unittest.TestCase):
                                  ["refs/tags/b12780", "refs/tags/b12780^{}"])
 
 
+class ReleaseLabel(unittest.TestCase):
+    def release(self, tag, date="2026-12-05T00:00:00Z", draft=False):
+        return {"tagName": tag, "publishedAt": date, "isDraft": draft}
+
+    def lookup(self, refs, releases):
+        result = {"data": {"repository": {f"release{i}": r for i, r in enumerate(releases)}}}
+        with patch.object(upgrade_resolution, "command", return_value=refs), \
+             patch.object(upgrade_resolution, "gh", return_value=json.dumps(result)) as api:
+            label = upgrade_resolution.release_for_commit(CURRENT)
+        return label, api
+
+    def test_label_matches_qualified_commit_instead_of_newest_release(self):
+        refs = f"{CURRENT}\trefs/tags/b12780\n{NEW}\trefs/tags/v1.1.1\n"
+        label, api = self.lookup(refs, [self.release("b12780")])
+        self.assertEqual(label, "b12780")
+        self.assertNotIn("v1.1.1", api.call_args.args[-1])
+
+    def test_annotated_tags_use_peeled_commits_and_accept_semantic_versions(self):
+        refs = f"{NEW}\trefs/tags/v1.1.1\n{CURRENT}\trefs/tags/v1.1.1^{{}}\n"
+        self.assertEqual(self.lookup(refs, [self.release("v1.1.1")])[0], "v1.1.1")
+        # A tag object's SHA is never evidence of its target commit.
+        refs = f"{CURRENT}\trefs/tags/v1.1.1\n{NEW}\trefs/tags/v1.1.1^{{}}\n"
+        self.assertIsNone(self.lookup(refs, [self.release("v1.1.1")])[0])
+
+    def test_only_published_releases_are_used_and_newest_matching_alias_wins(self):
+        refs = f"{CURRENT}\trefs/tags/b12780\n{CURRENT}\trefs/tags/private-tag\n{CURRENT}\trefs/tags/v1.1.1\n"
+        self.assertIsNone(self.lookup(refs, [None, self.release("private-tag", draft=True),
+                                           self.release("v1.1.1", date=None)])[0])
+        releases = [self.release("b12780", "2026-11-28T00:00:00Z"), None, self.release("v1.1.1")]
+        self.assertEqual(self.lookup(refs, releases)[0], "v1.1.1")
+
+    def test_untagged_manual_commit_needs_no_release_api(self):
+        label, api = self.lookup(f"{NEW}\trefs/tags/v1.1.1\n", [])
+        self.assertIsNone(label)
+        api.assert_not_called()
+
+    def test_api_failure_is_not_mislabeled_as_an_unreleased_commit(self):
+        with patch.object(upgrade_resolution, "command", return_value=f"{CURRENT}\trefs/tags/v1.1.1\n"), \
+             patch.object(upgrade_resolution, "gh", return_value=json.dumps({"errors": [{"message": "unavailable"}]})):
+            with self.assertRaisesRegex(ValueError, "could not verify"):
+                upgrade_resolution.release_for_commit(CURRENT)
+
+
 class ExistingUpgrade(unittest.TestCase):
     def pull(self, **changes):
         return {"headRefName": "automation/llama-" + CURRENT[:12], "headRefOid": NEW,

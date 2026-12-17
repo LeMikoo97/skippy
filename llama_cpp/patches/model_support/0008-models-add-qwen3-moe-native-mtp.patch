@@ -168,10 +168,10 @@ index 3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7..c36c211cf2f37ceac6599520eb81da15
      file(MAKE_DIRECTORY "${MULTIDEPTH_MTP_FIXTURE_DIR}")
      add_test(NAME skippy_generate_multidepth_mtp COMMAND skippy-model-fixture-generator
 diff --git a/src/models/models.h b/src/models/models.h
-index 0355d3c462b319310ca79b01d20ac85abfca1cf6..8a81ae121532dcdea41574503b4ca2188405d59c 100644
+index b22dcf3780f36f6805a62af4ede2ffce2e670308..0c5d7a67611ef21daeeb7c4a64b6cc4cb46085c6 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -602,6 +602,11 @@ struct llama_model_sensenova_u1 : public llama_model_base {
+@@ -668,6 +668,11 @@ struct llama_model_rnd1 : public llama_model_base {
          graph(const llm_graph_params & params);
      };
  
@@ -183,7 +183,7 @@ index 0355d3c462b319310ca79b01d20ac85abfca1cf6..8a81ae121532dcdea41574503b4ca218
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
-@@ -664,6 +669,11 @@ struct llama_model_qwen3moe : public llama_model_base {
+@@ -768,6 +773,11 @@ struct llama_model_qwen3moe : public llama_model_base {
          graph(const llm_graph_params & params);
      };
  

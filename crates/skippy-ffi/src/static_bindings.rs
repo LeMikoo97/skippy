@@ -331,6 +331,34 @@ pub unsafe extern "C" fn llama_model_n_embd(model: *const Opaque) -> i32 {
 }
 
 /// # Safety
+/// `model` must be a live upstream llama model owned by this runtime, and
+/// `path_lora` a NUL-terminated adapter path that outlives the call.
+pub unsafe extern "C" fn llama_adapter_lora_init(
+    model: *const Opaque,
+    path_lora: *const c_char,
+) -> *mut Opaque {
+    unsafe { llama::llama_adapter_lora_init(model.cast_mut().cast(), path_lora).cast() }
+}
+
+/// # Safety
+/// `adapter` must be an adapter handle this runtime created, freed once.
+pub unsafe extern "C" fn llama_adapter_lora_free(adapter: *mut Opaque) {
+    unsafe { llama::llama_adapter_lora_free(adapter.cast()) }
+}
+
+/// # Safety
+/// `ctx` must be a live context created from the adapter's model, and
+/// `adapters` and `scales` must hold `n_adapters` valid entries.
+pub unsafe extern "C" fn llama_set_adapters_lora(
+    ctx: *mut Opaque,
+    adapters: *mut *mut Opaque,
+    n_adapters: usize,
+    scales: *mut f32,
+) -> c_int {
+    unsafe { llama::llama_set_adapters_lora(ctx.cast(), adapters.cast(), n_adapters, scales) }
+}
+
+/// # Safety
 /// `model` must be a live upstream llama model owned by this runtime.
 pub unsafe extern "C" fn llama_model_n_layer(model: *const Opaque) -> i32 {
     unsafe { llama::llama_model_n_layer(model.cast()) }

@@ -80,7 +80,7 @@ impl SingleStageOptions {
             glm_dsa_policy: skippy_protocol::GlmDsaPolicy::Auto,
             generation_signal_window: None,
             n_batch: Some(skippy_config::local_serving::BATCH),
-            n_ubatch: Some(skippy_config::local_serving::UBATCH),
+            n_ubatch: None,
             n_gpu_layers: -1,
             mmap: None,
             mlock: false,
@@ -224,11 +224,16 @@ pub fn single_stage_config(
         bind_addr: "127.0.0.1:0".to_string(),
         upstream: None,
         downstream: None,
+        max_request_tier: None,
     };
     config.kv_cache = options
         .kv_cache
         .clone()
         .or_else(|| family_policy.stage_kv_cache_config_for_stage(&config));
+    crate::family_policy::apply_default_n_ubatch(&mut config);
+    config.n_ubatch = config
+        .n_ubatch
+        .or(Some(skippy_config::local_serving::UBATCH));
     Ok(config)
 }
 

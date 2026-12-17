@@ -110,12 +110,14 @@ mod tests {
                 max_entries: 8,
                 max_bytes: 0,
                 l2_max_bytes: 0,
+                l1_checkpoint_max_bytes: None,
                 codec: skippy_protocol::StageKvCacheCodec::Native,
                 min_tokens: 64,
                 shared_prefix_stride_tokens: 32,
                 shared_prefix_record_limit: 2,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             native_mtp_enabled: true,
             load_mode: LoadMode::RuntimeSlice,
@@ -170,6 +172,7 @@ mod checkpoint_matching_tests {
                 max_entries: 64,
                 max_bytes: 0,
                 l2_max_bytes: 128,
+                l1_checkpoint_max_bytes: None,
                 exact_max_bytes: None,
                 codec: Default::default(),
                 min_tokens: 1,
@@ -177,11 +180,12 @@ mod checkpoint_matching_tests {
                 shared_prefix_record_limit: 2,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..StageConfig::default()
         };
         // An arbitrary state-kind label cannot override the loaded memory contract.
-        let integration = KvStageIntegration::from_test_model_with_l3_manager(
+        let integration = KvStageIntegration::from_loaded_model_with_l3_manager(
             &config,
             Some(skippy_runtime::ModelStateKind::Dense),
             Some(MemoryCacheCapabilities {
@@ -238,6 +242,7 @@ mod checkpoint_matching_tests {
                             seq_id: seq,
                             token_count: identity.token_ids.len() as u64,
                             recompute_cost: 1,
+                            retention_priority: 0,
                         },
                     )
                     .unwrap();

@@ -22,12 +22,12 @@ remain blocking. CI logs summarize the gaps and retain the detailed report.
 
 `graph-coverage.json` holds special test modes and supplemental source mappings
 for existing cases. There is no baseline of permitted uncovered architectures
-or builders to maintain. Existing extra synthetic cases cover GLM-5.3 and
-GLM5-Next without adding real-weight fixtures. Add cases for distinct split
-mechanisms or concrete regressions when they are useful; a case is not mandatory
-for every upstream architecture addition. Existing cases exercise selected
-shapes, rather than every configuration of an architecture, and grant no runtime
-support designation.
+or builders to maintain. Existing extra synthetic cases cover GLM-5.3,
+GLM5-Next and Inkling 2 without adding real-weight fixtures. Add cases for
+distinct split mechanisms or concrete regressions when they are useful; a case
+is not mandatory for every upstream architecture addition. Existing cases
+exercise selected shapes, rather than every configuration of an architecture,
+and grant no runtime support designation.
 
 Each metadata profile is built again into independent graph storage, and every
 cut must have identical slice, node, and parameter identities. The native model
@@ -64,6 +64,17 @@ before attempting decoder-only graph construction. This catches the native
 planner abort previously triggered by a two-sequence T5 request. The test does
 not claim encoder-decoder execution coverage.
 
+Inkling 2 Mini's `inkling2_loop` is the second intentional rejection case, and
+only for its loop. Every pass over the core restarts from the prelude output,
+so visit 18 enters from the exit of visit 5 instead of visit 17 and no stage
+range contains a linear block chain. Every range of the trunk, the whole model
+included, must return the exact looped-trunk diagnostic. The unlooped
+`inkling2` lane runs the same layer builder at the production topology through
+the full contract: every interior cut, the three-stage chains and both
+parameter and state unions. Stages through a looped trunk are not planned or
+executed by any lane; serving the model in one process does not use the stage
+planner.
+
 ## Structural fixtures
 
 Layer counts and activation widths follow the battery. Other dimensions remain
@@ -82,6 +93,13 @@ The generator checks loaded trunk depth, output width and logical MTP count.
   production cut policy. All legal cuts must pass.
 - Granite Switch includes two token-activated adapters and its router cache.
 - Inkling includes MoE, relative attention and packed short-convolution state.
+- Inkling 2 keeps the production geometry of Inkling 2 Mini: 24 layers of width
+  2304, 24 query heads and 8 KV heads of 128, a feed-forward width of 1152, 128
+  experts with 8 active, relative attention with a 1024-cell extent, and
+  attention-residual blocks of six layers whose last layer attends in full. The
+  looped lane makes three passes over the twelve core layers of visits 6 to 17,
+  which gives 48 cache slots for 24 layers of weights. Vocabulary and context
+  stay small.
 - Nomic-BERT and Jina-BERT use stateless graph checks. OCR and speech rows test
   their language graph contracts; real media encoding/decoding remains in the
   class-specific canary lanes.

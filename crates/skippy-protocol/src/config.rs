@@ -1,7 +1,7 @@
 //! Stage configuration, topology, and activation contracts.
 
 use serde::{Deserialize, Deserializer, Serialize, de};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StageIdentity {
     pub run_id: String,
@@ -334,36 +334,287 @@ pub enum BatchPolicyKind {
     /// and the token budget.
     #[default]
     ArrivalOrder,
+    /// The oldest prompts prefill first, one at a time unless
+    /// `prefill_prompts` allows more.
+    PromptOrder,
+    /// Setup-aware step partition prioritizing shortest remaining prompts
+    /// first (SSP-S) with online step-cost learning and decode stall capping.
+    ShortestFirst,
+    /// Setup-aware step partition co-finishing each group's prompts together
+    /// behind a hold barrier (SSP-CF) with online step-cost learning.
+    CoFinish,
 }
 
 impl BatchPolicyKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ArrivalOrder => "arrival_order",
+            Self::PromptOrder => "prompt_order",
+            Self::ShortestFirst => "shortest_first",
+            Self::CoFinish => "co_finish",
         }
     }
 }
 
+/// How many prompts one batch prefills. The wire is `"all"` or a positive
+/// count; zero is refused rather than read as either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "PrefillPromptsWire", into = "PrefillPromptsWire")]
+pub enum PrefillPrompts {
+    /// Every queued prompt the lanes and the token budget leave room for.
+    All,
+    /// At most this many; one prefills a prompt at a time.
+    AtMost(NonZeroU32),
+}
+
+impl PrefillPrompts {
+    /// One prompt at a time.
+    pub const ONE: Self = Self::AtMost(NonZeroU32::MIN);
+
+    /// Whether one batch may prefill `prompts` prompts.
+    pub fn allows(self, prompts: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::AtMost(limit) => prompts <= usize::try_from(limit.get()).unwrap_or(usize::MAX),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum PrefillPromptsWire {
+    Count(u32),
+    Every(EveryPrompt),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EveryPrompt {
+    All,
+}
+
+impl TryFrom<PrefillPromptsWire> for PrefillPrompts {
+    type Error = &'static str;
+
+    fn try_from(wire: PrefillPromptsWire) -> Result<Self, Self::Error> {
+        match wire {
+            PrefillPromptsWire::Every(EveryPrompt::All) => Ok(Self::All),
+            PrefillPromptsWire::Count(count) => NonZeroU32::new(count)
+                .map(Self::AtMost)
+                .ok_or("prefill_prompts is all or a count of at least 1"),
+        }
+    }
+}
+
+impl From<PrefillPrompts> for PrefillPromptsWire {
+    fn from(prompts: PrefillPrompts) -> Self {
+        match prompts {
+            PrefillPrompts::All => Self::Every(EveryPrompt::All),
+            PrefillPrompts::AtMost(limit) => Self::Count(limit.get()),
+        }
+    }
+}
+
+/// How long a batch that holds a prompt waits for more requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefillWait {
+    /// For a full wave of lanes, up to a window sized to the prompt, so
+    /// prompts that arrive together prefill together.
+    Wave,
+    /// For the sessions already running, up to the decode window, as a batch
+    /// of generated tokens does.
+    Active,
+}
+
+/// Whether one batch may hold prompt chunks and generated tokens together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchMixing {
+    /// Generated tokens join batches that hold prompt chunks.
+    Mixed,
+    /// Prompt chunks or generated tokens, never both; the request at the
+    /// head of the queue decides which.
+    Separate,
+}
+
+/// The sessions a batch waits for before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitSessions {
+    /// Every session the runtime holds.
+    Runtime,
+    /// The sessions handing in work one step at a time: prompts in their
+    /// chunked prefill and requests generating tokens. A session that will
+    /// not hand in a step, such as a prompt queued behind another or one
+    /// that has finished, never holds a batch up.
+    Direct,
+}
+
+/// How many of a prompt's tokens one scheduler step takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillChunk {
+    /// One microbatch (`n_ubatch`), whatever else is running.
+    Microbatch,
+    /// By load. While no other request is generating tokens, a prompt takes
+    /// a whole step, up to `n_batch`; while some are, a step holds
+    /// `shared_tokens`, one token for each of them and the rest from the
+    /// prompt. Unset, one microbatch. The scheduler refuses more than one
+    /// step.
+    Adaptive { shared_tokens: Option<NonZeroU32> },
+}
+
+impl PrefillChunk {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Microbatch => "microbatch",
+            Self::Adaptive { .. } => "adaptive",
+        }
+    }
+
+    /// The tokens an adaptive step shares, when set.
+    pub const fn shared_tokens(self) -> Option<NonZeroU32> {
+        match self {
+            Self::Microbatch => None,
+            Self::Adaptive { shared_tokens } => shared_tokens,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PrefillChunkWire {
+    Microbatch,
+    Adaptive,
+}
+
+/// Where a prompt's shared-prefix checkpoint lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointAlign {
+    /// On the cache's stride grid, one stride before the prompt's tail.
+    Stride,
+    /// At the microbatch boundary at or below that point, so the prefill
+    /// reaches it in whole microbatches rather than a short extra step.
+    Microbatch,
+}
+
 /// Batch-forming settings. A value left unset is the one the policy chooses
-/// for the backend the stage runs on.
+/// for the backend the stage runs on. The wire keeps an adaptive chunk's
+/// shared tokens in their own `prefill_shared_tokens` field, refused unless
+/// `prefill_chunk` is `adaptive`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "BatchConfigWire", into = "BatchConfigWire")]
 pub struct BatchConfig {
-    #[serde(default)]
     pub policy: Option<BatchPolicyKind>,
     /// How long a batch of generated tokens waits for the other active
     /// requests to join it, in microseconds.
-    #[serde(default)]
     pub decode_window_us: Option<u32>,
     /// How long a prompt waits for others to join its prefill wave, per
     /// prompt token, in microseconds. `prefill_coalesce_max_ms` caps the total.
-    #[serde(default)]
     pub prefill_window_per_token_us: Option<u32>,
+    /// How many prompts one batch prefills.
+    pub prefill_prompts: Option<PrefillPrompts>,
+    /// How long a batch that holds a prompt waits for more requests.
+    pub prefill_wait: Option<PrefillWait>,
+    /// Whether prompt chunks and generated tokens share a batch.
+    pub mixing: Option<BatchMixing>,
+    /// The sessions a batch waits for.
+    pub wait_sessions: Option<WaitSessions>,
+    /// How many of a prompt's tokens one step takes.
+    pub prefill_chunk: Option<PrefillChunk>,
+    /// Where the shared-prefix checkpoint lands.
+    pub checkpoint_align: Option<CheckpointAlign>,
+    /// The most one step may add to each generating request's gap, in
+    /// milliseconds, for the policies that cap it.
+    pub stall_cap_ms: Option<NonZeroU32>,
 }
 
 impl BatchConfig {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The tokens an adaptive step shares, when set.
+    pub fn prefill_shared_tokens(&self) -> Option<NonZeroU32> {
+        self.prefill_chunk.and_then(PrefillChunk::shared_tokens)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BatchConfigWire {
+    #[serde(default)]
+    policy: Option<BatchPolicyKind>,
+    #[serde(default)]
+    decode_window_us: Option<u32>,
+    #[serde(default)]
+    prefill_window_per_token_us: Option<u32>,
+    #[serde(default)]
+    prefill_prompts: Option<PrefillPrompts>,
+    #[serde(default)]
+    prefill_wait: Option<PrefillWait>,
+    #[serde(default)]
+    mixing: Option<BatchMixing>,
+    #[serde(default)]
+    wait_sessions: Option<WaitSessions>,
+    #[serde(default)]
+    prefill_chunk: Option<PrefillChunkWire>,
+    #[serde(default)]
+    prefill_shared_tokens: Option<NonZeroU32>,
+    #[serde(default)]
+    checkpoint_align: Option<CheckpointAlign>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stall_cap_ms: Option<NonZeroU32>,
+}
+
+impl TryFrom<BatchConfigWire> for BatchConfig {
+    type Error = &'static str;
+
+    fn try_from(wire: BatchConfigWire) -> Result<Self, Self::Error> {
+        let prefill_chunk = match (wire.prefill_chunk, wire.prefill_shared_tokens) {
+            (Some(PrefillChunkWire::Adaptive), shared_tokens) => {
+                Some(PrefillChunk::Adaptive { shared_tokens })
+            }
+            (_, Some(_)) => {
+                return Err("prefill_shared_tokens applies only to an adaptive prefill_chunk");
+            }
+            (Some(PrefillChunkWire::Microbatch), None) => Some(PrefillChunk::Microbatch),
+            (None, None) => None,
+        };
+        Ok(Self {
+            policy: wire.policy,
+            decode_window_us: wire.decode_window_us,
+            prefill_window_per_token_us: wire.prefill_window_per_token_us,
+            prefill_prompts: wire.prefill_prompts,
+            prefill_wait: wire.prefill_wait,
+            mixing: wire.mixing,
+            wait_sessions: wire.wait_sessions,
+            prefill_chunk,
+            checkpoint_align: wire.checkpoint_align,
+            stall_cap_ms: wire.stall_cap_ms,
+        })
+    }
+}
+
+impl From<BatchConfig> for BatchConfigWire {
+    fn from(config: BatchConfig) -> Self {
+        Self {
+            policy: config.policy,
+            decode_window_us: config.decode_window_us,
+            prefill_window_per_token_us: config.prefill_window_per_token_us,
+            prefill_prompts: config.prefill_prompts,
+            prefill_wait: config.prefill_wait,
+            mixing: config.mixing,
+            wait_sessions: config.wait_sessions,
+            prefill_chunk: config.prefill_chunk.map(|chunk| match chunk {
+                PrefillChunk::Microbatch => PrefillChunkWire::Microbatch,
+                PrefillChunk::Adaptive { .. } => PrefillChunkWire::Adaptive,
+            }),
+            prefill_shared_tokens: config.prefill_shared_tokens(),
+            checkpoint_align: config.checkpoint_align,
+            stall_cap_ms: config.stall_cap_ms,
+        }
     }
 }
 
@@ -570,6 +821,12 @@ pub struct StageConfig {
     pub upstream: Option<PeerConfig>,
     #[serde(default)]
     pub downstream: Option<PeerConfig>,
+    /// The highest request tier (`local`, `trusted` or `mesh`) this stage
+    /// serves. The host sets it from its own classification of the node that
+    /// loaded the stage; a wire claim above it is lowered to it. `None` means
+    /// `local`: the stage trusts the tier its coordinator stamps.
+    #[serde(default)]
+    pub max_request_tier: Option<String>,
 }
 
 impl StageConfig {
@@ -647,12 +904,13 @@ pub struct StageKvCacheConfig {
     pub max_entries: usize,
     #[serde(default)]
     pub max_bytes: u64,
-    /// Host-RAM byte budget. Native resident caching uses this for retained
-    /// checkpoint and token metadata, independently of disk; zero selects its
-    /// bounded default. Serialized runtimes use an opt-in L2 mirror, where zero
-    /// disables that mirror.
+    /// Host-RAM byte budget for the L2 mirror. Zero disables the mirror.
     #[serde(default)]
     pub l2_max_bytes: u64,
+    /// Host-RAM byte limit for resident recurrent checkpoints and metadata.
+    /// When unset, the runtime uses its bounded resident default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_checkpoint_max_bytes: Option<NonZeroU64>,
     /// Exact-state retention ceiling; None derives eight times max_bytes.
     /// One indivisible snapshot may exceed it. Some(0) disables the ceiling.
     #[serde(default)]
@@ -671,6 +929,104 @@ pub struct StageKvCacheConfig {
     /// What finished requests may keep resident in the KV pool for reuse.
     #[serde(default)]
     pub retention: StageKvRetention,
+    /// Reserved for L3 persistence. Serving rejects a configured policy at
+    /// cache admission until the runtime can enforce it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<CachePersistencePolicy>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum L3RecordFormat {
+    #[default]
+    FullSnapshot,
+    AppendOnlyDelta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnPersistenceTrigger {
+    Off,
+    #[default]
+    IdleOnly,
+    TurnEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct LowWaterPercent(u8);
+
+impl LowWaterPercent {
+    pub const DEFAULT: Self = Self(75);
+
+    pub const fn new(percent: u8) -> Option<Self> {
+        if percent >= 1 && percent <= 99 {
+            Some(Self(percent))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    pub const fn target_bytes(self, budget_bytes: u64) -> u64 {
+        ((budget_bytes as u128 * self.0 as u128) / 100) as u64
+    }
+}
+
+impl Default for LowWaterPercent {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<u8> for LowWaterPercent {
+    type Error = String;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        Self::new(percent)
+            .ok_or_else(|| format!("low_water percent must be in 1..=99, got {percent}"))
+    }
+}
+
+impl From<LowWaterPercent> for u8 {
+    fn from(percent: LowWaterPercent) -> Self {
+        percent.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDiskBudget {
+    pub budget_bytes: NonZeroU64,
+    #[serde(default)]
+    pub low_water: LowWaterPercent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ShutdownFlushPolicy {
+    #[default]
+    Disabled,
+    Bounded {
+        budget_bytes: NonZeroU64,
+        timeout_ms: NonZeroU64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachePersistencePolicy {
+    #[serde(default)]
+    pub record_format: L3RecordFormat,
+    #[serde(default)]
+    pub turn_persistence: TurnPersistenceTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_disk_budget: Option<ModelDiskBudget>,
+    #[serde(default)]
+    pub shutdown_flush: ShutdownFlushPolicy,
 }
 
 /// How many KV pool cells finished requests may keep resident, beyond what
@@ -798,6 +1154,115 @@ mod sample_threads_tests {
     }
 }
 
+#[cfg(test)]
+mod prefill_prompts_tests {
+    use super::{BatchConfig, PrefillPrompts};
+    use serde_json::json;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn prefill_prompts_is_all_or_a_positive_count() {
+        let read =
+            |value| serde_json::from_value::<BatchConfig>(json!({ "prefill_prompts": value }));
+        assert_eq!(
+            read(json!("all")).unwrap().prefill_prompts,
+            Some(PrefillPrompts::All)
+        );
+        let two = read(json!(2)).unwrap();
+        assert_eq!(
+            two.prefill_prompts,
+            NonZeroU32::new(2).map(PrefillPrompts::AtMost)
+        );
+        assert_eq!(
+            serde_json::to_value(two).unwrap()["prefill_prompts"],
+            json!(2)
+        );
+        assert!(read(json!(0)).is_err());
+        assert!(read(json!("some")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod prefill_chunk_tests {
+    use super::{BatchConfig, PrefillChunk};
+    use serde_json::json;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn an_adaptive_chunk_keeps_its_shared_tokens_on_the_wire() {
+        let config: BatchConfig = serde_json::from_value(json!({
+            "prefill_chunk": "adaptive",
+            "prefill_shared_tokens": 1024
+        }))
+        .unwrap();
+        assert_eq!(
+            config.prefill_chunk,
+            Some(PrefillChunk::Adaptive {
+                shared_tokens: NonZeroU32::new(1024)
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&config).unwrap(),
+            r#"{"policy":null,"decode_window_us":null,"prefill_window_per_token_us":null,"prefill_prompts":null,"prefill_wait":null,"mixing":null,"wait_sessions":null,"prefill_chunk":"adaptive","prefill_shared_tokens":1024,"checkpoint_align":null}"#
+        );
+        let unset: BatchConfig =
+            serde_json::from_value(json!({ "prefill_chunk": "adaptive" })).unwrap();
+        assert_eq!(
+            unset.prefill_chunk,
+            Some(PrefillChunk::Adaptive {
+                shared_tokens: None
+            })
+        );
+        let microbatch: BatchConfig =
+            serde_json::from_value(json!({ "prefill_chunk": "microbatch" })).unwrap();
+        assert_eq!(
+            serde_json::to_value(microbatch).unwrap()["prefill_chunk"],
+            json!("microbatch")
+        );
+    }
+
+    #[test]
+    fn shared_tokens_without_an_adaptive_chunk_are_refused() {
+        for value in [
+            json!({ "prefill_shared_tokens": 512 }),
+            json!({ "prefill_chunk": "microbatch", "prefill_shared_tokens": 512 }),
+        ] {
+            let error = serde_json::from_value::<BatchConfig>(value).unwrap_err();
+            assert!(error.to_string().contains("adaptive"), "{error}");
+        }
+        assert!(
+            serde_json::from_value::<BatchConfig>(json!({
+                "prefill_chunk": "adaptive",
+                "prefill_shared_tokens": 0
+            }))
+            .is_err()
+        );
+        assert!(serde_json::from_value::<BatchConfig>(json!({ "unknown": 1 })).is_err());
+    }
+}
+
+#[cfg(test)]
+mod stall_cap_tests {
+    use super::BatchConfig;
+    use serde_json::json;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn stall_cap_ms_round_trips_and_an_unset_one_stays_off_the_wire() {
+        let config: BatchConfig = serde_json::from_value(json!({ "stall_cap_ms": 120 })).unwrap();
+        assert_eq!(config.stall_cap_ms, NonZeroU32::new(120));
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["stall_cap_ms"],
+            json!(120)
+        );
+        assert!(serde_json::from_value::<BatchConfig>(json!({ "stall_cap_ms": 0 })).is_err());
+        assert_eq!(
+            serde_json::to_string(&BatchConfig::default()).unwrap(),
+            r#"{"policy":null,"decode_window_us":null,"prefill_window_per_token_us":null,"prefill_prompts":null,"prefill_wait":null,"mixing":null,"wait_sessions":null,"prefill_chunk":null,"prefill_shared_tokens":null,"checkpoint_align":null}"#
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StageTopology {
     pub topology_id: String,
@@ -869,5 +1334,72 @@ mod operator_cache_config_tests {
             "mode": "lookup-record", "max_entries": 32, "max_bytes": 1024,
         });
         assert!(serde_json::from_value::<StageConfig>(resources).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod cache_persistence_policy_tests {
+    use super::{
+        CachePersistencePolicy, L3RecordFormat, LowWaterPercent, ModelDiskBudget,
+        ShutdownFlushPolicy, StageKvCacheConfig, TurnPersistenceTrigger,
+    };
+    use serde_json::json;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn low_water_percent_validates_range_on_serde_and_computes_target() {
+        for valid in [1u8, 75, 99] {
+            let parsed: LowWaterPercent = serde_json::from_value(json!(valid)).unwrap();
+            assert_eq!(parsed.get(), valid);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), json!(valid));
+        }
+        for invalid in [0u8, 100, 255] {
+            assert!(serde_json::from_value::<LowWaterPercent>(json!(invalid)).is_err());
+        }
+        assert_eq!(
+            LowWaterPercent::DEFAULT.target_bytes(u64::MAX),
+            ((u64::MAX as u128 * 75) / 100) as u64
+        );
+    }
+
+    #[test]
+    fn stage_kv_cache_config_omits_unset_persistence_on_wire() {
+        let parsed: StageKvCacheConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(parsed.persistence, None);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized.get("persistence").is_none());
+    }
+
+    #[test]
+    fn cache_persistence_policy_roundtrips_all_variants() {
+        let variants = [
+            CachePersistencePolicy::default(),
+            CachePersistencePolicy {
+                record_format: L3RecordFormat::FullSnapshot,
+                turn_persistence: TurnPersistenceTrigger::Off,
+                model_disk_budget: Some(ModelDiskBudget {
+                    budget_bytes: NonZeroU64::new(4096).unwrap(),
+                    low_water: LowWaterPercent::default(),
+                }),
+                shutdown_flush: ShutdownFlushPolicy::Disabled,
+            },
+            CachePersistencePolicy {
+                record_format: L3RecordFormat::AppendOnlyDelta,
+                turn_persistence: TurnPersistenceTrigger::TurnEnd,
+                model_disk_budget: Some(ModelDiskBudget {
+                    budget_bytes: NonZeroU64::new(8192).unwrap(),
+                    low_water: LowWaterPercent::new(60).unwrap(),
+                }),
+                shutdown_flush: ShutdownFlushPolicy::Bounded {
+                    budget_bytes: NonZeroU64::new(1024).unwrap(),
+                    timeout_ms: NonZeroU64::new(500).unwrap(),
+                },
+            },
+        ];
+        for policy in variants {
+            let encoded = serde_json::to_value(policy).unwrap();
+            let decoded: CachePersistencePolicy = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, policy);
+        }
     }
 }

@@ -45,6 +45,7 @@ pub(crate) trait SearchFormatter {
 
 #[derive(Clone)]
 pub(crate) struct InstalledRow {
+    pub(crate) format: skippy_model_artifact::ModelFormat,
     pub(crate) name: String,
     pub(crate) model_ref: String,
     pub(crate) show_command: Option<String>,
@@ -128,6 +129,7 @@ pub(crate) fn models_formatter(json_output: bool) -> Box<dyn ModelsFormatter> {
 pub(crate) fn filter_label(filter: SearchArtifactFilter) -> &'static str {
     match filter {
         SearchArtifactFilter::Gguf => "GGUF",
+        SearchArtifactFilter::Onnx => "ONNX",
     }
 }
 
@@ -179,8 +181,12 @@ pub(crate) fn format_relative_timestamp(value: &str) -> Option<String> {
     Some(format!("{value} ({age_label})"))
 }
 
-pub(crate) fn installed_model_kind() -> &'static str {
-    "🦙 GGUF"
+pub(crate) fn installed_model_kind(format: skippy_model_artifact::ModelFormat) -> &'static str {
+    match format {
+        skippy_model_artifact::ModelFormat::Gguf => "🦙 GGUF",
+        skippy_model_artifact::ModelFormat::SpeechGgml => "🎙️ Speech",
+        skippy_model_artifact::ModelFormat::Onnx => "ONNX",
+    }
 }
 
 pub(crate) fn format_count(value: u64) -> String {
@@ -289,6 +295,8 @@ pub(crate) fn variant_selector_label(exact_ref: &str) -> String {
 pub(crate) fn model_kind_code(kind: &str) -> &'static str {
     if kind.to_ascii_lowercase().contains("layer package") {
         "layer_package"
+    } else if kind.eq_ignore_ascii_case("onnx") {
+        "onnx"
     } else {
         "gguf"
     }

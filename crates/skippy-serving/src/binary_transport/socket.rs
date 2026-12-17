@@ -135,14 +135,24 @@ fn connect_downstream_socket_inner(
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<TcpStream> {
     let mut errors = Vec::new();
+    // One budget for every strategy: `timeout` is what the caller allows for
+    // this attempt, not for each fallback. Where a dead port times out
+    // instead of refusing (Windows), five strategies at the full timeout each
+    // held a 2 s attempt for 10 s.
+    let deadline = Instant::now() + timeout;
 
     macro_rules! try_connect {
-        ($mode:literal, $connect:expr_2021) => {{
+        ($mode:literal, |$timeout:ident| $connect:expr_2021) => {{
             if shutdown.is_some_and(|shutdown| shutdown.load(Ordering::Acquire)) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "downstream connection cancelled during shutdown",
                 ));
+            }
+            let $timeout = deadline.saturating_duration_since(Instant::now());
+            if $timeout.is_zero() {
+                errors.push(format!("{} not tried: deadline reached", $mode));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, errors.join("; ")));
             }
             match $connect {
                 Ok(stream) => return Ok(stream),
@@ -157,30 +167,31 @@ fn connect_downstream_socket_inner(
         }};
     }
 
-    try_connect!(
-        "route-selected",
+    try_connect!("route-selected", |timeout| {
         connect_route_selected_with_timeout(downstream_addr, source_ip, timeout)
-    );
-    try_connect!(
-        "bound-interface",
-        connect_bound_with_timeout(downstream_addr, source_ip, timeout, true)
-    );
-    try_connect!(
-        "source-bound",
-        connect_bound_with_timeout(downstream_addr, source_ip, timeout, false)
-    );
+    });
+    try_connect!("bound-interface", |timeout| connect_bound_with_timeout(
+        downstream_addr,
+        source_ip,
+        timeout,
+        true
+    ));
+    try_connect!("source-bound", |timeout| connect_bound_with_timeout(
+        downstream_addr,
+        source_ip,
+        timeout,
+        false
+    ));
     // The blocking fallbacks spawn helper threads that cannot be interrupted.
     // Keep them only on the legacy non-cancellable path so shutdown never
     // returns while a downstream acquisition helper is still running.
     if shutdown.is_none() {
-        try_connect!(
-            "blocking-source-bound",
+        try_connect!("blocking-source-bound", |timeout| {
             connect_blocking_with_timeout(downstream_addr, source_ip, timeout, false)
-        );
-        try_connect!(
-            "blocking-route-selected",
+        });
+        try_connect!("blocking-route-selected", |timeout| {
             connect_route_selected_blocking_with_timeout(downstream_addr, source_ip, timeout)
-        );
+        });
     }
 
     Err(io::Error::other(errors.join("; ")))
@@ -398,8 +409,8 @@ pub(super) fn sockaddr_ip(addr: *const libc::sockaddr) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::{
-        connect_downstream_socket_cancellable, select_downstream_address,
-        wait_for_downstream_resolution,
+        connect_downstream_socket, connect_downstream_socket_cancellable,
+        select_downstream_address, wait_for_downstream_resolution,
     };
     use std::{
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -419,6 +430,28 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    /// Every fallback strategy shares the caller's timeout. On Windows a
+    /// closed local port times out rather than refusing, so each strategy at
+    /// the full timeout made one attempt last five times as long.
+    #[test]
+    fn downstream_connect_keeps_one_deadline_across_strategies() {
+        let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let timeout = Duration::from_millis(500);
+
+        let started = Instant::now();
+        let result = connect_downstream_socket(closed, None, timeout);
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "connected to a closed port");
+        assert!(
+            elapsed < timeout + Duration::from_millis(750),
+            "a {timeout:?} connect attempt took {elapsed:?}"
+        );
     }
 
     #[test]

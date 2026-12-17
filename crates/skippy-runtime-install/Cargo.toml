@@ -19,7 +19,7 @@ test-support = []
 
 [dependencies]
 anyhow.workspace = true
-dirs = "6.0.0"
+dirs = "7"
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"

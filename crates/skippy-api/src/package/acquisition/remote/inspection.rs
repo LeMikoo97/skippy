@@ -239,6 +239,7 @@ impl PackageAcquisition {
                     Some(artifact.byte_size),
                     scope.as_ref(),
                     1,
+                    false,
                 )?;
                 snapshot
                     .file(&carrier_path)?

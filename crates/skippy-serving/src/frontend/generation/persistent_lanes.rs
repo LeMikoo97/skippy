@@ -294,6 +294,21 @@ impl PersistentStageLanePool {
         }
     }
 
+    /// [`Self::replace_lane`] on its own thread, for a caller that still owes
+    /// someone an answer. Against a stage that is gone the replacement's
+    /// handshake runs to its timeouts (seconds, more on Windows where each
+    /// connect strategy to a closed port times out), and a failed request
+    /// should report its error without waiting for that.
+    pub(in crate::frontend) fn replace_lane_in_background(self: &Arc<Self>, retired_lane_id: u64) {
+        let pool = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("skippy-lane-replace".to_string())
+            .spawn(move || pool.replace_lane(retired_lane_id));
+        if spawned.is_err() {
+            self.replace_lane(retired_lane_id);
+        }
+    }
+
     pub(in crate::frontend) fn replace_lane(&self, retired_lane_id: u64) {
         let timer = PhaseTimer::start();
         let mut attrs = lifecycle_attrs(&self.config);

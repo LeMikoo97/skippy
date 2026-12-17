@@ -1,4 +1,4 @@
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 LABEL org.opencontainers.image.source="https://github.com/Mesh-LLM/skippy" \
       org.opencontainers.image.description="Skippy CPU CI toolchain"
@@ -29,14 +29,14 @@ ENV RUSTUP_HOME=/opt/rust/rustup \
 # Versioned release binaries are verified before installation.
 RUN test "$(dpkg --print-architecture)" = amd64 \
     && curl --fail --location --retry 3 -o /tmp/just.tar.gz \
-      https://github.com/casey/just/releases/download/1.58.0/just-1.58.0-x86_64-unknown-linux-musl.tar.gz \
-    && echo '4a5cc2f53e6f0f8c59092a6cc38291eb729d46a7dd95d3ae582008881b84931d  /tmp/just.tar.gz' | sha256sum --check \
+      https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-x86_64-unknown-linux-musl.tar.gz \
+    && echo '409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e  /tmp/just.tar.gz' | sha256sum --check \
     && tar -xzf /tmp/just.tar.gz -C /usr/local/bin just \
     && curl --fail --location --retry 3 -o /tmp/sccache.tar.gz \
-      https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-unknown-linux-musl.tar.gz \
-    && echo 'aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd  /tmp/sccache.tar.gz' | sha256sum --check \
+      https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-x86_64-unknown-linux-musl.tar.gz \
+    && echo 'c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9  /tmp/sccache.tar.gz' | sha256sum --check \
     && tar -xzf /tmp/sccache.tar.gz --strip-components=1 -C /usr/local/bin \
-      sccache-v0.19.0-x86_64-unknown-linux-musl/sccache \
+      sccache-v0.20.1-x86_64-unknown-linux-musl/sccache \
     && rm /tmp/just.tar.gz /tmp/sccache.tar.gz
 
 RUN groupadd --gid 1001 runner \

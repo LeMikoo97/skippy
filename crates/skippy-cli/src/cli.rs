@@ -62,6 +62,8 @@ pub enum Command {
         #[arg(long, default_value_t = 120)]
         timeout_secs: u64,
     },
+    /// Inspect or maintain the local disk KV cache.
+    KvCache(crate::kv_cache::CacheArgs),
     /// Prompt a running Skippy OpenAI endpoint interactively.
     Prompt(PromptArgs),
     /// Serve OpenAI and Anthropic APIs, or an explicitly selected stage transport.
@@ -156,6 +158,8 @@ pub struct ServeBinaryArgs {
     pub bind_addr: Option<SocketAddr>,
     #[arg(skip)]
     pub metrics_otlp_grpc: Option<String>,
+    #[arg(skip)]
+    pub metrics_otlp_http: Option<String>,
     #[arg(skip)]
     pub telemetry_queue_capacity: usize,
     #[arg(skip)]
@@ -274,9 +278,21 @@ pub struct ServeOpenAiArgs {
     /// Prepared stage configuration; mutually exclusive with --model-path and --model.
     #[arg(long, conflicts_with = "model_path")]
     pub config: Option<PathBuf>,
-    /// Local GGUF file to prepare and serve (first shard for multipart models).
+    /// Local model to serve. Use the first GGUF shard or an ONNX bundle directory.
     #[arg(long, conflicts_with = "config")]
     pub model_path: Option<PathBuf>,
+    /// Select auto (default), cpu, or ane for a local ONNX model bundle.
+    #[arg(long)]
+    pub onnx_device: Option<skippy_onnx::execution::DeviceSelection>,
+    /// Enable Indra math recognition when the ONNX bundle includes its math graphs.
+    #[arg(long)]
+    pub onnx_math: bool,
+    /// Task-specific request defaults for an ONNX model (JSON object).
+    #[arg(long)]
+    pub onnx_request_defaults: Option<String>,
+    /// Optional Pdfium dynamic library for ONNX document input.
+    #[arg(long)]
+    pub onnx_pdfium_library: Option<PathBuf>,
     /// Defer native loading until a request arrives.
     #[arg(long)]
     pub on_demand: bool,
@@ -298,6 +314,15 @@ pub struct ServeOpenAiArgs {
     /// Multimodal projector GGUF; otherwise use a matching installed sidecar.
     #[arg(long, conflicts_with = "config")]
     pub mmproj: Option<PathBuf>,
+    /// ggml backend device for a Whisper speech model: "auto" uses the first
+    /// GPU when one exists, "cpu" the CPU, or a backend name such as "MTL0".
+    /// Defaults to "auto".
+    #[arg(long, conflicts_with = "config")]
+    pub speech_device: Option<String>,
+    /// Maximum concurrent transcriptions for a Whisper speech model. Each
+    /// holds its own decoder state. Defaults to 2.
+    #[arg(long, conflicts_with = "config")]
+    pub speech_lanes: Option<usize>,
     #[arg(long)]
     pub topology: Option<PathBuf>,
     /// Public API address (default: 127.0.0.1:9337); in worker mode,
@@ -367,6 +392,11 @@ pub struct ServeOpenAiArgs {
     pub startup_timeout_secs: u64,
     #[arg(long)]
     pub metrics_otlp_grpc: Option<String>,
+    #[arg(
+        long,
+        help = "OTLP/HTTP traces endpoint (falls back to OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT)"
+    )]
+    pub metrics_otlp_http: Option<String>,
     #[arg(long, default_value_t = 1024)]
     pub telemetry_queue_capacity: usize,
     #[arg(long, value_enum, default_value_t = TelemetryLevel::Summary)]

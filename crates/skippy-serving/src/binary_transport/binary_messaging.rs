@@ -56,6 +56,8 @@ mod session_tracker;
 mod stale_discard;
 mod summary;
 mod telemetry;
+#[cfg(test)]
+mod work_admission_tests;
 
 use self::connection::handle_binary_connection;
 use self::idle::{IdleDeadlines, first_message_prefix};
@@ -65,15 +67,15 @@ use self::session_tracker::ConnectionSessionOwnership;
 /// the downstream DOWNSTREAM_SHUTDOWN_POLL cadence in stage_execution.
 const WORKER_SHUTDOWN_POLL: Duration = Duration::from_millis(100);
 /// How long an accepted peer may stay silent before the connection worker
-/// gives up waiting for its first message (#2218).
+/// gives up waiting for its first message.
 const STAGE_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Waits for the connection's first message to become readable.
 ///
 /// The worker passes `STAGE_HANDSHAKE_DEADLINE` so a silent peer cannot hold
-/// the dedicated worker thread and its tracked socket past the deadline
-/// (#2218). Returns `Ok(false)` when the server is shutting down and
-/// `Err(TimedOut)` when the handshake deadline expires.
+/// the dedicated worker thread and its tracked socket past the deadline.
+/// Returns `Ok(false)` when the server is shutting down and `Err(TimedOut)`
+/// when the handshake deadline expires.
 fn wait_for_first_message(
     control: &ConnectionWorkerControl,
     stream: &TcpStream,
@@ -82,9 +84,9 @@ fn wait_for_first_message(
     control.wait_for_readable(stream, Some(deadline))
 }
 
-/// Admits connection worker threads against the process-wide connection cap
-/// (#2218): a single admitted peer must not be able to spawn unbounded
-/// worker threads by accepting and stalling connections.
+/// Admits connection worker threads against the process-wide connection
+/// cap: a single admitted peer must not be able to spawn unbounded worker
+/// threads by accepting and stalling connections.
 #[derive(Default)]
 struct ConnectionAdmission {
     live: usize,
@@ -281,7 +283,7 @@ impl ConnectionWorkerControl {
     /// shutdown is requested instead. Peeks under a short read timeout so no
     /// message bytes are consumed and the worker never sits in an
     /// uninterruptible blocking read: `TcpStream::shutdown` on a tracked
-    /// clone does not unblock an in-flight `read` on Windows (#1538).
+    /// clone does not unblock an in-flight `read` on Windows.
     ///
     /// Darwin quirk: when a blocking socket has `SO_RCVTIMEO` set, an expired
     /// timeout surfaces from `peek` as `EINVAL` (os error 22), not
@@ -418,6 +420,7 @@ fn finish_connection_workers(
 
 fn run_binary_stage(
     options: BinaryStageOptions,
+    sessions: Option<Arc<dyn crate::stage_session::StageSessions>>,
     shutdown: Arc<AtomicBool>,
     boundary_observer: impl FnOnce(
         Option<ActivationBoundaryDesc>,
@@ -434,6 +437,7 @@ fn run_binary_stage(
         topology,
         bind_addr,
         metrics_otlp_grpc,
+        trace,
         telemetry_queue_capacity,
         telemetry_level,
         max_inflight,
@@ -476,8 +480,16 @@ fn run_binary_stage(
         None => false,
     };
     validate_config(&config, topology.as_ref())?;
-    let telemetry = Telemetry::new(
-        metrics_otlp_grpc,
+    #[cfg(not(feature = "trace"))]
+    let _ = trace;
+    let telemetry = Telemetry::new_with_options(
+        crate::telemetry::TelemetryOptions {
+            metrics_otlp_grpc,
+            #[cfg(feature = "trace")]
+            metrics_otlp_http: trace.otlp_http,
+            #[cfg(feature = "trace")]
+            extra_trace_sinks: trace.extra_sinks,
+        },
         telemetry_queue_capacity,
         config.clone(),
         telemetry_level,
@@ -525,7 +537,6 @@ fn run_binary_stage(
     });
     // In-flight admission is bounded by the lanes the runtime actually serves.
     // The native encoder-decoder clamp can hold that below `config.lane_count`
-    // (#1954).
     let max_inflight = max_inflight
         .min(usize::try_from(lock_runtime(&runtime).lane_count()).unwrap_or(usize::MAX));
     if let Some(receipts) = receipts {
@@ -644,8 +655,8 @@ fn run_binary_stage(
         output_activation_width,
     );
 
-    // #2218: each accepted connection gets a dedicated worker thread plus a
-    // reader thread; admit them against a bounded permit so one peer cannot
+    // Each accepted connection gets a dedicated worker thread plus a reader
+    // thread; admit them against a bounded permit so one peer cannot
     // exhaust the process. Covers the main and the prediction-return
     // connections of every in-flight request, plus headroom.
     let connection_limit = 2 * max_inflight.max(1) + 8;
@@ -715,6 +726,7 @@ fn run_binary_stage(
             let prediction_return_sinks = prediction_return_sinks.clone();
             let receipts_runtime = runtime.clone();
             let session_ownership = session_ownership.clone();
+            let sessions = sessions.clone();
             let worker_control = Arc::new(ConnectionWorkerControl::default());
             worker_control
                 .track(&upstream)
@@ -786,6 +798,7 @@ fn run_binary_stage(
                     }
                     handle_binary_connection(
                         &config,
+                        sessions.as_deref(),
                         topology.as_ref(),
                         &iteration_scheduler,
                         kv.as_ref(),
@@ -1098,9 +1111,9 @@ mod shutdown_tests {
         workers.shutdown().unwrap();
     }
 
-    /// #2218: a silent peer must not hold the first-message wait past the
-    /// handshake deadline; the wait must release the connection with an error
-    /// so the worker thread and its tracked socket are released.
+    /// A silent peer must not hold the first-message wait past the handshake
+    /// deadline; the wait must release the connection with an error so the
+    /// worker thread and its tracked socket are released.
     #[test]
     fn first_message_wait_releases_a_silent_peer_at_the_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1171,7 +1184,7 @@ mod shutdown_tests {
         worker.join().unwrap();
     }
 
-    /// #2218: connections beyond the cap must not spawn more worker threads;
+    /// Connections beyond the cap must not spawn more worker threads;
     /// reaping a finished worker frees its permit.
     #[test]
     fn connection_admission_rejects_connections_beyond_the_cap() {
@@ -1198,6 +1211,7 @@ mod shutdown_tests {
 mod downstream_error_telemetry_tests {
     use super::super::stage_execution::prefix_cache_test_config;
     use super::*;
+    #[cfg(feature = "trace")]
     use crate::telemetry::{Telemetry, TelemetryLevel};
     use skippy_protocol::binary::{StageStateHeader, WireMessageKind};
 
@@ -1217,6 +1231,7 @@ mod downstream_error_telemetry_tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         }
     }
 
@@ -1303,6 +1318,7 @@ mod downstream_error_telemetry_tests {
     /// The production acquisition boundary emits exactly one connect event on
     /// failure, with the first message's identity, and propagates the error
     /// unchanged.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_boundary_emits_once_on_acquisition_failure_and_propagates() {
         let config = config_with_downstream();
@@ -1336,6 +1352,7 @@ mod downstream_error_telemetry_tests {
 
     /// Success through the same boundary emits nothing and returns the
     /// acquisition result unchanged.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_boundary_emits_nothing_on_acquisition_success() {
         let config = config_with_downstream();
@@ -1352,6 +1369,7 @@ mod downstream_error_telemetry_tests {
 
     /// The production sync-forward boundary emits the failure event with the
     /// frame's identity when the write fails against a reset peer.
+    #[cfg(feature = "trace")]
     #[test]
     fn sync_forward_boundary_emits_error_event_on_write_failure() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1420,6 +1438,7 @@ mod downstream_error_telemetry_tests {
 
     /// Success through the same boundary emits nothing and delivers the frame
     /// to the peer.
+    #[cfg(feature = "trace")]
     #[test]
     fn sync_forward_boundary_emits_nothing_on_success() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1473,6 +1492,7 @@ mod downstream_error_telemetry_tests {
 
     /// Emission at normal level: the connect event is observable at
     /// `Summary` telemetry and lands exactly once with its attributes.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_error_event_emits_once_at_summary_level() {
         let config = config_with_downstream();

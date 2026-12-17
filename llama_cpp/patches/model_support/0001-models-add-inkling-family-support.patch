@@ -870,10 +870,10 @@ index b36f0fb7f402c117213a18912bc50e1ce18aa45f..f89d2c95a568732185a08dc2de9fd5a2
      LLM_TENSOR_VISEXP_ATTN_OUT,
      LLM_TENSOR_VISEXP_FFN_GATE,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 5d106837bf2cd451fa5f2339ebb7dcf128577a8d..8f6cb7345600940b5b6f70fba88acc55e17e73bc 100644
+index 6f820599c94c7dd0944bb762221bef7606bfae9e..ff653874873ae6ff96922e1bb008ce371033912b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -283,6 +283,12 @@ llama_context::llama_context(
+@@ -284,6 +284,12 @@ llama_context::llama_context(
          }
      }
  
@@ -887,10 +887,10 @@ index 5d106837bf2cd451fa5f2339ebb7dcf128577a8d..8f6cb7345600940b5b6f70fba88acc55
      // the trunk tensors through ctx_other (see graph_mtp in nemotron-h-moe.cpp).
      // Without this clause the constructor silently drops params.ctx_other and
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 49229263a58c6fe971a451e4fca257a3fa77ebd4..562424754b98100a26f4e1666b92d1b973a84da2 100644
+index 2e62d075c42f900ac7317360251c45f3aef7d9e8..c32fcdde2176b24da4e2504aa2f92f2a6d44abe0 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -3909,10 +3909,27 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3956,10 +3956,27 @@ ggml_tensor * llm_graph_context::build_attn_mha(
  
      ggml_tensor * cur;
  
@@ -920,7 +920,7 @@ index 49229263a58c6fe971a451e4fca257a3fa77ebd4..562424754b98100a26f4e1666b92d1b9
  
          if (k_scale) {
              q = ggml_mul(ctx0, q, k_scale);
-@@ -3932,10 +3949,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3979,10 +3996,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          }
  
          if (kv_rows) {
@@ -970,7 +970,7 @@ index 0e74e3e33cc058e9cfc9f616ebc7e97736abd348..12486b9e65304a192a2463f2970924c1
      std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
      std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_arr;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index c030afcfe3822f9baf928f957f71cb88f20e7df2..a994c48e7d50aedd06cab8aa29d8860357267a6a 100644
+index 741c65b0b50449a23f51c1e8f548eeb46e9d2a93..bc8fdc0585c52bc840e7a8f133b2b9dc90baa4c6 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -3762,7 +3762,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
@@ -1013,7 +1013,7 @@ index c030afcfe3822f9baf928f957f71cb88f20e7df2..a994c48e7d50aedd06cab8aa29d88603
                  if (d >= 0 && d < (llama_pos) extent) {
                      rel = (int32_t) d;
                  }
-@@ -5064,8 +5075,9 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+@@ -5068,8 +5079,9 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
      kv->set_input_relative_pos(dst, ubatch, extent);
  }
  
@@ -1026,7 +1026,7 @@ index c030afcfe3822f9baf928f957f71cb88f20e7df2..a994c48e7d50aedd06cab8aa29d88603
  
  void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 52c06ffa44be8c62c2eab7b3671006d33a0702b6..0519c8afd170b0a610d0eedc95af933de9da7ae0 100644
+index 1be118c4d8d8c599685f6be7ddc180782088546e..b719f22c1857bc6d9550800fa7dc70d14508394b 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -355,7 +355,7 @@ public:
@@ -1038,7 +1038,7 @@ index 52c06ffa44be8c62c2eab7b3671006d33a0702b6..0519c8afd170b0a610d0eedc95af933d
  
      // true if llama_kv_cell_ext holds information that has to survive a state save/restore
      bool has_cell_ext() const;
-@@ -585,7 +585,7 @@ public:
+@@ -588,7 +588,7 @@ public:
      void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
              const llama_ubatch * ubatch, uint32_t kpool) const;
      void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
@@ -1867,10 +1867,10 @@ index 0000000000000000000000000000000000000000..3fdbfa1c466c2cd0481376b8ef1e2cc0
 +    ggml_build_forward_expand(gf, cur);
 +}
 diff --git a/src/models/models.h b/src/models/models.h
-index 322f2286ef5a047d9d6848b13d080ceb1c16ff16..91efea8762ed2aabcd820c0db1c7c066ce73d9ef 100644
+index 79894ed8bcf95ff37bca871e92111a1ab66bd512..c7055c96d81ad33e2ab9798e49957e8092962794 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2789,6 +2789,22 @@ struct llama_model_zaya1 : public llama_model_base {
+@@ -2893,6 +2893,22 @@ struct llama_model_zaya1 : public llama_model_base {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  

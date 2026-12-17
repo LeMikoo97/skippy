@@ -1,0 +1,666 @@
+From 1904cc9c96bc082f9d3f5996c5ad9ddf41667bb3 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Thu, 10 Dec 2026 19:42:18 +1100
+Subject: [PATCH] llama: stage IGPU CUDA async host inputs and overlap
+ multi-ubatch recurrent decode
+
+---
+ ggml/src/ggml-cuda/common.cuh          |  21 +++
+ ggml/src/ggml-cuda/ggml-cuda.cu        | 117 +++++++++++-
+ src/CMakeLists.txt                     |  16 +-
+ src/llama-context.cpp                  |   8 +-
+ src/skippy/tests/async_host_input.cpp  | 119 ++++++++++++
+ src/skippy/tests/sampling_history.cpp  |   8 +
+ src/skippy/tests/ubatch_sync_guard.cpp | 242 +++++++++++++++++++++++++
+ 7 files changed, 527 insertions(+), 4 deletions(-)
+ create mode 100644 src/skippy/tests/async_host_input.cpp
+ create mode 100644 src/skippy/tests/ubatch_sync_guard.cpp
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 7b69f184e..9d6599c40 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -25,6 +25,7 @@
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdio>
++#include <mutex>
+ #include <string>
+ #include <unordered_map>
+ #include <utility>
+@@ -1509,6 +1510,26 @@ struct ggml_backend_cuda_context {
+     std::vector<ggml_cuda_timed_copy> timing_copies;
+     ggml_cuda_timed_compute timing_open;
+ 
++    struct host_staging_ring {
++        static constexpr size_t CAPACITY  = 8 * 1024 * 1024;
++        static constexpr size_t ALIGNMENT = 256;
++        static constexpr size_t MAX_SLOTS = 64;
++
++        struct slot {
++            size_t      offset = 0;
++            size_t      size   = 0;
++            cudaEvent_t event  = nullptr;
++        };
++
++        std::mutex                  mutex;
++        uint8_t *                   ptr    = nullptr;
++        size_t                      cursor = 0;
++        size_t                      head   = 0;
++        size_t                      count  = 0;
++        bool                        failed = false;
++        std::array<slot, MAX_SLOTS> slots  = {};
++    } host_staging;
++
+     ~ggml_backend_cuda_context();
+ 
+     cudaStream_t stream(int device, int stream) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 7f5ba6c07..1fe2e1a48 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -97,6 +97,7 @@
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <string>
+ #include <vector>
+ 
+@@ -1048,6 +1049,27 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     for (cudaEvent_t event : timing_free_events) {
+         CUDA_CHECK(cudaEventDestroy(event));
+     }
++    {
++        std::lock_guard<std::mutex> staging_lock(host_staging.mutex);
++        if (host_staging.ptr != nullptr) {
++            ggml_cuda_set_device(device);
++            if (host_staging.count > 0) {
++                const size_t last_idx = (host_staging.head + host_staging.count - 1) % host_staging.slots.size();
++                CUDA_CHECK(cudaEventSynchronize(host_staging.slots[last_idx].event));
++            }
++            for (auto & slot : host_staging.slots) {
++                if (slot.event != nullptr) {
++                    CUDA_CHECK(cudaEventDestroy(slot.event));
++                    slot.event = nullptr;
++                }
++            }
++            CUDA_CHECK(cudaFreeHost(host_staging.ptr));
++            host_staging.ptr    = nullptr;
++            host_staging.head   = 0;
++            host_staging.count  = 0;
++            host_staging.cursor = 0;
++        }
++    }
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+             if (streams[i][j] != nullptr) {
+@@ -3052,14 +3074,105 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+     delete backend;
+ }
+ 
++static bool ggml_cuda_host_staging_init(ggml_backend_cuda_context & ctx) {
++    auto & ring = ctx.host_staging;
++    if (ring.ptr != nullptr) {
++        return true;
++    }
++    if (ring.failed || ggml_cuda_pinned_memory_disabled()) {
++        ring.failed = true;
++        return false;
++    }
++    ggml_cuda_set_device(ctx.device);
++    void * ptr = nullptr;
++    if (cudaMallocHost(&ptr, ring.CAPACITY) != cudaSuccess || ptr == nullptr) {
++        (void) cudaGetLastError();
++        ring.failed = true;
++        return false;
++    }
++    for (size_t i = 0; i < ring.MAX_SLOTS; ++i) {
++        if (cudaEventCreateWithFlags(&ring.slots[i].event, cudaEventDisableTiming) != cudaSuccess) {
++            (void) cudaGetLastError();
++            for (size_t j = 0; j < i; ++j) {
++                CUDA_CHECK(cudaEventDestroy(ring.slots[j].event));
++                ring.slots[j].event = nullptr;
++            }
++            CUDA_CHECK(cudaFreeHost(ptr));
++            ring.failed = true;
++            return false;
++        }
++    }
++    ring.ptr = static_cast<uint8_t *>(ptr);
++    return true;
++}
++
++static bool ggml_cuda_stage_host_input(ggml_backend_cuda_context & ctx, void * dst, const void * src, size_t size) {
++    auto & ring = ctx.host_staging;
++    std::lock_guard<std::mutex> lock(ring.mutex);
++    cudaStream_t stream = ctx.stream();
++    if (size > ring.CAPACITY / 2 || !ggml_cuda_host_staging_init(ctx)) {
++        return false;
++    }
++    const size_t aligned = (size + ring.ALIGNMENT - 1) & ~(ring.ALIGNMENT - 1);
++    if (ring.cursor + aligned > ring.CAPACITY) {
++        ring.cursor = 0;
++    }
++    const size_t alloc_off = ring.cursor;
++    const size_t alloc_end = alloc_off + aligned;
++
++    if (ring.count == ring.MAX_SLOTS) {
++        CUDA_CHECK(cudaEventSynchronize(ring.slots[ring.head].event));
++        ring.head = (ring.head + 1) % ring.MAX_SLOTS;
++        --ring.count;
++    }
++
++    // Events are recorded FIFO on ctx.stream(), so waiting on the newest overlapping
++    // transfer retires every earlier in-flight slot along with it.
++    size_t retire_count = 0;
++    for (size_t i = 0; i < ring.count; ++i) {
++        const auto & slot = ring.slots[(ring.head + i) % ring.MAX_SLOTS];
++        if (slot.offset < alloc_end && alloc_off < slot.offset + slot.size) {
++            retire_count = i + 1;
++        }
++    }
++    if (retire_count > 0) {
++        const size_t sync_idx = (ring.head + retire_count - 1) % ring.MAX_SLOTS;
++        CUDA_CHECK(cudaEventSynchronize(ring.slots[sync_idx].event));
++        ring.head = (ring.head + retire_count) % ring.MAX_SLOTS;
++        ring.count -= retire_count;
++    }
++
++    std::memcpy(ring.ptr + alloc_off, src, size);
++    CUDA_CHECK(cudaMemcpyAsync(dst, ring.ptr + alloc_off, size, cudaMemcpyHostToDevice, stream));
++    const size_t slot_idx = (ring.head + ring.count) % ring.MAX_SLOTS;
++    CUDA_CHECK(cudaEventRecord(ring.slots[slot_idx].event, stream));
++    ring.slots[slot_idx].offset = alloc_off;
++    ring.slots[slot_idx].size   = aligned;
++    ++ring.count;
++    ring.cursor = alloc_end;
++    return true;
++}
++
+ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
++    if (size == 0) {
++        return;
++    }
+ 
+     ggml_cuda_timed_copy copy = ggml_cuda_copy_timing_begin(*cuda_ctx);
+-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++    void * dst = (char *) tensor->data + offset;
++    if (ggml_cuda_info().devices[cuda_ctx->device].type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++        if (!ggml_cuda_stage_host_input(*cuda_ctx, dst, data, size)) {
++            CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++            // Maintain host_input_read_before_return when staging is bypassed (oversize or init failure).
++            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        }
++    } else {
++        CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++    }
+     ggml_cuda_copy_timing_end(*cuda_ctx, copy, GGML_CUDA_SPAN_PREFIX "upload_async", tensor, size);
+ }
+ 
+@@ -4231,7 +4344,7 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
+         /* .events                        = */ events,
+         /* .mmap_support                  = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
+         /* .fast_async_host_input         = */ true,
+-        /* .host_input_read_before_return = */ false,
++        /* .host_input_read_before_return = */ ggml_cuda_info().devices[ctx->device].type == GGML_BACKEND_DEVICE_TYPE_IGPU,
+     };
+ }
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 32db33f3c..e9a53f987 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -631,12 +631,26 @@ if (LLAMA_STAGE_BUILD_TESTS)
+         skippy/tests/resident_checkpoint_gpu.cpp
+         skippy/tests/resident_checkpoint_timing.cpp
+         skippy/tests/checkpoint_pool.cpp
+-        skippy/tests/resident_checkpoint_writer.cpp)
++        skippy/tests/resident_checkpoint_writer.cpp
++        skippy/tests/async_host_input.cpp
++        skippy/tests/ubatch_sync_guard.cpp)
+     target_include_directories(skippy-sampling-history PRIVATE .)
+     target_compile_features(skippy-sampling-history PRIVATE cxx_std_17)
+     target_link_libraries(skippy-sampling-history PRIVATE llama)
+     add_test(NAME skippy_resident_checkpoint_gpu_long COMMAND skippy-sampling-history resident-gpu-long)
+     add_test(NAME skippy_checkpoint_pool COMMAND skippy-sampling-history checkpoint-pool)
++    add_test(NAME skippy_async_host_input COMMAND skippy-sampling-history async-host-input)
++    add_test(NAME skippy_async_host_input_no_pinned COMMAND skippy-sampling-history async-host-input)
++    set_tests_properties(skippy_async_host_input_no_pinned PROPERTIES
++        ENVIRONMENT "GGML_CUDA_NO_PINNED=1")
++    add_test(NAME skippy_ubatch_sync_guard_qwen35
++        COMMAND skippy-sampling-history ubatch-sync-guard "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf")
++    set_tests_properties(skippy_ubatch_sync_guard_qwen35 PROPERTIES
++        FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture)
++    add_test(NAME skippy_ubatch_sync_guard_granitehybrid
++        COMMAND skippy-sampling-history ubatch-sync-guard "${SKIPPY_MODEL_FIXTURE_DIR}/granitehybrid-dense.gguf")
++    set_tests_properties(skippy_ubatch_sync_guard_granitehybrid PROPERTIES
++        FIXTURES_REQUIRED skippy-noalloc-granite-hybrid-fixture)
+     set_tests_properties(skippy_resident_checkpoint_gpu_long PROPERTIES SKIP_RETURN_CODE 77)
+     function(add_skippy_sampling_history_tests family fixture state)
+         foreach(mode grammar penalty resident argmax)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 80ba3dcda..c3e0fa950 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2845,7 +2845,13 @@ int llama_context::decode(
+ 
+         has_next_ubatch = mctx->next();
+         if (llm_arch_is_recurrent(model.arch) || llm_arch_is_hybrid(model.arch)) {
+-            sync_guard.pending = has_next_ubatch && n_outputs == 0 && sched_copies_graph_inputs;
++            // Unpooled outputs write disjoint per-ubatch host slices on the same stream, while pooled
++            // embeddings resize embd_seq per sequence and receipt capture reads host tensors without an event.
++            sync_guard.pending = has_next_ubatch
++                && (n_outputs == 0 || cparams.pooling_type == LLAMA_POOLING_TYPE_NONE)
++                && sched_copies_graph_inputs
++                && ggml_backend_sched_get_n_splits(sched.get()) == 1
++                && !receipt_capture;
+             if (!sync_guard.pending) {
+                 // Recurrent state written by this graph must be ready before an output read. Before the next ubatch
+                 // reads it, the scheduler copies that ubatch's inputs on the device behind this graph; a device
+diff --git a/src/skippy/tests/async_host_input.cpp b/src/skippy/tests/async_host_input.cpp
+new file mode 100644
+index 000000000..4551c42bd
+--- /dev/null
++++ b/src/skippy/tests/async_host_input.cpp
+@@ -0,0 +1,119 @@
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++int skippy_test_async_host_input();
++
++namespace {
++
++#define REQUIRE(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "async host input failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::exit(1); } } while (0)
++
++struct backend_deleter {
++    void operator()(ggml_backend_t backend) const {
++        if (backend != nullptr) { ggml_backend_free(backend); }
++    }
++};
++struct buffer_deleter {
++    void operator()(ggml_backend_buffer_t buffer) const {
++        if (buffer != nullptr) { ggml_backend_buffer_free(buffer); }
++    }
++};
++struct ctx_deleter {
++    void operator()(ggml_context * ctx) const {
++        if (ctx != nullptr) { ggml_free(ctx); }
++    }
++};
++
++using backend_ptr = std::unique_ptr<ggml_backend, backend_deleter>;
++using buffer_ptr  = std::unique_ptr<ggml_backend_buffer, buffer_deleter>;
++using ctx_ptr     = std::unique_ptr<ggml_context, ctx_deleter>;
++
++void fill_pattern(std::vector<uint8_t> & buf, uint32_t seed) {
++    for (size_t i = 0; i < buf.size(); ++i) {
++        buf[i] = static_cast<uint8_t>((i * 131u + seed * 17u + 3u) & 0xFFu);
++    }
++}
++
++void exercise_device(ggml_backend_dev_t dev) {
++    backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
++    REQUIRE(backend != nullptr);
++
++    // 5 x 2.5 MiB wraps the 8 MiB ring; 70 x 1000 B overflows 64 events with non-256B sizes;
++    // 5 MiB exceeds ring_cap / 2 (4 MiB) to exercise the synchronous fallback.
++    constexpr size_t wrap_chunks = 5;
++    constexpr size_t wrap_size   = (5u * 1024u * 1024u) / 2u;
++    constexpr size_t small_count = 70;
++    constexpr size_t small_size  = 1000;
++    constexpr size_t large_size  = 5u * 1024u * 1024u;
++    constexpr size_t small_base  = wrap_chunks * wrap_size;
++    constexpr size_t large_base  = small_base + small_count * small_size;
++    constexpr size_t total_bytes = large_base + large_size;
++
++    ctx_ptr ctx(ggml_init({ggml_tensor_overhead() + 1024, nullptr, true}));
++    REQUIRE(ctx != nullptr);
++    ggml_tensor * tensor = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, static_cast<int64_t>(total_bytes));
++    REQUIRE(tensor != nullptr);
++    buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
++    REQUIRE(buffer != nullptr);
++
++    std::vector<uint8_t> src(large_size);
++    std::vector<uint8_t> expected(total_bytes);
++
++    auto stage_and_clobber = [&](size_t dst_offset, size_t n, uint32_t seed) {
++        src.resize(n);
++        fill_pattern(src, seed);
++        std::memcpy(expected.data() + dst_offset, src.data(), n);
++        ggml_backend_tensor_set_async(backend.get(), tensor, src.data(), dst_offset, n);
++        // Caller may overwrite its source buffer immediately once set_tensor_async returns.
++        std::memset(src.data(), 0xAA, n);
++    };
++
++    for (size_t i = 0; i < wrap_chunks; ++i) {
++        stage_and_clobber(i * wrap_size, wrap_size, static_cast<uint32_t>(i + 1));
++    }
++    for (size_t i = 0; i < small_count; ++i) {
++        stage_and_clobber(small_base + i * small_size, small_size, static_cast<uint32_t>(100 + i));
++    }
++    stage_and_clobber(large_base, large_size, 999);
++
++    ggml_backend_synchronize(backend.get());
++
++    std::vector<uint8_t> actual(total_bytes);
++    ggml_backend_tensor_get(tensor, actual.data(), 0, total_bytes);
++    REQUIRE(std::memcmp(actual.data(), expected.data(), total_bytes) == 0);
++}
++
++} // namespace
++
++int skippy_test_async_host_input() {
++    ggml_backend_load_all();
++    bool saw_cpu = false;
++    size_t exercised = 0;
++    const size_t n_devs = ggml_backend_dev_count();
++    for (size_t i = 0; i < n_devs; ++i) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        ggml_backend_dev_props props{};
++        ggml_backend_dev_get_props(dev, &props);
++        if (props.type == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            saw_cpu = true;
++            REQUIRE(!props.caps.host_input_read_before_return);
++        } else if (props.caps.host_input_read_before_return) {
++            REQUIRE(props.caps.async && props.caps.fast_async_host_input);
++            exercise_device(dev);
++            ++exercised;
++        }
++    }
++    REQUIRE(saw_cpu);
++    std::printf("async host input: ok (exercised=%zu)\n", exercised);
++    return 0;
++}
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index 8bcd831fe..6e244612a 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -30,6 +30,8 @@ int skippy_test_resident_checkpoint_gpu(const char * model_path, skippy_runtime_
+ int skippy_test_resident_checkpoint_timing(const char * model_path, skippy_runtime_config config);
+ int skippy_test_checkpoint_pool();
+ int skippy_test_resident_checkpoint_writer();
++int skippy_test_async_host_input();
++int skippy_test_ubatch_sync_guard(const char * model_path);
+ 
+ namespace {
+ 
+@@ -1127,6 +1129,12 @@ int main(int argc, char ** argv) {
+     if (argc == 2 && std::strcmp(argv[1], "checkpoint-pool") == 0) {
+         return skippy_test_checkpoint_pool();
+     }
++    if (argc == 2 && std::strcmp(argv[1], "async-host-input") == 0) {
++        return skippy_test_async_host_input();
++    }
++    if (argc == 3 && std::strcmp(argv[1], "ubatch-sync-guard") == 0) {
++        return skippy_test_ubatch_sync_guard(argv[2]);
++    }
+     if (argc == 2 && std::strcmp(argv[1], "resident-gpu-long") == 0) {
+         const char * model_path = std::getenv("SKIPPY_NATIVE_TEST_REAL_MODEL");
+         if (!model_path) { std::fprintf(stderr, "SKIPPY_NATIVE_TEST_REAL_MODEL is unset; skipping real GPU checkpoint proof\n"); return 77; }
+diff --git a/src/skippy/tests/ubatch_sync_guard.cpp b/src/skippy/tests/ubatch_sync_guard.cpp
+new file mode 100644
+index 000000000..0fac5b585
+--- /dev/null
++++ b/src/skippy/tests/ubatch_sync_guard.cpp
+@@ -0,0 +1,242 @@
++#include "ggml-backend.h"
++#include "llama-batch.h"
++#include "llama-context.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++int skippy_test_ubatch_sync_guard(const char * model_path);
++
++namespace {
++
++#define REQUIRE(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "ubatch sync guard failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::abort(); } } while (0)
++
++struct model_deleter {
++    void operator()(llama_model * model) const {
++        if (model != nullptr) { llama_model_free(model); }
++    }
++};
++struct ctx_deleter {
++    void operator()(llama_context * ctx) const {
++        if (ctx != nullptr) { llama_free(ctx); }
++    }
++};
++
++using model_ptr = std::unique_ptr<llama_model, model_deleter>;
++using ctx_ptr   = std::unique_ptr<llama_context, ctx_deleter>;
++
++llama_batch_ext make_batch(
++        llama_context * ctx,
++        const std::vector<llama_token> & toks,
++        llama_pos pos0,
++        const std::vector<int8_t> & out_flags) {
++    llama_batch_ext batch(ctx);
++    for (size_t i = 0; i < toks.size(); ++i) {
++        const int32_t idx = batch.add_token(0);
++        REQUIRE(idx >= 0);
++        const llama_pos pos = pos0 + static_cast<llama_pos>(i);
++        REQUIRE(batch.set_token_id(idx, toks[i]));
++        REQUIRE(batch.set_token_pos(idx, &pos));
++        REQUIRE(batch.set_output(idx, out_flags[i] != 0));
++    }
++    return batch;
++}
++
++std::vector<float> read_logits(llama_context * ctx, int32_t idx, int32_t n_vocab) {
++    llama_synchronize(ctx);
++    const float * ptr = llama_get_logits_ith(ctx, idx);
++    REQUIRE(ptr != nullptr);
++    return std::vector<float>(ptr, ptr + n_vocab);
++}
++
++void require_close(const std::vector<float> & a, const std::vector<float> & b) {
++    REQUIRE(a.size() == b.size());
++    float max_diff = 0.0f;
++    for (size_t i = 0; i < a.size(); ++i) {
++        REQUIRE(std::isfinite(a[i]) && std::isfinite(b[i]));
++        max_diff = std::max(max_diff, std::fabs(a[i] - b[i]));
++    }
++    REQUIRE(max_diff < 1e-3f);
++}
++
++ggml_backend_dev_t find_gpu_device() {
++    const char * env = std::getenv("SKIPPY_NATIVE_TEST_GPU_LAYERS");
++    if (env != nullptr && std::strcmp(env, "0") == 0) {
++        return nullptr;
++    }
++    const size_t n_devs = ggml_backend_dev_count();
++    for (size_t i = 0; i < n_devs; ++i) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        const auto type = ggml_backend_dev_type(dev);
++        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            return dev;
++        }
++    }
++    return nullptr;
++}
++
++int verify_multi_ubatch_with_ubatch0_outputs(const char * model_path, ggml_backend_dev_t gpu_dev) {
++    auto mparams = llama_model_default_params();
++    ggml_backend_dev_t devs[2] = { gpu_dev, nullptr };
++    if (gpu_dev != nullptr) {
++        mparams.n_gpu_layers = 99;
++        mparams.devices      = devs;
++    } else {
++        mparams.n_gpu_layers = 0;
++    }
++    model_ptr model(llama_model_load_from_file(model_path, mparams));
++    REQUIRE(model != nullptr);
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++
++    const std::vector<llama_token> prompt{ 1, 2, 3, 4, 5, 6, 7, 8 };
++    const llama_token follow = 9;
++
++    auto make_ctx = [&](uint32_t n_ubatch) {
++        auto cparams = llama_context_default_params();
++        cparams.n_ctx           = 64;
++        cparams.n_batch         = 16;
++        cparams.n_ubatch        = n_ubatch;
++        cparams.n_threads       = 2;
++        cparams.n_threads_batch = 2;
++        cparams.pooling_type    = LLAMA_POOLING_TYPE_NONE;
++        ctx_ptr ctx(llama_init_from_model(model.get(), cparams));
++        REQUIRE(ctx != nullptr);
++        return ctx;
++    };
++
++    ctx_ptr ref_ctx = make_ctx(1);
++    std::vector<float> ref_u0_logits;
++    std::vector<float> ref_u1_logits;
++    for (size_t i = 0; i < prompt.size(); ++i) {
++        const int8_t out = (i == 1 || i == 7) ? 1 : 0;
++        auto b = make_batch(ref_ctx.get(), { prompt[i] }, static_cast<llama_pos>(i), { out });
++        REQUIRE(ref_ctx->decode(b) == 0);
++        if (i == 1) { ref_u0_logits = read_logits(ref_ctx.get(), 0, n_vocab); }
++        if (i == 7) { ref_u1_logits = read_logits(ref_ctx.get(), 0, n_vocab); }
++    }
++    {
++        auto b = make_batch(ref_ctx.get(), { follow }, static_cast<llama_pos>(prompt.size()), { 1 });
++        REQUIRE(ref_ctx->decode(b) == 0);
++    }
++    const auto ref_follow = read_logits(ref_ctx.get(), 0, n_vocab);
++
++    int n_splits = 0;
++    ctx_ptr test_ctx = make_ctx(4);
++    {
++        std::vector<int8_t> out_flags(prompt.size(), 0);
++        out_flags[1] = 1; // forces n_outputs > 0 in ubatch 0 while ubatch 1 follows
++        out_flags[7] = 1;
++        auto b = make_batch(test_ctx.get(), prompt, 0, out_flags);
++        REQUIRE(test_ctx->decode(b) == 0);
++        n_splits = ggml_backend_sched_get_n_splits(test_ctx->get_sched());
++        REQUIRE(n_splits >= 1);
++    }
++    require_close(read_logits(test_ctx.get(), 1, n_vocab), ref_u0_logits);
++    require_close(read_logits(test_ctx.get(), 7, n_vocab), ref_u1_logits);
++
++    {
++        auto b = make_batch(test_ctx.get(), { follow }, static_cast<llama_pos>(prompt.size()), { 1 });
++        REQUIRE(test_ctx->decode(b) == 0);
++    }
++    require_close(read_logits(test_ctx.get(), 0, n_vocab), ref_follow);
++    return n_splits;
++}
++
++struct abort_counter {
++    int calls = 0;
++    int abort_after = -1;
++};
++
++bool count_or_abort(void * user_data) {
++    auto * state = static_cast<abort_counter *>(user_data);
++    ++state->calls;
++    return state->abort_after >= 0 && state->calls > state->abort_after;
++}
++
++void verify_abort_on_ubatch1(const char * model_path) {
++    auto mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    model_ptr model(llama_model_load_from_file(model_path, mparams));
++    REQUIRE(model != nullptr);
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++
++    auto make_ctx = [&]() {
++        auto cparams = llama_context_default_params();
++        cparams.n_ctx           = 64;
++        cparams.n_batch         = 16;
++        cparams.n_ubatch        = 4;
++        cparams.n_threads       = 1;
++        cparams.n_threads_batch = 1;
++        cparams.pooling_type    = LLAMA_POOLING_TYPE_NONE;
++        ctx_ptr ctx(llama_init_from_model(model.get(), cparams));
++        REQUIRE(ctx != nullptr);
++        return ctx;
++    };
++
++    // Measure abort_callback invocations for one 4-token ubatch so we can let ubatch 0
++    // complete (with n_outputs > 0) and abort inside ubatch 1.
++    int calls_per_ubatch = 0;
++    {
++        ctx_ptr probe = make_ctx();
++        abort_counter counter{};
++        llama_set_abort_callback(probe.get(), count_or_abort, &counter);
++        auto b = make_batch(probe.get(), { 1, 2, 3, 4 }, 0, { 1, 0, 0, 0 });
++        REQUIRE(probe->decode(b) == 0);
++        calls_per_ubatch = counter.calls;
++        REQUIRE(calls_per_ubatch > 0);
++    }
++
++    const std::vector<llama_token> batch_tokens{ 1, 2, 3, 4, 5, 6, 7, 8 };
++    ctx_ptr ref_ctx = make_ctx();
++    {
++        auto b = make_batch(ref_ctx.get(), { 1, 2, 3, 4 }, 0, { 0, 0, 0, 1 });
++        REQUIRE(ref_ctx->decode(b) == 0);
++    }
++    const auto ref_logits = read_logits(ref_ctx.get(), 3, n_vocab);
++
++    ctx_ptr abort_ctx = make_ctx();
++    abort_counter counter{ 0, calls_per_ubatch };
++    llama_set_abort_callback(abort_ctx.get(), count_or_abort, &counter);
++    {
++        std::vector<int8_t> out_flags(batch_tokens.size(), 0);
++        out_flags[1] = 1;
++        out_flags[7] = 1;
++        auto b = make_batch(abort_ctx.get(), batch_tokens, 0, out_flags);
++        REQUIRE(abort_ctx->decode(b) == 2);
++    }
++    llama_set_abort_callback(abort_ctx.get(), nullptr, nullptr);
++    llama_synchronize(abort_ctx.get());
++    REQUIRE(llama_memory_seq_rm(llama_get_memory(abort_ctx.get()), 0, -1, -1));
++
++    // After ubatch 1 aborts and the sequence is reset, re-decoding [1..4] from pos 0 matches reference.
++    {
++        auto b = make_batch(abort_ctx.get(), { 1, 2, 3, 4 }, 0, { 0, 0, 0, 1 });
++        REQUIRE(abort_ctx->decode(b) == 0);
++    }
++    require_close(read_logits(abort_ctx.get(), 3, n_vocab), ref_logits);
++}
++
++} // namespace
++
++int skippy_test_ubatch_sync_guard(const char * model_path) {
++    ggml_backend_load_all();
++    ggml_backend_dev_t gpu_dev = find_gpu_device();
++    int gpu_splits = 0;
++    if (gpu_dev != nullptr) {
++        gpu_splits = verify_multi_ubatch_with_ubatch0_outputs(model_path, gpu_dev);
++    }
++    verify_multi_ubatch_with_ubatch0_outputs(model_path, nullptr);
++    verify_abort_on_ubatch1(model_path);
++    std::printf("ubatch sync guard: ok (gpu=%s splits=%d)\n",
++            gpu_dev != nullptr ? ggml_backend_dev_name(gpu_dev) : "none", gpu_splits);
++    return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+

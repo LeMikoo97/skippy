@@ -1,0 +1,2038 @@
+From b3f9b3912a508eed3ffac3a781331b435c68679e Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Fri, 27 Nov 2026 22:57:08 +1100
+Subject: [PATCH] llama: run a prompt chunk and the decodes of other sequences
+ in one ubatch
+
+A hybrid model's memory splits a batch with split_equal, which takes the
+same number of tokens from every sequence. A batch with a prompt chunk
+for one sequence and one decode token for each of the others became two
+ubatches: one token of every sequence, then the rest of the prompt. Each
+ubatch is a full pass over the weights, so a mixed step cost about two
+steps, and the decodes waited for the prompt.
+
+split_equal_grouped takes from every sequence set up to one level, the
+most that fits n_ubatch, so short sets fit whole and the long one takes
+the rest. The sets form up to four groups of equal length. A grouped
+ubatch lists the tokens and the unique seq ids group by group, and gives
+each group a view that shares its arrays at the group's offset.
+
+The models that opt in (qwen35, qwen35moe) run the projections and the
+attention output once over all the tokens. Per group, they run the conv
+and gated delta net on views of the projections and of the states, which
+build_rs reads once, and write the states of the group's cells. With
+kv_rows, attention runs per group too, over the cell lists of the group's
+view, so a decode does not read the cells of the prompt's sequence.
+
+An equal ubatch is one group, and builds the same graph as before.
+Grouped graphs are not reused. LLAMA_GROUPED_UBATCH_DISABLE keeps the
+equal splits, to measure against them.
+
+On main the recurrent memory keeps one state per cell and replays the
+inputs of a short ubatch (rs_replay) where it kept rollback snapshots
+before. A grouped ubatch applies that rule per group, with the group's
+length, as find_slot applies it per sequence set: a group of 2 to
+n_rs_seq + 1 tokens keeps its inputs pending and can be rolled back,
+while a longer group or a single token in the same ubatch commits. The
+pending rows are read once for the whole ubatch, like the states, and
+each group replays and stores the rows of its own cells. Main passes the
+K and V scales to the attention op, so the per-group attention passes
+them too.
+
+Port decision, the conservative reading: with rs_replay on (rollback
+tokens above zero, as speculative decoding asks) the memory keeps the
+equal splits unless LLAMA_GROUPED_UBATCH_REPLAY is set, so a model that
+rolls back runs main's splits and graphs until grouped replay is
+measured on GPUs. Without rs_replay, grouping is on as before.
+
+skippy-recurrent-retention decodes mixed steps of three sequences, with
+rollback tokens 0 and 2, and requires each to be one ubatch whose rows,
+accepted rollbacks and following replays match the same sequences
+decoded one per batch, within 1e-5 relative as live_graph_reference.h
+compares logits across graph shapes (Metal runs a one-sequence batch
+with other kernels); with rollback 2 and the variable unset it requires
+the old splits instead.
+---
+ src/llama-batch.cpp                      | 227 ++++++++++++++++++++++-
+ src/llama-batch.h                        |  48 ++++-
+ src/llama-graph.cpp                      |  81 +++++++-
+ src/llama-graph.h                        |  19 ++
+ src/llama-kv-cache.cpp                   |   8 +-
+ src/llama-kv-cache.h                     |   3 +
+ src/llama-memory-hybrid.cpp              |  23 ++-
+ src/llama-memory-hybrid.h                |   6 +
+ src/llama-memory-recurrent.cpp           |  16 +-
+ src/llama-model.h                        |   3 +
+ src/models/delta-net-base.cpp            | 164 ++++++++++++----
+ src/models/models.h                      | 118 +++++++++++-
+ src/models/qwen35.cpp                    | 148 ++++++++++-----
+ src/models/qwen35moe.cpp                 | 109 +++++++----
+ src/skippy/tests/recurrent_retention.cpp | 138 ++++++++++++++
+ tests/test-batch-alloc.cpp               | 172 +++++++++++++++++
+ 16 files changed, 1131 insertions(+), 152 deletions(-)
+
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index cf1dfe8c6f9efdd687e45c7db6c886601044bcd5..5ecdca99681d734d79700ef41b577302d99bf767 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -12,6 +12,70 @@
+ #include <algorithm>
+ #include <sstream>
+ 
++llama_ubatch_group llama_ubatch::group(uint32_t ig) const {
++    if (!is_grouped()) {
++        GGML_ASSERT(ig == 0);
++
++        return { n_seq_tokens, n_seqs, 0, 0 };
++    }
++
++    return data->groups.at(ig);
++}
++
++static llama_ubatch_group llama_ubatch_group_of(const llama_ubatch & ubatch, uint32_t s) {
++    for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
++        const auto g = ubatch.group(ig);
++
++        if (s < g.i_seq + g.n_seqs) {
++            return g;
++        }
++    }
++
++    GGML_ABORT("%s: sequence set %u is not in the ubatch", __func__, s);
++}
++
++uint32_t llama_ubatch::seq_token_begin(uint32_t s) const {
++    const auto g = llama_ubatch_group_of(*this, s);
++
++    return g.i_token + (s - g.i_seq)*g.n_seq_tokens;
++}
++
++uint32_t llama_ubatch::seq_n_tokens(uint32_t s) const {
++    return llama_ubatch_group_of(*this, s).n_seq_tokens;
++}
++
++llama_ubatch llama_ubatch::group_view(uint32_t ig) const {
++    GGML_ASSERT(is_grouped());
++
++    const auto & g = data->groups.at(ig);
++
++    llama_ubatch res {
++        /*.b_equal_seqs =*/ true,
++        /*.n_tokens     =*/ g.n_seq_tokens*g.n_seqs,
++        /*.n_seq_tokens =*/ g.n_seq_tokens,
++        /*.n_seqs       =*/ g.n_seqs,
++        /*.n_seqs_unq   =*/ g.n_seqs,
++        /*.n_pos        =*/ n_pos,
++        /*.token        =*/ nullptr,
++        /*.embd         =*/ nullptr,
++        /*.embd_state   =*/ nullptr,
++        /*.embd_row     =*/ nullptr,
++        /*.pos          =*/ pos + g.i_token,
++        /*.n_seq_id     =*/ n_seq_id + g.i_token,
++        /*.seq_id       =*/ seq_id + g.i_token,
++        /*.seq_id_unq   =*/ seq_id_unq + g.i_seq,
++        /*.seq_idx      =*/ nullptr,
++        /*.output       =*/ output + g.i_token,
++        /*.type         =*/ nullptr,
++        /*.decision_order =*/ nullptr,
++        /*.decision_group =*/ nullptr,
++        /*.data         =*/ nullptr,
++        /*.n_pos_stride =*/ pos_stride(),
++    };
++
++    return res;
++}
++
+ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
+     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");
+     debug = LLAMA_BATCH_DEBUG ? atoi(LLAMA_BATCH_DEBUG) : 0;
+@@ -360,6 +424,7 @@ bool llama_batch_allocr::init(
+             /*.decision_order =*/ decision_order.empty() ? nullptr : decision_order.data(),
+             /*.decision_group =*/ decision_group.empty() ? nullptr : decision_group.data(),
+             /*.data         =*/ {},
++            /*.n_pos_stride =*/ (uint32_t) batch.n_tokens,
+         };
+ 
+         ubatch_print(ubatch, debug);
+@@ -587,6 +652,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t
+         /*.decision_order =*/ nullptr,
+         /*.decision_group =*/ nullptr,
+         /*.data         =*/ std::move(udata),
++        /*.n_pos_stride =*/ n_tokens,
+     };
+ 
+     return res;
+@@ -834,6 +900,128 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+     return ubatch_add(idxs, n_seqs, true);
+ }
+ 
++llama_ubatch llama_batch_allocr::split_equal_grouped(uint32_t n_ubatch, uint32_t n_keep_tail, uint32_t n_groups_max) {
++    if (has_cpl || n_groups_max < 2) {
++        return split_equal(n_ubatch, false, n_keep_tail);
++    }
++
++    // without coupled sequences, two sequence sets are either equal or disjoint
++    std::vector<seq_set_t> cur_seq_set;
++
++    for (int32_t i = 0; i < batch.n_tokens && cur_seq_set.size() < n_ubatch; ++i) {
++        if (used[i] || std::find(cur_seq_set.begin(), cur_seq_set.end(), seq_set[i]) != cur_seq_set.end()) {
++            continue;
++        }
++
++        cur_seq_set.push_back(seq_set[i]);
++    }
++
++    const uint32_t n_seqs = cur_seq_set.size();
++
++    if (n_seqs == 0) {
++        return {};
++    }
++
++    std::vector<int32_t>  cur_idx(n_seqs, 0);
++    std::vector<uint32_t> n_left (n_seqs);
++
++    for (uint32_t s = 0; s < n_seqs; ++s) {
++        const auto & seq_idxs = seq_set_map[cur_seq_set[s]];
++
++        while (used[seq_idxs[cur_idx[s]]]) {
++            ++cur_idx[s];
++        }
++
++        n_left[s] = (uint32_t) (seq_idxs.size() - cur_idx[s]);
++    }
++
++    // the largest level such that taking min(n_left, level) tokens of every set fits n_ubatch
++    std::vector<uint32_t> n_sorted = n_left;
++    std::sort(n_sorted.begin(), n_sorted.end());
++
++    uint32_t n_level = 0;
++    uint32_t n_whole = 0; // tokens of the sets that fit whole
++
++    for (uint32_t k = 0; k < n_seqs; ++k) {
++        const uint32_t n_max = (n_ubatch - n_whole)/(n_seqs - k);
++
++        if (n_max < n_sorted[k]) {
++            n_level = n_max;
++            break;
++        }
++
++        n_level  = n_sorted[k];
++        n_whole += n_sorted[k];
++    }
++
++    std::vector<uint32_t> n_take(n_seqs);
++
++    for (uint32_t s = 0; s < n_seqs; ++s) {
++        n_take[s] = std::min(n_left[s], n_level);
++
++        // a set that does not finish here leaves at least n_keep_tail tokens, see split_equal
++        if (n_take[s] < n_left[s] && n_left[s] - n_take[s] < n_keep_tail) {
++            n_take[s] = n_left[s] > n_keep_tail ? n_left[s] - n_keep_tail : 0;
++        }
++    }
++
++    // a group per distinct length, in the order of the sets; the sets of the groups past n_groups_max wait
++    std::vector<uint32_t> group_len;
++
++    for (uint32_t s = 0; s < n_seqs; ++s) {
++        if (n_take[s] > 0 && std::find(group_len.begin(), group_len.end(), n_take[s]) == group_len.end()) {
++            group_len.push_back(n_take[s]);
++        }
++    }
++
++    if (group_len.empty()) {
++        // every set has fewer than n_keep_tail tokens left and does not fit whole
++        return split_equal(n_ubatch, false, n_keep_tail);
++    }
++
++    if (group_len.size() > n_groups_max) {
++        group_len.resize(n_groups_max);
++    }
++
++    std::vector<int32_t> idxs;
++    std::vector<llama_ubatch_group> groups;
++
++    uint32_t n_seqs_cur = 0;
++
++    for (const uint32_t len : group_len) {
++        llama_ubatch_group g = { len, 0, (uint32_t) idxs.size(), n_seqs_cur };
++
++        for (uint32_t s = 0; s < n_seqs; ++s) {
++            if (n_take[s] != len) {
++                continue;
++            }
++
++            const auto & seq_idxs = seq_set_map[cur_seq_set[s]];
++
++            for (uint32_t k = 0; k < len; ++k) {
++                const int32_t idx = seq_idxs[cur_idx[s] + k];
++
++                idxs.push_back(idx);
++
++                used[idx] = true;
++                ++n_used;
++            }
++
++            ++g.n_seqs;
++        }
++
++        n_seqs_cur += g.n_seqs;
++
++        groups.push_back(g);
++    }
++
++    if (groups.size() == 1) {
++        return ubatch_add(idxs, n_seqs_cur, true);
++    }
++
++    return ubatch_add(idxs, n_seqs_cur, false, std::move(groups));
++}
++
+ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+     // find the first unused token
+     uint32_t cur_idx = 0;
+@@ -911,10 +1099,13 @@ void llama_batch_allocr::clear() {
+     std::fill(seq_idx.begin(), seq_idx.end(), -1);
+ }
+ 
+-llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs) {
++llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs, std::vector<llama_ubatch_group> groups) {
+     const uint32_t n_tokens = idxs.size();
+ 
+-    assert(n_tokens%n_seqs == 0);
++    const bool grouped = !groups.empty();
++
++    assert(grouped || n_tokens%n_seqs == 0);
++    assert(!grouped || !equal_seqs);
+ 
+     auto udata = std::make_shared<llama_ubatch::data_t>();
+ 
+@@ -1015,17 +1206,31 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         seq_id_ptr += udata->n_seq_id[i];
+     }
+ 
+-    for (uint32_t s = 0; s < n_seq_max; ++s) {
+-        if (seq_set_unq.test(s)) {
+-            udata->seq_idx[s] = udata->seq_id_unq.size();
+-            udata->seq_id_unq.push_back(s);
++    if (!grouped) {
++        for (uint32_t s = 0; s < n_seq_max; ++s) {
++            if (seq_set_unq.test(s)) {
++                udata->seq_idx[s] = udata->seq_id_unq.size();
++                udata->seq_id_unq.push_back(s);
++            }
+         }
++    } else {
++        // the sequence sets of a grouped ubatch are single sequences, listed in their order
++        for (const auto & g : groups) {
++            for (uint32_t k = 0; k < g.n_seqs; ++k) {
++                const llama_seq_id seq_id = udata->seq_id[g.i_token + k*g.n_seq_tokens][0];
++
++                udata->seq_idx[seq_id] = udata->seq_id_unq.size();
++                udata->seq_id_unq.push_back(seq_id);
++            }
++        }
++
++        udata->groups = std::move(groups);
+     }
+ 
+     llama_ubatch res {
+         /*.b_equal_seqs =*/ equal_seqs,
+         /*.n_tokens     =*/ n_tokens,
+-        /*.n_seq_tokens =*/ n_tokens/n_seqs,
++        /*.n_seq_tokens =*/ grouped ? 0 : n_tokens/n_seqs,
+         /*.n_seqs       =*/ n_seqs,
+         /*.n_seqs_unq   =*/ (uint32_t) udata->seq_id_unq.size(),
+         /*.n_pos        =*/ n_pos_per_embd,
+@@ -1044,6 +1249,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         /*.decision_order =*/ udata->decision_order.empty() ? nullptr : udata->decision_order.data(),
+         /*.decision_group =*/ udata->decision_group.empty() ? nullptr : udata->decision_group.data(),
+         /*.data         =*/ std::move(udata),
++        /*.n_pos_stride =*/ n_tokens,
+     };
+ 
+     if (debug > 0) {
+@@ -1063,6 +1269,13 @@ void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
+         LLAMA_LOG_DEBUG("%s:   n_seqs       = %d\n", __func__, ubatch.n_seqs);
+         LLAMA_LOG_DEBUG("%s:   n_seqs_unq   = %d\n", __func__, ubatch.n_seqs_unq);
+ 
++        if (ubatch.is_grouped()) {
++            for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
++                const auto g = ubatch.group(ig);
++                LLAMA_LOG_DEBUG("%s:   group %u      = %u seqs x %u tokens from token %u\n", __func__, ig, g.n_seqs, g.n_seq_tokens, g.i_token);
++            }
++        }
++
+         std::stringstream ss_seq_id_unq;
+         std::stringstream ss_seq_idx;
+ 
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index 9b4c5a7dc59d5b7ebb60c6f2978224cb5e867524..db9f3e30a4e3faf2b63225030dae549c3010c1dc 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -13,12 +13,41 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++// a run of sequence sets of equal length in a grouped ubatch
++struct llama_ubatch_group {
++    uint32_t n_seq_tokens; // tokens per sequence set
++    uint32_t n_seqs;       // sequence sets in the group
++    uint32_t i_token;      // first token of the group in the ubatch
++    uint32_t i_seq;        // first sequence set of the group in the ubatch
++};
++
+ // keep this struct lightweight
+ struct llama_ubatch {
+     bool equal_seqs() const {
+         return b_equal_seqs != 0;
+     }
+ 
++    // grouped: the sequence sets form runs of different lengths and n_seq_tokens is 0, see split_equal_grouped()
++    // seq_id_unq lists the seq ids in the order of the sequence sets, so that each group has a slice of it
++    bool is_grouped() const {
++        return data && !data->groups.empty();
++    }
++
++    uint32_t n_groups() const {
++        return is_grouped() ? (uint32_t) data->groups.size() : 1;
++    }
++
++    // an equal ubatch is a single group
++    llama_ubatch_group group(uint32_t ig) const;
++
++    // first token and number of tokens of sequence set s, for an equal or a grouped ubatch
++    uint32_t seq_token_begin(uint32_t s) const;
++    uint32_t seq_n_tokens   (uint32_t s) const;
++
++    // non-owning equal ubatch over the tokens of group ig, valid while this ubatch lives
++    // only the sequence, position and output arrays are set, seq_idx is not
++    llama_ubatch group_view(uint32_t ig) const;
++
+     // typical for M-RoPE cases:
+     //   0 - sequential position of the tokens/embeddings in the sequence
+     //   1 - y position in the image
+@@ -81,10 +110,20 @@ struct llama_ubatch {
+         std::vector<int32_t>        decision_group;
+ 
+         std::vector<llama_seq_id> seq_id_data;
++
++        std::vector<llama_ubatch_group> groups; // grouped ubatch only
+     };
+ 
+     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
+     std::shared_ptr<data_t> data;
++
++    // distance between the position sections of pos, 0 - n_tokens
++    // a group view reads the positions of the ubatch it views in place
++    uint32_t n_pos_stride = 0;
++
++    uint32_t pos_stride() const {
++        return n_pos_stride > 0 ? n_pos_stride : n_tokens;
++    }
+ };
+ 
+ // crash if a mixed ubatch reaches code that expects only tokens or only embd
+@@ -197,6 +236,12 @@ public:
+     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
+     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
+ 
++    // like split_equal, but the sequence sets of a ubatch may form up to n_groups_max runs of different lengths,
++    //   so that short sequence sets (f.ex. one token to decode) share a ubatch with a long one (a prompt)
++    // every sequence set takes up to the same number of tokens, the most that fit n_ubatch
++    // coupled sequences fall back to split_equal
++    llama_ubatch split_equal_grouped(uint32_t n_ubatch, uint32_t n_keep_tail, uint32_t n_groups_max);
++
+     // sequence-set-wise split - each ubatch contains a single sequence-set
+     // TODO: extend to support multiple _full_ sequences in the ubatch
+     llama_ubatch split_seq(uint32_t n_ubatch);
+@@ -210,7 +255,8 @@ private:
+ 
+     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
+     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
+-    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
++    // groups: the runs of a grouped ubatch, empty otherwise
++    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs, std::vector<llama_ubatch_group> groups = {});
+ 
+     // for debugging, start with LLAMA_BATCH_DEBUG=2
+     void ubatch_print(const llama_ubatch & ubatch, int debug);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 49229263a58c6fe971a451e4fca257a3fa77ebd4..79b788ee16e7261b662cc65c87f1f74065df0613 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -141,18 +141,17 @@ static bool can_reuse_attn_mask(
+     return res;
+ }
+ 
+-// KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
++// KQ mask over the cell lists of kv_rows, or over the whole cache if n_kv_rows is 0
+ static llm_attn_mask build_attn_inp_attn_mask(
+         ggml_context * ctx,
+         const llama_kv_cache_context * mctx,
+         const llama_ubatch & ubatch,
+-        const llama_cparams & cparams) {
++        const llama_cparams & cparams,
++        uint32_t n_kv_rows) {
+     llm_attn_mask attn_mask;
+ 
+     attn_mask.n_kv = mctx->get_n_kv();
+ 
+-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+-
+     if (n_kv_rows == 0) {
+         attn_mask.rows = nullptr;
+         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
+@@ -171,6 +170,14 @@ static llm_attn_mask build_attn_inp_attn_mask(
+     return attn_mask;
+ }
+ 
++static llm_attn_mask build_attn_inp_attn_mask(
++        ggml_context * ctx,
++        const llama_kv_cache_context * mctx,
++        const llama_ubatch & ubatch,
++        const llama_cparams & cparams) {
++    return build_attn_inp_attn_mask(ctx, mctx, ubatch, cparams, cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0);
++}
++
+ // impl
+ 
+ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+@@ -775,6 +782,16 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+     }
++
++    set_input_group_masks(mctx, ubatch);
++}
++
++void llm_graph_input_attn_kv::set_input_group_masks(const llama_kv_cache_context * attn_ctx, const llama_ubatch * ubatch) const {
++    for (uint32_t ig = 0; ig < self_attn_mask_groups.size(); ++ig) {
++        const llama_ubatch view = ubatch->group_view(ig);
++
++        attn_ctx->set_input_attn_mask(self_attn_mask_groups[ig], &view, cparams.causal_attn);
++    }
+ }
+ 
+ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+@@ -1385,6 +1402,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+ 
+     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
+     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
++    inp_attn->set_input_group_masks(mctx->get_attn(), ubatch);
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+@@ -2168,6 +2186,9 @@ void llm_graph_context::request_inputs(llm_graph_input_attn_kv * input) const {
+     request_input(input->self_k_idxs, "attention.key_indices");
+     request_input(input->self_v_idxs, "attention.value_indices");
+     request_attn_mask(input->self_attn_mask, "attention.mask");
++    for (const auto & mask : input->self_attn_mask_groups) {
++        request_attn_mask(mask, "attention.mask");
++    }
+     // rotation matrices live in cache buffers, so they are persistent reads, not ubatch inputs
+     state_read_rotation(input->self_k_rot);
+     state_read_rotation(input->self_v_rot);
+@@ -4057,6 +4078,34 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+     return cur;
+ }
+ 
++ggml_tensor * llm_graph_context::build_attn_mha_groups(
++        const std::vector<llm_attn_mask> & masks,
++        ggml_tensor * q,
++        ggml_tensor * k,
++        ggml_tensor * v,
++        ggml_tensor * sinks,
++              float   kq_scale,
++                int   il,
++        ggml_tensor * k_scale,
++        ggml_tensor * v_scale) const {
++    GGML_ASSERT(masks.size() == ubatch.n_groups());
++
++    ggml_tensor * res = nullptr;
++
++    for (uint32_t ig = 0; ig < masks.size(); ++ig) {
++        const auto g = ubatch.group(ig);
++
++        ggml_tensor * q_g = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], (int64_t) g.n_seq_tokens*g.n_seqs, q->nb[1], q->nb[2], g.i_token*q->nb[2]);
++
++        ggml_tensor * cur = build_attn_mha(q_g, k, v, nullptr, masks[ig].raw, masks[ig].rows, sinks, nullptr, 0, kq_scale, il, nullptr, nullptr,
++                k_scale, v_scale);
++
++        res = res ? ggml_concat(ctx0, res, cur, 1) : cur;
++    }
++
++    return res;
++}
++
+ llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() const {
+     auto inp = std::make_unique<llm_graph_input_attn_no_cache>(hparams, cparams);
+ 
+@@ -4159,7 +4208,16 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
+         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
+ 
+-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
++        // a single list over the cells of every sequence would cover the contexts of all the groups for each token
++        if (ubatch.is_grouped() && cparams.fused_kv_rows && mctx_cur->get_n_kv_rows() > 0) {
++            for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
++                const llama_ubatch view = ubatch.group_view(ig);
++
++                inp->self_attn_mask_groups.push_back(build_attn_inp_attn_mask(ctx0, mctx_cur, view, cparams, mctx_cur->get_n_kv_rows(view)));
++            }
++        } else {
++            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
++        }
+     }
+ 
+     inp->self_k_rot = mctx_cur->get_k_rot();
+@@ -4264,8 +4322,17 @@ ggml_tensor * llm_graph_context::build_attn(
+     const auto & kq_mask = inp->self_attn_mask.raw;
+     const auto & kv_rows = inp->self_attn_mask.rows;
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, nullptr, nullptr,
+-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++    ggml_tensor * cur = nullptr;
++
++    if (inp->self_attn_mask_groups.empty()) {
++        cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, nullptr, nullptr,
++                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++    } else {
++        GGML_ASSERT(kq_b == nullptr);
++
++        cur = build_attn_mha_groups(inp->self_attn_mask_groups, q, k, v, sinks, kq_scale, il,
++                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++    }
+     cb(cur, "kqv_out", il);
+ 
+     if (inp->self_v_rot[il]) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 8f2faf06cb6a6fb4690379156e40af0430bbdec3..8189d9bcd077eb0301d86e90ba9feedcaddebe97 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -504,6 +504,11 @@ public:
+ 
+     llm_attn_mask self_attn_mask;
+ 
++    // grouped ubatch with kv_rows: the mask of each group view instead of self_attn_mask
++    std::vector<llm_attn_mask> self_attn_mask_groups;
++
++    void set_input_group_masks(const llama_kv_cache_context * attn_ctx, const llama_ubatch * ubatch) const;
++
+     // note: assumes v_rot^2 == I
+     std::vector<ggml_tensor *> self_k_rot;
+     std::vector<ggml_tensor *> self_v_rot;
+@@ -1012,7 +1017,9 @@ struct llm_graph_params {
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
+         // first check the ubatch
++        // the per-group nodes of a grouped ubatch follow its group sizes
+         bool can_reuse_ubatch =
++            !ubatch.is_grouped() && !other.ubatch.is_grouped() &&
+             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
+             ubatch.n_tokens     == other.ubatch.n_tokens &&
+             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
+@@ -1618,6 +1625,18 @@ struct llm_graph_context {
+             ggml_tensor * k_scale = nullptr,
+             ggml_tensor * v_scale = nullptr) const;
+ 
++    // build_attn_mha for each group of a grouped ubatch, with the mask of its view
++    ggml_tensor * build_attn_mha_groups(
++            const std::vector<llm_attn_mask> & masks,
++            ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
++            ggml_tensor * k,
++            ggml_tensor * v,
++            ggml_tensor * sinks,
++                  float   kq_scale,
++                    int   il,
++            ggml_tensor * k_scale = nullptr,
++            ggml_tensor * v_scale = nullptr) const;
++
+     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+ 
+     ggml_tensor * build_attn(
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index c030afcfe3822f9baf928f957f71cb88f20e7df2..741c65b0b50449a23f51c1e8f548eeb46e9d2a93 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -3388,8 +3388,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+             const llama_pos p1 = ubatch->pos[iq];
+ 
+             // for M-RoPE
+-            const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
+-            const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
++            const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->pos_stride()*2] : 0;
++            const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->pos_stride()]   : 0;
+ 
+             const uint64_t idst = n_kv*i;
+ 
+@@ -4956,6 +4956,10 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
+     return n_kv_rows;
+ }
+ 
++uint32_t llama_kv_cache_context::get_n_kv_rows(const llama_ubatch & view) const {
++    return kv->get_n_kv_rows(view);
++}
++
+ uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
+     // Full-cache and update contexts do not carry a concrete ubatch/slot pair.
+     if (ubatches.empty() || sinfos.empty() || i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 52c06ffa44be8c62c2eab7b3671006d33a0702b6..1be118c4d8d8c599685f6be7ddc180782088546e 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -542,6 +542,9 @@ public:
+     uint32_t get_n_kv_rows() const;
+     uint32_t get_n_kv_pos_contiguous() const;
+ 
++    // the rows of a group view of the current ubatch, see llama_ubatch::group_view()
++    uint32_t get_n_kv_rows(const llama_ubatch & view) const;
++
+     ggml_type type_k() const;
+     ggml_type type_v() const;
+ 
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index a93e256b05a72012d032597425ecbbbe49384b97..4f14fa5c3ec62ee799e6af78f09059a0dcc2435d 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -4,6 +4,8 @@
+ #include "llama-model.h"
+ #include "llama-context.h"
+ 
++#include <cstdlib>
++
+ //
+ // llama_memory_hybrid
+ //
+@@ -65,7 +67,20 @@ llama_memory_hybrid::llama_memory_hybrid(
+         filter_recr == nullptr ?
+             [&](int32_t il) { return hparams.is_recr(il); }
+             : filter_recr
+-    )) {}
++    )) {
++    // the caller may keep the equal splits, to measure grouped ubatches against them
++    grouped_ubatches = model.graph_takes_grouped_ubatches();
++    if (grouped_ubatches && getenv("LLAMA_GROUPED_UBATCH_DISABLE")) {
++        LLAMA_LOG_INFO("%s: LLAMA_GROUPED_UBATCH_DISABLE set, disabling grouped ubatches\n", __func__);
++        grouped_ubatches = false;
++    }
++    // with rs_replay a grouped ubatch replays each group's pending inputs; until that is measured
++    // on GPUs, rollback keeps the equal splits unless LLAMA_GROUPED_UBATCH_REPLAY asks for groups
++    if (grouped_ubatches && mem_recr->rs_replay && !getenv("LLAMA_GROUPED_UBATCH_REPLAY")) {
++        LLAMA_LOG_INFO("%s: rs_replay without LLAMA_GROUPED_UBATCH_REPLAY, keeping equal splits\n", __func__);
++        grouped_ubatches = false;
++    }
++}
+ 
+ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+     do {
+@@ -88,8 +103,12 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
+                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+                 //   so that the rollback snapshots remain valid
+                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
++                const uint32_t n_keep_tail = n_rs_seq > 0 ? n_rs_seq + 1 : 0;
+ 
+-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
++                // a prompt chunk shares the ubatch with the decodes of the other sequences
++                ubatch = unified && grouped_ubatches ?
++                    balloc.split_equal_grouped(n_ubatch, n_keep_tail, n_ubatch_groups_max) :
++                    balloc.split_equal(n_ubatch, !unified, n_keep_tail);
+             }
+ 
+             if (ubatch.n_tokens == 0) {
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4df21f1515508a37de76f254af14e0c59f5beea..8c77d4353f8406f0084834bc6cf21850b492e0fb 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -85,10 +85,16 @@ public:
+     llama_memory_recurrent * get_mem_recr() const;
+ 
+ private:
++    // each group adds per-group recurrent and attention nodes to the graph
++    static constexpr uint32_t n_ubatch_groups_max = 4;
++
+     const llama_hparams & hparams;
+ 
+     const std::unique_ptr<llama_kv_cache> mem_attn;
+     const std::unique_ptr<llama_memory_recurrent> mem_recr;
++
++    // split unified batches with split_equal_grouped()
++    bool grouped_ubatches = false;
+ };
+ 
+ class llama_memory_hybrid_context : public llama_memory_context_i {
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 907122b073301da8a6f87c07076e9243c751c261..92eba50c06ff63b965ef5530e6c66c48bbde6428 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -615,8 +615,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
+ }
+ 
+ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+-    const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
+-    const uint32_t n_seqs       = ubatch.n_seqs;
++    const uint32_t n_seqs = ubatch.n_seqs;
+ 
+     // if we have enough unused cells before the current head ->
+     //   better to start searching from the beginning of the cache, hoping to fill it
+@@ -628,15 +627,15 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+     // each cache cell can store the state for a whole sequence.
+     // A slot should be always be contiguous.
+ 
+-    // can only process batches with an equal number of new tokens in each sequence
+-    GGML_ASSERT(ubatch.equal_seqs());
++    // can only process batches with an equal number of new tokens in each sequence, or in each group of sequences
++    GGML_ASSERT(ubatch.equal_seqs() || ubatch.is_grouped());
+ 
+     int32_t min = size - 1;
+     int32_t max = 0;
+ 
+     // everything should fit if all seq_ids are smaller than the max
+     for (uint32_t s = 0; s < n_seqs; ++s) {
+-        const uint32_t i = s*n_seq_tokens; // first token of sequence set s
++        const uint32_t i = ubatch.seq_token_begin(s); // first token of sequence set s
+         const uint32_t n_seq_id = ubatch.n_seq_id[i];
+ 
+         for (uint32_t j = 0; j < n_seq_id; ++j) {
+@@ -699,7 +698,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+ 
+     // find usable cell range
+     for (uint32_t s = 0; s < n_seqs; ++s) {
+-        const uint32_t i = s*n_seq_tokens;
++        const uint32_t i = ubatch.seq_token_begin(s);
+         const llama_seq_id seq_id = ubatch.seq_id[i][0];
+         auto & seq_meta = cells[seq_id];
+         bool has_cell = false;
+@@ -739,7 +738,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+ 
+     // gather and re-order
+     for (uint32_t s = 0; s < n_seqs; ++s) {
+-        const uint32_t i = s*n_seq_tokens;
++        const uint32_t i = ubatch.seq_token_begin(s);
+         const int32_t dst_id = s + min;
+         const int32_t src_id = cells[ubatch.seq_id[i][0]].tail;
+         if (dst_id != src_id) {
+@@ -770,7 +769,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+ 
+     // update the pos of the used seqs
+     for (uint32_t s = 0; s < n_seqs; ++s) {
+-        const uint32_t i = s*n_seq_tokens;
++        const uint32_t i = ubatch.seq_token_begin(s);
++        const uint32_t n_seq_tokens = ubatch.seq_n_tokens(s);
+         const llama_pos last_pos = ubatch.pos[i + n_seq_tokens - 1];
+         const int32_t cell_id = s + min;
+         auto & cell = cells[cell_id];
+diff --git a/src/llama-model.h b/src/llama-model.h
+index b7480fd9d012afe77b764ef1e1c1e75e833d4352..1c36f2835ca2dd7c0b8e17344d0da15aae10ed57 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1076,6 +1076,9 @@ struct llama_model {
+     // apply Hadamard transform to the lightning indexer keys
+     virtual bool lid_k_hdmd() const { return false; }
+ 
++    // the graph runs the recurrent layers per group of a grouped ubatch, see llama_batch_allocr::split_equal_grouped()
++    virtual bool graph_takes_grouped_ubatches() const { return false; }
++
+     ggml_cgraph * build_graph(const llm_graph_params & params) const;
+ 
+     virtual void load_stats  (llama_model_loader & ml) = 0;
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 692a320ee144df1e1a5551552970a5e104654034..6bd984c276c4d031d4c11ba1d5b8bda8e41df6e9 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -57,16 +57,40 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
+         int64_t              conv_kernel_size,
+         int64_t              conv_channels,
+         int                  il) {
+-    const int64_t n_seqs = ubatch.n_seqs;
++    ggml_tensor * conv_states = build_conv_states(inp, conv_states_all, il);
+ 
++    return build_conv_state(inp, conv_states_all, conv_states, qkv_mixed, conv_kernel_size, conv_channels, ubatch.group(0), il);
++}
++
++ggml_tensor * llm_build_delta_net_base::build_conv_states(
++        llm_graph_input_rs * inp,
++        ggml_tensor *        conv_states_all,
++        int                  il) {
+     if (cparams.rs_replay) {
+-        return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
++        // the whole row: the conv window, then the pending columns
++        return build_rs(inp, conv_states_all, conv_states_all->ne[0], ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
+     }
+ 
+-    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs, skippy_state_kind::recurrent_conv, il);
++    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
+     cb(conv_states, "conv_states", il);
+ 
+-    conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
++    return conv_states;
++}
++
++ggml_tensor * llm_build_delta_net_base::build_conv_state(
++        llm_graph_input_rs *       inp,
++        ggml_tensor *              conv_states_all,
++        ggml_tensor *              conv_states,
++        ggml_tensor *              qkv_mixed,
++        int64_t                    conv_kernel_size,
++        int64_t                    conv_channels,
++        const llama_ubatch_group & g,
++        int                        il) {
++    if (cparams.rs_replay) {
++        return build_conv_state_replay(inp, conv_states_all, conv_states, qkv_mixed, conv_kernel_size - 1, conv_channels, g, il);
++    }
++
++    conv_states = ggml_reshape_3d(ctx0, build_group_states(conv_states, g), conv_kernel_size - 1, conv_channels, g.n_seqs);
+     cb(conv_states, "conv_states_reshaped", il);
+ 
+     qkv_mixed = ggml_transpose(ctx0, qkv_mixed);
+@@ -75,11 +99,27 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
+     ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
+     cb(conv_input, "conv_input", il);
+ 
+-    build_conv_state_store(inp, conv_states_all, conv_input, conv_kernel_size - 1, 0, il);
++    build_conv_state_store(inp, conv_states_all, conv_input, conv_kernel_size - 1, g.i_seq*conv_states_all->nb[1], il);
+ 
+     return conv_input;
+ }
+ 
++ggml_tensor * llm_build_delta_net_base::build_group_tokens(ggml_tensor * t, const llama_ubatch_group & g) const {
++    if (!ubatch.is_grouped()) {
++        return t;
++    }
++
++    return ggml_view_2d(ctx0, t, t->ne[0], (int64_t) g.n_seq_tokens*g.n_seqs, t->nb[1], g.i_token*t->nb[1]);
++}
++
++ggml_tensor * llm_build_delta_net_base::build_group_states(ggml_tensor * states, const llama_ubatch_group & g) const {
++    if (!ubatch.is_grouped()) {
++        return states;
++    }
++
++    return ggml_view_2d(ctx0, states, states->ne[0], g.n_seqs, states->nb[1], g.i_seq*states->nb[1]);
++}
++
+ // qkv selects one third of the shared convolution state row: Q, K or V.
+ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
+         llm_graph_input_rs * inp,
+@@ -130,6 +170,8 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
+ // the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
+ // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
+ // stays valid and the scheduler never re-plans.
++// A grouped ubatch applies the rule per group: n_seq_tokens is the length of the group, as find_slot takes it per
++// sequence set, and each group builds these nodes over its own cells.
+ static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
+     return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
+ }
+@@ -143,13 +185,30 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+         int                  il,
+         ggml_tensor *        hist_rows,
+         int64_t              blk) {
++    if (hist_rows == nullptr) {
++        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
++    }
++
++    return build_conv_state_replay(inp, conv_states_all, hist_rows, x, n_conv, channels, ubatch.group(0), il, blk);
++}
++
++ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
++        llm_graph_input_rs *       inp,
++        ggml_tensor *              conv_states_all,
++        ggml_tensor *              hist_rows,
++        ggml_tensor *              x,
++        int64_t                    n_conv,
++        int64_t                    channels,
++        const llama_ubatch_group & g,
++        int                        il,
++        int64_t                    blk) {
+     const auto * mctx_cur = inp->mctx;
+ 
+-    const auto kv_head = mctx_cur->get_head();
++    const auto kv_head = mctx_cur->get_head() + g.i_seq;
+ 
+     const int64_t n_hist       = n_conv + cparams.n_rs_seq + 1;
+-    const int64_t n_seqs       = ubatch.n_seqs;
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
++    const int64_t n_seqs       = g.n_seqs;
++    const int64_t n_seq_tokens = g.n_seq_tokens;
+ 
+     GGML_ASSERT(conv_states_all->ne[0] % (channels*n_hist) == 0);
+     const int64_t n_blk = conv_states_all->ne[0] / (channels*n_hist);
+@@ -158,10 +217,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
+     GGML_ASSERT(n_conv <= inp->n_conv);
+ 
+-    if (hist_rows == nullptr) {
+-        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs, skippy_state_kind::recurrent_conv, il);
+-    }
+-    GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
++    GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == ubatch.n_seqs);
++    hist_rows = build_group_states(hist_rows, g);
+ 
+     // channels first: [window | pending], the histories of a row one after the other
+     ggml_tensor * hist = nullptr;
+@@ -175,6 +232,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+ 
+     ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
+     GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
++    win_cols = build_group_states(win_cols, g);
+ 
+     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
+     // (built channels first, a transposed concat is much slower than a concat and a transpose)
+@@ -197,23 +255,46 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+     return conv_input;
+ }
+ 
+-ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
++llm_delta_net_pending llm_build_delta_net_base::build_recurrent_pending(
+         llm_graph_input_rs * inp,
+-        ggml_tensor *        ssm_states_all,
+-        ggml_tensor *        q,
+-        ggml_tensor *        k,
+-        ggml_tensor *        v,
+-        ggml_tensor *        g,
+-        ggml_tensor *        b,
+-        ggml_tensor *        s,
+         int                  il) {
++    if (!cparams.rs_replay) {
++        return {};
++    }
++
++    const auto * mctx_cur = inp->mctx;
++
++    const auto gather = [&](ggml_tensor * rows) {
++        // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
++        return build_rs(inp, rows, rows->ne[0], ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il, nullptr, true);
++    };
++
++    ggml_tensor * pk  = gather(mctx_cur->get_spk_l(il));
++    ggml_tensor * pv  = gather(mctx_cur->get_spv_l(il));
++    ggml_tensor * pgb = gather(mctx_cur->get_spgb_l(il));
++
++    return { pk, pv, pgb };
++}
++
++ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
++        llm_graph_input_rs *          inp,
++        ggml_tensor *                 ssm_states_all,
++        ggml_tensor *                 q,
++        ggml_tensor *                 k,
++        ggml_tensor *                 v,
++        ggml_tensor *                 g,
++        ggml_tensor *                 b,
++        ggml_tensor *                 s,
++        const llm_delta_net_pending & pend,
++        const llama_ubatch_group &    grp,
++        int                           il) {
+     const auto * mctx_cur = inp->mctx;
+ 
+-    const auto kv_head = mctx_cur->get_head();
++    const auto kv_head = mctx_cur->get_head() + grp.i_seq;
+ 
+     const int64_t n_pend       = cparams.n_rs_seq + 1;
+-    const int64_t n_seqs       = ubatch.n_seqs;
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
++    const int64_t n_seqs       = grp.n_seqs;
++    const int64_t n_seq_tokens = grp.n_seq_tokens;
+ 
+     const int64_t S_k = k->ne[0];
+     const int64_t H_k = k->ne[1];
+@@ -234,14 +315,18 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
+     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
+ 
+-    const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+-        // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
+-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, skippy_state_kind::recurrent_ssm, il, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
++    const auto gathered = [&](ggml_tensor * rows, ggml_tensor * c) {
++        return ggml_reshape_4d(ctx0, build_group_states(rows, grp), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+     };
+ 
+-    ggml_tensor * pk  = gather(spk,  ck);
+-    ggml_tensor * pv  = gather(spv,  cv);
+-    ggml_tensor * pgb = gather(spgb, cgb);
++    ggml_tensor * pk  = gathered(pend.k,  ck);
++    ggml_tensor * pv  = gathered(pend.v,  cv);
++    ggml_tensor * pgb = gathered(pend.gb, cgb);
++
++    ggml_tensor * rep_n = inp->rep_n;
++    if (ubatch.is_grouped()) {
++        rep_n = ggml_view_1d(ctx0, rep_n, n_seqs, grp.i_seq*rep_n->nb[0]);
++    }
+ 
+     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
+ 
+@@ -265,7 +350,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     };
+ 
+     // the gdn op replays the kept pending tokens, then runs the new tokens
+-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
++    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, rep_n, keep);
+ 
+     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+             ggml_row_size(result->type, S_v),
+@@ -294,14 +379,29 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+         ggml_tensor *        b,
+         ggml_tensor *        s,
+         int                  il) {
++    return build_recurrent_attn(inp, ssm_states_all, q, k, v, g, b, s, build_recurrent_pending(inp, il), ubatch.group(0), il);
++}
++
++ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
++        llm_graph_input_rs *          inp,
++        ggml_tensor *                 ssm_states_all,
++        ggml_tensor *                 q,
++        ggml_tensor *                 k,
++        ggml_tensor *                 v,
++        ggml_tensor *                 g,
++        ggml_tensor *                 b,
++        ggml_tensor *                 s,
++        const llm_delta_net_pending & pend,
++        const llama_ubatch_group &    grp,
++        int                           il) {
+     if (cparams.rs_replay) {
+-        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
++        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, pend, grp, il);
+     }
+ 
+     // a rollback replays the kept tokens, the gdn op does not write state snapshots
+     GGML_ASSERT(cparams.n_rs_seq == 0);
+ 
+-    const auto    kv_head = inp->mctx->get_head();
++    const auto    kv_head = inp->mctx->get_head() + grp.i_seq;
+     const int64_t n_seqs  = s->ne[3];
+ 
+     auto attn_out = build_delta_net(q, k, v, g, b, s);
+diff --git a/src/models/models.h b/src/models/models.h
+index 322f2286ef5a047d9d6848b13d080ceb1c16ff16..d3bd36997e72c6b96ad2b3dc446aedfbc8f7dc99 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -31,6 +31,13 @@ struct llm_build_mamba_base : public llm_graph_context {
+ 
+ };
+ 
++// rs_replay: the pending gdn inputs of the sequence sets of a ubatch, gathered from the cells [TAG_RECURRENT_REPLAY]
++struct llm_delta_net_pending {
++    ggml_tensor * k  = nullptr; // [S_k*H_k*n_pend,  n_seqs]
++    ggml_tensor * v  = nullptr; // [S_v*H_v*n_pend,  n_seqs]
++    ggml_tensor * gb = nullptr; // [g0*H_v*2*n_pend, n_seqs], the gates, then the betas
++};
++
+ struct llm_build_delta_net_base : public llm_graph_context {
+     llm_build_delta_net_base(const llm_graph_params & params);
+ 
+@@ -55,6 +62,24 @@ struct llm_build_delta_net_base : public llm_graph_context {
+             int64_t              conv_channels,
+             int                  il);
+ 
++    // the conv states of all the sequence sets of the ubatch, read once for the groups of build_conv_state
++    // rs_replay: the whole rows, the conv window and its pending columns
++    ggml_tensor * build_conv_states(
++            llm_graph_input_rs * inp,
++            ggml_tensor *        conv_states_all,
++            int                  il);
++
++    // same, for group g of the ubatch, with the conv states of all its sequence sets read by build_conv_states
++    ggml_tensor * build_conv_state(
++            llm_graph_input_rs *       inp,
++            ggml_tensor *              conv_states_all,
++            ggml_tensor *              conv_states,
++            ggml_tensor *              qkv_mixed,
++            int64_t                    conv_kernel_size,
++            int64_t                    conv_channels,
++            const llama_ubatch_group & g,
++            int                        il);
++
+     ggml_tensor * build_kda_conv1d(
+             llm_graph_input_rs * inp,
+             ggml_tensor *        conv_states_all,
+@@ -82,6 +107,26 @@ struct llm_build_delta_net_base : public llm_graph_context {
+             ggml_tensor *        s,
+             int                  il);
+ 
++    // the rs_replay pending gdn inputs of all the sequence sets of the ubatch, read once for the groups of
++    // build_recurrent_attn; empty without rs_replay
++    llm_delta_net_pending build_recurrent_pending(
++            llm_graph_input_rs * inp,
++            int                  il);
++
++    // same, for group grp of the ubatch; s holds the states of its sequence sets
++    ggml_tensor * build_recurrent_attn(
++            llm_graph_input_rs *          inp,
++            ggml_tensor *                 ssm_states_all,
++            ggml_tensor *                 q,
++            ggml_tensor *                 k,
++            ggml_tensor *                 v,
++            ggml_tensor *                 g,
++            ggml_tensor *                 b,
++            ggml_tensor *                 s,
++            const llm_delta_net_pending & pend,
++            const llama_ubatch_group &    grp,
++            int                           il);
++
+     // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
+     // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
+     // a row of conv_states_all can hold several histories [channels, n_conv + n_pend] one after the other (KDA: q, k, v):
+@@ -96,16 +141,37 @@ struct llm_build_delta_net_base : public llm_graph_context {
+             ggml_tensor *        hist_rows = nullptr,
+             int64_t              blk       = 0);
+ 
++    // same, for group g of the ubatch: x holds the conv inputs of its sequence sets
++    ggml_tensor * build_conv_state_replay(
++            llm_graph_input_rs *       inp,
++            ggml_tensor *              conv_states_all,
++            ggml_tensor *              hist_rows,
++            ggml_tensor *              x,
++            int64_t                    n_conv,
++            int64_t                    channels,
++            const llama_ubatch_group & g,
++            int                        il,
++            int64_t                    blk = 0);
++
++    // for group grp of the ubatch: q, k, v, g, b and s hold the tokens and states of its sequence sets
+     ggml_tensor * build_recurrent_attn_replay(
+-            llm_graph_input_rs * inp,
+-            ggml_tensor *        ssm_states_all,
+-            ggml_tensor *        q,
+-            ggml_tensor *        k,
+-            ggml_tensor *        v,
+-            ggml_tensor *        g,
+-            ggml_tensor *        b,
+-            ggml_tensor *        s,
+-            int                  il);
++            llm_graph_input_rs *          inp,
++            ggml_tensor *                 ssm_states_all,
++            ggml_tensor *                 q,
++            ggml_tensor *                 k,
++            ggml_tensor *                 v,
++            ggml_tensor *                 g,
++            ggml_tensor *                 b,
++            ggml_tensor *                 s,
++            const llm_delta_net_pending & pend,
++            const llama_ubatch_group &    grp,
++            int                           il);
++
++    // the tokens of group g in t: (ne0, n_tokens); t itself for an equal ubatch
++    ggml_tensor * build_group_tokens(ggml_tensor * t, const llama_ubatch_group & g) const;
++
++    // the states of the sequence sets of group g in states: (state_size, n_seqs); states itself for an equal ubatch
++    ggml_tensor * build_group_states(ggml_tensor * states, const llama_ubatch_group & g) const;
+ };
+ 
+ struct llm_build_lfm_base : public llm_graph_context {
+@@ -2947,6 +3013,7 @@ struct llama_model_qwen3next : public llama_model_base {
+ 
+ struct llama_model_qwen35 : public llama_model_base {
+     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
++    bool graph_takes_grouped_ubatches() const override { return true; }
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+@@ -2965,6 +3032,18 @@ struct llama_model_qwen35 : public llama_model_base {
+                     ggml_tensor * cur,
+                             int   il);
+ 
++        // the delta net of group g, from the projections and states of the whole ubatch
++        ggml_tensor * build_layer_attn_linear_group(
++             llm_graph_input_rs * inp,
++                    ggml_tensor * conv_input,
++                    ggml_tensor * ssm_states,
++    const llm_delta_net_pending & pending,
++                    ggml_tensor * z,
++                    ggml_tensor * beta,
++                    ggml_tensor * alpha,
++      const llama_ubatch_group & g,
++                            int   il);
++
+         ggml_tensor * build_layer_ffn(
+                     ggml_tensor * cur,
+                             int   il);
+@@ -2979,6 +3058,12 @@ struct llama_model_qwen35 : public llama_model_base {
+         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
+                     ggml_tensor * input,
+                             int   il);
++
++        // the qkv of group g, from the qkv of build_qkvz: (qkv_dim, n_seq_tokens, n_seqs)
++        ggml_tensor * build_qkv_group(
++                    ggml_tensor * qkv,
++      const llama_ubatch_group & g,
++                            int   il);
+     };
+ 
+     struct graph_mtp : public llm_graph_context {
+@@ -2991,6 +3076,8 @@ struct llama_model_qwen35 : public llama_model_base {
+ // Qwen3.5 backbone evaluated without memory, with a joint decision head on top of its hidden states
+ struct llama_model_clef : public llama_model_qwen35 {
+     llama_model_clef(const struct llama_model_params & params) : llama_model_qwen35(params) {}
++    // its own graph runs the recurrent layers per equal ubatch
++    bool graph_takes_grouped_ubatches() const override { return false; }
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+ 
+@@ -3199,6 +3286,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+ 
+ struct llama_model_qwen35moe : public llama_model_base {
+     llama_model_qwen35moe(const struct llama_model_params & params) : llama_model_base(params) {}
++    bool graph_takes_grouped_ubatches() const override { return true; }
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+@@ -3217,6 +3305,18 @@ struct llama_model_qwen35moe : public llama_model_base {
+                     ggml_tensor * cur,
+                             int   il);
+ 
++        // the delta net of group g, from the projections and states of the whole ubatch
++        ggml_tensor * build_layer_attn_linear_group(
++             llm_graph_input_rs * inp,
++                    ggml_tensor * conv_input,
++                    ggml_tensor * ssm_states,
++    const llm_delta_net_pending & pending,
++                    ggml_tensor * z,
++                    ggml_tensor * beta,
++                    ggml_tensor * alpha,
++      const llama_ubatch_group & g,
++                            int   il);
++
+         ggml_tensor * build_layer_ffn(
+                     ggml_tensor * cur,
+                             int   il);
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 883e3c03460375dde17a86809591decc84f50557..3887776bc524244e7119e9f8a746a488ad9fcb2d 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -243,28 +243,22 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
+                 ggml_tensor * input,
+                         int   il) {
+-    const int64_t n_seqs       = ubatch.n_seqs;
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+-
+     if (model.layers[il].wqkv_z) {
++        // qkvz: (qkv_dim + z_dim, n_tokens), each group takes the qkv of its sequence sets, see build_qkv_group
+         ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
+         cb(qkvz, "linear_attn_qkvz", il);
+ 
+         const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;
+         const int64_t n_qkv = qkvz->ne[0] - n_z;
+ 
+-        ggml_tensor * qkv_mixed = ggml_view_3d(ctx0, qkvz, n_qkv, n_seq_tokens, n_seqs, qkvz->nb[1], qkvz->nb[1] * n_seq_tokens, 0);
+-        cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+-
+-        ggml_tensor * z = ggml_view_2d(ctx0, qkvz, n_z, n_seq_tokens * n_seqs, qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv));
++        ggml_tensor * z = ggml_view_2d(ctx0, qkvz, n_z, n_tokens, qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv));
+         cb(z, "z", il);
+ 
+-        return { qkv_mixed, z };
++        return { qkvz, z };
+     }
+ 
++    // qkv: (qkv_dim, n_tokens), each group splits it by sequence set
+     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input);
+-    qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
+-    cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+ 
+     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
+     cb(z, "z", il);
+@@ -272,6 +266,24 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
+     return { qkv_mixed, z };
+ }
+ 
++ggml_tensor * llama_model_qwen35::graph::build_qkv_group(
++                    ggml_tensor * qkv,
++      const llama_ubatch_group & g,
++                            int   il) {
++    ggml_tensor * qkv_g = nullptr;
++
++    if (model.layers[il].wqkv_z) {
++        const int64_t n_qkv = qkv->ne[0] - hparams.ssm_d_state * hparams.ssm_dt_rank;
++
++        qkv_g = ggml_view_3d(ctx0, qkv, n_qkv, g.n_seq_tokens, g.n_seqs, qkv->nb[1], qkv->nb[1] * g.n_seq_tokens, g.i_token * qkv->nb[1]);
++    } else {
++        qkv_g = ggml_reshape_3d(ctx0, build_group_tokens(qkv, g), qkv->ne[0], g.n_seq_tokens, g.n_seqs);
++    }
++    cb(qkv_g, "linear_attn_qkv_mixed", il);
++
++    return qkv_g;
++}
++
+ ggml_tensor * llama_model_qwen35::graph::build_norm_gated(
+         ggml_tensor * input,
+         ggml_tensor * weights,
+@@ -360,39 +372,89 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+         int                  il) {
+     const auto * mctx_cur = inp->mctx;
+ 
+-    const int64_t d_inner      = hparams.ssm_d_inner;
+-    const int64_t n_seqs       = ubatch.n_seqs;
+-    const int64_t head_k_dim   = hparams.ssm_d_state;
+-    const int64_t num_k_heads  = hparams.ssm_n_group;
+-    const int64_t num_v_heads  = hparams.ssm_dt_rank;
+-    const int64_t head_v_dim   = d_inner / num_v_heads;
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
++    const int64_t d_inner = hparams.ssm_d_inner;
+ 
+-    GGML_ASSERT(n_seqs != 0);
+-    GGML_ASSERT(ubatch.equal_seqs());
+-    GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
++    GGML_ASSERT(ubatch.n_seqs != 0);
++    GGML_ASSERT(ubatch.equal_seqs() || ubatch.is_grouped());
+ 
+-    // Input projections
++    // Input projections, once for the tokens of all the groups
+     auto qkvz = build_qkvz(cur, il);
+     ggml_tensor * qkv_mixed = qkvz.first;
+     ggml_tensor * z         = qkvz.second;
+ 
++    // (num_v_heads, n_tokens) each, or one (2*num_v_heads, n_tokens) with the betas, then the alphas of each token
+     ggml_tensor * beta  = nullptr;
+     ggml_tensor * alpha = nullptr;
+     if (model.layers[il].ssm_beta_alpha_cat) {
+-        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+-        cb(ba, "beta_alpha", il);
+-
+-        beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
+-                ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
+-        alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
+-                ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
++        beta = alpha = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
++        cb(beta, "beta_alpha", il);
+     } else {
+-        beta = build_lora_mm(model.layers[il].ssm_beta, cur);
+-        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+-
++        beta  = build_lora_mm(model.layers[il].ssm_beta,  cur);
+         alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
+-        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
++    }
++
++    ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
++    ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
++
++    const int64_t conv_kernel_size = model.layers[il].ssm_conv1d->ne[0];
++    const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
++
++    // the states of the sequence sets of all the groups are read once
++    ggml_tensor * conv_states = build_conv_states(inp, conv_states_all, il);
++
++    std::vector<ggml_tensor *> conv_inputs;
++
++    for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
++        const auto g = ubatch.group(ig);
++
++        conv_inputs.push_back(build_conv_state(inp, conv_states_all, conv_states, build_qkv_group(qkv_mixed, g, il), conv_kernel_size, conv_channels, g, il));
++    }
++
++    ggml_tensor * ssm_states = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
++
++    const llm_delta_net_pending pending = build_recurrent_pending(inp, il);
++
++    ggml_tensor * output = nullptr;
++
++    for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
++        ggml_tensor * output_g = build_layer_attn_linear_group(inp, conv_inputs[ig], ssm_states, pending, z, beta, alpha, ubatch.group(ig), il);
++
++        output = output ? ggml_concat(ctx0, output, output_g, 1) : output_g;
++    }
++
++    // Output projection
++    cur = build_lora_mm(model.layers[il].ssm_out, output);
++    cb(cur, "linear_attn_out", il);
++
++    return cur;
++}
++
++ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear_group(
++        llm_graph_input_rs *          inp,
++        ggml_tensor *                 conv_input,
++        ggml_tensor *                 ssm_states,
++        const llm_delta_net_pending & pending,
++        ggml_tensor *                 z,
++        ggml_tensor *                 beta,
++        ggml_tensor *                 alpha,
++        const llama_ubatch_group &    g,
++        int                           il) {
++    const int64_t d_inner      = hparams.ssm_d_inner;
++    const int64_t n_seqs       = g.n_seqs;
++    const int64_t head_k_dim   = hparams.ssm_d_state;
++    const int64_t num_k_heads  = hparams.ssm_n_group;
++    const int64_t num_v_heads  = hparams.ssm_dt_rank;
++    const int64_t head_v_dim   = d_inner / num_v_heads;
++    const int64_t n_seq_tokens = g.n_seq_tokens;
++
++    if (model.layers[il].ssm_beta_alpha_cat) {
++        beta  = ggml_view_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs,
++                ggml_element_size(beta), beta->nb[1], beta->nb[1] * n_seq_tokens, g.i_token * beta->nb[1]);
++        alpha = ggml_view_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs,
++                alpha->nb[1], alpha->nb[1] * n_seq_tokens, g.i_token * alpha->nb[1] + ggml_row_size(alpha->type, num_v_heads));
++    } else {
++        beta  = ggml_reshape_4d(ctx0, build_group_tokens(beta, g), 1, num_v_heads, n_seq_tokens, n_seqs);
++        alpha = ggml_reshape_3d(ctx0, build_group_tokens(alpha, g), num_v_heads, n_seq_tokens, n_seqs);
+     }
+     cb(beta, "beta", il);
+     cb(alpha, "alpha", il);
+@@ -409,17 +471,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+ 
+     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+ 
+-    ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+-    ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
+-
+-    ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
+-    const int64_t conv_kernel_size = conv_kernel->ne[0];
+-    const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
++    ggml_tensor * ssm_states_all = inp->mctx->get_s_l(il);
+ 
+-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
++    ggml_tensor * conv_kernel = model.layers[il].ssm_conv1d;
+ 
+-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, skippy_state_kind::recurrent_ssm, il);
+-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
++    ggml_tensor * state = ggml_reshape_4d(ctx0, build_group_states(ssm_states, g), head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+@@ -472,11 +528,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     cb(k_conv, "k_conv_predelta", il);
+     cb(v_conv, "v_conv_predelta", il);
+ 
+-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
++    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, pending, g, il);
+ 
+     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
+     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+-            ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
++            ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, g.i_token * z->nb[1]);
+ 
+     // Apply gated normalization: self.norm(core_attn_out, z)
+     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
+@@ -485,11 +541,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+     cb(final_output, "final_output", il);
+ 
+-    // Output projection
+-    cur = build_lora_mm(model.layers[il].ssm_out, final_output);
+-    cb(cur, "linear_attn_out", il);
+-
+-    return cur;
++    return final_output;
+ }
+ 
+ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 1b926691a406fd1cf7fa80967bfe482be550a3f3..a19cc9748ef29091d1ddd80ec5985fc83af373d0 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -246,12 +246,8 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35moe::graph::build_qkvz(
+                 ggml_tensor * input,
+                         int   il) {
+-    const int64_t n_seqs       = ubatch.n_seqs;
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+-
++    // qkv: (qkv_dim, n_tokens), each group splits it by sequence set
+     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input);
+-    qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
+-    cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+ 
+     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
+     cb(z, "z", il);
+@@ -347,32 +343,83 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+         int                  il) {
+     const auto * mctx_cur = inp->mctx;
+ 
+-    const int64_t d_inner      = hparams.ssm_d_inner;
+-    const int64_t n_seqs       = ubatch.n_seqs;
+-    const int64_t head_k_dim   = hparams.ssm_d_state;
+-    const int64_t num_k_heads  = hparams.ssm_n_group;
+-    const int64_t num_v_heads  = hparams.ssm_dt_rank;
+-    const int64_t head_v_dim   = d_inner / num_v_heads;
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
++    const int64_t d_inner = hparams.ssm_d_inner;
+ 
+-    GGML_ASSERT(n_seqs != 0);
+-    GGML_ASSERT(ubatch.equal_seqs());
+-    GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
++    GGML_ASSERT(ubatch.n_seqs != 0);
++    GGML_ASSERT(ubatch.equal_seqs() || ubatch.is_grouped());
+ 
+-    // Input projections
++    // Input projections, once for the tokens of all the groups
+     auto qkvz = build_qkvz(cur, il);
+     ggml_tensor * qkv_mixed = qkvz.first;
+     ggml_tensor * z         = qkvz.second;
+ 
+-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur);
+-    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
++    ggml_tensor * beta  = build_lora_mm(model.layers[il].ssm_beta,  cur);
++    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
++
++    ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
++    ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
++
++    const int64_t conv_kernel_size = model.layers[il].ssm_conv1d->ne[0];
++    const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
++
++    // the states of the sequence sets of all the groups are read once
++    ggml_tensor * conv_states = build_conv_states(inp, conv_states_all, il);
++
++    std::vector<ggml_tensor *> conv_inputs;
++
++    for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
++        const auto g = ubatch.group(ig);
++
++        ggml_tensor * qkv_g = ggml_reshape_3d(ctx0, build_group_tokens(qkv_mixed, g), qkv_mixed->ne[0], g.n_seq_tokens, g.n_seqs);
++        cb(qkv_g, "linear_attn_qkv_mixed", il);
++
++        conv_inputs.push_back(build_conv_state(inp, conv_states_all, conv_states, qkv_g, conv_kernel_size, conv_channels, g, il));
++    }
++
++    ggml_tensor * ssm_states = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
++
++    const llm_delta_net_pending pending = build_recurrent_pending(inp, il);
++
++    ggml_tensor * output = nullptr;
++
++    for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
++        ggml_tensor * output_g = build_layer_attn_linear_group(inp, conv_inputs[ig], ssm_states, pending, z, beta, alpha, ubatch.group(ig), il);
++
++        output = output ? ggml_concat(ctx0, output, output_g, 1) : output_g;
++    }
++
++    // Output projection
++    cur = build_lora_mm(model.layers[il].ssm_out, output);
++    cb(cur, "linear_attn_out", il);
++
++    return cur;
++}
++
++ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_group(
++        llm_graph_input_rs *          inp,
++        ggml_tensor *                 conv_input,
++        ggml_tensor *                 ssm_states,
++        const llm_delta_net_pending & pending,
++        ggml_tensor *                 z,
++        ggml_tensor *                 beta,
++        ggml_tensor *                 alpha,
++        const llama_ubatch_group &    g,
++        int                           il) {
++    const int64_t d_inner      = hparams.ssm_d_inner;
++    const int64_t n_seqs       = g.n_seqs;
++    const int64_t head_k_dim   = hparams.ssm_d_state;
++    const int64_t num_k_heads  = hparams.ssm_n_group;
++    const int64_t num_v_heads  = hparams.ssm_dt_rank;
++    const int64_t head_v_dim   = d_inner / num_v_heads;
++    const int64_t n_seq_tokens = g.n_seq_tokens;
++
++    beta = ggml_reshape_4d(ctx0, build_group_tokens(beta, g), 1, num_v_heads, n_seq_tokens, n_seqs);
+     cb(beta, "beta", il);
+ 
+     beta = ggml_sigmoid(ctx0, beta);
+     cb(beta, "beta_sigmoid", il);
+ 
+-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
+-    alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
++    alpha = ggml_reshape_3d(ctx0, build_group_tokens(alpha, g), num_v_heads, n_seq_tokens, n_seqs);
+     cb(alpha, "alpha", il);
+ 
+     ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
+@@ -384,17 +431,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+ 
+     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+ 
+-    ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+-    ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
++    ggml_tensor * ssm_states_all = inp->mctx->get_s_l(il);
+ 
+-    ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
+-    const int64_t conv_kernel_size = conv_kernel->ne[0];
+-    const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
++    ggml_tensor * conv_kernel = model.layers[il].ssm_conv1d;
+ 
+-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+-
+-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, skippy_state_kind::recurrent_ssm, il);
+-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
++    ggml_tensor * state = ggml_reshape_4d(ctx0, build_group_states(ssm_states, g), head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+@@ -447,10 +488,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+     cb(k_conv, "k_conv_predelta", il);
+     cb(v_conv, "v_conv_predelta", il);
+ 
+-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
++    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, pending, g, il);
+ 
+     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
+-    ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
++    ggml_tensor * z_2d = ggml_reshape_4d(ctx0, build_group_tokens(z, g), head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
+ 
+     // Apply gated normalization: self.norm(core_attn_out, z)
+     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
+@@ -458,11 +499,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
+     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+ 
+-    // Output projection
+-    cur = build_lora_mm(model.layers[il].ssm_out, final_output);
+-    cb(cur, "linear_attn_out", il);
+-
+-    return cur;
++    return final_output;
+ }
+ 
+ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+diff --git a/src/skippy/tests/recurrent_retention.cpp b/src/skippy/tests/recurrent_retention.cpp
+index f78090f2cb1983e0fb8f725d72440a7fa7455021..fa982d575d44dfc72c79e08e23ee95ff81abaf03 100644
+--- a/src/skippy/tests/recurrent_retention.cpp
++++ b/src/skippy/tests/recurrent_retention.cpp
+@@ -7,9 +7,12 @@
+ #include "llama-model.h"
+ #include "ggml-cpu.h"
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
++#include <numeric>
+ #include <string>
+ #include <vector>
+ 
+@@ -286,6 +289,138 @@ void cross_mode_restore(skippy_model * source_model, skippy_model * target_model
+     compare(reference, teacher_trace(restored.value), "cross-mode-current-state-import");
+ }
+ 
++constexpr size_t mixed_lanes = 3;
++
++// What each sequence decodes in one batch, then how many of those tokens it rejects.
++struct MixedStep {
++    std::array<uint32_t, mixed_lanes> take;
++    std::array<uint32_t, mixed_lanes> reject;
++};
++const std::array<MixedStep, 4> mixed_steps = {{
++    {{8, 3, 1}, {0, 2, 0}}, // a prompt chunk, a draft window and a decode: three groups
++    {{3, 1, 3}, {2, 0, 1}}, // two windows in one group; the decode replays the token its window kept
++    {{1, 2, 2}, {0, 1, 0}}, // a group whose sequences replay different counts
++    {{1, 1, 1}, {0, 0, 0}}, // an equal ubatch replays what the grouped ones left pending
++}};
++
++void count_ubatch(const skippy_native_span_v1 * span, void * count) {
++    if (std::strcmp(span->name, "llama.process_ubatch") == 0) {
++        ++*static_cast<size_t *>(count);
++    }
++}
++
++// One batch with take[seq] tokens of each listed sequence; a row per token, in batch order.
++Trace decode_rows(skippy_model * model, const std::vector<llama_seq_id> & seqs,
++        const std::array<llama_pos, mixed_lanes> & past, const std::array<uint32_t, mixed_lanes> & take) {
++    std::vector<llama_seq_id> seq_values;
++    std::vector<llama_pos> positions;
++    for (const auto seq : seqs) {
++        seq_values.insert(seq_values.end(), take[seq], seq);
++        positions.resize(seq_values.size());
++        std::iota(positions.end() - take[seq], positions.end(), past[seq]);
++    }
++    const size_t rows = seq_values.size();
++    std::vector<llama_token> tokens(rows);
++    std::transform(seq_values.begin(), seq_values.end(), positions.begin(), tokens.begin(),
++            [](llama_seq_id seq, llama_pos pos) { return static_cast<llama_token>(1 + (seq * 11 + pos * 7) % 23); });
++    std::vector<llama_seq_id *> seq_ids(rows);
++    std::transform(seq_values.begin(), seq_values.end(), seq_ids.begin(), [](llama_seq_id & seq) { return &seq; });
++    std::vector<int32_t> n_seq_id(rows, 1);
++    std::vector<int8_t> outputs(rows, 1);
++    const llama_batch batch = {
++        static_cast<int32_t>(rows), tokens.data(), nullptr, positions.data(), n_seq_id.data(), seq_ids.data(), outputs.data(),
++    };
++    CHECK(model->ctx->decode(batch) == 0);
++    const int32_t vocabulary = llama_vocab_n_tokens(llama_model_get_vocab(model->model));
++    Trace result(rows);
++    for (size_t row = 0; row < rows; ++row) {
++        const float * logits = llama_get_logits_ith(model->ctx, static_cast<int32_t>(row));
++        CHECK(logits != nullptr);
++        result[row].assign(logits, logits + vocabulary);
++    }
++    return result;
++}
++
++// A batch of other rows takes other kernels than a batch of one sequence on some GPU backends,
++// so this compares as live_graph_reference.h compares logits across graph shapes: 1e-5 relative.
++constexpr float batch_shape_limit = 1e-5f;
++
++float row_difference(const std::vector<float> & reference, const std::vector<float> & candidate) {
++    CHECK(reference.size() == candidate.size());
++    return std::transform_reduce(reference.begin(), reference.end(), candidate.begin(), 0.0f,
++            [](float a, float b) { return std::max(a, b); },
++            [](float a, float b) {
++                CHECK(std::isfinite(a) && std::isfinite(b));
++                return std::fabs(a - b) / (1 + std::fabs(a));
++            });
++}
++
++void set_grouped_replay_environment(const char * value) {
++#if defined(_WIN32)
++    _putenv_s("LLAMA_GROUPED_UBATCH_REPLAY", value != nullptr ? value : "");
++#else
++    if (value != nullptr) {
++        setenv("LLAMA_GROUPED_UBATCH_REPLAY", value, 1);
++    } else {
++        unsetenv("LLAMA_GROUPED_UBATCH_REPLAY");
++    }
++#endif
++}
++
++// A grouped ubatch gives every sequence its own rollback window, as if it had the ubatch to
++// itself. The reference decodes the same tokens one sequence per batch: the rows, the rollbacks
++// each memory accepts and what the next step replays must all match. With rs_replay the steps
++// group only when LLAMA_GROUPED_UBATCH_REPLAY is set, and split as before when it is not.
++void mixed_steps_match_apart(const char * path, uint32_t retention, bool grouped_replay) {
++    auto config = config_for(retention);
++    config.lane_count = mixed_lanes;
++    set_grouped_replay_environment(grouped_replay ? "1" : nullptr);
++    auto together = open(path, &config);
++    set_grouped_replay_environment(nullptr);
++    const bool grouped = !recurrent(together.value) || retention == 0 || grouped_replay;
++    auto apart = open(path, &config);
++    const std::vector<llama_seq_id> seqs = {0, 1, 2};
++    const std::array<uint32_t, mixed_lanes> prefix_take = {5, 6, 7};
++    std::array<llama_pos, mixed_lanes> past{};
++    for (const auto seq : seqs) {
++        decode_rows(together.value, {seq}, past, prefix_take);
++        decode_rows(apart.value, {seq}, past, prefix_take);
++        past[seq] = static_cast<llama_pos>(prefix_take[seq]);
++    }
++    size_t ubatches = 0;
++    CHECK(skippy_set_native_span_callback(count_ubatch, &ubatches) == SKIPPY_STATUS_OK);
++    float maximum = 0;
++    for (const auto & step : mixed_steps) {
++        ubatches = 0;
++        const Trace mixed = decode_rows(together.value, seqs, past, step.take);
++        // equal splits would pass the comparison below without ever grouping
++        const bool equal_step = std::all_of(step.take.begin(), step.take.end(),
++                [&](uint32_t take) { return take == step.take.front(); });
++        CHECK(grouped || equal_step ? ubatches == 1 : ubatches > 1);
++        Trace reference;
++        for (const auto seq : seqs) {
++            const Trace rows = decode_rows(apart.value, {seq}, past, step.take);
++            reference.insert(reference.end(), rows.begin(), rows.end());
++        }
++        CHECK(reference.size() == mixed.size());
++        maximum = std::transform_reduce(reference.begin(), reference.end(), mixed.begin(), maximum,
++                [](float a, float b) { return std::max(a, b); }, row_difference);
++        for (const auto seq : seqs) {
++            past[seq] += static_cast<llama_pos>(step.take[seq]);
++            if (step.reject[seq] == 0) { continue; }
++            const llama_pos kept = past[seq] - static_cast<llama_pos>(step.reject[seq]);
++            const bool rejected = llama_memory_seq_rm(llama_get_memory(together.value->ctx), seq, kept, -1);
++            CHECK(rejected == llama_memory_seq_rm(llama_get_memory(apart.value->ctx), seq, kept, -1));
++            CHECK(rejected == (retention > 0 || !recurrent(together.value)));
++            if (rejected) { past[seq] = kept; }
++        }
++    }
++    CHECK(skippy_set_native_span_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
++    std::fprintf(stderr, "MIXED_STEPS retention=%u grouped=%d steps=%zu max_rel=%.9g limit=%.9g\n",
++            retention, grouped ? 1 : 0, mixed_steps.size(), maximum, batch_shape_limit);
++    CHECK(maximum <= batch_shape_limit);
++}
++
+ void defaults(const char * path) {
+     CHECK(skippy_runtime_config_default().recurrent_rollback_tokens == 2);
+     {
+@@ -333,6 +468,9 @@ int main(int argc, char ** argv) {
+             cache_continuation(retained.value, argv[1], retained_config), "zero-versus-two");
+     cross_mode_restore(off.value, retained.value);
+     cross_mode_restore(retained.value, off.value);
++    mixed_steps_match_apart(argv[1], 0, false);
++    mixed_steps_match_apart(argv[1], 2, false);
++    mixed_steps_match_apart(argv[1], 2, true);
+     std::fprintf(stderr, "RECURRENT_RETENTION defaults=2 explicit_off=0 positive=1 teacher_steps=32 PASS\n");
+     return 0;
+ }
+diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
+index 2636db5aed57d43b7d856b13a1809ce206d11810..891f9d035f57bb5f274255b548362835442fbab7 100644
+--- a/tests/test-batch-alloc.cpp
++++ b/tests/test-batch-alloc.cpp
+@@ -868,6 +868,177 @@ static void test_keep_tail(testing & t) {
+     });
+ }
+ 
++static void test_grouped(testing & t) {
++    llama_vocab vocab;
++
++    auto make_batch = [](batch_builder & bb, std::initializer_list<int> n_tokens) {
++        llama_seq_id s = 0;
++        for (int n : n_tokens) {
++            for (int i = 0; i < n; ++i) {
++                bb.add(i, {s}, i == n - 1);
++            }
++            ++s;
++        }
++    };
++
++    t.test("prompt_and_decodes_share_a_ubatch", [&](testing & t) {
++        batch_builder bb;
++        make_batch(bb, {1, 6, 1});
++
++        llama_batch_allocr ba(1);
++        t.assert_true(ba.init(bb.b, vocab, false));
++
++        llama_ubatch ub = ba.split_equal_grouped(8, 0, 4);
++        t.assert_equal(8u, ub.n_tokens);
++        t.assert_true(ub.is_grouped());
++        t.assert_true(!ub.equal_seqs());
++        t.assert_equal(0u, ub.n_seq_tokens);
++        t.assert_equal(3u, ub.n_seqs);
++        t.assert_equal(2u, ub.n_groups());
++
++        // the decodes of seqs 0 and 2, then the prompt of seq 1
++        t.assert_equal(1u, ub.group(0).n_seq_tokens);
++        t.assert_equal(2u, ub.group(0).n_seqs);
++        t.assert_equal(6u, ub.group(1).n_seq_tokens);
++        t.assert_equal(1u, ub.group(1).n_seqs);
++        t.assert_equal(2u, ub.group(1).i_token);
++        t.assert_equal(2u, ub.group(1).i_seq);
++
++        t.assert_equal(1u, ub.seq_token_begin(1));
++        t.assert_equal(2u, ub.seq_token_begin(2));
++        t.assert_equal(1u, ub.seq_n_tokens(1));
++        t.assert_equal(6u, ub.seq_n_tokens(2));
++        t.assert_equal(2, ub.seq_id[1][0]);
++        t.assert_equal(1, ub.seq_id[2][0]);
++
++        // in the order of the sequence sets, so that each group has a slice
++        t.assert_equal(0, ub.seq_id_unq[0]);
++        t.assert_equal(2, ub.seq_id_unq[1]);
++        t.assert_equal(1, ub.seq_id_unq[2]);
++        t.assert_equal(1, ub.seq_idx[2]);
++        t.assert_equal(2, ub.seq_idx[1]);
++
++        llama_ubatch view = ub.group_view(0);
++        t.assert_true(view.equal_seqs());
++        t.assert_true(!view.is_grouped());
++        t.assert_equal(2u, view.n_tokens);
++        t.assert_equal(1u, view.n_seq_tokens);
++        t.assert_equal(2u, view.n_seqs_unq);
++        t.assert_equal(0, view.seq_id_unq[0]);
++        t.assert_equal(2, view.seq_id_unq[1]);
++        t.assert_equal(2, view.seq_id[1][0]);
++        t.assert_equal(1, (int) view.output[1]);
++
++        view = ub.group_view(1);
++        t.assert_equal(6u, view.n_tokens);
++        t.assert_equal(6u, view.n_seq_tokens);
++        t.assert_equal(1, view.seq_id_unq[0]);
++        t.assert_equal(5, view.pos[5]);
++        t.assert_equal(1, (int) view.output[5]);
++
++        t.assert_equal(0u, ba.split_equal_grouped(8, 0, 4).n_tokens);
++        t.assert_equal(8u, ba.get_n_used());
++    });
++
++    t.test("the_level_caps_the_long_set", [&](testing & t) {
++        batch_builder bb;
++        make_batch(bb, {10, 1});
++
++        llama_batch_allocr ba(1);
++        t.assert_true(ba.init(bb.b, vocab, false));
++
++        llama_ubatch ub = ba.split_equal_grouped(8, 0, 4);
++        t.assert_equal("the decode fits whole, the prompt takes the rest", 8u, ub.n_tokens);
++        t.assert_equal(7u, ub.group(0).n_seq_tokens);
++        t.assert_equal(1u, ub.group(1).n_seq_tokens);
++
++        ub = ba.split_equal_grouped(8, 0, 4);
++        t.assert_equal("one set left is an equal ubatch", 3u, ub.n_tokens);
++        t.assert_true(!ub.is_grouped());
++        t.assert_true(ub.equal_seqs());
++        t.assert_equal(3u, ub.n_seq_tokens);
++        t.assert_equal(7, ub.pos[0]);
++    });
++
++    t.test("keeps_the_tail_of_an_unfinished_set", [&](testing & t) {
++        batch_builder bb;
++        make_batch(bb, {9, 1});
++
++        llama_batch_allocr ba(1);
++        t.assert_true(ba.init(bb.b, vocab, false));
++
++        llama_ubatch ub = ba.split_equal_grouped(8, 3, 4);
++        t.assert_equal(7u, ub.n_tokens);
++        t.assert_equal(6u, ub.group(0).n_seq_tokens);
++
++        ub = ba.split_equal_grouped(8, 3, 4);
++        t.assert_equal(3u, ub.n_tokens);
++        t.assert_equal(6, ub.pos[0]);
++    });
++
++    t.test("equal_sets_are_not_grouped", [&](testing & t) {
++        batch_builder bb;
++        make_batch(bb, {2, 2});
++
++        llama_batch_allocr ba(1);
++        t.assert_true(ba.init(bb.b, vocab, false));
++
++        llama_ubatch ub = ba.split_equal_grouped(8, 0, 4);
++        t.assert_equal(4u, ub.n_tokens);
++        t.assert_true(!ub.is_grouped());
++        t.assert_equal(2u, ub.n_seq_tokens);
++        t.assert_equal(2u, ub.seq_token_begin(1));
++    });
++
++    t.test("sets_past_the_group_limit_wait", [&](testing & t) {
++        batch_builder bb;
++        make_batch(bb, {4, 2, 1});
++
++        llama_batch_allocr ba(1);
++        t.assert_true(ba.init(bb.b, vocab, false));
++
++        llama_ubatch ub = ba.split_equal_grouped(16, 0, 2);
++        t.assert_equal(6u, ub.n_tokens);
++        t.assert_equal(2u, ub.n_groups());
++
++        ub = ba.split_equal_grouped(16, 0, 2);
++        t.assert_equal(1u, ub.n_tokens);
++        t.assert_equal(2, ub.seq_id[0][0]);
++    });
++
++    t.test("view_keeps_the_position_sections", [&](testing & t) {
++        const uint32_t n_pos = 4;
++
++        batch_builder bb(2, nullptr, 4, n_pos);
++
++        const llama_pos p00[n_pos] = { 10, 1, 2, 0 };
++        const llama_pos p01[n_pos] = { 11, 3, 4, 0 };
++        const llama_pos p10[n_pos] = { 20, 5, 6, 0 };
++        bb.add_embd(p00, {0}, false);
++        bb.add_embd(p01, {0}, true);
++        bb.add_embd(p10, {1}, true);
++
++        llama_batch_allocr ba(n_pos);
++        t.assert_true(ba.init(bb.b, vocab, false));
++
++        llama_ubatch ub = ba.split_equal_grouped(8, 0, 4);
++        t.assert_equal(2u, ub.n_groups());
++
++        // the view reads the sections of the ubatch in place, at the stride of the ubatch
++        llama_ubatch view = ub.group_view(0);
++        t.assert_equal(n_pos, view.n_pos);
++        t.assert_equal(3u, view.pos_stride());
++        t.assert_equal(11, view.pos[1]);
++        t.assert_equal(3,  view.pos[1 + view.pos_stride()]);
++        t.assert_equal(4,  view.pos[1 + view.pos_stride()*2]);
++
++        view = ub.group_view(1);
++        t.assert_equal(20, view.pos[0]);
++        t.assert_equal(5,  view.pos[view.pos_stride()]);
++        t.assert_equal(6,  view.pos[view.pos_stride()*2]);
++    });
++}
++
+ static void test_mrope(testing & t) {
+     llama_vocab vocab;
+ 
+@@ -1252,6 +1423,7 @@ int main(int argc, char ** argv) {
+     t.test("compat",         test_compat);
+     t.test("split",          test_split);
+     t.test("keep_tail",      test_keep_tail);
++    t.test("grouped",        test_grouped);
+     t.test("mrope",          test_mrope);
+     t.test("mtp_embd_width", test_mtp_embd_width);
+ 

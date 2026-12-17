@@ -361,6 +361,7 @@ impl<T: RepoType> HFRepository<T> {
     ///
     /// - `branch` (required): name of the branch to create.
     /// - `revision`: revision to branch from. Defaults to the current main branch head.
+    /// - `empty`: start the branch from a single empty commit with no parents, ignoring `revision`.
     #[builder(finish_fn = send, derive(Debug, Clone))]
     pub async fn create_branch(
         &self,
@@ -369,6 +370,9 @@ impl<T: RepoType> HFRepository<T> {
         /// Revision to branch from. Defaults to the current main branch head.
         #[builder(into)]
         revision: Option<String>,
+        /// Start the branch from a single empty commit with no parents, ignoring `revision`.
+        #[builder(default)]
+        empty: bool,
     ) -> HFResult<()> {
         let url = format!(
             "{}/branch/{}",
@@ -380,6 +384,9 @@ impl<T: RepoType> HFRepository<T> {
         let mut body = serde_json::Map::new();
         if let Some(rev) = revision {
             body.insert("startingPoint".into(), serde_json::Value::String(rev));
+        }
+        if empty {
+            body.insert("emptyBranch".into(), serde_json::Value::Bool(true));
         }
 
         let headers = self.hf_client.auth_headers();
@@ -542,7 +549,7 @@ impl<T: RepoType> HFRepository<T> {
     }
 }
 
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(target_family = "wasm")))]
 #[bon]
 impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
     /// Blocking counterpart of [`HFRepository::list_commits`]. Collects the stream into a
@@ -627,12 +634,14 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
         &self,
         branch: &str,
         #[builder(into)] revision: Option<String>,
+        #[builder(default)] empty: bool,
     ) -> HFResult<()> {
         self.runtime.block_on(
             self.inner
                 .create_branch()
                 .branch(branch)
                 .maybe_revision(revision)
+                .empty(empty)
                 .send(),
         )
     }

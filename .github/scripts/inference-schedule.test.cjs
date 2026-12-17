@@ -36,17 +36,22 @@ test('public report publication requires protected nightly admission', () => {
 const summary = workflow.split('\n  summary:\n')[1].split('\n  report:\n')[0];
 const script = summary.split('          script: |\n')[1].replace(/^ {12}/gm, '');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const evaluate = new AsyncFunction('process', 'context', 'github', 'core', script);
+const evaluate = new AsyncFunction('process', 'context', 'github', 'core', 'require', script);
+// github-script resolves `./` against the protected checkout.
+const workspaceRequire = path => require(join(__dirname, '../..', path));
 
-async function status(profile, publication, result = 'success', plan = 'success', eventName = 'schedule', route = 'success', required = 'true') {
+async function status(profile, publication, result = 'success', plan = 'success', eventName = 'schedule', route = 'success', required = 'true', jobs = []) {
   const statuses = [], failures = [];
   await evaluate({ env: {
     SOURCE_SHA: 'a'.repeat(40), PROFILE: profile, PLAN: plan, RESULT: result, ROUTE: route, REQUIRED: required,
-    COMPARISON: 'success', PUBLICATION_REQUIRED: String(profile === 'nightly'), PUBLICATION: publication, RUN_URL: 'https://example.invalid/run',
-  } }, { eventName, repo: { owner: 'Mesh-LLM', repo: 'skippy' } }, {
-    rest: { repos: { createCommitStatus: async value => statuses.push(value) } },
+    COMPARISON: 'success', PUBLICATION_REQUIRED: String(profile === 'nightly'), PUBLICATION: publication, RUN_URL: 'https://example.invalid/run', GITHUB_RUN_ATTEMPT: '1',
+  } }, { eventName, runId: 1, job: 'summary', repo: { owner: 'Mesh-LLM', repo: 'skippy' } }, {
+    paginate: async () => jobs,
+    rest: { actions: { listJobsForWorkflowRun: 'jobs' },
+      repos: { createCommitStatus: async value => statuses.push(value) } },
   }, { setFailed: message => failures.push(message),
-       summary: { addHeading() { return this; }, addRaw() { return this; }, async write() {} } });
+    summary: { addHeading() { return this; }, addRaw() { return this; }, async write() {} } }, workspaceRequire);
+  status.description = statuses[0].description;
   return { state: statuses[0].state, failures };
 }
 
@@ -96,4 +101,14 @@ test('only a successful full-diff route may report qualification unnecessary', a
   for (const required of ['', 'true']) {
     assert.equal((await status('pr', 'skipped', 'skipped', 'skipped', 'pull_request_target', 'success', required)).state, 'failure');
   }
+});
+
+test('a lab outage leaves the status pending for the retry controller, never passing', async () => {
+  const legs = [{ id: 1, name: 'plan', status: 'completed', conclusion: 'success' },
+    { id: 2, name: 'qualification (a-standalone)', status: 'completed', conclusion: 'success' },
+    { id: 3, name: 'qualification (b-split)', status: 'completed', conclusion: 'timed_out' }];
+  const outcome = await status('pr', 'skipped', 'failure', 'success', 'pull_request_target', 'success', 'true', legs);
+  assert.equal(outcome.state, 'pending');
+  assert.match(status.description, /^Lab unavailable for 1 leg\(s\); retrying/);
+  assert.equal(outcome.failures.length, 1);
 });

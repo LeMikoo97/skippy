@@ -937,14 +937,11 @@ fn model_pipeline_tag(info: &ModelInfo) -> Option<String> {
                 .as_ref()
                 .and_then(|transformers| transformers.pipeline_tag.as_deref())
         })
-        .map(str::to_string)
-        .or_else(|| card_string_value(info.card_data.as_ref(), "pipeline_tag"))
-}
-
-fn card_string_value(card_data: Option<&Value>, key: &str) -> Option<String> {
-    card_data?
-        .get(key)
-        .and_then(Value::as_str)
+        .or_else(|| {
+            info.card_data
+                .as_ref()
+                .and_then(|card| card.pipeline_tag.as_deref())
+        })
         .map(str::to_string)
 }
 

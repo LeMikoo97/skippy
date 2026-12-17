@@ -177,7 +177,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y > /dev/n
 # shellcheck source=/dev/null
 source "${CARGO_HOME}/env"
 # The native promoter build uses the repository Just facade.
-cargo install --locked just --version 1.58.0 > /dev/null 2>&1
+cargo install --locked just --version 1.59.0 > /dev/null 2>&1
 
 # Fetch a raw commit SHA with retries: GitHub's ref advertisement for
 # allow-any-SHA fetches ("upload-pack: not our ref") lags behind the push for

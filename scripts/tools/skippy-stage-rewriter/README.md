@@ -14,6 +14,16 @@ chains, ownership sites, and non-local exits that do not have one of those
 proven execution scopes. Compilation and the no-allocation graph verifier
 remain the semantic gates for generated changes.
 
+A builder that delegates its repeating-layer domains to helper loops is
+transformable when every domain iteration snapshots one `t_layer_inp` slot of a
+single visit counter, which orders the emitted `begin_block`/`end_block` pairs.
+Otherwise it is whole-model only when the rewriter proves that consecutive
+invocations of a domain cannot chain: block boundaries require every entry to
+be the previous exit, and graph work that replaces, writes, addresses or rebinds
+the carried activation between two invocations makes that impossible. The proof
+is recorded as `intervened_domain_activation` scope evidence. A delegated
+builder with neither proof is refused.
+
 Build with a pinned LLVM/Clang installation:
 
 ```sh
@@ -41,6 +51,13 @@ over the result to prove idempotence: every edited builder must report
 `already_transformed` with no edits. Builders reported as
 `supported_auxiliary` or `supported_whole_model` retain an empty edit set and
 carry the structural evidence for their execution scope.
+
+The report gate (`scripts/rewriter-report.py`, used by the generator and by
+`check-skippy-generated-family-patch.sh`) fails on every `unsupported_shape` or
+`error` refusal in either pass and requires the sequential-domain proof for each
+`supported_whole_model` verdict. There is no exemption list: a builder the
+rewriter cannot prove stops the build, because a builder shipped without the
+block boundaries it needs fails silently at run time.
 
 The checked-in family shards are produced from a clean llama.cpp tree after the
 shared core patches and static model-semantics patches. Those static patches must

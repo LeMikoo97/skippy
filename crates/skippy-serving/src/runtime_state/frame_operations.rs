@@ -168,6 +168,10 @@ impl RuntimeState {
 
     /// Returns the batch size of an already admitted session.
     pub fn active_session_batch_size(&mut self, session_id: &str) -> Result<usize> {
+        #[cfg(test)]
+        if let Some(batch_size) = self.modelless_batch_size_for_test {
+            return Ok(batch_size);
+        }
         self.active_session(session_id)?.batch_size()
     }
 

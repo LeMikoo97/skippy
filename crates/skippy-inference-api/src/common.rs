@@ -130,155 +130,48 @@ impl StopSequence {
 /// Normalize the OpenAI/provider reasoning aliases that arrive in a raw JSON
 /// request before typed request deserialization or backend dispatch.
 ///
-/// This is intentionally the same compatibility policy used by
-/// [`normalize_reasoning_template_options`].  It only injects the canonical
-/// `chat_template_kwargs.enable_thinking` value; caller-supplied kwargs remain
-/// authoritative and all source compatibility fields remain present.
+/// Use the serving policy for forwarded Chat requests as well.
 pub(crate) fn normalize_reasoning_compat_fields(
     object: &mut Map<String, Value>,
 ) -> Result<bool, InferenceError> {
-    let mut enable_thinking = reasoning_object_override(object.get("reasoning"))?;
-
-    if let Some(effort) = optional_string_field(object, "reasoning_effort")? {
-        enable_thinking = Some(match effort {
-            "none" => false,
-            "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
-            _ => {
-                return Err(InferenceError::invalid_request(
-                    "reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max",
-                ));
-            }
-        });
-    }
-
-    for field in THINKING_BOOLEAN_ALIASES {
-        if let Some(enabled) = optional_bool_field(object, field)? {
-            enable_thinking = Some(enabled);
-        }
-    }
-    if optional_u32_field(object, "thinking_budget")? == Some(0) {
-        enable_thinking = Some(false);
-    }
-
-    if chat_template_kwargs_override(object)? {
-        return Ok(false);
-    }
-
-    let Some(enabled) = enable_thinking else {
+    let reasoning: Option<ReasoningConfig> = parse_reasoning_field(object, "reasoning")?;
+    let effort: Option<ReasoningEffort> = parse_reasoning_field(object, "reasoning_effort")?;
+    let extra = THINKING_BOOLEAN_ALIASES
+        .iter()
+        .copied()
+        .chain(["thinking_budget", "chat_template_kwargs"])
+        .filter_map(|field| {
+            object
+                .get(field)
+                .map(|value| (field.to_string(), value.clone()))
+        })
+        .collect();
+    let options = normalize_reasoning_template_options(reasoning.as_ref(), effort, &extra)?;
+    let Some(enabled) = options.enable_thinking else {
         return Ok(false);
     };
-    let kwargs = ensure_chat_template_kwargs_object(object)?;
-    kwargs.insert("enable_thinking".to_string(), Value::Bool(enabled));
+    let mut kwargs = options.chat_template_kwargs;
+    kwargs.insert("enable_thinking".into(), Value::Bool(enabled));
+    let kwargs = Value::Object(kwargs.into_iter().collect());
+    if object.get("chat_template_kwargs") == Some(&kwargs) {
+        return Ok(false);
+    }
+    object.insert("chat_template_kwargs".into(), kwargs);
     Ok(true)
 }
 
-fn reasoning_object_override(value: Option<&Value>) -> Result<Option<bool>, InferenceError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    if value.is_null() {
-        return Ok(None);
-    }
-    let object = value
-        .as_object()
-        .ok_or_else(|| InferenceError::invalid_request("reasoning must be an object"))?;
-    let enabled = optional_bool_field(object, "enabled")?;
-    let effort = optional_string_field(object, "effort")?;
-    let effort_is_valid = match effort {
-        Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") | None => true,
-        Some(_) => false,
-    };
-    if !effort_is_valid {
-        return Err(InferenceError::invalid_request(
-            "reasoning.effort must be one of none, minimal, low, medium, high, xhigh, max",
-        ));
-    }
-    let max_tokens = optional_u32_field(object, "max_tokens")?;
-
-    if enabled == Some(false) || effort == Some("none") || max_tokens == Some(0) {
-        Ok(Some(false))
-    } else if enabled == Some(true) || effort.is_some() || max_tokens.is_some() {
-        Ok(Some(true))
-    } else {
-        Ok(None)
-    }
-}
-
-fn chat_template_kwargs_override(object: &Map<String, Value>) -> Result<bool, InferenceError> {
-    let Some(value) = object.get("chat_template_kwargs") else {
-        return Ok(false);
-    };
-    if value.is_null() {
-        return Ok(false);
-    }
-    let kwargs = value
-        .as_object()
-        .ok_or_else(|| InferenceError::invalid_request("chat_template_kwargs must be an object"))?;
-    for field in THINKING_BOOLEAN_ALIASES {
-        if optional_bool_field(kwargs, field)?.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn ensure_chat_template_kwargs_object(
-    object: &mut Map<String, Value>,
-) -> Result<&mut Map<String, Value>, InferenceError> {
-    if !object.contains_key("chat_template_kwargs") {
-        object.insert(
-            "chat_template_kwargs".to_string(),
-            Value::Object(Map::new()),
-        );
-    }
-    object
-        .get_mut("chat_template_kwargs")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| InferenceError::invalid_request("chat_template_kwargs must be an object"))
-}
-
-fn optional_bool_field(
+fn parse_reasoning_field<T: serde::de::DeserializeOwned>(
     object: &Map<String, Value>,
-    field: &str,
-) -> Result<Option<bool>, InferenceError> {
+    field: &'static str,
+) -> Result<Option<T>, InferenceError> {
     object
         .get(field)
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value.as_bool().ok_or_else(|| {
-                InferenceError::invalid_request(format!("{field} must be a boolean"))
-            })
-        })
+        .map(|value| serde_json::from_value(value.clone()))
         .transpose()
-}
-
-fn optional_string_field<'a>(
-    object: &'a Map<String, Value>,
-    field: &str,
-) -> Result<Option<&'a str>, InferenceError> {
-    object
-        .get(field)
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| InferenceError::invalid_request(format!("{field} must be a string")))
+        .map_err(|error| {
+            InferenceError::invalid_request(format!("invalid {field}: {error}")).with_param(field)
         })
-        .transpose()
-}
-
-fn optional_u32_field(
-    object: &Map<String, Value>,
-    field: &str,
-) -> Result<Option<u32>, InferenceError> {
-    object
-        .get(field)
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            serde_json::from_value::<u32>(value.clone())
-                .map_err(|_| InferenceError::invalid_request(format!("{field} must be an integer")))
-        })
-        .transpose()
+        .map(Option::flatten)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -289,8 +182,39 @@ pub struct StreamOptions {
 }
 
 impl StreamOptions {
+    /// The `stream_options` members this frontend accepts. `include_usage` is
+    /// the typed field; OpenAI's `include_obfuscation` rides in `extra` and is
+    /// read by [`Self::include_obfuscation`].
+    pub(crate) const KNOWN_MEMBERS: [&str; 1] = ["include_obfuscation"];
+
     pub fn include_usage(&self) -> bool {
         self.include_usage.unwrap_or(false)
+    }
+
+    /// OpenAI's `stream_options.include_obfuscation` transport control
+    /// (default on, matching OpenAI). Kept in `extra` so the backend request
+    /// keeps the caller's spelling and defaults stay absent on the wire.
+    pub fn include_obfuscation(&self) -> bool {
+        self.extra
+            .get("include_obfuscation")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// Reject members this frontend does not implement, mirroring OpenAI's
+    /// `unknown_parameter` code for unrecognized `stream_options` members.
+    pub(crate) fn validate_members(&self) -> Result<(), InferenceError> {
+        for member in self.extra.keys() {
+            if !Self::KNOWN_MEMBERS.contains(&member.as_str()) {
+                let dotted = format!("stream_options.{member}");
+                return Err(InferenceError::invalid_request(format!(
+                    "Unrecognized request argument supplied: {dotted}"
+                ))
+                .with_code("unknown_parameter")
+                .with_param(dotted));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -334,6 +258,13 @@ pub const THINKING_BOOLEAN_ALIASES: &[&str] = &[
     "think_enabled",
 ];
 
+pub(crate) const LEGACY_REASONING_BUDGET_FIELDS: [&str; 4] = [
+    "reasoning_budget_tokens",
+    "thinking_budget_tokens",
+    "reasoning_budget",
+    "thinking_budget",
+];
+
 pub fn normalize_reasoning_template_options(
     reasoning: Option<&ReasoningConfig>,
     reasoning_effort: Option<ReasoningEffort>,
@@ -342,29 +273,7 @@ pub fn normalize_reasoning_template_options(
     let mut options = ReasoningTemplateOptions::default();
 
     if let Some(reasoning) = reasoning {
-        if let Some(effort) = reasoning.effort {
-            options
-                .chat_template_kwargs
-                .insert("reasoning_effort".to_string(), Value::from(effort.as_str()));
-        }
-        if reasoning.enabled == Some(false)
-            || matches!(reasoning.effort, Some(ReasoningEffort::None))
-            || reasoning.max_tokens == Some(0)
-        {
-            options.enable_thinking = Some(false);
-        } else if reasoning.enabled == Some(true)
-            || reasoning.effort.is_some()
-            || reasoning.max_tokens.is_some()
-        {
-            options.enable_thinking = Some(true);
-        }
-    }
-
-    if let Some(effort) = reasoning_effort {
-        options
-            .chat_template_kwargs
-            .insert("reasoning_effort".to_string(), Value::from(effort.as_str()));
-        options.enable_thinking = Some(!matches!(effort, ReasoningEffort::None));
+        options.enable_thinking = reasoning.enabled.or(reasoning.max_tokens.map(|n| n != 0));
     }
 
     for field in THINKING_BOOLEAN_ALIASES {
@@ -376,7 +285,10 @@ pub fn normalize_reasoning_template_options(
         options.enable_thinking = Some(false);
     }
 
-    if let Some(value) = extra.get("chat_template_kwargs") {
+    if let Some(value) = extra
+        .get("chat_template_kwargs")
+        .filter(|value| !value.is_null())
+    {
         let object = value.as_object().ok_or_else(|| {
             InferenceError::invalid_request("chat_template_kwargs must be an object")
         })?;
@@ -397,10 +309,38 @@ pub fn normalize_reasoning_template_options(
         }
     }
 
+    let disabled =
+        reasoning.is_some_and(|value| value.enabled == Some(false) || value.max_tokens == Some(0));
+    if disabled {
+        options.enable_thinking = Some(false);
+    }
+    let effort = reasoning_effort.or_else(|| reasoning.and_then(|value| value.effort));
+    if let Some(effort) = effort {
+        let effort = if disabled {
+            ReasoningEffort::None
+        } else {
+            effort
+        };
+        options.enable_thinking = Some(effort != ReasoningEffort::None);
+        options
+            .chat_template_kwargs
+            .insert("reasoning_effort".to_string(), Value::from(effort.as_str()));
+    }
+    if let Some(enabled) = options.enable_thinking {
+        for field in THINKING_BOOLEAN_ALIASES {
+            if let Some(value) = options.chat_template_kwargs.get_mut(*field) {
+                *value = Value::Bool(enabled);
+            }
+        }
+    }
+
     Ok(options)
 }
 
 impl ReasoningEffort {
+    pub const OPEN_RESPONSES: [Self; 5] =
+        [Self::None, Self::Low, Self::Medium, Self::High, Self::Xhigh];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -450,6 +390,8 @@ pub struct Usage {
     pub total_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 impl Usage {
@@ -459,18 +401,71 @@ impl Usage {
             completion_tokens,
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
             prompt_tokens_details: None,
+            completion_tokens_details: None,
         }
     }
 
     pub fn with_cached_tokens(mut self, cached_tokens: u32) -> Self {
-        self.prompt_tokens_details = Some(PromptTokensDetails { cached_tokens });
+        self.prompt_tokens_details = Some(PromptTokensDetails {
+            cached_tokens,
+            audio_tokens: 0,
+        });
         self
+    }
+
+    /// Fill the OpenAI Chat Completions usage-detail objects. `prompt_tokens`
+    /// stays the first fan-out choice's count (OpenAI counts each prompt
+    /// once), so callers merging multi-choice usage update completion tokens
+    /// before calling this.
+    ///
+    /// Only the chat/completions HTTP paths set these details; the embeddings
+    /// endpoint shares [`Usage`] and its OpenAI usage object carries none of
+    /// them, so embeddings callers keep the details `None` (omitted).
+    pub fn with_chat_details(mut self) -> Self {
+        let cached_tokens = self
+            .prompt_tokens_details
+            .as_ref()
+            .map(|details| details.cached_tokens)
+            .unwrap_or(0);
+        self.prompt_tokens_details = Some(PromptTokensDetails {
+            cached_tokens,
+            audio_tokens: 0,
+        });
+        self.completion_tokens_details = Some(CompletionTokensDetails {
+            reasoning_tokens: 0,
+            audio_tokens: 0,
+            accepted_prediction_tokens: 0,
+            rejected_prediction_tokens: 0,
+        });
+        self
+    }
+
+    /// Merge one fan-out choice's usage into an aggregate: the prompt is
+    /// counted once (kept from the first choice), completion tokens sum.
+    pub(crate) fn merge_choice_usage(&mut self, choice: &Usage) {
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(choice.completion_tokens);
+        self.total_tokens = self.prompt_tokens.saturating_add(self.completion_tokens);
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct PromptTokensDetails {
     pub cached_tokens: u32,
+    pub audio_tokens: u32,
+}
+
+/// OpenAI's `usage.completion_tokens_details` object on Chat Completions.
+/// This backend folds reasoning tokens into `completion_tokens`, so every
+/// field is reported as zero rather than omitted (OpenAI always emits the
+/// object on chat responses).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CompletionTokensDetails {
+    pub reasoning_tokens: u32,
+    pub audio_tokens: u32,
+    pub accepted_prediction_tokens: u32,
+    pub rejected_prediction_tokens: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -550,17 +545,31 @@ mod tests {
     }
 
     #[test]
-    fn normalize_provider_aliases_override_canonical_reasoning() {
+    fn normalize_explicit_disable_wins_over_provider_and_template_toggles() {
         let reasoning = ReasoningConfig {
             enabled: Some(false),
             ..ReasoningConfig::default()
         };
         let mut extra = BTreeMap::new();
         extra.insert("enable_thinking".to_string(), json!(true));
+        extra.insert(
+            "chat_template_kwargs".to_string(),
+            json!({"enableThinking": true}),
+        );
 
-        let options = normalize_reasoning_template_options(Some(&reasoning), None, &extra).unwrap();
+        let options = normalize_reasoning_template_options(
+            Some(&reasoning),
+            Some(ReasoningEffort::High),
+            &extra,
+        )
+        .unwrap();
 
-        assert_eq!(options.enable_thinking, Some(true));
+        assert_eq!(options.enable_thinking, Some(false));
+        assert_eq!(options.chat_template_kwargs["enableThinking"], json!(false));
+        assert_eq!(
+            options.chat_template_kwargs["reasoning_effort"],
+            json!("none")
+        );
     }
 
     #[test]
@@ -577,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_reasoning_effort_preserves_template_kwarg_and_explicit_kwargs_win() {
+    fn normalize_typed_effort_wins_and_preserves_unrelated_template_kwargs() {
         let mut extra = BTreeMap::new();
         extra.insert(
             "chat_template_kwargs".to_string(),
@@ -590,7 +599,7 @@ mod tests {
         assert_eq!(options.enable_thinking, Some(true));
         assert_eq!(
             options.chat_template_kwargs.get("reasoning_effort"),
-            Some(&json!("custom"))
+            Some(&json!("max"))
         );
         assert_eq!(
             options.chat_template_kwargs.get("temperature"),
@@ -631,15 +640,7 @@ mod tests {
                 json!({"reasoning_effort": "none"}),
                 json!({
                     "reasoning_effort": "none",
-                    "chat_template_kwargs": {"enable_thinking": false}
-                }),
-                true,
-            ),
-            (
-                json!({"reasoning": {"enabled": false, "effort": "low"}}),
-                json!({
-                    "reasoning": {"enabled": false, "effort": "low"},
-                    "chat_template_kwargs": {"enable_thinking": false}
+                    "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "none"}
                 }),
                 true,
             ),
@@ -650,9 +651,9 @@ mod tests {
                 }),
                 json!({
                     "reasoning_effort": "high",
-                    "chat_template_kwargs": {"enable_thinking": false, "custom": 7}
+                    "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "high", "custom": 7}
                 }),
-                false,
+                true,
             ),
         ];
 

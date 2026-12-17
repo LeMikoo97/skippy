@@ -1,4 +1,4 @@
-//! Host-RAM L2 tier over the packed L3 segment format (#1651).
+//! Host-RAM L2 tier over the packed L3 segment format.
 //!
 //! The radix cache (L1) holds resident payloads; the L3 tier holds the same
 //! state durably on disk as content-addressed packed segments. This module

@@ -36,11 +36,11 @@
 //!
 //! Acceptance looks like the obvious cheap signal and is not usable as one.
 //! The losing run above accepted 660 of 2214 drafts — 29.8%, which is not a
-//! low number. Meanwhile #1037 measured `simple` at 53.2% acceptance beating
-//! `cache` at 67.1% on throughput, because it drafted more tokens in absolute
-//! terms. Acceptance percentage alone does not rank a proposer, so no
-//! threshold on it separates the configurations that pay from the ones that
-//! do not.
+//! low number. Meanwhile Mesh-LLM/mesh-llm#1037 measured `simple` at 53.2%
+//! acceptance beating `cache` at 67.1% on throughput, because it drafted more
+//! tokens in absolute terms. Acceptance percentage alone does not rank a
+//! proposer, so no threshold on it separates the configurations that pay from
+//! the ones that do not.
 //!
 //! So the trial is periodic instead: every cooldown the gate flips the
 //! setting, measures one window, and keeps the winner. One window in thirty
@@ -94,18 +94,18 @@ pub(crate) struct SpeculationGateConfig {
     ///
     /// | case | gain from standing down | decisive at 0.15? |
     /// |---|---|---|
-    /// | #1581, the motivating run (12.3 against 13.8 tok/s) | 12.2% | **no** |
-    /// | #2112's freeform arm (9.89 against 10.15 tok/s) | 2.6% | **no** |
+    /// | Mesh-LLM/mesh-llm#1581, the motivating run (12.3 against 13.8 tok/s) | 12.2% | **no** |
+    /// | Mesh-LLM/mesh-llm#2112's freeform arm (9.89 against 10.15 tok/s) | 2.6% | **no** |
     ///
     /// A gate that calls its own motivating case indecisive and reverts to
     /// speculating is the "adaptive policy that never adapted" failure in the
     /// module docs above, arriving through the margin instead of the window.
     ///
-    /// 0.05 catches #1581 with room and sits well above a window mean's own
-    /// noise. The 2.6% case is deliberately still reachable in principle but
-    /// not worth chasing: an effect that small is below what a single pair of
-    /// windows should be trusted to rank, and the cooldown means a wrong
-    /// verdict persists for half an hour.
+    /// 0.05 catches Mesh-LLM/mesh-llm#1581 with room and sits well above a
+    /// window mean's own noise. The 2.6% case is deliberately still reachable
+    /// in principle but not worth chasing: an effect that small is below what
+    /// a single pair of windows should be trusted to rank, and the cooldown
+    /// means a wrong verdict persists for half an hour.
     pub(crate) decisive_margin: f64,
     /// Quiet period after a verdict, so the gate cannot oscillate.
     pub(crate) cooldown: Duration,
@@ -115,10 +115,10 @@ pub(crate) struct SpeculationGateConfig {
 ///
 /// Separate from [`SpeculationGateConfig`] because that one holds `Duration`s
 /// for the controller to compare against, while a config file states seconds.
-/// Configured outside the environment because #2112 puts the gate
-/// under the `balanced` strategy, and a strategy composes configuration — an
-/// environment-only switch cannot be composed, and a 1800s cooldown nobody can
-/// shorten cannot be validated either.
+/// Configured outside the environment because Mesh-LLM/mesh-llm#2112 puts the
+/// gate under the `balanced` strategy, and a strategy composes configuration —
+/// an environment-only switch cannot be composed, and a 1800s cooldown nobody
+/// can shorten cannot be validated either.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeculationGateSettings {
@@ -126,9 +126,10 @@ pub struct SpeculationGateSettings {
     ///
     /// A model package can declare a speculative strategy, so a deployment can
     /// be speculating without anybody having chosen to. The regression that
-    /// costs — #1581 measured 12.2-12.4 tok/s against 13.8 for plain decode on
-    /// a freeform workload — is therefore not opt-in either, and protection
-    /// that has to be asked for would not reach the people who need it.
+    /// costs — Mesh-LLM/mesh-llm#1581 measured 12.2-12.4 tok/s against 13.8
+    /// for plain decode on a freeform workload — is therefore not opt-in
+    /// either, and protection that has to be asked for would not reach the
+    /// people who need it.
     ///
     /// The cost lands only where the risk is. A governor is constructed solely
     /// when the resolved plan actually speculates (see
@@ -139,7 +140,7 @@ pub struct SpeculationGateSettings {
     /// between the two settings within it.
     ///
     /// Deliberately *not* composed by `--strategy balanced`: that stays a
-    /// no-op, so #2112's parity property - an intent can never change an
+    /// no-op, so the parity property - an intent can never change an
     /// existing deployment - holds exactly. The gate is a safety property
     /// rather than a tuning preference, so it belongs in the defaults and not
     /// in an intent.
@@ -464,17 +465,19 @@ impl SpeculationGate {
 /// Environment switch that enables the gate. Default off.
 ///
 /// Off by default because the gate changes what a speculating deployment does
-/// over time. Its thresholds now come from the measurement it governs — #2112's
-/// two-box freeform arm and #1581's documented regression — rather than from
-/// #1935's rebalance windows, which measured a different quantity on a
-/// wall-clock rate this gate no longer uses. Flipping the default on is
-/// deliberately held back until it gets its own measured run.
+/// over time. Its thresholds come from the measurement it governs:
+/// Mesh-LLM/mesh-llm#2112's two-box freeform arm and Mesh-LLM/mesh-llm#1581's
+/// documented regression. The rebalance windows in Mesh-LLM/mesh-llm#1935
+/// measured a different quantity on a wall-clock rate this gate does not use.
+/// Flipping the default on is deliberately held back until it
+/// gets its own measured run.
 ///
 /// The intended destination is `--strategy balanced`, whose composition in
-/// #2112 is "package-declared speculation, gated on live break-even".
-/// `interactive` should keep speculating ungated: there the operator named a
-/// workload, and overriding that from a throughput window would be second-
-/// guessing a stated intent rather than filling an unstated gap.
+/// Mesh-LLM/mesh-llm#2112 is "package-declared speculation, gated on live
+/// break-even". `interactive` should keep speculating ungated: there
+/// the operator named a workload, and overriding that from a throughput
+/// window would be second-guessing a stated intent rather than filling an
+/// unstated gap.
 pub(crate) const SPECULATION_GATE_ENV: &str = "SKIPPY_SPECULATION_GATE";
 
 fn truthy(value: &str) -> bool {
@@ -802,9 +805,9 @@ mod tests {
         let mut at = Instant::now();
         window(&mut gate, &mut at, true, 20.0, 2000, 200);
         window(&mut gate, &mut at, true, 20.0, 2000, 200);
-        // 2% — the size of #2112's freeform arm, and under twice the measured
-        // noise. Deliberately out of reach: a margin that caught this would
-        // latch on coin flips.
+        // 2% — the size of Mesh-LLM/mesh-llm#2112's freeform arm, and under
+        // twice the measured noise. Deliberately out of reach: a margin that
+        // caught this would latch on coin flips.
         let decision = window(&mut gate, &mut at, false, 20.4, 0, 0);
         assert!(
             matches!(decision, GateDecision::Revert { enable: true, .. }),
@@ -812,8 +815,9 @@ mod tests {
         );
     }
 
-    /// THE CASE THIS GATE EXISTS FOR. #1581 measured 12.2-12.4 tok/s
-    /// speculating against 13.8 for plain decode on a freeform two-node split.
+    /// THE CASE THIS GATE EXISTS FOR. Mesh-LLM/mesh-llm#1581 measured
+    /// 12.2-12.4 tok/s speculating against 13.8 for plain decode on a freeform
+    /// two-node split.
     ///
     /// At the original 0.15 margin that is a 12.2% improvement from standing
     /// down and therefore *indecisive* — the gate reverted to speculating and

@@ -102,7 +102,7 @@ impl WireBytesTap {
 
     fn snapshot(&self, incomplete: Option<WireBytesIncomplete>) -> WireBytesCommitment {
         WireBytesCommitment {
-            sha256: format!("{:x}", self.hash.clone().finalize()),
+            sha256: hex::encode(self.hash.clone().finalize()),
             byte_count: self.byte_count,
             incomplete,
             side_stream_complete: self.side_stream_complete,

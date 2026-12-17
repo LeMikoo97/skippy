@@ -14,6 +14,14 @@ from pathlib import Path
 
 from lib.ci_artifacts import digest, read_json, write_json
 from lib.ci_process import cancel_on_signal, capture, command
+from lib.inference_cache import (
+    build_max_entries,
+    cargo_max_entries,
+    min_free_bytes,
+    prune_cache,
+    remove_legacy_dirs,
+    touch,
+)
 from lib.inference_inputs import BINARIES, BUILD_IDENTITY, DEBUG_DIR, check_executables, identity, lock
 
 
@@ -60,10 +68,18 @@ def install_binaries(directory):
         shutil.copy(directory / name, DEBUG_DIR / name)
 
 
+def prune_build_caches(root, *, keep_build=(), keep_cargo=()):
+    remove_legacy_dirs(root.parent, ("inference-build-v1", "cargo-v1"))
+    free_floor = min_free_bytes()
+    prune_cache(root, keep=keep_build, max_entries=build_max_entries(), min_free_bytes=free_floor)
+    prune_cache(root.parent / "cargo-v2", keep=keep_cargo, max_entries=cargo_max_entries(), min_free_bytes=free_floor)
+
+
 def build(sha, root, inputs, key, cached):
     dependencies = dependency_key(inputs)
     cargo_root = root.parent / "cargo-v2"
     cargo_root.mkdir(parents=True, exist_ok=True)
+    prune_build_caches(root, keep_build={key}, keep_cargo={dependencies})
     with lock(cargo_root / f"{dependencies}.lock"):
         cargo_target = cargo_root / dependencies
         native_identity = Path("target/inference-native-inputs.json").resolve()
@@ -97,8 +113,11 @@ def build(sha, root, inputs, key, cached):
                 shutil.copy(DEBUG_DIR / name, stage / name)
             write_json(stage / "identity.json", build_id)
             stage.rename(cached)
+        touch(cargo_target)
+        touch(cached)
         if sccache:
             command([sccache, "--show-stats"], overrides=environment, timeout=30)
+    prune_build_caches(root, keep_build={key}, keep_cargo={dependencies})
 
 
 def main():
@@ -122,9 +141,11 @@ def main():
                 print(f"Rejecting invalid inference cache entry: {error}", file=sys.stderr)
                 shutil.rmtree(cached)
             else:
+                touch(cached)
                 install_binaries(cached)
                 write_json(BUILD_IDENTITY, dict(build_id, cache_hit=True))
                 print(f"Inference executable cache HIT: {key}")
+                prune_build_caches(root, keep_build={key}, keep_cargo={dependency_key(inputs)})
                 return
         print(f"Inference executable cache MISS: {key}", flush=True)
         build(sha, root, inputs, key, cached)

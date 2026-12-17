@@ -13,6 +13,7 @@ use std::{
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use serde::Serialize;
 use serde_json::Value;
+use skippy_trace::AttrValue;
 
 use super::{
     TelemetryCounters,
@@ -111,13 +112,16 @@ impl StderrTraceSink {
     fn line(
         &self,
         name: &str,
-        attributes: &BTreeMap<String, Value>,
+        attributes: &BTreeMap<String, AttrValue>,
         start_time_unix_nanos: u64,
         end_time_unix_nanos: u64,
     ) {
         if !self.sink.try_send(StderrTelemetryEvent {
             event: name.to_string(),
-            attributes: attributes.clone(),
+            attributes: attributes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_json()))
+                .collect(),
             start_time_unix_nanos,
             end_time_unix_nanos,
         }) {

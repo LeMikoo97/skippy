@@ -279,7 +279,7 @@ model_package_tool_path() {
 # rocBLAS and hipBLASLt load their kernels at run time from `rocblas/library`
 # and `hipblaslt/library` next to their DLLs. No import table names those
 # folders, so the DLL collector never copies them, and a packaged rocBLAS
-# without them cannot initialize (#2146). Copy them from the HIP SDK, keeping
+# without them cannot initialize. Copy them from the HIP SDK, keeping
 # the files every architecture shares and those of the configured targets.
 copy_windows_rocm_kernel_libraries() {
     local lib_dir="$1" raw name source file base arch keep

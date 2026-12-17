@@ -9,6 +9,7 @@ mod resident_prefill;
 #[cfg(test)]
 mod tests;
 mod token_generation;
+mod uncached_prefill;
 // Test-only: re-export of the outstanding-capture guard used by
 // iteration_scheduler tests (see token_generation::exact_state_recording).
 pub(in crate::frontend) use dflash_decode::AdaptiveBlocks;
@@ -106,6 +107,9 @@ impl StageOpenAiBackend {
         ids: &crate::frontend::generation::InferenceGenerationIds,
     ) {
         let scheduler_session_id = session_id.to_string();
+        // A request that failed on a full command queue ends here while the
+        // queue may still be full. The drop waits for room rather than being
+        // shed, since a shed drop keeps the session's lane until restart.
         if let Ok(outcome) =
             self.iteration_scheduler
                 .execute_runtime_timed("local-session-drop", move |runtime| {
@@ -144,11 +148,4 @@ impl StageOpenAiBackend {
                 .emit_debug("stage.openai_session_stop", attrs);
         }
     }
-}
-
-pub(super) fn prompt_fits_single_prefill_sample(
-    prompt_token_count: usize,
-    session_batch_size: usize,
-) -> bool {
-    prompt_token_count > 1 && prompt_token_count <= session_batch_size
 }
