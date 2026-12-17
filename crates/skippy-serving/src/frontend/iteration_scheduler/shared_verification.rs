@@ -5,7 +5,10 @@ use std::num::NonZeroUsize;
 use super::*;
 use crate::runtime_state::RuntimeVerificationRequest;
 use skippy_scheduler::step_plan::VerifyBatchCapability;
-use skippy_scheduler::{VerifyBatchSelection, VerifyCandidate};
+use skippy_scheduler::{
+    DEFAULT_OFF_PRIMARY_GATHER_CAP, DraftExecutionMode, OffPrimaryDraftSnapshot,
+    SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate, plan_verify_gather,
+};
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -180,22 +183,46 @@ impl SchedulerWorker {
         self.verifications = live;
     }
 
+    fn verify_gather_plan(&self) -> SpeculativeWavePlan {
+        let queued = self.verifications.len();
+        let speculating_lanes = self.direct_sessions.speculating().max(queued);
+        let in_flight_off_primary = self.direct_sessions.off_primary_drafting();
+        let mode =
+            if self.direct_sessions.off_primary_speculating() > 0 || in_flight_off_primary > 0 {
+                DraftExecutionMode::OffPrimary
+            } else {
+                DraftExecutionMode::InBand
+            };
+        let next_completion_eta = (mode == DraftExecutionMode::OffPrimary)
+            .then(|| self.direct_sessions.predicted_off_primary_draft_eta())
+            .flatten();
+        plan_verify_gather(
+            mode,
+            OffPrimaryDraftSnapshot {
+                speculating_lanes,
+                queued_verifications: queued,
+                in_flight_off_primary,
+                next_completion_eta,
+                max_verify_lanes: NonZeroUsize::new(self.max_direct_batch_size.max(1))
+                    .expect("at least one verify lane"),
+                base_decode_window: self.batch_policy.tuning().decode_window,
+                max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
+            },
+        )
+    }
+
     pub(super) fn coalesce_verifications(&mut self) -> bool {
         self.prune_cancelled_verifications();
         if self.verifications.is_empty() {
             return true;
         }
-        let Gather { target, window } = self.batch_policy.gather_speculative(
-            self.direct_sessions
-                .speculating()
-                .max(self.verifications.len()),
-            self.verifications.len(),
-            self.max_direct_batch_size,
-        );
-        let mut idle_budget = window;
+        let initial = self.verify_gather_plan();
+        let mut idle_budget = initial.gather_window;
         for _ in 0..self.max_commands_per_turn {
+            let plan = self.verify_gather_plan();
+            idle_budget = idle_budget.min(plan.gather_window);
             if self.verifications.is_empty()
-                || self.verifications.len() >= target
+                || self.verifications.len() >= plan.verify_target.get()
                 || idle_budget.is_zero()
             {
                 break;

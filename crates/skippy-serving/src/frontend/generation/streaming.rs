@@ -463,6 +463,18 @@ where
         self
     }
 
+    /// Whether `push_token` can return `TokenControl::Stop` for a non-EOG token
+    /// (stop sequences or tool-call emulation).
+    pub(in crate::frontend) fn mid_window_stop_risk(
+        &self,
+    ) -> crate::frontend::linear_proposal::MidWindowStopRisk {
+        if self.stop_values.is_empty() && !self.emulation_active {
+            crate::frontend::linear_proposal::MidWindowStopRisk::None
+        } else {
+            crate::frontend::linear_proposal::MidWindowStopRisk::Possible
+        }
+    }
+
     pub(in crate::frontend) fn push_token(&mut self, token: i32) -> InferenceResult<TokenControl> {
         let model = self
             .model

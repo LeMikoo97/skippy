@@ -433,6 +433,7 @@ fn recurrent_post_decode_checkpoint_reuses_a_growing_prompt() -> Result<()> {
             hook_runtime: None,
             cancellation: None,
             ids: &first_ids,
+            mid_window_stop_risk: crate::frontend::linear_proposal::MidWindowStopRisk::Possible,
         },
         |token_id| {
             first_output.push(token_id);
@@ -495,6 +496,7 @@ fn recurrent_post_decode_checkpoint_reuses_a_growing_prompt() -> Result<()> {
             hook_runtime: None,
             cancellation: None,
             ids: &second_ids,
+            mid_window_stop_risk: crate::frontend::linear_proposal::MidWindowStopRisk::Possible,
         },
         |_| Ok(TokenControl::Continue),
     )?;
@@ -878,6 +880,7 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
+            mid_window_stop_risk: crate::frontend::linear_proposal::MidWindowStopRisk::Possible,
         },
         |token_id| {
             emitted.push(token_id);
@@ -934,6 +937,7 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
             hook_runtime: None,
             cancellation: None,
             ids: &failing_ids,
+            mid_window_stop_risk: crate::frontend::linear_proposal::MidWindowStopRisk::Possible,
         },
         |_| Ok(TokenControl::Continue),
     )?;
@@ -1082,6 +1086,7 @@ fn decode_headroom_evicts_idle_prefixes_without_recording_prompt_end_checkpoint(
         kv: Some(kv.clone()),
         iteration_scheduler,
         decision_calibration: None,
+        speculative_block_policy: Arc::default(),
     };
 
     let mut record = KvRecordResult::default();
@@ -1407,6 +1412,7 @@ fn resumed_scheduler_decode_does_not_count_as_direct_generating_session() {
         kv: None,
         iteration_scheduler,
         decision_calibration: None,
+        speculative_block_policy: Arc::default(),
     });
 
     let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -1445,6 +1451,7 @@ fn resumed_scheduler_decode_does_not_count_as_direct_generating_session() {
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
+            mid_window_stop_risk: crate::frontend::linear_proposal::MidWindowStopRisk::Possible,
         };
         let mut cache_stats = crate::frontend::generation::GenerationCacheStats::default();
         let mut receipt_cancelled = false;

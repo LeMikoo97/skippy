@@ -206,6 +206,8 @@ pub(in crate::frontend) struct LocalGeneration<'a> {
     pub(in crate::frontend) hook_runtime: Option<tokio::runtime::Handle>,
     pub(in crate::frontend) cancellation: Option<&'a skippy_inference_api::CancellationToken>,
     pub(in crate::frontend) ids: &'a InferenceGenerationIds,
+    pub(in crate::frontend) mid_window_stop_risk:
+        crate::frontend::linear_proposal::MidWindowStopRisk,
 }
 
 pub(in crate::frontend) struct EmbeddedStageZeroGeneration<'a> {

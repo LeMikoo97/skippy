@@ -169,6 +169,7 @@ fn failed_long_l3_import_rolls_back_then_reuses_the_short_native_owner() -> Resu
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
+            mid_window_stop_risk: crate::frontend::linear_proposal::MidWindowStopRisk::Possible,
         },
         |_| Ok(TokenControl::Continue),
     )?;

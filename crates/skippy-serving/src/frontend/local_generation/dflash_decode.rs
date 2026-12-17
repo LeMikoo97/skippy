@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use skippy_inference_api::{InferenceError, InferenceResult};
 use skippy_scheduler::{
-    AdaptiveBlockSession, SpeculativeBlockPolicy, SpeculativeLoad, SpeculativeModelKey,
-    VerifyObservation,
+    AdaptiveBlockSession, DraftExecutionMode, SpeculativeBlockPolicy, SpeculativeLoad,
+    SpeculativeModelKey, VerifyObservation,
 };
 
 use crate::frontend::generation::{LocalGeneration, StageOpenAiBackend, TokenControl};
@@ -45,10 +45,11 @@ const MAX_BACKOFF_TOKENS: usize = 64;
 /// Request-local DFlash bounds and counters.
 pub(super) struct DFlashDecodeState {
     max_draft_tokens: usize,
-    uses_ane: bool,
+    draft_mode: DraftExecutionMode,
     backoff: DFlashBackoff,
     adaptive: Option<AdaptiveBlocks>,
     speculating_guard: Option<DirectSession>,
+    off_primary_guard: Option<DirectSession>,
     pub(super) stats: InferenceSpeculativeStats,
 }
 
@@ -72,6 +73,7 @@ impl AdaptiveBlocks {
         load: SpeculativeLoad,
         service_cost: bool,
         align_windows: bool,
+        execution_mode: DraftExecutionMode,
     ) -> Self {
         let session = policy
             .lock()
@@ -80,7 +82,8 @@ impl AdaptiveBlocks {
                 SpeculativeModelKey::new(draft_model_path),
                 load,
                 align_windows,
-            );
+            )
+            .with_execution_mode(execution_mode);
         Self {
             policy,
             session,
@@ -93,19 +96,45 @@ impl AdaptiveBlocks {
         draft_model_path: PathBuf,
         policy: Arc<Mutex<SpeculativeBlockPolicy>>,
         load: SpeculativeLoad,
+        execution_mode: DraftExecutionMode,
     ) -> Self {
-        if !crate::frontend::iteration_scheduler::shared_drafts::enabled() {
-            return Self::new(draft_model_path, policy, load, false, false);
+        let shared_verify = crate::frontend::iteration_scheduler::shared_verification::enabled();
+        match execution_mode {
+            DraftExecutionMode::OffPrimary => {
+                let mut key = draft_model_path.into_os_string();
+                key.push("#off-primary-service");
+                Self::new(
+                    PathBuf::from(key),
+                    policy,
+                    load,
+                    true,
+                    shared_verify,
+                    DraftExecutionMode::OffPrimary,
+                )
+            }
+            DraftExecutionMode::InBand => {
+                if !crate::frontend::iteration_scheduler::shared_drafts::enabled() {
+                    return Self::new(
+                        draft_model_path,
+                        policy,
+                        load,
+                        false,
+                        false,
+                        DraftExecutionMode::InBand,
+                    );
+                }
+                let mut key = draft_model_path.into_os_string();
+                key.push("#shared-draft-service");
+                Self::new(
+                    PathBuf::from(key),
+                    policy,
+                    load,
+                    true,
+                    shared_verify,
+                    DraftExecutionMode::InBand,
+                )
+            }
         }
-        let mut key = draft_model_path.into_os_string();
-        key.push("#shared-draft-service");
-        Self::new(
-            PathBuf::from(key),
-            policy,
-            load,
-            true,
-            crate::frontend::iteration_scheduler::shared_verification::enabled(),
-        )
     }
 
     /// Block lengths for stage 0 of a split DFlash target, or `None` when
@@ -124,6 +153,7 @@ impl AdaptiveBlocks {
                 SpeculativeLoad::new(NonZeroUsize::MIN, 0),
                 false,
                 false,
+                DraftExecutionMode::InBand,
             )
         })
     }
@@ -305,17 +335,37 @@ impl DFlashDecodeState {
         generation_hooks_active: bool,
         policy: Arc<Mutex<SpeculativeBlockPolicy>>,
         load: SpeculativeLoad,
+        draft_mode: DraftExecutionMode,
     ) -> Option<Self> {
         let dflash = request.speculative.dflash.as_ref()?;
         (speculation_admitted && !generation_hooks_active).then(|| Self {
             max_draft_tokens: dflash.max_draft_tokens.unwrap_or(usize::MAX),
-            uses_ane: false,
+            draft_mode,
             backoff: DFlashBackoff::default(),
-            adaptive: adaptive_enabled()
-                .then(|| AdaptiveBlocks::for_local(dflash.draft_model_path.clone(), policy, load)),
+            adaptive: adaptive_enabled().then(|| {
+                AdaptiveBlocks::for_local(dflash.draft_model_path.clone(), policy, load, draft_mode)
+            }),
             speculating_guard: None,
+            off_primary_guard: None,
             stats: InferenceSpeculativeStats::default(),
         })
+    }
+
+    fn clear_speculating_guards(&mut self) {
+        self.speculating_guard = None;
+        self.off_primary_guard = None;
+    }
+
+    fn ensure_speculating_guards(
+        &mut self,
+        scheduler: &crate::frontend::iteration_scheduler::IterationScheduler,
+    ) {
+        self.speculating_guard
+            .get_or_insert_with(|| scheduler.speculating());
+        if self.draft_mode == DraftExecutionMode::OffPrimary {
+            self.off_primary_guard
+                .get_or_insert_with(|| scheduler.off_primary_speculating());
+        }
     }
 
     /// The target verifies the anchor plus every draft in one batch, so a
@@ -372,15 +422,12 @@ impl StageOpenAiBackend {
         speculation_admitted: bool,
         generation_hooks_active: bool,
     ) -> InferenceResult<Option<DFlashDecodeState>> {
-        let Some(mut dflash) = DFlashDecodeState::for_request(
-            request,
-            speculation_admitted,
-            generation_hooks_active,
-            Arc::clone(&self.speculative_block_policy),
-            self.generation_limit.generation_load(),
-        ) else {
+        if !(speculation_admitted
+            && !generation_hooks_active
+            && request.speculative.dflash.is_some())
+        {
             return Ok(None);
-        };
+        }
         let scheduler_session_id = session_id.to_string();
         let (batch_size, uses_ane) =
             self.iteration_scheduler
@@ -391,9 +438,23 @@ impl StageOpenAiBackend {
                     let uses_ane = runtime.dflash_uses_ane(&scheduler_session_id);
                     Ok((batch_size, uses_ane))
                 })?;
-        dflash.uses_ane = uses_ane;
+        let draft_mode = if uses_ane {
+            DraftExecutionMode::OffPrimary
+        } else {
+            DraftExecutionMode::InBand
+        };
+        let Some(dflash) = DFlashDecodeState::for_request(
+            request,
+            speculation_admitted,
+            generation_hooks_active,
+            Arc::clone(&self.speculative_block_policy),
+            self.generation_limit.generation_load(),
+            draft_mode,
+        ) else {
+            return Ok(None);
+        };
         Ok(dflash.capped_to_batch(batch_size).map(|mut state| {
-            state.speculating_guard = Some(self.iteration_scheduler.speculating());
+            state.ensure_speculating_guards(&self.iteration_scheduler);
             state
         }))
     }
@@ -419,23 +480,21 @@ impl StageOpenAiBackend {
         }
         // The adaptive chooser already weighs misses against serial steps.
         if dflash.adaptive.is_none() && dflash.backoff.take_serial_token() {
-            dflash.speculating_guard = None;
+            dflash.clear_speculating_guards();
             return Ok(DFlashSpanProgress::NotUsed);
         }
         let max_draft_tokens = dflash.max_draft_tokens;
-        let uses_ane = dflash.uses_ane;
+        let draft_mode = dflash.draft_mode;
         let remaining = (request.max_tokens as usize).saturating_sub(state.decoded_tokens);
         let mut limit = dflash_block_limit(max_draft_tokens, remaining);
         if let Some(adaptive) = dflash.adaptive.as_mut() {
             limit = adaptive.next_drafts(limit);
         }
         if limit == 0 {
-            dflash.speculating_guard = None;
+            dflash.clear_speculating_guards();
             return Ok(DFlashSpanProgress::NotUsed);
         }
-        dflash
-            .speculating_guard
-            .get_or_insert_with(|| self.iteration_scheduler.speculating());
+        dflash.ensure_speculating_guards(&self.iteration_scheduler);
 
         // Prefill leaves the final prompt token undecoded.
         let base_position = request
@@ -448,52 +507,58 @@ impl StageOpenAiBackend {
         let propose_started = Instant::now();
         let owned_session_id = session_id.to_string();
         let anchor = state.current;
-        let proposal = if uses_ane {
-            let prepare_session_id = owned_session_id.clone();
-            let job = self.iteration_scheduler.execute_independent_draft(
-                "dflash-ane-prepare",
-                move |runtime| {
-                    runtime
-                        .dflash_prepare_ane_propose(&prepare_session_id, anchor, limit)
-                        .map_err(openai_backend_error)
-                },
-            )?;
-            match job {
-                Some(job) => {
-                    let outcome = job.execute();
-                    let finish_session_id = owned_session_id;
-                    let proposal = self.iteration_scheduler.execute_independent_draft(
-                        "dflash-ane-finish",
-                        move |runtime| {
-                            runtime
-                                .dflash_finish_ane_propose(&finish_session_id, outcome)
-                                .map_err(openai_backend_error)
-                        },
-                    )?;
-                    Some(skippy_runtime::DraftProposal::from(proposal))
+        let proposal = match draft_mode {
+            DraftExecutionMode::OffPrimary => {
+                let _off_primary_draft = self.iteration_scheduler.off_primary_drafting();
+                let prepare_session_id = owned_session_id.clone();
+                let job = self.iteration_scheduler.execute_independent_draft(
+                    "dflash-off-primary-prepare",
+                    move |runtime| {
+                        runtime
+                            .dflash_prepare_ane_propose(&prepare_session_id, anchor, limit)
+                            .map_err(openai_backend_error)
+                    },
+                )?;
+                match job {
+                    Some(job) => {
+                        let outcome = job.execute();
+                        let finish_session_id = owned_session_id;
+                        let proposal = self.iteration_scheduler.execute_independent_draft(
+                            "dflash-off-primary-finish",
+                            move |runtime| {
+                                runtime
+                                    .dflash_finish_ane_propose(&finish_session_id, outcome)
+                                    .map_err(openai_backend_error)
+                            },
+                        )?;
+                        Some(skippy_runtime::DraftProposal::from(proposal))
+                    }
+                    None => None,
                 }
-                None => None,
             }
-        } else if crate::frontend::iteration_scheduler::shared_drafts::enabled() {
-            self.iteration_scheduler
-                .execute_draft_timed(
-                    crate::runtime_state::draft_batch::RuntimeDraftRequest::dflash(
-                        owned_session_id,
-                        anchor,
-                        limit,
-                        base_position,
-                    ),
-                    request.cancellation,
-                )?
-                .value
-        } else {
-            self.iteration_scheduler
-                .execute_independent_draft("dflash-propose", move |runtime| {
-                    runtime
-                        .dflash_propose(&owned_session_id, anchor, limit)
-                        .map_err(openai_backend_error)
-                })?
-                .map(skippy_runtime::DraftProposal::from)
+            DraftExecutionMode::InBand => {
+                if crate::frontend::iteration_scheduler::shared_drafts::enabled() {
+                    self.iteration_scheduler
+                        .execute_draft_timed(
+                            crate::runtime_state::draft_batch::RuntimeDraftRequest::dflash(
+                                owned_session_id,
+                                anchor,
+                                limit,
+                                base_position,
+                            ),
+                            request.cancellation,
+                        )?
+                        .value
+                } else {
+                    self.iteration_scheduler
+                        .execute_independent_draft("dflash-propose", move |runtime| {
+                            runtime
+                                .dflash_propose(&owned_session_id, anchor, limit)
+                                .map_err(openai_backend_error)
+                        })?
+                        .map(skippy_runtime::DraftProposal::from)
+                }
+            }
         };
         let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
         if let Some(dflash) = state.dflash.as_mut() {
@@ -518,6 +583,7 @@ impl StageOpenAiBackend {
                 sampling: request.sampling,
                 chat_sampling_metadata: request.chat_sampling_metadata,
                 prompt_token_count: request.prompt_token_ids.len(),
+                mid_window_stop_risk: request.mid_window_stop_risk,
             },
             &proposal.tokens,
             &verify_inputs,
@@ -618,7 +684,14 @@ mod tests {
         let policy = test_policy();
         let path = PathBuf::from("/test/shared-service-costs.gguf");
         let key = SpeculativeModelKey::new(path.clone());
-        let mut blocks = AdaptiveBlocks::new(path, Arc::clone(&policy), load(1, 0), true, false);
+        let mut blocks = AdaptiveBlocks::new(
+            path,
+            Arc::clone(&policy),
+            load(1, 0),
+            true,
+            false,
+            DraftExecutionMode::InBand,
+        );
         blocks.serial_started = Some(Instant::now());
         blocks.finish_serial_step();
         assert!(
@@ -661,7 +734,14 @@ mod tests {
         let policy = test_policy();
         let path = PathBuf::from("/test/dflash-load-transition.gguf");
         let key = SpeculativeModelKey::new(path.clone());
-        let mut blocks = AdaptiveBlocks::new(path, Arc::clone(&policy), load(1, 1), false, false);
+        let mut blocks = AdaptiveBlocks::new(
+            path,
+            Arc::clone(&policy),
+            load(1, 1),
+            false,
+            false,
+            DraftExecutionMode::InBand,
+        );
         blocks.record(3, 30_000.0, 1_000.0, 2, 2);
         blocks.serial_started = Some(Instant::now());
         blocks.update_load(load(2, 2));
@@ -692,6 +772,7 @@ mod tests {
                 load(1, 0),
                 false,
                 align_windows,
+                DraftExecutionMode::InBand,
             );
             for rows in [3, 5, 7] {
                 blocks.record(
@@ -759,6 +840,7 @@ mod tests {
             load(1, 0),
             false,
             false,
+            DraftExecutionMode::InBand,
         );
         for rows in [3, 5, 3, 5] {
             blocks.record(rows, 90_000.0, 0.0, rows - 1, 0);
@@ -794,6 +876,7 @@ mod tests {
             load(1, 0),
             false,
             false,
+            DraftExecutionMode::InBand,
         );
         for rows in [3, 5, 3, 5] {
             blocks.record(rows, 90_000.0, 0.0, rows - 1, 0);
@@ -828,10 +911,11 @@ mod tests {
     fn blocks_fit_the_target_batch_with_the_anchor() {
         let state = |max_draft_tokens| DFlashDecodeState {
             max_draft_tokens,
-            uses_ane: false,
+            draft_mode: DraftExecutionMode::InBand,
             backoff: DFlashBackoff::default(),
             adaptive: None,
             speculating_guard: None,
+            off_primary_guard: None,
             stats: InferenceSpeculativeStats::default(),
         };
 

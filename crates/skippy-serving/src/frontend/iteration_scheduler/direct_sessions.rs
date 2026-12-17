@@ -4,14 +4,41 @@
 //! for every session the runtime holds, and a prompt can size its chunk by
 //! the generated tokens that will share its step.
 
-use std::sync::Arc;
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-#[derive(Debug, Default)]
+/// Optional lock-free-friendly provider estimating time until the next
+/// in-flight off-primary draft completes.
+pub(crate) type OffPrimaryDraftEtaFn = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
+
+#[derive(Default)]
 pub(crate) struct DirectSessions {
     prefilling: AtomicUsize,
     generating: AtomicUsize,
     speculating: AtomicUsize,
+    off_primary_speculating: AtomicUsize,
+    off_primary_drafting: AtomicUsize,
+    off_primary_draft_eta: RwLock<Option<OffPrimaryDraftEtaFn>>,
+}
+
+impl fmt::Debug for DirectSessions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectSessions")
+            .field("prefilling", &self.prefilling.load(Ordering::Relaxed))
+            .field("generating", &self.generating.load(Ordering::Relaxed))
+            .field("speculating", &self.speculating.load(Ordering::Relaxed))
+            .field(
+                "off_primary_speculating",
+                &self.off_primary_speculating.load(Ordering::Relaxed),
+            )
+            .field(
+                "off_primary_drafting",
+                &self.off_primary_drafting.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
 }
 
 impl DirectSessions {
@@ -32,11 +59,44 @@ impl DirectSessions {
         self.speculating.load(Ordering::Relaxed)
     }
 
+    /// Speculative sessions whose draft backend executes off the primary GPU.
+    pub(super) fn off_primary_speculating(&self) -> usize {
+        self.off_primary_speculating.load(Ordering::Relaxed)
+    }
+
+    /// Sessions currently executing an off-primary draft call.
+    pub(super) fn off_primary_drafting(&self) -> usize {
+        self.off_primary_drafting.load(Ordering::Relaxed)
+    }
+
+    /// Installs or clears the optional off-primary draft completion ETA hook.
+    pub(super) fn set_off_primary_draft_eta(&self, provider: Option<OffPrimaryDraftEtaFn>) {
+        let mut slot = self
+            .off_primary_draft_eta
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = provider;
+    }
+
+    /// Queries the optional off-primary draft completion ETA provider, if any.
+    pub(super) fn predicted_off_primary_draft_eta(&self) -> Option<Duration> {
+        let provider = {
+            let slot = self
+                .off_primary_draft_eta
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.as_ref().map(Arc::clone)
+        };
+        provider.and_then(|f| f())
+    }
+
     fn counter(&self, role: DirectRole) -> &AtomicUsize {
         match role {
             DirectRole::Prefilling => &self.prefilling,
             DirectRole::Generating => &self.generating,
             DirectRole::Speculating => &self.speculating,
+            DirectRole::OffPrimarySpeculating => &self.off_primary_speculating,
+            DirectRole::OffPrimaryDrafting => &self.off_primary_drafting,
         }
     }
 }
@@ -50,6 +110,10 @@ pub(super) enum DirectRole {
     Generating,
     /// Speculative draft and verify windows.
     Speculating,
+    /// Speculative lanes backed by an off-primary draft accelerator.
+    OffPrimarySpeculating,
+    /// Off-primary draft execution currently in flight outside the runtime lock.
+    OffPrimaryDrafting,
 }
 
 /// One session's place among the direct ones; it leaves on drop.
@@ -89,26 +153,47 @@ mod tests {
         let first = DirectSession::enter(&sessions, DirectRole::Generating);
         let second = DirectSession::enter(&sessions, DirectRole::Generating);
         let spec = DirectSession::enter(&sessions, DirectRole::Speculating);
+        let off_spec = DirectSession::enter(&sessions, DirectRole::OffPrimarySpeculating);
+        let off_draft = DirectSession::enter(&sessions, DirectRole::OffPrimaryDrafting);
+        sessions.set_off_primary_draft_eta(Some(Arc::new(|| {
+            Some(std::time::Duration::from_millis(2))
+        })));
         assert_eq!(
             (
                 sessions.expected(),
                 sessions.generating(),
-                sessions.speculating()
+                sessions.speculating(),
+                sessions.off_primary_speculating(),
+                sessions.off_primary_drafting(),
+                sessions.predicted_off_primary_draft_eta(),
             ),
-            (3, 2, 1)
+            (3, 2, 1, 1, 1, Some(std::time::Duration::from_millis(2)))
         );
         drop(prompt);
         drop(first);
+        drop(off_draft);
         assert_eq!(
             (
                 sessions.expected(),
                 sessions.generating(),
-                sessions.speculating()
+                sessions.speculating(),
+                sessions.off_primary_speculating(),
+                sessions.off_primary_drafting(),
             ),
-            (1, 1, 1)
+            (1, 1, 1, 1, 0)
         );
+        drop(off_spec);
         drop(spec);
         drop(second);
-        assert_eq!((sessions.expected(), sessions.speculating()), (0, 0));
+        sessions.set_off_primary_draft_eta(None);
+        assert_eq!(
+            (
+                sessions.expected(),
+                sessions.speculating(),
+                sessions.off_primary_speculating(),
+                sessions.predicted_off_primary_draft_eta(),
+            ),
+            (0, 0, 0, None)
+        );
     }
 }

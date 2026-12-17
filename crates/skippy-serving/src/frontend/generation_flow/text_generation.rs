@@ -268,6 +268,7 @@ impl StageOpenAiBackend {
         // Work on this thread from here on belongs to the generation span,
         // which `stage.openai_generation_summary` closes below.
         let _generation = self.enter_openai_summary(&generation_timer);
+        let mid_window_stop_risk = collector.mid_window_stop_risk();
         let mut first_token_at = None;
         let mut push_token = |token: i32| {
             first_token_at.get_or_insert_with(Instant::now);
@@ -290,6 +291,7 @@ impl StageOpenAiBackend {
                     hook_runtime: hook_runtime.clone(),
                     cancellation,
                     ids: &ids,
+                    mid_window_stop_risk,
                 },
                 &mut push_token,
             ),

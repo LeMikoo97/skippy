@@ -26,6 +26,18 @@ pub(crate) struct LinearProposalExecution {
     pub(crate) runtime_lock_acquires: usize,
 }
 
+/// Whether `on_token` can stop earlier than the verifier's committed prefix
+/// (for example due to stop sequences or tool-call emulation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MidWindowStopRisk {
+    /// Non-dense models must keep verify checkpoints until `on_token` completes.
+    #[default]
+    Possible,
+    /// `on_token` stops only on EOG (already checked by the verifier) or
+    /// cancellation, so non-dense models may fold trim/retire under the verify lock.
+    None,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct LinearProposalExecutionParams<'a> {
     pub(crate) request_id: u64,
@@ -38,6 +50,7 @@ pub(crate) struct LinearProposalExecutionParams<'a> {
     pub(crate) sampling: &'a SamplingConfig,
     pub(crate) chat_sampling_metadata: Option<&'a str>,
     pub(crate) prompt_token_count: usize,
+    pub(crate) mid_window_stop_risk: MidWindowStopRisk,
 }
 
 #[derive(Default)]
@@ -174,6 +187,7 @@ impl StageOpenAiBackend {
         let finish_sampling = params.sampling.clone();
         let finish_chat_sampling_metadata = params.chat_sampling_metadata.map(str::to_string);
         let prompt_token_count = params.prompt_token_count;
+        let mid_window_stop_risk = params.mid_window_stop_risk;
         let finish = move |runtime: &mut crate::runtime_state::RuntimeState,
                            predictions: Vec<i32>,
                            batch_size: usize| {
@@ -206,11 +220,12 @@ impl StageOpenAiBackend {
                     .ok_or_else(|| {
                         InferenceError::backend("linear proposal canonical position overflow")
                     })?;
+            let is_dense = runtime
+                .model
+                .capability()
+                .is_none_or(|cap| cap.state_kind == skippy_runtime::ModelStateKind::Dense);
             let can_fold = position_after_verification == expected_position_after_verification
-                && runtime
-                    .model
-                    .capability()
-                    .is_none_or(|cap| cap.state_kind == skippy_runtime::ModelStateKind::Dense);
+                && (is_dense || mid_window_stop_risk == MidWindowStopRisk::None);
             let folded_canonical = if can_fold {
                 let sampler_history_position = base_position
                     .saturating_add(u64::try_from(predictions.len()).unwrap_or(u64::MAX));
@@ -263,6 +278,7 @@ impl StageOpenAiBackend {
                 decision,
                 position_after_verification,
                 folded_canonical,
+                is_dense,
                 batch_size,
             ))
         };
@@ -303,6 +319,7 @@ impl StageOpenAiBackend {
             decision,
             position_after_verification,
             folded_canonical,
+            is_dense,
             _batch_size,
         )) = execution
         else {
@@ -352,9 +369,27 @@ impl StageOpenAiBackend {
             .ok_or_else(|| {
                 InferenceError::backend("linear proposal canonical position overflow")
             })?;
+        let has_callback_error = callback_error.is_some();
         let repair = finish_linear_proposal_after_repair(callback_error, || {
             if folded_canonical == Some(canonical_position) {
                 Ok(LinearProposalRepairTiming::default())
+            } else if has_callback_error && folded_canonical.is_some() && !is_dense {
+                let drop_session_id = params.session_id.to_string();
+                let retire_timer = Instant::now();
+                let outcome = self.iteration_scheduler.execute_lane_runtime_timed(
+                    drop_session_id.clone(),
+                    "linear-proposal-cancel-retire",
+                    move |runtime| {
+                        let _ = runtime.drop_session_timed(&drop_session_id);
+                        Ok(())
+                    },
+                )?;
+                Ok(LinearProposalRepairTiming {
+                    elapsed_us: elapsed_us(retire_timer),
+                    runtime_lock_wait_us: millis_to_micros(outcome.runtime_lock_wait_ms),
+                    runtime_lock_hold_us: millis_to_micros(outcome.runtime_lock_hold_ms),
+                    runtime_lock_acquires: 1,
+                })
             } else {
                 self.trim_branch_suffix_or_retire(LinearProposalRepairParams {
                     session_id: params.session_id,

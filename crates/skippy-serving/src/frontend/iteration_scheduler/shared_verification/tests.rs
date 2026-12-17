@@ -158,6 +158,38 @@ fn shutdown_completes_waiting_verification_with_an_error() {
 }
 
 #[test]
+fn verify_gather_plan_uses_two_wave_cohorts_and_eta_for_off_primary_drafts() {
+    let mut worker = worker();
+    let _s1 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s2 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s3 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s4 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    worker.verifications.push_back(operation("lane-1", 3));
+
+    let in_band = worker.verify_gather_plan();
+    assert_eq!(in_band.verify_target.get(), 4);
+    assert_eq!(in_band.overlap_waves.get(), 1);
+
+    let _op1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op2 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _d1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimaryDrafting);
+    worker
+        .direct_sessions
+        .set_off_primary_draft_eta(Some(Arc::new(|| Some(Duration::from_millis(2)))));
+
+    let off_primary_waiting = worker.verify_gather_plan();
+    assert_eq!(off_primary_waiting.verify_target.get(), 2);
+    assert_eq!(off_primary_waiting.overlap_waves.get(), 2);
+    assert!(off_primary_waiting.gather_window >= Duration::from_millis(2));
+    assert!(off_primary_waiting.gather_window <= DEFAULT_OFF_PRIMARY_GATHER_CAP);
+
+    worker.verifications.push_back(operation("lane-2", 3));
+    let off_primary_ready = worker.verify_gather_plan();
+    assert_eq!(off_primary_ready.verify_target.get(), 2);
+    assert_eq!(off_primary_ready.gather_window, Duration::ZERO);
+}
+
+#[test]
 fn repairs_on_other_lanes_do_not_flush_waiting_verification() {
     let mut worker = worker();
     let (send, receive) = std_mpsc::channel();
