@@ -11,7 +11,7 @@ use super::view::{AneView, AppleNeuralEngine};
 
 pub use skippy_offload::plan::{
     BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, LatencyBoundedParams, MaxWait,
-    ReservationSlack, assign_workers,
+    PrimaryDeviceDeferral, ReservationSlack, assign_workers,
 };
 
 fn ane_telemetry_name(name: &'static str) -> &'static str {

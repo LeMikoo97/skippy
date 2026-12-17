@@ -100,7 +100,8 @@ pub use crate::plan::{
     NoHostMetrics, OffloadCostModel, OffloadCostSource, OffloadCostTerms, OffloadCostUnits,
     OffloadHint, OffloadLimits, OffloadModelKey, OffloadPlanError, OffloadPolicy, OffloadPriority,
     OffloadShape, OffloadShare, OffloadSlots, OffloadTarget, OffloadViewError, OnlineOffloadCost,
-    PrimaryDeviceActivity, ReservationSlack, SharedCostTerms, WorkBalancedPolicy,
+    PrimaryDeviceActivity, PrimaryDeviceDeferral, ReservationSlack, SharedCostTerms,
+    WorkBalancedPolicy,
 };
 use crate::pool::{OffloadPool, OffloadPoolError};
 
@@ -422,6 +423,7 @@ struct SchedulerState<D: OffloadDevice> {
 
 pub(crate) struct SchedulerInner<D: OffloadDevice> {
     state: Mutex<SchedulerState<D>>,
+    has_waiters: AtomicBool,
     condvar: Condvar,
     #[cfg(feature = "async")]
     notify: tokio::sync::Notify,
@@ -601,6 +603,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                     model_pools: HashMap::new(),
                     resolved: HashMap::new(),
                 }),
+                has_waiters: AtomicBool::new(false),
                 condvar: Condvar::new(),
                 #[cfg(feature = "async")]
                 notify: tokio::sync::Notify::new(),
@@ -703,6 +706,32 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             .lock()
             .ok()
             .map(|state| state.last_host_sample)
+    }
+
+    /// Re-sample host telemetry and wake queued waiters when host activity
+    /// (such as [`PrimaryDeviceActivity`]) transitions. Lock-free no-op when
+    /// no waiters are queued.
+    pub fn notify_host_activity_changed(&self) {
+        if !self.inner.has_waiters.load(Ordering::SeqCst) {
+            return;
+        }
+        let woke = {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return;
+            };
+            if state.waiting.is_empty() {
+                self.inner.has_waiters.store(false, Ordering::Relaxed);
+                return;
+            }
+            let woke = state.plan_tick();
+            if state.waiting.is_empty() {
+                self.inner.has_waiters.store(false, Ordering::Relaxed);
+            }
+            woke
+        };
+        if woke {
+            self.inner.notify_waiters();
+        }
     }
 
     /// Run a single non-blocking scheduling tick for `request`.
@@ -857,7 +886,9 @@ impl<D: OffloadDevice> WaiterGuard<D> {
     ) -> Result<Self, OffloadScheduleError> {
         let order = {
             let mut state = inner.lock_state()?;
-            state.enqueue(request, Instant::now())
+            let order = state.enqueue(request, Instant::now());
+            inner.has_waiters.store(true, Ordering::SeqCst);
+            order
         };
         Ok(Self {
             inner,
@@ -979,9 +1010,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
         {
             timeout = timeout.min(soonest);
         }
-        if self.last_host_sample.primary_activity.is_interactive()
-            && self.last_background_complete.is_some()
-        {
+        if self.last_host_sample.primary_activity.is_busy() {
             timeout = timeout.min(Duration::from_millis(10));
         }
         timeout
@@ -2018,6 +2047,80 @@ mod tests {
             .unwrap();
         let unblocked = scheduler.try_schedule_sync(bg).unwrap();
         assert!(matches!(unblocked, Some(OffloadAssignment::Device(_))));
+    }
+
+    #[test]
+    fn primary_device_deferral_holds_until_notify_idle_and_ages_past_max_wait() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let busy = Arc::new(AtomicBool::new(true));
+        struct AtomicPrimaryHost(Arc<AtomicBool>);
+        impl HostMetrics for AtomicPrimaryHost {
+            fn sample(&self) -> HostSample {
+                HostSample {
+                    primary_activity: if self.0.load(Ordering::SeqCst) {
+                        PrimaryDeviceActivity::InteractiveServing {
+                            active_lanes: std::num::NonZeroU16::new(1).unwrap(),
+                        }
+                    } else {
+                        PrimaryDeviceActivity::Idle
+                    },
+                    ..HostSample::default()
+                }
+            }
+        }
+
+        let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            policy: Box::new(LatencyBoundedPolicy::new(
+                LatencyBoundedParams::default()
+                    .with_primary_device_deferral(PrimaryDeviceDeferral::DeferWhileBusy)
+                    .with_max_wait(MaxWait::from_millis(NonZeroU32::new(120).unwrap())),
+            )),
+            host_metrics: Box::new(AtomicPrimaryHost(Arc::clone(&busy))),
+            ..OffloadSchedulerConfig::default()
+        });
+
+        let req = OffloadRequest::new(OffloadModelKey::from_name("head"), MockWorkload::Graph)
+            .with_priority(OffloadPriority::Interactive);
+        assert!(scheduler.try_schedule_sync(req).unwrap().is_none());
+
+        let sched_wait = Arc::clone(&scheduler);
+        let waiter = thread::spawn(move || {
+            let started = Instant::now();
+            let assignment = sched_wait.schedule_blocking(req, None).unwrap();
+            (assignment, started.elapsed())
+        });
+
+        // Wait until waiter is queued, then transition to Idle and wake immediately.
+        while scheduler.snapshot().waiting == 0 {
+            thread::yield_now();
+        }
+        busy.store(false, Ordering::SeqCst);
+        let wake_t0 = Instant::now();
+        scheduler.notify_host_activity_changed();
+
+        let (assignment, _total) = waiter.join().unwrap();
+        let wake_latency = wake_t0.elapsed();
+        assert!(matches!(assignment, OffloadAssignment::Device(_)));
+        assert!(
+            wake_latency < Duration::from_millis(40),
+            "expected immediate wakeup on idle transition, got {wake_latency:?}"
+        );
+        drop(assignment);
+
+        // Continuous primary activity still admits once max_wait ages out.
+        let fast_age = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            policy: Box::new(LatencyBoundedPolicy::new(
+                LatencyBoundedParams::default()
+                    .with_primary_device_deferral(PrimaryDeviceDeferral::DeferWhileBusy)
+                    .with_max_wait(MaxWait::from_millis(NonZeroU32::new(20).unwrap())),
+            )),
+            host_metrics: Box::new(AtomicPrimaryHost(Arc::new(AtomicBool::new(true)))),
+            ..OffloadSchedulerConfig::default()
+        });
+        let aged = fast_age.schedule_blocking(req, None).unwrap();
+        assert!(matches!(aged, OffloadAssignment::Device(_)));
     }
 
     #[test]

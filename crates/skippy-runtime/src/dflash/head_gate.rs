@@ -3,7 +3,7 @@
 //! lanes neither pile on `skippy_output_head_projector`'s native mutex nor
 //! stampede Metal / unified memory bandwidth alongside `llama.decode`.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -11,10 +11,11 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Result;
 use skippy_model::gguf_catalog::{GgufTensor, read_gguf_tensor_catalog};
 use skippy_offload::{
-    OffloadAssignment, OffloadCostTerms, OffloadCostUnits, OffloadDevice, OffloadGrant,
-    OffloadLimits, OffloadModelKey, OffloadPool, OffloadPriority, OffloadRequest,
-    OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig, OffloadSlots, OffloadWorkload,
-    ResidencyTier, TransferBytes,
+    LatencyBoundedParams, LatencyBoundedPolicy, MaxWait, OffloadAssignment, OffloadCostTerms,
+    OffloadCostUnits, OffloadDevice, OffloadGrant, OffloadLimits, OffloadModelKey, OffloadPool,
+    OffloadPriority, OffloadRequest, OffloadScheduleError, OffloadScheduler,
+    OffloadSchedulerConfig, OffloadSlots, OffloadWorkload, PrimaryDeviceDeferral, ResidencyTier,
+    TransferBytes,
 };
 
 /// Workloads dispatched through [`MetalHeadDevice`].
@@ -62,6 +63,8 @@ impl OffloadDevice for MetalHeadDevice {
     };
 }
 
+const METAL_HEAD_MAX_WAIT_MS: NonZeroU32 = NonZeroU32::new(60).unwrap();
+
 fn default_metal_head_config() -> OffloadSchedulerConfig<MetalHeadDevice> {
     OffloadSchedulerConfig {
         limits: OffloadLimits {
@@ -69,6 +72,11 @@ fn default_metal_head_config() -> OffloadSchedulerConfig<MetalHeadDevice> {
             max_batch_pick: NonZeroUsize::MIN,
             max_per_model: NonZeroUsize::MIN,
         },
+        policy: Box::new(LatencyBoundedPolicy::new(
+            LatencyBoundedParams::default()
+                .with_primary_device_deferral(PrimaryDeviceDeferral::DeferWhileBusy)
+                .with_max_wait(MaxWait::from_millis(METAL_HEAD_MAX_WAIT_MS)),
+        )),
         ..Default::default()
     }
 }
@@ -356,5 +364,61 @@ mod tests {
         ];
         assert_eq!(tensor_byte_span(&tensors, 16384), Some(4096));
         assert_eq!(tensor_byte_span(&tensors[..1], 1024), Some(960));
+    }
+
+    #[test]
+    fn defers_while_primary_device_busy_and_wakes_on_idle() -> Result<()> {
+        use std::num::NonZeroU16;
+        use std::time::Instant;
+
+        use skippy_offload::{HostMetrics, HostSample, PrimaryDeviceActivity};
+
+        struct TogglePrimaryHost(Arc<AtomicBool>);
+        impl HostMetrics for TogglePrimaryHost {
+            fn sample(&self) -> HostSample {
+                HostSample {
+                    primary_activity: if self.0.load(Ordering::SeqCst) {
+                        PrimaryDeviceActivity::InteractiveServing {
+                            active_lanes: NonZeroU16::new(1).unwrap(),
+                        }
+                    } else {
+                        PrimaryDeviceActivity::Idle
+                    },
+                    ..HostSample::default()
+                }
+            }
+        }
+
+        let busy = Arc::new(AtomicBool::new(true));
+        let scheduler = test_scheduler();
+        scheduler.set_host_metrics(Box::new(TogglePrimaryHost(Arc::clone(&busy))))?;
+        let gated = Arc::new(GatedHeadProjector::new(
+            Arc::clone(&scheduler),
+            OffloadModelKey::from_name("test-head-defer"),
+            128 * 1024 * 1024,
+            ResidencyTier::UnifiedMemorySpill,
+            (),
+        )?);
+
+        let gated_waiter = Arc::clone(&gated);
+        let waiter = std::thread::spawn(move || -> Result<Instant> {
+            let grant = gated_waiter.schedule(6, 2048, None)?;
+            gated_waiter.run_with_grant(grant, |()| Ok(Instant::now()))
+        });
+
+        while scheduler.snapshot().waiting == 0 {
+            std::thread::yield_now();
+        }
+        let release_at = Instant::now();
+        busy.store(false, Ordering::SeqCst);
+        scheduler.notify_host_activity_changed();
+
+        let ran_at = waiter.join().expect("waiter panicked")?;
+        assert!(ran_at >= release_at);
+        assert!(
+            ran_at.saturating_duration_since(release_at) < Duration::from_millis(30),
+            "expected prompt wakeup after primary device went idle"
+        );
+        Ok(())
     }
 }

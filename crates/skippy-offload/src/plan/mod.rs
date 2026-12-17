@@ -24,7 +24,8 @@ pub use decision::{
 };
 pub use policy::{
     BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, LatencyBoundedParams,
-    LatencyBoundedPolicy, MaxWait, ReservationSlack, WorkBalancedPolicy, assign_workers,
+    LatencyBoundedPolicy, MaxWait, PrimaryDeviceDeferral, ReservationSlack, WorkBalancedPolicy,
+    assign_workers,
 };
 pub use sources::{
     HostMetrics, HostSample, NoHostMetrics, PrimaryDeviceActivity, PublishedCostTerms,

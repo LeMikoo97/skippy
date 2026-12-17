@@ -642,6 +642,114 @@ fn background_pacing_holds_background_during_interactive_primary_and_allows_inte
 }
 
 #[test]
+fn primary_device_deferral_matrix_and_max_wait_aging() {
+    let interactive = PrimaryDeviceActivity::InteractiveServing {
+        active_lanes: std::num::NonZeroU16::new(2).unwrap(),
+    };
+    let cases = [
+        (
+            PrimaryDeviceDeferral::Disabled,
+            PrimaryDeviceActivity::Idle,
+            false,
+        ),
+        (
+            PrimaryDeviceDeferral::Disabled,
+            PrimaryDeviceActivity::BatchCompute,
+            false,
+        ),
+        (PrimaryDeviceDeferral::Disabled, interactive, false),
+        (
+            PrimaryDeviceDeferral::DeferWhileInteractive,
+            PrimaryDeviceActivity::Idle,
+            false,
+        ),
+        (
+            PrimaryDeviceDeferral::DeferWhileInteractive,
+            PrimaryDeviceActivity::BatchCompute,
+            false,
+        ),
+        (
+            PrimaryDeviceDeferral::DeferWhileInteractive,
+            interactive,
+            true,
+        ),
+        (
+            PrimaryDeviceDeferral::DeferWhileBusy,
+            PrimaryDeviceActivity::Idle,
+            false,
+        ),
+        (
+            PrimaryDeviceDeferral::DeferWhileBusy,
+            PrimaryDeviceActivity::BatchCompute,
+            true,
+        ),
+        (PrimaryDeviceDeferral::DeferWhileBusy, interactive, true),
+    ];
+    let cost = FixedOffloadCost::<TestDevice>::new(OffloadCostTerms::GENERIC_DEFAULT);
+    let max_wait = MaxWait::from_millis(NonZeroU32::new(60).unwrap());
+
+    for (mode, activity, expect_hold) in cases {
+        let mut policy = LatencyBoundedPolicy::<TestDevice>::new(
+            LatencyBoundedParams::default()
+                .with_primary_device_deferral(mode)
+                .with_max_wait(max_wait),
+        );
+        let waiting = [WaitingDispatch {
+            order: 0,
+            model: OffloadModelKey::from_name("head"),
+            workload: TestWorkload::Kernel,
+            units: OffloadCostUnits::ONE,
+            priority: OffloadPriority::Interactive,
+            waited: Duration::from_millis(5),
+            exclusive_model: true,
+            can_fallback: false,
+            resident_warm: true,
+            transfer_bytes: TransferBytes::ZERO,
+            residency: ResidencyTier::UnifiedMemorySpill,
+        }];
+        let host = HostSample {
+            primary_activity: activity,
+            ..HostSample::default()
+        };
+        let view = OffloadView::new(&[], &waiting, limits(1, 1, 1))
+            .unwrap()
+            .with_host(host);
+        let decision = policy.plan(&view, &cost).unwrap();
+        if expect_hold {
+            assert_eq!(
+                decision.plan.held(),
+                &[OffloadHeld {
+                    waiting: 0,
+                    reason: OffloadHoldReason::PrimaryDeviceBusy,
+                }],
+                "expected hold for ({mode:?}, {activity:?})"
+            );
+            let count = policy
+                .telemetry()
+                .into_iter()
+                .find_map(|(k, v)| (k == "held_primary_device_busy").then_some(v))
+                .unwrap();
+            assert_eq!(count, 1.0);
+        } else {
+            assert_eq!(
+                decision.plan.dispatches().len(),
+                1,
+                "expected admit for ({mode:?}, {activity:?})"
+            );
+        }
+
+        // Once waited >= max_wait, starvation aging admits regardless of primary activity.
+        let mut aged_waiting = waiting;
+        aged_waiting[0].waited = max_wait.get();
+        let aged_view = OffloadView::new(&[], &aged_waiting, limits(1, 1, 1))
+            .unwrap()
+            .with_host(host);
+        let aged_decision = policy.plan(&aged_view, &cost).unwrap();
+        assert_eq!(aged_decision.plan.dispatches().len(), 1);
+    }
+}
+
+#[test]
 fn online_cost_learns_transfer_bandwidth_slope_without_perturbing_zero_transfer() {
     let truth = OffloadCostTerms {
         fixed_ms: 1.5,

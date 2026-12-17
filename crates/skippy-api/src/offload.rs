@@ -57,6 +57,7 @@ pub use skippy_scheduler::offload::{
     OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadRequest, OffloadScheduleError,
     OffloadScheduler, OffloadSchedulerConfig, OffloadSchedulerSnapshot, OffloadShape, OffloadShare,
     OffloadSlots, OffloadTarget, OffloadView, OffloadViewError, OffloadWorkload, OnlineOffloadCost,
-    PlannedDispatch, PrimaryDeviceActivity, PublishedCostTerms, ReservationSlack, SharedCostTerms,
-    UpcomingDispatch, WaitingDispatch, WorkBalancedPolicy, assign_workers, device, plan, scheduler,
+    PlannedDispatch, PrimaryDeviceActivity, PrimaryDeviceDeferral, PublishedCostTerms,
+    ReservationSlack, SharedCostTerms, UpcomingDispatch, WaitingDispatch, WorkBalancedPolicy,
+    assign_workers, device, plan, scheduler,
 };

@@ -392,6 +392,12 @@ impl AneScheduler {
         self.inner.set_host_metrics(host_metrics)
     }
 
+    /// Re-sample host telemetry and wake queued ANE waiters when primary-device
+    /// activity transitions. Lock-free no-op when no waiters are queued.
+    pub fn notify_host_activity_changed(&self) {
+        self.inner.notify_host_activity_changed();
+    }
+
     /// Run a single non-blocking scheduling tick for `request`.
     ///
     /// Returns `Ok(None)` when the request is held by current occupancy or policy

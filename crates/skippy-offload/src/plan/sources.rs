@@ -73,6 +73,10 @@ impl PrimaryDeviceActivity {
     pub const fn is_interactive(self) -> bool {
         matches!(self, Self::InteractiveServing { .. })
     }
+
+    pub const fn is_busy(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
 }
 
 /// Optional host telemetry sampled at scheduling time.

@@ -18,6 +18,7 @@ use super::decision::{
     OffloadDecision, OffloadHeld, OffloadHoldReason, OffloadPlan, OffloadPlanError, OffloadTarget,
     PlannedDispatch,
 };
+use super::sources::PrimaryDeviceActivity;
 use super::view::{
     OffloadModelKey, OffloadPriority, OffloadView, ResidencyTier, UpcomingDispatch, WaitingDispatch,
 };
@@ -118,6 +119,29 @@ pub enum BackgroundPacing {
     InterDispatchGap(BackgroundGap),
 }
 
+/// Deferral applied when the host's primary compute device is mid-batch,
+/// avoiding collisions on shared primary-device queues or unified memory
+/// bandwidth (bounded by [`LatencyBoundedParams::max_wait`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrimaryDeviceDeferral {
+    #[default]
+    Disabled,
+    /// Defer while [`PrimaryDeviceActivity::is_interactive`] is true.
+    DeferWhileInteractive,
+    /// Defer while [`PrimaryDeviceActivity::is_busy`] is true.
+    DeferWhileBusy,
+}
+
+impl PrimaryDeviceDeferral {
+    pub const fn defers(self, activity: PrimaryDeviceActivity) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::DeferWhileInteractive => activity.is_interactive(),
+            Self::DeferWhileBusy => activity.is_busy(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatencyBoundedParams {
     pub contention_cap: ContentionCap,
@@ -125,6 +149,7 @@ pub struct LatencyBoundedParams {
     pub fallback_wait: FallbackWait,
     pub reservation_slack: ReservationSlack,
     pub background_pacing: BackgroundPacing,
+    pub primary_device_deferral: PrimaryDeviceDeferral,
     /// Worst residency tier permitted on the target device (`None` permits all tiers).
     pub max_residency: Option<ResidencyTier>,
 }
@@ -155,6 +180,14 @@ impl LatencyBoundedParams {
         self
     }
 
+    pub const fn with_primary_device_deferral(
+        mut self,
+        primary_device_deferral: PrimaryDeviceDeferral,
+    ) -> Self {
+        self.primary_device_deferral = primary_device_deferral;
+        self
+    }
+
     pub const fn with_max_residency(mut self, max_residency: ResidencyTier) -> Self {
         self.max_residency = Some(max_residency);
         self
@@ -169,6 +202,7 @@ impl Default for LatencyBoundedParams {
             fallback_wait: FallbackWait::DEFAULT,
             reservation_slack: ReservationSlack::DEFAULT,
             background_pacing: BackgroundPacing::Disabled,
+            primary_device_deferral: PrimaryDeviceDeferral::Disabled,
             max_residency: None,
         }
     }
@@ -186,6 +220,7 @@ pub struct LatencyBoundedPolicy<D: OffloadDevice> {
     held_latency_cap: u64,
     held_reserved: u64,
     held_background_pacing: u64,
+    held_primary_device_busy: u64,
     held_tier_mismatch: u64,
     _device: PhantomData<fn() -> D>,
 }
@@ -202,6 +237,7 @@ impl<D: OffloadDevice> Clone for LatencyBoundedPolicy<D> {
             held_latency_cap: self.held_latency_cap,
             held_reserved: self.held_reserved,
             held_background_pacing: self.held_background_pacing,
+            held_primary_device_busy: self.held_primary_device_busy,
             held_tier_mismatch: self.held_tier_mismatch,
             _device: PhantomData,
         }
@@ -232,6 +268,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
             held_latency_cap: 0,
             held_reserved: 0,
             held_background_pacing: 0,
+            held_primary_device_busy: 0,
             held_tier_mismatch: 0,
             _device: PhantomData,
         }
@@ -381,6 +418,14 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
         }
         let aged = item.waited >= self.params.max_wait.get();
         if !aged
+            && self
+                .params
+                .primary_device_deferral
+                .defers(view.host().primary_activity)
+        {
+            return Some(OffloadHoldReason::PrimaryDeviceBusy);
+        }
+        if !aged
             && item.priority == OffloadPriority::Background
             && view.host().primary_activity.is_interactive()
             && let BackgroundPacing::InterDispatchGap(gap) = self.params.background_pacing
@@ -423,6 +468,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
             OffloadHoldReason::LatencyCap => self.held_latency_cap += 1,
             OffloadHoldReason::ReservedForHigherPriority => self.held_reserved += 1,
             OffloadHoldReason::BackgroundPacing => self.held_background_pacing += 1,
+            OffloadHoldReason::PrimaryDeviceBusy => self.held_primary_device_busy += 1,
             OffloadHoldReason::TierMismatch => self.held_tier_mismatch += 1,
             _ => {}
         }
@@ -600,6 +646,10 @@ impl<D: OffloadDevice> OffloadPolicy<D> for LatencyBoundedPolicy<D> {
             ("held_latency_cap", self.held_latency_cap as f64),
             ("held_reserved", self.held_reserved as f64),
             ("held_background_pacing", self.held_background_pacing as f64),
+            (
+                "held_primary_device_busy",
+                self.held_primary_device_busy as f64,
+            ),
             ("held_tier_mismatch", self.held_tier_mismatch as f64),
         ]
     }

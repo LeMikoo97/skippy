@@ -18,7 +18,8 @@ pub use plan::{
 };
 pub use policy::{
     BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, LatencyBoundedAnePolicy,
-    LatencyBoundedParams, MaxWait, ReservationSlack, WorkBalancedAnePolicy, assign_workers,
+    LatencyBoundedParams, MaxWait, PrimaryDeviceDeferral, ReservationSlack, WorkBalancedAnePolicy,
+    assign_workers,
 };
 pub use sources::{
     AneHostMetrics, AneHostSample, NoAneHostMetrics, PrimaryDeviceActivity, PublishedAneTerms,

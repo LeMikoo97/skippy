@@ -14,9 +14,9 @@ pub use plan::{
     OffloadCostUnits, OffloadDecision, OffloadHeld, OffloadHint, OffloadHoldReason, OffloadLimits,
     OffloadModelKey, OffloadPlan, OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadShape,
     OffloadShare, OffloadSlots, OffloadTarget, OffloadView, OffloadViewError, OnlineOffloadCost,
-    PlannedDispatch, PrimaryDeviceActivity, PublishedCostTerms, ReservationSlack, ResidencyTier,
-    SharedCostTerms, TransferBytes, UpcomingDispatch, WaitingDispatch, WorkBalancedPolicy,
-    assign_workers,
+    PlannedDispatch, PrimaryDeviceActivity, PrimaryDeviceDeferral, PublishedCostTerms,
+    ReservationSlack, ResidencyTier, SharedCostTerms, TransferBytes, UpcomingDispatch,
+    WaitingDispatch, WorkBalancedPolicy, assign_workers,
 };
 pub use pool::{OffloadPool, OffloadPoolError, OffloadPoolOutcome, OffloadPoolRunError};
 pub use scheduler::{

@@ -24,6 +24,7 @@ pub struct ServingHostMetrics {
     non_interactive_batches: AtomicUsize,
     recent_step_us: AtomicU64,
     has_activity_file: AtomicBool,
+    notify_shared_schedulers: bool,
     activity_file: Mutex<Option<PathBuf>>,
 }
 
@@ -34,6 +35,7 @@ impl Default for ServingHostMetrics {
             non_interactive_batches: AtomicUsize::new(0),
             recent_step_us: AtomicU64::new(0),
             has_activity_file: AtomicBool::new(false),
+            notify_shared_schedulers: false,
             activity_file: Mutex::new(None),
         }
     }
@@ -45,7 +47,10 @@ impl ServingHostMetrics {
     pub fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<ServingHostMetrics>> = OnceLock::new();
         Arc::clone(SHARED.get_or_init(|| {
-            let metrics = Arc::new(Self::default());
+            let metrics = Arc::new(Self {
+                notify_shared_schedulers: true,
+                ..Self::default()
+            });
             let _ = skippy_runtime::shared_metal_head_scheduler()
                 .set_host_metrics(Box::new(SharedServingHostMetrics(Arc::clone(&metrics))));
             #[cfg(feature = "ane-scheduler")]
@@ -80,9 +85,9 @@ impl ServingHostMetrics {
         let clamped_lanes = interactive_decode_lanes.min(usize::from(u16::MAX));
         if clamped_lanes > 0 {
             self.interactive_lanes
-                .fetch_add(clamped_lanes, Ordering::Release);
+                .fetch_add(clamped_lanes, Ordering::SeqCst);
         } else {
-            self.non_interactive_batches.fetch_add(1, Ordering::Release);
+            self.non_interactive_batches.fetch_add(1, Ordering::SeqCst);
         }
         if self.has_activity_file.load(Ordering::Acquire) {
             self.publish_activity_file();
@@ -110,11 +115,11 @@ impl ServingHostMetrics {
     }
 
     pub fn primary_activity(&self) -> PrimaryDeviceActivity {
-        let lanes = self.interactive_lanes.load(Ordering::Acquire);
+        let lanes = self.interactive_lanes.load(Ordering::SeqCst);
         if let Some(active_lanes) = u16::try_from(lanes).ok().and_then(NonZeroU16::new) {
             return PrimaryDeviceActivity::InteractiveServing { active_lanes };
         }
-        if self.non_interactive_batches.load(Ordering::Acquire) > 0 {
+        if self.non_interactive_batches.load(Ordering::SeqCst) > 0 {
             return PrimaryDeviceActivity::BatchCompute;
         }
         PrimaryDeviceActivity::Idle
@@ -143,14 +148,22 @@ impl Drop for PrimaryBatchGuard {
         if self.interactive_lanes > 0 {
             self.metrics
                 .interactive_lanes
-                .fetch_sub(self.interactive_lanes, Ordering::Release);
+                .fetch_sub(self.interactive_lanes, Ordering::SeqCst);
         } else {
             self.metrics
                 .non_interactive_batches
-                .fetch_sub(1, Ordering::Release);
+                .fetch_sub(1, Ordering::SeqCst);
         }
         if self.metrics.has_activity_file.load(Ordering::Acquire) {
             self.metrics.publish_activity_file();
+        }
+        if self.metrics.notify_shared_schedulers
+            && self.metrics.primary_activity() == PrimaryDeviceActivity::Idle
+        {
+            skippy_runtime::shared_metal_head_scheduler().notify_host_activity_changed();
+            #[cfg(feature = "ane-scheduler")]
+            skippy_scheduler::ane_scheduler::AneScheduler::shared_default()
+                .notify_host_activity_changed();
         }
     }
 }
@@ -346,20 +359,40 @@ mod tests {
     }
 
     #[test]
-    fn shared_host_metrics_feeds_metal_head_scheduler() {
+    fn shared_host_metrics_feeds_and_wakes_metal_head_scheduler() {
+        use std::time::Instant;
+
         let shared = ServingHostMetrics::shared();
         let metal_head = skippy_runtime::shared_metal_head_scheduler();
 
-        let _guard = shared.enter_batch(1);
+        let guard = shared.enter_batch(1);
         let req = skippy_runtime::MetalHeadDevice::sample_request();
-        let assignment = metal_head.try_schedule_sync(req).unwrap();
-        drop(assignment);
-
+        assert!(metal_head.try_schedule_sync(req).unwrap().is_none());
         assert_eq!(
             metal_head.last_host_sample().unwrap().primary_activity,
             PrimaryDeviceActivity::InteractiveServing {
                 active_lanes: NonZeroU16::new(1).unwrap(),
             }
+        );
+
+        let waiter = std::thread::spawn(move || {
+            let assignment = metal_head.schedule_blocking(req, None).unwrap();
+            let woke_at = Instant::now();
+            drop(assignment);
+            woke_at
+        });
+
+        while metal_head.snapshot().waiting == 0 {
+            std::thread::yield_now();
+        }
+        let dropped_at = Instant::now();
+        drop(guard);
+
+        let woke_at = waiter.join().unwrap();
+        assert!(woke_at >= dropped_at);
+        assert!(
+            woke_at.saturating_duration_since(dropped_at) < Duration::from_millis(30),
+            "expected prompt MetalHeadDevice wakeup on PrimaryBatchGuard drop"
         );
     }
 }
