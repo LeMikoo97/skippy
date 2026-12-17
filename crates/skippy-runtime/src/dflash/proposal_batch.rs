@@ -121,6 +121,16 @@ impl StageSession {
             return independent(requests);
         };
 
+        // A zero-width lane has no block, but pending rows still precede
+        // the next target decode on that lane.
+        for request in requests
+            .iter_mut()
+            .filter(|request| request.max_tokens == 0)
+        {
+            if let Some(link) = request.session.dflash.as_mut() {
+                link.flush_pending();
+            }
+        }
         // Plan succeeded: now flush pending ingests and compute final lazy
         // clears per participating lane.
         let mut blocks = Vec::with_capacity(order.len());

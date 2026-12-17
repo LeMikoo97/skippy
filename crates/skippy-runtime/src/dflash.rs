@@ -1374,10 +1374,11 @@ impl StageSession {
         let pending_clear_from = pending
             .as_ref()
             .and_then(|p| link.context.take_clear_for_ingest(p.truncate_from));
-        let can_propose = link.context.can_propose(anchor_position)
-            || pending
-                .as_ref()
-                .is_some_and(|p| p.end >= anchor_position && anchor_position > 0);
+        let can_propose = max_tokens > 0
+            && (link.context.can_propose(anchor_position)
+                || pending
+                    .as_ref()
+                    .is_some_and(|p| p.end >= anchor_position && anchor_position > 0));
         let propose_clear_from = if can_propose {
             link.context
                 .take_clear_for_propose(anchor_position)
@@ -1467,7 +1468,7 @@ impl StageSession {
         link.stats.proposals += 1;
         // A draft missing any earlier target row proposes noise; the target
         // decodes this step serially instead.
-        if !link.context.can_propose(anchor_position) {
+        if max_tokens == 0 || !link.context.can_propose(anchor_position) {
             return Ok(Some(DFlashProposal {
                 tokens: Vec::new(),
                 proposal_compute_us: elapsed_us(started),
@@ -1551,7 +1552,11 @@ impl StageSession {
 
     fn dflash_after_target(&mut self, rows: DecodedRows<'_>, phase: TargetPhase) {
         if self.dflash_unattended() {
-            self.dflash_after_unattended(rows.span().1);
+            let end = self
+                .dflash
+                .as_ref()
+                .and_then(|_| self.native_position().ok());
+            self.dflash_after_unattended(rows.span().1, end);
             return;
         }
         let (span_row, span_count) = rows.span();
@@ -1661,14 +1666,10 @@ impl StageSession {
     /// is captured or ingested for them. A drafting stage drops whatever its
     /// draft held, all of it older still, and starts a new run after these
     /// rows, which is not a loss.
-    fn dflash_after_unattended(&mut self, rows: usize) {
+    fn dflash_after_unattended(&mut self, rows: usize, end: Option<u64>) {
         if let Some(split) = self.dflash_split.as_mut() {
             split.drop_unattended_rows();
         }
-        if self.dflash.is_none() {
-            return;
-        }
-        let end = self.native_position().ok();
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
@@ -1717,15 +1718,7 @@ impl StageSession {
     /// `DraftBatch` decode, avoiding both rejected-row writes and per-lane
     /// `skippy_session_position` FFI calls.
     pub(crate) fn dflash_after_verify_batch(entries: &mut [VerifyIngestEntry<'_>]) {
-        if entries.is_empty() {
-            return;
-        }
-        let Some(draft_arc) = entries
-            .iter()
-            .find_map(|entry| entry.session.dflash.as_ref()?.draft.upgrade())
-        else {
-            return;
-        };
+        let mut draft_arc = None;
         struct PlannedLane {
             entry_index: usize,
             seq_id: i32,
@@ -1736,13 +1729,21 @@ impl StageSession {
         }
         let mut planned = Vec::with_capacity(entries.len());
         for (entry_index, entry) in entries.iter_mut().enumerate() {
+            if entry.session.dflash_unattended() {
+                // Verification advances the full window before any rejection trim.
+                entry
+                    .session
+                    .dflash_after_unattended(entry.accepted_rows, Some(entry.session.token_count));
+                continue;
+            }
             let Some(link) = entry.session.dflash.as_mut() else {
                 continue;
             };
             let Some(lane_draft) = link.draft.upgrade() else {
                 continue;
             };
-            if !Arc::ptr_eq(&draft_arc, &lane_draft) {
+            let shared = draft_arc.get_or_insert_with(|| Arc::clone(&lane_draft));
+            if !Arc::ptr_eq(shared, &lane_draft) {
                 continue;
             }
             link.flush_pending();
@@ -1778,9 +1779,9 @@ impl StageSession {
                 clear_from,
             });
         }
-        if planned.is_empty() {
+        let Some(draft_arc) = draft_arc.filter(|_| !planned.is_empty()) else {
             return;
-        }
+        };
         let started = Instant::now();
         let injected: Result<()> = {
             let mut draft = lock_draft(&draft_arc);
@@ -2068,6 +2069,67 @@ mod tests {
         let (guard, started) =
             lock_for_ane_compute(&draft, |locked| *locked = Some(Instant::now()));
         assert!(started >= guard.unwrap());
+    }
+
+    #[test]
+    fn zero_width_keeps_scratch_clear_for_ingest_and_rewind() {
+        for rewind in [false, true] {
+            let mut session = StageSession::detached_dflash_for_test();
+            let link = session.dflash.as_mut().unwrap();
+            link.context.ingested(10);
+            // A nonempty proposal at the anchor wrote noise rows.
+            link.context.mark_dirty_from(10);
+            let empty = session.dflash_propose_at(42, 10, 0).unwrap();
+            let context = &mut session.dflash.as_mut().unwrap().context;
+            let clear = if rewind {
+                context.take_clear_for_rewind(10)
+            } else {
+                context.take_clear_for_ingest(None)
+            };
+            assert_eq!(clear, Some(10));
+            assert!(empty.unwrap().tokens.is_empty());
+        }
+    }
+
+    #[test]
+    fn verify_batch_restarts_only_unattended_lanes() {
+        let mut unattended = StageSession::detached_dflash_for_test();
+        let mut peer = StageSession::detached_dflash_for_test();
+        for session in [&mut unattended, &mut peer] {
+            session.token_count = 14;
+            let link = session.dflash.as_mut().unwrap();
+            link.context.ingested(10);
+            link.context.mark_dirty_from(10);
+            link.defer_next_ingest = true;
+        }
+        unattended.dflash_mark_unattended(true);
+        StageSession::dflash_after_verify_batch(&mut [
+            VerifyIngestEntry {
+                session: &mut unattended,
+                base: 10,
+                first_row: 0,
+                accepted_rows: 2,
+            },
+            VerifyIngestEntry {
+                session: &mut peer,
+                base: 10,
+                first_row: 4,
+                accepted_rows: 3,
+            },
+        ]);
+        let lane = unattended.dflash.as_mut().unwrap();
+        assert!(!lane.defer_next_ingest);
+        assert!(!lane.context.can_propose(10));
+        assert_eq!(lane.context.take_clear_for_ingest(None), None);
+        assert!(matches!(
+            lane.context.plan_ingest(14, 15),
+            IngestPlan::Ingest {
+                truncate_from: None
+            }
+        ));
+        let peer = peer.dflash.as_mut().unwrap();
+        assert!(peer.context.can_propose(10));
+        assert_eq!(peer.context.take_clear_for_ingest(None), Some(10));
     }
 
     /// Every runtime the host ships carries the draft-context entry points,
