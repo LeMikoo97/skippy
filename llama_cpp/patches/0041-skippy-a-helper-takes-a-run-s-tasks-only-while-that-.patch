@@ -1,4 +1,4 @@
-From c37ff6e042995f03ddc29f38998048d8fe774312 Mon Sep 17 00:00:00 2001
+From 8d4d3df2392f37c7edaf5afee206ed824022bfbd Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 18 Nov 2026 20:05:26 +1100
 Subject: [PATCH] skippy: a helper takes a run's tasks only while that run
@@ -24,7 +24,7 @@ likely, not certain, to occur in one pass.
  3 files changed, 35 insertions(+), 7 deletions(-)
 
 diff --git a/src/skippy/task_pool.cpp b/src/skippy/task_pool.cpp
-index 88f8d3b59..c1e1bf517 100644
+index 88f8d3b5990bd0410e92acd9b6f53e3b35e69894..c1e1bf5174acd91dc88678ccc32753b6e974cf36 100644
 --- a/src/skippy/task_pool.cpp
 +++ b/src/skippy/task_pool.cpp
 @@ -50,7 +50,7 @@ void skippy_task_pool::run(size_t n, const task_fn & fn, size_t max_helpers) {
@@ -68,7 +68,7 @@ index 88f8d3b59..c1e1bf517 100644
      }
  }
 diff --git a/src/skippy/task_pool.h b/src/skippy/task_pool.h
-index e33523ea7..efc147f01 100644
+index e33523ea799a63f4278b88af650d5c9b2fe72cb1..efc147f01792e4a1cee67013a53358a3ea6dac2b 100644
 --- a/src/skippy/task_pool.h
 +++ b/src/skippy/task_pool.h
 @@ -9,6 +9,7 @@
@@ -90,7 +90,7 @@ index e33523ea7..efc147f01 100644
  
      const size_t            limit;
 diff --git a/tests/test-skippy-task-pool.cpp b/tests/test-skippy-task-pool.cpp
-index e9b9284e0..677658b96 100644
+index e9b9284e0ab5b403f5dee0e2fb19920b8aa75b53..677658b967b99082ebde44b35ca14345cf5272cb 100644
 --- a/tests/test-skippy-task-pool.cpp
 +++ b/tests/test-skippy-task-pool.cpp
 @@ -136,6 +136,30 @@ static void the_pool_grows_to_demand_and_honours_each_runs_limit() {
@@ -132,6 +132,3 @@ index e9b9284e0..677658b96 100644
      sample_threads_select_the_executor();
      CHECK(skippy_task_pool::shared().helpers() <= skippy_task_pool::shared().ceiling());
      if (failures == 0) {
--- 
-2.56.1
-

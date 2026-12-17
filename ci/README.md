@@ -19,9 +19,11 @@ successful jobs inherited by partial reruns; a green workflow with skipped jobs
 does not count. Results bind to the current PR head; older runs
 and attempts cannot override newer results. It includes additional automatic PR
 workflows and independent checks/statuses, rather than requiring their names
-in branch protection. The aggregate reads the native PR trigger paths for CI,
-inference, documentation and images from the protected workflow files. Missing
-matching producers keep it pending even before GitHub schedules their runs.
+in branch protection. The aggregate reads native PR trigger paths for CI,
+documentation and images
+from protected workflows, and the inference route from protected
+`.github/path-filters.yml`. Missing matching producers keep it pending even
+before GitHub schedules their runs.
 New PR producers must also be added to the `workflow_run` trigger list so their
 reruns re-evaluate the aggregate.
 
@@ -50,13 +52,15 @@ the protected `fork-native.yml` controller described below. A pinned
 `dorny/paths-filter` action reads `.github/path-filters.yml` from the PR base
 commit using `some-with-excludes`: each changed file must match an inclusion
 and no exclusion. The routes are independent; mixed PRs run all applicable work.
+The protected path loads its author admission helper from `main` so stacked
+PRs can qualify against base commits that predate the helper.
 
 | Route | Selected work |
 | --- | --- |
 | `automation` | Hosted offline Python, Node and shell contracts, including report/publication tests. No Rust setup, native source, compiler image or model inputs. |
 | `code` | Quality canary: formatting, Clippy, FFI, Rust and C++ tests, after automation passes. |
 | `packages` | Linux ARM64 CUDA 13 and macOS ARM64 Metal builds and packaged inference on real devices, after automation and any applicable source checks pass. |
-| `inference` | Automatic qualification on each matching PR head, using the separate workflow's native trigger list. |
+| `inference` | Qualification on each matching PR head, selected from its complete paginated file list by the protected controller. |
 
 ## Approved fork PRs
 
@@ -110,23 +114,50 @@ documentation and image builds use their ordinary workflows, not Depot wrappers.
 The existing inference PR comment is target-event-only; fork qualification links
 and artifacts are available in **Approved fork CI** and the aggregate status.
 
+Inference implementation changes require native qualification on every PR head.
+This includes serving, scheduling, runtime/FFI, native patches and qualification
+execution code; adding report or test files to the same PR does not remove that
+requirement.
+
 On PRs, runtime source and package/build/smoke inputs select device package smoke.
 Qualification planning, dispatch, scoring, baselines and publication select
 qualification and offline automation without rebuilding packages. Renderers,
-charts, workflow controllers and standalone automation tests select only offline
-automation. Unknown scripts retain conservative code checks. Separate Rust
-source test files select code checks without device smoke. Docs-only and
-metadata-only PRs do not start CI. The gate requires successful selected jobs
+charts, display labels, health views, workflow controllers and standalone automation
+tests select only offline automation. Admission, dispatch, workload definitions, scoring,
+baselines and evidence validation remain qualification inputs. Unknown scripts
+retain conservative code checks. Separate Rust
+source test files and `test_support/` directories select code checks without device
+smoke or the Spark ladder. Inline tests in production source files still select
+hardware: split tests into dedicated files when they should select only code checks.
+Docs-only and metadata-only PRs avoid code/package checks; the lightweight
+inference routing controller still runs. The gate requires successful selected jobs
 and rejects missing, failed, cancelled or unexpectedly skipped results.
 
 These are file-level rules: inline tests in production files, shared Cargo
 manifests/lockfiles, and any root `Justfile` edit remain build inputs. Reporting
 and offline automation recipes live in the imported `ci/automation.just`;
-editing those recipes selects only automation. Public Just command names are
-unchanged. Keep new automation recipes there instead of editing the root file.
+editing those recipes selects only automation. Qualification controller and execution
+recipes live in the imported `ci/inference.just`; edits select the Spark ladder
+without rebuilding packaged runtimes. Its contents remain part of the qualification
+native build-cache identity. Public Just command names are unchanged. Add new
+reporting recipes to `ci/automation.just` and qualification recipes to
+`ci/inference.just` instead of editing the root file.
 `.gi/templates.yaml` selects qualification, while `.gi/agents/**` is excluded.
 
-PR routing changes take effect after the filters reach the PR's base commit.
+PR package routing changes take effect after the filters reach the PR's base commit.
+The inference controller starts on every same-repository PR target event and
+uses protected-main YAML rules against the complete paginated PR diff. This
+avoids GitHub's 300-file native trigger limit. Missing/truncated file lists and
+source/base changes during routing fail closed; only a successful explicit
+`required=false` route can skip native qualification. The required aggregate and
+approved-fork controller use the same declarative rules.
+Existing PRs must first integrate the recipe relocation; this policy does not
+reinterpret their old root `Justfile` changes. Windows-only changes inside shared
+build scripts, production source and Cargo manifests also remain conservative.
+They need separate platform validation before their hardware routes can be narrowed.
+Unknown inference helpers remain qualification inputs; only named display modules
+are excluded.
+
 Main pushes keep conservative source checks with the short CI profile, including
 when the latest push changes only automation. Inference, packaging or native
 changes select the same ARM64 CUDA 13 and Metal device smokes on the exact
@@ -141,7 +172,7 @@ concurrency coalescing. If prior coverage cannot be verified, require both
 device smokes and Graph Contracts. The gate rejects missing, skipped, failed
 or cancelled selected jobs. Exact promoted-release receipt reuse avoids
 repeating validated work. Scheduled, manual and reusable full validation
-require all fifteen packages and Graph Contracts. Main merges do not start the
+require all sixteen packages and Graph Contracts. Main merges do not start the
 separate Spark qualification ladder.
 
 The protected inference workflow has its own qualification paths, separate from
@@ -157,6 +188,29 @@ its 60-second grace. This execution clock starts once and never resets on
 later status polls or when the other split member starts. The Actions job
 allows 130 minutes in total, leaving nine minutes for setup, evidence and
 cleanup. Nightly/release total deadlines and native lease budgets are unchanged.
+Each leg records `outcome.json` with one of three outcomes. `passed`: the job
+succeeded and its evidence verified. `failed`: the candidate ran and failed, or
+its evidence did not verify (a native lease overrun counts here, since a hang
+causes it too). `infrastructure`: the lab stopped the leg before judging it —
+JY 5xx/overload, sign-in, placement or queue timeouts, a job JY keeps `blocked`
+for ten minutes (for example an unlinked Hugging Face token), an unclaimed
+expiry, an outside cancellation, or an interrupted controller. Only `failed`
+reports a regression. Sign-in retries with a fresh challenge for up to ten
+minutes; launches and cancels resend the identical body (the idempotency key
+returns the original job, so a split placement never moves on resend); 503
+`Retry-After` is honoured; status reads keep polling a running job through a
+control-plane outage until the leg's deadline. A failed run whose every
+non-passing leg is `infrastructure` sets the `Inference qualification` status to
+`pending`, and `inference-retry.yml` re-runs its failed jobs after 5, then 15
+minutes, up to three attempts, unless a newer run or PR head superseded it. A
+retried leg still has to pass; an outage never satisfies `PR checks`. Admission
+or route failures are not retried. Before loading a model, native
+execution waits up to five minutes for enough free unified memory and an idle
+GPU, since the previous job on a Spark may still be releasing memory. A Spark
+that never becomes ready, or CUDA failing to initialise for lack of memory
+before any model allocation, exits with code 75; the controller records that
+leg, or a split whose member reported it, as `infrastructure`. Approved-fork and Release callers keep manual
+re-runs.
 Split readiness uses a control listener on each reserved machine, bound to the
 JY formation, source SHA, model, profile, role and native attempt ID. The leader
 waits for its own worker's ready response; an unrelated stage listener cannot
@@ -255,7 +309,8 @@ identities, and verdicts. Native logs, lab receipts, and native access
 credentials stay in their existing systems.
 
 Scheduled, manual and reusable full/candidate validation bypass path selection.
-Tagged releases and manual llama upgrades retain their explicit triggers. The
+Tagged releases retain their explicit triggers; llama upgrades run each evening
+and on manual dispatch. The
 `CI images` workflow retains its native paths for its workflow,
 `ci/Dockerfile*`, `ci/targets.json`, `scripts/ci-preserve-cuda-license.sh`,
 `rust-toolchain.toml` and `ci/images.just`.
@@ -269,7 +324,7 @@ for the Linux ARM64 CUDA 13 device job. Compiler-only CUDA builds always use the
 manifest architecture lists. The only source override is the immutable bundle
 produced by the protected-main llama upgrade workflow.
 
-`targets.json` defines four hosts and fifteen active runtimes. After the
+`targets.json` defines five hosts and sixteen active runtimes. After the
 automation checks and Quality canary, each CPU job builds and verifies its
 runtime and the shared CLI for that platform. Linux x64 builds its shared CLI
 on Ubuntu 24.04 for compatibility with the compiler images. Each backend
@@ -284,9 +339,11 @@ CUDA device job uses the existing ARM64 CUDA 13 runner group to use the larger
 Spark pool; x64 CUDA 13 device coverage remains required for releases. The full
 CI gate matches all package jobs to the plan and checks required device results.
 
-Full CI and releases also require archive checks for Windows x64 CPU, CUDA 12,
-CUDA 13 and ROCm 7.2.0. The Windows jobs use Windows
-Server 2022 for the pinned SDKs and compatible MSVC toolset. CUDA
+Full CI and releases also package Windows ARM64 CPU on Windows 11 ARM64
+and verify the CLI and runtime archive inputs without running smoke.
+Windows x64 CPU, CUDA 12, CUDA 13, ROCm 7.2.0 and Vulkan require archive smoke.
+The x64 Windows jobs use Windows Server 2022 for the pinned SDKs and
+compatible MSVC toolset. CUDA
 components and the HIP SDK are downloaded from checksum-pinned inputs. The
 Windows CUDA installer includes the NVML development component for both pinned
 toolkits and requires a nonempty `include/nvml.h` before exposing the toolkit
@@ -294,11 +351,11 @@ to package builds. This supplies headers for llama.cpp's driver-library lookup.
 The Linux ROCm job uses the published compiler image resolved to a digest and
 adds the SHA-256-pinned ROCm 7.2.4 BLAS libraries to a job-local prefix for
 compilation and packaged GPU inference smoke.
-Windows users need the Microsoft Visual C++ x64 Redistributable and, for CUDA,
-a compatible NVIDIA driver. Linux ROCm users need a matching ROCm runtime
+Windows users need the Microsoft Visual C++ Redistributable for their
+architecture and, for CUDA, a compatible NVIDIA driver. Linux ROCm users need a matching ROCm runtime
 visible to the system loader. The three Windows CUDA/ROCm variants require real Windows inference in two native
 JY VM jobs: CUDA 12 and 13 share a guest, and ROCm runs independently after its
-archive builds. Full CI requires both results. Windows CPU and Vulkan retain archive-only
+archive builds. Full CI requires both results. Windows x64 CPU and Vulkan retain archive-only
 verification. See [Windows GPU smoke](windows-gpu-smoke.md) for profiles and recovery.
 
 ## Vulkan packages and device smoke
@@ -307,7 +364,7 @@ Full CI, scheduled nightly CI, release validation and llama-upgrade full CI
 build Linux x64 and Windows x64 Vulkan packages with Vulkan SDK 1.4.328.1.
 Both reuse the existing platform CLI producer. SDK version, header hash and
 shader compiler identity travel inside the source-bound runtime receipt. The short PR/main profile stays
-at eight runtimes; the full roster has fifteen.
+at eight runtimes. The full roster has sixteen.
 
 The Linux archive is built on hosted Ubuntu 24.04, then the same bytes run
 on the existing x64 CUDA 13 NVIDIA pool and the x64 ROCm AMD pool. Both literal-pool device
@@ -354,11 +411,11 @@ Native runners carry `self-hosted`, `Linux`, `X64`, `skippy-ephemeral`, and
 
 The job remains full-only: nightly, manual full CI, release candidates and
 llama-upgrade full validation require it; routine PR and main-push checks do
-not run it. The short plan retains eight runtimes and full CI retains fifteen.
+not run it. The short plan retains eight runtimes and full CI retains sixteen.
 `full_only` selects scheduling independently of the manifest's `validation`
 evidence requirement. Linux ROCm requires inference evidence within its package
 job. Windows CUDA/ROCm runtimes require detached inference evidence from the two
-full-only Windows VM jobs. Windows CPU and Vulkan remain archive-only. Neither
+full-only Windows VM jobs. Windows x64 CPU and Vulkan remain archive-only. Neither
 backend retains a standalone rehearsal workflow.
 
 The existing plan resolves the ROCm compiler image to a digest. The ROCm job
@@ -792,6 +849,44 @@ inference, CPU family sweep, CUDA split battery or Spark dispatch runs inside
 the upgrade workflow. The four established inference models retain their
 separate PR/manual/nightly/release policy in `inference.yml`.
 
+The workflow runs every evening at **20:17 Australia/Sydney**, including daylight
+saving changes, and remains manually dispatchable. The read-only hosted resolver
+selects the latest published llama.cpp release and compares its peeled commit to
+`llama_cpp/upstream.txt`. If the pin matches, it reports that Skippy is already
+current and stops before querying open upgrade PRs, publisher authentication,
+native preparation, repair, full CI or PR publication. A changed pin follows the
+existing verified-candidate publication flow. If one same-repository
+`automation/llama-*` upgrade PR is still open, the resolver snapshots its current
+head, branch, PR number and pin, and admits its collaborator or configured
+publisher App author. Preparation carries that PR's allowlisted repair changes
+onto current protected main with a three-way merge, selects the latest upstream
+release and gives conflicts to the bounded repair session. This continues the
+same PR across releases, including when yesterday's PR has not been merged, and
+also rechecks a PR already on the selected release. Previous commits are retained
+in `previous-pr.bundle` in the preparation recovery artifact.
+
+The resulting direct-child candidate receives local verification and fresh full
+CI before publication. The publisher checks the open PR still has the resolved
+identity and pin, then replaces its branch with the exact successful candidate
+using `--force-with-lease` against the observed old head and refreshes the title
+and validation description. Concurrent edits or closure stop publication and
+require fresh resolution; a retry after the publisher's own completed push can
+finish refreshing the description. Non-upgrade changes on the old PR or multiple
+open upgrade PRs fail for reconciliation instead of discarding work. If the
+previous PR was merged or closed before resolution and a newer upstream release
+exists, the pipeline creates a new PR. Main already current still stops first.
+
+Preparation re-exports applied core/model commits so their patch preimages and
+contexts match the selected upstream; generated shards stay compiler-owned.
+It then independently replays the complete queue in a fresh Git repository
+containing only upstream's reachable history and requires the same native SHA.
+This catches queues that passed only because the preparation runner retained
+old intermediate patch objects. `cold-replay.json` is retained in preparation
+recovery evidence; failed replay status and mail patches reach the repair agent.
+Patch application failure in the Quality canary's `Run just llama-prepare` step
+is sent to candidate repair, while recognized network, disk and runner failures
+remain infrastructure failures.
+
 The successful path has one full CI pass. A failed candidate may receive one
 agent repair followed by full CI on a fresh candidate. Preparation and repair
 run directly on the native JY Linux runner in group
@@ -807,10 +902,8 @@ jobs do not use the hosted CPU container, which would hide the runner
 installation. Just remains pinned; GitHub CLI is checked with `gh --version`
 and used directly from the managed image. Native prerequisites include
 LLVM/Clang 22 under `/usr/lib/llvm-22`. A preflight checks the repair executable
-and native tools before preparation. The schedule stays disabled until
-unchanged-pin and changed-pin
-acceptance pilots demonstrate preparation, repair, full CI and exact-source PR
-publication. Use `force_check=true` to check the unchanged pin without opening
+and native tools before preparation. Use manual dispatch with `force_check=true`
+to check the unchanged pin without opening
 an upgrade PR; the previous `force_certify` and `suite` inputs are removed.
 
 ### Graph coverage
@@ -874,9 +967,15 @@ compatibility. There is no family certification or experimental bypass.
 
 On the JY workflow jobs, the default repair command is
 `goose run --with-builtin developer --text`, with the diagnostic
-prompt appended as one argument. `GOOSE_MODE=auto` keeps repair noninteractive and session naming is disabled. The JY runner must
-already provide Goose and its provider authentication. A repository variable
-`SKIPPY_UPGRADE_REPAIR_COMMAND` may override the command with a JSON argv array.
+prompt appended as one argument. The preparation step and both CI repair rounds
+set `GOOSE_MODEL=glm-5.3` and `GOOSE_THINKING_EFFORT=high` in the step environment
+so they take precedence over runner defaults. The JY runner provides Goose and
+provider authentication. Its gateway grant must include `glm-5.3`. The repair
+controller sets `output_config.effort` in the job-scoped Z.AI gateway profile so
+Goose passes the selected effort to the Anthropic-compatible endpoint.
+`GOOSE_MODE=auto` keeps repair noninteractive and session naming is disabled.
+The repository variable `SKIPPY_UPGRADE_REPAIR_COMMAND` may override the command
+with a JSON argv array.
 The preflight verifies the selected executable without opening an agent session.
 Build, generation and repair subprocesses inherit the job environment, including
 Goose configuration, JY's job-scoped `JIANYANG_GATEWAY_TOKEN`, GitHub Actions
@@ -986,7 +1085,10 @@ The protected-main resolver selects the immutable upstream revision before any
 native preparation. For a changed pin requiring validation, a separate hosted
 publisher preflight checks the `SKIPPY_UPGRADE_APP_ID` Actions variable and
 `SKIPPY_UPGRADE_APP_PRIVATE_KEY` Actions secret, then requests a repository-scoped
-App token with Contents and Pull requests write permissions. Missing settings,
+App token with Contents and Pull requests write permissions. Set the protected
+`SKIPPY_UPGRADE_APP_BOT_ID` variable to the App bot account's numeric GitHub user ID
+(not the App ID). The preflight checks that ID against the bot belonging to the
+authenticated App's `app-slug` output. Missing settings,
 an invalid key, a missing repository installation or insufficient App permissions
 stop the run before Goose or native builds start. The preflight token is revoked
 on job completion and is never passed to a build job. No-op runs and explicit
@@ -995,6 +1097,11 @@ unchanged-pin force checks do not require publication credentials.
 Configure those settings with an App installed on this repository before running
 a changed-pin upgrade. Repository source cannot provision or recover its private
 key. These settings are separate from JY's installed Goose/provider configuration.
+Same-repository CI, inference admission and upgrade continuation verify the bot's
+immutable account ID on the current PR. Bot admission is limited to upgrade
+branches targeting main; collaborator admission and approved-fork controls remain
+in place. Repository tokens do not need access to private `/apps/{slug}` metadata,
+and no publisher credential is exposed to native jobs.
 The final publisher requests a fresh scoped App token after full CI. Only the
 preflight and publisher receive the private key; preparation, repair and CI do not.
 The publisher verifies the immutable bundle's source and
@@ -1009,8 +1116,9 @@ rejects a failed row. Then exercise a canary and a dispatched prerelease. Verify
 all enabled bundles, private authenticated downloads, clean installation and
 CPU/Metal/CUDA serving.
 Exercise partial draft upload recovery and published-release overwrite refusal.
-Enable the llama schedule only after source regeneration, full candidate CI,
-bounded repair and exact-commit PR publication work in acceptance pilots.
+Keep source regeneration, bounded repair, full candidate CI and exact-commit PR
+publication gates on scheduled llama upgrades. An already-current release must
+finish at hosted resolution without entering those stages.
 
 No hosted/hardware capacity or secret configuration is implied by these files.
 

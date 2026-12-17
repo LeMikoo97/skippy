@@ -142,9 +142,11 @@ impl ManagedModels {
                 "managed loading requires an unsplit local model"
             );
             request.openai.model_id = Some(id.clone());
-            let loaded = Arc::new(request.load().with_context(|| format!("load {id}"))?);
-            let model = ModelObject::try_new(id)?.with_thinking(loaded.thinking.clone());
-            Ok((model, BackendLease::new(loaded.backend.clone(), loaded)))
+            let served = request
+                .load_served(None)
+                .with_context(|| format!("load {id}"))?;
+            let model = ModelObject::try_new(id)?.with_thinking(served.thinking());
+            Ok((model, served.into_lease()))
         })
     }
 

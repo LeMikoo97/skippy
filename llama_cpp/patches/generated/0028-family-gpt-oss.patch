@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/openai-moe.cpp b/src/models/openai-moe.cpp
-index 920acbb64c00ada60ba1e79f0566fc078e31a34e..04fb74859292157b803d40519e9df141b630b4b0 100644
+index 3a1b3c94ee060aba2279fd9604863cfcce3d28d7..769505a74d50f5a6a6c73fbb5d452074d0becc1e 100644
 --- a/src/models/openai-moe.cpp
 +++ b/src/models/openai-moe.cpp
 @@ -73,6 +73,8 @@ llama_model_openai_moe::graph::graph(const llm_graph_params & params) : llm_grap

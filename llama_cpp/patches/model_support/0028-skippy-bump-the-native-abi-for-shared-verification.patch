@@ -1,0 +1,22 @@
+From 749fb058fc95c2b4dea9c469533ce865b1b8cbea Mon Sep 17 00:00:00 2001
+From: James Dumay <jameswdumay@gmail.com>
+Date: Sat, 21 Nov 2026 10:36:21 +1100
+Subject: [PATCH] skippy: bump the native ABI for shared verification
+
+---
+ include/skippy/common.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/skippy/common.h b/include/skippy/common.h
+index c0ccad53c5bb64f07b983e1ff1562a7a2071e93f..625598b0d08e971c40a125eca4fc7782753eff02 100644
+--- a/include/skippy/common.h
++++ b/include/skippy/common.h
+@@ -46,7 +46,7 @@ extern "C" {
+ 
+ #define SKIPPY_ABI_VERSION_MAJOR 0
+ #define SKIPPY_ABI_VERSION_MINOR 1
+-#define SKIPPY_ABI_VERSION_PATCH 90
++#define SKIPPY_ABI_VERSION_PATCH 91
+ 
+ #if defined(_MSC_VER)
+ #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))

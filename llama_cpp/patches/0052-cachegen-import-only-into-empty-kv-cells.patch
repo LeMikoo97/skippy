@@ -1,4 +1,4 @@
-From 6637989576fe454545fb1ff9d67514133a23c378 Mon Sep 17 00:00:00 2001
+From 7be24198f8fd0bcc7be6e64c086a86ac55aac644 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] cachegen: import only into empty KV cells
@@ -10,7 +10,7 @@ Subject: [PATCH] cachegen: import only into empty KV cells
  3 files changed, 40 insertions(+), 7 deletions(-)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 90d93fdf4..023eedcc4 100644
+index e4ea262935b2f644aea7c79afd1646f205cb31d6..e86784f5ac618bfc895c919118bf01ad412d2dd2 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1298,7 +1298,7 @@ std::vector<uint32_t> llama_kv_cache::find_chunked_cells(
@@ -43,7 +43,7 @@ index 90d93fdf4..023eedcc4 100644
          error = "failed to allocate KV cache cells for CacheGen page";
          return false;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index fcff5365b..c2535892d 100644
+index 1343a605fd045875eafcba8e032ecc06836252ed..52c06ffa44be8c62c2eab7b3671006d33a0702b6 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -274,7 +274,7 @@ public:
@@ -56,7 +56,7 @@ index fcff5365b..c2535892d 100644
      // cells a sequence claims at a time in the unified pool; a multiple of the
      // row-attention kernels' 32-row block
 diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
-index 43cc3f7d6..f0d28e15c 100644
+index 43cc3f7d6b6c06ffda668a68544d7585db66b32c..f0d28e15c1f714cc9e772a8a53de24071ce49be6 100644
 --- a/tests/test-skippy-cachegen-import.cpp
 +++ b/tests/test-skippy-cachegen-import.cpp
 @@ -121,7 +121,7 @@ llama_hparams make_hparams(bool mla) {
@@ -124,6 +124,3 @@ index 43cc3f7d6..f0d28e15c 100644
      const llama_hparams mla_hparams = make_hparams(true);
      std::unique_ptr<llama_kv_cache> mla_kv = make_cache(*model, mla_hparams);
      if (!populate(*mla_kv, page_token_count)) {
--- 
-2.56.0
-

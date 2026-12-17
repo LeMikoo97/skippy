@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/dots1.cpp b/src/models/dots1.cpp
-index c2fa965608cb46086ac67b17fa6513c0e08eb588..92b0ea11f7cae986a767183a60fd85aa89769d86 100644
+index 3f4b9e51364f6bbaf621a0f31ca6b47e63c64c54..5d1e733b0d1a3c042753f6aa43ac0b3c92dca110 100644
 --- a/src/models/dots1.cpp
 +++ b/src/models/dots1.cpp
 @@ -91,6 +91,8 @@ llama_model_dots1::graph::graph(const llm_graph_params & params) :

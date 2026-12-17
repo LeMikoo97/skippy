@@ -82,13 +82,15 @@ impl MultiModelServer {
         let mut entries = Vec::with_capacity(definitions.len());
         for LocalModelDefinition { id, mut request } in definitions {
             request.openai.model_id = Some(id.clone());
-            let loaded = Arc::new(request.load().with_context(|| format!("load model {id}"))?);
+            let served = request
+                .load_served(None)
+                .with_context(|| format!("load model {id}"))?;
             ensure!(
-                loaded.backend.http_exchange_policy().is_none() || http_policy.is_some(),
+                served.backend().http_exchange_policy().is_none() || http_policy.is_some(),
                 "model {id} requested HTTP exchange admission; supply a public-listener policy"
             );
-            let model = ModelObject::try_new(id)?.with_thinking(loaded.thinking.clone());
-            entries.push((model, BackendLease::new(loaded.backend.clone(), loaded)));
+            let model = ModelObject::try_new(id)?.with_thinking(served.thinking());
+            entries.push((model, served.into_lease()));
         }
         Self::from_backends(entries, http_policy)
     }

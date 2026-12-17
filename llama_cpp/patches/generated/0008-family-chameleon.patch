@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/chameleon.cpp b/src/models/chameleon.cpp
-index 23402da4ab2ed1fed57f5502c6cd25735d345c7f..8f44cdd2f07c5e72ba7c88e38ff51d1fc61d5a4c 100644
+index 9dc6644d24c063ec8a36f497813bfc5794374315..9cddce74b7145194cceefa8bad1d85de56f3ebe0 100644
 --- a/src/models/chameleon.cpp
 +++ b/src/models/chameleon.cpp
 @@ -69,6 +69,8 @@ llama_model_chameleon::graph::graph(const llm_graph_params & params) : llm_graph

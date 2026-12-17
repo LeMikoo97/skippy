@@ -1,4 +1,4 @@
-From 00900834f6b76d11f2bbbea6f1d2bfe48af4df63 Mon Sep 17 00:00:00 2001
+From f762cb766cba9251128094e26767c9ef75d18318 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Fri, 20 Nov 2026 08:08:55 +1100
 Subject: [PATCH] test-skippy: admit separate resident capability components
@@ -8,7 +8,7 @@ Subject: [PATCH] test-skippy: admit separate resident capability components
  1 file changed, 11 insertions(+), 7 deletions(-)
 
 diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
-index 30c88b490..d5e26d984 100644
+index 30c88b49028395dea438ab6697a578463457d1b8..d5e26d9849a985ae6ae29a1c7011bf7ab61ec0a2 100644
 --- a/tests/test-skippy-kv-page-export.cpp
 +++ b/tests/test-skippy-kv-page-export.cpp
 @@ -38,12 +38,15 @@ static bool graph_cache_capabilities_cover_complete_state() {
@@ -51,6 +51,3 @@ index 30c88b490..d5e26d984 100644
              skippy_model_memory_cache_capabilities(nullptr) != 0) {
          return 1;
      }
--- 
-2.56.1
-

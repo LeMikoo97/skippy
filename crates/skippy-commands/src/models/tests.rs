@@ -30,7 +30,13 @@ fn context(program: &'static str, root: &std::path::Path) -> ModelCommandContext
         console_out: capture,
         console_err: || Box::new(io::sink()),
         machine_out: capture,
+        pager: |_| Ok(false),
     }
+}
+/// A pager that takes every table, marking what it was shown.
+fn takes(table: &str) -> Result<bool> {
+    write!(Capture, "paged: {table}")?;
+    Ok(true)
 }
 async fn render(
     command: &cli::ModelsCommand,
@@ -143,4 +149,23 @@ async fn installed_model_tables_and_json_keep_the_same_fields() {
             assert!(results[1].contains("size: 4.0GB"));
         }
     }
+}
+#[test]
+#[serial]
+fn a_table_goes_to_the_pager_or_the_console_never_both() {
+    let root = tempfile::tempdir().unwrap();
+    let shown = |pager: fn(&str) -> Result<bool>| {
+        CAPTURE.lock().unwrap().clear();
+        output::sync_scope(
+            ModelCommandContext {
+                pager,
+                ..context("skippy", root.path())
+            },
+            || output::print_or_page("NAME  SIZE\n"),
+        )
+        .unwrap();
+        String::from_utf8(CAPTURE.lock().unwrap().clone()).unwrap()
+    };
+    assert_eq!(shown(|_| Ok(false)), "NAME  SIZE\n");
+    assert_eq!(shown(takes), "paged: NAME  SIZE\n");
 }

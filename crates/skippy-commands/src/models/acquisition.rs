@@ -27,6 +27,8 @@ pub(super) async fn download_model_ref_with_progress_details_direct(
         .map(|detail| detail.download_url.as_str())
         .unwrap_or(model);
     let resolved = resolve_download_ref(resolved, direct);
+    // The download failure marker sits on the file transfer in `download`, so
+    // a ref or selector refused before any file request keeps its own cause.
     let download = super::download::download_model_direct(
         &huggingface_hub_cache_dir(),
         &resolved,
@@ -34,8 +36,7 @@ pub(super) async fn download_model_ref_with_progress_details_direct(
         None,
         progress,
     )
-    .await
-    .context(skippy_model_hf::ModelDownloadError)?;
+    .await?;
     let paths = download.report["files"]
         .as_array()
         .context("download report missing files")?
@@ -66,4 +67,30 @@ fn resolve_download_ref(resolved: &str, direct: bool) -> String {
             skippy_model_ref::format_model_ref(&repo, revision.as_deref(), Some(&file))
         })
         .unwrap_or_else(|| resolved.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    /// A ref refused before any file request, such as a safetensors file, is
+    /// not a failed download.
+    #[tokio::test]
+    async fn a_ref_refused_before_the_transfer_is_not_marked_as_a_download_failure() {
+        let error = super::download_model_ref_with_progress_details_direct(
+            "org/repo/model.safetensors",
+            false,
+            true,
+        )
+        .await
+        .err()
+        .expect("a safetensors ref is refused");
+
+        // `downcast_ref` also finds a marker attached with `.context`, which
+        // `chain()` only shows wrapped.
+        assert!(
+            error
+                .downcast_ref::<skippy_model_hf::ModelDownloadError>()
+                .is_none(),
+            "{error:#}"
+        );
+    }
 }

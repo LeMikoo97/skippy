@@ -156,14 +156,20 @@ fn process_setting(name: &str) -> bool {
     section(name) == "runtime"
         || matches!(
             name,
-            "bind-addr" | "debug" | "help" | "output" | "print-effective-config" | "settings"
+            "bind-addr"
+                | "debug"
+                | "help"
+                | "output"
+                | "print-effective-config"
+                | "prompt"
+                | "settings"
         )
 }
 
 fn per_model_setting(name: &str) -> bool {
     !process_setting(name)
         && !matches!(section(name), "diagnostics" | "distributed" | "network")
-        && !matches!(name, "model" | "model-path" | "model-id" | "prompt")
+        && !matches!(name, "model" | "model-path" | "model-id")
 }
 
 #[cfg(test)]

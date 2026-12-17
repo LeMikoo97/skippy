@@ -1,4 +1,4 @@
-From 15bc36234d59beb17460b8e6e1da9183aa52387b Mon Sep 17 00:00:00 2001
+From 9aa97fa0b80f2749cc0e01247245dc2bca19162e Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:34:04 +1100
 Subject: [PATCH] gemma4: register request inputs for shared KV pruning
@@ -8,10 +8,10 @@ Subject: [PATCH] gemma4: register request inputs for shared KV pruning
  1 file changed, 5 insertions(+)
 
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
-index 3bb8db05a..80a5890a6 100644
+index 3f0e604cd71631c17f9b23cf126f2c02d5bf0afd..26ac9201a4cb88998b66f6aad01859e931ae1c1d 100644
 --- a/src/models/gemma4.cpp
 +++ b/src/models/gemma4.cpp
-@@ -260,6 +260,11 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -258,6 +258,11 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
              ggml_set_input(prune_input->inp_prune_ids);
              ggml_set_input(prune_input->inp_prune_keep);
  
@@ -23,6 +23,3 @@ index 3bb8db05a..80a5890a6 100644
              inp_prune_ids  = prune_input->inp_prune_ids;
              inp_prune_keep = prune_input->inp_prune_keep;
  
--- 
-2.56.0
-

@@ -1,4 +1,4 @@
-From 044c14b507a133e9e20f14cffd2ee6bb25d2f8bf Mon Sep 17 00:00:00 2001
+From 49205b58f0f10cb9d1da3223ebeda8ad16a8c868 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 13:13:03 +1100
 Subject: [PATCH] test: retain CacheGen fixture parameters through cache
@@ -9,7 +9,7 @@ Subject: [PATCH] test: retain CacheGen fixture parameters through cache
  1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
-index 3dcc05c64..094ec9769 100644
+index 3dcc05c647edd80e43483290ce45f8ab41798bc8..094ec976915501394d10d665e3f034b4d61c1a8c 100644
 --- a/tests/test-skippy-cachegen-import.cpp
 +++ b/tests/test-skippy-cachegen-import.cpp
 @@ -189,7 +189,8 @@ bool populate(llama_kv_cache & kv, uint32_t n_tokens, bool spatial = false, bool
@@ -22,6 +22,3 @@ index 3dcc05c64..094ec9769 100644
      if (!populate(*kv, kv_capacity)) { return false; }
      llama_pos pos = kv_capacity;
      llama_seq_id seq = 1;
--- 
-2.56.0
-

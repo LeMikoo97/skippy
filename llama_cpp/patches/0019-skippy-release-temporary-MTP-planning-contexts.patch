@@ -1,4 +1,4 @@
-From e2d9072737d3ffac66e04c599eaca8f8b4965c4c Mon Sep 17 00:00:00 2001
+From d77c0428c3b1a7f44bd1b3e824727fd3ad3ddb06 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@generalinference.dev>
 Date: Tue, 17 Nov 2026 22:23:21 +1100
 Subject: [PATCH] skippy: release temporary MTP planning contexts
@@ -8,7 +8,7 @@ Subject: [PATCH] skippy: release temporary MTP planning contexts
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/src/skippy/stage_plan.cpp b/src/skippy/stage_plan.cpp
-index 380e1eaad..0c4ab443b 100644
+index 380e1eaad93d222fd8f9ab318a5c34c3ae26059e..0c4ab443bfffbbb5a9ab6b501f46b076edd82b3e 100644
 --- a/src/skippy/stage_plan.cpp
 +++ b/src/skippy/stage_plan.cpp
 @@ -402,7 +402,9 @@ bool add_mtp_profiles(
@@ -22,6 +22,3 @@ index 380e1eaad..0c4ab443b 100644
          }
      }
      plan.guarded.resident_parameter_identities.assign(residents.begin(), residents.end());
--- 
-2.56.1
-

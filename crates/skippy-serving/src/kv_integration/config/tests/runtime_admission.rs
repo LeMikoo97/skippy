@@ -320,6 +320,39 @@ fn native_checkpoint_ram_budget_works_without_disk() {
 }
 
 #[test]
+fn only_a_resident_prefix_tier_reserves_checkpoint_buffers() {
+    let mut config = enabled_auto_config("future/model");
+    config
+        .kv_cache
+        .as_mut()
+        .expect("enabled cache config")
+        .l2_max_bytes = 64 * 1024 * 1024;
+    let reservation = |resident| {
+        let root = tempfile::tempdir().unwrap();
+        let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1 << 30, 0)).unwrap();
+        KvStageIntegration::from_test_model_with_l3_manager(
+            &config,
+            Some(ModelStateKind::Hybrid),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident_checkpoint: resident,
+                resident_attention: resident,
+                resident,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            Some(manager),
+            None,
+        )
+        .unwrap()
+        .expect("prefix cache should remain enabled")
+        .resident_checkpoint_reservation()
+    };
+
+    assert_eq!(reservation(true), Some(64 * 1024 * 1024));
+    assert_eq!(reservation(false), None);
+}
+
+#[test]
 fn parses_cache_mode_aliases() {
     assert_eq!(
         parse_cache_mode("lookup_record"),

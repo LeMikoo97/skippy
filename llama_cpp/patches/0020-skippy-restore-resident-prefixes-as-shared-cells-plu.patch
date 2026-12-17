@@ -1,4 +1,4 @@
-From 1764662164e7e9d9d2516a28950af4f7ff41dd3b Mon Sep 17 00:00:00 2001
+From ca08167b5e6a52e9deec0f9dddcec08c67ebf12c Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 21:00:00 +1100
 Subject: [PATCH] skippy: restore resident prefixes as shared cells plus
@@ -69,7 +69,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 src/skippy/tests/resident_checkpoint_writer.cpp
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 3448095a1..cbba91849 100644
+index 3448095a1935d0d2ba3a12ca72f4d178c3f317e5..cbba9184990715d863c59a19fa68a3a08f72d591 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -82,7 +82,7 @@ index 3448095a1..cbba91849 100644
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index b570682ef..856c98f97 100644
+index b570682ef1a9559bd0d76429908bd06de34dc84b..856c98f97a4ff9853d7777eec51183f48c5039e6 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
 @@ -96,7 +96,7 @@ struct skippy_runtime_config {
@@ -95,7 +95,7 @@ index b570682ef..856c98f97 100644
      /** @brief Whether sliding-window-attention layers use a full, unshifted cache window (mirrors upstream `swa_full`). */
      int32_t swa_full;
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index e8d0874a1..6d9028a18 100644
+index e8d0874a1bf45a002f86c2459af75a426efcc05e..6d9028a18e72dc4c6b0ee19f5110e91afe837afb 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
 @@ -17,6 +17,10 @@ enum skippy_memory_cache_capability {
@@ -186,7 +186,7 @@ index e8d0874a1..6d9028a18 100644
  LLAMA_API enum skippy_status skippy_session_memory_used_cells(
          struct skippy_session * session,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index bb9de46af..2e85dbfe1 100644
+index bb9de46afbefd642f11c7bf4e3d9ed3d4b87e29b..2e85dbfe12ae83a942324304529a6c3c7959d725 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -89,6 +89,7 @@ add_library(llama
@@ -218,10 +218,10 @@ index bb9de46af..2e85dbfe1 100644
                  COMMAND skippy-sampling-history
                      "${SKIPPY_MODEL_FIXTURE_DIR}/${family}-dense.gguf" ${mode} ${state})
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index dabcf5553..4868e31d5 100644
+index 2bdbaed596961785e4915919ff33d969ec3a0b98..9b1c1a4df93182f4634e7c798f3ddc4fcd883c29 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3759,6 +3759,10 @@ private:
+@@ -3777,6 +3777,10 @@ private:
      std::vector<write_info> winfos;
  };
  
@@ -233,7 +233,7 @@ index dabcf5553..4868e31d5 100644
  public:
      llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 diff --git a/src/llama-io.h b/src/llama-io.h
-index 0aca73310..72aa58718 100644
+index 0aca7331074d4a4a6d8ed99dc8901b02790d77a0..72aa587182dc81ec24718fae3e4a0e14506f5e4d 100644
 --- a/src/llama-io.h
 +++ b/src/llama-io.h
 @@ -2,6 +2,7 @@
@@ -254,7 +254,7 @@ index 0aca73310..72aa58718 100644
 +// which completes the deferred tensor reads before returning.
 +std::unique_ptr<llama_io_write_i> llama_io_write_host_create(uint8_t * dst, size_t size);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index db5a69e38..5bfd47c93 100644
+index db5a69e38f4f32163ce796436501cfed76db1065..5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -692,7 +692,8 @@ enum skippy_status skippy_finish_model_open(
@@ -286,7 +286,7 @@ index db5a69e38..5bfd47c93 100644
          ctx_params.offload_kqv = skippy_resolve_tristate(config->kv_offload, ctx_params.offload_kqv);
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
 new file mode 100644
-index 000000000..317c96b46
+index 0000000000000000000000000000000000000000..317c96b46e2670cfaab9b5460d258b28f7b1abb9
 --- /dev/null
 +++ b/src/skippy/resident_prefix.cpp
 @@ -0,0 +1,438 @@
@@ -729,7 +729,7 @@ index 000000000..317c96b46
 +
 +} // extern "C"
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index ec9fb94b1..3a2e3147e 100644
+index ec9fb94b1b65e552d016527984f588f79296ea56..3a2e3147e92af58ae1d11c844e5c3410e12b6dc0 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
 @@ -10,6 +10,7 @@
@@ -774,7 +774,7 @@ index ec9fb94b1..3a2e3147e 100644
      std::vector<skippy_token_signal> signal_history;
      std::vector<llama_pos> prefill_positions;
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
-index 9d0ba6ee5..d5ac795e9 100644
+index 9d0ba6ee54f0cd039ee1615923f11f55ad6846b8..d5ac795e95f2bd41947b282f02aa53583ac39d9a 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
 @@ -147,9 +147,6 @@ enum skippy_status skippy_session_create(
@@ -814,7 +814,7 @@ index 9d0ba6ee5..d5ac795e9 100644
          skippy_clear_chat_sampling(session);
          if (!session->borrowed_sequence) {
 diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
-index 44b924b0b..a36c31925 100644
+index 44b924b0b45ce004e3ea3408f024d2f5185d6edd..a36c31925ab4906d3dd1e5d59a216c497914d598 100644
 --- a/src/skippy/state.cpp
 +++ b/src/skippy/state.cpp
 @@ -18,6 +18,7 @@
@@ -1280,7 +1280,7 @@ index 44b924b0b..a36c31925 100644
 -
  } // extern "C"
 diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
-index e271852ff..806e79d72 100644
+index e271852ff0286fde08f61bdc18565c19b063d5a2..806e79d72ec960d12571d2acd2c5ecb22229c49b 100644
 --- a/src/skippy/state_memory.cpp
 +++ b/src/skippy/state_memory.cpp
 @@ -56,16 +56,16 @@ uint32_t skippy_memory_cache_capabilities(llama_memory_t memory) {
@@ -1342,7 +1342,7 @@ index e271852ff..806e79d72 100644
  }
 diff --git a/src/skippy/tests/resident_checkpoint_gpu.cpp b/src/skippy/tests/resident_checkpoint_gpu.cpp
 new file mode 100644
-index 000000000..691e92c37
+index 0000000000000000000000000000000000000000..691e92c37c28e0254a97ed306de7476968e7efd1
 --- /dev/null
 +++ b/src/skippy/tests/resident_checkpoint_gpu.cpp
 @@ -0,0 +1,287 @@
@@ -1635,7 +1635,7 @@ index 000000000..691e92c37
 +}
 diff --git a/src/skippy/tests/resident_checkpoint_writer.cpp b/src/skippy/tests/resident_checkpoint_writer.cpp
 new file mode 100644
-index 000000000..d08029062
+index 0000000000000000000000000000000000000000..d08029062144aa15c421dbd6d845bfc8c4229f1b
 --- /dev/null
 +++ b/src/skippy/tests/resident_checkpoint_writer.cpp
 @@ -0,0 +1,126 @@
@@ -1766,7 +1766,7 @@ index 000000000..d08029062
 +    return 0;
 +}
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 0c81c9d47..4c7c891e1 100644
+index 0c81c9d473c504fe540c0b1a2b79ef1f9aa54443..4c7c891e168e59765050bdb322b0bd425b30767f 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -5,26 +5,115 @@
@@ -2224,6 +2224,3 @@ index 0c81c9d47..4c7c891e1 100644
 +    }
      return 0;
  }
--- 
-2.56.1
-

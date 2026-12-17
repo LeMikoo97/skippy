@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/internlm2.cpp b/src/models/internlm2.cpp
-index 39ce67af6683bd400485975bce6e4df73eeb67f7..886c12971e985723680e1ef324288cd77a545890 100644
+index 09b084bf41996490f3b37a6d9079d479a4e89434..818f0975d402eb6c5f75614619946b444ef9a7d5 100644
 --- a/src/models/internlm2.cpp
 +++ b/src/models/internlm2.cpp
 @@ -57,6 +57,8 @@ llama_model_internlm2::graph::graph(const llm_graph_params & params) : llm_graph

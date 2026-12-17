@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/mpt.cpp b/src/models/mpt.cpp
-index 774907b4de64ff286250b1ff417d92093587d91c..0289715fbd00a53e1ce8351240a7f39c82a8bf96 100644
+index dd13e976a188598f96ea5afaad248ee222ae2f27..a0deab5e963f1bad562d2517eb1460861fd4e356 100644
 --- a/src/models/mpt.cpp
 +++ b/src/models/mpt.cpp
 @@ -90,6 +90,8 @@ llama_model_mpt::graph::graph(const llm_graph_params & params) : llm_graph_conte

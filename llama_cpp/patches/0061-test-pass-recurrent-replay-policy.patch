@@ -1,0 +1,21 @@
+From 2f48a26b7404a3f6c23b30161d9a338cb85e10d8 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 28 Nov 2026 09:10:53 +1100
+Subject: [PATCH] test: pass recurrent replay policy in state round trip
+
+---
+ tests/test-skippy-recurrent-state-roundtrip.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tests/test-skippy-recurrent-state-roundtrip.cpp b/tests/test-skippy-recurrent-state-roundtrip.cpp
+index 0fae7bbd4efbd65e862972e7bbed24e41a378753..a8a52c17bfd351440a2412a341bba6c0afb3fea9 100644
+--- a/tests/test-skippy-recurrent-state-roundtrip.cpp
++++ b/tests/test-skippy-recurrent-state-roundtrip.cpp
+@@ -72,6 +72,7 @@ static llama_memory_recurrent make_memory(const llama_model & model) {
+             4,
+             2,
+             0,
++            /*rs_replay=*/ false,
+             {});
+ }
+ 

@@ -66,13 +66,19 @@ Generation 16 raised the stage frame budget from 8 MiB to 64 MiB, so a
 prefill chunk of a wide boundary crosses as one frame; a chunk whose output
 still exceeds the budget is sent as consecutive prefill frames.
 
-Generation 17 also removes the obsolete family-certification fields from load and status messages. Current generation 17 (wire header version 18) carries each request's tier
-and private cache partition in the state header flags of every
-cache-bearing message (bits 17-18: how many tiers below `local`; bit 19:
-private). A stage lowers that claim to the highest tier its host assigned
-the stage at load (`StageConfig.max_request_tier`), then partitions and
-evicts its caches by the result. All participants must advertise
-`stage-generation-17`; older peers fail closed.
+Generation 18 keeps node-local paths and endpoint addresses out of load,
+topology, and neighbour descriptors. Status and inventory carry source
+identities without local paths. The receiver resolves its own files and
+selects its own listening address.
+
+Generation 19 adds `issue_receipts` to the stage load: a later stage of a
+binary split records its part of the inference receipts that stage 0 issues.
+
+Generation 20 (wire header version 18) adds request tiers and private cache
+partitions to cache-bearing messages (bits 17–18 for tier demotion and bit 19
+for the private partition). Each stage caps the requested tier at its
+configured `StageConfig.max_request_tier`. All participants must advertise
+`stage-generation-20`; older peers fail closed.
 
 Admission requires mesh-subprotocol control, list-valued status responses,
 strict local-content identity, canonical stage-admission descriptors, and stale

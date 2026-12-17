@@ -2,61 +2,6 @@ name: Inference qualification
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - 'crates/**'
-      - 'skippy_api/src/**'
-      - 'skippy_api/include/**'
-      - 'skippy_api/CMakeLists.txt'
-      - 'llama_cpp/upstream.txt'
-      - 'llama_cpp/whisper-upstream.txt'
-      - 'llama_cpp/patches/**'
-      - 'tools/process-supervision/**'
-      - 'scripts/automation-run.sh'
-      - 'scripts/inference-*.py'
-      - 'scripts/lib/inference_*.py'
-      - 'scripts/lib/jy_qualification.py'
-      - 'scripts/lib/ci_artifacts.py'
-      - 'scripts/lib/ci_process.py'
-      - 'scripts/artifact-file.sh'
-      - 'scripts/build-llama.sh'
-      - 'scripts/prepare-llama.sh'
-      - 'scripts/prepare-whisper.sh'
-      - 'scripts/cargo-linker*'
-      - 'scripts/lib/cuda-toolkit.sh'
-      - 'scripts/lib/lld.sh'
-      - 'scripts/lib/macos-deployment-target*'
-      - '.gi/templates.yaml'
-      - 'ci/inference-ladder.json'
-      - 'ci/inference-artifacts.json'
-      - 'ci/inference-quality.json'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/**'
-      - 'rust-toolchain.toml'
-      - 'Justfile'
-      - '!**/*.md'
-      - '!**/*.mdx'
-      - '!**/*.rst'
-      - '!**/*.adoc'
-      - '!**/docs/**'
-      - '!**/tests/**'
-      - '!**/benches/**'
-      - '!**/examples/**'
-      - '!**/fuzz/**'
-      - '!**/tests.rs'
-      - '!**/*_tests.rs'
-      - '!**/tests_*.rs'
-      - '!**/test_support.rs'
-      - '!crates/llama-spec-bench/**'
-      - '!crates/metrics-server/**'
-      - '!crates/skippy-gpu-bench/**'
-      - '!crates/skippy-package-builder/**'
-      - '!crates/skippy-quantize/**'
-      - '!crates/skippy-correctness/**'
-      - '!scripts/inference-render-report.py'
-      - '!scripts/lib/inference_markdown.py'
-      - '!scripts/lib/inference_charts.py'
-      - '!scripts/lib/inference_png.py'
   schedule:
     - cron: '0 14 * * *'
   workflow_dispatch:
@@ -89,10 +34,49 @@ concurrency:
   group: inference-${{ github.event.pull_request.number || inputs.approved_fork_pr || github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' || github.event_name == 'workflow_run' }}
 jobs:
+  route:
+    # Same-repository PRs route from their complete diff; native triggers stop
+    # at 300 files. Every other caller (the approved-fork controller, schedules,
+    # dispatches and releases) has already selected this run for qualification,
+    # so routing succeeds without a target PR. A route that skips leaves plan
+    # running after a skipped need, and GitHub then drops its outputs from the
+    # qualification strategy matrix, which skips every configuration.
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      github.event.pull_request.head.repo.id == github.event.repository.id
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      required: ${{ steps.paths.outputs.required || steps.preselected.outputs.required }}
+    steps:
+      - id: preselected
+        if: github.event_name != 'pull_request_target'
+        run: |
+          echo "The calling controller or schedule pre-selected qualification."
+          echo "required=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        if: github.event_name == 'pull_request_target'
+        with:
+          ref: main
+          persist-credentials: false
+      - id: paths
+        if: github.event_name == 'pull_request_target'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            await require('./.github/scripts/inference-pr-route.cjs')({ github, context, core });
   plan:
+    needs: route
     # Forks wait for the approved-fork controller, not this ungated target event.
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.id == github.event.repository.id
-    # Matching PR paths always require admission and native qualification.
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name != 'pull_request_target' ||
+        (github.event.pull_request.head.repo.id == github.event.repository.id &&
+          needs.route.result == 'success' && needs.route.outputs.required == 'true'))
+    # Matching complete PR diffs always require admission and native qualification.
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     outputs:
@@ -110,6 +94,7 @@ jobs:
       - id: admission
         env:
           GH_TOKEN: ${{ github.token }}
+          SKIPPY_UPGRADE_APP_BOT_ID: ${{ vars.SKIPPY_UPGRADE_APP_BOT_ID }}
           QUALIFICATION_PROFILE: ${{ inputs.profile || 'release' }}
           RELEASE_CANDIDATE: ${{ inputs.release_candidate }}
           APPROVED_FORK_PR: ${{ inputs.approved_fork_pr }}
@@ -212,11 +197,27 @@ jobs:
           SKIPPY_PYTHON="$RUNNER_TEMP/inference-publication/bin/python" \
             just inference-publish-nightly target/ci-evidence/nightly-inference
   summary:
-    needs: [plan, qualification, nightly_publish]
-    if: always() && needs.plan.result != 'skipped'
+    needs: [route, plan, qualification, nightly_publish]
+    if: always() && (github.event_name != 'pull_request_target' || needs.route.result != 'skipped')
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      statuses: write
     steps:
+      # Protected classification code only; candidate source is never read.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event_name == 'schedule' && github.sha || 'main' }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Collect leg outcomes when available
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        continue-on-error: true
+        with:
+          pattern: inference-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/inference-outcomes
       - name: Publish the source-bound qualification result
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
@@ -224,25 +225,44 @@ jobs:
           SOURCE_SHA: ${{ needs.plan.outputs.source || github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
           PROFILE: ${{ needs.plan.outputs.profile }}
           PLAN: ${{ needs.plan.result }}
+          ROUTE: ${{ needs.route.result }}
+          REQUIRED: ${{ github.event_name != 'pull_request_target' || needs.route.outputs.required }}
           RESULT: ${{ needs.qualification.result }}
           PUBLICATION: ${{ needs.nightly_publish.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
-            const { SOURCE_SHA: sha, PROFILE: profile, PLAN: plan, RESULT: result, PUBLICATION: publication, RUN_URL: url } = process.env;
+            const { SOURCE_SHA: sha, PROFILE: profile, PLAN: plan, ROUTE: route, REQUIRED: required, RESULT: result, PUBLICATION: publication, RUN_URL: url } = process.env;
             if (!/^[a-f0-9]{40}$/i.test(sha)) throw new Error('Invalid qualification source SHA');
             // A reusable call from a scheduled Release also inherits schedule.
             const nightly = context.eventName === 'schedule' && profile === 'nightly';
-            const passed = plan === 'success' && result === 'success' &&
-              (!nightly || publication === 'success');
-            const description = passed
+            const pr = context.eventName === 'pull_request_target';
+            const unrelated = pr && route === 'success' && required === 'false' &&
+              plan === 'skipped' && result === 'skipped';
+            const passed = unrelated || ((!pr || (route === 'success' && required === 'true')) &&
+              plan === 'success' && result === 'success' && (!nightly || publication === 'success'));
+            // Tell a lab outage apart from a regression. An outage is retried
+            // by inference-retry.yml and stays pending; it never passes.
+            const { assess, describe, readOutcomes } = require('./.github/scripts/inference-outcomes.cjs');
+            let outcome = null;
+            if (!passed && plan === 'success' && result !== 'skipped') {
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun,
+                { ...context.repo, run_id: context.runId, filter: 'latest', per_page: 100 });
+              outcome = assess(jobs.filter(job => job.name !== context.job && job.name !== 'summary'),
+                readOutcomes('target/inference-outcomes'), Number(process.env.GITHUB_RUN_ATTEMPT));
+            }
+            const description = (unrelated
+              ? 'Not required for changed paths'
+              : passed
               ? 'Native Spark lab qualification'
+              : outcome && outcome.verdict !== 'passed'
+              ? describe(outcome)
               : nightly
               ? 'Nightly qualification or publication incomplete or failed'
-              : 'Inference admission or qualification incomplete or failed';
+              : 'Inference admission or qualification incomplete or failed').slice(0, 140);
+            const state = passed ? 'success' : outcome?.retryable ? 'pending' : 'failure';
             await github.rest.repos.createCommitStatus({
-              ...context.repo, sha, context: 'Inference qualification',
-              state: passed ? 'success' : 'failure', description, target_url: url
+              ...context.repo, sha, context: 'Inference qualification', state, description, target_url: url
             });
             if (!passed) core.setFailed(description);
 

@@ -97,7 +97,7 @@ async fn non_streaming_messages(
     class: crate::InferenceRequestClass,
     trusted_agent_session: bool,
 ) -> Result<Response, AnthropicRejection> {
-    let backend_context = request_context(context.request_id, class, trusted_agent_session, false);
+    let backend_context = request_context(&context, class, trusted_agent_session, false);
     let response = call_backend_with_context(
         state.config.lifecycle_observer.clone(),
         &context,
@@ -134,7 +134,7 @@ async fn streaming_messages(
 ) -> Result<Response, AnthropicRejection> {
     let model = request.model.clone();
     let request_id: RequestId = context.request_id;
-    let backend_context = request_context(request_id, class, trusted_agent_session, true);
+    let backend_context = request_context(&context, class, trusted_agent_session, true);
     let cancellation = backend_context.cancellation_token();
     let stream = call_backend_with_context(
         state.config.lifecycle_observer.clone(),
@@ -270,7 +270,7 @@ pub(crate) async fn messages_count_tokens(
     let Json(request) = json_payload(payload)?;
     let class = crate::InferenceRequestClass::from_headers(&headers);
     let session = agent_session_from_header(&state.config, &headers)?;
-    let backend_context = request_context(context.request_id, class, session.is_some(), false);
+    let backend_context = request_context(&context, class, session.is_some(), false);
     let mut chat = messages_request_to_generation(request.into_messages())?;
     chat.set_agent_session(session);
     chat.validate()?;

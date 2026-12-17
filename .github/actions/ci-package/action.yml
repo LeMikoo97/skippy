@@ -14,7 +14,7 @@ inputs:
     description: Install the pinned command runner on a standard runner image.
     default: 'false'
   smoke:
-    description: Select inference or artifact smoke.
+    description: Select inference smoke, artifact smoke, or none for a package-only runtime.
     default: inference
   kv-profile:
     description: Run short or full KV qualification against the packaged runtime.
@@ -162,7 +162,7 @@ runs:
         SMOKE_MODE: ${{ inputs.smoke }}
       run: |
         case "$SMOKE_MODE" in
-          inference) ;;
+          inference|none) ;;
           artifact) export SKIPPY_CUDA_ARCHITECTURE_MODE=release ;;
           *) echo "Invalid smoke mode: $SMOKE_MODE" >&2; exit 1 ;;
         esac
@@ -179,7 +179,7 @@ runs:
       with:
         runtime_id: ${{ inputs.runtime-id }}
         kv-profile: ${{ inputs.kv-profile }}
-    - name: Upload tested package
+    - name: Upload package
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
       with:
         name: ${{ env.SKIPPY_ARTIFACT_SCOPE }}-product-${{ inputs.runtime-id }}

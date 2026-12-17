@@ -1,4 +1,4 @@
-From f5a21adc54e8e68ffff2285039d7df38d49e3cc9 Mon Sep 17 00:00:00 2001
+From 62cd0406bbf6812ab7c40601293367605d66615f Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 08:04:02 +1100
 Subject: [PATCH] muse-glimmer: retain token-aware continuation and turn
@@ -9,7 +9,7 @@ Subject: [PATCH] muse-glimmer: retain token-aware continuation and turn
  1 file changed, 5 insertions(+), 4 deletions(-)
 
 diff --git a/common/parsers/muse-glimmer.cpp b/common/parsers/muse-glimmer.cpp
-index f31845702..85e67fad9 100644
+index f31845702cbdf91c5d30568ec6c994c967c0b255..85e67fad98f7bf90420a3e1710a3bcfa2f2a4ec2 100644
 --- a/common/parsers/muse-glimmer.cpp
 +++ b/common/parsers/muse-glimmer.cpp
 @@ -17,7 +17,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
@@ -48,6 +48,3 @@ index f31845702..85e67fad9 100644
  
          if (has_response_format) {
              auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
--- 
-2.56.0
-

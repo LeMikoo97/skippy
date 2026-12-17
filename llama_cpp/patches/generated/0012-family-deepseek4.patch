@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
-index 6f7b00f3b7aa79c6711aba30f76f12635254f5d6..b44cd6c474409cb830a6ce2d85b063e88dc00ed4 100644
+index 7fc139050734338fa4073f7af9d442fec681b268..7754937aadc8d6e83cc2e0bbb9b95c202aad4af9 100644
 --- a/src/models/deepseek4.cpp
 +++ b/src/models/deepseek4.cpp
 @@ -1220,6 +1220,8 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
@@ -30,10 +30,10 @@ index 6f7b00f3b7aa79c6711aba30f76f12635254f5d6..b44cd6c474409cb830a6ce2d85b063e8
  
      if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 961a6e7ab041732d9883e6e13186985ec3cb6567..c3a2397ea57bc1db7f411befab6fba0e722f6625 100644
+index 360a6269d8739b69e2f8c44734814be8154d8eb2..49d4e58dc9d82357e90269acea0379dee8f95853 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
-@@ -632,6 +632,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * tok_emb
+@@ -710,6 +710,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * tok_emb
      cb(inpL, "inp_noise_embd", -1);
  
      for (int il = 0; il < n_layer; ++il) {
@@ -42,7 +42,7 @@ index 961a6e7ab041732d9883e6e13186985ec3cb6567..c3a2397ea57bc1db7f411befab6fba0e
          const auto & layer = model.layers[il];
  
          ggml_tensor * noise_norm = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
-@@ -751,6 +753,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * tok_emb
+@@ -829,6 +831,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * tok_emb
          cb(cur, "l_out", il);
  
          inpL = cur;

@@ -46,6 +46,13 @@ resources while HTTP requests drain and propagates listener/serving failures.
 The serving library selects local execution for a stage-zero configuration with
 no downstream peer; split configurations retain embedded stage-zero execution.
 
+Serving paths load with `ModelLoadRequest::load_served`. It returns a
+`ServedModel`: the stage runtime, or the native decision backend when the GGUF
+names a decision model. `LocalOpenAiOptions`, `MultiModelServer::load`,
+`ManagedModels::local_loader` and standalone residency all load through it, so
+a decision model reaches the same backend however it is published.
+`ModelLoadRequest::load` opens the stage runtime only.
+
 ### Observing a model load
 
 Set `ModelLoadRequest::open_events` with `ModelOpenEvents::observe` and match

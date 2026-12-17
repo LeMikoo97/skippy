@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/phi2.cpp b/src/models/phi2.cpp
-index 90c502cfdee47cd9658cce0a15818fab0392c2f3..4d56f0abb926d8c8de588f3b7719b6f1c7040fb5 100644
+index 3ebe6801ab0f670b3f0263820d7f53ee3676f673..34dc52bdf2f5e56b8725020ea4032ccccf33c7c4 100644
 --- a/src/models/phi2.cpp
 +++ b/src/models/phi2.cpp
 @@ -64,6 +64,8 @@ llama_model_phi2::graph::graph(const llm_graph_params & params) : llm_graph_cont

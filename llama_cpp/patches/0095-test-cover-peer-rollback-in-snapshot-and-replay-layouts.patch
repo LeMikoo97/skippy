@@ -1,0 +1,104 @@
+From a4235a28320feda2c789a264a736718931ec66cd Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Thu, 3 Dec 2026 21:18:35 +1100
+Subject: [PATCH] test: cover peer rollback in snapshot and replay layouts
+
+---
+ src/skippy/tests/verify_rollback.cpp | 53 +++++++++++++++++++++-------
+ 1 file changed, 41 insertions(+), 12 deletions(-)
+
+diff --git a/src/skippy/tests/verify_rollback.cpp b/src/skippy/tests/verify_rollback.cpp
+index 0bd92184ffe99a97ab543e5367252e29c4ff2887..5a6c75d53ada142cc191f4e62acbd9a6b16adcd2 100644
+--- a/src/skippy/tests/verify_rollback.cpp
++++ b/src/skippy/tests/verify_rollback.cpp
+@@ -425,9 +425,20 @@ void speculate_shared(const char * path, uint32_t depth) {
+     release(model);
+ }
+ 
++// Replay keeps pending inputs in widened rows instead of snapshot planes.
++// The sequence serializer covers all of those inputs independently of cell placement.
++std::vector<uint8_t> sequence_state(skippy_session * session, llama_state_seq_flags flags) {
++    session->ctx->synchronize();
++    const size_t size = llama_state_seq_get_size_ext(session->ctx, session->seq_id, flags);
++    CHECK(size > 0);
++    std::vector<uint8_t> bytes(size);
++    CHECK(llama_state_seq_get_data_ext(session->ctx, bytes.data(), bytes.size(), session->seq_id, flags) == size);
++    return bytes;
++}
++
+ std::vector<uint8_t> recurrent_row(skippy_session * session, uint32_t plane) {
+     auto * memory = skippy_memory_recurrent_adapter(session->ctx->get_memory());
+-    CHECK(memory != nullptr);
++    CHECK(memory != nullptr && !memory->rs_replay);
+     const int32_t tail = memory->tails[session->seq_id];
+     CHECK(tail >= 0);
+     const size_t row = plane * memory->size + static_cast<size_t>(tail);
+@@ -484,7 +495,9 @@ void delayed_peer_repair(const char * path, unsigned mode) {
+     ok(skippy_verify_batch_sampled(requests, 2, &error), error);
+     CHECK(counts[0] == ((mode & 1) ? 2 : WINDOW) && counts[1] == ((mode & 2) ? WINDOW - 1 : 1));
+     const bool in_place = sessions[1]->inplace_verify_window.valid;
+-    const auto snapshot = in_place ? recurrent_row(sessions[1], WINDOW - 1) : std::vector<uint8_t>{};
++    auto * memory = skippy_memory_recurrent_adapter(sessions[1]->ctx->get_memory());
++    const bool snapshots = in_place && !memory->rs_replay;
++    const auto snapshot = snapshots ? recurrent_row(sessions[1], WINDOW - 1) : std::vector<uint8_t>{};
+     error = nullptr;
+     if (counts[0] == WINDOW) {
+         ok(skippy_retire_verify_checkpoint(sessions[0], prompts[0].size() - 1, WINDOW, &error), error);
+@@ -495,9 +508,9 @@ void delayed_peer_repair(const char * path, unsigned mode) {
+         error = nullptr;
+         ok(skippy_trim_session(sessions[1], prompts[1].size() - 1 + counts[1], &error), error);
+     }
+-    auto * memory = skippy_memory_recurrent_adapter(sessions[1]->ctx->get_memory());
++    const auto replay_history = in_place && memory->rs_replay ? sequence_state(sessions[1], LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : std::vector<uint8_t>{};
+     std::vector<std::vector<uint8_t>> history;
+-    if (in_place) {
++    if (snapshots) {
+         const auto pending = memory->rs_idx[sessions[1]->seq_id];
+         const auto depth = memory->cells[memory->tails[sessions[1]->seq_id]].rs_max;
+         for (uint32_t plane = pending; plane <= depth; ++plane) {
+@@ -519,21 +532,37 @@ void delayed_peer_repair(const char * path, unsigned mode) {
+     ok(skippy_iteration_batch_sampled(peers, 2, nullptr, nullptr, nullptr, nullptr,
+             indexes, predictions, 2, &count, &error), error);
+     CHECK(count == 2 && predictions[0] == expected[0].tokens[counts[0]] && predictions[1] == expected[2].tokens[0]);
+-    if (in_place) {
++    if (!replay_history.empty()) {
++        CHECK(sequence_state(sessions[1], LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == replay_history);
++    }
++    if (snapshots) {
+         const auto pending = memory->rs_idx[sessions[1]->seq_id];
+         for (size_t plane = 0; plane < history.size(); ++plane) {
+             CHECK(recurrent_row(sessions[1], pending + plane) == history[plane]);
+         }
+     }
+ 
+-    error = nullptr;
+-    ok(skippy_trim_session(sessions[1], prompts[1].size(), &error), error);
+-    if (in_place) {
+-        auto * memory = skippy_memory_recurrent_adapter(sessions[1]->ctx->get_memory());
+-        CHECK(recurrent_row(sessions[1], memory->rs_idx[sessions[1]->seq_id]) == snapshot);
++    size_t committed = 1;
++    if (in_place && memory->rs_replay && (mode & 2)) {
++        // Upstream replay rollback is single-use. A second trim must refuse
++        // without changing the accepted prefix, even after peers relocate it.
++        const auto before = sequence_state(sessions[1], 0);
++        const int32_t position = sessions[1]->n_past;
++        error = nullptr;
++        CHECK(skippy_trim_session(sessions[1], prompts[1].size(), &error) == SKIPPY_STATUS_RUNTIME_ERROR);
++        skippy_error_free(error);
++        CHECK(sessions[1]->n_past == position);
++        CHECK(sequence_state(sessions[1], 0) == before);
++        committed = counts[1];
++    } else {
++        error = nullptr;
++        ok(skippy_trim_session(sessions[1], prompts[1].size(), &error), error);
++        if (snapshots) {
++            CHECK(recurrent_row(sessions[1], memory->rs_idx[sessions[1]->seq_id]) == snapshot);
++        }
+     }
+-    llama_token token = outputs[1][0];
+-    for (size_t i = 1; i < 16; ++i) {
++    llama_token token = outputs[1][committed - 1];
++    for (size_t i = committed; i < 16; ++i) {
+         token = decode(sessions[1], token);
+         CHECK(token == expected[1].tokens[i]);
+     }

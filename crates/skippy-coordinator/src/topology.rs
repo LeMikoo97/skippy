@@ -1243,8 +1243,8 @@ mod tests {
         // 100/85). The ~316 GB of weights plus full-native KV would pack the
         // combined ~354.6 GB working-set budget to within a few GB, leaving no
         // room for llama.cpp compute graphs; halving the context restores ~18 GB
-        // of headroom across the two stages. This is the fix for stages that
-        // previously loaded at native context and then OOM'd on the first token.
+        // of headroom across the two stages. Without it, stages load at native
+        // context and OOM on the first token.
         assert_eq!(STUDIO_RAM_BYTES, 274_877_906_944);
 
         let planned = plan_topology(&qwen_coder_480b_input(vec![

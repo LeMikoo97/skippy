@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/stablelm.cpp b/src/models/stablelm.cpp
-index 5aec7beee520986ad6ba4c4563ad2bb7c8647517..a68cc0d623e3d48c65862e6cb739dbd93eba34a2 100644
+index fe2b874933289579b6ee33f24310fdb35d9e40bc..cb87fe4e1df84ca74a16e15597eff95ad6d0f95b 100644
 --- a/src/models/stablelm.cpp
 +++ b/src/models/stablelm.cpp
 @@ -66,6 +66,8 @@ llama_model_stablelm::graph::graph(const llm_graph_params & params) : llm_graph_

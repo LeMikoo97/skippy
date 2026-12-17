@@ -18,15 +18,41 @@ from .ci_process import capture
 ORIGIN = "https://pilot.jianyang.cloud"
 READ_ATTEMPTS = 4
 STATUS_READ_BUDGET = 300
+# Signing in is replayable: every attempt asks for a fresh nonce. A control
+# plane outage must not fail a leg before it has dispatched or cleaned up.
+AUTH_BUDGET = 600
 TRANSIENT_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
+def transient(error):
+    """Whether a failed JY request may succeed if sent again unchanged."""
+    if isinstance(error, PilotHTTPError):
+        return error.status in TRANSIENT_HTTP_STATUSES
+    if isinstance(error, URLError):
+        return isinstance(error.reason, (ConnectionError, TimeoutError))
+    return isinstance(error, (ConnectionError, TimeoutError, IncompleteRead))
+
+
+def backoff(attempt, error=None):
+    delay = min(30, 2 ** min(attempt, 5)) + random.uniform(0, 1)
+    return max(delay, getattr(error, "retry_after", None) or 0)
+
+
 class PilotHTTPError(RuntimeError):
-    def __init__(self, path, status, detail, ray=None):
+    def __init__(self, path, status, detail, ray=None, retry_after=None):
         context = f" (Cloudflare Ray {ray})" if ray else ""
         super().__init__(f"JY HTTP {status}: {detail}{context}")
         self.path = path
         self.status = status
+        self.retry_after = retry_after
+
+
+def retry_after(headers):
+    """Seconds an overloaded JY asked clients to wait (503 Retry-After), capped."""
+    try:
+        return min(60.0, max(0.0, float((headers or {}).get("Retry-After"))))
+    except (TypeError, ValueError):
+        return None
 
 
 class RejectRedirects(HTTPRedirectHandler):
@@ -59,7 +85,7 @@ class Pilot:
             detail = (error.read(65536).decode("utf-8", errors="replace")
                       if not path.startswith("/v1/auth/") else f"{path} authentication request failed")
             ray = error.headers.get("CF-Ray") if error.headers is not None else None
-            raise PilotHTTPError(path, error.code, detail, ray) from None
+            raise PilotHTTPError(path, error.code, detail, ray, retry_after(error.headers)) from None
         if len(result) > 16 * 1024 * 1024:
             raise ValueError("JY response exceeded capture limit")
         return json.loads(result)
@@ -69,6 +95,19 @@ class Pilot:
             return os.environ["JIANYANG_API_KEY"]
         if self.session and time.monotonic() - self.session[0] < 1800:
             return self.session[1]
+        until = time.monotonic() + AUTH_BUDGET
+        for attempt in count():
+            try:
+                return self.sign_in()
+            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError) as error:
+                delay = backoff(attempt, error)
+                if not transient(error) or time.monotonic() + delay >= until:
+                    raise
+                status = f"HTTP {error.status}" if isinstance(error, PilotHTTPError) else type(error).__name__
+                print(f"Retrying JY sign-in after {status} in {delay:.1f}s", file=sys.stderr)
+                time.sleep(delay)
+
+    def sign_in(self):
         private = os.environ["JIANYANG_INFERENCE_SSH_KEY"].replace("\r\n", "\n").strip()
         if not private:
             raise ValueError("JIANYANG_INFERENCE_SSH_KEY is empty")
@@ -94,12 +133,15 @@ class Pilot:
         self.session = (time.monotonic(), session["api_key"])
         return self.session[1]
 
-    def api(self, method, path, body=None, *, status_deadline=None):
+    def api(self, method, path, body=None, *, status_deadline=None, replayable=False):
         # Status reads for already-launched work may outlast one retry burst.
         # Other API calls keep their existing retry and cleanup budgets.
+        # `replayable` marks a POST that JY applies at most once: a launch with
+        # an idempotency key, or a cancel. Those are retried like reads.
         retry_until = (min(status_deadline, time.monotonic() + STATUS_READ_BUDGET)
                        if status_deadline is not None else None)
         token = self.auth()
+        signed_in_again = False
         for attempt in count():
             timeout = min(60, retry_until - time.monotonic()) if retry_until is not None else 60
             if timeout <= 0:
@@ -107,17 +149,18 @@ class Pilot:
             try:
                 return self.request(method, path, body, token, timeout=timeout)
             except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError) as error:
-                if isinstance(error, PilotHTTPError):
-                    transient = error.status in TRANSIENT_HTTP_STATUSES
-                elif isinstance(error, URLError):
-                    transient = isinstance(error.reason, (ConnectionError, TimeoutError))
-                else:
-                    transient = True
-                # Only replay idempotent reads. Authentication is outside this
-                # loop; launch/cancel POSTs and permanent errors fail immediately.
-                if method != "GET" or not transient:
+                # An expired session is renewed once; the key never changes.
+                if (isinstance(error, PilotHTTPError) and error.status == 401
+                        and not signed_in_again and "JIANYANG_API_KEY" not in os.environ):
+                    signed_in_again = True
+                    self.session = None
+                    token = self.auth()
+                    continue
+                # Only replay idempotent requests. Other POSTs and permanent
+                # errors fail immediately.
+                if (method != "GET" and not replayable) or not transient(error):
                     raise
-                delay = 2 ** min(attempt, 5)
+                delay = max(2 ** min(attempt, 5), getattr(error, "retry_after", None) or 0)
                 if retry_until is None:
                     if attempt >= READ_ATTEMPTS - 1:
                         raise
@@ -126,7 +169,7 @@ class Pilot:
                     if time.monotonic() + delay >= retry_until:
                         raise
                 status = f"HTTP {error.status}" if isinstance(error, PilotHTTPError) else type(error).__name__
-                print(f"Retrying JY GET {path} after {status} in {delay:.1f}s", file=sys.stderr)
+                print(f"Retrying JY {method} {path} after {status} in {delay:.1f}s", file=sys.stderr)
                 time.sleep(delay)
 
 

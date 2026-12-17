@@ -1,4 +1,4 @@
-From 10ed059a1600fcfd74ca950cd32e84e5df660ae9 Mon Sep 17 00:00:00 2001
+From 6b2c9ce9fd4a43dfa9d6f6dcc8bf79ab82f23e43 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sun, 27 Sep 2026 21:12:21 +1000
 Subject: [PATCH] models: add Laya decision model support
@@ -58,7 +58,7 @@ Co-authored-by: ZhangYu <zhangyub@uniontech.com>
  create mode 100644 tools/laya/laya.h
 
 diff --git a/include/skippy.h b/include/skippy.h
-index cd65095a5..a1d73ac5a 100644
+index cd65095a5cca1baa93c540c1a1e4c465651f9ebb..a1d73ac5aeb58a1096bd2e9a747cd1246ffcf4c3 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -27,5 +27,6 @@
@@ -69,7 +69,7 @@ index cd65095a5..a1d73ac5a 100644
  
  #endif // SKIPPY_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 108d50c48..2c9342d91 100644
+index 108d50c48519c0f09fe9e85b641bf9b7a2f24db5..2c9342d9168d2663babb5922f68d6ddfa9e706dc 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -92,7 +92,7 @@ index 108d50c48..2c9342d91 100644
      SKIPPY_STATUS_OK                      = 0,
 diff --git a/include/skippy/laya.h b/include/skippy/laya.h
 new file mode 100644
-index 000000000..002fac598
+index 0000000000000000000000000000000000000000..002fac5980f2d02c84d0408640e21d5ad44a87a7
 --- /dev/null
 +++ b/include/skippy/laya.h
 @@ -0,0 +1,167 @@
@@ -264,7 +264,7 @@ index 000000000..002fac598
 +
 +#endif // SKIPPY_LAYA_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 62cfd1515..1c9156d0e 100644
+index 7e174b4d3e96ee60f91a6e515cc1dab22af53cf6..3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -101,6 +101,8 @@ add_library(llama
@@ -286,7 +286,7 @@ index 62cfd1515..1c9156d0e 100644
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
  # Upstream added a models.h PCH for the llama target. The Skippy stage
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 8b46f68c2..fa548386e 100644
+index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d0fd0ee57 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -22,6 +22,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
@@ -297,7 +297,7 @@ index 8b46f68c2..fa548386e 100644
      { LLM_ARCH_NOMIC_BERT,       "nomic-bert"       },
      { LLM_ARCH_NOMIC_BERT_MOE,   "nomic-bert-moe"   },
      { LLM_ARCH_NEO_BERT,         "neo-bert"         },
-@@ -260,6 +261,13 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -262,6 +263,13 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
      { LLM_KV_NUM_DEEPSTACK_LAYERS,              "%s.n_deepstack_layers"                },
      { LLM_KV_DEEPSTACK_MAPPING,                 "%s.deepstack_mapping"                 },
      { LLM_KV_HIDDEN_ACT,                        "%s.hidden_activation"                 },
@@ -311,7 +311,7 @@ index 8b46f68c2..fa548386e 100644
      { LLM_KV_POOLING_TYPE,                      "%s.pooling_type"                      },
      { LLM_KV_LOGIT_SCALE,                       "%s.logit_scale"                       },
      { LLM_KV_DECODER_START_TOKEN_ID,            "%s.decoder_start_token_id"            },
-@@ -701,6 +709,18 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+@@ -706,6 +714,18 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
      { LLM_TENSOR_DECISION_QUERY,                         "decision.query" },
      { LLM_TENSOR_DECISION_OPTION_MLP,                    "decision.option_mlp" },
      { LLM_TENSOR_DECISION_QUERY_MLP,                     "decision.query_mlp" },
@@ -330,7 +330,7 @@ index 8b46f68c2..fa548386e 100644
      { LLM_TENSOR_ENC_OUTPUT_NORM,                        "enc.output_norm" },
      { LLM_TENSOR_FFN_GATE_INP_SHEXP,                     "blk.%d.ffn_gate_inp_shexp" },
      { LLM_TENSOR_SSM_A_NOSCAN,                           "blk.%d.ssm_a" },
-@@ -1022,6 +1042,18 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+@@ -1040,6 +1060,18 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
      {LLM_TENSOR_DECISION_QUERY,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_DECISION_OPTION_MLP,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_DECISION_QUERY_MLP,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -349,7 +349,7 @@ index 8b46f68c2..fa548386e 100644
      {LLM_TENSOR_DENSE_2_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
      {LLM_TENSOR_DENSE_3_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
      {LLM_TENSOR_OUTPUT_NORM,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
-@@ -1655,6 +1687,7 @@ bool llama_arch_supports_save(llm_arch arch) {
+@@ -1705,6 +1737,7 @@ bool llama_arch_supports_save(llm_arch arch) {
          case LLM_ARCH_CLEF: // the head tensors are not saved
          case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
          case LLM_ARCH_VLLM_DECISION2:
@@ -358,7 +358,7 @@ index 8b46f68c2..fa548386e 100644
              return false;
          default:
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index a5acd934b..63785edcf 100644
+index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f5deb6d0e 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
 @@ -26,6 +26,7 @@ enum llm_arch {
@@ -369,7 +369,7 @@ index a5acd934b..63785edcf 100644
      LLM_ARCH_NOMIC_BERT,
      LLM_ARCH_NOMIC_BERT_MOE,
      LLM_ARCH_NEO_BERT,
-@@ -264,6 +265,13 @@ enum llm_kv {
+@@ -266,6 +267,13 @@ enum llm_kv {
      LLM_KV_NUM_DEEPSTACK_LAYERS,
      LLM_KV_DEEPSTACK_MAPPING,
      LLM_KV_HIDDEN_ACT,
@@ -383,7 +383,7 @@ index a5acd934b..63785edcf 100644
      LLM_KV_POOLING_TYPE,
      LLM_KV_LOGIT_SCALE,
      LLM_KV_DECODER_START_TOKEN_ID,
-@@ -883,6 +891,18 @@ enum llm_tensor {
+@@ -887,6 +895,18 @@ enum llm_tensor {
      LLM_TENSOR_DECISION_QUERY,
      LLM_TENSOR_DECISION_OPTION_MLP,
      LLM_TENSOR_DECISION_QUERY_MLP,
@@ -403,10 +403,10 @@ index a5acd934b..63785edcf 100644
      LLM_TENSOR_CONVNEXT_DW,
      LLM_TENSOR_CONVNEXT_NORM,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 221403df3..4e9577d7c 100644
+index c257f9bbbf9f81a79fdf2dd36a2c2adb378e9ace..ba5fbb9f2bb9cf66a47834a3ee1703e01019c869 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -406,6 +406,11 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+@@ -411,6 +411,11 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
              return new llama_model_domyn_edge(params);
          case LLM_ARCH_INKLING:
              return new llama_model_inkling(params);
@@ -418,7 +418,7 @@ index 221403df3..4e9577d7c 100644
          default:
              throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
      }
-@@ -3174,6 +3179,7 @@ llama_memory_i * llama_model::create_memory(
+@@ -3129,6 +3134,7 @@ llama_memory_i * llama_model::create_memory(
          case LLM_ARCH_EUROBERT:
          case LLM_ARCH_WAVTOKENIZER_DEC:
          case LLM_ARCH_MODERN_BERT:
@@ -426,7 +426,7 @@ index 221403df3..4e9577d7c 100644
          case LLM_ARCH_GEMMA_EMBEDDING:
          case LLM_ARCH_GEMMA_EMBEDDING2:
          case LLM_ARCH_DREAM:
-@@ -4035,6 +4041,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -3999,6 +4005,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_BERT:
          case LLM_ARCH_JINA_BERT_V3:
          case LLM_ARCH_MODERN_BERT:
@@ -435,7 +435,7 @@ index 221403df3..4e9577d7c 100644
          case LLM_ARCH_NOMIC_BERT_MOE:
          case LLM_ARCH_EUROBERT:
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index 95a845de0..bce625118 100644
+index 95a845de0d09b3e36643c8612c0746c9e4ac1063..bce6251184f529def3f8215b3f711e2c096cf6a7 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -48,7 +48,8 @@ uint64_t skippy_abi_features(void) {
@@ -450,7 +450,7 @@ index 95a845de0..bce625118 100644
  void skippy_error_free(struct skippy_error * error) {
 diff --git a/src/skippy/laya.cpp b/src/skippy/laya.cpp
 new file mode 100644
-index 000000000..9d9f26ecd
+index 0000000000000000000000000000000000000000..9d9f26ecd732cc2d36b4936dba055ac26eaefaae
 --- /dev/null
 +++ b/src/skippy/laya.cpp
 @@ -0,0 +1,372 @@
@@ -827,7 +827,7 @@ index 000000000..9d9f26ecd
 +    });
 +}
 diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
-index 57d53df25..673b8cc97 100644
+index 57d53df256591f9fffd0a8f43fdc3579fafa0689..673b8cc97bdbc45eaefebd1ecc2540e5dec1af7a 100644
 --- a/tools/CMakeLists.txt
 +++ b/tools/CMakeLists.txt
 @@ -30,6 +30,7 @@ else()
@@ -840,7 +840,7 @@ index 57d53df25..673b8cc97 100644
      endif()
 diff --git a/tools/laya/CMakeLists.txt b/tools/laya/CMakeLists.txt
 new file mode 100644
-index 000000000..608e677b8
+index 0000000000000000000000000000000000000000..608e677b8e48de9a4b79e821c2e7f5a5c1294ec7
 --- /dev/null
 +++ b/tools/laya/CMakeLists.txt
 @@ -0,0 +1,23 @@
@@ -869,7 +869,7 @@ index 000000000..608e677b8
 +endif()
 diff --git a/tools/laya/laya-cli.cpp b/tools/laya/laya-cli.cpp
 new file mode 100644
-index 000000000..b225ceff0
+index 0000000000000000000000000000000000000000..b225ceff05e0a19293c71ff1677c34a703392bfa
 --- /dev/null
 +++ b/tools/laya/laya-cli.cpp
 @@ -0,0 +1,670 @@
@@ -1545,7 +1545,7 @@ index 000000000..b225ceff0
 +}
 diff --git a/tools/laya/laya.cpp b/tools/laya/laya.cpp
 new file mode 100644
-index 000000000..00b893a3c
+index 0000000000000000000000000000000000000000..00b893a3c81d7caf1c5e81efd4d2c629292306c1
 --- /dev/null
 +++ b/tools/laya/laya.cpp
 @@ -0,0 +1,1132 @@
@@ -2683,7 +2683,7 @@ index 000000000..00b893a3c
 +}
 diff --git a/tools/laya/laya.h b/tools/laya/laya.h
 new file mode 100644
-index 000000000..8a713d563
+index 0000000000000000000000000000000000000000..8a713d563f67da97a6317e35dc2b36cd02730d4a
 --- /dev/null
 +++ b/tools/laya/laya.h
 @@ -0,0 +1,119 @@
@@ -2806,6 +2806,3 @@ index 000000000..8a713d563
 +
 +// run one forward pass; returns 0 on success, non-zero on failure
 +LLAMA_API int laya_encode(laya_context * ctx, const laya_batch & batch, laya_result & result);
--- 
-2.56.1
-

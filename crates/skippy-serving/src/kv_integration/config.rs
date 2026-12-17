@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
     sync::{Arc, Mutex},
 };
 
@@ -9,7 +10,9 @@ use skippy_cache::{
     ResidentActivationCache, ResidentCacheConfig, SparseCheckpointPolicy, StoreLimits,
     UnifiedRadixCache, numerical_model_identity_for_stage,
 };
-use skippy_protocol::{StageConfig, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode};
+use skippy_protocol::{
+    CheckpointAlign, StageConfig, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode,
+};
 use skippy_runtime::{ModelStateKind, RuntimeKvPageDesc};
 
 use super::{
@@ -181,11 +184,15 @@ impl KvStageIntegration {
             cache_config.max_entries = cache_config.max_entries.min(RECURRENT_CACHE_MAX_ENTRIES);
         }
         let mut checkpoint_policy = SparseCheckpointPolicy::from_cache(&cache_config);
+        let admission_override = std::env::var(super::scheduling::PREFILL_ADMISSION_ENV).ok();
         let prefill_admission = super::scheduling::resolve_prefill_admission(
-            std::env::var(super::scheduling::PREFILL_ADMISSION_ENV)
-                .ok()
-                .as_deref(),
+            admission_override.as_deref(),
             cache_config.prefill_admission,
+        );
+        super::scheduling::warn_on_unread_prefill_chunk(
+            admission_override.as_deref(),
+            prefill_admission,
+            config,
         );
         let resident_checkpoint_max_bytes = resident_policy::checkpoint_budget(&cache_config);
         let activation_config = ResidentCacheConfig::from_stage(config, &cache_config);
@@ -379,6 +386,7 @@ impl KvStageIntegration {
             correctness_mode: false,
             trust_local_writes: true,
             checkpoint_policy,
+            shared_checkpoint_align: shared_checkpoint_align(config),
             prefill_admission,
             inflight_records,
             resident_config,
@@ -483,8 +491,8 @@ fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
-        // There is no unbounded mode. Zero used to mean "no cap"; it is now
-        // rejected rather than silently reinterpreted.
+        // There is no unbounded mode. Zero is rejected rather than
+        // silently reinterpreted as "no cap".
         Some(0) => {
             let _ = skippy_events::diagnostics::emit(
                 skippy_events::diagnostics::ServingDiagnostic::Warning {
@@ -921,6 +929,24 @@ fn cache_disabled_by_env(kv_cache: Option<&str>, prefix_cache: Option<&str>) -> 
         .into_iter()
         .flatten()
         .any(|value| parse_cache_mode(value) == Some(StageKvCacheMode::Disabled))
+}
+
+/// The grid a prompt's shared-prefix checkpoint moves down to. Microbatch
+/// alignment uses the native microbatch, which is what a prefill crosses whole.
+fn shared_checkpoint_align(config: &StageConfig) -> NonZeroU64 {
+    match config
+        .batch
+        .checkpoint_align
+        .unwrap_or(CheckpointAlign::Stride)
+    {
+        CheckpointAlign::Stride => NonZeroU64::MIN,
+        CheckpointAlign::Microbatch => NonZeroU64::new(u64::from(
+            config
+                .n_ubatch
+                .unwrap_or(skippy_runtime::LLAMA_SERVER_DEFAULT_N_UBATCH),
+        ))
+        .unwrap_or(NonZeroU64::MIN),
+    }
 }
 
 pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCacheConfig> {

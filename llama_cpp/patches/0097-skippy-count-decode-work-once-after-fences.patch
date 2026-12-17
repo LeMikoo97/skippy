@@ -1,0 +1,34 @@
+From 3d6a326a411b207122aacc99f55ca4f86879e8d7 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Fri, 18 Dec 2026 10:11:25 +1100
+Subject: [PATCH] skippy: count decode work after graph synchronization
+
+---
+ src/llama-context.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f40351435a4e79f114b37f706d1ac36c0701f41b..faee16c6868427290d8310608b5fc5da28faf6e5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2488,14 +2488,14 @@ int llama_context::decode(
+     output_swaps.clear();
+     embd_batch_idxs.clear();
+ 
+-    // Synchronizing the preceding decode must not account this batch's work.
++    sched_reserve(graph_build_inputs);
++
++    // Synchronization while reserving the graph accounts only for the preceding batch.
+     if (t_compute_start_us == 0) {
+         t_compute_start_us = ggml_time_us();
+     }
+     n_queued_tokens += n_tokens_all;
+ 
+-    sched_reserve(graph_build_inputs);
+-
+     bool did_optimize = false;
+ 
+     // handle any pending shifts/copies
+-- 
+2.56.1
+

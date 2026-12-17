@@ -1,4 +1,4 @@
-From bb8d5bdf7578b5d0ef6edaa18d4b5195884e575e Mon Sep 17 00:00:00 2001
+From 92add8dd859638c1678c0b585b3d36eeec795d89 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Tue, 17 Nov 2026 22:14:38 +1100
 Subject: [PATCH] test: bound MiMo2 KV geometry and derive fused MTP shape from
@@ -10,7 +10,7 @@ Subject: [PATCH] test: bound MiMo2 KV geometry and derive fused MTP shape from
  2 files changed, 12 insertions(+), 1 deletion(-)
 
 diff --git a/tests/test-graph-contract-fixture.h b/tests/test-graph-contract-fixture.h
-index c45915888..3a520bdda 100644
+index c45915888339575d44e94e5b62514dd7906cc3d8..3a520bddaab136148b7734df7cf12f9826322b39 100644
 --- a/tests/test-graph-contract-fixture.h
 +++ b/tests/test-graph-contract-fixture.h
 @@ -135,7 +135,11 @@ static int save_graph_contract_fixture(llm_arch arch, const std::string & out, u
@@ -27,10 +27,10 @@ index c45915888..3a520bdda 100644
              gguf_add_tensor(output.get(), qkv);
          }
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 79a5fe5a5..d6f539da2 100644
+index f4c09dc492b8a092b4e5f2f2a38d7a7bf9257bf1..37115641bb4cd65b42d531f6939621c5061a2bef 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -393,6 +393,13 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -400,6 +400,13 @@ static gguf_context_ptr get_gguf_ctx(
              arch == LLM_ARCH_ZAYA1) {
          n_head_kv = 2; // GQA coverage
      }
@@ -44,6 +44,3 @@ index 79a5fe5a5..d6f539da2 100644
      if (arch == LLM_ARCH_BEAM) {
          n_head    = 4;
          n_head_kv = 2;
--- 
-2.56.1
-

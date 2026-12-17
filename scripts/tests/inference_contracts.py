@@ -28,7 +28,7 @@ class LadderTests(unittest.TestCase):
         self.assertEqual(plan["performance_claim"], "smoke-only")
         for row in rows:
             self.assertEqual(row["machines"], 2 if row["mode"] == "split" else 1)
-            self.assertEqual(row["checks"], ["gpu-startup", "scored-quality", "streaming-smoke",
+            self.assertEqual(row["checks"], ["gpu-startup", "scored-quality", "responses", "streaming-smoke",
                                              "bounded-throughput-probes"])
 
     def test_extended_profiles(self):
@@ -192,6 +192,51 @@ class ForkAdmissionTests(unittest.TestCase):
                 patch.dict(admit.__globals__, github=Mock(side_effect=[pr, {"head": {"sha": "b" * 40}}])):
             with self.assertRaisesRegex(ValueError, "PR head changed"):
                 admit(sha)
+
+
+class PublisherAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.admit = run_path(str(Path(__file__).resolve().parents[1] / "inference-plan.py"))["admit_pr"]
+        self.sha = "a" * 40
+        self.pr = {"number": 285, "state": "open",
+                   "user": {"login": "skippy-upgrade-publisher[bot]", "type": "Bot", "id": 123},
+                   "head": {"sha": self.sha, "ref": "automation/llama-aaaaaaaaaaaa",
+                            "repo": {"full_name": "Mesh-LLM/skippy"}},
+                   "base": {"ref": "main"}}
+
+    def test_configured_publisher_app_and_unchanged_head_are_required(self):
+        for expected, bot, accepted in [("123", 123, True), ("", 123, False), ("123", 999, False)]:
+            calls = []
+            pr = {**self.pr, "user": {**self.pr["user"], "id": bot}}
+            def github(path):
+                calls.append(path)
+                if path.endswith('/pulls'):
+                    return [pr]
+                self.assertEqual(path, 'repos/Mesh-LLM/skippy/pulls/285')
+                return pr
+            with self.subTest(expected=expected, bot=bot), \
+                    patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request_target", SKIPPY_UPGRADE_APP_BOT_ID=expected), \
+                    patch.dict(self.admit.__globals__, github=github):
+                if accepted:
+                    self.admit(self.sha)
+                    self.assertEqual(calls[-1], 'repos/Mesh-LLM/skippy/pulls/285')
+                else:
+                    with self.assertRaisesRegex(ValueError, "configured upgrade publisher App"):
+                        self.admit(self.sha)
+
+    def test_app_cannot_admit_other_branches_or_a_changed_head(self):
+        for field, value in [("head", "feature"), ("base", "feature")]:
+            pr = {**self.pr, field: {**self.pr[field], "ref": value}}
+            with self.subTest(field=field), \
+                    patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request_target", SKIPPY_UPGRADE_APP_BOT_ID="123"), \
+                    patch.dict(self.admit.__globals__, github=Mock(return_value=[pr])):
+                with self.assertRaisesRegex(ValueError, "configured upgrade publisher App"):
+                    self.admit(self.sha)
+        replies = [[self.pr], {**self.pr, "head": {**self.pr["head"], "sha": "b" * 40}}]
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request_target", SKIPPY_UPGRADE_APP_BOT_ID="123"), \
+                patch.dict(self.admit.__globals__, github=Mock(side_effect=replies)):
+            with self.assertRaisesRegex(ValueError, "PR head changed"):
+                self.admit(self.sha)
 
 
 class ReleaseAdmissionTests(unittest.TestCase):

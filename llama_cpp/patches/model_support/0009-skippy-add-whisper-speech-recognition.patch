@@ -1,4 +1,4 @@
-From 9b03cc9f85f0157cc2c701bea7708d63c5907451 Mon Sep 17 00:00:00 2001
+From 92d6facd904e512a759d5ec9b2a3750a7759cfff Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Thu, 22 Oct 2026 17:15:05 +1100
 Subject: [PATCH] skippy: add Whisper speech recognition
@@ -27,7 +27,7 @@ Bumps the Skippy ABI to 0.1.72.
  create mode 100644 src/skippy/asr.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index a1d73ac5a..fb2e80806 100644
+index a1d73ac5aeb58a1096bd2e9a747cd1246ffcf4c3..fb2e80806d804b01e504ad99f0f6c3fd3bb20f4c 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -28,5 +28,6 @@
@@ -39,7 +39,7 @@ index a1d73ac5a..fb2e80806 100644
  #endif // SKIPPY_H
 diff --git a/include/skippy/asr.h b/include/skippy/asr.h
 new file mode 100644
-index 000000000..99d4a1094
+index 0000000000000000000000000000000000000000..99d4a1094ad584e3a7b6a608fe83c87c40e88542
 --- /dev/null
 +++ b/include/skippy/asr.h
 @@ -0,0 +1,172 @@
@@ -216,7 +216,7 @@ index 000000000..99d4a1094
 +
 +#endif // SKIPPY_ASR_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 2c9342d91..cc08d3899 100644
+index 2c9342d9168d2663babb5922f68d6ddfa9e706dc..cc08d38990445089e9fc86d30fbb2bb980ce8ef0 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -238,7 +238,7 @@ index 2c9342d91..cc08d3899 100644
  enum skippy_status {
      SKIPPY_STATUS_OK                      = 0,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 0c4b5c895..041db49bc 100644
+index c36c211cf2f37ceac6599520eb81da15e3e56d76..8ad230e423fbd379b9315d6c318c9d92134018ad 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -103,6 +103,7 @@ add_library(llama
@@ -300,7 +300,7 @@ index 0c4b5c895..041db49bc 100644
      target_compile_definitions(llama PRIVATE LLAMA_STAGE_BUILD_TESTS)
  
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index bce625118..ec369088b 100644
+index bce6251184f529def3f8215b3f711e2c096cf6a7..ec369088b9395c5105d5356fd7b39a420c221bea 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -49,7 +49,11 @@ uint64_t skippy_abi_features(void) {
@@ -318,7 +318,7 @@ index bce625118..ec369088b 100644
  void skippy_error_free(struct skippy_error * error) {
 diff --git a/src/skippy/asr.cpp b/src/skippy/asr.cpp
 new file mode 100644
-index 000000000..680549066
+index 0000000000000000000000000000000000000000..680549066e82df6de485c141f212e0e6fc279fab
 --- /dev/null
 +++ b/src/skippy/asr.cpp
 @@ -0,0 +1,465 @@
@@ -787,6 +787,3 @@ index 000000000..680549066
 +extern "C" void skippy_asr_result_free(struct skippy_asr_result * result) {
 +    delete result;
 +}
--- 
-2.56.1
-

@@ -1,4 +1,4 @@
-From 0bcd0c8c941e3c9117ddbfb20a0c31502e5a5ac6 Mon Sep 17 00:00:00 2001
+From 58e22ee815648a150ed21dfa8bb3bf7c23a8eda7 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 11:11:17 +1100
 Subject: [PATCH] models: preserve checkpoint layouts and head scales
@@ -7,11 +7,10 @@ Subject: [PATCH] models: preserve checkpoint layouts and head scales
  src/models/granite-swa.cpp    |  8 +++++---
  src/models/granite-switch.cpp | 18 ++++++++++++------
  src/models/minimax-m3.cpp     |  2 +-
- src/models/nemotron-h-moe.cpp |  2 +-
- 4 files changed, 19 insertions(+), 11 deletions(-)
+ 3 files changed, 18 insertions(+), 10 deletions(-)
 
 diff --git a/src/models/granite-swa.cpp b/src/models/granite-swa.cpp
-index fcbeb5a70..21a7ad401 100644
+index 0246e11365d7ee2adfb64768651b823c259fca73..cafc5957f6f9adef71cdb4e70245a39e987be4d2 100644
 --- a/src/models/granite-swa.cpp
 +++ b/src/models/granite-swa.cpp
 @@ -107,9 +107,11 @@ void llama_model_granite_swa::load_arch_tensors(llama_model_loader & ml) {
@@ -30,7 +29,7 @@ index fcbeb5a70..21a7ad401 100644
                      layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {hparams.n_ff_shexp, n_embd}, 0);
                  } else {
 diff --git a/src/models/granite-switch.cpp b/src/models/granite-switch.cpp
-index a84743b7e..8cf7fef89 100644
+index cb9a2eaacbfe98fa612a51ef1f62631c7f6a01a0..ee47217101beaf14aa9a2e73b3c76d392887e7bb 100644
 --- a/src/models/granite-switch.cpp
 +++ b/src/models/granite-switch.cpp
 @@ -122,12 +122,18 @@ void llama_model_granite_switch::load_arch_tensors(llama_model_loader &) {
@@ -59,7 +58,7 @@ index a84743b7e..8cf7fef89 100644
          sl.a_o = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "lora_a", i), {n_embd_q, n_rank, n_slots}, 0);
          sl.b_o = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "lora_b", i), {n_rank,   n_embd, n_slots}, 0);
 diff --git a/src/models/minimax-m3.cpp b/src/models/minimax-m3.cpp
-index eca20f30a..6e4831209 100644
+index 94abd8ba63576884dc6cc3a294f77132247de491..18bdd1cc5fc5db39687a49bad7b70689ba28e41e 100644
 --- a/src/models/minimax-m3.cpp
 +++ b/src/models/minimax-m3.cpp
 @@ -39,7 +39,7 @@ void llama_model_minimax_m3::load_arch_hparams(llama_model_loader & ml) {
@@ -71,19 +70,3 @@ index eca20f30a..6e4831209 100644
      if (!indexer_present) {
          hparams.indexer_n_head = 0;
          hparams.indexer_head_size = 0;
-diff --git a/src/models/nemotron-h-moe.cpp b/src/models/nemotron-h-moe.cpp
-index 684aeed66..a5885cca6 100644
---- a/src/models/nemotron-h-moe.cpp
-+++ b/src/models/nemotron-h-moe.cpp
-@@ -155,7 +155,7 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
-                         : (model.output                ? model.output
-                         : (trunk                       ? trunk->output : nullptr));
-     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s
--                        : (model.output_s              ? model.output_s
-+                        : (model.output                ? model.output_s
-                         : (trunk                       ? trunk->output_s : nullptr));
-     GGML_ASSERT(head_w != nullptr && "NEMOTRON_H_MOE MTP requires an output projection (own or shared trunk)");
-     cur = build_lora_mm(head_w, cur, head_s);
--- 
-2.56.0
-

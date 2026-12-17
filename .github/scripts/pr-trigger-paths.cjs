@@ -8,7 +8,7 @@ const producers = new Map([
   ['ci-images.yml', 'pull_request'],
 ]);
 
-// Read the literal PR path lists in the protected workflow files. Reject
+// Read native path lists for filtered producers; inference uses the full-diff YAML route. Reject
 // unsupported YAML or glob syntax so a trigger edit cannot silently pass PRs.
 function workflowPaths(workflow, eventName) {
   const yaml = readFileSync(join(__dirname, '../workflows', workflow), 'utf8');
@@ -55,6 +55,10 @@ function expectedWorkflows(files, sameRepositoryPR = true, depot = false) {
   const filenames = files.flatMap(({ filename, previous_filename }) => [filename, previous_filename]).filter(Boolean);
   const expected = new Map();
   for (const [workflow, defaultEvent] of producers) {
+    if (workflow === 'inference.yml') {
+      if (routes(files).inference) expected.set('.github/workflows/inference.yml', defaultEvent);
+      continue;
+    }
     const eventName = workflow === 'ci.yml' && sameRepositoryPR ? 'pull_request_target' : defaultEvent;
     // Base vars are unavailable to fork runs, including docs and image builds.
     const producer = sameRepositoryPR && depot && eventName === 'pull_request' ? workflow.replace('.yml', '-pr.yml') : workflow;

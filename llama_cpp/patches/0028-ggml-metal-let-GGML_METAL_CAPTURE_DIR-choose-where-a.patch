@@ -1,4 +1,4 @@
-From de3dbee11a0dd568cdf53c1eb8b6306861784cfc Mon Sep 17 00:00:00 2001
+From 76a33df3f2aae5785ac0febe1b6545aa7eda36d8 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 11:03:23 +1100
 Subject: [PATCH] ggml-metal: let GGML_METAL_CAPTURE_DIR choose where a capture
@@ -15,7 +15,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
-index f89c8ebe6..063d458a8 100644
+index 539aca1614ccb4f4dc6d3cef94ffd8333765bf5a..fdaf0fc14d977c1e657720ad3d042dea2e643462 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
 @@ -642,7 +642,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
@@ -30,6 +30,3 @@ index f89c8ebe6..063d458a8 100644
  
                  GGML_LOG_WARN("%s: capturing graph in %s\n", __func__, [path UTF8String]);
  
--- 
-2.56.1
-

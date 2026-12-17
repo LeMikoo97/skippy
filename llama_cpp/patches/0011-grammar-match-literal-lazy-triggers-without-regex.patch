@@ -1,4 +1,4 @@
-From ce1bcb22150e758399d65e0e16a6eff6041f9174 Mon Sep 17 00:00:00 2001
+From f3416779a6cda73c5dc5d854c28132ab05107e95 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Wed, 28 Oct 2026 20:57:15 +1300
 Subject: [PATCH] grammar: match literal lazy triggers without regex
@@ -11,7 +11,7 @@ Subject: [PATCH] grammar: match literal lazy triggers without regex
  create mode 100644 tests/test-grammar-trigger-patterns.cpp
 
 diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
-index 21a018c8c..40eca5a1e 100644
+index 21a018c8c7096e1a26f5e7f1ae01ef1c3e70b2ea..40eca5a1e4146a7946939475d3ad9c91a4a33096 100644
 --- a/src/llama-grammar.cpp
 +++ b/src/llama-grammar.cpp
 @@ -440,6 +440,16 @@ static void print_rule(
@@ -32,7 +32,7 @@ index 21a018c8c..40eca5a1e 100644
          // get from the first matched capturing group to the end of the string
          size_t start = std::string::npos;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 4733ae088..90df03839 100644
+index 3f6218e13f75152185292df3dfb6b5bb662ddd24..2e017268d51396c450c2d12b672f6ea29ff962db 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -196,6 +196,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
@@ -45,7 +45,7 @@ index 4733ae088..90df03839 100644
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
 diff --git a/tests/test-grammar-trigger-patterns.cpp b/tests/test-grammar-trigger-patterns.cpp
 new file mode 100644
-index 000000000..6df57b5c6
+index 0000000000000000000000000000000000000000..6df57b5c68256a142e3d28400f7ca49a5292d915
 --- /dev/null
 +++ b/tests/test-grammar-trigger-patterns.cpp
 @@ -0,0 +1,72 @@
@@ -121,6 +121,3 @@ index 000000000..6df57b5c6
 +    assert(insensitive.find("WORD") == 0);
 +    return 0;
 +}
--- 
-2.56.1
-

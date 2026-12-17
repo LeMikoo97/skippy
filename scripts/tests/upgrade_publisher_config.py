@@ -11,9 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class PublisherConfiguration(unittest.TestCase):
-    def invoke(self, app_id=None, key_configured=None):
+    def invoke(self, app_id=None, key_configured=None, bot_id="123"):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
             for name, value in (("SKIPPY_UPGRADE_APP_ID", app_id),
+                                ("SKIPPY_UPGRADE_APP_BOT_ID", bot_id),
                                 ("SKIPPY_UPGRADE_APP_KEY_CONFIGURED", key_configured)):
                 os.environ.pop(name, None)
                 if value is not None:
@@ -42,6 +43,25 @@ class PublisherConfiguration(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("verifying App access next", result.stdout)
         self.assertNotIn("fixture-app-id", result.stdout + result.stderr)
+
+    def test_publisher_bot_identity_must_be_numeric(self):
+        for value in (None, "", "publisher", "0"):
+            result = self.invoke("fixture-app", "true", value)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SKIPPY_UPGRADE_APP_BOT_ID", result.stderr)
+
+    def test_authenticated_app_slug_must_resolve_to_the_configured_bot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gh = Path(directory) / "gh"
+            gh.write_text('#!/bin/sh\n[ "$2" = "/users/publisher[bot]" ] || exit 2\nprintf "%s\\n" "$ACTUAL_BOT_ID"\n')
+            gh.chmod(0o755)
+            for actual, passed in (("123", True), ("999", False)):
+                env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
+                           SKIPPY_UPGRADE_APP_SLUG="publisher", SKIPPY_UPGRADE_APP_BOT_ID="123",
+                           ACTUAL_BOT_ID=actual)
+                result = subprocess.run(["bash", str(ROOT / "scripts/check-upgrade-publisher.sh"),
+                                         "--verify-author"], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, passed, result.stderr)
 
 
 if __name__ == "__main__":

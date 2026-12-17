@@ -1,4 +1,4 @@
-From f5c4e73dd91f6395df1ed23e45658d157caadcee Mon Sep 17 00:00:00 2001
+From d3b11fb9480b6581f96f4a616064c9294c121b6b Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Fri, 6 Nov 2026 10:38:07 -0800
 Subject: [PATCH] models: expose Metis16 delegated pass layers
@@ -9,7 +9,7 @@ Subject: [PATCH] models: expose Metis16 delegated pass layers
  2 files changed, 90 insertions(+), 80 deletions(-)
 
 diff --git a/src/models/metis16.cpp b/src/models/metis16.cpp
-index 0a57a6ab0..137cee74d 100644
+index 443daf11684bce438f921048b1071b9d1e617f38..2010594bce83d259d26b60fdc034dd6a25d038c1 100644
 --- a/src/models/metis16.cpp
 +++ b/src/models/metis16.cpp
 @@ -258,17 +258,98 @@ ggml_tensor * llama_model_metis16::graph::route_features(const llama_model_metis
@@ -48,7 +48,7 @@ index 0a57a6ab0..137cee74d 100644
 +            ggml_tensor * K = ggml_cont(ctx0, ggml_view_3d(ctx0, qkv, n_hd, n_head_kv, n_tokens, n_hd*es, qkv->nb[1], n_hd*n_head*es));
 +            ggml_tensor * V = ggml_cont(ctx0, ggml_view_3d(ctx0, qkv, n_hd, n_head_kv, n_tokens, n_hd*es, qkv->nb[1], n_hd*(n_head + n_head_kv)*es));
 +
-+            cur = build_attn(inp->get_attn(), layer.wo, nullptr, nullptr, Q, K, V, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_hd)), il);
++            cur = build_attn(inp->get_attn(), layer.wo, nullptr, Q, K, V, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_hd)), il);
 +        } else {
 +            cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
 +        }
@@ -68,9 +68,9 @@ index 0a57a6ab0..137cee74d 100644
 +                    n_exp, n_used, LLM_FFN_SILU, false, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT, il_p,
 +                    logits, layer.ffn_gate_up_exps, selected);
 +            ggml_tensor * shexp = build_ffn(latent,
-+                    layer.ffn_up_shexp,   NULL, NULL,
-+                    layer.ffn_gate_shexp, NULL, NULL,
-+                    layer.ffn_down_shexp, NULL, NULL,
++                    layer.ffn_up_shexp,   NULL,
++                    layer.ffn_gate_shexp, NULL,
++                    layer.ffn_down_shexp, NULL,
 +                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il_p);
 +            cur = ggml_mul_mat(ctx0, layer.ffn_latent_up, ggml_add(ctx0, moe_out, shexp));
 +            cb(cur, "ffn_out", il);
@@ -133,7 +133,7 @@ index 0a57a6ab0..137cee74d 100644
 -            ggml_tensor * cur = hc_read(x, layer.hc_attn_mix, layer.hc_attn_read, layer.attn_norm, p, &mixed, il);
 -            if (is_attn) {
 -                ggml_tensor * qkv  = build_lora_mm(layer.wqkv, cur);
--                ggml_tensor * lora = ggml_mul_mat(ctx0, layer.attn_pass_lora_up, ggml_mul_mat(ctx0, layer.attn_pass_lora_down, cur));
+-                ggml_tensor * lora = build_lora_mm(layer.attn_pass_lora_up, build_lora_mm(layer.attn_pass_lora_down, cur));
 -                qkv = ggml_add(ctx0, qkv, ggml_mul(ctx0, lora, ggml_view_1d(ctx0, layer.attn_pass_gate, 1, p*layer.attn_pass_gate->nb[0])));
 -
 -                const int64_t n_head    = hparams.n_head(il);
@@ -143,7 +143,7 @@ index 0a57a6ab0..137cee74d 100644
 -                ggml_tensor * K = ggml_cont(ctx0, ggml_view_3d(ctx0, qkv, n_hd, n_head_kv, n_tokens, n_hd*es, qkv->nb[1], n_hd*n_head*es));
 -                ggml_tensor * V = ggml_cont(ctx0, ggml_view_3d(ctx0, qkv, n_hd, n_head_kv, n_tokens, n_hd*es, qkv->nb[1], n_hd*(n_head + n_head_kv)*es));
 -
--                cur = build_attn(inp->get_attn(), layer.wo, nullptr, nullptr, Q, K, V, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_hd)), il);
+-                cur = build_attn(inp->get_attn(), layer.wo, nullptr, Q, K, V, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_hd)), il);
 -            } else {
 -                cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
 -            }
@@ -152,8 +152,8 @@ index 0a57a6ab0..137cee74d 100644
 -
 -            cur = hc_read(x, layer.hc_ffn_mix, layer.hc_ffn_read, layer.ffn_norm, p, &mixed, il);
 -            {
--                ggml_tensor * latent = ggml_mul_mat(ctx0, layer.ffn_latent_down, cur);
--                ggml_tensor * logits = ggml_mul_mat(ctx0, layer.ffn_gate_inp, ggml_concat(ctx0, latent, feats, 0));
+-                ggml_tensor * latent = build_lora_mm(layer.ffn_latent_down, cur);
+-                ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, ggml_concat(ctx0, latent, feats, 0));
 -                logits = ggml_add(ctx0, logits, layer.ffn_gate_inp_b);
 -
 -                // the balance bias picks the experts; the weights come from the unbiased logits
@@ -163,11 +163,11 @@ index 0a57a6ab0..137cee74d 100644
 -                        n_exp, n_used, LLM_FFN_SILU, false, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT, il_p,
 -                        logits, layer.ffn_gate_up_exps, selected);
 -                ggml_tensor * shexp = build_ffn(latent,
--                        layer.ffn_up_shexp,   NULL, NULL,
--                        layer.ffn_gate_shexp, NULL, NULL,
--                        layer.ffn_down_shexp, NULL, NULL,
+-                        layer.ffn_up_shexp,   NULL,
+-                        layer.ffn_gate_shexp, NULL,
+-                        layer.ffn_down_shexp, NULL,
 -                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il_p);
--                cur = ggml_mul_mat(ctx0, layer.ffn_latent_up, ggml_add(ctx0, moe_out, shexp));
+-                cur = build_lora_mm(layer.ffn_latent_up, ggml_add(ctx0, moe_out, shexp));
 -                cb(cur, "ffn_out", il);
 -
 -                // routing summary: the chosen experts' identity vectors blended by their weights
@@ -200,10 +200,10 @@ index 0a57a6ab0..137cee74d 100644
          // end of the pass: one more memory read, the depth head, and an entry recording where the pass left the token
          ggml_tensor * retrieved = mem_read(model, &x);
 diff --git a/src/models/models.h b/src/models/models.h
-index 25c1e40f4..de72e8985 100644
+index 0c5d7a67611ef21daeeb7c4a64b6cc4cb46085c6..04acdd08c1741d97408299db1b41a3c0f5bed52c 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -1932,6 +1932,9 @@ struct llama_model_metis16 : public llama_model_base {
+@@ -2085,6 +2085,9 @@ struct llama_model_metis16 : public llama_model_base {
  
      struct graph : public llm_build_mamba_base {
          graph(const llm_graph_params & params);
@@ -213,6 +213,3 @@ index 25c1e40f4..de72e8985 100644
  
          // memory bank of the current forward: keys [n_mem, n_entry, n_tokens], values [n_entry, n_mem, n_tokens]
          ggml_tensor * bank_k  = nullptr;
--- 
-2.56.1
-

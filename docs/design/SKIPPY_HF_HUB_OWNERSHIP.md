@@ -82,3 +82,13 @@ independent relative-location predicate retained under test configuration.
 
 The imported suite and consumer checks are migration evidence, not a substitute
 for clean-install acquisition, cache reuse/removal, and standalone serving.
+
+## Upstream refresh
+
+The vendored client is refreshed from the synced Mesh-LLM fork at
+[`d6411b8`](https://github.com/Mesh-LLM/hf-hub/commit/d6411b8c05284f617b96d00af91eef39a996cc8d).
+Skippy retains local environment defaults, including `HF_ENDPOINT` and
+`HF_HUB_USER_AGENT_ORIGIN`, and HTTP/Xet transfer resumption from the original
+import. Callers can override the default User-Agent with
+`HFClientBuilder::user_agent`. The crate stays in the Skippy workspace, and
+Mesh consumes it through the matching Skippy release.

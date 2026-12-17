@@ -11,11 +11,11 @@
 //! calls [`drain_runtime_events`] on its own schedule and pays for all of
 //! that there.
 //!
-//! It used to call an installed `Box<dyn FnMut>` sink inline, under a
-//! mutex, and that sink went on to take an identity-registry lock,
-//! allocate several owned strings, reserve a slot, and submit -- all on the
-//! native worker's thread, with the sink mutex held for the whole of it.
-//! Two callbacks from different native threads serialized on that mutex
+//! The callback must not do more than that: an inline sink call under a
+//! mutex that goes on to take an identity-registry lock, allocate owned
+//! strings, reserve a slot, and submit runs all of it on the native
+//! worker's thread with the sink mutex held for the whole of it, and two
+//! callbacks from different native threads serialize on that mutex
 //! against each other and against every install or clear.
 //!
 //! ## Loss is bounded and counted
@@ -146,62 +146,6 @@ pub unsafe fn deliver_runtime_event_for_test(event: *const RawRuntimeEvent) {
 type SetReporterFn = unsafe extern "C" fn(*const RawReporter) -> skippy_ffi::Status;
 type ClearReporterFn = unsafe extern "C" fn();
 
-fn set_reporter_fn() -> Option<SetReporterFn> {
-    #[cfg(feature = "dynamic-native-runtime")]
-    {
-        skippy_ffi::skippy_set_runtime_event_reporter_fn()
-    }
-    #[cfg(not(feature = "dynamic-native-runtime"))]
-    {
-        static CACHE: OnceLock<Option<SetReporterFn>> = OnceLock::new();
-        *CACHE.get_or_init(|| {
-            #[cfg(unix)]
-            {
-                let symbol = unsafe {
-                    libc::dlsym(
-                        libc::RTLD_DEFAULT,
-                        c"skippy_set_runtime_event_reporter".as_ptr(),
-                    )
-                };
-                (!symbol.is_null())
-                    .then(|| unsafe { std::mem::transmute::<*mut c_void, SetReporterFn>(symbol) })
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        })
-    }
-}
-
-fn clear_reporter_fn() -> Option<ClearReporterFn> {
-    #[cfg(feature = "dynamic-native-runtime")]
-    {
-        skippy_ffi::skippy_clear_runtime_event_reporter_fn()
-    }
-    #[cfg(not(feature = "dynamic-native-runtime"))]
-    {
-        static CACHE: OnceLock<Option<ClearReporterFn>> = OnceLock::new();
-        *CACHE.get_or_init(|| {
-            #[cfg(unix)]
-            {
-                let symbol = unsafe {
-                    libc::dlsym(
-                        libc::RTLD_DEFAULT,
-                        c"skippy_clear_runtime_event_reporter".as_ptr(),
-                    )
-                };
-                (!symbol.is_null())
-                    .then(|| unsafe { std::mem::transmute::<*mut c_void, ClearReporterFn>(symbol) })
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        })
-    }
-}
-
 /// Installs the runtime-scoped (process-global) event reporter, gated on the
 /// probed `runtime_event_reporter` family. Returns `false` without touching
 /// native state when the family is unavailable or a symbol failed to
@@ -214,7 +158,7 @@ fn install_runtime_event_reporter_for(capabilities: &CapabilityReport) -> bool {
     if !capabilities.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER) {
         return false;
     }
-    let Some(set_fn) = set_reporter_fn() else {
+    let Some(set_fn) = skippy_ffi::skippy_set_runtime_event_reporter_fn() else {
         return false;
     };
 
@@ -264,7 +208,7 @@ pub fn clear_runtime_event_reporter() {
     // Dynamic symbol lookup requires a loaded runtime; the guard keeps this
     // public cleanup function a safe no-op before dynamic startup.
     let clear_fn = if skippy_ffi::native_runtime_loaded() {
-        clear_reporter_fn()
+        skippy_ffi::skippy_clear_runtime_event_reporter_fn()
     } else {
         None
     };
@@ -555,9 +499,9 @@ mod tests {
     /// still served: the trampoline takes no lock the clear path holds, so
     /// it can neither deadlock nor lose the record.
     ///
-    /// This used to be the delicate case -- the sink had to be kept alive
-    /// across a native call that was itself waiting for callbacks to
-    /// return. There is no sink to keep alive now.
+    /// With a sink this is the delicate case -- the sink must be kept alive
+    /// across a native call that is itself waiting for callbacks to
+    /// return. The ring has no such lifetime to manage.
     #[test]
     fn a_callback_during_native_clear_is_still_recorded() {
         let _test_guard = test_guard();

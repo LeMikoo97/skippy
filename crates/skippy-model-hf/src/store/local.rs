@@ -74,7 +74,7 @@ pub fn remember_model_ref_path(model_ref: &str, path: &Path) {
 /// loaded under it, even when an earlier registration pointed elsewhere. The
 /// ref is marked served, so later scanner registrations via
 /// [`remember_model_ref_path`] cannot re-point it at a preferred candidate
-/// that happens to share the ref (PR #2651 review).
+/// that happens to share the ref.
 pub fn replace_model_ref_path(model_ref: &str, path: &Path) {
     if let Ok(mut paths) = model_ref_paths().lock() {
         paths.insert(model_ref.to_string(), path.to_path_buf());

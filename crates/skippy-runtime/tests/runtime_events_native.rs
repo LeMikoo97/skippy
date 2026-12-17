@@ -11,8 +11,7 @@
 //! by those markers, only after every step passed; a failing step writes
 //! `failed: <panic>` followed by what the earlier steps established, and the
 //! test still fails. A marker file that starts with `executed` therefore
-//! reflects a genuine, complete run (review defect D10 -- see
-//! `.omo/plans/event-system-fixes.md` task 11).
+//! reflects a genuine, complete run.
 //!
 //! The three prerequisites checked once the gate is set to `1` (the
 //! `dynamic-native-runtime` feature, the native runtime bundle directory,

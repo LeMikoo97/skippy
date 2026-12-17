@@ -1,0 +1,392 @@
+From 1fa29cd91d6463fcd650e85d6abd644af0d424cb Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Tue, 1 Dec 2026 16:32:23 +1100
+Subject: [PATCH] ggml-metal: ssm_conv_update, storing its next states in the
+ cache
+
+ssm_conv_update runs one thread per row and sequence, rows 256 to a
+threadgroup, with the conv window in registers. It writes the conv
+output for each new token and then the window's last d_conv - 1
+columns as the sequence's next state.
+
+The fusion table pairs the op with the cpy that stores those next
+states in the cache, and the kernel then writes them straight into the
+cache rows. As on CUDA, the states it reads may be those same rows but
+no other part of the cache.
+
+test-backend-ops' ssm_conv_update cases cover the op alone and with
+that cpy.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 26 ++++++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-device.m   |  4 ++
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 69 ++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     | 13 ++++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 76 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |  1 +
+ ggml/src/ggml-metal/kernels/ssm.metal     | 51 +++++++++++++++
+ 9 files changed, 242 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 20b6261eda00ad9a9635651673276c2bd9045417..73d505e9a74d8909235783d39863508839bd0fee 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -668,6 +668,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_update(ggml_metal_library_t lib, const ggml_tensor * op) {
++    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
++
++    const int32_t nc   = op->src[2]->ne[0];
++    const bool    silu = ggml_get_op_params_i32(op, 0) != 0;
++
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_ssm_conv_update_%s", ggml_type_name(op->src[0]->type));
++    snprintf(name, 256, "%s_nc=%d_silu=%d", base, nc, silu ? 1 : 0);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++        ggml_metal_cv_set_bool (cv, silu, FC_SSM_CONV + 1);
++        ggml_metal_cv_set_int32(cv, nc,   FC_SSM_CONV + 2);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan(ggml_metal_library_t lib, const ggml_tensor * op, bool tail)  {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 2bbead4b54ccde59ed531fff960277ec98244deb..26394e6f89d850e034598a6dc0ffd5e2be3f1496 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -132,6 +132,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mas
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_update   (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_ssd_mma  (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv              (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index d7780975fc89f1158aec6d6851a3e25d927db0d4..0faebd74b435064108f16f5e050b760c3cb31617 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2133,6 +2133,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+             return has_simdgroup_reduction;
+         case GGML_OP_SSM_CONV:
+             return has_simdgroup_reduction;
++        case GGML_OP_SSM_CONV_UPDATE:
++            // the kernel keeps a row's window of at most 16 in registers
++            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
++                   op->src[2]->type == GGML_TYPE_F32 && op->src[2]->ne[0] >= 2 && op->src[2]->ne[0] <= 16;
+         case GGML_OP_RWKV_WKV6:
+         case GGML_OP_RWKV_WKV7:
+             return true;
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index f5e18f25dc18888bf5922ea6caea64c56a83171e..ee803a8f3c6889c6b8135af08b818a0a80e7b838 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -292,6 +292,71 @@ static bool ggml_metal_fusion_check_gdn_cache(
+     return true;
+ }
+ 
++// SSM_CONV_UPDATE + CPY: the trailing cpy stores the next conv states in the recurrent cache, so the kernel
++// writes them there and the cpy is elided. a thread writes only the state it read, so the cache rows may be
++// the rows the states were read from, but no others.
++static bool ggml_metal_fusion_check_ssm_conv_update_cache(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(gf);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    const ggml_tensor * conv = nodes[0];
++    const ggml_tensor * cpy  = nodes[1];
++
++    // the kernel skips the result's tail, so the result must not be a graph output
++    if ((conv->flags & GGML_TENSOR_FLAG_OUTPUT) || cpy->op != GGML_OP_CPY || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++
++    const ggml_tensor * s = conv->src[0];
++
++    const int64_t nc       = conv->src[2]->ne[0];
++    const int64_t nr       = conv->src[2]->ne[1];
++    const int64_t n_t      = conv->src[1]->ne[1];
++    const int64_t n_s      = conv->src[1]->ne[2];
++    const int64_t n_embd_r = (nc - 1)*nr;
++    const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, nr*n_t*n_s);
++
++    const ggml_tensor * src = cpy->src[0]; // view of the next states
++    const ggml_tensor * dst = cpy->src[1]; // cache rows
++
++    if (src->op != GGML_OP_VIEW || src->view_src != conv || src->view_offs != tail_off || !ggml_is_contiguous(src)) {
++        return false;
++    }
++
++    const int64_t expected_ne[GGML_MAX_DIMS] = { n_embd_r, n_s, 1, 1 };
++    if (dst->type != GGML_TYPE_F32 ||
++        !std::equal(expected_ne, expected_ne + GGML_MAX_DIMS, dst->ne) ||
++        dst->nb[0] != ggml_type_size(GGML_TYPE_F32)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        // the cache must be allocated so the kernel can write straight to its buffer
++        if (dst->data == nullptr || s->data == nullptr) {
++            return false;
++        }
++
++        const char * s_lo     = (const char *) s->data;
++        const char * s_hi     = s_lo + (n_s - 1)*s->nb[2] + ggml_row_size(GGML_TYPE_F32, n_embd_r);
++        const char * dst_lo   = (const char *) dst->data;
++        const char * dst_hi   = dst_lo + (n_s - 1)*dst->nb[1] + ggml_row_size(GGML_TYPE_F32, n_embd_r);
++        const bool   overlaps = s_lo < dst_hi && dst_lo < s_hi;
++        if (overlaps && (s_lo != dst_lo || s->nb[2] != dst->nb[1])) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ // MUL + SIN + SQR + MUL + ADD (snake activation)
+ static bool ggml_metal_fusion_check_snake(
+         const ggml_metal_fusion       * fusion,
+@@ -840,6 +905,8 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
+ 
+ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
+ 
++static const std::vector<ggml_op> ops_ssm_conv_update_cache = { GGML_OP_SSM_CONV_UPDATE, GGML_OP_CPY };
++
+ static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
+ 
+ static const std::vector<ggml_op> ops_moe_reduce_2 = {
+@@ -891,6 +958,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+ 
+     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
+ 
++    { GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE, ops_ssm_conv_update_cache, {}, true, ggml_metal_fusion_check_ssm_conv_update_cache },
++
+     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe,                     {1}, true, ggml_metal_fusion_check_topk_moe },
+     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_scale,               {1}, true, ggml_metal_fusion_check_topk_moe },
+     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm,                {1}, true, ggml_metal_fusion_check_topk_moe },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 5d994c249a984a63c6bb8958c8befb8fbd33e47e..e3c03ee028fcb7e9cda3b3b18581fb959a9f14a8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -39,6 +39,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_ADD_CHAIN,    // ADD x N (N in [2, 7])
+     GGML_METAL_FUSION_SNAKE,        // MUL + SIN + SQR + MUL + ADD
+     GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
++    GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE, // SSM_CONV_UPDATE + CPY (write the next conv states into the cache)
+     GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
+     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
+     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index a8de8f7f62cb29ae6b6b5895944b810e34ae2a94..bac41d524558656938d1b30d2b167039f5dd7e86 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -976,6 +976,19 @@ typedef struct {
+     uint64_t nb2;
+ } ggml_metal_kargs_ssm_conv;
+ 
++typedef struct {
++    int64_t  nr;
++    int64_t  n_t;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb10;
++    uint64_t nb11;
++    uint64_t nb12;
++    uint64_t nb21;
++    uint64_t nb_next;   // between sequences' next states
++    uint64_t offs_next; // of the first next state in the next-state buffer
++} ggml_metal_kargs_ssm_conv_update;
++
+ typedef struct {
+     int64_t  d_state;
+     int64_t  d_inner;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 1c9a257e4e3a6d23f6f3558ac2f92e23f9000e53..18df6e967c778688ff233b29f454db5d3b0a4038 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -409,6 +409,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_ssm_conv(ctx, idx);
+             } break;
++        case GGML_OP_SSM_CONV_UPDATE:
++            {
++                n_fuse = ggml_metal_op_ssm_conv_update(ctx, idx);
++            } break;
+         case GGML_OP_SSM_SCAN:
+             {
+                 n_fuse = ggml_metal_op_ssm_scan(ctx, idx);
+@@ -1936,6 +1940,78 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+     return n_fuse;
+ }
+ 
++int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * s = op->src[0];
++    const ggml_tensor * x = op->src[1];
++    const ggml_tensor * c = op->src[2];
++
++    const int64_t nc  = c->ne[0];
++    const int64_t nr  = c->ne[1];
++    const int64_t n_t = x->ne[1];
++    const int64_t n_s = x->ne[2];
++
++    // the next states follow the conv output in the result, unless the kernel writes them straight into the
++    // cache rows of the cpy it is fused with (see GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE)
++    ggml_metal_buffer_id bid_next  = ggml_metal_get_buffer_id(op);
++    uint64_t             nb_next   = ggml_row_size(GGML_TYPE_F32, (nc - 1)*nr);
++    uint64_t             offs_next = ggml_row_size(GGML_TYPE_F32, nr*n_t*n_s);
++    int                  n_fuse    = 1;
++
++    if (ctx->use_fusion()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE) {
++            const ggml_tensor * cache = ctx->node(idx + 1)->src[1];
++
++            bid_next  = ggml_metal_get_buffer_id(cache);
++            nb_next   = cache->nb[1];
++            offs_next = 0;
++            n_fuse    = 2;
++
++            ctx->count_fusions(fusion);
++
++            if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++                GGML_LOG_DEBUG("%s: fuse: SSM_CONV_UPDATE + CPY\n", __func__);
++            }
++        }
++    }
++
++    ggml_metal_kargs_ssm_conv_update args = {
++        /*.nr        =*/ nr,
++        /*.n_t       =*/ n_t,
++        /*.nb01      =*/ s->nb[1],
++        /*.nb02      =*/ s->nb[2],
++        /*.nb10      =*/ x->nb[0],
++        /*.nb11      =*/ x->nb[1],
++        /*.nb12      =*/ x->nb[2],
++        /*.nb21      =*/ c->nb[1],
++        /*.nb_next   =*/ nb_next,
++        /*.offs_next =*/ offs_next,
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_update(lib, op);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s),  1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),  2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c),  3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 4);
++    ggml_metal_encoder_set_buffer  (enc, bid_next,                     5);
++
++    const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), (int) std::min<int64_t>(256, nr));
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, (nr + nth - 1)/nth, n_s, 1, nth, 1, 1);
++
++    return n_fuse;
++}
++
+ int ggml_metal_op_ssm_scan(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index a775e88ecab95b837695f01b66e9e3f3e0da7a00..d8404522052d7775cf09b981b358d6b0d9490ac7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -72,6 +72,7 @@ int ggml_metal_op_top_k_mask        (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_dsv4_hc           (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_soft_max          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ssm_conv          (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_ssm_conv_update   (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ssm_scan          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rwkv              (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_gated_delta_net   (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index ab277e77e7f821fa98d097a9def1128d9274cffc..09572a915523145ffa9165988cc4f61c140a85b6 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -74,6 +74,57 @@ kernel void kernel_ssm_conv_f32_f32_4(
+     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+ }
+ 
++// ref: ggml_compute_forward_ssm_conv_update. A thread reads its state before it writes the next one, so `next` may
++// hold the rows `src0` reads
++kernel void kernel_ssm_conv_update_f32(
++        constant ggml_metal_kargs_ssm_conv_update & args,
++        device const char * src0,
++        device const char * src1,
++        device const char * src2,
++        device      float * dst,
++        device       char * next,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int64_t ir = (int64_t) tgpig.x*ntg.x + tpitg.x;
++    const int64_t is = tgpig.y;
++
++    if (ir >= args.nr) {
++        return;
++    }
++
++    const int nc = FC_ssm_conv_nc;
++
++    device const float * c = (device const float *) (src2 + ir*args.nb21);
++    device const float * s = (device const float *) (src0 + ir*args.nb01 + is*args.nb02);
++    device const char  * x = src1 + ir*args.nb10 + is*args.nb12;
++    device       float * y = dst + ir + args.nr*args.n_t*is;
++    device       float * n = (device float *) (next + args.offs_next + is*args.nb_next) + (nc - 1)*ir;
++
++    float window[16];
++    for (int j = 0; j < nc - 1; ++j) {
++        window[j] = s[j];
++    }
++
++    for (int64_t t = 0; t < args.n_t; ++t) {
++        window[nc - 1] = *((device const float *) (x + t*args.nb11));
++
++        float sumf = 0.0f;
++        for (int j = 0; j < nc; ++j) {
++            sumf += window[j]*c[j];
++        }
++        y[args.nr*t] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
++
++        for (int j = 0; j < nc - 1; ++j) {
++            window[j] = window[j + 1];
++        }
++    }
++
++    for (int j = 0; j < nc - 1; ++j) {
++        n[j] = window[j];
++    }
++}
++
+ constant short FC_ssm_conv_bs   [[function_constant(FC_SSM_CONV + 0)]];
+ 
+ // Batched version: each threadgroup processes multiple tokens for better efficiency

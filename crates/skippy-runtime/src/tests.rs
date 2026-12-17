@@ -338,8 +338,8 @@ mod tests {
         let tokens = model.tokenize("in range", false)?;
         assert!(!model.detokenize(&tokens)?.is_empty());
 
-        // Out-of-range ids used to throw inside the vocab lookup, and the
-        // exception aborted the process when it crossed the C ABI.
+        // Out-of-range ids must return an error, not throw inside the vocab
+        // lookup: an exception aborts the process when it crosses the C ABI.
         for token in [-1, i32::MAX] {
             let error = model.detokenize_bytes(&[token]).unwrap_err();
             assert!(

@@ -72,9 +72,18 @@ impl DFlashDraft {
     }
 
     pub(super) fn blocks_fit(&self, blocks: &[NoiseBlock]) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.ane.is_some() {
+            return blocks.len() == 1
+                && self.owns_lane(blocks[0].seq_id)
+                && blocks[0].position >= 0;
+        }
+        let Some(ctx) = self.native_ctx else {
+            return false;
+        };
         let capacity = self
             .n_ubatch
-            .min(unsafe { (self.api.n_batch)(self.ctx) } as usize);
+            .min(unsafe { (self.api.n_batch)(ctx.as_ptr()) } as usize);
         plan_blocks(
             blocks,
             self.info.max_draft_tokens,
@@ -93,6 +102,21 @@ impl DFlashDraft {
             self.blocks_fit(blocks),
             "draft blocks exceed native capacity or repeat a sequence"
         );
+        #[cfg(target_os = "macos")]
+        if let Some(ane) = self.ane.as_mut() {
+            let block = &blocks[0];
+            let drafts = block.max_tokens.min(self.info.max_draft_tokens);
+            if drafts == 0 {
+                return Ok(vec![Vec::new()]);
+            }
+            ane.truncate(block.seq_id, block.position);
+            let output = ane.propose(block.seq_id, block.position, block.anchor, drafts);
+            ane.truncate(block.seq_id, block.position);
+            return output.map(|tokens| vec![tokens]);
+        }
+        let ctx = self
+            .native_ctx
+            .context("DFlash has no native draft context")?;
         let spans = plan_blocks(
             blocks,
             self.info.max_draft_tokens,
@@ -124,7 +148,7 @@ impl DFlashDraft {
         let outputs = if spans.iter().all(|span| span.rows == 0) {
             Ok(vec![Vec::new(); blocks.len()])
         } else {
-            let rc = unsafe { (self.api.decode)(self.ctx, self.batch.as_raw(self.mrope)) };
+            let rc = unsafe { (self.api.decode)(ctx.as_ptr(), self.batch.as_raw(self.mrope)) };
             if rc == 0 {
                 spans
                     .into_iter()
@@ -146,8 +170,11 @@ impl DFlashDraft {
         if drafts == 0 {
             return Ok(Vec::new());
         }
+        let ctx = self
+            .native_ctx
+            .context("DFlash has no native draft context")?;
         if self.info.variant == DFlashVariant::DFlash2 {
-            let lattice = unsafe { (self.api.get_embeddings_nextn)(self.ctx) };
+            let lattice = unsafe { (self.api.get_embeddings_nextn)(ctx.as_ptr()) };
             anyhow::ensure!(!lattice.is_null(), "DFlash2 selector produced no lattice");
             let lattice = unsafe {
                 std::slice::from_raw_parts(
@@ -171,7 +198,7 @@ impl DFlashDraft {
                 tokens.push(token);
                 continue;
             }
-            let logits = unsafe { (self.api.get_logits_ith)(self.ctx, row) };
+            let logits = unsafe { (self.api.get_logits_ith)(ctx.as_ptr(), row) };
             anyhow::ensure!(
                 !logits.is_null(),
                 "draft produced no logits for block row {row}"

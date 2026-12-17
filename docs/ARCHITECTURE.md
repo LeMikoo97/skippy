@@ -11,6 +11,7 @@ change Skippy's defaults or build graph.
 |---|---|---|
 | `skippy` CLI | `skippy-cli`, `skippy-commands` | Operators running model management, local OpenAI serving, or explicit stage workers. |
 | HTTP inference frontend | `skippy-inference-api` | OpenAI-compatible, Anthropic Messages, and SystemOne routes share one backend and lifecycle contract. |
+| Responses state | `skippy-inference-api::responses` | Owns OpenResponses turn preparation, `previous_response_id` continuation, compaction, stream events, and the WebSocket adapter. State is opt-in and lives only at the front door the client connected to; backends receive fully expanded turns. |
 | Production Rust embedding | `skippy-api::execution` | Hosts load an explicitly pinned dynamic runtime and own model or admitted stage handles. See [production embedding](PRODUCTION_EMBEDDING.md). |
 | Specialist Rust lifecycle | `skippy-api::serving`, `stage_load`, `stage_admission` | Hosts compose advanced serving policy and admitted stage controls at a pinned revision. |
 | Native runtime selection | `skippy-api::native_runtime` | The caller supplies bundle and cache locations. The API neither chooses a product home directory nor downloads implicitly. |
@@ -34,6 +35,14 @@ operator/client -> Skippy CLI or embedding host
 model reference -> artifact/HF adapter -> package format and admission
                 -> runtime load
 ```
+
+The Responses WebSocket adapter terminates the socket at
+`skippy-inference-api` and sends each prepared turn through the ordinary
+backend boundary. An embedding host that fronts other servers terminates the
+same protocol at its own ingress and keeps the conversation store there, so
+inference backends stay stateless. No host tunnels a persistent connection to a
+stage worker. `ResponsesSession` owns the shared preparation and bounded
+connection-local continuation behavior.
 
 The lifecycle API takes explicit runtime and model locations rather than reading
 another product's configuration. The CLI uses `SKIPPY_DATA_DIR` as its optional

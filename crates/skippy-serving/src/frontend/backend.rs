@@ -1,5 +1,7 @@
 mod completion_exchange;
 mod exchange_hooks;
+#[cfg(test)]
+mod http_exchange_tests;
 mod inference;
 mod phase_spans;
 mod prepared_exchange;
@@ -1296,7 +1298,10 @@ impl StageOpenAiBackend {
                     {
                         return;
                     }
-                    let _ = sender.send_terminal(Ok(GenerationStreamEvent::Done(finish_reason)));
+                    let _ = sender.send_terminal(Ok(GenerationStreamEvent::Done(
+                        finish_reason,
+                        output.receipt.take(),
+                    )));
                 }
                 Err(error) => {
                     backend.observe_generation_failed();

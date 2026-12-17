@@ -1,4 +1,4 @@
-From c6a3b3be7910102397a58cd6fde629877f546313 Mon Sep 17 00:00:00 2001
+From 0044d1c94f1bf536e856ea03249ab9e3450f6026 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Wed, 28 Oct 2026 14:17:38 +1100
 Subject: [PATCH] skippy: size recurrent rollback for speculative verify
@@ -23,7 +23,7 @@ backend-sampling output limit is restored.
  5 files changed, 19 insertions(+), 5 deletions(-)
 
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index bc4da9a07..b570682ef 100644
+index bc4da9a07b869c11b4ec8d6e04c447632d7423eb..b570682ef1a9559bd0d76429908bd06de34dc84b 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
 @@ -123,6 +123,10 @@ struct skippy_runtime_config {
@@ -38,10 +38,10 @@ index bc4da9a07..b570682ef 100644
  
  /** @brief Returns a C-safe runtime configuration with all derived-default controls set to auto. */
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 6b449b113..b5bf1c84f 100644
+index 52dfe91c75de4526f662d73b692346d23423fdf0..2657085306eae301b88dde6fa09f57c6e0cbf571 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2330,9 +2330,10 @@ int llama_context::decode(
+@@ -2339,9 +2339,10 @@ int llama_context::decode(
                  // are limited to one output row; a sampler on some other
                  // sequence of this context must not reject a multi-output
                  // batch (e.g. speculative verification) for this one.
@@ -56,7 +56,7 @@ index 6b449b113..b5bf1c84f 100644
                  }
              }
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 7305cc529..db5a69e38 100644
+index 7305cc5298062b5c70b2c38136a14afbfda8805e..db5a69e38f4f32163ce796436501cfed76db1065 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -733,7 +733,13 @@ enum skippy_status skippy_finish_model_open(
@@ -75,7 +75,7 @@ index 7305cc529..db5a69e38 100644
      }
      // Multi-lane activation exports rely on the shared KV pool's batch order.
 diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
-index 6a1352271..b688fce73 100644
+index 6a13522711cd8119231df0dad8aa64219ca8e6a7..b688fce731da6af004ad3d6444cd9d679a890324 100644
 --- a/src/skippy/sampling.cpp
 +++ b/src/skippy/sampling.cpp
 @@ -325,7 +325,9 @@ void skippy_clear_chat_sampling(skippy_session * session) {
@@ -90,7 +90,7 @@ index 6a1352271..b688fce73 100644
      session->sampling_config_valid = false;
      session->chat_sampling_metadata.clear();
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
-index 36c972d92..4741f55cb 100644
+index 36c972d921626cc32f1411d43ae2bf99630d80d4..4741f55cb5271c78b2947596ae987bed1c0b19f5 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
 @@ -390,6 +390,7 @@ enum skippy_status skippy_session_reset(
@@ -101,6 +101,3 @@ index 36c972d92..4741f55cb 100644
      }
      skippy_mtp_clear_session_state(session);
      session->sampling_backend_verifying = false;
--- 
-2.56.1
-

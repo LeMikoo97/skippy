@@ -1,4 +1,4 @@
-From eef055f2bcc87f5b24442c4dac307880fc211dd3 Mon Sep 17 00:00:00 2001
+From 43e00e94929da1ab48dae0740b7bf509f414f5c4 Mon Sep 17 00:00:00 2001
 From: Virgile-pct <pourchetvirgile@gmail.com>
 Date: Wed, 21 Oct 2026 23:42:33 +0200
 Subject: [PATCH] skippy: record per-token logprobs while sampling
@@ -31,7 +31,7 @@ to touch common.h it carries the queue's ABI version, 0.1.77.
  create mode 100644 src/skippy/logprobs.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index fb2e80806..37a15eea3 100644
+index fb2e80806d804b01e504ad99f0f6c3fd3bb20f4c..37a15eea339f3dc3297ea99be6eef0d8c3ff4141 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -25,6 +25,7 @@
@@ -43,7 +43,7 @@ index fb2e80806..37a15eea3 100644
  #include "skippy/system_one.h"
  #include "skippy/laya.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index cc08d3899..d014c10da 100644
+index cc08d38990445089e9fc86d30fbb2bb980ce8ef0..d014c10da1e5fe6fd0cbd957a4ee61bbe3c2b884 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -57,7 +57,7 @@ index cc08d3899..d014c10da 100644
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/logprobs.h b/include/skippy/logprobs.h
 new file mode 100644
-index 000000000..c7f4ab5cd
+index 0000000000000000000000000000000000000000..c7f4ab5cd19b2b92c6158a2910de4340c27a5819
 --- /dev/null
 +++ b/include/skippy/logprobs.h
 @@ -0,0 +1,60 @@
@@ -122,7 +122,7 @@ index 000000000..c7f4ab5cd
 +
 +#endif // SKIPPY_LOGPROBS_H
 diff --git a/include/skippy/sampling.h b/include/skippy/sampling.h
-index 1b42f32c0..c1a755c4c 100644
+index 1b42f32c0c68b206273cdb4d992bad2419b6e6be..c1a755c4cc795170d3a71ae89f91a05ecb9b3a40 100644
 --- a/include/skippy/sampling.h
 +++ b/include/skippy/sampling.h
 @@ -18,6 +18,8 @@ extern "C" {
@@ -144,7 +144,7 @@ index 1b42f32c0..c1a755c4c 100644
  
  #ifdef __cplusplus
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 041db49bc..48aaa4eab 100644
+index 8ad230e423fbd379b9315d6c318c9d92134018ad..2746e6bf87969a515b8f2bfb3994a3570073375c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -89,6 +89,7 @@ add_library(llama
@@ -157,7 +157,7 @@ index 041db49bc..48aaa4eab 100644
              skippy/stage_realization.cpp
 diff --git a/src/skippy/logprobs.cpp b/src/skippy/logprobs.cpp
 new file mode 100644
-index 000000000..43260dfc2
+index 0000000000000000000000000000000000000000..43260dfc2644db3e053333704f2a65835241d450
 --- /dev/null
 +++ b/src/skippy/logprobs.cpp
 @@ -0,0 +1,94 @@
@@ -256,10 +256,10 @@ index 000000000..43260dfc2
 +    return skippy_success(out_error);
 +}
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 317c96b46..bbd592fe8 100644
+index 653a911a4a7a58547f5b6cfffd80318ed82398e2..8d4e5f742ed5fbeda130d6382b571261eb1c808e 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
-@@ -168,6 +168,7 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
+@@ -211,6 +211,7 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
      session->n_past = static_cast<int32_t>(count);
      session->token_history = std::move(history);
      session->signal_history.clear();
@@ -268,10 +268,10 @@ index 317c96b46..bbd592fe8 100644
      skippy_clear_verify_windows(session);
      return skippy_success(error);
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index 3a2e3147e..e610e8205 100644
+index 69fe501db612cb181f0498836bf3361818062263..c6af6306079e2ec3deb685b181ac82ce4549c626 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
-@@ -153,6 +153,8 @@ struct skippy_session {
+@@ -190,6 +190,8 @@ struct skippy_session {
      int32_t borrowed_prefix_tokens = 0;
      std::vector<llama_token> token_history;
      std::vector<skippy_token_signal> signal_history;
@@ -281,7 +281,7 @@ index 3a2e3147e..e610e8205 100644
      std::vector<int32_t> prefill_n_seq_ids;
      std::vector<llama_seq_id> prefill_seq_ids;
 diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
-index d9f980c39..256eb2182 100644
+index d9f980c394c805284bc274f28ad940f723f6a255..256eb21822e36c4b9adcc71578b853b057d25e2c 100644
 --- a/src/skippy/sampling.cpp
 +++ b/src/skippy/sampling.cpp
 @@ -430,6 +430,9 @@ static bool skippy_sampling_chain_is_reusable_for(
@@ -333,7 +333,7 @@ index d9f980c39..256eb2182 100644
          skippy_session * session,
          const skippy_sampling_config * sampling) {
 diff --git a/src/skippy/sampling_internal.h b/src/skippy/sampling_internal.h
-index 38621b6e9..9847f95f0 100644
+index 38621b6e923e0b588baa08ee486d9b86f0114d0d..9847f95f0aa6ee724ae0f1c0843d94580b36b811 100644
 --- a/src/skippy/sampling_internal.h
 +++ b/src/skippy/sampling_internal.h
 @@ -18,6 +18,13 @@ struct skippy_session;
@@ -351,7 +351,7 @@ index 38621b6e9..9847f95f0 100644
          skippy_session * session,
          const llama_token * token_ids,
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
-index d5ac795e9..a08cd599f 100644
+index d5ac795e95f2bd41947b282f02aa53583ac39d9a..a08cd599f3f1bf507c2abf3336ddbeea8d987d8a 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
 @@ -381,6 +381,7 @@ enum skippy_status skippy_session_reset(
@@ -363,7 +363,7 @@ index d5ac795e9..a08cd599f 100644
      // makes the next sampled decode reattach the chain and mark the scheduler
      // for reserve, which rebuilds compute buffers at every request boundary.
 diff --git a/src/skippy/workloads.cpp b/src/skippy/workloads.cpp
-index d3de66cbe..3ca967bf3 100644
+index d3de66cbe98390974482208af891fa3567967f51..3ca967bf3c519b089f765619ad0e33a816c1ea5f 100644
 --- a/src/skippy/workloads.cpp
 +++ b/src/skippy/workloads.cpp
 @@ -91,6 +91,7 @@ void skippy_prepare_non_chat_workload(skippy_session * session) {
@@ -374,6 +374,3 @@ index d3de66cbe..3ca967bf3 100644
  }
  
  namespace {
--- 
-2.56.1
-

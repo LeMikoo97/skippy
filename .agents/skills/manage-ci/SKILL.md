@@ -33,36 +33,45 @@ contract; no downstream product's workflow topology applies here.
   Independent declarative PR filters select hosted offline automation, source
   checks, and Linux ARM64 CUDA 13 plus macOS ARM64 Metal package/device smoke.
   Qualification scripts and reporting do not select PR package builds. Reporting
-  and offline check recipes belong in `ci/automation.just`; root `Justfile` edits
-  remain conservative build inputs. Main pushes retain conservative source
+  and offline check recipes belong in `ci/automation.just`; qualification controller
+  and execution recipes belong in `ci/inference.just` and select the Spark ladder
+  without package rebuilds. Include that file in qualification native cache identities.
+  Root `Justfile` edits remain conservative build inputs. Test-support directories
+  and named display modules avoid PR hardware; mixed production changes retain it.
+  Keep shared Windows/build inputs conservative until platform validation replaces
+  the coverage being removed. Main pushes retain conservative source
   checks. Inference, packaging and native main changes select both device
   smokes; native changes additionally select Graph Contracts. Compare main
   changes since a verified successful ancestor main-push CI run so coalesced
   and failed pushes cannot hide untested inputs. If previous coverage cannot
   be verified, require both device smokes and Graph Contracts. The protected
-  inference workflow uses its separate qualification paths in its native
-  trigger for the seven Spark configurations. Matching PRs automatically run
+  inference workflow starts without a native PR path filter and applies the
+  protected YAML inference route to a complete, paginated PR diff before admission.
+  Missing file coverage, API failures and changed PR identities fail closed.
+  Only an explicit successful unrelated route can avoid the seven Spark configurations. Matching PRs automatically run
   qualification on each head without a label. Skipped admission or matrix jobs
   cannot satisfy qualification or `PR checks`; nightly and releases stay automatic. Main pushes
-  do not start the Spark ladder. `PR checks` reads protected trigger paths to determine
-  which runs it expects. Hosted offline
+  do not start the Spark ladder. `PR checks` reads protected trigger paths and the same complete-diff inference
+  route to determine which runs it expects. Hosted offline
   automation gates Quality canary and package jobs; Quality canary gates package
   jobs whenever source checks apply. Full CI
-  runs Graph Contracts in parallel with fifteen build, package and smoke jobs.
+  runs Graph Contracts in parallel with sixteen package jobs.
   Each CPU job supplies a shared platform CLI to its backend jobs. Routine CI
   uses two device jobs and checks the three remaining CUDA archives on hosted
   compiler-image runners.
   Tagged releases add device smoke on those exact archives, including x64 CUDA 13.
-  Windows x64 CPU retains archive verification. Full CI additionally requires
+  Windows ARM64 CPU is package-only in full CI and releases. Windows x64 CPU
+  retains archive verification. Full CI additionally requires
   two native Windows VM smoke jobs: CUDA 12 and 13 share one guest; ROCm has one.
   Nightly, release and llama-upgrade callers reuse them. GPU manifest rows
-  require source/archive-bound inference receipts; short PR CI skips these jobs. Linux x64 ROCm builds and smokes on the native JY ROCm pool using
+  require source/archive-bound inference receipts. Short PR CI skips these jobs.
+  Linux x64 ROCm builds and smokes on the native JY ROCm pool using
   the digest-pinned compiler container and the CPU job's verified CLI. Its
   inference evidence is embedded in the tested product; no separate smoke
   job or duplicate CLI build is needed. Restore candidate source before HIP
   preflight, retain BLAS device kernels, normalize cached numeric owners, and
   restore native workspace ownership after cache post hooks. The short plan
-  validates the whole manifest and excludes those seven `full_only` jobs
+  validates the whole manifest and excludes the eight `full_only` packages
   independently of their smoke evidence policy. Vulkan Linux x64 and Windows x64 packages use pinned Vulkan SDK tooling.
   Full CI tests the exact Linux Vulkan archive on both existing x64 NVIDIA CUDA 13
   and AMD ROCm pools; both source- and archive-bound vendor receipts are required
@@ -95,7 +104,24 @@ contract; no downstream product's workflow topology applies here.
   It cannot move an existing tag or publish an incomplete
   artifact matrix. Canary runs leave main, tags, and publication untouched.
 - `.github/workflows/llama-upgrade.yml` keeps control on protected main, prepares
-  an immutable candidate and runs existing full CI. Graph contracts and
+  an immutable candidate and runs existing full CI. It runs nightly at 20:17
+  Australia/Sydney (including daylight saving) and on manual dispatch. Resolve
+  the latest published release first; an unchanged immutable pin stops in the
+  read-only hosted resolver before PR queries, publisher authentication or native
+  work. If one same-repository automation upgrade PR is open, snapshot its
+  branch, head and pin and admit its collaborator or configured publisher App
+  author. Carry its allowlisted repairs onto current protected main with a
+  three-way merge, select the latest upstream pin and return conflicts to the
+  bounded repair session. Preserve the previous commits in the unverified
+  preparation recovery bundle. Freeze a direct-child candidate and run fresh
+  full CI even when the open PR already selects that upstream release. Publish
+  the exact successful candidate to the same branch using an explicit lease on
+  the observed old head, and refresh that PR's title and description. A changed
+  or closed PR requires fresh resolution; never overwrite concurrent repairs.
+  Multiple open upgrade PRs fail for reconciliation. If the previous PR was
+  merged or closed, a newer upstream release creates a new PR.
+  Only explicit manual `force_check=true` validates an unchanged pin and
+  never publishes it. Graph contracts and
   small synthetic execution tests remain the architectural regression gate.
   There is no additional live-model CPU, CUDA or Spark upgrade battery.
   Registered synthetic cases must match their metadata and test modes. Uncovered
@@ -128,6 +154,14 @@ contract; no downstream product's workflow topology applies here.
   committed native changes against upstream. Upload unverified recovery on
   failure/cancellation before verbose logs; never admit it as CI evidence.
   A repaired candidate receives fresh full CI.
+  Re-export the applied core/model queue against the selected upstream before
+  generating compiler-owned shards. Before freezing, replay the complete queue
+  in a fresh repository fetched from upstream's reachable history only, without
+  local clone objects or alternates, and require the identical prepared native
+  SHA. Retain cold-replay evidence and failures with preparation diagnostics.
+  Patch application failures in `Run just llama-prepare` are candidate failures
+  and return to bounded source repair; recognized network/disk/runner failures
+  still stop source repair.
   Every local verification pass must run the existing CPU `just lint`,
   `just test` and `just llama-check` gates against the same prepared native
   tree before freezing a candidate. Source failures return to the same Goose
@@ -166,7 +200,7 @@ contract; no downstream product's workflow topology applies here.
   require publication credentials. The publisher can publish only the exact
   candidate selected by successful full CI. The four established inference
   models retain their separate PR/manual/nightly/release workflow.
-- `ci/targets.json` owns four host definitions and fifteen runtime definitions.
+- `ci/targets.json` owns five host definitions and sixteen runtime definitions.
   `ci/windows-gpu-smoke.md` documents the public Windows VM recipe, host profiles
   and native restoration contract. Missing AMD unload/task receipts or failed
   native restoration retain quarantine. Keep the temporary rehearsal workflow
@@ -201,6 +235,10 @@ contract; no downstream product's workflow topology applies here.
   JY jobs on persistent dedicated lab hardware, including DGX Sparks. Admission
   must verify the source repository and contributor's collaborator status using
   GitHub; a branch name or same-repository check alone is not a trust decision.
+  The configured upgrade publisher App is also admitted on same-repository
+  upgrade branches targeting main by its immutable bot account ID. Protected
+  publisher preflight binds that configured ID to the authenticated App; native
+  jobs receive no App credential. Other bots are not admitted by branch name.
   Dispatch and admission policy run from protected code, never from PR source.
   Fork PRs enter native execution only through `fork-native.yml`, after the
   expected fork `pull_request` CI run succeeds under the repository's required
@@ -233,6 +271,18 @@ contract; no downstream product's workflow topology applies here.
   Only release controller jobs may write the candidate refs. Release promotion
   and upgrade publication each use a scoped App credential. Do not expose
   publisher secrets to builds.
+- Each qualification leg records `outcome.json` as `passed`, `failed` (the
+  candidate's verdict) or `infrastructure` (the lab stopped it unjudged: JY
+  5xx/overload, sign-in, placement, blocked or unclaimed jobs, interruption).
+  Retry sign-in and idempotent POSTs (keyed launches resent unchanged, cancels),
+  honour `Retry-After`, and keep polling running jobs through outages. Only
+  `failed` reports a regression. `inference-retry.yml` re-runs runs whose every
+  non-passing leg is `infrastructure` (three attempts, 5/15 minute backoff,
+  skipped when superseded); the status stays `pending` meanwhile. Outages never
+  pass qualification.
+- Native execution waits (five minutes) for free unified memory and an idle
+  GPU before loading. A host that never becomes ready, or CUDA init running
+  out of memory before any model allocation, exits 75 and is `infrastructure`.
 - Native inference logs must stream into the Actions qualification step for every
   standalone/split attempt and be retained with its evidence, including failures.
   Treat candidate log text as data, never Actions commands. Report capture gaps

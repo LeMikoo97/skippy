@@ -206,6 +206,7 @@ mod tests {
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
             active_runtime_sessions: 0,
+            direct_sessions: Arc::default(),
             cache_wave_sessions: 0,
             direct_wave_full: false,
             telemetry: Some(telemetry),

@@ -1,0 +1,434 @@
+From ebb05246afa81d13b2d286324258cf3d284ccd5b Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Sat, 28 Nov 2026 02:34:42 +1100
+Subject: [PATCH] skippy: keep resident recurrent checkpoints in shared
+ recurrent cells
+
+A resident prefix save copied the lane's recurrent state, 50 MiB for
+qwen35-4b, into pinned host memory, and every restore copied it back. In
+a GB10 rate-run trace, 104 saves took a median 1.5 ms, and the 16 that
+grew the pinned pool took about 20 ms each, all under the runtime lock.
+
+Where the recurrent memory has resident cells, a save now shares the
+lane's cell with the cache sequence and a restore shares it with the
+restoring lane, so neither copies the state. The lane's next decode
+moves it to a free cell through the gather every decode runs anyway, and
+the checkpoint's cell is never written. Exporting a checkpoint in a cell
+writes that cell, so cold offload and handoff read the same bytes.
+
+Each checkpoint in a cell holds one of the n_rs_resident cells, which
+always leaves a lane a free cell to move to. With none free, or with a
+rollback pending on the lane, the state is copied to host memory as
+before. A cell counts toward the resident byte budget as the copy it
+replaces, so eviction is unchanged. A lane that shares a cell cannot
+roll back until a decode has moved it to a cell of its own.
+
+Integrated GPUs get four cells per lane by default, since their device
+memory is host memory; each costs a recurrent state and its snapshot
+rows. Other devices, Metal included, get none, as before.
+SKIPPY_RESIDENT_CELLS overrides the count.
+
+skippy_sampling_history_{qwen35,granitehybrid}_resident_cells run the
+resident ownership test with one cell: its checkpoint must be in the
+cell, and a second checkpoint a host copy.
+
+On main's recurrent replay (rs_replay) a cell holds one state and the
+pending inputs of its last ubatch, and a rollback only drops pending
+inputs, so no rollback is ever pending on a lane and a cell is always
+the lane's whole state. A save shares the cell with its inputs still
+pending and the restoring lane replays them on its first decode. A cell
+costs a state and its pending rows there, not snapshot rows. The
+resident ownership test now feeds the last two prefix tokens as a chunk
+of their own, so that it saves, restores and exports a checkpoint with
+inputs pending; its cold reference takes the same chunks, since the
+pages are compared byte for byte and a backend may round a chunk of 126
+then 2 differently from one of 128.
+
+On this queue the host copy does not use old patch 0049's pinned host
+pool, which the train leaves out. It comes from the fixed-size checkpoint
+pool of patches 0064-0066: a save takes a buffer of the size measured at
+load, a drop gives it back, and a checkpoint in a cell counts that same
+size against the resident budget. The checkpoint's recurrent part is a
+variant of nothing (no recurrent memory), a pool buffer or a cell.
+---
+ src/CMakeLists.txt                    |   8 ++
+ src/skippy/model_loading.cpp          |  22 ++++-
+ src/skippy/resident_prefix.cpp        | 111 +++++++++++++++++++-------
+ src/skippy/runtime_types.h            |  37 ++++++++-
+ src/skippy/tests/sampling_history.cpp |  23 +++++-
+ 5 files changed, 165 insertions(+), 36 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 53014189cef124cbf87148b8c1459fe2eb34fc43..96483642d6ada056699c8f859a047b657f2a5c40 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -508,6 +508,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     endif()
+     add_skippy_sampling_history_tests(qwen35 skippy-noalloc-qwen35-fixture recurrent)
+     add_skippy_sampling_history_tests(granitehybrid skippy-noalloc-granite-hybrid-fixture recurrent)
++    function(add_skippy_resident_cell_test family fixture)
++        add_test(NAME skippy_sampling_history_${family}_resident_cells
++            COMMAND skippy-sampling-history "${SKIPPY_MODEL_FIXTURE_DIR}/${family}-dense.gguf" resident recurrent)
++        set_tests_properties(skippy_sampling_history_${family}_resident_cells PROPERTIES
++            FIXTURES_REQUIRED ${fixture} ENVIRONMENT "SKIPPY_RESIDENT_CELLS=1")
++    endfunction()
++    add_skippy_resident_cell_test(qwen35 skippy-noalloc-qwen35-fixture)
++    add_skippy_resident_cell_test(granitehybrid skippy-noalloc-granite-hybrid-fixture)
+ 
+     function(add_skippy_sampling_history_state_tests family fixture state)
+         add_test(NAME skippy_sampling_history_${family}_state
+diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
+index 398d3edd19210e50a82229e76ccca2f397b66093..28fe55e76adbfc0fa33cfd9cb591bb44be563143 100644
+--- a/src/skippy/model_loading.cpp
++++ b/src/skippy/model_loading.cpp
+@@ -565,6 +565,11 @@ static bool skippy_resolve_tristate(int32_t tristate, bool derived_default) {
+     return derived_default;
+ }
+ 
++static bool skippy_on_integrated_devices(const llama_model & model) {
++    return !model.devices.empty() && std::all_of(model.devices.begin(), model.devices.end(),
++            [](const auto & device) { return ggml_backend_dev_type(device.dev) == GGML_BACKEND_DEVICE_TYPE_IGPU; });
++}
++
+ static bool skippy_context_capacity(
+         const skippy_runtime_config * config,
+                          uint32_t   lane_count,
+@@ -743,6 +748,7 @@ enum skippy_status skippy_finish_model_open(
+         params.cb_eval = skippy_glm_dsa_op_timing_cb;
+         params.cb_eval_user_data = stage_model;
+     }
++    uint32_t n_rs_resident = 0;
+     if (llm_arch_is_recurrent(model->arch) || llm_arch_is_hybrid(model->arch)) {
+         params.n_seq_max = std::max<uint32_t>(params.n_seq_max, std::max<uint32_t>(2, stage_model->lane_count * 2));
+         // Rollback snapshots for in-place speculative verify: a window of N
+@@ -752,6 +758,14 @@ enum skippy_status skippy_finish_model_open(
+         const uint32_t planned_rs_seq = config != nullptr ? config->recurrent_rollback_tokens : 2;
+         const uint32_t default_rs_seq = std::min<uint32_t>(planned_rs_seq, 64);
+         params.n_rs_seq = skippy_env_u32("SKIPPY_RS_SEQ", default_rs_seq, 0, 64);
++        // Recurrent cells for resident checkpoints, by default only where device
++        // memory is host memory: each costs a state and its rollback rows, which
++        // are snapshots, or with rs_replay the pending inputs. Four per lane held
++        // every checkpoint of the 4-lane rate runs.
++        // SKIPPY_RESIDENT_CELLS overrides it; 0 copies every checkpoint to the host.
++        const uint32_t default_cells = skippy_on_integrated_devices(*model) ? 4 * stage_model->lane_count : 0;
++        n_rs_resident = skippy_env_u32("SKIPPY_RESIDENT_CELLS", default_cells, 0, LLAMA_MAX_SEQ);
++        stage_model->resident_cells = skippy_resident_cells(n_rs_resident);
+         params.kv_unified = true;
+     }
+     const auto reject_configuration = [&](const char * message) {
+@@ -781,7 +795,8 @@ enum skippy_status skippy_finish_model_open(
+         return reject_configuration("an exporting stage with multiple lanes requires a unified KV cache");
+     }
+ 
+-    const skippy_graph_build_inputs graph_build_inputs = skippy_graph_build_inputs_from_config(config);
++    skippy_graph_build_inputs graph_build_inputs = skippy_graph_build_inputs_from_config(config);
++    graph_build_inputs.n_rs_resident = n_rs_resident;
+     skippy_trace::scope context_trace("llama.context_init");
+     context_trace.set_detail("target");
+     stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs);
+@@ -898,9 +913,12 @@ enum skippy_status skippy_finish_model_open(
+         // MTP consumes raw multirow outputs, without session backend samplers.
+         mtp_params.n_outputs_max_per_seq = 0;
+         mtp_params.embeddings = false;
++        // resident checkpoints hold the target context's state only
++        skippy_graph_build_inputs mtp_inputs = graph_build_inputs;
++        mtp_inputs.n_rs_resident = 0;
+         skippy_trace::scope mtp_trace("llama.context_init");
+         mtp_trace.set_detail("mtp");
+-        stage_model->mtp_ctx = llama_init_from_model_with_graph_inputs(model, mtp_params, graph_build_inputs);
++        stage_model->mtp_ctx = llama_init_from_model_with_graph_inputs(model, mtp_params, mtp_inputs);
+         mtp_trace.end();
+         if (stage_model->mtp_ctx != nullptr) {
+             skippy_apply_kv_memory_config(stage_model->mtp_ctx->get_memory(), config);
+diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
+index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318ed82398e2 100644
+--- a/src/skippy/resident_prefix.cpp
++++ b/src/skippy/resident_prefix.cpp
+@@ -21,6 +21,7 @@
+ #include <iterator>
+ #include <limits>
+ #include <stdexcept>
++#include <variant>
+ 
+ skippy_checkpoint_buffer::skippy_checkpoint_buffer(size_t size)
+ #if defined(__cpp_lib_smart_ptr_for_overwrite)
+@@ -186,11 +187,16 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
+     const auto & checkpoint = session->stage_model->resident_prefixes.at(cache_seq_id);
+     try {
+         if (auto * recurrent = skippy_memory_recurrent_adapter(memory)) {
+-            const auto & bytes = checkpoint.recurrent.value();
+-            checkpoint_reader reader(bytes.data(), bytes.size());
+-            recurrent->state_read(reader, session->seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+-            if (reader.n_bytes() != bytes.size()) {
+-                throw std::runtime_error("resident recurrent checkpoint has trailing data");
++            if (std::holds_alternative<skippy_resident_cell>(checkpoint.recurrent)) {
++                // the lane's first decode moves it to a cell of its own, gathering the state as every decode does
++                recurrent->seq_cp(cache_seq_id, session->seq_id, -1, -1);
++            } else {
++                const auto & bytes = std::get<skippy_checkpoint_buffer>(checkpoint.recurrent);
++                checkpoint_reader reader(bytes.data(), bytes.size());
++                recurrent->state_read(reader, session->seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++                if (reader.n_bytes() != bytes.size()) {
++                    throw std::runtime_error("resident recurrent checkpoint has trailing data");
++                }
+             }
+         }
+         if (auto * attention = attention_memory(memory)) {
+@@ -250,6 +256,53 @@ bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
+     return false;
+ }
+ 
++// A lane whose cell holds its state outright, with no rollback pending, shares
++// the cell with the cache sequence while a resident cell is free; otherwise the
++// state is copied to a pooled host buffer.
++void capture_recurrent(skippy_session * session, llama_memory_recurrent & recurrent, int32_t cache_seq_id,
++        skippy_resident_checkpoint & checkpoint) {
++    const auto lane = static_cast<size_t>(session->seq_id);
++    auto & model = *session->stage_model;
++    const bool whole_cell = lane < recurrent.tails.size() && recurrent.tails[lane] >= 0
++            && lane < recurrent.rs_idx.size() && recurrent.rs_idx[lane] == 0
++            && static_cast<size_t>(cache_seq_id) < recurrent.tails.size();
++    if (whole_cell && model.resident_cells.take()) {
++        checkpoint.recurrent = skippy_resident_cell{model.checkpoint_pool.buffer_size()};
++        recurrent.seq_cp(session->seq_id, cache_seq_id, -1, -1);
++        return;
++    }
++    auto & bytes = checkpoint.recurrent.emplace<skippy_checkpoint_buffer>(model.checkpoint_pool.take());
++    auto writer = llama_io_write_host_create(bytes.data(), bytes.size());
++    recurrent.state_write(*writer, session->seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++    if (writer->n_bytes() != bytes.size()) {
++        throw std::runtime_error("resident recurrent checkpoint is smaller than the size measured at load");
++    }
++    // Upstream's host writer defers tensor reads until destruction.
++    // Finish them while the destination and resident owner are stable,
++    // before publishing either the checkpoint or its attention alias.
++    writer.reset();
++}
++
++// The cache sequence leaves its cell, which stays the lane's until the lane moves on;
++// a host copy's buffer goes back to the pool.
++void release_recurrent(skippy_model & model, llama_memory_recurrent * recurrent, int32_t cache_seq_id,
++        skippy_resident_recurrent & held) {
++    if (auto * bytes = std::get_if<skippy_checkpoint_buffer>(&held)) {
++        model.checkpoint_pool.give_back(std::move(*bytes));
++    } else if (std::holds_alternative<skippy_resident_cell>(held)) {
++        if (recurrent) { recurrent->seq_rm(cache_seq_id, -1, -1); }
++        model.resident_cells.give();
++    }
++    held = std::monostate{};
++}
++
++// what exporting the checkpoint writes, and what it counts against the resident budget
++size_t recurrent_size(const skippy_resident_recurrent & recurrent) {
++    if (const auto * cell = std::get_if<skippy_resident_cell>(&recurrent)) { return cell->bytes; }
++    if (const auto * bytes = std::get_if<skippy_checkpoint_buffer>(&recurrent)) { return bytes->size(); }
++    return 0;
++}
++
+ } // namespace
+ 
+ extern "C" {
+@@ -281,30 +334,24 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
+         checkpoint.tokens.assign(session->token_history.begin(), session->token_history.begin() + token_count);
+         skippy_synchronize_context_if_pending(session->stage_model);
+         auto * memory = session->ctx->get_memory();
+-        if (auto * recurrent = skippy_memory_recurrent_adapter(memory)) {
+-            auto & bytes = checkpoint.recurrent.emplace(session->stage_model->checkpoint_pool.take());
+-            auto writer = llama_io_write_host_create(bytes.data(), bytes.size());
+-            recurrent->state_write(*writer, session->seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+-            if (writer->n_bytes() != bytes.size()) {
+-                throw std::runtime_error("resident recurrent checkpoint is smaller than the size measured at load");
+-            }
+-            // Upstream's host writer defers tensor reads until destruction.
+-            // Finish them while the destination and resident owner are stable,
+-            // before publishing either the checkpoint or its attention alias.
+-            writer.reset();
+-        }
++        auto * recurrent = skippy_memory_recurrent_adapter(memory);
+         // Allocate metadata first. On allocation failure during seq_cp, remove
+-        // every partially attached attention reference and unpublished map node.
++        // every partially attached attention reference, the recurrent cell and
++        // the unpublished map node.
+         auto [entry, inserted] = checkpoints.try_emplace(cache_seq_id);
+         GGML_ASSERT(inserted);
+         auto * attention = attention_memory(memory);
+         try {
++            if (recurrent) {
++                capture_recurrent(session, *recurrent, cache_seq_id, checkpoint);
++            }
+             if (attention) {
+                 attention->seq_cp(session->seq_id, cache_seq_id, 0, static_cast<llama_pos>(token_count));
+             }
+             entry->second = std::move(checkpoint);
+         } catch (...) {
+             if (attention) { attention->seq_rm(cache_seq_id, -1, -1); }
++            release_recurrent(*session->stage_model, recurrent, cache_seq_id, checkpoint.recurrent);
+             checkpoints.erase(entry);
+             throw;
+         }
+@@ -351,11 +398,9 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
+             }
+         }
+         auto & checkpoints = session->stage_model->resident_prefixes;
+-        const auto found = checkpoints.find(cache_seq_id);
+-        if (found != checkpoints.end()) {
+-            if (auto & bytes = found->second.recurrent) {
+-                session->stage_model->checkpoint_pool.give_back(std::move(*bytes));
+-            }
++        if (const auto found = checkpoints.find(cache_seq_id); found != checkpoints.end()) {
++            release_recurrent(*session->stage_model, skippy_memory_recurrent_adapter(session->ctx->get_memory()),
++                    cache_seq_id, found->second.recurrent);
+             checkpoints.erase(found);
+         }
+         return skippy_success(error);
+@@ -376,8 +421,7 @@ enum skippy_status skippy_session_resident_prefix_bytes(skippy_session * session
+         const auto & checkpoints = session->stage_model->resident_prefixes;
+         const auto found = checkpoints.find(cache_seq_id);
+         if (found != checkpoints.end()) {
+-            const auto & bytes = found->second.recurrent;
+-            *output = (bytes ? bytes->size() : 0) + found->second.tokens.capacity() * sizeof(llama_token);
++            *output = recurrent_size(found->second.recurrent) + found->second.tokens.capacity() * sizeof(llama_token);
+         }
+         return skippy_success(error);
+     } catch (const std::exception & exception) { return native_error(error, exception); }
+@@ -460,14 +504,21 @@ enum skippy_status skippy_session_export_resident_recurrent_state(skippy_session
+             skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident checkpoint is unavailable");
+             return SKIPPY_STATUS_INVALID_ARGUMENT;
+         }
+-        const auto & payload = found->second.recurrent;
+-        if (!payload) { return skippy_success(error); }
+-        *bytes = payload->size();
+-        if (!output || capacity < payload->size()) {
++        *bytes = recurrent_size(found->second.recurrent);
++        if (*bytes == 0) { return skippy_success(error); }
++        if (!output || capacity < *bytes) {
+             skippy_set_error(error, SKIPPY_STATUS_BUFFER_TOO_SMALL, "recurrent output buffer is too small");
+             return SKIPPY_STATUS_BUFFER_TOO_SMALL;
+         }
+-        std::memcpy(output, payload->data(), payload->size());
++        if (std::holds_alternative<skippy_resident_cell>(found->second.recurrent)) {
++            skippy_synchronize_context_if_pending(session->stage_model);
++            recurrent_buffer_writer writer(output, capacity);
++            skippy_memory_recurrent_adapter(session->ctx->get_memory())->state_write(writer, cache_seq_id,
++                    LLAMA_STATE_SEQ_FLAGS_NONE);
++            return skippy_success(error);
++        }
++        const auto & payload = std::get<skippy_checkpoint_buffer>(found->second.recurrent);
++        std::memcpy(output, payload.data(), payload.size());
+         return skippy_success(error);
+     } catch (const std::exception & exception) { return native_error(error, exception); }
+ }
+diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
+index e1b99074f9351856bcb0b1a201085dab94471e40..69fe501db612cb181f0498836bf3361818062263 100644
+--- a/src/skippy/runtime_types.h
++++ b/src/skippy/runtime_types.h
+@@ -13,6 +13,7 @@
+ #include <mutex>
+ #include <map>
+ #include <string>
++#include <variant>
+ #include <vector>
+ #include <optional>
+ 
+@@ -87,11 +88,42 @@ struct skippy_glm_dsa_op_timing {
+     skippy_glm_dsa_hot_tensor hot_tensors[SKIPPY_GLM_DSA_HOT_TENSOR_LIMIT] = {};
+ };
+ 
++// The recurrent cell the cache sequence shares with the lane that saved it,
++// owned by the recurrent memory; bytes is what exporting it writes.
++struct skippy_resident_cell {
++    size_t bytes = 0;
++};
++
++// monostate: the memory has no recurrent part.
++using skippy_resident_recurrent = std::variant<std::monostate, skippy_checkpoint_buffer, skippy_resident_cell>;
++
++// Recurrent cells beyond the lanes' own (n_rs_resident). A checkpoint in a cell
++// holds one, so a lane leaving a shared cell always finds a free one.
++class skippy_resident_cells {
++public:
++    skippy_resident_cells() = default;
++    explicit skippy_resident_cells(uint32_t capacity) : capacity(capacity) {}
++
++    bool take() {
++        if (held == capacity) { return false; }
++        ++held;
++        return true;
++    }
++    void give() noexcept {
++        GGML_ASSERT(held > 0);
++        --held;
++    }
++
++private:
++    uint32_t capacity = 0;
++    uint32_t held = 0;
++};
++
+ // Cache-owned checkpoints outlive execution lanes. Attention remains in the
+-// native shared cell pool; only the fixed-size recurrent component is copied.
++// native shared cell pool; the recurrent component is a copy or a cell.
+ struct skippy_resident_checkpoint {
+     std::vector<llama_token> tokens;
+-    std::optional<skippy_checkpoint_buffer> recurrent;
++    skippy_resident_recurrent recurrent;
+ };
+ 
+ struct skippy_model {
+@@ -125,6 +157,7 @@ struct skippy_model {
+     std::map<int32_t, skippy_resident_checkpoint> resident_prefixes;
+     // Guarded by resident_prefix_mutex.
+     skippy_checkpoint_pool checkpoint_pool;
++    skippy_resident_cells resident_cells;
+     std::mutex chat_templates_mutex;
+     void * chat_templates = nullptr;
+     void (*chat_templates_free)(void *) = nullptr;
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index b600f90d743994503d4ebfbed1d423949a05d047..e38d8755b2eafa4d5da9dc3fa663a5a2a715995d 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -734,8 +734,14 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+     const std::vector<llama_token> suffix_a{2, 3, 4};
+     const std::vector<llama_token> suffix_b{5, 6, 7};
+     constexpr int32_t cache_id = 8;
++    // the last two tokens are a chunk of their own, so rs_replay takes the checkpoint with their inputs pending;
++    // the cold reference takes the same chunks, since a page is compared byte for byte
++    const auto prefill_prefix = [&](skippy_session * session) {
++        prefill(session, std::vector<llama_token>(prefix.begin(), prefix.end() - 2));
++        prefill(session, std::vector<llama_token>(prefix.end() - 2, prefix.end()));
++    };
+     auto * source = create(model);
+-    prefill(source, prefix);
++    prefill_prefix(source);
+     skippy_error * error = nullptr;
+     uint64_t before_cells = 0;
+     ok(skippy_session_memory_used_cells(source, &before_cells, &error), error);
+@@ -764,6 +770,19 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+         ok(skippy_session_resident_prefix_bytes(source, cache_id, &unchanged_bytes, &error), error);
+         CHECK(unchanged_bytes == checkpoint_bytes);
+     }
++    const char * cells = std::getenv("SKIPPY_RESIDENT_CELLS");
++    if (require_recurrent && cells && std::strcmp(cells, "1") == 0) {
++        CHECK(std::holds_alternative<skippy_resident_cell>(model->resident_prefixes.at(cache_id).recurrent));
++        // the one resident cell is held, so the next checkpoint is a host copy
++        auto * other = create(model);
++        prefill(other, std::vector<llama_token>(16, 3));
++        error = nullptr;
++        ok(skippy_session_save_prefix(other, cache_id + 1, 16, &error), error);
++        CHECK(std::holds_alternative<skippy_checkpoint_buffer>(model->resident_prefixes.at(cache_id + 1).recurrent));
++        error = nullptr;
++        ok(skippy_session_drop_sequence(other, cache_id + 1, &error), error);
++        release(other);
++    }
+     for (const auto token : suffix_a) { prefill(source, {token}); }
+     const auto expected_a = decode_logits(source, suffix_a.back());
+     const auto expected_page_a = export_page(source, source->n_past);
+@@ -774,7 +793,7 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+     decode_logits(recycled, 10);
+     release(recycled);
+     auto * cold_b = create(model);
+-    prefill(cold_b, prefix);
++    prefill_prefix(cold_b);
+     for (const auto token : suffix_b) { prefill(cold_b, {token}); }
+     const auto expected_b = decode_logits(cold_b, suffix_b.back());
+     const auto expected_page_b = export_page(cold_b, cold_b->n_past);

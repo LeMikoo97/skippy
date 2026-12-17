@@ -200,9 +200,8 @@ fn create_indexed_lane_resource_reuses_freed_indices_before_growing() {
     free_lane_indices.push(a_idx);
 
     // The next allocation MUST reuse the freed index instead of
-    // bailing. This is the wedge regression: previously
-    // next_lane_index stayed at lane_count and every allocation
-    // failed forever.
+    // bailing. This is the wedge regression: a next_lane_index stuck
+    // at lane_count makes every allocation fail forever.
     let (reused_idx, _) = create_indexed_lane_resource(
         &mut next_lane_index,
         &mut free_lane_indices,

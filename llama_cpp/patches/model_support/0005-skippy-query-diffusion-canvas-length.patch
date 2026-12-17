@@ -1,4 +1,4 @@
-From 7d26a6d7945bd7fb965c9171d28e62e529dcc2a1 Mon Sep 17 00:00:00 2001
+From 05e9d4cdc8386fe9a196f83599ecb5ca4d548174 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Sun, 20 Sep 2026 11:38:59 +1000
 Subject: [PATCH] skippy: query diffusion canvas length
@@ -14,7 +14,7 @@ Signed-off-by: Michael Neale <14976+michaelneale@users.noreply.github.com>
  2 files changed, 32 insertions(+)
 
 diff --git a/include/skippy/system_one.h b/include/skippy/system_one.h
-index 4faf057ba..6046c77ec 100644
+index 4faf057ba9d302358e7924642ffbe5e715625141..6046c77ec841af67796159e9fe674fabfb5cf4a7 100644
 --- a/include/skippy/system_one.h
 +++ b/include/skippy/system_one.h
 @@ -27,6 +27,17 @@ struct skippy_system_one_slot {
@@ -36,7 +36,7 @@ index 4faf057ba..6046c77ec 100644
   * @brief Scores structured labels with one DiffusionGemma read.
   *
 diff --git a/src/skippy/system_one.cpp b/src/skippy/system_one.cpp
-index d0c51d87a..9cbe792ae 100644
+index d0c51d87ad62835a675e62f72d430161c0242000..9cbe792ae3cc73e6bb09b3f016199887d13d1f3b 100644
 --- a/src/skippy/system_one.cpp
 +++ b/src/skippy/system_one.cpp
 @@ -55,6 +55,27 @@ public:
@@ -67,6 +67,3 @@ index d0c51d87a..9cbe792ae 100644
  extern "C" enum skippy_status skippy_system_one_read(
          struct skippy_model * model,
          const llama_token * prompt_tokens,
--- 
-2.56.1
-

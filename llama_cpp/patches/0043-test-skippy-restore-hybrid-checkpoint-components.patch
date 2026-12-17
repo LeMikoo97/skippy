@@ -1,4 +1,4 @@
-From c7ed06ce8cfd2e87454ffa8edd730119ec84ccd5 Mon Sep 17 00:00:00 2001
+From ea652a16b320fdf5f2f562986b2d1876ad9c30b6 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Fri, 20 Nov 2026 07:55:59 +1100
 Subject: [PATCH] test-skippy: restore both hybrid checkpoint components
@@ -8,7 +8,7 @@ Subject: [PATCH] test-skippy: restore both hybrid checkpoint components
  1 file changed, 12 insertions(+), 24 deletions(-)
 
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 4c7c891e1..1e636d0f3 100644
+index 4c7c891e168e59765050bdb322b0bd425b30767f..1e636d0f3d17323962140fec935f3bfa6841d88d 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -568,6 +568,10 @@ std::vector<uint8_t> export_page(skippy_session * session, size_t token_count) {
@@ -88,6 +88,3 @@ index 4c7c891e1..1e636d0f3 100644
      prefill(warm, suffix);
      const auto warm_logits = decode_logits(warm, suffix.back());
      release(warm);
--- 
-2.56.1
-

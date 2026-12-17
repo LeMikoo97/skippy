@@ -95,7 +95,6 @@ fn serve_rejects_duplicate_ids_and_conflicting_launch_modes() {
         &["--model", "other.gguf"][..],
         &["--model-id", "other"],
         &["--config", "stage.json"],
-        &["--prompt"],
     ] {
         let error = parse(file, flags, |_| None).err().unwrap();
         assert!(
@@ -104,6 +103,26 @@ fn serve_rejects_duplicate_ids_and_conflicting_launch_modes() {
                 .contains("cannot be used with a multi-model settings file")
         );
     }
+}
+
+#[test]
+fn serve_accepts_prompt_with_the_same_settings_for_both_models() {
+    let file = "version = 1
+[[models]]
+id = 'qwen'
+model = 'Qwen/Qwen3-0.6B-GGUF:Q8_0'
+[[models]]
+id = 'clef'
+model = 'ggml-org/Clef-Flash-GGUF:Q4_K_M'
+";
+    let (_directory, cli) = parse(file, &["--prompt"], |_| None).unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve");
+    };
+    assert!(args.prompt);
+    assert_eq!(args.local_models.len(), 2);
+    assert_eq!(args.local_models[0].model_id.as_deref(), Some("qwen"));
+    assert_eq!(args.local_models[1].model_id.as_deref(), Some("clef"));
 }
 
 #[test]

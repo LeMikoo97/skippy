@@ -17,11 +17,14 @@ from contextlib import nullcontext
 from lib.ci_artifacts import read_json, write_json
 from lib.ci_process import cancel_on_signal, capture, command, start, stop
 from lib.ci_smoke import curl
-from lib.inference_checks import ENDPOINT, numerical, offload, performance, score, streaming
+from lib.inference_checks import ENDPOINT, numerical, offload, performance, responses, score, streaming
 from lib.inference_inputs import admit, fixture, input_hashes, record
 from lib.inference_ladder import plan
 from lib.inference_admission import split_admissions_digest
 from lib.inference_probe import measure
+from lib.inference_failure import failure_diagnostics, record_failure
+from lib.inference_host import (HOST_UNAVAILABLE_EXIT, HostUnavailable, cuda_init_failed, reset_memory,
+                                wait_until_ready)
 from lib.inference_peer import PeerControl, port_available
 
 
@@ -35,15 +38,6 @@ def authority():
     if "GB10" not in gpu:
         raise ValueError("NVIDIA GB10 required")
     return sha, gpu
-
-
-def available_memory():
-    if os.geteuid() == 0:
-        raise ValueError("native inference must not execute as root")
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) * 1024
-    raise ValueError("MemAvailable missing")
 
 
 def prepare_split(model, coordinate, profile, context, output, worker):
@@ -101,8 +95,13 @@ def execute(profile, key, mode):
     output.mkdir(parents=True, exist_ok=True)
     record(output, sha)
     inputs = fixture(key)
-    if available_memory() < sum(file["size"] for file in inputs["files"]) + 16 * 1024**3:
-        raise ValueError("insufficient free unified memory for weights and runtime reserve")
+    if os.geteuid() == 0:
+        raise ValueError("native inference must not execute as root")
+    # The previous job's processes may still be releasing unified memory.
+    # Start every leg from the same memory state: leftover page cache and
+    # fragmentation slow a large model by up to 12% on an identical Spark.
+    reset_memory()
+    wait_until_ready(sum(file["size"] for file in inputs["files"]) + 16 * 1024**3)
     peer_context = PeerControl.from_environment(sha, key, profile) if mode == "split" else nullcontext()
     with peer_context as peer:
         if peer is not None:
@@ -121,7 +120,7 @@ def execute(profile, key, mode):
                 "--model-path", str(model), "--model-id", coordinate,
             ]
         log = output / "server.log"
-        with log.open("wb") as stream:
+        with failure_diagnostics(output, sha, f"{key}-{mode}", profile), log.open("wb") as stream:
             # Keep formation identity observable while the leader runs longer
             # nightly/release numerical checks, before starting its serving child.
             if not worker and profile != "pr":
@@ -145,13 +144,16 @@ def execute(profile, key, mode):
                 wait_for(server, ENDPOINT + "/v1/models", 900, 2, lambda _body: True)
                 offload(log)
                 score(coordinate, output, profile)
+                responses(coordinate, output)
                 if profile == "pr":
                     streaming(coordinate, output)
                     measure(coordinate, output)
-                    scope = "GPU startup, deterministic endpoint repeats and bounded streaming smoke"
+                    scope = ("GPU startup, deterministic endpoint repeats, bounded streaming smoke, "
+                             "strict-schema Responses and continuation")
                 else:
                     performance(profile, coordinate, context, output, inputs)
-                    scope = ("native chain parity, state handoff, deterministic endpoint repeat; "
+                    scope = ("native chain parity, state handoff, deterministic endpoint repeat, "
+                             "strict-schema Responses and continuation; "
                              "not an independent implementation reference")
                 if peer is not None:
                     peer.complete(server)
@@ -165,6 +167,12 @@ def execute(profile, key, mode):
                     "split_admissions_sha256": (split_admissions_digest(read_json(output / "split-admissions.json"))
                                                  if mode == "split" else None),
                 })
+            except (Exception, KeyboardInterrupt) as error:
+                record_failure(output, sha, f"{key}-{mode}", profile, error, server.pid)
+                if server.poll() is not None and cuda_init_failed(log):
+                    raise HostUnavailable("CUDA could not initialise: the Spark's memory was "
+                                          "already in use") from error
+                raise
             finally:
                 stop(server)
 
@@ -178,5 +186,8 @@ if __name__ == "__main__":
     try:
         with cancel_on_signal():
             execute(args.profile, args.model, args.mode)
+    except HostUnavailable as error:
+        print(f"Lab host unavailable: {error}", file=sys.stderr, flush=True)
+        sys.exit(HOST_UNAVAILABLE_EXIT)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         sys.exit(str(error))

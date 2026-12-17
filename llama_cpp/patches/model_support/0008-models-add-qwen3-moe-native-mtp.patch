@@ -1,4 +1,4 @@
-From 748398af34b67103934ffbe3ce3525de59486397 Mon Sep 17 00:00:00 2001
+From f30c5396d2faca77387db2f9341013784cbded1f Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Fri, 6 Nov 2026 10:37:00 -0800
 Subject: [PATCH] models: add Qwen3-MoE native MTP
@@ -7,16 +7,16 @@ Subject: [PATCH] models: add Qwen3-MoE native MTP
  conversion/qwen.py         |  98 ++++++++++++++++
  gguf-py/gguf/constants.py  |  10 ++
  src/CMakeLists.txt         |   8 ++
- src/models/models.h        |   5 +
+ src/models/models.h        |  10 ++
  src/models/qwen3moe.cpp    | 227 ++++++++++++++++++++++++++++++++++---
  tests/test-llama-archs.cpp |   2 +-
- 6 files changed, 331 insertions(+), 19 deletions(-)
+ 6 files changed, 336 insertions(+), 19 deletions(-)
 
 diff --git a/conversion/qwen.py b/conversion/qwen.py
-index 376535460..0bdbdf143 100644
+index 02e4cb3edc4a040031ad4c339bcb83d8f003700d..6b6416f995cfdaf064ddd9386aaed4f302c76afc 100644
 --- a/conversion/qwen.py
 +++ b/conversion/qwen.py
-@@ -278,12 +278,110 @@ class Qwen3Model(Qwen2Model):
+@@ -288,12 +288,110 @@ class Qwen3Model(Qwen2Model):
  @ModelBase.register("Qwen3MoeForCausalLM")
  @ModelBase.example("Qwen/Qwen3-30B-A3B")
  class Qwen3MoeModel(Qwen2MoeModel):
@@ -128,10 +128,10 @@ index 376535460..0bdbdf143 100644
      def set_vocab(self):
          # deal with intern-s1
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 0592f5e01..e4891f200 100644
+index 347378e612fa754e1235ab1f5b25143de1d440f3..8f101e52f5f9676d917023d78eaefad89796437e 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
-@@ -3511,6 +3511,16 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+@@ -3544,6 +3544,16 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
          MODEL_TENSOR.FFN_GATE_EXP,
          MODEL_TENSOR.FFN_DOWN_EXP,
          MODEL_TENSOR.FFN_UP_EXP,
@@ -149,7 +149,7 @@ index 0592f5e01..e4891f200 100644
  
      MODEL_ARCH.FLINT: [
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 1c9156d0e..0c4b5c895 100644
+index 3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7..c36c211cf2f37ceac6599520eb81da15e3e56d76 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -262,6 +262,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
@@ -168,10 +168,22 @@ index 1c9156d0e..0c4b5c895 100644
      file(MAKE_DIRECTORY "${MULTIDEPTH_MTP_FIXTURE_DIR}")
      add_test(NAME skippy_generate_multidepth_mtp COMMAND skippy-model-fixture-generator
 diff --git a/src/models/models.h b/src/models/models.h
-index 96f5970fa..953d1e241 100644
+index b22dcf3780f36f6805a62af4ede2ffce2e670308..0c5d7a67611ef21daeeb7c4a64b6cc4cb46085c6 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -625,6 +625,11 @@ struct llama_model_qwen3moe : public llama_model_base {
+@@ -668,6 +668,11 @@ struct llama_model_rnd1 : public llama_model_base {
+         graph(const llm_graph_params & params);
+     };
+ 
++    // Appended NextN block: one Qwen3 decoder layer with a dense SwiGLU FFN.
++    struct graph_mtp : public llm_graph_context {
++        graph_mtp(const llama_model & model, const llm_graph_params & params);
++    };
++
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
+@@ -768,6 +773,11 @@ struct llama_model_qwen3moe : public llama_model_base {
          graph(const llm_graph_params & params);
      };
  
@@ -184,7 +196,7 @@ index 96f5970fa..953d1e241 100644
  };
  
 diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
-index fc57928f5..4cdf8d73c 100644
+index 53e230477a379a0eef3313c30dd1852c35b52075..d79e15163bf1aa8e9198dbe04fbd365f10206014 100644
 --- a/src/models/qwen3moe.cpp
 +++ b/src/models/qwen3moe.cpp
 @@ -11,9 +11,15 @@ void llama_model_qwen3moe::load_arch_hparams(llama_model_loader & ml) {
@@ -298,7 +310,7 @@ index fc57928f5..4cdf8d73c 100644
  }
  
 @@ -112,7 +156,9 @@ llama_model_qwen3moe::graph::graph(const llm_graph_params & params) : llm_graph_
-                     model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+                     model.layers[il].wo, model.layers[il].wo_b,
                      Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
          }
 -        if (il == n_layer - 1 && inp_out_ids) {
@@ -391,7 +403,7 @@ index fc57928f5..4cdf8d73c 100644
 +    ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0);
 +    cb(concat, "mtp_concat", il);
 +
-+    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat, layer.nextn.eh_proj_s);
++    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat);
 +    cb(cur, "mtp_eh_proj", il);
 +
 +    ggml_tensor * inpSA = cur;
@@ -423,7 +435,7 @@ index fc57928f5..4cdf8d73c 100644
 +        cb(Vcur, "mtp_Vcur", il);
 +
 +        cur = build_attn(inp_attn,
-+                layer.wo, layer.wo_b, layer.wo_s,
++                layer.wo, layer.wo_b,
 +                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
 +    }
 +    cb(cur, "mtp_attn_out", il);
@@ -435,9 +447,9 @@ index fc57928f5..4cdf8d73c 100644
 +    cb(cur, "mtp_ffn_norm", il);
 +
 +    cur = build_ffn(cur,
-+            layer.ffn_up,   nullptr, layer.ffn_up_s,
-+            layer.ffn_gate, nullptr, layer.ffn_gate_s,
-+            layer.ffn_down, nullptr, layer.ffn_down_s,
++            layer.ffn_up,   nullptr,
++            layer.ffn_gate, nullptr,
++            layer.ffn_down, nullptr,
 +            nullptr,
 +            LLM_FFN_SILU, LLM_FFN_PAR, il);
 +    cb(cur, "mtp_ffn_out", il);
@@ -456,7 +468,7 @@ index fc57928f5..4cdf8d73c 100644
 +    cb(cur, "mtp_shared_head_norm", -1);
 +
 +    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-+    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
++    ggml_tensor * head_s = get_weight_scale(head_w);
 +    GGML_ASSERT(head_w && "QWEN3MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
 +    cur = build_lora_mm(head_w, cur, head_s);
 +    cb(cur, "result_output", -1);
@@ -465,10 +477,10 @@ index fc57928f5..4cdf8d73c 100644
 +    ggml_build_forward_expand(gf, cur);
 +}
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index c8d5c82d1..5bda17741 100644
+index 2ad7538be245bbfc43c58f1d689eeb77cb3de992..0e8c34acfc4439f3a0df0793922b7e19297d2188 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -2285,7 +2285,7 @@ int main(int argc, char ** argv) {
+@@ -2405,7 +2405,7 @@ int main(int argc, char ** argv) {
              if (dense_mtp_depth == 0) throw std::runtime_error("--dense-mtp-depth must be positive");
              auto gguf = get_gguf_ctx(arch,
                      arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_HY_V3 ||
@@ -477,6 +489,3 @@ index c8d5c82d1..5bda17741 100644
                      0,
                      glm_dsa_indexshare_fixture::DEFAULT,
                      256, 8, false, 2 + dense_mtp_depth, 256);
--- 
-2.56.1
-

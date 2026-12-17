@@ -3,4 +3,5 @@ export default {
   quantization: "Quantize a model",
   "runtime-and-hardware": "Runtime and hardware",
   multimodal: "Multimodal models",
+  "decision-models": "Decision models",
 };

@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/starcoder2.cpp b/src/models/starcoder2.cpp
-index 2b670d5629dbf61088c068de14143e72f0cc1cae..752f2aaa6451508a58fc4e220358b0f59de4e93d 100644
+index 9b3a14868dc8791a5d93aba671545320ed20fb84..85b49a788832087d7f6ebfa91e1ec47b65fbff07 100644
 --- a/src/models/starcoder2.cpp
 +++ b/src/models/starcoder2.cpp
 @@ -75,6 +75,8 @@ llama_model_starcoder2::graph::graph(const llm_graph_params & params) : llm_grap

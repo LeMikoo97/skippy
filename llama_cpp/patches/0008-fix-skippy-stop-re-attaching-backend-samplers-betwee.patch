@@ -1,4 +1,4 @@
-From 6dabea28c98c2f994e3d44d874aebb7b59afda04 Mon Sep 17 00:00:00 2001
+From 4fe4735053162b25c6b771932088a7b33c9bd42b Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sat, 10 Oct 2026 18:34:14 +0100
 Subject: [PATCH] fix(skippy): stop re-attaching backend samplers between
@@ -23,7 +23,7 @@ resets, instead of attaching rebuilt chains to the backend.
  5 files changed, 20 insertions(+), 1 deletion(-)
 
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index 38ebae8d7..f44e874d9 100644
+index 38ebae8d74ec710d59ed3d07ccded0a42836b7af..f44e874d9f33529cbf4a62b2c2cf6070556d44cf 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
 @@ -158,6 +158,11 @@ struct skippy_session {
@@ -39,7 +39,7 @@ index 38ebae8d7..f44e874d9 100644
      uint64_t sampling_rebuild_count = 0;
      skippy_sampling_config sampling_config = {};
 diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
-index 6fd1240e3..de5fa6ba5 100644
+index 6fd1240e375eb08280bdc303ff6ce90a1e8ccf67..de5fa6ba5b7eaab955cd2bc4169b38e6830e797f 100644
 --- a/src/skippy/sampling.cpp
 +++ b/src/skippy/sampling.cpp
 @@ -138,6 +138,7 @@ enum skippy_status skippy_verify_token_batch(
@@ -61,7 +61,7 @@ index 6fd1240e3..de5fa6ba5 100644
          // scheduler may reset and reuse the same chain on every iteration;
          // attaching it again violates llama_sampler_chain's one-shot init
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
-index f1de95cc5..36c972d92 100644
+index f1de95cc5290334672181cdda2ce7c7796e772c5..36c972d921626cc32f1411d43ae2bf99630d80d4 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
 @@ -392,6 +392,7 @@ enum skippy_status skippy_session_reset(
@@ -73,7 +73,7 @@ index f1de95cc5..36c972d92 100644
      session->reset_required = false;
      session->verify_checkpoints.clear();
 diff --git a/src/skippy/tests/runtime_events.cpp b/src/skippy/tests/runtime_events.cpp
-index d764514ed..4bceea3cd 100644
+index d764514ed16b47c3177cb3641d7686a9de7e05ba..4bceea3cdb3072a2e86627a40781c1a7947289ae 100644
 --- a/src/skippy/tests/runtime_events.cpp
 +++ b/src/skippy/tests/runtime_events.cpp
 @@ -500,9 +500,19 @@ int test_native_model_load_production(const char * fixture_path) {
@@ -97,7 +97,7 @@ index d764514ed..4bceea3cd 100644
  
      // Embedding and rerank batches request every output row. Their shared
 diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
-index bb3c0e621..2e9b20c48 100644
+index bb3c0e6214fcae24ae75193ee1dbbf31f4a2670c..2e9b20c48db9a617880c692499079ee1652f1a78 100644
 --- a/src/skippy/verification.cpp
 +++ b/src/skippy/verification.cpp
 @@ -138,6 +138,7 @@ enum skippy_status skippy_verify_tokens_frame_sampled(
@@ -108,6 +108,3 @@ index bb3c0e621..2e9b20c48 100644
  
      const bool activation_input = skippy_is_filtered(session) && session->stage_model->config.layer_start > 0;
      status = skippy_checkpoint_verify_window(
--- 
-2.56.1
-

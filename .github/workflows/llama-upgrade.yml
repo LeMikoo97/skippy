@@ -10,9 +10,9 @@ on:
         description: Check the unchanged pin without opening an upgrade PR.
         type: boolean
         default: false
-  # Enable after the unchanged-pin and changed-pin acceptance runs in ci/README.md.
-  # schedule:
-  #   - cron: '17 3 * * *'
+  schedule:
+    - cron: '17 20 * * *'
+      timezone: Australia/Sydney
 permissions:
   contents: read
 concurrency:
@@ -38,6 +38,7 @@ jobs:
       changed: ${{ steps.resolve.outputs.changed }}
       validate: ${{ steps.resolve.outputs.validate }}
       upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      continuation: ${{ steps.resolve.outputs.continuation }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -52,6 +53,8 @@ jobs:
           UPSTREAM_SHA: ${{ inputs.upstream_sha }}
           FORCE_CHECK: ${{ inputs.force_check || false }}
           GH_TOKEN: ${{ github.token }}
+          SKIPPY_UPGRADE_APP_ID: ${{ vars.SKIPPY_UPGRADE_APP_ID }}
+          SKIPPY_UPGRADE_APP_BOT_ID: ${{ vars.SKIPPY_UPGRADE_APP_BOT_ID }}
         run: just automation-run upgrade resolve --upstream "$UPSTREAM_SHA" --force-check "$FORCE_CHECK"
   publisher_preflight:
     needs: resolve
@@ -65,9 +68,11 @@ jobs:
       - name: Check publisher configuration
         env:
           SKIPPY_UPGRADE_APP_ID: ${{ vars.SKIPPY_UPGRADE_APP_ID }}
+          SKIPPY_UPGRADE_APP_BOT_ID: ${{ vars.SKIPPY_UPGRADE_APP_BOT_ID }}
           SKIPPY_UPGRADE_APP_KEY_CONFIGURED: ${{ secrets.SKIPPY_UPGRADE_APP_PRIVATE_KEY != '' }}
         run: bash scripts/check-upgrade-publisher.sh
       - name: Verify repository-scoped publisher access
+        id: publisher_app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
         with:
           app-id: ${{ vars.SKIPPY_UPGRADE_APP_ID }}
@@ -76,6 +81,12 @@ jobs:
           repositories: skippy
           permission-contents: write
           permission-pull-requests: write
+      - name: Verify publisher bot identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIPPY_UPGRADE_APP_SLUG: ${{ steps.publisher_app.outputs.app-slug }}
+          SKIPPY_UPGRADE_APP_BOT_ID: ${{ vars.SKIPPY_UPGRADE_APP_BOT_ID }}
+        run: bash scripts/check-upgrade-publisher.sh --verify-author
   candidate:
     needs: [resolve, publisher_preflight]
     if: >-
@@ -132,8 +143,11 @@ jobs:
         id: prepare
         if: needs.resolve.outputs.validate == 'true'
         env:
+          GOOSE_MODEL: glm-5.3
+          GOOSE_THINKING_EFFORT: high
           UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
-        run: just automation-run upgrade prepare "$UPSTREAM_SHA"
+          UPGRADE_CONTINUATION: ${{ needs.resolve.outputs.continuation }}
+        run: just automation-run upgrade prepare "$UPSTREAM_SHA" --continuation "$UPGRADE_CONTINUATION"
       - uses: ./.github/actions/report-sccache
         if: ${{ !cancelled() && steps.compiler_cache.outcome == 'success' }}
         with:
@@ -258,7 +272,7 @@ jobs:
           UPGRADE_RESULTS: ${{ toJSON(needs) }}
         run: just automation-run upgrade result
   publish:
-    needs: [candidate, result]
+    needs: [resolve, candidate, result]
     if: >-
       !cancelled() && needs.candidate.outputs.changed == 'true' && needs.result.result == 'success'
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
@@ -266,6 +280,7 @@ jobs:
     env:
       CANDIDATE_ARTIFACT: ${{ needs.result.outputs.candidate_artifact }}
       VALIDATED_SHA: ${{ needs.result.outputs.candidate_sha }}
+      UPGRADE_CONTINUATION: ${{ needs.resolve.outputs.continuation }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -288,4 +303,6 @@ jobs:
       - name: Publish exact verified candidate as a PR
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: just automation-run upgrade publish --candidate candidate/candidate.bundle --validated-sha "$VALIDATED_SHA"
+        run: >-
+          just automation-run upgrade publish --candidate candidate/candidate.bundle
+          --validated-sha "$VALIDATED_SHA" --continuation "$UPGRADE_CONTINUATION"

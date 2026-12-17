@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/deepseek2.cpp b/src/models/deepseek2.cpp
-index 96c628ff73dee6b48b2a0c7e16ee0cbc31ae7069..dd51eea2e837c504c3bbca7cac2e4ecd2e082c37 100644
+index b8f6073ec23e84d8f92392cf847a586585fabb64..e96145cdf0ff4d647384c509f854600859be8d4b 100644
 --- a/src/models/deepseek2.cpp
 +++ b/src/models/deepseek2.cpp
-@@ -451,6 +451,8 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
+@@ -447,6 +447,8 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index 96c628ff73dee6b48b2a0c7e16ee0cbc31ae7069..dd51eea2e837c504c3bbca7cac2e4ecd
          ggml_tensor * inpSA = inpL;
  
          // norm
-@@ -672,6 +674,7 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
+@@ -668,6 +670,7 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
  
          // input for next layer
          inpL = cur;

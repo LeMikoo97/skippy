@@ -39,17 +39,9 @@ impl Publisher {
         let mut tail = vec!["resolve", parent.as_str()];
         tail.extend(entry_path.split('/'));
         policy::check(until)?;
-        let response = tokio::time::timeout_at(
-            until.into(),
-            self.client
-                .http
-                .get(self.url(&plan, &tail, false)?)
-                .bearer_auth(&self.client.token)
-                .send(),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("catalog read deadline"))?
-        .map_err(|_| anyhow::anyhow!("catalog read failed"))?;
+        let response = self
+            .read_catalog(self.url(&plan, &tail, false)?, until)
+            .await?;
         let missing = response.status() == reqwest::StatusCode::NOT_FOUND
             && response
                 .headers()
@@ -78,6 +70,46 @@ impl Publisher {
             missing_entry: missing,
             bytes,
         })
+    }
+}
+impl Publisher {
+    /// The Hub answers `resolve` with a same-origin 307 to its resolve cache.
+    /// Follow only same-origin redirects, so the bearer credential never
+    /// leaves the Hub.
+    async fn read_catalog(
+        &self,
+        mut url: reqwest::Url,
+        until: Instant,
+    ) -> Result<reqwest::Response> {
+        for _ in 0..4 {
+            let response = tokio::time::timeout_at(
+                until.into(),
+                self.client
+                    .http
+                    .get(url.clone())
+                    .bearer_auth(&self.client.token)
+                    .send(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("catalog read deadline"))?
+            .map_err(|_| anyhow::anyhow!("catalog read failed"))?;
+            if !response.status().is_redirection() {
+                return Ok(response);
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| anyhow::anyhow!("catalog redirect lacks Location"))?;
+            let next = url
+                .join(location)
+                .map_err(|_| anyhow::anyhow!("catalog redirect refused"))?;
+            if next.origin() != url.origin() {
+                bail!("catalog redirect leaves the Hub origin");
+            }
+            url = next;
+        }
+        bail!("catalog redirect limit exceeded")
     }
 }
 async fn bounded_catalog(mut response: reqwest::Response, until: Instant) -> Result<Vec<u8>> {

@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/arwkv7.cpp b/src/models/arwkv7.cpp
-index 022a6738ff1d4254d131d62606326a7154c9afad..0232bfec56f4f25c60b5a5abea74701a1c2c9e2b 100644
+index a2a47fd657c84e0f6d8d1a034732cdb55dac8e78..56beb00ca43e19316aeff37b062c50337cf9851f 100644
 --- a/src/models/arwkv7.cpp
 +++ b/src/models/arwkv7.cpp
 @@ -135,6 +135,8 @@ llama_model_arwkv7::graph::graph(const llm_graph_params & params) : llm_build_rw

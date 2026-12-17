@@ -10,13 +10,13 @@ pub const STAGE_SUBPROTOCOL_NAME: &str = "skippy-stage";
 pub const STAGE_SUBPROTOCOL_MAJOR: u32 = 2;
 pub const STAGE_SUBPROTOCOL_FEATURE_STAGE_CONTROL: &str = "stage-control";
 pub const STAGE_SUBPROTOCOL_FEATURE_PERSISTENT_LANE_MARKER: &str = "persistent-lane-marker";
-pub const STAGE_PROTOCOL_GENERATION: u32 = 17;
+pub const STAGE_PROTOCOL_GENERATION: u32 = 20;
 /// Generation-scoped stage capability. A peer can advertise `stage-control`
 /// while still rejecting current-generation frames, so split planning gates on
 /// this exact token before sending current-generation control requests.
-pub const STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V17: &str = "stage-generation-17";
+pub const STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V20: &str = "stage-generation-20";
 pub const STAGE_SUBPROTOCOL_FEATURE_STAGE_GENERATION: &str =
-    STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V17;
+    STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V20;
 pub const STAGE_SUBPROTOCOL_FEATURE_ARTIFACT_TRANSFER: &str = "artifact-transfer";
 pub const STAGE_SUBPROTOCOL_FEATURE_STATUS_LIST: &str = "status-list";
 pub const STAGE_SUBPROTOCOL_FEATURE_LOCAL_GGUF_CONTENT_ID_V1: &str = "local-gguf-content-id-v1";
@@ -46,12 +46,12 @@ pub const MAX_VERIFY_WINDOW_RUNAHEAD_TOKENS: usize = 4096;
 pub enum StageFrameError {
     BadGeneration { got: u32 },
     InvalidEndpointId { got: usize },
+    MissingStagePeerNodeId,
     InvalidArtifactDigestLength { got: usize },
     InvalidSourceDigestLength { got: usize },
     MissingRequiredSourceDigest,
     LocalSourcePolicyRequired,
     LocalSourceCommandRequired,
-    LocalSourceProjectorPathForbidden,
     InvalidLocalSourceLoadMode { got: i32 },
     InvalidLocalSourceReference,
     InvalidSourceResolutionPolicy { got: i32 },
@@ -80,6 +80,9 @@ impl std::fmt::Display for StageFrameError {
             StageFrameError::InvalidEndpointId { got } => {
                 write!(f, "invalid endpoint_id length: expected 32, got {got}")
             }
+            StageFrameError::MissingStagePeerNodeId => {
+                write!(f, "stage neighbour requires a node_id")
+            }
             StageFrameError::InvalidArtifactDigestLength { got } => write!(
                 f,
                 "invalid artifact sha256 length: expected 64 hex chars, got {got}"
@@ -102,9 +105,6 @@ impl std::fmt::Display for StageFrameError {
                     f,
                     "local-required source resolution requires the fail-closed local command"
                 )
-            }
-            StageFrameError::LocalSourceProjectorPathForbidden => {
-                write!(f, "strict local load cannot carry a projector path")
             }
             StageFrameError::InvalidLocalSourceLoadMode { got } => write!(
                 f,
@@ -231,9 +231,6 @@ fn validate_local_source_load(load: &proto::stage::LoadStage) -> Result<(), Stag
     if load.source_model_sha256.as_deref() != Some(reference_digest) {
         return Err(StageFrameError::InvalidLocalSourceReference);
     }
-    if load.projector_path.is_some() {
-        return Err(StageFrameError::LocalSourceProjectorPathForbidden);
-    }
     Ok(())
 }
 
@@ -285,6 +282,16 @@ fn validate_load_stage_admission(load: &proto::stage::LoadStage) -> Result<(), S
     }
     validate_activation_codec(load.activation_codec)?;
     validate_activation_codec_policy(load.activation_codec, load.activation_codec_policy)?;
+    for peer in [load.upstream.as_ref(), load.downstream.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let node_id = peer
+            .node_id
+            .as_deref()
+            .ok_or(StageFrameError::MissingStagePeerNodeId)?;
+        validate_endpoint_id(node_id.len())?;
+    }
     validate_topology_stages(load)?;
     Ok(())
 }
@@ -303,9 +310,9 @@ fn validate_topology_stages(load: &proto::stage::LoadStage) -> Result<(), StageF
                 "stage indexes must be ordered and contiguous from zero",
             ));
         }
-        if stage.stage_id.is_empty() || stage.bind_addr.is_empty() {
+        if stage.stage_id.is_empty() {
             return Err(StageFrameError::InvalidTopologyStages(
-                "stage id and bind address are required",
+                "stage id is required",
             ));
         }
         if load.topology_stages[..position]
@@ -341,7 +348,6 @@ fn validate_topology_stages(load: &proto::stage::LoadStage) -> Result<(), StageF
             if stage.stage_index != load.stage_index
                 || stage.layer_start != load.layer_start
                 || stage.layer_end != load.layer_end
-                || stage.bind_addr != load.bind_addr
             {
                 return Err(StageFrameError::InvalidTopologyStages(
                     "current stage entry does not match load assignment",

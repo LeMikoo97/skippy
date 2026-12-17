@@ -173,16 +173,29 @@ fn model_names_are_redacted_unless_a_catalog_identity_was_registered() {
 }
 
 #[test]
-fn limiter_weights_the_next_event_by_what_it_dropped() {
+fn limiter_only_adds_drops_to_the_same_model_and_serving_mode() {
     let limiter = RateLimiter::new(2);
     let start = Instant::now();
+    let a = ModelIdentity {
+        model: Label::sanitize("model-a").unwrap(),
+        ..ModelIdentity::redacted()
+    };
+    let b = ModelIdentity {
+        model: Label::sanitize("model-b").unwrap(),
+        ..ModelIdentity::redacted()
+    };
 
-    assert_eq!(limiter.admit(start), Some(1));
-    assert_eq!(limiter.admit(start), Some(1));
-    assert_eq!(limiter.admit(start), None);
-    assert_eq!(limiter.admit(start), None);
-    // The next window's first event stands for itself and the two dropped.
-    assert_eq!(limiter.admit(start + RateLimiter::WINDOW), Some(3));
+    assert_eq!(limiter.admit(start, &a, false), Some(1));
+    assert_eq!(limiter.admit(start, &a, false), Some(1));
+    assert_eq!(limiter.admit(start, &a, false), None);
+    assert_eq!(limiter.admit(start, &a, false), None);
+
+    let next = start + RateLimiter::WINDOW;
+    assert_eq!(limiter.admit(next, &b, false), Some(1));
+    assert_eq!(limiter.admit(next, &a, true), Some(1));
+    let later = next + RateLimiter::WINDOW;
+    assert_eq!(limiter.admit(later, &a, false), Some(3));
+    assert_eq!(limiter.admit(later, &a, false), Some(1));
 }
 
 #[test]

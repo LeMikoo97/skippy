@@ -1,4 +1,4 @@
-From 3f3e735ce498ef21ee91cf1ea903e6f5a8dcccfe Mon Sep 17 00:00:00 2001
+From 481d210cd4e86058bc8b8d0086e3793573603b15 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 20:18:33 +1100
 Subject: [PATCH] llama: zero KV pool cells as the high-water mark advances,
@@ -34,7 +34,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  6 files changed, 103 insertions(+), 5 deletions(-)
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 4383bd3ff..fced5e821 100644
+index 83ad19bea934f83f6d9e2921475925986ae35b77..968afd56cdce04506a7c80de360411de9e069117 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -64,6 +64,8 @@ extern "C" {
@@ -47,10 +47,10 @@ index 4383bd3ff..fced5e821 100644
      GGML_API enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage     (ggml_backend_buffer_t buffer);
      GGML_API ggml_backend_buffer_type_t     ggml_backend_buffer_get_type      (ggml_backend_buffer_t buffer);
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 7b4ef7aba..b6a601fc6 100644
+index 7b4d3a6d0da3fdc5435a8c9a52969256aa216dd0..bf76ab6cce0c8da2daf3619bea0590d1b65bd27c 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -385,6 +385,10 @@ size_t ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const st
+@@ -386,6 +386,10 @@ size_t ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const st
      return ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(buffer), tensor);
  }
  
@@ -62,7 +62,7 @@ index 7b4ef7aba..b6a601fc6 100644
      return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));
  }
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index ee7840800..42c5c9436 100644
+index 38215348adae1acaf466db01fd0ef68e35a237ca..569aa54b4d950ec6711af877fa1549a0861b080e 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -62,6 +62,14 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -187,7 +187,7 @@ index ee7840800..42c5c9436 100644
          for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
              const uint32_t i = s*sinfo.size() + ii;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 4bd818c34..e3f1cbbfa 100644
+index 631adf9d4b826ed1f0131d10b913bccca72e43ba..7f0ba31bac728c4d17e20c4ee232b109ce9299b1 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -285,6 +285,21 @@ public:
@@ -213,7 +213,7 @@ index 4bd818c34..e3f1cbbfa 100644
      void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
  
 diff --git a/src/llama-memory.cpp b/src/llama-memory.cpp
-index 80099e76a..46f1697af 100644
+index 80099e76ac6c59a77a6ec9cc8741e9536ca764db..46f1697af42c5ef3a66a9eab40eb3b30b86105de 100644
 --- a/src/llama-memory.cpp
 +++ b/src/llama-memory.cpp
 @@ -86,11 +86,13 @@ ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf(ggml_context * ctx, ggml_ba
@@ -233,7 +233,7 @@ index 80099e76a..46f1697af 100644
      bufs.emplace_back(std::move(ctx), std::move(buf));
  
 diff --git a/src/llama-memory.h b/src/llama-memory.h
-index 37d01ed11..b6b84c315 100644
+index 37d01ed116d2162e0bf96e51e8487d7c059bf708..b6b84c3159d4e08ae54f6826501b24a454e02035 100644
 --- a/src/llama-memory.h
 +++ b/src/llama-memory.h
 @@ -37,8 +37,9 @@ struct llama_memory_bufs {
@@ -247,6 +247,3 @@ index 37d01ed11..b6b84c315 100644
  
      // the memory used by the tensors: the buffer sizes, or the simulated sizes if no_alloc is set
      std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
--- 
-2.56.1
-

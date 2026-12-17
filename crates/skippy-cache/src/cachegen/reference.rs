@@ -280,7 +280,8 @@ mod tests {
         histogram[3] = 200;
         histogram[9] = 100;
         // The forged-total cases: wildly low, wildly high, and off-by-one.
-        // Any of them used to seed the CDF from a tile that never existed.
+        // Every one of them must be refused rather than seeding the CDF
+        // from a tile that never existed.
         for lie in [1usize, usize::MAX, 1001] {
             let error = histogram_to_freqs(&histogram, lie)
                 .expect_err("a disagreeing total must be refused");

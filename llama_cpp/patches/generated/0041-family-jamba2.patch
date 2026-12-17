@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/jamba.cpp b/src/models/jamba.cpp
-index 842df63b6a80440794e3b823668e4cb1a532d555..5fac6dd53f0b5edc2be65ed2e0864299133ad1f1 100644
+index 60a9a1ea6bb080a7503208000f4d4a6c4b87fec2..ddfc17f92eb6c6c76f249b7b73fa5cc33eeeb2cc 100644
 --- a/src/models/jamba.cpp
 +++ b/src/models/jamba.cpp
 @@ -119,6 +119,8 @@ llama_model_jamba::graph::graph(const llm_graph_params & params) : llm_build_mam

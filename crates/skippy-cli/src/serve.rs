@@ -178,6 +178,9 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
     args.public
         .settings
         .validate_cache_dependencies(&options.config)?;
+    args.public
+        .settings
+        .validate_prefill_chunking(&options.config)?;
     if args.print_effective_config {
         let frontend = options.openai.as_ref().map(|stage| {
             let mut frontend = skippy_api::serving::InferenceOptions::embedded_stage_defaults(
@@ -402,6 +405,15 @@ async fn serve_with_readiness(
     if !prompt {
         return server.await.context("join serving task")?;
     }
+    run_prompt(&api_base, &model_id, server, stop).await
+}
+
+pub(crate) async fn run_prompt(
+    api_base: &str,
+    model_id: &str,
+    mut server: JoinHandle<Result<()>>,
+    stop: oneshot::Sender<()>,
+) -> Result<()> {
     // Readline cannot interrupt a blocked terminal read. Keep it in a child
     // process so server shutdown can terminate and join the prompt reliably.
     let mut prompt_process =
@@ -413,9 +425,9 @@ async fn serve_with_readiness(
                 "human",
                 "prompt",
                 "--endpoint",
-                &api_base,
+                api_base,
                 "--model",
-                &model_id,
+                model_id,
             ])
             .kill_on_drop(true)
             .spawn()
@@ -459,7 +471,7 @@ pub(crate) fn record_model_load(model_id: &str, elapsed: Duration, succeeded: bo
     skippy_analytics::capture(skippy_analytics::Event::ModelLoad, properties);
 }
 
-fn readiness_addr(bind_addr: SocketAddr) -> SocketAddr {
+pub(crate) fn readiness_addr(bind_addr: SocketAddr) -> SocketAddr {
     // A wildcard listener accepts loopback; a LAN-only listener does not.
     if bind_addr.ip().is_unspecified() {
         SocketAddr::new(

@@ -22,6 +22,21 @@ pub(super) fn test_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::Owne
 #[path = "unix_linux.rs"]
 mod membership;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use membership::group_active;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn group_active(_group: libc::pid_t) -> Result<bool, Failure> {
+    Err(Failure::io("list group", io::ErrorKind::Unsupported.into()))
+}
+
+fn require_group_supervision(operation: &'static str) -> Result<(), Failure> {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Ok(());
+    }
+    Err(Failure::io(operation, io::ErrorKind::Unsupported.into()))
+}
+
 pub(super) trait Pipe: AsRawFd {}
 impl Pipe for ChildStdout {}
 impl Pipe for ChildStderr {}
@@ -60,6 +75,7 @@ pub(super) struct OwnedChild {
 
 impl OwnedChild {
     pub(super) fn spawn(command: &mut Command) -> Result<Self, Failure> {
+        require_group_supervision("spawn")?;
         command.process_group(0);
         #[cfg(target_os = "macos")]
         let child = capture::spawn(command);
@@ -77,6 +93,7 @@ impl OwnedChild {
 
     /// Bypass macOS private capture FIFOs when both streams intentionally inherit.
     pub(super) fn spawn_inherited(command: &mut Command) -> Result<Self, Failure> {
+        require_group_supervision("spawn inherited")?;
         command.process_group(0);
         let child = command
             .spawn()
@@ -120,7 +137,7 @@ impl OwnedChild {
     }
 
     pub(super) fn active(&mut self) -> Result<bool, Failure> {
-        membership::group_active(self.group)
+        group_active(self.group)
     }
     pub(super) fn graceful(&mut self) -> Result<(), Failure> {
         self.signal(libc::SIGTERM)
@@ -137,9 +154,7 @@ impl OwnedChild {
         // PID targets only that group, never the supervisor or a recycled PGID.
         if unsafe { libc::kill(-self.group, signal) } < 0 {
             let error = io::Error::last_os_error();
-            if !signal_found_no_live_member(error.raw_os_error(), || {
-                membership::group_active(self.group)
-            })? {
+            if !signal_found_no_live_member(error.raw_os_error(), || group_active(self.group))? {
                 return Err(Failure::io("signal group", error));
             }
         }

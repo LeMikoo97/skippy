@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
-index b1327f9a77f5362670fbdd7292f095f671b0076a..91912b051565b43df87f885c8513f1718c744911 100644
+index 6e513f59e3efb2d6c3adca344df7256c2d65d1c6..364839c44606a1a96c9d6ec2564c3aad074853da 100644
 --- a/src/models/qwen3next.cpp
 +++ b/src/models/qwen3next.cpp
 @@ -150,6 +150,8 @@ llama_model_qwen3next::graph::graph(const llm_graph_params & params) :

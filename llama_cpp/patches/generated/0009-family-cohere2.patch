@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/cohere2.cpp b/src/models/cohere2.cpp
-index 251b2da62d05f1edfcc40ca089ebea922a3fae15..d5267bc05cb735bb8da39548054c46a4c1b1d23b 100644
+index 6acbaef738c65b8a9038ba2b800a79f56a83de2e..5ac692bfe2ac5f51c895aba78e34ae90012d9484 100644
 --- a/src/models/cohere2.cpp
 +++ b/src/models/cohere2.cpp
 @@ -78,6 +78,8 @@ llama_model_cohere2::graph::graph(const llm_graph_params & params) : llm_graph_c

@@ -24,6 +24,7 @@ pub mod interrupt;
 mod line;
 mod observed;
 mod output;
+mod owned;
 mod probe;
 #[cfg(test)]
 #[path = "probe_stop_tests.rs"]
@@ -49,6 +50,7 @@ mod windows;
 
 pub use inherited::{InheritedReport, supervise_inherited, supervise_inherited_closed_stdin};
 pub use line::{LineEnding, LineMatcher, ObservedLine};
+pub use owned::{OwnedProcess, spawn_owned};
 pub use probe::{
     Probe, ProbeContext, ProbeDecision, ProbeReport, ReadinessProbe, supervise_with_probe,
 };

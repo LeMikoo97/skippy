@@ -485,11 +485,11 @@ mod tests {
         );
     }
 
-    /// The exact hole from the review: full-attention widths aligned, SWA
+    /// The alignment hole: full-attention widths aligned, SWA
     /// widths not. llama.cpp's per-layer check sees the SWA width for SWA
     /// layers, so the quantised cache cannot load and the default must fall
-    /// back to f16 — previously the guard returned `Ok(())` and the context
-    /// build crashed.
+    /// back to f16 — a guard that returns `Ok(())` here lets the context
+    /// build crash.
     #[test]
     fn unaligned_swa_widths_fall_back_to_f16() {
         let meta = GgufCompactMeta {

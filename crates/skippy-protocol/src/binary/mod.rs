@@ -2,10 +2,13 @@ mod activation;
 mod activation_codec;
 mod codec;
 mod readout;
+mod receipts;
 mod types;
 
 #[cfg(test)]
 mod frame_budget_tests;
+#[cfg(test)]
+mod receipts_reply_tests;
 
 pub use activation::{
     activation_frame_wire_bytes, decode_activation_frame, decode_raw_activation_frame,
@@ -14,11 +17,16 @@ pub use activation::{
 pub use activation_codec::f16_bits::{f16_bits_to_f32, f32_to_f16_bits};
 pub use codec::{
     read_stage_message, read_stage_message_for_codec, read_stage_message_for_codec_policy,
-    read_stage_message_for_codec_policy_with_frame_budget, recv_ready, recv_reply, send_ready,
-    send_reply_ack, send_reply_ack_with_stats, send_reply_message, send_reply_predicted,
-    send_reply_predicted_tokens_with_stats, send_reply_predicted_tokens_with_window_and_stats,
-    send_reply_predicted_with_stats, send_reply_predicted_with_tokens_and_stats,
-    send_reply_predicted_with_tokens_window_and_stats, write_stage_message,
+    read_stage_message_for_codec_policy_with_frame_budget, read_stage_message_with_frame_budget,
+    recv_ready, recv_reply, send_ready, send_reply_ack, send_reply_ack_with_stats,
+    send_reply_message, send_reply_predicted, send_reply_predicted_tokens_with_stats,
+    send_reply_predicted_tokens_with_window_and_stats, send_reply_predicted_with_stats,
+    send_reply_predicted_with_tokens_and_stats, send_reply_predicted_with_tokens_window_and_stats,
+    write_stage_message,
+};
+pub use receipts::{
+    MAX_STAGE_RECEIPTS_REFUSAL_BYTES, MAX_STAGE_RECEIPTS_REPLY_BYTES,
+    MAX_STAGE_RECEIPTS_REQUEST_BYTES, ReceiptsReply, recv_receipts_reply, send_receipts_reply,
 };
 pub use types::sampling_flags;
 pub use types::{

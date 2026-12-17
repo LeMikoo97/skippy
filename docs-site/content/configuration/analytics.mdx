@@ -96,10 +96,11 @@ And one of these events:
 | `backend` | `metal`, `cuda`, `rocm`, `vulkan`, `cpu` | The backend this machine serves on |
 | `backend_metal`, `backend_cuda`, `backend_rocm`, `backend_vulkan` | `true` | Which backends this machine can run |
 
-`generation` is sent for each generation, at most 30 per minute per process.
-When some were skipped, the next one carries a `weight` saying how many
-generations it stands for. It carries the machine's `backend`, `gpu_family`
-and `vram_gb`, and:
+Skippy reports up to 30 `generation` events per minute per process. Each
+event's `weight` can include skipped generations with the same reported model,
+backend selection and serving mode. Skips that have no later sample for their
+group can be missing from the totals. Timings describe the sampled generation.
+Each event carries the machine's `backend`, `gpu_family` and `vram_gb`, and:
 
 | Property | Example | Notes |
 |---|---|---|

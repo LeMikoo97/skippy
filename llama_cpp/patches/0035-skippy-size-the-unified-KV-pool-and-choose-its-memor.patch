@@ -1,4 +1,4 @@
-From 8bda23f7d52b73579457f7fea6ea3e5eaea5466d Mon Sep 17 00:00:00 2001
+From 769b71543d74850115787774d7d239a186eea804 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 17:05:21 +1100
 Subject: [PATCH] skippy: size the unified KV pool and choose its memory
@@ -56,7 +56,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  9 files changed, 94 insertions(+), 6 deletions(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 0e7b4f8a2..b16229b1b 100644
+index 0e7b4f8a2bd23f59f547d121309f79ac66dee349..b16229b1b78c2df981ca9870f6e4c7357b885af9 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -69,7 +69,7 @@ index 0e7b4f8a2..b16229b1b 100644
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index 10ea60e7c..31ce347ea 100644
+index 10ea60e7c436c9483b821149f72b582da3733cc7..31ce347ea8fda1aec0c350c5d92341968ccfcb85 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
 @@ -101,6 +101,16 @@ struct skippy_runtime_config {
@@ -90,7 +90,7 @@ index 10ea60e7c..31ce347ea 100644
      // config.
      /** @brief Whether the backend offloads host tensor operations to device (mirrors upstream `op_offload`). SKIPPY_TRISTATE_AUTO preserves llama.cpp's derived default (enabled); FALSE/TRUE force the value. */
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index 6d9028a18..fc5dcd389 100644
+index 6d9028a18e72dc4c6b0ee19f5110e91afe837afb..fc5dcd3894938bfe35a9957d8295b95ba93a4910 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
 @@ -30,6 +30,9 @@ enum skippy_memory_cache_capability {
@@ -104,10 +104,10 @@ index 6d9028a18..fc5dcd389 100644
      SKIPPY_KV_PAGE_FLAG_V_TRANSPOSED      = 1 << 0,
      SKIPPY_KV_PAGE_FLAG_HAS_K_IDX         = 1 << 1,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 250c2bb26..ed4909fc1 100644
+index 8e53a0d5f3e8b6fe91ee2d105954316df0c4ed07..87cf979cf606f6e0fe2eb85efa7bdf52ddf41c14 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -411,9 +411,11 @@ llama_context::llama_context(
+@@ -426,9 +426,11 @@ llama_context::llama_context(
      {
          cparams.fused_kv_rows = false;
  
@@ -121,10 +121,10 @@ index 250c2bb26..ed4909fc1 100644
              LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
              cparams.auto_fkvr = false;
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 4ce46d522..dc816099e 100644
+index 60ae9769df9cedf980d5f759045e631ac08d522f..7422c0e5bf3461c83cb96e7a0e68ef9010be5368 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -101,6 +101,9 @@ struct skippy_graph_build_inputs {
+@@ -102,6 +102,9 @@ struct skippy_graph_build_inputs {
      std::vector<std::string> activation_export_bindings;
      std::vector<std::string> resident_tensor_names;
      std::string execution_contract;
@@ -135,7 +135,7 @@ index 4ce46d522..dc816099e 100644
      bool topology_equal(const skippy_graph_build_inputs & other) const;
  };
 diff --git a/src/skippy/graph_build_inputs.h b/src/skippy/graph_build_inputs.h
-index c08f2d510..d5f13eaf2 100644
+index c08f2d510d27cd1ee0ec0bc022c1a34df305692c..d5f13eaf2373b9c85e03770c21fe530c4db227f1 100644
 --- a/src/skippy/graph_build_inputs.h
 +++ b/src/skippy/graph_build_inputs.h
 @@ -15,6 +15,7 @@ inline skippy_graph_build_inputs skippy_graph_build_inputs_from_config(
@@ -147,7 +147,7 @@ index c08f2d510..d5f13eaf2 100644
      if ((config != nullptr && (skippy_runtime_has_stage_plan(config) || config->glm_dsa_policy_profile != 0)) ||
              has_phase_hint) {
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index a4bf2a475..5f100aa46 100644
+index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b016c052551 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -22,6 +22,7 @@
@@ -238,7 +238,7 @@ index a4bf2a475..5f100aa46 100644
      llama_set_embeddings_nextn(target_model->ctx, true, false);
      target_model->mtp_model = draft_model;
 diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
-index 806e79d72..c62b1e629 100644
+index 806e79d72ec960d12571d2acd2c5ecb22229c49b..c62b1e62991bbaf60386786c4538a49e8b1e28e6 100644
 --- a/src/skippy/state_memory.cpp
 +++ b/src/skippy/state_memory.cpp
 @@ -1,5 +1,6 @@
@@ -310,7 +310,7 @@ index 806e79d72..c62b1e629 100644
      uint32_t capabilities = model && model->ctx
              ? model->ctx->admit_skippy_cache_capabilities(
 diff --git a/src/skippy/state_memory.h b/src/skippy/state_memory.h
-index 4875cf398..84e5d9c61 100644
+index 4875cf39855d72989869e0f492de01cdf5a320d3..84e5d9c61654dd2bc27d2606ef39a485e7709fb9 100644
 --- a/src/skippy/state_memory.h
 +++ b/src/skippy/state_memory.h
 @@ -13,4 +13,10 @@ llama_kv_cache * skippy_memory_kv_adapter(llama_memory_t memory);
@@ -324,6 +324,3 @@ index 4875cf398..84e5d9c61 100644
 +// controls. A null configuration keeps what each cache chose for itself.
 +void skippy_apply_kv_memory_config(llama_memory_t memory, const skippy_runtime_config * config);
  uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result);
--- 
-2.56.1
-

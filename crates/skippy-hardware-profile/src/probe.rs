@@ -5,15 +5,12 @@
 //! Cancellation prevents later fallback probes from starting, kills the current
 //! process group/job and reaps its leader before returning.
 
-use process_wrap::std::CommandWrap;
+use skippy_subprocess::{Failure, OwnedProcess, spawn_owned};
 use std::cell::RefCell;
 use std::io::{self, Read, Seek};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-
-mod child;
-use child::ProbeChild;
 
 #[cfg(test)]
 mod tests;
@@ -25,7 +22,7 @@ thread_local! {
 #[derive(Default)]
 struct State {
     cancelled: bool,
-    child: Option<ProbeChild>,
+    child: Option<OwnedProcess>,
 }
 
 /// An independently cancellable, sequential hardware survey.
@@ -54,7 +51,7 @@ impl ProbeScope {
         state.cancelled = true;
         self.changed.notify_all();
         if let Some(child) = state.child.as_mut() {
-            child.stop()?;
+            child.stop().map_err(io_error)?;
             state.child = None;
         }
         Ok(())
@@ -78,23 +75,18 @@ impl ProbeScope {
         command.stdin(Stdio::null());
         command.stdout(stdout.try_clone()?);
         command.stderr(stderr.try_clone()?);
-        let mut wrapped = CommandWrap::from(std::mem::replace(command, Command::new("")));
-        #[cfg(unix)]
-        wrapped.wrap(process_wrap::std::ProcessGroup::leader());
-        #[cfg(windows)]
-        wrapped.wrap(process_wrap::std::JobObject);
 
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.cancelled {
-            *command = wrapped.into_command();
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "hardware survey stopped",
             ));
         }
-        let spawned = wrapped.spawn();
-        *command = wrapped.into_command();
-        state.child = Some(ProbeChild::new(spawned?));
+        // The probe's tree is owned: a survey can kill it, and on Windows it
+        // dies with this process, so it never holds its callers' pipes open
+        // after this process exits.
+        state.child = Some(spawn_owned(command).map_err(io_error)?);
         let deadline = Instant::now() + Duration::from_secs(120);
         let status = loop {
             if state.cancelled {
@@ -110,7 +102,7 @@ impl ProbeScope {
                         // Stop the tool before reporting; keep it owned if
                         // cleanup fails so cancellation can retry.
                         if let Some(child) = state.child.as_mut() {
-                            child.stop()?;
+                            child.stop().map_err(io_error)?;
                             state.child = None;
                         }
                         return Err(error);
@@ -121,7 +113,7 @@ impl ProbeScope {
             };
             if sampled || Instant::now() >= deadline {
                 if let Some(child) = state.child.as_mut() {
-                    let status = child.stop()?;
+                    let status = child.stop().map_err(io_error)?;
                     state.child = None;
                     if sampled {
                         break status;
@@ -133,14 +125,14 @@ impl ProbeScope {
                 ));
             }
             if let Some(child) = state.child.as_mut() {
-                match child.try_finish() {
+                match child.try_finish().map_err(io_error) {
                     Ok(Some(status)) => {
                         state.child = None;
                         break status;
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        child.stop()?;
+                        child.stop().map_err(io_error)?;
                         state.child = None;
                         return Err(error);
                     }
@@ -164,6 +156,15 @@ impl ProbeScope {
         stderr.read_to_end(&mut output.stderr)?;
         Ok(output)
     }
+}
+
+/// Keep the failure's I/O kind, so callers can still tell a missing tool apart.
+fn io_error(failure: Failure) -> io::Error {
+    let kind = match failure {
+        Failure::Io { kind, .. } => kind,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, failure)
 }
 
 /// Run a tool under the current survey, or a standalone scope for a direct query.

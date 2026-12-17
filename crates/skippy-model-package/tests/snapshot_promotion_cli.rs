@@ -168,7 +168,7 @@ fn confirmed_promote_commits_once_then_cleans_staging_and_warns_on_cleanup_failu
         fs::write(&path, &manifest).unwrap();
         let paths = serde_json::json!([
             {"type":"file","oid":"e".repeat(40),"path":"weights.gguf","size":999,
-                "lfs":{"size":999,"sha256":"b".repeat(64),"pointerSize":120}},
+                "lfs":{"size":999,"oid":"b".repeat(64),"pointerSize":120}},
             {"type":"file","oid":"f".repeat(40),"path":"model-package.json","size":manifest.len()}
         ]);
         let server = Server::start(vec![

@@ -419,6 +419,7 @@ impl RuntimeState {
         // clear any stray resident-prefix entry under that id.
         self.session_token_counts.remove(session_id);
         self.session_resident_prefixes.remove(session_id);
+        self.release_receipt_turn(session_id);
 
         let reset_ms = reset_started.elapsed().as_secs_f64() * 1000.0;
         // The real decision this function already made: a reset() failure
@@ -451,10 +452,10 @@ impl RuntimeState {
     pub fn session_stats(&self) -> RuntimeSessionStats {
         let mut max_session_tokens = 0u64;
         let mut total_session_tokens = 0u64;
-        // Graph reuse is the single biggest lever on split decode throughput and
-        // was previously invisible to the host: llama counts it, but the counter
-        // stopped at the C++ boundary, so the hit rate could only be inferred
-        // from throughput deltas between builds.
+        // Graph reuse is the single biggest lever on split decode throughput
+        // and is invisible to the host without this counter: llama counts it,
+        // but the count stops at the C++ boundary, so the hit rate can only be
+        // inferred from throughput deltas between builds.
         let mut graphs_reused = 0u64;
         let mut tokens_evaluated = 0u64;
         let mut lanes = (0..self.lane_count as usize)
@@ -559,6 +560,7 @@ impl RuntimeState {
         idle.resident_prefix = None;
         self.abandon_session_end_kv_exports(session_id);
         self.sessions.insert(session_id.to_string(), idle);
+        self.note_receipt_sequence(session_id);
         self.session_token_counts
             .insert(session_id.to_string(), token_count);
         self.session_resident_prefixes.insert(
@@ -733,6 +735,7 @@ impl RuntimeState {
         self.sessions.insert(session_id.to_string(), lane_session);
         self.session_token_counts
             .insert(session_id.to_string(), token_ids.len() as u64);
+        self.note_receipt_sequence(session_id);
         Ok(())
     }
 

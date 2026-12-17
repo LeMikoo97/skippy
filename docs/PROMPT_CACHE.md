@@ -29,9 +29,13 @@ For an admitted resident representation:
   where the first user's text begins, which every conversation with those
   system messages shares, however long its first message; and the stride-grid
   boundary one to two strides below the prompt's end, for prompts that share
-  an earlier part without a system message. A boundary shorter than the
-  cache's minimum prefix is neither split at nor recorded. Identical system
-  messages map to one cached checkpoint.
+  an earlier part without a system message. With
+  `--batch-checkpoint-align microbatch` that stride-grid boundary moves down to
+  the microbatch boundary at or below it, so the prefill reaches it in whole
+  microbatches rather than an extra short step, at the cost of up to one
+  microbatch less to share. A boundary shorter than the cache's minimum prefix
+  is neither split at nor recorded. Identical system messages map to one cached
+  checkpoint.
 
 This follows SGLang's radix ownership model: token paths identify shared KV
 blocks, while recurrent state has separate checkpoint ownership. It is an
@@ -98,15 +102,21 @@ Prefix lookup and restore run as one cache operation under the runtime lock.
 - `cooperative` (default): the operation restores the prefix only. The suffix
   is submitted as iteration batches, chunked at `n_ubatch`, which coalesce
   with other requests' prompt chunks and with decode rows in the same native
-  step. Four prompts arriving together prefill as one wave, and running
-  requests keep decoding between chunks.
+  step. Under the default `arrival_order` batch policy, four prompts arriving
+  together prefill as one wave; `prompt_order` prefills the oldest first.
+  Running requests keep decoding between chunks.
 - `serialized`: the operation prefills the whole prompt itself. One prompt
   enters at a time and every other request's decode waits for it. This was
   the implicit behaviour for attention models before the policy existed; keep
   it for a runtime whose cache operation must capture state mid-prompt.
 
 `SKIPPY_PREFILL_ADMISSION=serialized|cooperative` overrides the configured
-policy for a benchmark or an incident without a replan. Whether a step mixed
+policy for a benchmark or an incident without a replan. `skippy serve`
+refuses `batch_prefill_chunk` and `batch_prefill_shared_tokens` under a
+configured serialized policy, but the override stays an escape hatch:
+`cooperative` lets them through a serialized plan, and `serialized` over a
+cooperative plan starts the stage with a warning that the chunk setting goes
+unread and prompts prefill one microbatch at a time. Whether a step mixed
 prompt chunks with decode rows is visible per native batch on the
 `stage.scheduler_feature_iteration` span (`skippy.scheduler.batch_size`,
 `skippy.scheduler.token_count`).

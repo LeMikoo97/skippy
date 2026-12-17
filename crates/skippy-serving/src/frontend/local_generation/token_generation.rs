@@ -13,6 +13,7 @@ use crate::frontend::generation::StageOpenAiBackend;
 use crate::frontend::generation::TokenControl;
 use crate::frontend::generation_receipt::GenerationLifecycleState;
 use crate::frontend::generation_receipt::complete_generation_before_cleanup;
+use crate::frontend::inference_receipts::SampledTokens;
 use crate::frontend::iteration_scheduler::CacheRuntimeContext;
 use crate::frontend::iteration_scheduler::DirectIterationChannel;
 use crate::frontend::iteration_scheduler::ScheduledGenerationRequest;
@@ -153,6 +154,37 @@ impl Default for KvRecordResult {
             proactive_evicted_tokens: 0,
             proactive_eviction_error: None,
         }
+    }
+}
+
+impl KvRecordResult {
+    /// Note how freeing one native decode batch of cells went. Decode adds a
+    /// cell per session each step and evicts nothing itself, so a pool left
+    /// full of idle cached prefixes fails every request in the batch that
+    /// runs out.
+    fn with_decode_headroom(
+        mut self,
+        eviction: anyhow::Result<crate::kv_integration::ResidentPrefixEviction>,
+    ) -> Self {
+        match eviction {
+            Ok(eviction) => {
+                self.proactive_eviction_status = if eviction.evicted_entries > 0 {
+                    "evicted"
+                } else {
+                    "noop"
+                };
+                self.proactive_eviction_target_tokens = eviction.target_tokens;
+                self.proactive_evicted_entries = eviction.evicted_entries;
+                self.proactive_evicted_tokens = eviction.evicted_tokens;
+            }
+            Err(error) => {
+                self.proactive_eviction_status = "error";
+                self.proactive_eviction_error_kind = Some(proactive_eviction_error_kind(&error));
+                self.proactive_eviction_error =
+                    Some(error.context("evict resident-prefix KV before local OpenAI decode"));
+            }
+        }
+        self
     }
 }
 
@@ -402,7 +434,9 @@ impl StageOpenAiBackend {
             receipt_request_id,
             receipt_session_id,
         );
+        let inference_receipt_tokens = SampledTokens::default();
         let mut emit_token = |token_id| {
+            inference_receipt_tokens.note(token_id);
             if let Some(observation) = receipt_observation.as_ref()
                 && let Some(observation) = observation.borrow_mut().as_mut()
             {
@@ -483,6 +517,10 @@ impl StageOpenAiBackend {
             Ok(())
         });
         let generation_succeeded = result.is_ok();
+        if generation_succeeded {
+            cache_stats.receipt =
+                self.finish_local_receipt_turn(&request, &session_id, &inference_receipt_tokens);
+        }
         if receipt_cancelled {
             lifecycle.mark_cancelled();
         }
@@ -527,7 +565,10 @@ impl StageOpenAiBackend {
         )
             // The built-in driver drops (and resets) the session as the sequence
             // ends, before the recorded logprobs can be taken.
-            && request.sampling.top_logprobs.is_none();
+            && request.sampling.top_logprobs.is_none()
+            // Likewise before the turn's inference receipt can be committed:
+            // the freed lane would serve another request first.
+            && !self.commits_local_receipt(request);
         let mut attrs = self.openai_attrs(request.ids);
         attrs.insert("skippy.scheduler.eligible".to_string(), json!(eligible));
         attrs.insert(
@@ -947,6 +988,10 @@ impl StageOpenAiBackend {
         emit_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
     ) -> InferenceResult<Duration> {
         let decode_timer = PhaseTimer::start();
+        // Counted while it hands in one token a step; native MTP decodes
+        // through runtime operations instead.
+        let _generating =
+            (!request.native_mtp_enabled).then(|| self.iteration_scheduler.generating());
         let decoding = self.enter_openai_summary(&decode_timer);
         let mut state =
             self.prepare_decode_state(request, session_id, prompt_prefill_sample, emit_token)?;

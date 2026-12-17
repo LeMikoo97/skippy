@@ -47,9 +47,16 @@ the `Event` enum.
 
 ## Verifying what a build sends
 
+Start an HTTP receiver that records the JSON body of `POST /batch/` and
+returns a successful response. Point the command at that receiver:
+
 ```bash
 SKIPPY_POSTHOG_HOST=http://127.0.0.1:8000 \
 SKIPPY_POSTHOG_KEY=phc_test \
 SKIPPY_ANALYTICS=1 \
   skippy doctor
 ```
+
+Look for `cli_command` with family `doctor`. The CLI starts analytics before
+dispatching the command and drains the queue at exit, even if the doctor
+checks report an error.

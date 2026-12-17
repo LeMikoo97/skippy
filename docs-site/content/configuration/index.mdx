@@ -97,6 +97,50 @@ JSON
 done
 ```
 
+### Use two models in one prompt
+
+List Qwen3 and Clef Flash in the same `serving.toml`. Skippy reads each GGUF to
+determine which operations its backend supports.
+
+```toml
+version = 1
+
+[[models]]
+id = "qwen"
+model = "Qwen/Qwen3-0.6B-GGUF:Q8_0"
+
+[[models]]
+id = "clef"
+model = "ggml-org/Clef-Flash-GGUF:Q4_K_M"
+```
+
+```sh
+skippy serve --settings serving.toml --prompt
+```
+
+An example session with the two models loaded follows.
+
+```text
+> :model clef
+> :decide
+Question (blank to cancel)> Which team should handle this ticket?
+Choices (comma-separated, blank for yes/no)> billing, technical, account
+decision> I was charged twice.
+  billing 97.4% · account 2.1% · technical 0.4%
+decision> :model qwen
+decision> :chat
+> Write a short reply asking for the invoice number.
+```
+
+Use `:model` to see the available IDs. Clef Flash serves decisions, so switch
+to Qwen before sending a chat message. Clef Flash defaults to a 2,048-token
+context for its full-batch read. Use the model's usual `ctx_size` setting if
+you need a different context size, up to 8,192 tokens. A shared `[defaults]`
+`ctx_size` applies to Clef Flash too, so when your language models need more
+than that, give the Clef Flash entry its own value under `[models.settings]`.
+[Prompt commands](/cli/#prompt) ·
+[Supported decision models](/running-models/decision-models/)
+
 ### Pin each model to a specific GPU
 
 Use a runtime that can see both GPUs. Find two distinct `stable_id` values in

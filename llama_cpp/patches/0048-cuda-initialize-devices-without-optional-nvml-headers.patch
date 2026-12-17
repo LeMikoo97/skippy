@@ -1,4 +1,4 @@
-From 8f04f057c6906cd640b105d6a7ebc46fbb738e5f Mon Sep 17 00:00:00 2001
+From 082c5d62dad41bfe4baf7e9788ec91fc9c3c79c4 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:18:03 +1100
 Subject: [PATCH] cuda: retain device initialization without optional NVML
@@ -9,10 +9,10 @@ Subject: [PATCH] cuda: retain device initialization without optional NVML
  1 file changed, 15 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index caf78523d..d0be6ef4b 100644
+index c35b4a1db70556643cdc607d049ac6be78ecc5fc..c7f2e5dd79037ff9b809ed6e868ae20c839b619f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -101,8 +101,11 @@
+@@ -97,8 +97,11 @@
  #include <vector>
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -24,7 +24,7 @@ index caf78523d..d0be6ef4b 100644
  #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  
  static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
-@@ -322,6 +325,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -318,6 +321,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
      total_vram = 0;
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -32,7 +32,7 @@ index caf78523d..d0be6ef4b 100644
  #if defined(_WIN32)
      // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows.
      dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
-@@ -355,10 +359,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -351,10 +355,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
      const auto get_brand = reinterpret_cast<decltype(&nvmlDeviceGetBrand)>(get_symbol("nvmlDeviceGetBrand"));
      const bool nvml_initialized = init && shutdown && get_device && get_brand && init() == NVML_SUCCESS;
  
@@ -46,7 +46,7 @@ index caf78523d..d0be6ef4b 100644
          if (!fast_bf16_hardware_available(cc) || !nvml_initialized) {
              return false;
          }
-@@ -376,6 +383,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -372,6 +379,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
                                brand == NVML_BRAND_NVIDIA_RTX;
          }
          return prefer_fp32_acc;
@@ -60,7 +60,7 @@ index caf78523d..d0be6ef4b 100644
      };
  #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  
-@@ -478,7 +492,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -475,7 +489,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
  #endif  // defined(GGML_USE_HIP)
      }
  
@@ -69,6 +69,3 @@ index caf78523d..d0be6ef4b 100644
      if (nvml_initialized) {
          (void) shutdown();
      }
--- 
-2.56.0
-

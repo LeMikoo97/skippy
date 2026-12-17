@@ -1,4 +1,4 @@
-From e2bbf26a8fe03bd2cb5568038b67cf1aeaa01d47 Mon Sep 17 00:00:00 2001
+From d5a40d3f75704cfcc46e186c8e919f8db7296a05 Mon Sep 17 00:00:00 2001
 From: James Dumay <jameswdumay@gmail.com>
 Date: Fri, 6 Nov 2026 10:32:22 -0800
 Subject: [PATCH] models: add inkling family support
@@ -49,10 +49,10 @@ Subject: [PATCH] models: add inkling family support
  create mode 100644 tools/mtmd/models/inkling.cpp
 
 diff --git a/common/chat.cpp b/common/chat.cpp
-index bb94efd04..ddc7f4ff9 100644
+index 5a44cec445069f962c31b371ff6b7664512b32b9..e888a807f2d188390f1dec61440ee03b623d979e 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
-@@ -1424,6 +1424,14 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const
+@@ -1488,6 +1488,14 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const
          return common_chat_params_init_cohere2moe;
      }
  
@@ -67,7 +67,7 @@ index bb94efd04..ddc7f4ff9 100644
      if (is_lfm2_template(src)) {
          LOG_DBG("Using specialized template: LFM2\n");
          return common_chat_params_init_lfm2_tokens;
-@@ -1499,8 +1507,8 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const
+@@ -1563,8 +1571,8 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const
  
      // Inkling 1 and 2
      if (is_inkling_template(src)) {
@@ -79,7 +79,7 @@ index bb94efd04..ddc7f4ff9 100644
  
      return nullptr;
 diff --git a/common/parsers/inkling.cpp b/common/parsers/inkling.cpp
-index 9c30cdb87..2df36c466 100644
+index 082bd86fdfd205cf4d51c191d937ce0003ffdf45..8009b793c70d1ec3716d1a62ef8e1800397f79db 100644
 --- a/common/parsers/inkling.cpp
 +++ b/common/parsers/inkling.cpp
 @@ -49,7 +49,7 @@ static void inkling_split_media(common_chat_prompt & prompt) {
@@ -91,7 +91,7 @@ index 9c30cdb87..2df36c466 100644
                                                     const autoparser::generation_params & inputs) {
      common_chat_params data;
  
-@@ -163,3 +163,120 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template &
+@@ -161,3 +161,120 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template &
  
      return data;
  }
@@ -213,7 +213,7 @@ index 9c30cdb87..2df36c466 100644
 +    return data;
 +}
 diff --git a/common/parsers/parsers.h b/common/parsers/parsers.h
-index 867403370..924eec391 100644
+index 867403370968f45a52813a2ae8ab1406b9ab813e..924eec3914fb3f35857738d97cc0f93ce663fe1a 100644
 --- a/common/parsers/parsers.h
 +++ b/common/parsers/parsers.h
 @@ -57,7 +57,7 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
@@ -235,7 +235,7 @@ index 867403370..924eec391 100644
  common_chat_params common_chat_params_init_lfm2(const common_chat_template & tmpl, const autoparser::generation_params & inputs, bool tool_list_tokens);
  
 diff --git a/common/parsers/sources.cmake b/common/parsers/sources.cmake
-index 934e22673..5d18e50e0 100644
+index 934e22673e899ac24ba8d8dc4e010e5dbcb2f250..5d18e50e0e50b8064f38a2d79adda055c85f8887 100644
 --- a/common/parsers/sources.cmake
 +++ b/common/parsers/sources.cmake
 @@ -15,6 +15,7 @@ set(LLAMA_CHAT_PARSERS_SOURCES
@@ -248,7 +248,7 @@ index 934e22673..5d18e50e0 100644
      ${CMAKE_CURRENT_LIST_DIR}/minicpm5.cpp
 diff --git a/models/templates/Inkling.jinja b/models/templates/Inkling.jinja
 new file mode 100644
-index 000000000..95874d23d
+index 0000000000000000000000000000000000000000..95874d23d765ab04484e5e1162f78181b861ddd1
 --- /dev/null
 +++ b/models/templates/Inkling.jinja
 @@ -0,0 +1,514 @@
@@ -767,10 +767,10 @@ index 000000000..95874d23d
 +{%- endif -%}
 +{#- Unsloth translation to jinja from TML's parser #}
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index afae947cb..c653c7422 100644
+index d3b46066600fe1df2f4d003ec2ba1d5814692616..9cb8279de2c04e4588d587eb058d9c4b4fd8a861 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -187,6 +187,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+@@ -189,6 +189,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
      { LLM_ARCH_INKLING2,         "inkling2"         },
      { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
      { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
@@ -778,7 +778,7 @@ index afae947cb..c653c7422 100644
      { LLM_ARCH_UNKNOWN,          "(unknown)"        },
  };
  
-@@ -465,6 +466,18 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -470,6 +471,18 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
      { LLM_KV_LILICORR_MLP_HIDDEN_SIZE,   "lilicorr.mlp_hidden_size"  },
  
      { LLM_KV_SHORTCONV_L_CACHE, "%s.shortconv.l_cache" },
@@ -797,7 +797,7 @@ index afae947cb..c653c7422 100644
      // sentence-transformers dense modules feature dims
      { LLM_KV_DENSE_2_FEAT_IN,        "%s.dense_2_feat_in"  },
      { LLM_KV_DENSE_2_FEAT_OUT,       "%s.dense_2_feat_out" },
-@@ -1504,6 +1517,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
+@@ -1536,6 +1549,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
          case LLM_ARCH_ZONOS3:
          case LLM_ARCH_INKLING2:
          case LLM_ARCH_INKLING2_LOOP:
@@ -805,19 +805,19 @@ index afae947cb..c653c7422 100644
              return true;
          default:
              return false;
-@@ -1607,6 +1621,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
-         case LLM_ARCH_KIMI_K3:
+@@ -1645,6 +1659,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
          case LLM_ARCH_KIMI_K31:
+         case LLM_ARCH_RAON1_MINI:
          case LLM_ARCH_QWEN3TTS:
 +        case LLM_ARCH_INKLING:
          case LLM_ARCH_LIMITE:
              return false;
          default:
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index e00b9e4dd..53b7c5c4d 100644
+index b36f0fb7f402c117213a18912bc50e1ce18aa45f..f89d2c95a568732185a08dc2de9fd5a243db9c5e 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -191,6 +191,7 @@ enum llm_arch {
+@@ -193,6 +193,7 @@ enum llm_arch {
      LLM_ARCH_INKLING2,
      LLM_ARCH_INKLING2_LOOP,
      LLM_ARCH_DOMYN_EDGE,
@@ -825,7 +825,7 @@ index e00b9e4dd..53b7c5c4d 100644
      LLM_ARCH_UNKNOWN,
  };
  
-@@ -513,6 +514,17 @@ enum llm_kv {
+@@ -518,6 +519,17 @@ enum llm_kv {
  
      LLM_KV_SHORTCONV_L_CACHE,
  
@@ -843,7 +843,7 @@ index e00b9e4dd..53b7c5c4d 100644
      LLM_KV_XIELU_ALPHA_N,
      LLM_KV_XIELU_ALPHA_P,
      LLM_KV_XIELU_BETA,
-@@ -613,6 +625,10 @@ enum llm_tensor {
+@@ -618,6 +630,10 @@ enum llm_tensor {
      LLM_TENSOR_FFN_DOWN_CHEXPS,
      LLM_TENSOR_FFN_GATE_CHEXPS,
      LLM_TENSOR_FFN_UP_CHEXPS,
@@ -854,7 +854,7 @@ index e00b9e4dd..53b7c5c4d 100644
      LLM_TENSOR_FFN_EXP_PROBS_B,
      LLM_TENSOR_FFN_EXP_PROBS_B_VL,
      LLM_TENSOR_FFN_LATENT_DOWN,
-@@ -879,6 +895,14 @@ enum llm_tensor {
+@@ -883,6 +899,14 @@ enum llm_tensor {
      LLM_TENSOR_SHORTCONV_CONV,
      LLM_TENSOR_SHORTCONV_INPROJ,
      LLM_TENSOR_SHORTCONV_OUTPROJ,
@@ -870,10 +870,10 @@ index e00b9e4dd..53b7c5c4d 100644
      LLM_TENSOR_VISEXP_ATTN_OUT,
      LLM_TENSOR_VISEXP_FFN_GATE,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index ed4909fc1..6bcb9a71c 100644
+index 6f820599c94c7dd0944bb762221bef7606bfae9e..ff653874873ae6ff96922e1bb008ce371033912b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -275,6 +275,12 @@ llama_context::llama_context(
+@@ -284,6 +284,12 @@ llama_context::llama_context(
          }
      }
  
@@ -887,10 +887,10 @@ index ed4909fc1..6bcb9a71c 100644
      // the trunk tensors through ctx_other (see graph_mtp in nemotron-h-moe.cpp).
      // Without this clause the constructor silently drops params.ctx_other and
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 8337d9203..6641a9ace 100644
+index 2e62d075c42f900ac7317360251c45f3aef7d9e8..c32fcdde2176b24da4e2504aa2f92f2a6d44abe0 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4176,10 +4176,27 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3956,10 +3956,27 @@ ggml_tensor * llm_graph_context::build_attn_mha(
  
      ggml_tensor * cur;
  
@@ -902,7 +902,7 @@ index 8337d9203..6641a9ace 100644
 +    const bool use_flash_attn = cparams.flash_attn && (kq_b == nullptr || fold_kq_b_into_mask);
      GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
      if (use_flash_attn) {
--        GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
+-        GGML_ASSERT(kq_b == nullptr && "Flash attention does not support dense KQ bias");
 +        ggml_tensor * fa_mask = kq_mask;
 +        if (fold_kq_b_into_mask) {
 +            ggml_tensor * bias = ggml_cont(ctx0, kq_b);
@@ -918,9 +918,9 @@ index 8337d9203..6641a9ace 100644
 +            cb(fa_mask, "kq_mask_biased", il);
 +        }
  
-         if (v_trans) {
-             v = ggml_transpose(ctx0, v);
-@@ -4195,10 +4212,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+         if (k_scale) {
+             q = ggml_mul(ctx0, q, k_scale);
+@@ -3979,10 +3996,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          }
  
          if (kv_rows) {
@@ -934,7 +934,7 @@ index 8337d9203..6641a9ace 100644
          }
          res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
-index ec7a529c9..d7b920106 100644
+index ec7a529c91861d6196f018f4002db2dbc9af6cf5..d7b9201061bd891bb6298580edecde8ffcfdc04b 100644
 --- a/src/llama-hparams.cpp
 +++ b/src/llama-hparams.cpp
 @@ -217,7 +217,7 @@ uint32_t llama_hparams::n_embd_k_idx(uint32_t il) const {
@@ -947,7 +947,7 @@ index ec7a529c9..d7b920106 100644
      }
  
 diff --git a/src/llama-hparams.h b/src/llama-hparams.h
-index b8f428a7f..03bee2bd7 100644
+index 0e74e3e33cc058e9cfc9f616ebc7e97736abd348..12486b9e65304a192a2463f2970924c1de8bca5f 100644
 --- a/src/llama-hparams.h
 +++ b/src/llama-hparams.h
 @@ -107,9 +107,17 @@ struct llama_hparams {
@@ -970,11 +970,11 @@ index b8f428a7f..03bee2bd7 100644
      std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
      std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_arr;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index de4ce268a..7f7848143 100644
+index 741c65b0b50449a23f51c1e8f548eeb46e9d2a93..bc8fdc0585c52bc840e7a8f133b2b9dc90baa4c6 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -3596,7 +3596,7 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch
-     }
+@@ -3762,7 +3762,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
+     ggml_backend_tensor_set(tail_idxs, tail_idxs_data.data(), 0, ggml_nbytes(tail_idxs));
  }
  
 -void llama_kv_cache::set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
@@ -982,7 +982,7 @@ index de4ce268a..7f7848143 100644
      const int64_t n_tokens = ubatch->n_tokens;
  
      GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-@@ -3606,7 +3606,16 @@ void llama_kv_cache::set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatc
+@@ -3772,7 +3772,16 @@ void llama_kv_cache::set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatc
      const int64_t n_kv = dst->ne[0];
      GGML_ASSERT(dst->ne[1] == n_tokens);
  
@@ -1000,7 +1000,7 @@ index de4ce268a..7f7848143 100644
      for (int64_t i = 0; i < n_tokens; ++i) {
          const llama_seq_id seq_id = ubatch->seq_id[i][0];
  
-@@ -3617,8 +3626,10 @@ void llama_kv_cache::set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatc
+@@ -3783,8 +3792,10 @@ void llama_kv_cache::set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatc
          for (int64_t j = 0; j < n_kv; ++j) {
              // use the ACTUAL absolute position in the KV cell; physical slot order is not monotonic
              int32_t rel = (int32_t) extent; // zero-bias column
@@ -1013,7 +1013,7 @@ index de4ce268a..7f7848143 100644
                  if (d >= 0 && d < (llama_pos) extent) {
                      rel = (int32_t) d;
                  }
-@@ -4893,8 +4904,9 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+@@ -5068,8 +5079,9 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
      kv->set_input_relative_pos(dst, ubatch, extent);
  }
  
@@ -1026,10 +1026,10 @@ index de4ce268a..7f7848143 100644
  
  void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 0ed753c83..bcfd0793a 100644
+index 1be118c4d8d8c599685f6be7ddc180782088546e..b719f22c1857bc6d9550800fa7dc70d14508394b 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -346,7 +346,7 @@ public:
+@@ -355,7 +355,7 @@ public:
  
      // inkling: fill dst I32 [n_kv, n_tokens] with flat rel-bias gather indices,
      // idx(i, j) = i*(extent + 1) + rel; empty/out-of-band cells map to the zero-bias column `extent`
@@ -1038,9 +1038,9 @@ index 0ed753c83..bcfd0793a 100644
  
      // true if llama_kv_cell_ext holds information that has to survive a state save/restore
      bool has_cell_ext() const;
-@@ -574,7 +574,7 @@ public:
-     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
-     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+@@ -588,7 +588,7 @@ public:
+     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+             const llama_ubatch * ubatch, uint32_t kpool) const;
      void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 -    void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const; // inkling
 +    void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, const ggml_tensor * rows = nullptr) const; // inkling
@@ -1048,10 +1048,10 @@ index 0ed753c83..bcfd0793a 100644
      // see llama_kv_cache::get_prev_tokens()
      void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index bfaa02278..61e9f9ba2 100644
+index f522436951c2f5d15b97d2d0d268e461c85418a4..e3a295b99e4ecb01b90824e1728ff2024cf74588 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -402,6 +402,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+@@ -407,6 +407,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
              return new llama_model_kolibri1(params);
          case LLM_ARCH_DOMYN_EDGE:
              return new llama_model_domyn_edge(params);
@@ -1060,7 +1060,7 @@ index bfaa02278..61e9f9ba2 100644
          default:
              throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
      }
-@@ -3559,8 +3561,19 @@ llama_memory_i * llama_model::create_memory(
+@@ -3517,8 +3519,19 @@ llama_memory_i * llama_model::create_memory(
                              return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
                          };
                      } else if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_ZAYA1) {
@@ -1080,7 +1080,7 @@ index bfaa02278..61e9f9ba2 100644
                      } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
                          filter_attn = [&](uint32_t il) {
                              return !hparams.is_recr(il) && hparams.n_ff(il) == 0;
-@@ -3949,6 +3962,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -3910,6 +3923,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_INKLING2:
          case LLM_ARCH_INKLING2_LOOP:
          case LLM_ARCH_KOKORO:
@@ -1089,10 +1089,10 @@ index bfaa02278..61e9f9ba2 100644
  
          // use what we call a normal RoPE, operating on pairs of consecutive head values
 diff --git a/src/llama-model.h b/src/llama-model.h
-index d97642d94..cc346a3bb 100644
+index b7480fd9d012afe77b764ef1e1c1e75e833d4352..c841eae96638845f2db50326545b31abbda1d515 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -720,6 +720,15 @@ struct llama_layer {
+@@ -685,6 +685,15 @@ struct llama_layer {
  
      struct llama_layer_nextn nextn;
  
@@ -1109,10 +1109,10 @@ index d97642d94..cc346a3bb 100644
  };
  
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 22129eda2..71ab394e2 100644
+index 7dc9cf36a28af65765cf6af1d95804132c2181e6..69a453e15d250a7dd92551d7fcff0e1a8bd61090 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
-@@ -372,6 +372,16 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+@@ -362,6 +362,16 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
      quantize &= name.find("conv_dw") == std::string::npos;
      quantize &= name.rfind("a.gen.wav.quant.", 0) != 0;
  
@@ -1130,10 +1130,10 @@ index 22129eda2..71ab394e2 100644
      quantize &= name.find("indexer.k_proj.weight") == std::string::npos;
      quantize &= name.find("indexer.q_proj.weight") == std::string::npos;
 diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index 0a95e3c14..f46e29d79 100644
+index 6f168fa5535c55014f8d5103ae37ec6a572f877a..1ad23e1ef94b69c517e81249005e06b1a71f93a0 100644
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
-@@ -461,6 +461,12 @@ struct llm_tokenizer_bpe : llm_tokenizer {
+@@ -470,6 +470,12 @@ struct llm_tokenizer_bpe : llm_tokenizer {
                      "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
                  };
                  break;
@@ -1146,7 +1146,7 @@ index 0a95e3c14..f46e29d79 100644
              case LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI:
                  // Same lookaheads as GPT4O but with \p{M} added so combining marks
                  // (diacritics) attach to their base letters. Avoids excessive
-@@ -2675,6 +2681,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -2683,6 +2689,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                  special_bos_id = LLAMA_TOKEN_NULL;
                  clean_spaces = false;
                  ignore_merges = true;
@@ -1158,20 +1158,20 @@ index 0a95e3c14..f46e29d79 100644
                  tokenizer_pre == "granite-embed-multi-97m") {
                  pre_type = LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI;
 diff --git a/src/llama-vocab.h b/src/llama-vocab.h
-index 9345275f5..d2ede7025 100644
+index b3e8cd7e18b6304c595c43c4457a08df4a2c22ae..dbaa5af91531c1b94e221567ef3dc6c61c5b1673 100644
 --- a/src/llama-vocab.h
 +++ b/src/llama-vocab.h
-@@ -76,6 +76,7 @@ enum llama_vocab_pre_type {
-     LLAMA_VOCAB_PRE_TYPE_SOPRANO           = 65,
+@@ -78,6 +78,7 @@ enum llama_vocab_pre_type {
      LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3       = 66,
      LLAMA_VOCAB_PRE_TYPE_ZONOS3            = 67,
-+    LLAMA_VOCAB_PRE_TYPE_INKLING           = 68,
+     LLAMA_VOCAB_PRE_TYPE_RAON              = 68,
++    LLAMA_VOCAB_PRE_TYPE_INKLING           = 69,
  };
  
  // HF Metaspace pre-tokenizer prepend_scheme
 diff --git a/src/models/inkling.cpp b/src/models/inkling.cpp
 new file mode 100644
-index 000000000..b8cc55734
+index 0000000000000000000000000000000000000000..3fdbfa1c466c2cd0481376b8ef1e2cc072f0b2e4
 --- /dev/null
 +++ b/src/models/inkling.cpp
 @@ -0,0 +1,691 @@
@@ -1627,7 +1627,7 @@ index 000000000..b8cc55734
 +            }
 +
 +            cur = build_attn(inp_attn,
-+                    layer.wo, NULL, NULL,
++                    layer.wo, NULL,
 +                    q, k, v, kq_b, nullptr, nullptr, 1.0f, il);
 +        cb(cur, "inkling_attn_o", il);
 +
@@ -1636,9 +1636,9 @@ index 000000000..b8cc55734
 +
 +    auto build_dense_ffn = [&](ggml_tensor * cur, int il) -> ggml_tensor * {
 +        cur = build_ffn(cur,
-+                model.layers[il].ffn_up,   NULL, NULL,
-+                model.layers[il].ffn_gate, NULL, NULL,
-+                model.layers[il].ffn_down, NULL, NULL,
++                model.layers[il].ffn_up,   NULL,
++                model.layers[il].ffn_gate, NULL,
++                model.layers[il].ffn_down, NULL,
 +                NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
 +        cur = ggml_mul(ctx0, cur, model.layers[il].ffn_gscale);
 +        cb(cur, "inkling_dense_ffn_out", il);
@@ -1867,10 +1867,10 @@ index 000000000..b8cc55734
 +    ggml_build_forward_expand(gf, cur);
 +}
 diff --git a/src/models/models.h b/src/models/models.h
-index 576992878..33f78299e 100644
+index 79894ed8bcf95ff37bca871e92111a1ab66bd512..c7055c96d81ad33e2ab9798e49957e8092962794 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2646,6 +2646,22 @@ struct llama_model_zaya1 : public llama_model_base {
+@@ -2893,6 +2893,22 @@ struct llama_model_zaya1 : public llama_model_base {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
@@ -1894,7 +1894,7 @@ index 576992878..33f78299e 100644
      llama_model_smallthinker(const struct llama_model_params & params) : llama_model_base(params) {}
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/nemotron-h-moe.cpp b/src/models/nemotron-h-moe.cpp
-index 055b95dee..684aeed66 100644
+index 90d07963c1d5ee19aeff6f22f60d3cf7f978d639..196aa38a2e41335fe697c6f1c4d7a13a125e8df6 100644
 --- a/src/models/nemotron-h-moe.cpp
 +++ b/src/models/nemotron-h-moe.cpp
 @@ -23,7 +23,7 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
@@ -1907,7 +1907,7 @@ index 055b95dee..684aeed66 100644
      ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens
                            : (model.tok_embd          ? model.tok_embd
 diff --git a/src/skippy/speculative_decoding.cpp b/src/skippy/speculative_decoding.cpp
-index 3fb86667d..8a53ceb51 100644
+index 3fb86667d61e1c68748faa9133a7952ebd4af596..8a53ceb51250d70a1f6d47d3d08314069355fc3f 100644
 --- a/src/skippy/speculative_decoding.cpp
 +++ b/src/skippy/speculative_decoding.cpp
 @@ -8,6 +8,7 @@
@@ -2054,7 +2054,7 @@ index 3fb86667d..8a53ceb51 100644
          draft_limit = std::min<size_t>(draft_limit, mtp_depth_scope.depth_count);
      }
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index e61bde084..2a272cb51 100644
+index 49d9417d4c88bed9351ce53beeea46bae6088f58..39af725c3168439c233f4b355ef825cc6af2d443 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -3273,6 +3273,97 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
@@ -2155,7 +2155,7 @@ index e61bde084..2a272cb51 100644
      {
          // Google Gemma 2 2B - does not support tool calling
          auto tst = peg_tester("models/templates/google-gemma-2-2b-it.jinja");
-@@ -8525,6 +8616,28 @@ static void test_template_generation_prompt() {
+@@ -8782,6 +8873,28 @@ static void test_template_generation_prompt() {
          check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>\nI'm");
      }
  
@@ -2184,7 +2184,7 @@ index e61bde084..2a272cb51 100644
      {
          // Preserve canonical "none" while keeping the boolean aliases disabled.
          auto render_disabled = [](const char * template_path) {
-@@ -8558,6 +8671,8 @@ static void test_template_generation_prompt() {
+@@ -8815,6 +8928,8 @@ static void test_template_generation_prompt() {
          assert_contains(qwen, "<think>\n\n</think>\n\n");
          const auto gpt_oss = render_disabled("models/templates/openai-gpt-oss-120b.jinja").str();
          assert_contains(gpt_oss, "Reasoning: none");
@@ -2194,10 +2194,10 @@ index e61bde084..2a272cb51 100644
  }
  
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index d6f539da2..96956d379 100644
+index 37115641bb4cd65b42d531f6939621c5061a2bef..cf1e093488bfa856bdcad8358a1edb93756493db 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -1393,6 +1393,10 @@ static bool arch_supported(const llm_arch arch) {
+@@ -1474,6 +1474,10 @@ static bool arch_supported(const llm_arch arch) {
      if (arch == LLM_ARCH_DEEPSEEK2OCR) {
          return false;
      }
@@ -2209,7 +2209,7 @@ index d6f539da2..96956d379 100644
  #ifdef GGML_USE_WEBGPU
      if (arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_QWEN4EXP ||
 diff --git a/tests/test-mtmd-impl.cpp b/tests/test-mtmd-impl.cpp
-index e24365e59..1fe21d1ec 100644
+index 319811b77315755f760e2c028fe24ae038a1682b..ef7a87c078bcc7b34960dde2aec8e09c9281776e 100644
 --- a/tests/test-mtmd-impl.cpp
 +++ b/tests/test-mtmd-impl.cpp
 @@ -2,6 +2,7 @@
@@ -2290,7 +2290,7 @@ index e24365e59..1fe21d1ec 100644
      mtmd_hparams hparams;
      hparams.image_longest_edge = 1540;
 diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
-index d5e26d984..8c109c1e9 100644
+index d5e26d9849a985ae6ae29a1c7011bf7ab61ec0a2..8c109c1e9ab8fa8d88a5f3d0f11a14ea364c278d 100644
 --- a/tests/test-skippy-kv-page-export.cpp
 +++ b/tests/test-skippy-kv-page-export.cpp
 @@ -1,4 +1,8 @@
@@ -2365,11 +2365,11 @@ index d5e26d984..8c109c1e9 100644
          fprintf(stderr, "graph cache capabilities do not cover complete state\n");
          return 1;
 diff --git a/tools/mtmd/CMakeLists.txt b/tools/mtmd/CMakeLists.txt
-index cd9810e6d..2132bf861 100644
+index 273c5148f4180f05f978b75dea8537a68e5e8542..4a2fdf69cc175dcdb2415fc9d2e4ea310531670f 100644
 --- a/tools/mtmd/CMakeLists.txt
 +++ b/tools/mtmd/CMakeLists.txt
-@@ -56,6 +56,7 @@ add_library(mtmd
-             models/hunyuanvl.cpp
+@@ -57,6 +57,7 @@ add_library(mtmd
+             models/hy-v4.cpp
              models/inkling2v.cpp
              models/internvl.cpp
 +            models/inkling.cpp
@@ -2378,7 +2378,7 @@ index cd9810e6d..2132bf861 100644
              models/nemotron-v2-vl.cpp
 diff --git a/tools/mtmd/models/inkling.cpp b/tools/mtmd/models/inkling.cpp
 new file mode 100644
-index 000000000..71041023a
+index 0000000000000000000000000000000000000000..71041023a3b7918852dcb7fc884ae7a98e30cfdd
 --- /dev/null
 +++ b/tools/mtmd/models/inkling.cpp
 @@ -0,0 +1,105 @@
@@ -2488,7 +2488,7 @@ index 000000000..71041023a
 +    return gf;
 +}
 diff --git a/tools/mtmd/models/models.h b/tools/mtmd/models/models.h
-index 278fcdb27..05b685d8b 100644
+index b47574157090bbe71493c13bbc6902ec31b1de28..b895d3589beea9c1976cc53d3f6f766531598adc 100644
 --- a/tools/mtmd/models/models.h
 +++ b/tools/mtmd/models/models.h
 @@ -18,6 +18,17 @@ struct mtmd_graph_siglip : mtmd_graph {
@@ -2510,10 +2510,10 @@ index 278fcdb27..05b685d8b 100644
      mtmd_graph_gemma4v(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
      ggml_cgraph * build() override;
 diff --git a/tools/mtmd/mtmd-audio.cpp b/tools/mtmd/mtmd-audio.cpp
-index 53c2cbb27..0428eec60 100644
+index bfea3a364a48c426a19f6ab627835f85cd3b9882..612555deef8f9ac67d496d136fb836b536313112 100644
 --- a/tools/mtmd/mtmd-audio.cpp
 +++ b/tools/mtmd/mtmd-audio.cpp
-@@ -506,6 +506,78 @@ static bool log_mel_spectrogram(
+@@ -494,6 +494,78 @@ static bool log_mel_spectrogram(
      return true;
  }
  
@@ -2593,7 +2593,7 @@ index 53c2cbb27..0428eec60 100644
  // mtmd_audio_preprocessor_whisper
  //
 diff --git a/tools/mtmd/mtmd-audio.h b/tools/mtmd/mtmd-audio.h
-index 3710f7c54..bb7295c96 100644
+index 7ca00190cf7a7e39b8f0660ad48a997035d8a2a8..e3adfe7cb8ad957e7be240ccf8be40fd70505220 100644
 --- a/tools/mtmd/mtmd-audio.h
 +++ b/tools/mtmd/mtmd-audio.h
 @@ -155,6 +155,18 @@ struct mtmd_audio_preprocessor_vibevoice_asr : mtmd_audio_preprocessor {
@@ -2616,7 +2616,7 @@ index 3710f7c54..bb7295c96 100644
      mtmd_audio_preprocessor_conformer(const mtmd_model * model) : mtmd_audio_preprocessor(model) {}
      mtmd_audio_preprocessor_conformer(const mtmd_hparams & hparams, ggml_backend_sched_t sched) : mtmd_audio_preprocessor(hparams, sched) {}
 diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
-index a22f41d37..adaf1fe74 100644
+index 576f27b836a06a465fd364d23ba49157ff082d4d..345f10f6c4fbea8acac916865587261de23c23a1 100644
 --- a/tools/mtmd/mtmd-graph.cpp
 +++ b/tools/mtmd/mtmd-graph.cpp
 @@ -752,6 +752,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const
@@ -2631,7 +2631,7 @@ index a22f41d37..adaf1fe74 100644
          case PROJECTOR_TYPE_IDEFICS3:
          case PROJECTOR_TYPE_COHERE2V:
 diff --git a/tools/mtmd/mtmd-image.cpp b/tools/mtmd/mtmd-image.cpp
-index c69930f85..479975350 100644
+index c69930f8597f36de1e21f26c6a47a870f738cb91..47997535068bb9f5c7812cfef89ccb46dc381f99 100644
 --- a/tools/mtmd/mtmd-image.cpp
 +++ b/tools/mtmd/mtmd-image.cpp
 @@ -512,6 +512,78 @@ private:
@@ -2714,7 +2714,7 @@ index c69930f85..479975350 100644
  // mtmd_image_preprocessor_llava_uhd
  //
 diff --git a/tools/mtmd/mtmd-image.h b/tools/mtmd/mtmd-image.h
-index b11f001ab..4a03e6873 100644
+index b11f001ab6793a61df917dd9817e2ec1c1ae5f1a..4a03e6873c25b3e595108b736e1ee77d855962e0 100644
 --- a/tools/mtmd/mtmd-image.h
 +++ b/tools/mtmd/mtmd-image.h
 @@ -26,6 +26,20 @@ struct mtmd_image_preproc_out {
@@ -2752,7 +2752,7 @@ index b11f001ab..4a03e6873 100644
  // if image_resize_pad is true, the resized image will be padded, otherwise it will be either stretched or center-cropped depending on image_resize_pad
  // this is used by models with native support for dynamic image size, for example: Qwen-VL, Pixtral, Kimi-VL, etc
 diff --git a/tools/mtmd/mtmd-impl.h b/tools/mtmd/mtmd-impl.h
-index 12bc9728d..8e4fa50c7 100644
+index d6b32fae4f8b71d4f3eee80ffe1d05026f79c016..77c38d8d3cf2c1c625269fffafddf32aeeb513c3 100644
 --- a/tools/mtmd/mtmd-impl.h
 +++ b/tools/mtmd/mtmd-impl.h
 @@ -466,6 +466,13 @@
@@ -2777,7 +2777,7 @@ index 12bc9728d..8e4fa50c7 100644
      PROJECTOR_TYPE_MLP,
      PROJECTOR_TYPE_MLP_NORM,
      PROJECTOR_TYPE_LDP,
-@@ -640,6 +648,7 @@ enum projector_type {
+@@ -641,6 +649,7 @@ enum projector_type {
  };
  
  static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -2786,7 +2786,7 @@ index 12bc9728d..8e4fa50c7 100644
      { PROJECTOR_TYPE_LDP,               "ldp" },
      { PROJECTOR_TYPE_LDPV2,             "ldpv2"},
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index 570750b9b..608f82674 100644
+index 508dfbe94d81289b14925de592d1b5519e8e5c65..54e45bd1442767adf61438c9d9c91f77d7001092 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -294,6 +294,21 @@ struct mtmd_model_loader {
@@ -2811,7 +2811,7 @@ index 570750b9b..608f82674 100644
                  case PROJECTOR_TYPE_MLP:
                  case PROJECTOR_TYPE_MLP_NORM:
                  case PROJECTOR_TYPE_LDP:
-@@ -1620,7 +1635,8 @@ struct mtmd_model_loader {
+@@ -1637,7 +1652,8 @@ struct mtmd_model_loader {
              model.modality  == MTMD_MODALITY_VISION &&
              model.proj_type != PROJECTOR_TYPE_GEMMA3NV &&
              model.proj_type != PROJECTOR_TYPE_DEEPSEEKOCR &&
@@ -2821,7 +2821,7 @@ index 570750b9b..608f82674 100644
  
          model.patch_bias = get_tensor(TN_PATCH_BIAS, false);
          model.patch_embeddings_0 = get_tensor(TN_PATCH_EMBD,   has_patch_embd);
-@@ -1646,7 +1662,8 @@ struct mtmd_model_loader {
+@@ -1663,7 +1679,8 @@ struct mtmd_model_loader {
              model.proj_type != PROJECTOR_TYPE_VIBEVOICE_ASR &&
              model.proj_type != PROJECTOR_TYPE_CHATTERBOX &&
              model.proj_type != PROJECTOR_TYPE_CHATTERBOX_SPKENC &&
@@ -2831,7 +2831,7 @@ index 570750b9b..608f82674 100644
  
          // layers
          const int n_layers_to_load = has_standard_layers ? hparams.n_layer : 0;
-@@ -1888,6 +1905,23 @@ struct mtmd_model_loader {
+@@ -1905,6 +1922,23 @@ struct mtmd_model_loader {
          };
  
          switch (model.proj_type) {
@@ -2855,7 +2855,7 @@ index 570750b9b..608f82674 100644
              case PROJECTOR_TYPE_MLP:
              case PROJECTOR_TYPE_MLP_NORM:
                  {
-@@ -4747,6 +4781,16 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
+@@ -4791,6 +4825,16 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
      projector_type proj = proj_type;
  
      switch (proj) {
@@ -2872,7 +2872,7 @@ index 570750b9b..608f82674 100644
          case PROJECTOR_TYPE_MLP:
          case PROJECTOR_TYPE_MLP_NORM:
          case PROJECTOR_TYPE_JANUS_PRO:
-@@ -5146,6 +5190,10 @@ size_t mtmd_model::cbx_read_tensor(const char * name, float * out, size_t n_max)
+@@ -5194,6 +5238,10 @@ size_t mtmd_model::cbx_read_tensor(const char * name, float * out, size_t n_max)
  
  int mtmd_model::n_mmproj_embd() const {
      switch (proj_type) {
@@ -2884,7 +2884,7 @@ index 570750b9b..608f82674 100644
              return mm_model_block_1_block_2_1_b->ne[0];
          case PROJECTOR_TYPE_LDPV2:
 diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
-index 10c3154e8..4e49edd8d 100644
+index 10c3154e8b034088146953da0565c297ea5f58a5..4e49edd8df9cee8fb5c06a94c1d495a96324c541 100644
 --- a/tools/mtmd/mtmd-model.h
 +++ b/tools/mtmd/mtmd-model.h
 @@ -656,6 +656,12 @@ struct mtmd_code2wav {
@@ -2914,7 +2914,7 @@ index 10c3154e8..4e49edd8d 100644
      ggml_tensor * patch_norm_1_w = nullptr;
      ggml_tensor * patch_norm_1_b = nullptr;
 diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
-index d3564ed1a..a9b6379aa 100644
+index 4ea2217d04bb1d4d5de91cc05b81ac70c94e5b0a..3c8e858a10b69650c099da5b63639ebeb7b776a9 100644
 --- a/tools/mtmd/mtmd-subcontext.cpp
 +++ b/tools/mtmd/mtmd-subcontext.cpp
 @@ -170,6 +170,11 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
@@ -2941,7 +2941,7 @@ index d3564ed1a..a9b6379aa 100644
              {
                  const int grid_w = pos_w;            // image_size_width  / patch_size
 diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
-index fdac762ac..58d6e9dd3 100644
+index e99d25792acc1a318f8d5c2d2b88698488436169..58a8229b33c07b166a886d678b0c3ddd15fa0b8d 100644
 --- a/tools/mtmd/mtmd.cpp
 +++ b/tools/mtmd/mtmd.cpp
 @@ -1045,6 +1045,12 @@ struct mtmd_context {
@@ -2957,7 +2957,7 @@ index fdac762ac..58d6e9dd3 100644
              case PROJECTOR_TYPE_MLP:
              case PROJECTOR_TYPE_MLP_NORM:
              case PROJECTOR_TYPE_LDP:
-@@ -1424,6 +1430,13 @@ struct mtmd_context {
+@@ -1433,6 +1439,13 @@ struct mtmd_context {
  
          // set preprocessor
          switch (proj) {
@@ -2971,7 +2971,7 @@ index fdac762ac..58d6e9dd3 100644
              case PROJECTOR_TYPE_QWEN2A:
              case PROJECTOR_TYPE_QWEN25O:
                  {
-@@ -2093,23 +2106,35 @@ struct mtmd_tokenizer {
+@@ -2102,23 +2115,35 @@ struct mtmd_tokenizer {
                  }
  
                  size_t n_tokens = 0;
@@ -3013,6 +3013,3 @@ index fdac762ac..58d6e9dd3 100644
                  } else {
                      // other models, we only need the total number of tokens
                      image_tokens->nx = n_tokens;
--- 
-2.56.1
-

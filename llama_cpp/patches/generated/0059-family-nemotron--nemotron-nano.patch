@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/nemotron-h.cpp b/src/models/nemotron-h.cpp
-index ab312b370681c3c33e2fc5d985237a9943857bfa..8f22bbd0b0350224e97df4540b2f798008eece7a 100644
+index 813c10954061222ba0961a495ae724810242118b..89c7148434b2c70297cd4055d52ba3e78ecb71bb 100644
 --- a/src/models/nemotron-h.cpp
 +++ b/src/models/nemotron-h.cpp
-@@ -221,6 +221,8 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
+@@ -212,6 +212,8 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
      const bool extract_final_inp = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index ab312b370681c3c33e2fc5d985237a9943857bfa..8f22bbd0b0350224e97df4540b2f7980
          res->t_layer_inp[il] = inpL;
  
          struct ggml_tensor * inpSA = inpL;
-@@ -250,6 +252,7 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
+@@ -241,6 +243,7 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
  
          // input for next layer
          inpL = cur;

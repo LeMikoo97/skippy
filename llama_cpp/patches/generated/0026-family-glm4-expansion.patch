@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/chatglm.cpp b/src/models/chatglm.cpp
-index e7442b75f981d5700f6ac704a1d3fcafe15e8ca4..eefb617808b8cb495742e9d8142e149724105547 100644
+index 917afd802f0a6a56641334ef17df4361c38678d9..fbb5e7290c5f1e06b5865d4b2407dd855377705f 100644
 --- a/src/models/chatglm.cpp
 +++ b/src/models/chatglm.cpp
 @@ -73,6 +73,8 @@ llama_model_chatglm::graph::graph(const llm_graph_params & params) : llm_graph_c

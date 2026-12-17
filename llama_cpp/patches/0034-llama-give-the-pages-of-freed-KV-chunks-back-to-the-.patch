@@ -1,4 +1,4 @@
-From 10daa0408eb557e98b5c1e18c99341f9ad52cd69 Mon Sep 17 00:00:00 2001
+From 61e0d42ee958d76a1129e1ddf7524651eaa3b8b0 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Mon, 9 Nov 2026 10:27:08 +1100
 Subject: [PATCH] llama: give the pages of freed KV chunks back to the kernel
@@ -28,7 +28,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  3 files changed, 177 insertions(+), 1 deletion(-)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 42c5c9436..778c4de61 100644
+index 569aa54b4d950ec6711af877fa1549a0861b080e..1053cebfe58bf82c484e90ca9518d6bfecf28bec 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -15,13 +15,66 @@
@@ -254,7 +254,7 @@ index 42c5c9436..778c4de61 100644
  
      for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index e3f1cbbfa..6cda2cc51 100644
+index 7f0ba31bac728c4d17e20c4ee232b109ce9299b1..21c2e18e5b84fa62bd271135567ce9a84a7d5f79 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -5,6 +5,7 @@
@@ -289,7 +289,7 @@ index e3f1cbbfa..6cda2cc51 100644
      void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
  
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
-index 8775a4e6b..94caf7c83 100644
+index 8775a4e6bb52842f4e2e8efd4c8728ae01697002..94caf7c83d2f13b6e879905d3f0de2658a027362 100644
 --- a/src/llama-kv-cells.h
 +++ b/src/llama-kv-cells.h
 @@ -139,6 +139,13 @@ public:
@@ -306,6 +306,3 @@ index 8775a4e6b..94caf7c83 100644
      uint32_t get_used() const {
          return used.size();
      }
--- 
-2.56.1
-

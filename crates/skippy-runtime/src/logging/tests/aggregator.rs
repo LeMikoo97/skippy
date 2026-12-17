@@ -280,7 +280,7 @@ fn aggregator_excludes_host_pinned_buffers() {
 
 #[test]
 fn aggregator_reset_clears_stale_measured_buffers_on_model_load() {
-    // Review blocker (PR #1719): the model-load "loaded meta data" line
+    // Regression: the model-load "loaded meta data" line
     // fires reset_model_loading_state mid-open. A new model load
     // invalidates the previous model's measured buffer sizes (buffer
     // scales are model/shape-specific), so the reset clears them; buffer

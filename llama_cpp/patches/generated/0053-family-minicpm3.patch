@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/minicpm3.cpp b/src/models/minicpm3.cpp
-index 0cfe0d5aba977dc030d133d80fe48993093610ba..51ef02c4ec2856699287d8e37b879f6ca0b94f09 100644
+index 6db9fcc00de5aeb7d46375cc5b3c3a85dc986ee1..ec1af1a6b0b739f281ceaa76c0d30577901c5a9f 100644
 --- a/src/models/minicpm3.cpp
 +++ b/src/models/minicpm3.cpp
 @@ -89,6 +89,8 @@ llama_model_minicpm3::graph::graph(const llm_graph_params & params) : llm_graph_

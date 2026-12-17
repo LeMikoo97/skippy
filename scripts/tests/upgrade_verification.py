@@ -82,6 +82,22 @@ class CIFailure(unittest.TestCase):
     def test_native_compile_failure_is_repairable(self):
         self.assertTrue(classify([self.job()], {1: 'error: undeclared LLM_FUSED_OP_LIGHTNING_INDEXER'})['repairable'])
 
+    def test_patch_replay_failure_returns_to_candidate_repair(self):
+        verdict = classify([self.job(step='Run just llama-prepare', name='qualify / Quality canary')],
+                           {1: 'error: sha1 information is lacking or useless (tests/CMakeLists.txt).\n'
+                               'error: could not build fake ancestor\nPatch failed at 0038'})
+        self.assertTrue(verdict['repairable'])
+        self.assertEqual(verdict['failure_class'], 'candidate')
+
+    def test_prepare_network_or_disk_failure_still_stops_source_repair(self):
+        for log in ('fatal: unable to access https://example/: Could not resolve host: example',
+                    'fatal: unable to access https://example/: Failed to connect to example port 443',
+                    'No space left on device'):
+            with self.subTest(log=log):
+                verdict = classify([self.job(step='Run just llama-prepare')], {1: log})
+                self.assertFalse(verdict['repairable'])
+                self.assertEqual(verdict['failure_class'], 'infrastructure')
+
     def test_missing_nvml_stops_even_when_another_source_failure_is_repairable(self):
         jobs = [self.job(), self.job(2, 'Run ./.github/actions/ci-package', 'requalify / ARM64 CUDA 13')]
         for error in ('fatal error: nvml.h: No such file or directory',

@@ -2,10 +2,10 @@
 //!
 //! The staged path commits accepted draft spans in
 //! `frontend::native_mtp::verify_window`, and the plugin-fed proposal path does
-//! the same in `frontend::linear_proposal::execution`. Local decode previously
-//! had neither: it produced an MTP draft per step, recorded whether the draft
-//! matched, and then decoded the next token anyway. This module gives local
-//! decode the same accept-and-skip contract — one batched target forward over
+//! the same in `frontend::linear_proposal::execution`. Without this module
+//! local decode has neither: it produces an MTP draft per step, records
+//! whether the draft matched, and then decodes the next token anyway. It
+//! gives local decode the same accept-and-skip contract — one batched target forward over
 //! the drafted span, commit every token up to the first mismatch, then retire
 //! the checkpoint on full acceptance or trim the speculative suffix.
 

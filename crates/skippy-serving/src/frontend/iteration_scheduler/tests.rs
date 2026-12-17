@@ -16,7 +16,7 @@ pub(super) fn direct_iteration(session_id: &str, token_count: usize) -> DirectIt
         input: None,
         sample_last: true,
         selected_tokens: None,
-        phase: IterationBatchPhase::Prefill,
+        work: IterationWork::unchunked(IterationBatchPhase::Prefill),
         deadline: None,
         cancellation: None,
         enqueued_at: Instant::now(),
@@ -48,6 +48,21 @@ fn activation_export_stages_cap_iteration_tokens_at_the_native_microbatch() {
         2048,
         "a stage that exports nothing keeps the full iteration budget"
     );
+}
+
+#[test]
+fn an_adaptive_shared_budget_larger_than_a_step_is_refused() {
+    let adaptive = |shared| BatchConfig {
+        prefill_chunk: Some(PrefillChunk::Adaptive {
+            shared_tokens: std::num::NonZeroU32::new(shared),
+        }),
+        ..BatchConfig::default()
+    };
+    assert!(validate_prefill_shared_tokens(&BatchConfig::default(), 512).is_ok());
+    assert!(validate_prefill_shared_tokens(&adaptive(0), 512).is_ok());
+    assert!(validate_prefill_shared_tokens(&adaptive(512), 512).is_ok());
+    let error = validate_prefill_shared_tokens(&adaptive(513), 512).unwrap_err();
+    assert!(error.to_string().contains("513"), "{error}");
 }
 
 #[test]
@@ -102,6 +117,7 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
             active_runtime_sessions: 0,
+            direct_sessions: Arc::default(),
             cache_wave_sessions: 0,
             direct_wave_full: false,
             telemetry: None,
@@ -158,6 +174,7 @@ fn direct_iteration_rechecks_deadline_after_worker_reply() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
         }),
@@ -174,7 +191,7 @@ fn direct_iteration_rechecks_deadline_after_worker_reply() {
             &[],
             None,
             false,
-            IterationBatchPhase::Prefill,
+            IterationWork::unchunked(IterationBatchPhase::Prefill),
             Some(deadline),
             None,
         )
@@ -282,6 +299,7 @@ fn server_scheduler_worker_batches_and_completes_default_generations() {
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
         active_runtime_sessions: 0,
+        direct_sessions: Arc::default(),
         cache_wave_sessions: 0,
         direct_wave_full: false,
         telemetry: None,
@@ -397,6 +415,7 @@ fn token_control_is_applied_without_blocking_the_scheduler_iteration() {
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
         active_runtime_sessions: 0,
+        direct_sessions: Arc::default(),
         cache_wave_sessions: 0,
         direct_wave_full: false,
         telemetry: None,
@@ -445,6 +464,7 @@ fn tokens_queued_after_a_stop_are_not_delivered() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
         }),
@@ -514,6 +534,7 @@ fn resumed_request_cancellation_leaves_runtime_for_caller_cleanup() {
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
         active_runtime_sessions: 0,
+        direct_sessions: Arc::default(),
         cache_wave_sessions: 0,
         direct_wave_full: false,
         telemetry: None,
@@ -576,6 +597,7 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
             active_runtime_sessions: 0,
+            direct_sessions: Arc::default(),
             cache_wave_sessions: 0,
             direct_wave_full: false,
             telemetry: None,
@@ -589,6 +611,7 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
         }),
@@ -627,6 +650,7 @@ fn detached_runtime_operation_returns_before_work_completes() {
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
             active_runtime_sessions: 0,
+            direct_sessions: Arc::default(),
             cache_wave_sessions: 0,
             direct_wave_full: false,
             telemetry: None,
@@ -640,6 +664,7 @@ fn detached_runtime_operation_returns_before_work_completes() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
         }),
@@ -775,6 +800,7 @@ fn full_direct_wave_suppresses_cache_runtime_while_direct_queue_is_temporarily_e
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
         active_runtime_sessions: 1,
+        direct_sessions: Arc::default(),
         cache_wave_sessions: 1,
         direct_wave_full: true,
         telemetry: None,
@@ -829,6 +855,7 @@ fn resident_kv_does_not_engage_direct_wave_gate() {
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
         active_runtime_sessions: 1,
+        direct_sessions: Arc::default(),
         cache_wave_sessions: 1,
         direct_wave_full: true,
         telemetry: None,
@@ -888,6 +915,7 @@ fn bounded_command_queue_fails_closed_with_overload() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
         }),
@@ -930,6 +958,7 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
             active_runtime_sessions: 0,
+            direct_sessions: Arc::default(),
             cache_wave_sessions: 0,
             direct_wave_full: false,
             telemetry: None,
@@ -1058,6 +1087,7 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
             active_runtime_sessions: 0,
+            direct_sessions: Arc::default(),
             cache_wave_sessions: 0,
             direct_wave_full: false,
             telemetry: None,
@@ -1159,6 +1189,7 @@ fn scheduler_worker_keeps_serving_after_an_operation_panics() {
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
             active_runtime_sessions: 0,
+            direct_sessions: Arc::default(),
             cache_wave_sessions: 0,
             direct_wave_full: false,
             telemetry: None,
@@ -1226,6 +1257,7 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
             active_runtime_sessions: 0,
+            direct_sessions: Arc::default(),
             cache_wave_sessions: 0,
             direct_wave_full: false,
             telemetry: None,

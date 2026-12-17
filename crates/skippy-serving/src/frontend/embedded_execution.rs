@@ -719,7 +719,7 @@ mod tests {
         // O_NONBLOCK on the shared open-file description, or those writes would
         // fail with WouldBlock once the send buffer fills instead of blocking.
         // A read timeout (SO_RCVTIMEO) affects receives only, so the writer is
-        // unaffected. Regression for michaelneale's review on #1575.
+        // unaffected.
         const PAYLOAD: usize = 8 * 1024 * 1024;
         let (downstream, peer) = connected_stream_pair();
         let writer = downstream.try_clone().unwrap();

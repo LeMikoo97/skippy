@@ -1,0 +1,108 @@
+---
+title: Decision models
+description: Run supported decision models and score text with the Skippy prompt or Decisions API.
+---
+
+# Decision models
+
+A decision request scores a text input against questions you define. Use it to
+route a support ticket, check whether a document meets a criterion, or rate a
+response against an ordered set of levels. Skippy returns structured scores and
+probabilities.
+
+## Try a decision
+
+```sh
+skippy serve --model 'ggml-org/Clef-Flash-GGUF:Q4_K_M' --model-id clef --prompt
+```
+
+At the prompt, type `:decide`. Enter a question, then enter comma-separated
+choices or leave the choices blank for a yes/no probability. Enter sample text
+at `decision>` to score it. The prompt keeps the question active for each new
+sample.
+
+```text
+> :decide
+Question (blank to cancel)> Which team should handle this ticket?
+Choices (comma-separated, blank for yes/no)> billing, technical, account
+decision> I was charged twice.
+  billing 97.4% · account 2.1% · technical 0.4%
+```
+
+The scores above are from a local Clef Flash Q4_K_M run. To switch between a
+chat model and a decision model, put both in the standard `[[models]]` list
+and use `:model ID` in the prompt. [Two-model walkthrough](/configuration/#use-two-models-in-one-prompt)
+
+## Supported models
+
+Standalone Skippy loads the following dedicated decision models using the
+normal GGUF serving options.
+
+| Model | Hugging Face reference | Support |
+| --- | --- | --- |
+| Clef Flash | [`ggml-org/Clef-Flash-GGUF:Q4_K_M`](https://huggingface.co/ggml-org/Clef-Flash-GGUF) | Verified through the Skippy prompt and Decisions API with Q4_K_M. |
+| Clef | [`ggml-org/Clef-GGUF:Q4_K_M`](https://huggingface.co/ggml-org/Clef-GGUF) | Uses the same standalone Clef backend. |
+
+Skippy can also score decisions with compatible causal language models,
+including [Qwen3-0.6B Q8_0](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF), and
+with DiffusionGemma on a single worker. The causal backend scores the candidate
+tokens, and DiffusionGemma scores labels in one diffusion read. Clef scores the
+options from all questions together in one forward pass.
+
+Laya support is available through the native runtime and the embedded
+decision backend. Standalone `skippy serve` loads the Clef family for dedicated
+decision inference.
+
+## Call the Decisions API
+
+With the server above running, send the served model ID, the input text, and an
+array of questions to `POST /v1/decisions`.
+
+```sh
+curl -fsS http://127.0.0.1:9337/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "clef",
+    "input": "I was charged twice.",
+    "questions": [{
+      "type": "choice",
+      "name": "team",
+      "instructions": "Which team should handle this ticket?",
+      "choices": [
+        {"value": "billing"},
+        {"value": "technical"},
+        {"value": "account"}
+      ]
+    }]
+  }'
+```
+
+The `answers` array follows the request's question order. Give each question
+its own `instructions` and an optional `name`.
+
+| Question type | Fields | Result |
+| --- | --- | --- |
+| `predicate` | `instructions` | Probability that the condition is true. |
+| `choice` | `instructions` and 2 to 26 `choices` | Selected value and the probability of each choice. Each choice has a distinct string or boolean `value` and an optional `description`. |
+| `score` | `instructions` and 2 to 10 ordered `levels` | Expected zero-based level index and the probability of each level. Each level has a distinct `label` and an optional `description`. |
+
+The prompt supports `choice` and `predicate` questions. Use the API to submit
+score questions or several questions together. Clients using the System One
+request format can use `POST /v1/systemone`.
+
+## Serving limits
+
+- Decision requests accept text. Clef and Clef Flash serve the decision routes.
+  For chat, select a language model.
+- Clef loads the complete model on one worker and defaults to a 2,048-token
+  context for the rendered input, questions, and choices together. Adjust the
+  usual `ctx_size` setting if the request exceeds that budget.
+- Clef accepts a `ctx_size` of up to 8,192 tokens, because it reads the whole
+  context in one batch. A larger value stops startup with an error, including
+  one that a model list inherits from `[defaults]`. Set `ctx_size` under the
+  Clef entry's own `[models.settings]` in that case.
+- If a request reports an unknown model, get the IDs from `GET /v1/models`
+  or use `:model` in the prompt. If the model reports an unsupported operation,
+  choose a model with a decision backend.
+
+[CLI prompt reference](/cli/#prompt) · [Serving settings reference](/configuration/reference/)

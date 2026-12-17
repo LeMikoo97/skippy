@@ -1,0 +1,761 @@
+From 4244f7412ef9bce2314fa6dc0172025dd55ed02a Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Sat, 28 Nov 2026 21:22:21 +1100
+Subject: [PATCH] llama: copy requested recurrent states out of the pass that
+ reaches them
+
+A shared-prefix checkpoint of a recurrent model needs the state after a
+token inside the prompt, which the graph only leaves at the end of a
+pass, so the prefill stopped there and ran a second pass for the rest.
+
+llama_memory_recurrent::request_snapshot asks for the state a sequence
+has after the token at pos, kept under another sequence. When the ubatch
+holding pos is applied, a free cell outside its range becomes that
+sequence's cell, and the delta-net graph copies the state into it from
+ggml_gated_delta_net_at's snapshot slot, and the conv state from the
+conv inputs ending at pos. A request without a free cell, or in a
+rollback window, is dropped, so the destination holds pos only if the
+copy was made. qwen35, qwen35moe and qwen3next take requests.
+
+skippy-rs-snapshots compares a snapshot taken mid-prompt with the state
+of the prompt prefilled up to there, with and without rollback
+snapshots.
+
+On main's pin a delta-net rollback replays its kept tokens (rs_replay)
+and the conv history then holds the pending columns after the window,
+so neither the snapshot op nor the conv window copy fits it. A memory
+that keeps a rollback (n_rs_seq > 0) refuses requests: request_snapshot
+returns false and the prefill runs as before. skippy-rs-snapshots'
+rollback mode checks that refusal and the unchanged final state. The
+snapshot graph sits beside main's plain path, after its rs_replay
+branch, and writes the final states where that path does; the hybrid
+inputs, the iswa_rel one included, set the snapshot tokens after the
+replay inputs. A cell given to a request starts with no pending or
+replayed tokens. With no request the graph and inputs are main's.
+
+skippy-rs-snapshots is built with the stage tests, as skippy-rs-in-place
+is, so ctest finds it.
+---
+ src/CMakeLists.txt                |  13 +++
+ src/llama-graph.cpp               |  33 +++++++
+ src/llama-graph.h                 |  18 ++++
+ src/llama-memory-recurrent.cpp    | 117 +++++++++++++++++++++-
+ src/llama-memory-recurrent.h      |  26 +++++
+ src/models/delta-net-base.cpp     |  88 +++++++++++++++++
+ src/models/models.h               |  17 ++++
+ src/skippy/tests/rs_snapshots.cpp | 156 ++++++++++++++++++++++++++++++
+ 8 files changed, 467 insertions(+), 1 deletion(-)
+ create mode 100644 src/skippy/tests/rs_snapshots.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 96483642d6ada056699c8f859a047b657f2a5c40..3306314c5394a9ffc21196e58573afd0ffd085d9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -478,6 +478,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+         FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RS_SEQ=")
+     set_property(TEST skippy_recurrent_retention_gemma skippy_recurrent_retention_qwen35 PROPERTY RESOURCE_LOCK skippy_recurrent_retention)
+ 
++    add_executable(skippy-rs-snapshots skippy/tests/rs_snapshots.cpp)
++    target_include_directories(skippy-rs-snapshots PRIVATE .)
++    target_compile_features(skippy-rs-snapshots PRIVATE cxx_std_17)
++    target_link_libraries(skippy-rs-snapshots PRIVATE llama)
++    add_dependencies(skippy-noalloc-graph-planning skippy-rs-snapshots)
++    # A state requested mid-prompt is copied out of that pass; with a rollback the request is refused.
++    foreach(mode none rollback)
++        add_test(NAME skippy_rs_snapshots_qwen35_${mode}
++            COMMAND skippy-rs-snapshots "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf" ${mode})
++        set_tests_properties(skippy_rs_snapshots_qwen35_${mode} PROPERTIES
++            FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RESIDENT_CELLS=2;SKIPPY_RS_SEQ=")
++    endforeach()
++
+     add_executable(skippy-sampling-history
+         skippy/tests/sampling_history.cpp
+         skippy/tests/resident_checkpoint_gpu.cpp
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 79b788ee16e7261b662cc65c87f1f74065df0613..7a3df2f809343dae06d5f64764c6ba6afe004bcc 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -603,6 +603,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+     }
+ 
+     set_input_rep(mctx, ubatch);
++    set_snapshot_input();
+ }
+ 
+ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
+@@ -631,6 +632,23 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
+     }
+ }
+ 
++void llm_graph_input_rs::set_snapshot_input() const {
++    if (!snap_at || !snap_at->buffer) {
++        return;
++    }
++    GGML_ASSERT(ggml_backend_buffer_is_host(snap_at->buffer));
++    int32_t * data = (int32_t *) snap_at->data;
++
++    std::fill(data, data + snap_at->ne[0], -1);
++    std::for_each(snapshots.begin(), snapshots.end(), [&](const llm_graph_rs_snapshot & snapshot) {
++        data[snapshot.s] = (int32_t) snapshot.t;
++    });
++}
++
++bool llm_graph_input_rs::snapshots_match(const llama_memory_recurrent_context * mctx) const {
++    return snapshots == mctx->get_snapshots();
++}
++
+ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
+ 
+@@ -645,6 +663,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+     res &= head == mctx->get_head();
+     res &= rs_z == mctx->get_rs_z();
+     res &= rs_in_place == mctx->get_rs_in_place();
++    res &= snapshots_match(mctx);
+ 
+     return res;
+ }
+@@ -1417,6 +1436,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+     }
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
++    inp_rs->set_snapshot_input();
+ }
+ 
+ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+@@ -1444,6 +1464,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
++    res &= inp_rs->snapshots_match(mctx->get_recr());
+ 
+     return res;
+ }
+@@ -1478,6 +1499,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+     }
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
++    inp_rs->set_snapshot_input();
+ }
+ 
+ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+@@ -1504,6 +1526,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
++    res &= inp_rs->snapshots_match(mctx->get_recr());
+ 
+     return res;
+ }
+@@ -1544,6 +1567,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+     }
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
++    inp_rs->set_snapshot_input();
+ }
+ 
+ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
+@@ -1630,6 +1654,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+     }
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
++    inp_rs->set_snapshot_input();
+ }
+ 
+ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
+@@ -1670,6 +1695,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
++    res &= inp_rs->snapshots_match(mctx->get_recr());
+ 
+     return res;
+ }
+@@ -5097,6 +5123,13 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+         ggml_set_name(inp->rep_n, "rs_rep_n");
+     }
+ 
++    inp->snapshots = mctx_cur->get_snapshots();
++    if (!inp->snapshots.empty()) {
++        inp->snap_at = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
++        ggml_set_input(inp->snap_at);
++        ggml_set_name(inp->snap_at, "rs_snap_at");
++    }
++
+     return inp;
+ }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 6f184c836d869d6823c2606d0f68cb035c440aa7..b3c6a20cc0c6a1d4932a138d153d177ed96344ca 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -395,6 +395,17 @@ public:
+     const llm_arch arch;
+ };
+ 
++// a recurrent state copied out of the pass: the state after token t of sequence set s, into cell
++struct llm_graph_rs_snapshot {
++    uint32_t s;
++    uint32_t t;
++    uint32_t cell;
++
++    bool operator==(const llm_graph_rs_snapshot & other) const {
++        return s == other.s && t == other.t && cell == other.cell;
++    }
++};
++
+ class llm_graph_input_rs : public llm_graph_input_i {
+ public:
+     llm_graph_input_rs(const llama_memory_recurrent_context * mctx) : mctx(mctx) {}
+@@ -404,6 +415,9 @@ public:
+ 
+     bool can_reuse(const llm_graph_params & params) override;
+ 
++    void set_snapshot_input() const;
++    bool snapshots_match(const llama_memory_recurrent_context * mctx) const;
++
+     ggml_tensor * s_copy;  // I32 [n_rs]
+ 
+     // views of s_copy, computed once per graph
+@@ -435,6 +449,10 @@ public:
+ 
+     // rows to gather, shared by all layers; empty when rs_in_place
+     ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
++
++    // the copies this graph makes, built into its views; snap_at is I32 [n_seqs], -1 for no snapshot
++    std::vector<llm_graph_rs_snapshot> snapshots;
++    ggml_tensor * snap_at = nullptr;
+ };
+ 
+ class llm_graph_input_cross_embd : public llm_graph_input_i {
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index bee64d86d61b49309186f9342381ef0560c8f986..09a2e4583e5182e0ad77cd4c880f1917c895631c 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -12,6 +12,7 @@
+ #include <cstring>
+ #include <limits>
+ #include <map>
++#include <numeric>
+ #include <stdexcept>
+ 
+ //
+@@ -30,7 +31,10 @@ llama_memory_recurrent::llama_memory_recurrent(
+                      bool   rs_replay,
+     const layer_filter_cb & filter) : hparams(model.hparams),
+     // cells beyond one per batch sequence hold states for sequences that never run, under any id a unified cache accepts
+-    n_seq_max(mem_size > n_seq_max ? LLAMA_MAX_SEQ : n_seq_max), ctxs_bufs(no_alloc) {
++    n_seq_max(mem_size > n_seq_max ? LLAMA_MAX_SEQ : n_seq_max),
++    // these build their recurrent layers with llm_build_delta_net_base, which makes the copies
++    snapshot_capable(model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN3NEXT),
++    ctxs_bufs(no_alloc) {
+     // MTP layers append recurrent state beyond the trunk layer count.
+     const int32_t n_layer = hparams.n_layer_all;
+ 
+@@ -249,6 +253,9 @@ void llama_memory_recurrent::clear(bool data) {
+     head = 0;
+     used = 0;
+ 
++    snapshot_requests.clear();
++    snapshots.clear();
++
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+             ggml_backend_buffer_clear(buf.get(), 0);
+@@ -840,6 +847,108 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+     return n >= n_seqs;
+ }
+ 
++bool llama_memory_recurrent::request_snapshot(llama_seq_id seq_src, llama_pos pos, llama_seq_id seq_dst) {
++    const auto accepted = [&](llama_seq_id seq) { return seq >= 0 && (size_t) seq < tails.size(); };
++    // a rollback (replay or kept snapshots) changes what a cell holds after a token; requests are not taken then
++    if (!snapshot_capable || n_rs_seq > 0 || !accepted(seq_src) || !accepted(seq_dst) || seq_src == seq_dst || pos < 0) {
++        return false;
++    }
++    snapshot_requests.push_back({seq_src, pos, seq_dst});
++    return true;
++}
++
++void llama_memory_recurrent::clear_snapshot_requests() {
++    snapshot_requests.clear();
++}
++
++void llama_memory_recurrent::take_snapshots(const llama_ubatch & ubatch) {
++    snapshots.clear();
++    if (snapshot_requests.empty()) {
++        return;
++    }
++
++    // the graph gathers into [head, head + n) from the cells it copies from, so a copy lands elsewhere
++    std::vector<bool> taken(size, false);
++    std::for_each(cells.begin(), cells.end(), [&](const mem_cell & cell) {
++        if (cell.src >= 0) {
++            taken[cell.src] = true;
++        }
++    });
++    std::fill(taken.begin() + head, taken.begin() + head + n, true);
++
++    // a sequence sharing a cell moves to an empty one when it next runs, so those stay free
++    const int64_t moves = std::accumulate(cells.begin(), cells.end(), (int64_t) 0, [](int64_t sum, const mem_cell & cell) {
++        return sum + std::max<int64_t>(0, (int64_t) cell.seq_id.size() - 1);
++    });
++    int64_t spare = -moves;
++    std::for_each(cells.begin(), cells.end(), [&](const mem_cell & cell) {
++        spare += cell.is_empty() && !taken[&cell - cells.data()];
++    });
++
++    std::vector<uint32_t> sets(ubatch.n_seqs);
++    std::iota(sets.begin(), sets.end(), 0u);
++
++    const auto runs = [&](llama_seq_id seq) {
++        return std::any_of(sets.begin(), sets.end(), [&](uint32_t s) {
++            const uint32_t i = ubatch.seq_token_begin(s);
++            return std::find(ubatch.seq_id[i], ubatch.seq_id[i] + ubatch.n_seq_id[i], seq) != ubatch.seq_id[i] + ubatch.n_seq_id[i];
++        });
++    };
++
++    std::for_each(sets.begin(), sets.end(), [&](uint32_t s) {
++        const uint32_t     i        = ubatch.seq_token_begin(s);
++        const uint32_t     n_tokens = ubatch.seq_n_tokens(s);
++        const llama_seq_id seq      = ubatch.seq_id[i][0];
++        const llama_pos    p0       = ubatch.pos[i];
++        const llama_pos    p1       = ubatch.pos[i + n_tokens - 1];
++
++        const auto found = std::find_if(snapshot_requests.begin(), snapshot_requests.end(), [&](const snapshot_request & request) {
++            return request.seq_src == seq && request.pos >= p0 && request.pos <= p1;
++        });
++        if (found == snapshot_requests.end()) {
++            return;
++        }
++        const snapshot_request request = *found;
++        snapshot_requests.erase(found);
++
++        if (runs(request.seq_dst) || spare <= 0) {
++            return;
++        }
++        const auto empty = std::find_if(cells.begin(), cells.end(), [&](const mem_cell & cell) {
++            return cell.is_empty() && !taken[&cell - cells.data()];
++        });
++        if (empty == cells.end()) {
++            return;
++        }
++        const uint32_t cell_id = std::distance(cells.begin(), empty);
++        taken[cell_id] = true;
++        spare -= 1;
++
++        int32_t & tail = tails[request.seq_dst];
++        if (tail >= 0) {
++            auto & old = cells[tail];
++            old.seq_id.erase(request.seq_dst);
++            if (old.is_empty()) {
++                old.pos = -1;
++                old.src = -1;
++            }
++        }
++        tail = cell_id;
++
++        empty->pos    = request.pos;
++        empty->src    = cell_id;
++        empty->src0   = cell_id;
++        empty->rs_max  = 0;
++        empty->rs_pend = 0;
++        empty->rs_rep  = 0;
++        empty->seq_id  = {request.seq_dst};
++
++        snapshots.push_back({s, (uint32_t) (request.pos - p0), cell_id});
++    });
++
++    used = std::count_if(cells.begin(), cells.end(), [](const mem_cell & cell) { return !cell.is_empty(); });
++}
++
+ bool llama_memory_recurrent::get_can_shift() const {
+     // shifting the pos is trivial for recurrent models
+     return true;
+@@ -1515,6 +1624,7 @@ bool llama_memory_recurrent_context::apply() {
+     }
+ 
+     mem->find_slot(ubatches[i_next]);
++    mem->take_snapshots(ubatches[i_next]);
+ 
+     return true;
+ }
+@@ -1598,6 +1708,11 @@ uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
+     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
+ }
+ 
++const std::vector<llm_graph_rs_snapshot> & llama_memory_recurrent_context::get_snapshots() const {
++    static const std::vector<llm_graph_rs_snapshot> none;
++    return is_full ? none : mem->snapshots;
++}
++
+ int32_t llama_memory_recurrent_context::s_copy(int i) const {
+     const uint32_t cell_idx = i + mem->head;
+     const int32_t  src0     = mem->cells[cell_idx].src0;
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index 869395b60d85963b3573732ab225300468cd8f99..7660107e9ba9db6418a0669e33bd20c5cf0236fd 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -61,6 +61,16 @@ public:
+     // find a contiguous slot of memory cells and emplace the ubatch there
+     bool find_slot(const llama_ubatch & ubatch);
+ 
++    // keep the state seq_src has after the token at pos under seq_dst, copied out of the pass that
++    // reaches pos. The pass serves it if pos falls in a long enough ubatch and a free cell exists,
++    // so seq_dst holds pos afterwards only if the copy was made; one per sequence per ubatch.
++    // false where the model's graph cannot make the copy, or where the memory keeps a rollback (n_rs_seq > 0).
++    bool request_snapshot(llama_seq_id seq_src, llama_pos pos, llama_seq_id seq_dst);
++    void clear_snapshot_requests();
++
++    // gives the snapshot requests of the ubatch find_slot placed their cells
++    void take_snapshots(const llama_ubatch & ubatch);
++
+     bool get_can_shift() const override;
+ 
+     // state write/load
+@@ -123,6 +133,17 @@ public:
+ 
+     std::vector<mem_cell> cells;
+ 
++    struct snapshot_request {
++        llama_seq_id seq_src;
++        llama_pos    pos;
++        llama_seq_id seq_dst;
++    };
++
++    std::vector<snapshot_request> snapshot_requests;
++
++    // the copies the current ubatch makes, set by take_snapshots
++    std::vector<llm_graph_rs_snapshot> snapshots;
++
+     // [n_seq_max] the cell holding each sequence's state, or -1; indexed by sequence, not by cell,
+     // so a sequence id can exceed the number of cells
+     std::vector<int32_t> tails;
+@@ -154,6 +175,9 @@ private:
+     // sequence ids this memory accepts: n_seq_max, or every id when it has cells for sequences that do not run
+     const uint32_t n_seq_max = 1;
+ 
++    // whether the model's graph copies requested snapshots out of the pass
++    const bool snapshot_capable = false;
++
+     // ggml contexts for the RS cache along with the allocated backend buffers:
+     llama_memory_bufs ctxs_bufs;
+ 
+@@ -226,6 +250,8 @@ public:
+     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
+     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+ 
++    const std::vector<llm_graph_rs_snapshot> & get_snapshots() const;
++
+ private:
+     const llama_memory_status status;
+ 
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 6bd984c276c4d031d4c11ba1d5b8bda8e41df6e9..463ae4bcf6be14b8ca11a64e37ae4bb5f8f88eff 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -3,6 +3,9 @@
+ #include "llama-impl.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <algorithm>
++#include <iterator>
++
+ llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
+ 
+ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
+@@ -101,9 +104,31 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
+ 
+     build_conv_state_store(inp, conv_states_all, conv_input, conv_kernel_size - 1, g.i_seq*conv_states_all->nb[1], il);
+ 
++    const int64_t n_cols    = conv_kernel_size - 1;
++    const auto    snapshots = group_snapshots(inp, g.i_seq, g.n_seqs);
++    std::for_each(snapshots.begin(), snapshots.end(), [&](const llm_graph_rs_snapshot & snapshot) {
++        // the conv state after token t is the n_cols inputs ending at it, which start at column t + 1
++        ggml_tensor * window = ggml_view_2d(ctx0, conv_input, n_cols, conv_channels, conv_input->nb[1],
++                (snapshot.s - g.i_seq)*conv_input->nb[2] + ggml_row_size(conv_input->type, snapshot.t + 1));
++        ggml_tensor * cell = ggml_view_2d(ctx0, conv_states_all, n_cols, conv_channels,
++                ggml_row_size(conv_states_all->type, n_cols), snapshot.cell*conv_states_all->nb[1]);
++
++        ggml_tensor * write = ggml_cpy(ctx0, window, cell);
++        ggml_build_forward_expand(gf, write);
++        state_write(skippy_state_kind::recurrent_conv, conv_states_all, write, il);
++    });
++
+     return conv_input;
+ }
+ 
++std::vector<llm_graph_rs_snapshot> llm_build_delta_net_base::group_snapshots(
++        const llm_graph_input_rs * inp, uint32_t i_seq, uint32_t n_seqs) const {
++    std::vector<llm_graph_rs_snapshot> snapshots;
++    std::copy_if(inp->snapshots.begin(), inp->snapshots.end(), std::back_inserter(snapshots),
++            [&](const llm_graph_rs_snapshot & snapshot) { return snapshot.s >= i_seq && snapshot.s < i_seq + n_seqs; });
++    return snapshots;
++}
++
+ ggml_tensor * llm_build_delta_net_base::build_group_tokens(ggml_tensor * t, const llama_ubatch_group & g) const {
+     if (!ubatch.is_grouped()) {
+         return t;
+@@ -401,6 +426,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+     // a rollback replays the kept tokens, the gdn op does not write state snapshots
+     GGML_ASSERT(cparams.n_rs_seq == 0);
+ 
++    const auto snapshots = group_snapshots(inp, grp.i_seq, s->ne[3]);
++    if (!snapshots.empty()) {
++        return build_recurrent_attn_snapshots(inp, ssm_states_all, q, k, v, g, b, s, il, grp.i_seq, snapshots);
++    }
++
+     const auto    kv_head = inp->mctx->get_head() + grp.i_seq;
+     const int64_t n_seqs  = s->ne[3];
+ 
+@@ -418,3 +448,61 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+ 
+     return output;
+ }
++
++ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_snapshots(
++        llm_graph_input_rs *                       inp,
++        ggml_tensor *                              ssm_states_all,
++        ggml_tensor *                              q,
++        ggml_tensor *                              k,
++        ggml_tensor *                              v,
++        ggml_tensor *                              g,
++        ggml_tensor *                              b,
++        ggml_tensor *                              s,
++        int                                        il,
++        uint32_t                                   i_seq,
++        const std::vector<llm_graph_rs_snapshot> & snapshots) {
++    const auto kv_head = inp->mctx->get_head() + i_seq;
++
++    const int64_t S_v          = s->ne[0];
++    const int64_t H_v          = s->ne[2];
++    const int64_t n_seqs       = s->ne[3];
++    const int64_t n_seq_tokens = q->ne[2];
++    const int64_t D            = S_v * S_v * H_v;
++
++    ggml_tensor * at = ggml_view_2d(ctx0, inp->snap_at, 1, n_seqs,
++            ggml_row_size(GGML_TYPE_I32, 1), ggml_row_size(GGML_TYPE_I32, i_seq));
++
++    // after the attention scores, slot 0 holds the final states and slot 1 the snapshots
++    ggml_tensor * gdn_out = ggml_gated_delta_net_at(ctx0, q, k, v, g, b, s, at);
++
++    ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
++        S_v, H_v, n_seq_tokens, n_seqs,
++        ggml_row_size(gdn_out->type, S_v),
++        ggml_row_size(gdn_out->type, S_v * H_v),
++        ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
++        0);
++    cb(output, "attn_output", il);
++
++    const size_t attn_size = ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens * n_seqs);
++    const size_t slot_size = ggml_row_size(gdn_out->type, D * n_seqs);
++    const size_t row_size  = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
++
++    ggml_tensor * final_state = ggml_view_2d(ctx0, gdn_out, D, n_seqs, ggml_row_size(gdn_out->type, D), attn_size);
++    ggml_tensor * destination = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
++            kv_head * row_size);
++    ggml_tensor * ssm_write = ggml_cpy(ctx0, final_state, destination);
++    ggml_build_forward_expand(gf, ssm_write);
++    state_write(skippy_state_kind::recurrent_ssm, ssm_states_all, ssm_write, il);
++
++    std::for_each(snapshots.begin(), snapshots.end(), [&](const llm_graph_rs_snapshot & snapshot) {
++        ggml_tensor * state = ggml_view_1d(ctx0, gdn_out, D,
++                attn_size + slot_size + (snapshot.s - i_seq) * ggml_row_size(gdn_out->type, D));
++        ggml_tensor * cell  = ggml_view_1d(ctx0, ssm_states_all, D, snapshot.cell * row_size);
++
++        ggml_tensor * write = ggml_cpy(ctx0, state, cell);
++        ggml_build_forward_expand(gf, write);
++        state_write(skippy_state_kind::recurrent_ssm, ssm_states_all, write, il);
++    });
++
++    return output;
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index d3bd36997e72c6b96ad2b3dc446aedfbc8f7dc99..d34c58c72c49b2abc7b97dbcb515d1bc1b3eedd6 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -167,6 +167,23 @@ struct llm_build_delta_net_base : public llm_graph_context {
+             const llama_ubatch_group &    grp,
+             int                           il);
+ 
++    // the same with snapshots: the final state and each snapshot are copied out of one pass
++    ggml_tensor * build_recurrent_attn_snapshots(
++            llm_graph_input_rs *                       inp,
++            ggml_tensor *                              ssm_states_all,
++            ggml_tensor *                              q,
++            ggml_tensor *                              k,
++            ggml_tensor *                              v,
++            ggml_tensor *                              g,
++            ggml_tensor *                              b,
++            ggml_tensor *                              s,
++            int                                        il,
++            uint32_t                                   i_seq,
++            const std::vector<llm_graph_rs_snapshot> & snapshots);
++
++    // the snapshots of the sequence sets [i_seq, i_seq + n_seqs)
++    std::vector<llm_graph_rs_snapshot> group_snapshots(const llm_graph_input_rs * inp, uint32_t i_seq, uint32_t n_seqs) const;
++
+     // the tokens of group g in t: (ne0, n_tokens); t itself for an equal ubatch
+     ggml_tensor * build_group_tokens(ggml_tensor * t, const llama_ubatch_group & g) const;
+ 
+diff --git a/src/skippy/tests/rs_snapshots.cpp b/src/skippy/tests/rs_snapshots.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..db6a320967cadd188bded69a5ff81457b190a91a
+--- /dev/null
++++ b/src/skippy/tests/rs_snapshots.cpp
+@@ -0,0 +1,156 @@
++// A recurrent state requested mid-prompt is copied out of the pass that reaches it, and equals the
++// state of the same prompt prefilled up to there; the prompt's own final state is unchanged. A memory
++// that keeps a rollback refuses the request and prefills as before.
++#include "skippy.h"
++#include "log_gate.h"
++static const skippy::log_gate::installer skippy_log_gate_installer{};
++#include "../runtime_types.h"
++#include "../state_memory.h"
++#include "llama-context.h"
++#include "llama-memory-recurrent.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <iterator>
++#include <numeric>
++#include <vector>
++
++#define CHECK(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "CHECK failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::exit(1); } } while (0)
++
++namespace {
++
++constexpr size_t       PROMPT       = 40;
++constexpr llama_pos    SNAPSHOT_POS = 23;
++constexpr llama_seq_id SNAPSHOT_SEQ = LLAMA_MAX_SEQ - 1;
++constexpr float        TOLERANCE    = 1e-5f;
++
++template<class Call> void ok(Call call) {
++    skippy_error * error = nullptr;
++    const auto status = call(&error);
++    if (status != SKIPPY_STATUS_OK) {
++        std::fprintf(stderr, "native status=%d: %s\n", status, error ? error->message : "no detail");
++        std::exit(1);
++    }
++    skippy_error_free(error);
++}
++
++struct Model {
++    skippy_model * value = nullptr;
++    Model(const char * path, uint32_t rollback_tokens) {
++        auto config = skippy_runtime_config_default();
++        config.selected_backend_device = "CPU";
++        config.n_gpu_layers = 0;
++        config.ctx_size = 256;
++        config.n_batch = 64;
++        config.n_ubatch = 64;
++        config.lane_count = 3;
++        config.kv_unified = SKIPPY_TRISTATE_TRUE;
++        config.recurrent_rollback_tokens = rollback_tokens;
++        ok([&](auto error) { return skippy_model_open(path, &config, &value, error); });
++    }
++    Model(const Model &) = delete;
++    ~Model() { ok([&](auto error) { return skippy_model_free(value, error); }); }
++};
++
++struct Session {
++    skippy_session * value = nullptr;
++    explicit Session(skippy_model * model) {
++        ok([&](auto error) { return skippy_session_create(model, &value, error); });
++    }
++    Session(const Session &) = delete;
++    ~Session() { ok([&](auto error) { return skippy_session_free(value, error); }); }
++};
++
++void prefill(skippy_session * session, const std::vector<llama_token> & tokens) {
++    size_t bytes = 0;
++    ok([&](auto error) {
++        return skippy_prefill_chunk(session, tokens.data(), tokens.size(), nullptr, 0, nullptr, 0, &bytes, error);
++    });
++}
++
++std::vector<float> row(const ggml_tensor * tensor, int32_t cell) {
++    CHECK(tensor->type == GGML_TYPE_F32);
++    std::vector<float> values(tensor->ne[0]);
++    ggml_backend_tensor_get(tensor, values.data(), (size_t) cell * tensor->nb[1], values.size() * sizeof(float));
++    return values;
++}
++
++// the largest difference of the two cells' rows over every recurrent tensor, relative to the reference
++float difference(const llama_memory_recurrent & memory, int32_t cell, int32_t reference) {
++    std::vector<const ggml_tensor *> tensors;
++    std::copy_if(memory.r_l.begin(), memory.r_l.end(), std::back_inserter(tensors), [](const ggml_tensor * t) { return t != nullptr; });
++    std::copy_if(memory.s_l.begin(), memory.s_l.end(), std::back_inserter(tensors), [](const ggml_tensor * t) { return t != nullptr; });
++    CHECK(!tensors.empty());
++
++    return std::accumulate(tensors.begin(), tensors.end(), 0.0f, [&](float worst, const ggml_tensor * tensor) {
++        const auto values = row(tensor, cell);
++        const auto expected = row(tensor, reference);
++        const float scale = std::accumulate(expected.begin(), expected.end(), 1.0f,
++                [](float m, float v) { return std::max(m, std::fabs(v)); });
++        return std::inner_product(values.begin(), values.end(), expected.begin(), worst,
++                [](float a, float b) { return std::max(a, b); },
++                [&](float a, float b) { return std::fabs(a - b) / scale; });
++    });
++}
++
++int32_t cell_of(const llama_memory_recurrent & memory, llama_seq_id seq) {
++    const int32_t cell = memory.tails[seq];
++    CHECK(cell >= 0);
++    return cell;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    CHECK(argc == 3);
++    const bool rollback = std::strcmp(argv[2], "rollback") == 0;
++    CHECK(rollback || std::strcmp(argv[2], "none") == 0);
++
++    Model model(argv[1], rollback ? 2 : 0);
++    auto * memory = skippy_memory_recurrent_adapter(model.value->ctx->get_memory());
++    CHECK(memory != nullptr);
++    CHECK(memory->n_rs_seq == (rollback ? 2u : 0u));
++
++    std::vector<llama_token> prompt(PROMPT);
++    std::iota(prompt.begin(), prompt.end(), 1);
++    std::transform(prompt.begin(), prompt.end(), prompt.begin(), [](llama_token t) { return (t * 7 + 3) % 50 + 1; });
++    const std::vector<llama_token> prefix(prompt.begin(), prompt.begin() + SNAPSHOT_POS + 1);
++
++    Session snapshot(model.value);
++    Session upto(model.value);
++    Session whole(model.value);
++    CHECK(snapshot.value->ctx == model.value->ctx && upto.value->ctx == model.value->ctx);
++
++    CHECK(memory->request_snapshot(snapshot.value->seq_id, SNAPSHOT_POS, SNAPSHOT_SEQ) == !rollback);
++    prefill(snapshot.value, prompt);
++    CHECK(memory->snapshot_requests.empty());
++    memory->clear_snapshot_requests();
++
++    prefill(upto.value, prefix);
++    prefill(whole.value, prompt);
++
++    const float at_end = difference(*memory, cell_of(*memory, snapshot.value->seq_id), cell_of(*memory, whole.value->seq_id));
++    if (rollback) {
++        CHECK(memory->seq_pos_max(SNAPSHOT_SEQ) == -1);
++        std::fprintf(stderr, "RS_SNAPSHOT mode=%s refused final_diff=%g\n", argv[2], at_end);
++        CHECK(at_end <= TOLERANCE);
++        return 0;
++    }
++
++    const int32_t cell = cell_of(*memory, SNAPSHOT_SEQ);
++    CHECK(memory->cells[cell].pos == SNAPSHOT_POS);
++    CHECK(memory->seq_pos_max(SNAPSHOT_SEQ) == SNAPSHOT_POS);
++
++    const float at_snapshot = difference(*memory, cell, cell_of(*memory, upto.value->seq_id));
++    std::fprintf(stderr, "RS_SNAPSHOT mode=%s cell=%d pos=%d snapshot_diff=%g final_diff=%g\n",
++            argv[2], cell, SNAPSHOT_POS, at_snapshot, at_end);
++    CHECK(at_snapshot <= TOLERANCE);
++    CHECK(at_end <= TOLERANCE);
++    return 0;
++}

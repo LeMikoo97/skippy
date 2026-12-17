@@ -13,8 +13,11 @@
 use super::direct_batch::{
     PREFILL_COALESCE_PER_TOKEN, PREFILL_COALESCE_WINDOW_MAX, direct_coalesce_target,
 };
+use super::iteration_work::IterationWork;
 use super::{DIRECT_ITERATION_COALESCE_WINDOW, DirectIteration};
-use skippy_protocol::{BatchConfig, BatchPolicyKind};
+use skippy_protocol::{
+    BatchConfig, BatchMixing, BatchPolicyKind, PrefillPrompts, PrefillWait, WaitSessions,
+};
 use skippy_runtime::{BackendDeviceType, IterationBatchPhase};
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
@@ -75,7 +78,7 @@ impl BatchPlatform {
     }
 }
 
-/// The values a policy waits by.
+/// The values a policy waits and selects by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BatchTuning {
     /// How long generated tokens wait for the other active requests.
@@ -86,6 +89,15 @@ pub(super) struct BatchTuning {
     pub(super) prefill_window_per_token: Duration,
     /// The longest a prompt waits. May be shorter than `decode_window`, or zero.
     pub(super) prefill_window_max: Duration,
+    /// How many prompts one batch prefills. Unset, the policy chooses: all
+    /// share under arrival order, and prompt order takes one at a time.
+    pub(super) prefill_prompts: PrefillPrompts,
+    /// How long a batch that holds a prompt waits for more requests.
+    pub(super) prefill_wait: PrefillWait,
+    /// Whether prompt chunks and generated tokens share a batch.
+    pub(super) mixing: BatchMixing,
+    /// The sessions a batch waits for.
+    pub(super) wait_sessions: WaitSessions,
 }
 
 impl BatchTuning {
@@ -105,6 +117,13 @@ impl BatchTuning {
                 decode_window: DIRECT_ITERATION_COALESCE_WINDOW,
                 prefill_window_per_token: PREFILL_COALESCE_PER_TOKEN,
                 prefill_window_max: PREFILL_COALESCE_WINDOW_MAX,
+                prefill_prompts: match config.policy.unwrap_or_default() {
+                    BatchPolicyKind::ArrivalOrder => PrefillPrompts::All,
+                    BatchPolicyKind::PromptOrder => PrefillPrompts::ONE,
+                },
+                prefill_wait: PrefillWait::Wave,
+                mixing: BatchMixing::Mixed,
+                wait_sessions: WaitSessions::Runtime,
             },
         };
         Self {
@@ -119,6 +138,10 @@ impl BatchTuning {
             prefill_window_max: prefill_coalesce_max_ms.map_or(base.prefill_window_max, |ms| {
                 Duration::from_millis(u64::from(ms))
             }),
+            prefill_prompts: config.prefill_prompts.unwrap_or(base.prefill_prompts),
+            prefill_wait: config.prefill_wait.unwrap_or(base.prefill_wait),
+            mixing: config.mixing.unwrap_or(base.mixing),
+            wait_sessions: config.wait_sessions.unwrap_or(base.wait_sessions),
         }
     }
 
@@ -136,7 +159,21 @@ impl BatchTuning {
 pub(super) struct QueuedRequest<'a> {
     pub(super) session: &'a str,
     pub(super) tokens: usize,
-    pub(super) phase: IterationBatchPhase,
+    pub(super) work: IterationWork,
+}
+
+/// What one batch may hold. Named fields, so the counts cannot be passed in
+/// each other's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BatchLimits {
+    /// Requests.
+    pub(super) lanes: usize,
+    /// Tokens, prompt and generated together.
+    pub(super) token_budget: usize,
+    /// Prompts with a chunk in the batch.
+    pub(super) prefill_prompts: PrefillPrompts,
+    /// Whether prompt chunks and generated tokens may share it.
+    pub(super) mixing: BatchMixing,
 }
 
 /// What the scheduler knows when it is about to form a batch. `queued` is in
@@ -144,20 +181,17 @@ pub(super) struct QueuedRequest<'a> {
 #[derive(Clone, Debug)]
 pub(super) struct BatchView<'a> {
     pub(super) queued: Vec<QueuedRequest<'a>>,
-    /// Sessions the runtime is serving, queued or not.
+    /// Sessions a batch waits for, queued or not, as
+    /// [`BatchTuning::wait_sessions`] counts them.
     pub(super) active_sessions: usize,
-    /// The most requests one batch may hold.
-    pub(super) lanes: usize,
-    /// The most tokens one batch may hold.
-    pub(super) token_budget: usize,
+    pub(super) limits: BatchLimits,
 }
 
 impl<'a> BatchView<'a> {
     pub(super) fn of(
         queue: &'a VecDeque<DirectIteration>,
         active_sessions: usize,
-        lanes: usize,
-        token_budget: usize,
+        limits: BatchLimits,
     ) -> Self {
         Self {
             queued: queue
@@ -165,12 +199,11 @@ impl<'a> BatchView<'a> {
                 .map(|request| QueuedRequest {
                     session: &request.session_id,
                     tokens: request.token_ids.len(),
-                    phase: request.phase,
+                    work: request.work,
                 })
                 .collect(),
             active_sessions,
-            lanes,
-            token_budget,
+            limits,
         }
     }
 }
@@ -213,12 +246,13 @@ pub(in crate::frontend::iteration_scheduler) fn default_policy() -> Box<dyn Batc
 pub(super) fn batch_policy(kind: BatchPolicyKind, tuning: BatchTuning) -> Box<dyn BatchPolicy> {
     match kind {
         BatchPolicyKind::ArrivalOrder => Box::new(ArrivalOrder { tuning }),
+        BatchPolicyKind::PromptOrder => Box::new(PromptOrder { tuning }),
     }
 }
 
-/// Requests join in the order they arrived. A batch that holds a prompt
-/// waits for a full wave, for a window sized to the prompt; a batch of
-/// generated tokens waits the decode window for the sessions already active.
+/// Requests join in the order they arrived. A batch of generated tokens
+/// waits the decode window for the sessions already active; one that holds a
+/// prompt waits as [`BatchTuning::prefill_wait`] says.
 pub(super) struct ArrivalOrder {
     pub(super) tuning: BatchTuning,
 }
@@ -236,44 +270,114 @@ impl BatchPolicy for ArrivalOrder {
         let prefill_tokens = view
             .queued
             .iter()
-            .filter(|request| request.phase == IterationBatchPhase::Prefill)
+            .filter(|request| request.work.phase() == IterationBatchPhase::Prefill)
             .map(|request| request.tokens)
             .max();
-        match prefill_tokens {
-            Some(tokens) => Gather {
-                target: view.lanes,
+        let lanes = view.limits.lanes;
+        match (prefill_tokens, self.tuning.prefill_wait) {
+            (Some(tokens), PrefillWait::Wave) => Gather {
+                target: lanes,
                 window: self.tuning.prefill_window(tokens),
             },
-            None => Gather {
-                target: direct_coalesce_target(view.active_sessions, view.queued.len(), view.lanes),
+            (Some(_), PrefillWait::Active) | (None, _) => Gather {
+                target: direct_coalesce_target(view.active_sessions, view.queued.len(), lanes),
                 window: self.tuning.decode_window,
             },
         }
     }
 
     fn select(&self, view: &BatchView<'_>) -> Selection {
-        let mut budget = view.token_budget;
-        // Sessions with a request taken or passed over: a later request from
-        // one must wait, so it cannot overtake the earlier one.
-        let mut claimed = BTreeSet::new();
-        let mut selected = Vec::new();
-        for (position, request) in view.queued.iter().enumerate() {
-            if selected.len() >= view.lanes || budget == 0 {
-                break;
-            }
-            if !claimed.insert(request.session) {
-                continue;
-            }
-            // Keep scanning past a chunk that does not fit, so smaller decode
-            // rows queued behind a large prefill chunk still join this wave.
-            if request.tokens > budget {
-                continue;
-            }
-            budget -= request.tokens;
-            selected.push(position);
-        }
-        Selection(selected)
+        select_in_order(view, |_, _| true)
     }
+}
+
+/// The oldest prompts prefill first, so with one at a time the first prompt
+/// of a wave reaches its first token after its own prefill rather than the
+/// whole wave's. A batch takes a chunk from each of the oldest prompts, as
+/// many as [`BatchLimits::prefill_prompts`] allows, and the generated tokens
+/// queued, unless [`BatchLimits::mixing`] keeps them apart; it waits as
+/// [`ArrivalOrder`] does.
+pub(super) struct PromptOrder {
+    pub(super) tuning: BatchTuning,
+}
+
+impl BatchPolicy for PromptOrder {
+    fn kind(&self) -> BatchPolicyKind {
+        BatchPolicyKind::PromptOrder
+    }
+
+    fn tuning(&self) -> BatchTuning {
+        self.tuning
+    }
+
+    fn gather(&self, view: &BatchView<'_>) -> Gather {
+        ArrivalOrder {
+            tuning: self.tuning,
+        }
+        .gather(view)
+    }
+
+    fn select(&self, view: &BatchView<'_>) -> Selection {
+        let mut prompts: Vec<_> = view
+            .queued
+            .iter()
+            .enumerate()
+            .filter_map(|(position, request)| {
+                request.work.prompt_start().map(|start| (start, position))
+            })
+            .collect();
+        prompts.sort_unstable();
+        let oldest: BTreeSet<usize> = prompts
+            .into_iter()
+            .enumerate()
+            .take_while(|&(rank, _)| view.limits.prefill_prompts.allows(rank + 1))
+            .map(|(_, (_, position))| position)
+            .collect();
+        select_in_order(view, |position, request| {
+            request.work == IterationWork::Generation || oldest.contains(&position)
+        })
+    }
+}
+
+/// The requests `admits` lets in, in queue order, up to the batch's limits.
+fn select_in_order(
+    view: &BatchView<'_>,
+    admits: impl Fn(usize, &QueuedRequest<'_>) -> bool,
+) -> Selection {
+    let limits = view.limits;
+    // Kept apart, the batch is of the head's kind.
+    let only = match limits.mixing {
+        BatchMixing::Mixed => None,
+        BatchMixing::Separate => view.queued.first().map(|request| request.work.phase()),
+    };
+    let mut budget = limits.token_budget;
+    let mut prompts = 0;
+    // Sessions with a request taken or passed over: a later request from
+    // one must wait, so it cannot overtake the earlier one.
+    let mut claimed = BTreeSet::new();
+    let mut selected = Vec::new();
+    for (position, request) in view.queued.iter().enumerate() {
+        if selected.len() >= limits.lanes || budget == 0 {
+            break;
+        }
+        if !claimed.insert(request.session) {
+            continue;
+        }
+        let prompt = request.work.prompt_start().is_some();
+        // Keep scanning past a chunk that does not fit, so smaller decode
+        // rows queued behind a large prefill chunk still join this wave.
+        if !admits(position, request)
+            || request.tokens > budget
+            || (prompt && !limits.prefill_prompts.allows(prompts + 1))
+            || only.is_some_and(|phase| phase != request.work.phase())
+        {
+            continue;
+        }
+        budget -= request.tokens;
+        prompts += usize::from(prompt);
+        selected.push(position);
+    }
+    Selection(selected)
 }
 
 /// Why a policy's selection was not run as given.
@@ -287,6 +391,8 @@ pub(super) enum BatchRejection {
     SessionTwice,
     OvertakesSession,
     SkipsQueueHead,
+    TooManyPrompts,
+    MixesPromptsAndTokens,
 }
 
 impl BatchRejection {
@@ -297,6 +403,8 @@ impl BatchRejection {
             Self::OutOfRange => "out_of_range",
             Self::TooManyRequests => "too_many_requests",
             Self::OverTokenBudget => "over_token_budget",
+            Self::TooManyPrompts => "too_many_prompts",
+            Self::MixesPromptsAndTokens => "mixes_prompts_and_tokens",
             Self::SessionTwice => "session_twice",
             Self::OvertakesSession => "overtakes_session",
             Self::SkipsQueueHead => "skips_queue_head",
@@ -307,7 +415,9 @@ impl BatchRejection {
 /// The rules every batch keeps, whichever policy chose it.
 ///
 /// The head of the queue always fits a fresh budget (iterations are validated
-/// against it when queued), so requiring it keeps every request moving.
+/// against it when queued), so requiring it keeps every request moving. A
+/// prompt at the head may instead wait while older prompts take the room it
+/// would need: prompts start in order and end, so its turn still comes.
 pub(super) fn check_selection(
     view: &BatchView<'_>,
     selection: &Selection,
@@ -325,18 +435,11 @@ pub(super) fn check_selection(
     {
         return Err(BatchRejection::OutOfRange);
     }
-    if positions[0] != 0 {
+    if positions[0] != 0 && !waits_for_older_prompts(view, positions) {
         return Err(BatchRejection::SkipsQueueHead);
     }
-    if positions.len() > view.lanes {
-        return Err(BatchRejection::TooManyRequests);
-    }
-    let tokens: usize = positions
-        .iter()
-        .map(|&position| view.queued[position].tokens)
-        .sum();
-    if tokens > view.token_budget {
-        return Err(BatchRejection::OverTokenBudget);
+    if let Some(rejection) = over_limits(view, positions) {
+        return Err(rejection);
     }
     let mut sessions = BTreeSet::new();
     if !positions
@@ -360,6 +463,47 @@ pub(super) fn check_selection(
     Ok(())
 }
 
+/// The first of the batch's limits `positions` breaks, if any.
+fn over_limits(view: &BatchView<'_>, positions: &[usize]) -> Option<BatchRejection> {
+    let limits = view.limits;
+    let rows = || positions.iter().map(|&position| &view.queued[position]);
+    if positions.len() > limits.lanes {
+        return Some(BatchRejection::TooManyRequests);
+    }
+    if rows().map(|request| request.tokens).sum::<usize>() > limits.token_budget {
+        return Some(BatchRejection::OverTokenBudget);
+    }
+    let prompts = rows()
+        .filter(|request| request.work.prompt_start().is_some())
+        .count();
+    if !limits.prefill_prompts.allows(prompts) {
+        return Some(BatchRejection::TooManyPrompts);
+    }
+    let mixed = prompts > 0 && prompts < positions.len();
+    (limits.mixing == BatchMixing::Separate && mixed)
+        .then_some(BatchRejection::MixesPromptsAndTokens)
+}
+
+/// Whether the head is a prompt that waits for older ones: the batch runs a
+/// prompt, every prompt in it started before the head, and the head would not
+/// fit beside them.
+fn waits_for_older_prompts(view: &BatchView<'_>, positions: &[usize]) -> bool {
+    let Some(head) = view.queued[0].work.prompt_start() else {
+        return false;
+    };
+    let mut starts = positions
+        .iter()
+        .filter_map(|&position| view.queued[position].work.prompt_start())
+        .peekable();
+    if starts.peek().is_none() || !starts.all(|start| start < head) {
+        return false;
+    }
+    let with_head: Vec<usize> = std::iter::once(0)
+        .chain(positions.iter().copied())
+        .collect();
+    over_limits(view, &with_head).is_some()
+}
+
 /// A batch off the queue: the policy's selection when it keeps the rules,
 /// otherwise arrival order, with the reason the policy's was set aside.
 ///
@@ -369,14 +513,13 @@ pub(super) fn take_batch(
     queue: &mut VecDeque<DirectIteration>,
     policy: &dyn BatchPolicy,
     active_sessions: usize,
-    lanes: usize,
-    token_budget: usize,
+    limits: BatchLimits,
 ) -> (Vec<DirectIteration>, Option<BatchRejection>) {
     if queue.is_empty() {
         return (Vec::new(), None);
     }
     let (positions, rejection) = {
-        let view = BatchView::of(queue, active_sessions, lanes, token_budget);
+        let view = BatchView::of(queue, active_sessions, limits);
         let selection = policy.select(&view);
         match check_selection(&view, &selection) {
             Ok(()) => (selection.0, None),

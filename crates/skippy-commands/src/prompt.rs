@@ -1,8 +1,9 @@
 //! Interactive client for a running OpenAI-compatible Skippy endpoint.
 
 use std::{
+    collections::BTreeMap,
     io::{self, BufRead, BufReader, IsTerminal},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -13,8 +14,13 @@ use serde_json::{Value, json};
 
 use crate::console;
 
+mod decision;
 mod metrics;
+mod models;
+#[cfg(test)]
+mod session_tests;
 
+use decision::{DecisionQuestion, DecisionSetup};
 use metrics::PromptMetrics;
 
 pub struct PromptCommand {
@@ -38,113 +44,199 @@ pub fn run(args: PromptCommand) -> Result<()> {
     let model = match args.model.as_deref() {
         Some(model) if !model.trim().is_empty() => model.to_string(),
         Some(_) => bail!("--model cannot be empty"),
-        None => first_model(&client, endpoint)?,
-    };
-    let mut editor = if io::stdin().is_terminal() {
-        let mut editor = DefaultEditor::new().context("initialize prompt history")?;
-        if let Some(path) = args.history_path.as_ref()
-            && path.exists()
-        {
-            editor.load_history(path).context("load prompt history")?;
-        }
-        Some(editor)
-    } else {
-        None
+        None => models::first(&client, endpoint)?,
     };
     let stdin = io::stdin();
-    let mut stdin = editor.is_none().then(|| stdin.lock());
-    let mut messages = Vec::new();
+    let mut input = PromptInput::open(&stdin, args.history_path.as_deref())?;
+    run_session(&mut input, &client, endpoint, model, &args)?;
+    input.save_history(args.history_path.as_deref())
+}
+
+fn run_session(
+    input: &mut PromptInput<'_>,
+    client: &Client,
+    endpoint: &str,
+    mut model: String,
+    args: &PromptCommand,
+) -> Result<()> {
+    let mut conversations = BTreeMap::new();
     let mut entered = Vec::new();
+    let mut question = None;
     console::write_status(&format!(
-        "Connected to {endpoint} as {model}. Enter :quit to exit, :reset to clear chat, or :history."
+        "Connected to {endpoint} as {model}. Type :model to list models, :decide to try a decision, or :help for commands."
     ))?;
     loop {
-        let Some(line) = read_line(editor.as_mut(), stdin.as_mut())? else {
-            break;
+        let label = if question.is_some() {
+            "decision> "
+        } else {
+            "> "
         };
-        let input = line.trim();
-        if input.is_empty() {
+        let line = match input.read_line(label)? {
+            PromptLine::Text(line) => line,
+            PromptLine::Interrupted => continue,
+            PromptLine::Eof => break,
+        };
+        let text = line.trim();
+        if let Some(target) = models::selection(text) {
+            let selected = models::select(client, endpoint, &mut model, target);
+            report_request(input, ":model", selected)?;
             continue;
         }
-        match input {
+        match text {
+            "" => continue,
             ":quit" | ":q" | ":exit" => break,
+            ":help" => write_help()?,
+            ":decide" => match DecisionQuestion::configure(input)? {
+                DecisionSetup::Ready(new_question) => {
+                    question = Some(new_question);
+                    console::write_status(
+                        "Enter an example, or type :decide to change the question.",
+                    )?;
+                }
+                DecisionSetup::Cancelled => {}
+                DecisionSetup::Eof => break,
+            },
+            ":chat" => {
+                question = None;
+                let mode = if args.raw { "Raw prompt" } else { "Chat" };
+                console::write_status(&format!("{mode} mode."))?;
+            }
             ":reset" => {
-                messages.clear();
+                conversations.remove(&model);
                 console::write_status("Chat reset.")?;
-                continue;
             }
             ":history" => {
                 for (index, prompt) in entered.iter().enumerate() {
                     console::write_line(&format!("{}: {prompt}", index + 1))?;
                 }
-                continue;
             }
-            _ => {}
-        }
-        if let Some(editor) = editor.as_mut() {
-            editor.add_history_entry(input)?;
-        }
-        entered.push(input.to_string());
-        let assistant = if args.raw {
-            let body = request_body(&model, input, &[], &args);
-            stream_completion(&client, endpoint, "completions", body, true)?
-        } else {
-            messages.push(json!({"role": "user", "content": input}));
-            let body = request_body(&model, input, &messages, &args);
-            match stream_completion(&client, endpoint, "chat/completions", body, false) {
-                Ok(assistant) => assistant,
-                Err(error) => {
-                    messages.pop();
-                    return Err(error);
+            _ => {
+                input.remember(text)?;
+                entered.push(text.to_string());
+                if let Some(question) = &question {
+                    match question.evaluate(client, endpoint, &model, text) {
+                        Ok(answer) => console::write_line(&format!("  {answer}"))?,
+                        Err(error) => report_request(input, "Decision request", Err(error))?,
+                    }
+                } else {
+                    let messages = conversations.entry(model.clone()).or_default();
+                    let result = complete(client, endpoint, &model, text, messages, args);
+                    report_request(input, "Request", result)?;
                 }
             }
-        };
-        if !args.raw {
-            messages.push(json!({"role": "assistant", "content": assistant}));
         }
-    }
-    if let (Some(editor), Some(path)) = (editor.as_mut(), args.history_path.as_ref()) {
-        editor.save_history(path).context("save prompt history")?;
     }
     Ok(())
 }
 
-fn read_line(
-    editor: Option<&mut DefaultEditor>,
-    stdin: Option<&mut io::StdinLock<'_>>,
-) -> Result<Option<String>> {
-    if let Some(editor) = editor {
-        return match editor.readline("> ") {
-            Ok(line) => Ok(Some(line)),
-            Err(ReadlineError::Eof) => Ok(None),
-            Err(ReadlineError::Interrupted) => {
-                console::write_status("^C")?;
-                Ok(Some(String::new()))
-            }
-            Err(error) => Err(error).context("read prompt"),
-        };
-    }
-    let mut line = String::new();
-    let stdin = stdin.context("standard input is unavailable")?;
-    if stdin.read_line(&mut line).context("read prompt")? == 0 {
-        Ok(None)
+fn complete(
+    client: &Client,
+    endpoint: &str,
+    model: &str,
+    text: &str,
+    messages: &mut Vec<Value>,
+    args: &PromptCommand,
+) -> Result<()> {
+    if args.raw {
+        let body = request_body(model, text, &[], args);
+        stream_completion(client, endpoint, "completions", body, true)?;
     } else {
-        Ok(Some(line))
+        messages.push(json!({"role": "user", "content": text}));
+        let body = request_body(model, text, messages, args);
+        let assistant = match stream_completion(client, endpoint, "chat/completions", body, false) {
+            Ok(assistant) => assistant,
+            Err(error) => {
+                messages.pop();
+                return Err(error);
+            }
+        };
+        messages.push(json!({"role": "assistant", "content": assistant}));
+    }
+    Ok(())
+}
+
+fn report_request(input: &PromptInput<'_>, label: &str, result: Result<()>) -> Result<()> {
+    match result {
+        Err(error) if matches!(input, PromptInput::Terminal(_)) => {
+            console::write_status(&format!("{label} failed. {error:#}"))?;
+            Ok(())
+        }
+        result => result,
     }
 }
 
-fn first_model(client: &Client, endpoint: &str) -> Result<String> {
-    let response = client
-        .get(format!("{endpoint}/models"))
-        .send()
-        .context("list models")?
-        .error_for_status()
-        .context("list models")?;
-    let body: Value = response.json().context("parse model list")?;
-    body["data"][0]["id"]
-        .as_str()
-        .map(str::to_string)
-        .context("/models returned no model ID; pass --model")
+fn write_help() -> Result<()> {
+    console::write_status(
+        ":model [ID]  List served models or select one\n\
+         :decide      Set a question and score examples\n\
+         :chat        Return to chat or raw prompts\n\
+         :reset       Clear chat context for the selected model\n\
+         :history     Show inputs from this session\n\
+         :quit        Exit the prompt",
+    )?;
+    Ok(())
+}
+
+enum PromptLine {
+    Text(String),
+    Interrupted,
+    Eof,
+}
+
+enum PromptInput<'a> {
+    Terminal(Box<DefaultEditor>),
+    /// Lines from anything that is not a terminal: piped standard input, or a
+    /// script in a test.
+    Pipe(Box<dyn BufRead + 'a>),
+}
+
+impl<'a> PromptInput<'a> {
+    fn open(stdin: &'a io::Stdin, history_path: Option<&Path>) -> Result<Self> {
+        if !stdin.is_terminal() {
+            return Ok(Self::Pipe(Box::new(stdin.lock())));
+        }
+        let mut editor = DefaultEditor::new().context("initialize prompt history")?;
+        if let Some(path) = history_path.filter(|path| path.exists()) {
+            editor.load_history(path).context("load prompt history")?;
+        }
+        Ok(Self::Terminal(Box::new(editor)))
+    }
+
+    fn read_line(&mut self, label: &str) -> Result<PromptLine> {
+        match self {
+            Self::Terminal(editor) => match editor.readline(label) {
+                Ok(line) => Ok(PromptLine::Text(line)),
+                Err(ReadlineError::Eof) => Ok(PromptLine::Eof),
+                Err(ReadlineError::Interrupted) => {
+                    console::write_status("^C")?;
+                    Ok(PromptLine::Interrupted)
+                }
+                Err(error) => Err(error).context("read prompt"),
+            },
+            Self::Pipe(reader) => {
+                let mut line = String::new();
+                if reader.read_line(&mut line).context("read prompt")? == 0 {
+                    Ok(PromptLine::Eof)
+                } else {
+                    Ok(PromptLine::Text(line))
+                }
+            }
+        }
+    }
+
+    fn remember(&mut self, text: &str) -> Result<()> {
+        if let Self::Terminal(editor) = self {
+            editor.add_history_entry(text)?;
+        }
+        Ok(())
+    }
+
+    fn save_history(&mut self, path: Option<&Path>) -> Result<()> {
+        if let (Self::Terminal(editor), Some(path)) = (self, path) {
+            editor.save_history(path).context("save prompt history")?;
+        }
+        Ok(())
+    }
 }
 
 fn request_body(model: &str, input: &str, messages: &[Value], args: &PromptCommand) -> Value {

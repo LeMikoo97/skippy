@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/jais2.cpp b/src/models/jais2.cpp
-index 1f077fd8699b0a683a0cc0f561fec8e9b7c928d8..3141e19d37159d005c7e2cc1188b855dd531055e 100644
+index 207523fd5d5361ea12c869bfd4f7304626f92053..c00106a69da9d5193711d71e6200d472f93469e0 100644
 --- a/src/models/jais2.cpp
 +++ b/src/models/jais2.cpp
 @@ -75,6 +75,8 @@ llama_model_jais2::graph::graph(const llm_graph_params & params) : llm_graph_con

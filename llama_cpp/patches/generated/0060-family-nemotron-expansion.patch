@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/nemotron.cpp b/src/models/nemotron.cpp
-index f769b25375a904aa01e44ef5ca912ff162d379d7..e27ba75b266cd5246281141d36af49cad888f000 100644
+index 139491a05ee386881d5a20b06f6a9b91dfda3d3c..aa5db917714afb451d4205b9f7873b58bcabe197 100644
 --- a/src/models/nemotron.cpp
 +++ b/src/models/nemotron.cpp
 @@ -69,6 +69,8 @@ llama_model_nemotron::graph::graph(const llm_graph_params & params) : llm_graph_

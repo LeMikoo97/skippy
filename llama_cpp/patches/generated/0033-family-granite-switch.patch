@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/granite-switch.cpp b/src/models/granite-switch.cpp
-index 8cf7fef896007fd88719685c7e89a93cbc5b5be8..9786d0f420e5795ca65c9ab13fb389c44936a5b9 100644
+index ee47217101beaf14aa9a2e73b3c76d392887e7bb..03b06c4b65f163ba4c9f42e8f5509d1b0de17d3f 100644
 --- a/src/models/granite-switch.cpp
 +++ b/src/models/granite-switch.cpp
 @@ -319,6 +319,8 @@ llama_model_granite_switch::graph::graph(const llm_graph_params & params) : llm_

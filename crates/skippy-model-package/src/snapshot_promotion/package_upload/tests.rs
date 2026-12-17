@@ -505,7 +505,14 @@ fn package_upload_uncertain_pr_commit_is_not_repeated_despite_remaining_attempts
 #[test]
 fn layer_catalog_actual_immutable_read_distinguishes_missing_entry_from_auth_and_malformed_failure()
 {
-    for mode in ["existing", "missing", "ambiguous", "auth", "malformed"] {
+    for mode in [
+        "existing",
+        "redirected",
+        "missing",
+        "ambiguous",
+        "auth",
+        "malformed",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let mut response =
             reply(json!({"source_repo":"source/model","variants":{},"preserved":true}));
@@ -521,7 +528,18 @@ fn layer_catalog_actual_immutable_read_distinguishes_missing_entry_from_auth_and
             "malformed" => response.body = b"invalid".to_vec(),
             _ => (),
         }
-        let server = Server::start(vec![reply(json!({"sha":"a".repeat(40)})), response]);
+        let mut replies = vec![reply(json!({"sha":"a".repeat(40)}))];
+        if mode == "redirected" {
+            let mut redirect = reply(json!({}));
+            redirect.status = 307;
+            redirect.headers.push((
+                "Location".into(),
+                "/api/resolve-cache/datasets/fixture/catalog/entry.json".into(),
+            ));
+            replies.push(redirect);
+        }
+        replies.push(response);
+        let server = Server::start(replies);
         let source_revision = "b".repeat(40);
         let input = catalog::CatalogInput {
             catalog_repo: "fixture/catalog",
@@ -540,7 +558,7 @@ fn layer_catalog_actual_immutable_read_distinguishes_missing_entry_from_auth_and
                 publisher(&server)
                     .prepare_catalog_until(&input, Instant::now() + Duration::from_secs(5)),
             );
-        if mode == "existing" || mode == "missing" {
+        if matches!(mode, "existing" | "redirected" | "missing") {
             let prepared = observed.unwrap();
             assert_eq!(prepared.observed_parent, "a".repeat(40));
             assert_eq!(prepared.missing_entry, mode == "missing");
@@ -549,15 +567,21 @@ fn layer_catalog_actual_immutable_read_distinguishes_missing_entry_from_auth_and
                 value["variants"]["model-Q4"]["packages"][0]["repo"],
                 "fixture/package"
             );
-            if mode == "existing" {
+            if mode != "missing" {
                 assert_eq!(value["preserved"], true);
             }
         } else {
             assert!(observed.is_err());
         }
         let requests = server.finish();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), if mode == "redirected" { 3 } else { 2 });
         assert!(String::from_utf8_lossy(&requests[1]).starts_with("GET /datasets/fixture/catalog/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/entries/source/model.json "));
+        if mode == "redirected" {
+            assert!(
+                String::from_utf8_lossy(&requests[2])
+                    .starts_with("GET /api/resolve-cache/datasets/fixture/catalog/entry.json ")
+            );
+        }
         root.close().unwrap();
     }
 }

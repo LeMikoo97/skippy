@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/glm4.cpp b/src/models/glm4.cpp
-index 12da79b38352a14b45504be1b5336908340cb12a..c960d99b4b6cddc6163c459fc8f882f61c311f1f 100644
+index bf6f34af0044938a5c2eda0015cbb138173998be..324ceb127d074975c18504ae534cdae0a0b7f7ca 100644
 --- a/src/models/glm4.cpp
 +++ b/src/models/glm4.cpp
 @@ -90,6 +90,8 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont

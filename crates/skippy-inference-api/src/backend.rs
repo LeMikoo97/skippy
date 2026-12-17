@@ -76,6 +76,7 @@ pub struct InferenceRequestContext {
     execution_scope: Option<crate::InferenceExecutionScope>,
     execution_lease: Option<Arc<dyn crate::InferenceExecutionLease>>,
     request_class: crate::InferenceRequestClass,
+    receipt: Option<crate::receipts::ReceiptRequest>,
 }
 
 impl InferenceRequestContext {
@@ -146,6 +147,18 @@ impl InferenceRequestContext {
         self.request_class
     }
 
+    /// Carry the receipt binding the request asked for.
+    pub fn with_receipt(mut self, receipt: Option<crate::receipts::ReceiptRequest>) -> Self {
+        self.receipt = receipt;
+        self
+    }
+
+    /// The receipt binding the request asked for: the client's VRF key and
+    /// the parent turn.
+    pub fn receipt(&self) -> Option<crate::receipts::ReceiptRequest> {
+        self.receipt
+    }
+
     /// Return the frontend request identifier when the caller supplied one.
     pub fn request_id(&self) -> Option<RequestId> {
         self.request_id
@@ -186,6 +199,7 @@ impl Default for InferenceRequestContext {
             execution_scope: None,
             execution_lease: None,
             request_class: crate::InferenceRequestClass::default(),
+            receipt: None,
         }
     }
 }

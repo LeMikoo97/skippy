@@ -1,4 +1,4 @@
-From 952414eff763ce24e15dc391ebb9c8b34c56f892 Mon Sep 17 00:00:00 2001
+From 3adcfd949c23cff1de394a99a8b805a24c412963 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Sun, 20 Sep 2026 11:19:07 +1000
 Subject: [PATCH] skippy: add DiffusionGemma system-one reads
@@ -20,7 +20,7 @@ Signed-off-by: Michael Neale <14976+michaelneale@users.noreply.github.com>
  create mode 100644 src/skippy/system_one.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index 8d710ed64..cd65095a5 100644
+index 8d710ed646eb00880f69437e5a2130d6ab423047..cd65095a5cca1baa93c540c1a1e4c465651f9ebb 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -26,5 +26,6 @@
@@ -31,7 +31,7 @@ index 8d710ed64..cd65095a5 100644
  
  #endif // SKIPPY_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 557ba5169..108d50c48 100644
+index 557ba51694839de1611ef2b33a7cce90437e8b84..108d50c48519c0f09fe9e85b641bf9b7a2f24db5 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -53,7 +53,7 @@ index 557ba5169..108d50c48 100644
  
 diff --git a/include/skippy/system_one.h b/include/skippy/system_one.h
 new file mode 100644
-index 000000000..4faf057ba
+index 0000000000000000000000000000000000000000..4faf057ba9d302358e7924642ffbe5e715625141
 --- /dev/null
 +++ b/include/skippy/system_one.h
 @@ -0,0 +1,60 @@
@@ -118,7 +118,7 @@ index 000000000..4faf057ba
 +
 +#endif // SKIPPY_SYSTEM_ONE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index cd6340976..62cfd1515 100644
+index 3ef703016283a8a3d0806019c4e9584a590ec380..7e174b4d3e96ee60f91a6e515cc1dab22af53cf6 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -100,6 +100,7 @@ add_library(llama
@@ -130,7 +130,7 @@ index cd6340976..62cfd1515 100644
              ${LLAMA_MODELS_SOURCES}
              )
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index 15c5c343b..95a845de0 100644
+index 15c5c343bc42e295cb01a435d71b6d3b59096c3f..95a845de0d09b3e36643c8612c0746c9e4ac1063 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -47,6 +47,7 @@ uint64_t skippy_abi_features(void) {
@@ -143,7 +143,7 @@ index 15c5c343b..95a845de0 100644
  
 diff --git a/src/skippy/system_one.cpp b/src/skippy/system_one.cpp
 new file mode 100644
-index 000000000..d0c51d87a
+index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161c0242000
 --- /dev/null
 +++ b/src/skippy/system_one.cpp
 @@ -0,0 +1,243 @@
@@ -390,6 +390,3 @@ index 000000000..d0c51d87a
 +                "unexpected native exception during system-one read");
 +    }
 +}
--- 
-2.56.1
-

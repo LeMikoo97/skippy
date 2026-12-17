@@ -1,19 +1,19 @@
-From 750421f5f9979cdef5979a78210797b8143517d6 Mon Sep 17 00:00:00 2001
+From e8a2be8936858b0421e1c7121b477e7ca83ecdb3 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Thu, 26 Nov 2026 14:49:56 +1100
 Subject: [PATCH] graph: share MoE routing across optional projection scales
 
 ---
  src/CMakeLists.txt                 |   1 +
- src/llama-graph.cpp                | 424 +++--------------------------
- src/skippy/tests/expert_scales.cpp |  96 ++++++-
- 3 files changed, 129 insertions(+), 392 deletions(-)
+ src/llama-graph.cpp                | 432 +++--------------------------
+ src/skippy/tests/expert_scales.cpp |  97 ++++++-
+ 3 files changed, 134 insertions(+), 396 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index cccbf74c1..a4952c269 100644
+index 37542b3ce4202c5af3d0df2eef01f8f98cde1c13..1985b193a40d2ab166dd58cf983c70a7ded75fe8 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -468,6 +468,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -389,6 +389,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_features(skippy-expert-scales PRIVATE cxx_std_17)
      target_link_libraries(skippy-expert-scales PRIVATE llama)
      add_test(NAME skippy_expert_scales COMMAND skippy-expert-scales)
@@ -22,10 +22,10 @@ index cccbf74c1..a4952c269 100644
      add_executable(skippy-graph-build-inputs
          skippy/tests/graph_build_inputs.cpp)
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 46d304c0e..8668bde10 100644
+index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272f31a3b74 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2893,393 +2893,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2939,394 +2939,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * selected_experts_in,
           ggml_tensor * post_exp_norm,
                 float   post_exp_norm_eps) const {
@@ -259,7 +259,7 @@ index 46d304c0e..8668bde10 100644
 -                        const float limit = hparams.swiglu_clamp_exp[il];
 -                        constexpr float eps = 1e-6f;
 -                        if (limit > eps) {
--                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
+-                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
 -                                cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
 -                            } else {
 -                                up = ggml_clamp(ctx0, up, -limit, limit);
@@ -339,15 +339,16 @@ index 46d304c0e..8668bde10 100644
 -        //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
 -        //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
 -        //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
+-        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+-
 -        llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
 -
--        if (arch == LLM_ARCH_MISTRAL4 || arch == LLM_ARCH_MELLUM || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_LAGUNA) {
+-        if (use_amax) {
 -            amax_src1 = build_amax_src1_f16(cur);
 -            cur = amax_src1.res;
 -        }
 -
 -        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
--        //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
 -        cb(experts, "ffn_moe_down", il);
 -
 -        if (amax_src1.scale_s) {
@@ -436,7 +437,7 @@ index 46d304c0e..8668bde10 100644
  }
  
  ggml_tensor * llm_graph_context::build_moe_ffn(
-@@ -3370,10 +3000,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -3417,10 +3046,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
  
      if (probs_in == nullptr) {
          logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
@@ -447,7 +448,7 @@ index 46d304c0e..8668bde10 100644
          cb(logits, "ffn_moe_logits", il);
      } else {
          logits = probs_in;
-@@ -3488,6 +3114,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -3535,6 +3160,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          if (arch == LLM_ARCH_DEEPSEEK41) {
              // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
              weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
@@ -456,7 +457,7 @@ index 46d304c0e..8668bde10 100644
          } else {
              // Avoid division by zero, clamp to smallest number representable by F16
              weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
-@@ -3507,6 +3135,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -3554,6 +3181,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      //call early so that topk-moe can be used
      ggml_build_forward_expand(gf, weights);
  
@@ -477,8 +478,36 @@ index 46d304c0e..8668bde10 100644
      // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
      ggml_build_forward_expand(gf, cur);
  
+@@ -3634,7 +3275,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+                         const float limit = hparams.swiglu_clamp_exp[il];
+                         constexpr float eps = 1e-6f;
+                         if (limit > eps) {
+-                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
++                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
+                                 cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
+                             } else {
+                                 up = ggml_clamp(ctx0, up, -limit, limit);
+@@ -3714,15 +3355,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
+         //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
++        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
++
+         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
+ 
+-        if (arch == LLM_ARCH_MISTRAL4 || arch == LLM_ARCH_MELLUM || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_LAGUNA) {
++        if (use_amax) {
+             amax_src1 = build_amax_src1_f16(cur);
+             cur = amax_src1.res;
+         }
+ 
+         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+-        //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
+         cb(experts, "ffn_moe_down", il);
+ 
+         if (amax_src1.scale_s) {
 diff --git a/src/skippy/tests/expert_scales.cpp b/src/skippy/tests/expert_scales.cpp
-index ac9a7824e..43bdac4fa 100644
+index 0d9a7ee8e4dcc1df6f8184dfd7d39302e2c18fdb..c268725c802f8940a755c4036b041cc763db96cf 100644
 --- a/src/skippy/tests/expert_scales.cpp
 +++ b/src/skippy/tests/expert_scales.cpp
 @@ -8,6 +8,7 @@
@@ -489,7 +518,7 @@ index ac9a7824e..43bdac4fa 100644
  #include <memory>
  
  static bool check_expert_scales(bool use_slots) {
-@@ -89,6 +90,99 @@ static bool check_expert_scales(bool use_slots) {
+@@ -90,6 +91,100 @@ static bool check_expert_scales(bool use_slots) {
      return true;
  }
  
@@ -512,6 +541,7 @@ index ac9a7824e..43bdac4fa 100644
 +    params.loras = &loras;
 +    params.ubatch.n_tokens = 2;
 +    params.cparams.moe_random_routing = random_routing;
++    params.w_scales = &model->w_scales;
 +    llm_graph_context graph(params);
 +    ggml_context * ctx = result.get_ctx();
 +    auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2);
@@ -521,8 +551,8 @@ index ac9a7824e..43bdac4fa 100644
 +    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 2);
 +    auto * up_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
 +    auto * down_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
-+    model->w_scales.emplace(up, up_scale);
-+    model->w_scales.emplace(down, down_scale);
++    model->w_scales.scale.emplace(up, up_scale);
++    model->w_scales.scale.emplace(down, down_scale);
 +    auto * ordinary = graph.build_moe_ffn(input, nullptr, up, nullptr, down, nullptr,
 +            3, 1, LLM_FFN_RELU, true, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
 +            0, logits, nullptr, ids);
@@ -590,6 +620,3 @@ index ac9a7824e..43bdac4fa 100644
 +    if (argc != 1) return 2;
      return check_expert_scales(false) && check_expert_scales(true) ? 0 : 1;
  }
--- 
-2.56.0
-

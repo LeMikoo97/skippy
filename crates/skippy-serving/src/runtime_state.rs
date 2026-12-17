@@ -27,7 +27,9 @@ mod lane_lifecycle;
 pub mod lifecycle;
 pub(crate) mod model_content;
 pub mod panic_recovery;
+mod receipt_turns;
 mod resident_prefix;
+pub use receipt_turns::SessionTurn;
 mod restore_transaction;
 mod session_end_exports;
 mod state_transfer;
@@ -100,6 +102,10 @@ pub struct RuntimeState {
     /// Set while parked sessions' exports run, so their own runtime calls do
     /// not start completing the rest.
     completing_parked_session_ends: bool,
+    /// The turn each session computes, for receipts; see `receipt_turns`.
+    receipt_turns: receipt_turns::ReceiptTurns,
+    /// Verifiable inference receipts, when the operator turned them on.
+    receipts: Option<Arc<crate::receipts::StageReceipts>>,
     #[cfg(test)]
     modelless_for_test: bool,
     /// Lets modelless tests exercise a split DFlash final stage.
@@ -301,6 +307,8 @@ impl RuntimeState {
             session_end_kv_exports: BTreeMap::new(),
             parked_session_ends: Vec::new(),
             completing_parked_session_ends: false,
+            receipt_turns: receipt_turns::ReceiptTurns::default(),
+            receipts: None,
             session_resident_prefixes: BTreeMap::new(),
             session_lifecycle_observer: None,
             compute_meter: Arc::default(),
@@ -478,6 +486,8 @@ fn runtime_from_loaded_model(
         session_end_kv_exports: BTreeMap::new(),
         parked_session_ends: Vec::new(),
         completing_parked_session_ends: false,
+        receipt_turns: receipt_turns::ReceiptTurns::default(),
+        receipts: None,
         session_resident_prefixes: BTreeMap::new(),
         session_lifecycle_observer,
         compute_meter: Arc::default(),
@@ -574,6 +584,18 @@ fn reject_legacy_serving_package(config: &StageConfig) -> Result<()> {
         "layer-package schema v1 is offline-only; split serving requires package-v2 graph admission"
     );
     Ok(())
+}
+
+/// Check the runtime options a stage config names (KV cache types, expert
+/// placement, checkpoint quantization, batch sizes) without opening a model.
+/// A host replacing a serving stage calls this first, so a config the runtime
+/// would refuse at startup is refused while the old stage still serves.
+pub fn validate_stage_runtime_config(config: &StageConfig) -> Result<()> {
+    reject_legacy_serving_package(config)?;
+    runtime_config_from_stage_config(config, &RuntimeLaunchOverrides::default())?
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("runtime options for {}", config.stage_id))
 }
 
 pub(crate) fn runtime_config_from_stage_config(
@@ -719,6 +741,7 @@ mod tests {
         RuntimeLaunchOverrides, RuntimeState, effective_lane_count, lane_count_for_workload,
         load_runtime_with_overrides, max_idle_sessions_from_stage_config,
         reject_legacy_serving_package, runtime_config_from_stage_config, runtime_from_loaded_model,
+        validate_stage_runtime_config,
     };
 
     /// Model-load bypass must not query native metadata through its absent handle.
@@ -1078,6 +1101,35 @@ mod tests {
             max_idle_sessions_from_stage_config(&five),
             "cache_idle_slots=2 and cache_idle_slots=5 must produce different idle-pool bounds"
         );
+    }
+
+    #[test]
+    fn stage_runtime_options_are_checked_without_opening_a_model() {
+        let config = fake_stage_config_with_cache_idle_slots(None);
+        validate_stage_runtime_config(&config).expect("valid runtime options");
+
+        let mut bad_cache = config.clone();
+        bad_cache.cache_type_k = "bogus".to_string();
+        let error = format!(
+            "{:#}",
+            validate_stage_runtime_config(&bad_cache).unwrap_err()
+        );
+        assert!(error.contains("unsupported KV cache type"), "{error}");
+
+        let mut bad_batch = config.clone();
+        bad_batch.n_batch = Some(0);
+        let error = format!(
+            "{:#}",
+            validate_stage_runtime_config(&bad_batch).unwrap_err()
+        );
+        assert!(
+            error.contains("n_batch must be greater than zero"),
+            "{error}"
+        );
+
+        let mut legacy = config;
+        legacy.load_mode = LoadMode::LayerPackage;
+        assert!(validate_stage_runtime_config(&legacy).is_err());
     }
 
     #[test]

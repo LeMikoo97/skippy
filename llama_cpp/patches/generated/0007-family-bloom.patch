@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/bloom.cpp b/src/models/bloom.cpp
-index 076927e0d513d9510d1f117f9b5c83d896a5b69e..48e3f3a10bf8f06fcae645e043a618bd5c91be50 100644
+index cc4e7ce8af90c6f4b3aca2a9a8c0a5625844d9de..f316b822ad313a166a30c9a1458ce67e8b188358 100644
 --- a/src/models/bloom.cpp
 +++ b/src/models/bloom.cpp
 @@ -83,6 +83,8 @@ llama_model_bloom::graph::graph(const llm_graph_params & params) : llm_graph_con

@@ -1,4 +1,4 @@
-From b329cfd815ae851ede9ab5de59dbf68cb081736c Mon Sep 17 00:00:00 2001
+From 7d636470577be394a914c8e31f03a196dd6ac9c8 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Fri, 16 Oct 2026 19:21:00 +0300
 Subject: [PATCH] feat(skippy): place routed experts of a block range in host
@@ -24,7 +24,7 @@ object because llama.cpp borrows both until the load call returns.
  7 files changed, 109 insertions(+), 1 deletion(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index b9b5259af..df831c43e 100644
+index b9b5259afe44fe588e485a3abeccb8bc58bf0ed8..df831c43ebf0be1038278eddf6c7d68596c01082 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -37,7 +37,7 @@ index b9b5259af..df831c43e 100644
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index 799bdca2d..bc4da9a07 100644
+index 799bdca2dadf1ef102ea5b207827ffda1ef8abf0..bc4da9a07b869c11b4ec8d6e04c447632d7423eb 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
 @@ -117,6 +117,12 @@ struct skippy_runtime_config {
@@ -54,7 +54,7 @@ index 799bdca2d..bc4da9a07 100644
  
  /** @brief Returns a C-safe runtime configuration with all derived-default controls set to auto. */
 diff --git a/src/skippy/model_load_config.cpp b/src/skippy/model_load_config.cpp
-index 2e8d3c4ed..5a5834038 100644
+index 2e8d3c4ed6d312e4ce618d04eddf18dae7782c5b..5a5834038f40888da049a5d22e5bbd24de69ad93 100644
 --- a/src/skippy/model_load_config.cpp
 +++ b/src/skippy/model_load_config.cpp
 @@ -176,6 +176,39 @@ void skippy_apply_model_load_memory_config(
@@ -98,7 +98,7 @@ index 2e8d3c4ed..5a5834038 100644
          const struct skippy_runtime_config * config,
          llama_context_params & params) {
 diff --git a/src/skippy/model_load_config_internal.h b/src/skippy/model_load_config_internal.h
-index 554d2bdd3..e3649e713 100644
+index 554d2bdd3be1a734c30fdd53ae7ef05658fb45e4..e3649e7135d8ae215f67e20a00896747bcbcdfc3 100644
 --- a/src/skippy/model_load_config_internal.h
 +++ b/src/skippy/model_load_config_internal.h
 @@ -6,6 +6,7 @@
@@ -132,7 +132,7 @@ index 554d2bdd3..e3649e713 100644
          const skippy_runtime_config * config,
          llama_context_params & params);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 60a27669f..7305cc529 100644
+index 60a27669fb6a2ef80651e41bc79de1da494a43a8..7305cc5298062b5c70b2c38136a14afbfda8805e 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -962,10 +962,12 @@ enum skippy_status skippy_model_open_impl(
@@ -174,7 +174,7 @@ index 60a27669f..7305cc529 100644
  
      llama_backend_init();
 diff --git a/src/skippy/model_source.cpp b/src/skippy/model_source.cpp
-index 02ad771ad..2b91f2b71 100644
+index 02ad771ade0bac7dddfc4d31eff27247fbadd207..2b91f2b71bb228cec598aab02dc0585c128b8bad 100644
 --- a/src/skippy/model_source.cpp
 +++ b/src/skippy/model_source.cpp
 @@ -393,9 +393,11 @@ static enum skippy_status skippy_model_open_from_source_impl(
@@ -190,7 +190,7 @@ index 02ad771ad..2b91f2b71 100644
      llama_backend_init();
      if (!ggml_backend_reg_count()) {
 diff --git a/src/skippy/tests/hardware_application_probe.cpp b/src/skippy/tests/hardware_application_probe.cpp
-index cfc17776b..417c07dbb 100644
+index cfc17776b8f58f26654a160d4ee75deb88f4ee67..417c07dbb40f00a408913ff5fa41f37154be7d0c 100644
 --- a/src/skippy/tests/hardware_application_probe.cpp
 +++ b/src/skippy/tests/hardware_application_probe.cpp
 @@ -4,6 +4,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -251,6 +251,3 @@ index cfc17776b..417c07dbb 100644
 +
      return passed ? 0 : 1;
  }
--- 
-2.56.1
-
