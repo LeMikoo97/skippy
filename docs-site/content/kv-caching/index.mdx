@@ -106,7 +106,11 @@ whole. Set `prefix_cache_delta_capture = false` to write whole prefixes.
 Capture normally waits for an idle runtime. On a busy server, set
 `prefix_cache_turn_persistence = "turn-end"` to also capture the prefix of each
 finished assistant turn at once, so the next turn of the same conversation
-restores from disk even after the resident entry is evicted. Turns shorter
+restores from disk even after the resident entry is evicted. After a
+restart, a standalone stage finds the record under any longer prompt; a split
+pipeline reopens every stage at the prompt's shared checkpoint, so there the
+next prompt must be long enough for that checkpoint to cover the record.
+Turns shorter
 than `prefix_cache_turn_persist_min_tokens` (default:
 `prefix_cache_min_tokens`), turns the disk tier already holds in full, and
 turns whose whole-prefix size exceeds `prefix_cache_turn_persist_budget`

@@ -141,21 +141,26 @@ remain readable. Pages with a sliding-window attention component are always
 captured whole, because their rows do not stay position-stable. Set
 `prefix_cache_delta_capture = false` to re-export whole prefixes.
 
-By default a prefix is captured only while the runtime is idle between
-requests (`prefix_cache_turn_persistence = "idle"`). A busy server can evict
-a hot conversation's prefix before that capture runs. Set
+By default a prefix is captured only while the runtime is idle between requests
+(`prefix_cache_turn_persistence = "idle"`). A busy server can evict a hot
+conversation's prefix before that capture runs. Set
 `prefix_cache_turn_persistence = "turn-end"` to also offer the prefix of each
-finished assistant turn for capture at once, ahead of idle work and while
-other requests are still running, so the next turn of the same conversation
-can restore from disk. The offer is skipped when the prefix is shorter than
-`prefix_cache_turn_persist_min_tokens` (the `prefix_cache_min_tokens` default),
-when the disk tier already holds every token of it, or when its whole-prefix
-size estimate exceeds `prefix_cache_turn_persist_budget` (1 GiB by default);
-a skipped prefix is left to the idle capture as before. With delta capture on,
-the turn-end record still writes only the new tokens. Set
-`prefix_cache_turn_persistence = "off"` to never capture a resident prefix;
-restore from existing records continues to work. Each decision reaches the KV
-lifecycle observer as `KvLifecycleEvent::TurnPersistOffered` or
+finished assistant turn for capture at once, ahead of idle work and while other
+requests are still running, so the next turn of the same conversation can
+restore from disk. A standalone stage looks the record up over the whole next
+prompt, however few tokens the next turn adds. A split pipeline reopens every
+stage at the prompt's shared checkpoint, as described under *Shared attention
+and recurrent checkpoints* above, so there a turn-end record is restored once
+the next prompt's checkpoint covers it. The offer is skipped when the prefix is
+shorter than `prefix_cache_turn_persist_min_tokens` (the
+`prefix_cache_min_tokens` default), when the disk tier already holds every
+token of it, or when its whole-prefix size estimate exceeds
+`prefix_cache_turn_persist_budget` (1 GiB by default); a skipped prefix is left
+to the idle capture as before. With delta capture on, the turn-end record still
+writes only the new tokens. Set `prefix_cache_turn_persistence = "off"` to
+never capture a resident prefix; restore from existing records continues to
+work. Each decision reaches the KV lifecycle observer as
+`KvLifecycleEvent::TurnPersistOffered` or
 `KvLifecycleEvent::TurnPersistSkipped`.
 
 An L3 fill restores the complete state after a resident miss and can warm the
