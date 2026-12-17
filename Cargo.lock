@@ -3328,7 +3328,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llama-spec-bench"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "metrics-server"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -5845,7 +5845,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skippy"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "skippy-sys",
  "thiserror 2.0.21",
@@ -5853,7 +5853,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-analytics"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5873,7 +5873,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-ane"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "block2",
@@ -5893,7 +5893,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-api"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5932,7 +5932,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-cache"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5947,7 +5947,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-cli"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -5983,7 +5983,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-commands"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6021,7 +6021,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-config"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "serde",
@@ -6032,7 +6032,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-coordinator"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "skippy-model-artifact",
  "skippy-scheduler",
@@ -6041,7 +6041,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-correctness"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6061,7 +6061,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-events"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -6070,7 +6070,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-ffi"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "bindgen 0.73.2",
  "libloading 0.9.1",
@@ -6080,7 +6080,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-gpu-bench"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -6092,14 +6092,14 @@ dependencies = [
 
 [[package]]
 name = "skippy-guardrails"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "skippy-hardware-profile"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "libc",
  "libloading 0.9.1",
@@ -6112,7 +6112,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-hf-hub"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "base64 0.23.1",
  "bon",
@@ -6145,7 +6145,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-inference-api"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "async-trait",
  "axum",
@@ -6171,11 +6171,11 @@ dependencies = [
 
 [[package]]
 name = "skippy-metrics"
-version = "0.80.0"
+version = "0.80.18"
 
 [[package]]
 name = "skippy-model"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -6190,7 +6190,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-model-artifact"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6202,7 +6202,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-model-hf"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6229,7 +6229,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-model-package"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6254,14 +6254,14 @@ dependencies = [
 
 [[package]]
 name = "skippy-model-ref"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "skippy-model-resolver"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "serde",
@@ -6273,7 +6273,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-native-runtime"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "hex",
@@ -6285,7 +6285,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-onnx"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6328,7 +6328,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-onnx-protobuf"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "protobuf",
  "protobuf-codegen",
@@ -6336,7 +6336,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-package-builder"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -6359,7 +6359,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-package-format"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -6368,7 +6368,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-protocol"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "prost",
  "prost-build",
@@ -6381,7 +6381,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-quantize"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -6396,7 +6396,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-receipt-audit"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "hex",
@@ -6415,7 +6415,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-receipts"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6433,7 +6433,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-runtime"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "crossbeam-queue",
@@ -6455,7 +6455,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-runtime-install"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -6478,7 +6478,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-scheduler"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -6489,7 +6489,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-serving"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6533,7 +6533,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-subprocess"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "libc",
  "serde_json",
@@ -6544,7 +6544,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-sys"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "cmake",
  "cxx",
@@ -6553,7 +6553,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-tokenizer"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -6561,7 +6561,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-topology"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -6569,7 +6569,7 @@ dependencies = [
 
 [[package]]
 name = "skippy-trace"
-version = "0.80.0"
+version = "0.80.18"
 dependencies = [
  "opentelemetry-proto",
  "prost",
