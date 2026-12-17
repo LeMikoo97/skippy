@@ -5,7 +5,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 matrix="$root/ci/targets.json"
 profile="${SKIPPY_CI_PROFILE-full}"
 
-result="$(jq -cer --arg profile "$profile" '
+result="$(jq -cer --arg profile "$profile" --arg native_main "${SKIPPY_CI_NATIVE_MAIN:-false}" '
   def safe_id: type == "string" and test("^[a-z0-9_-]+$");
   def host_runner($id):
     if $id == "darwin-aarch64" then ["macos-15"]
@@ -119,7 +119,9 @@ result="$(jq -cer --arg profile "$profile" '
       | select(($m.enabled_hosts == null or any($m.enabled_hosts[]; . == $runtime.host)) and $runtime.enabled != false)
       # Evidence policy is independent of scheduling: Linux ROCm and Vulkan require
       # inference but stay full-only alongside the Windows packages.
-      | select($profile == "full" or (($runtime.full_only // false) | not))
+      # Native pushes also build and smoke the Windows x64 CPU archive.
+      | select($profile == "full" or (($runtime.full_only // false) | not)
+          or ($native_main == "true" and $runtime.id == "windows-x86_64-cpu"))
       | ($m.hosts[] | select(.id == $runtime.host)) as $host
       | . + {host_runner: $host.runner, enabled: true, validation: ($runtime.validation // "inference")}
       | if ($runtime.runner_group // null) != null

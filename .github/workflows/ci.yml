@@ -330,6 +330,7 @@ jobs:
     timeout-minutes: 20
     env:
       SKIPPY_CI_PROFILE: ${{ github.event.pull_request && 'pr' || inputs.profile || (github.event_name == 'schedule' && 'full' || 'pr') }}
+      SKIPPY_CI_NATIVE_MAIN: ${{ needs.changes.outputs.native }}
     outputs:
       profile: ${{ steps.plan.outputs.profile }}
       cpu_digest: ${{ steps.images.outputs.cpu }}
@@ -986,6 +987,7 @@ jobs:
     timeout-minutes: 240
     env:
       SKIPPY_CI_PROFILE: ${{ needs.plan.outputs.profile }}
+      SKIPPY_CI_NATIVE_MAIN: ${{ needs.changes.outputs.native }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1313,6 +1315,7 @@ jobs:
               if (matrixJobs.length === 0 ||
                   (full && matrixJobs.length !== packageJobs.length) || new Set(matrixJobs).size !== matrixJobs.length ||
                   prPackages.some(job => !matrixJobs.includes(job)) ||
+                  nativePackages.some(job => matrixJobs.includes(job) !== (full || native)) ||
                   matrixJobs.some(job => !packageJobs.includes(job))) {
                 throw new Error('Package jobs do not match the active runtime matrix');
               }

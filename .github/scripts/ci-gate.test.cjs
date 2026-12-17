@@ -17,6 +17,13 @@ const nativePackages = ['package_windows_x86_64_cpu'];
 const windowsSmokes = ['smoke_windows_cuda', 'smoke_windows_rocm'];
 const releaseSmokes = ['release_smoke_linux_x86_64_cuda12', 'release_smoke_linux_aarch64_cuda12', 'release_smoke_linux_x86_64_cuda13'];
 
+function plan(profile, native = false) {
+  return JSON.parse(execFileSync('just', ['ci-plan'], {
+    cwd: join(__dirname, '../..'), encoding: 'utf8',
+    env: { ...process.env, SKIPPY_CI_PROFILE: profile, SKIPPY_CI_NATIVE_MAIN: String(native), GITHUB_OUTPUT: '' },
+  }));
+}
+
 function results({ automation = true, code = true, packages = false, native = false, full = false, release = false } = {}) {
   const selected = code || packages;
   const required = ['changes'];
@@ -31,7 +38,8 @@ function results({ automation = true, code = true, packages = false, native = fa
   needs.changes.outputs = { automation: String(automation), code: String(code), packages: String(packages), native: String(native) };
   if (selected) needs.plan.outputs = {
     profile: full ? 'full' : 'pr',
-    runtimes: JSON.stringify({ include: full ? rows : rows.filter(row => !row.full_only) }),
+    runtimes: JSON.stringify({ include: rows.filter(row => full || !row.full_only ||
+      (native && row.id === 'windows-x86_64-cpu')) }),
   };
   return needs;
 }
@@ -149,10 +157,6 @@ test('crates.io publishes from the verified stable tag when enabled', () => {
 });
 
 test('PR plans exclude full-only targets independently of their smoke evidence', () => {
-  const plan = profile => JSON.parse(execFileSync('just', ['ci-plan'], {
-    cwd: join(__dirname, '../..'), encoding: 'utf8',
-    env: { ...process.env, SKIPPY_CI_PROFILE: profile, GITHUB_OUTPUT: '' },
-  }));
   const pr = plan('pr').runtimes.include;
   const full = plan('full').runtimes.include;
   assert.equal(pr.length, 8);
@@ -258,7 +262,25 @@ test('ARM64 owns routine CUDA device smoke and x64 retains exact release device 
 
 test('targeted main validation requires device smokes, Graph Contracts and the Windows x64 CPU build', () => {
   const needs = results({ packages: true, native: true });
+  const pr = plan('pr');
+  const main = plan('pr', true);
+  const windowsCpu = plan('full').runtimes.include.find(row => row.id === 'windows-x86_64-cpu');
+  assert.equal(main.profile, 'pr');
+  assert.deepEqual(main.hosts, pr.hosts);
+  assert.equal(windowsCpu.validation, 'artifact');
+  assert.deepEqual(main.runtimes.include.filter(row => row.full_only), [windowsCpu]);
+  assert.deepEqual(main.runtimes.include.filter(row => !row.full_only), pr.runtimes.include);
+  needs.plan.outputs.runtimes = JSON.stringify(main.runtimes);
   assert.doesNotThrow(() => gate(needs));
+  const missingWindows = structuredClone(needs);
+  missingWindows.plan.outputs.runtimes = JSON.stringify(pr.runtimes);
+  assert.throws(() => gate(missingWindows), /active runtime matrix/);
+  const unexpectedWindows = results({ packages: true });
+  unexpectedWindows.plan.outputs.runtimes = JSON.stringify(main.runtimes);
+  assert.throws(() => gate(unexpectedWindows), /active runtime matrix/);
+  const planJob = workflow.split('\n  plan:\n')[1].split(/\n  \w+:\n/)[0];
+  const nativeMainEnv = "SKIPPY_CI_NATIVE_MAIN: ${{ needs.changes.outputs.native }}";
+  assert.ok(planJob.includes(nativeMainEnv));
   for (const job of ['quality', 'native_contracts', ...prPackages, ...nativePackages]) {
     for (const result of ['skipped', 'failure', 'cancelled', undefined]) {
       const failed = structuredClone(needs);
@@ -280,6 +302,7 @@ test('targeted main validation requires device smokes, Graph Contracts and the W
   for (const job of nativePackages) {
     const body = workflow.split(`\n  ${job}:\n`)[1].split(/\n  \w+:\n/)[0];
     assert.match(body, /needs: \[plan, quality, changes\]/);
+    assert.ok(body.includes(nativeMainEnv));
     const packageSelected = new Function('needs', `return (${body.match(/^    if: (.+)$/m)[1]});`);
     assert.equal(packageSelected(needs), true, job);
     assert.equal(packageSelected(results({ packages: true })), false, job);

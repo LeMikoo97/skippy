@@ -445,7 +445,8 @@ Native runners carry `self-hosted`, `Linux`, `X64`, `skippy-ephemeral`, and
 
 The job remains full-only: nightly, manual full CI, release candidates and
 llama-upgrade full validation require it; routine PR and main-push checks do
-not run it. The short plan retains eight runtimes and full CI retains sixteen.
+not run it. The short plan has eight runtimes, plus Windows x64 CPU on native
+main pushes. Full CI has sixteen runtimes.
 `full_only` selects scheduling independently of the manifest's `validation`
 evidence requirement. Linux ROCm requires inference evidence within its package
 job. Windows CUDA/ROCm runtimes require detached inference evidence from the two
@@ -780,8 +781,10 @@ smoke commands use Python 3.9 or later. Release inventory uses Python
 3.11 or later for TOML parsing. With uv installed, Justfile recipes run Python
 on the interpreter `.python-version` names. Set `SKIPPY_PYTHON` to select
 another. The shell scripts read it too. Both profiles validate the full
-manifest. The short plan lists eight runtimes; the full plan adds seven
-`full_only` rows: Linux ROCm and Vulkan with GPU inference and five Windows packages.
+manifest. The short plan lists eight runtimes and includes the Windows x64 CPU
+runtime when main selects native validation. The full plan includes all eight
+`full_only` rows, covering Linux ROCm and Vulkan with GPU inference and six
+Windows packages.
 The three Windows CUDA/ROCm archives additionally require the two full-only Windows VM smoke jobs.
 When package checks are selected, short CI builds and runs device smoke for macOS ARM64 Metal and Linux
 ARM64 CUDA 13. The Linux x64 CUDA packages build in full CI and receive device
