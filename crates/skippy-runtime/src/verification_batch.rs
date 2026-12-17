@@ -50,6 +50,10 @@ impl VerifyBatchPlan {
             lanes += 1;
         }
         let width = expected.context("verification batch must not be empty")?;
+        width
+            .get()
+            .checked_mul(lanes)
+            .context("verification batch row count overflow")?;
         let mut seen = BTreeSet::new();
         for ptr in session_ptrs {
             if ptr != 0 && !seen.insert(ptr) {
@@ -178,6 +182,18 @@ impl StageSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_batch_plan_checks_total_rows() {
+        let width = 1usize << (usize::BITS - 1);
+        assert!(VerifyBatchPlan::validate([width; 2], [1, 2]).is_err());
+        assert_eq!(
+            VerifyBatchPlan::validate([4; 2], [1, 2])
+                .unwrap()
+                .total_rows(),
+            8
+        );
+    }
 
     #[test]
     fn verify_batch_plan_rejects_empty_zero_mismatched_and_duplicate_sessions() {
