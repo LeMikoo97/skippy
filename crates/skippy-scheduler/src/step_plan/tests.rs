@@ -1,5 +1,5 @@
 use super::*;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 fn n(value: usize) -> NonZeroUsize {
@@ -1221,4 +1221,392 @@ fn large_chunk_mixing_overhead_attributes_to_tokens_without_locking_out_small_su
         .unwrap();
     assert_eq!(suffix_decision.class, StepClass::Mixed);
     assert_eq!(suffix_decision.plan.prompt_tokens(), 7);
+}
+
+fn capture_offer(
+    order: u64,
+    mib: u64,
+    urgency: CacheCaptureUrgency,
+    kind: CacheCaptureKind,
+) -> CacheCaptureOffer {
+    CacheCaptureOffer {
+        order,
+        bytes: NonZeroU64::new(mib * 1_048_576).unwrap(),
+        tokens: n(512),
+        urgency,
+        kind,
+    }
+}
+
+#[test]
+fn cache_capture_view_and_plan_validation() {
+    assert_eq!(
+        StepView::new_with_captures(&[], &[], &[], limits()).err(),
+        Some(ViewError::NoWork)
+    );
+    let dup = [
+        capture_offer(
+            1,
+            4,
+            CacheCaptureUrgency::Background,
+            CacheCaptureKind::Full,
+        ),
+        capture_offer(
+            1,
+            4,
+            CacheCaptureUrgency::TurnEnd,
+            CacheCaptureKind::Delta {
+                parent_tokens: n(256),
+            },
+        ),
+    ];
+    assert_eq!(
+        StepView::new_with_captures(&[], &[], &dup, limits()).err(),
+        Some(ViewError::CaptureOrderTwice)
+    );
+
+    let invalid_delta = [capture_offer(
+        0,
+        4,
+        CacheCaptureUrgency::TurnEnd,
+        CacheCaptureKind::Delta {
+            parent_tokens: n(512),
+        },
+    )];
+    assert_eq!(
+        StepView::new_with_captures(&[], &[], &invalid_delta, limits()).err(),
+        Some(ViewError::InvalidCaptureDelta)
+    );
+
+    let captures = [
+        capture_offer(
+            0,
+            4,
+            CacheCaptureUrgency::Background,
+            CacheCaptureKind::Full,
+        ),
+        capture_offer(
+            1,
+            8,
+            CacheCaptureUrgency::TurnEnd,
+            CacheCaptureKind::Delta {
+                parent_tokens: n(256),
+            },
+        ),
+    ];
+    let view = StepView::new_with_captures(&[], &[], &captures, limits()).unwrap();
+    assert_eq!(
+        StepPlan::capture(&view, vec![], vec![]).err(),
+        Some(PlanError::Empty)
+    );
+    assert_eq!(
+        StepPlan::capture(&view, vec![PlannedCapture { capture: 2 }], vec![]).err(),
+        Some(PlanError::NoSuchCapture)
+    );
+    assert_eq!(
+        StepPlan::capture(
+            &view,
+            vec![PlannedCapture { capture: 0 }, PlannedCapture { capture: 0 }],
+            vec![]
+        )
+        .err(),
+        Some(PlanError::CaptureTwice)
+    );
+    assert_eq!(
+        StepPlan::capture(
+            &view,
+            vec![PlannedCapture { capture: 0 }],
+            vec![CaptureHeld {
+                capture: 0,
+                reason: HoldReason::StepFull,
+            }]
+        )
+        .err(),
+        Some(PlanError::CaptureHeldAndPlanned)
+    );
+    assert_eq!(
+        StepPlan::capture(
+            &view,
+            vec![PlannedCapture { capture: 1 }],
+            vec![
+                CaptureHeld {
+                    capture: 0,
+                    reason: HoldReason::StepFull,
+                },
+                CaptureHeld {
+                    capture: 0,
+                    reason: HoldReason::StepFull,
+                },
+            ]
+        )
+        .err(),
+        Some(PlanError::CaptureHeldTwice)
+    );
+
+    let plan = StepPlan::capture(
+        &view,
+        vec![PlannedCapture { capture: 1 }],
+        vec![CaptureHeld {
+            capture: 0,
+            reason: HoldReason::StepFull,
+        }],
+    )
+    .unwrap();
+    assert_eq!(StepClass::of(&view, &plan), StepClass::CacheCapture);
+    assert_eq!(StepClass::CacheCapture.as_str(), "cache_capture");
+    assert_eq!(plan.captures(), &[PlannedCapture { capture: 1 }]);
+    assert_eq!(
+        plan.held_captures(),
+        &[CaptureHeld {
+            capture: 0,
+            reason: HoldReason::StepFull,
+        }]
+    );
+}
+
+#[test]
+fn setup_aware_partition_cache_capture_precedence_and_stall_cap() {
+    let cost = FixedStepCost::GB10_QWEN35_4B
+        .with_cache_io(CacheIoCostTerms::new(5.0, 1.0, 1.0, 0.5).unwrap());
+    let params = PartitionParams {
+        stall_cap: StallCap::from_millis(NonZeroU32::new(50).unwrap()),
+        ..PartitionParams::shortest_first()
+    };
+
+    // Idle GPU: ranks captures by (urgency DESC, order ASC), holds the rest, and reports zero decode stall.
+    let idle_captures = [
+        capture_offer(
+            0,
+            20,
+            CacheCaptureUrgency::Background,
+            CacheCaptureKind::Full,
+        ),
+        capture_offer(2, 20, CacheCaptureUrgency::TurnEnd, CacheCaptureKind::Full),
+        capture_offer(1, 20, CacheCaptureUrgency::TurnEnd, CacheCaptureKind::Full),
+    ];
+    let idle_view = StepView::new_with_captures(&[], &[], &idle_captures, limits()).unwrap();
+    let idle_decision = SetupAwarePartition::new(params)
+        .plan(&idle_view, &cost)
+        .unwrap();
+    assert_eq!(idle_decision.class, StepClass::CacheCapture);
+    assert_eq!(idle_decision.predicted_stall, Duration::ZERO);
+    assert_eq!(
+        idle_decision.plan.captures(),
+        &[PlannedCapture { capture: 2 }]
+    );
+    assert_eq!(
+        idle_decision.plan.held_captures(),
+        &[
+            CaptureHeld {
+                capture: 1,
+                reason: HoldReason::StepFull,
+            },
+            CaptureHeld {
+                capture: 0,
+                reason: HoldReason::StepFull,
+            },
+        ]
+    );
+
+    let gens = generating(2, 128);
+    let no_offer = [WaitingPrompt {
+        offer: None,
+        ..prompt(0, 512, 512)
+    }];
+    let under_cap = [capture_offer(
+        0,
+        20,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let under_view = StepView::new_with_captures(&gens, &no_offer, &under_cap, limits()).unwrap();
+    let under_decision = SetupAwarePartition::new(params)
+        .plan(&under_view, &cost)
+        .unwrap();
+    assert_eq!(under_decision.class, StepClass::CacheCapture);
+    assert_eq!(under_decision.predicted, Duration::from_millis(25));
+    assert_eq!(under_decision.predicted_stall, Duration::from_millis(25));
+
+    let over_cap = [capture_offer(
+        0,
+        100,
+        CacheCaptureUrgency::TurnEnd,
+        CacheCaptureKind::Full,
+    )];
+    let over_view = StepView::new_with_captures(&gens, &no_offer, &over_cap, limits()).unwrap();
+    let over_decision = SetupAwarePartition::new(params)
+        .plan(&over_view, &cost)
+        .unwrap();
+    assert_eq!(over_decision.class, StepClass::DecodeOnly);
+
+    // Waiting prompt offer takes precedence over non-shutdown captures.
+    let with_offer = [prompt(0, 512, 512)];
+    let blocked_view =
+        StepView::new_with_captures(&gens, &with_offer, &under_cap, limits()).unwrap();
+    let blocked_decision = SetupAwarePartition::new(params)
+        .plan(&blocked_view, &cost)
+        .unwrap();
+    assert_ne!(blocked_decision.class, StepClass::CacheCapture);
+
+    // Shutdown capture preempts waiting prompts and bypasses the stall cap.
+    let shutdown_captures = [
+        capture_offer(0, 20, CacheCaptureUrgency::TurnEnd, CacheCaptureKind::Full),
+        capture_offer(
+            1,
+            100,
+            CacheCaptureUrgency::Shutdown,
+            CacheCaptureKind::Full,
+        ),
+    ];
+    let shutdown_view =
+        StepView::new_with_captures(&gens, &with_offer, &shutdown_captures, limits()).unwrap();
+    let shutdown_decision = SetupAwarePartition::new(params)
+        .plan(&shutdown_view, &cost)
+        .unwrap();
+    assert_eq!(shutdown_decision.class, StepClass::CacheCapture);
+    assert_eq!(
+        shutdown_decision.plan.captures(),
+        &[PlannedCapture { capture: 1 }]
+    );
+
+    // Oversized high-urgency capture does not head-of-line block a smaller fitting capture.
+    let mixed_captures = [
+        capture_offer(0, 100, CacheCaptureUrgency::TurnEnd, CacheCaptureKind::Full),
+        capture_offer(
+            1,
+            20,
+            CacheCaptureUrgency::Background,
+            CacheCaptureKind::Full,
+        ),
+    ];
+    let mixed_view =
+        StepView::new_with_captures(&gens, &no_offer, &mixed_captures, limits()).unwrap();
+    let mixed_decision = SetupAwarePartition::new(params)
+        .plan(&mixed_view, &cost)
+        .unwrap();
+    assert_eq!(mixed_decision.class, StepClass::CacheCapture);
+    assert_eq!(
+        mixed_decision.plan.captures(),
+        &[PlannedCapture { capture: 1 }]
+    );
+    assert_eq!(
+        mixed_decision.plan.held_captures(),
+        &[CaptureHeld {
+            capture: 0,
+            reason: HoldReason::StepFull,
+        }]
+    );
+
+    // Consecutive non-shutdown captures alternate with decode so active decode is never starved.
+    let mut alternating = SetupAwarePartition::new(params);
+    let first = alternating.plan(&under_view, &cost).unwrap();
+    assert_eq!(first.class, StepClass::CacheCapture);
+    let second = alternating.plan(&under_view, &cost).unwrap();
+    assert_eq!(second.class, StepClass::DecodeOnly);
+    let third = alternating.plan(&under_view, &cost).unwrap();
+    assert_eq!(third.class, StepClass::CacheCapture);
+
+    // Shutdown preemption still updates CoFinish hold telemetry for waiting finishable prompts.
+    let mut co_finish = SetupAwarePartition::new(PartitionParams {
+        stall_cap: StallCap::from_millis(NonZeroU32::new(50).unwrap()),
+        ..PartitionParams::co_finish()
+    });
+    let _ = co_finish.plan(&shutdown_view, &cost).unwrap();
+    let holds_started = co_finish
+        .telemetry()
+        .into_iter()
+        .find(|(k, _)| *k == "holds_started")
+        .map(|(_, v)| v)
+        .unwrap();
+    assert_eq!(holds_started, 1.0);
+}
+
+#[test]
+fn cache_io_predictions_saturate_on_positive_overflow() {
+    let terms = CacheIoCostTerms::new(0.0, f64::MAX, f64::MAX, 0.0).unwrap();
+    for bytes in [1_048_576, 2 * 1_048_576] {
+        assert_eq!(
+            terms.predict_capture(&CacheCaptureShape { bytes }),
+            Duration::MAX
+        );
+        assert_eq!(
+            terms.predict_restore(&CacheRestoreShape {
+                bytes,
+                chain_depth: 0,
+            }),
+            Duration::MAX
+        );
+    }
+}
+
+#[test]
+fn overflowed_step_predictions_do_not_favor_mixing() {
+    let terms = StepCostTerms {
+        per_prompt_token: f64::MAX,
+        ..StepCostTerms::GB10_QWEN35_4B
+    };
+    let cost = FixedStepCost::linear(terms, Ubatch::DEFAULT);
+    let price = MixOrSplit::price(&cost, 1, 2, 1, 0);
+    assert_eq!(price.prompt_step, Duration::MAX);
+    assert!(!price.mixing_pays());
+}
+
+#[test]
+fn online_step_cost_learns_cache_io_and_compares_restore_against_prefill() {
+    assert!(CacheIoCostTerms::new(-1.0, 1.0, 1.0, 0.5).is_none());
+    assert!(CacheIoCostTerms::new(1.0, f64::NAN, 1.0, 0.5).is_none());
+    assert!(CacheIoCostTerms::new(1.0, 1.0, f64::INFINITY, 0.5).is_none());
+
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    let initial = online.cache_io();
+    // Sub-floor payloads (including 0 and 4 KiB jitter spikes) do not poison per-MiB rates.
+    online.observe_capture(&CacheCaptureShape { bytes: 0 }, Duration::from_millis(500));
+    online.observe_capture(
+        &CacheCaptureShape { bytes: 4_096 },
+        Duration::from_millis(25),
+    );
+    online.observe_restore(
+        &CacheRestoreShape {
+            bytes: 4_096,
+            chain_depth: 1,
+        },
+        Duration::from_millis(25),
+    );
+    assert_eq!(online.cache_io(), initial);
+
+    // First >=64 KiB observation seeds capture and restore independently; subsequent EWMA converges.
+    let cap_shape = CacheCaptureShape {
+        bytes: 20 * 1_048_576,
+    };
+    let rest_shape = CacheRestoreShape {
+        bytes: 10 * 1_048_576,
+        chain_depth: 2,
+    };
+    // True capture rate: (61 - 1) / 20 = 3.0 ms/MiB. True restore rate: (12 - 1 - 2*0.5) / 10 = 1.0 ms/MiB.
+    online.observe_capture(&cap_shape, Duration::from_millis(61));
+    online.observe_restore(&rest_shape, Duration::from_millis(12));
+    assert!((online.cache_io().capture_per_mib_ms() - 3.0).abs() < 1e-6);
+    assert!((online.cache_io().restore_per_mib_ms() - 1.0).abs() < 1e-6);
+
+    // One huge outlier is innovation-clamped rather than blowing up the learned rate.
+    online.observe_capture(&cap_shape, Duration::from_secs(60));
+    assert!(online.cache_io().capture_per_mib_ms() <= 13.5);
+    for _ in 0..32 {
+        online.observe_capture(&cap_shape, Duration::from_millis(61));
+    }
+    assert!((online.cache_io().capture_per_mib_ms() - 3.0).abs() < 0.05);
+    assert!((online.cache_io().restore_per_mib_ms() - 1.0).abs() < 1e-6);
+
+    let fixed = FixedStepCost::GB10_QWEN35_4B;
+    let fast_restore = CacheRestoreShape {
+        bytes: 8 * 1_048_576,
+        chain_depth: 1,
+    };
+    let slow_restore = CacheRestoreShape {
+        bytes: 2_048 * 1_048_576,
+        chain_depth: 20,
+    };
+    assert!(fixed.restore_beats_prefill(&fast_restore, 512, 512));
+    assert!(!fixed.restore_beats_prefill(&slow_restore, 512, 512));
+    assert!(!fixed.restore_beats_prefill(&fast_restore, 0, 0));
 }

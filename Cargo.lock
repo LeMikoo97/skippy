@@ -6035,6 +6035,7 @@ name = "skippy-coordinator"
 version = "0.80.0"
 dependencies = [
  "skippy-model-artifact",
+ "skippy-scheduler",
  "thiserror 2.0.21",
 ]
 
