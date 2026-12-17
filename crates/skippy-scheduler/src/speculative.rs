@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -44,14 +44,60 @@ pub const DEFAULT_OFF_PRIMARY_GATHER_CAP: Duration = Duration::from_millis(10);
 /// singleton verify right before a peer arrives.
 pub const OFF_PRIMARY_ETA_JITTER_MARGIN: Duration = Duration::from_millis(1);
 
-/// Where draft proposals execute relative to the primary target device.
+pub use skippy_runtime::{DraftExecutionMode, OffPrimaryQueueEta};
+
+/// Execution domain separating independent speculative cost models.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum DraftExecutionMode {
-    /// Draft runs on the primary target device, serialised with verification.
+pub enum SpeculativeCostDomain {
     #[default]
-    InBand,
-    /// Draft executes concurrently on a separate device (2nd GPU, NPU, ANE).
-    OffPrimary,
+    LocalSerial,
+    SharedInBand,
+    OffPrimaryWave,
+    SplitStageZero,
+}
+
+/// Typed key partitioning learned speculative cost and acceptance by model,
+/// execution domain, and lane concurrency.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SpeculativeBucketKey {
+    pub model: SpeculativeModelKey,
+    pub domain: SpeculativeCostDomain,
+    pub lanes: NonZeroUsize,
+}
+
+impl SpeculativeBucketKey {
+    pub const fn new(
+        model: SpeculativeModelKey,
+        domain: SpeculativeCostDomain,
+        lanes: NonZeroUsize,
+    ) -> Self {
+        Self {
+            model,
+            domain,
+            lanes,
+        }
+    }
+}
+
+/// Configurable wave gather caps, jitter margins, and alignment epochs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeculativeWaveConfig {
+    pub in_band_coalesce_cap: Duration,
+    pub off_primary_gather_cap: Duration,
+    pub eta_jitter_margin: Duration,
+    pub aligned_windows_per_lane: NonZeroU64,
+}
+
+impl Default for SpeculativeWaveConfig {
+    fn default() -> Self {
+        Self {
+            in_band_coalesce_cap: SPECULATIVE_COALESCE_WINDOW_CAP,
+            off_primary_gather_cap: DEFAULT_OFF_PRIMARY_GATHER_CAP,
+            eta_jitter_margin: OFF_PRIMARY_ETA_JITTER_MARGIN,
+            aligned_windows_per_lane: NonZeroU64::new(ALIGNED_WINDOWS_PER_LANE)
+                .expect("ALIGNED_WINDOWS_PER_LANE is non-zero"),
+        }
+    }
 }
 
 /// Scheduler-visible snapshot used to size a verification wave and gather wait.
@@ -61,9 +107,11 @@ pub struct OffPrimaryDraftSnapshot {
     pub queued_verifications: usize,
     pub in_flight_off_primary: usize,
     pub next_completion_eta: Option<Duration>,
+    pub queue_eta: Option<OffPrimaryQueueEta>,
     pub max_verify_lanes: NonZeroUsize,
     pub base_decode_window: Duration,
     pub max_off_primary_wait: Duration,
+    pub wave_config: SpeculativeWaveConfig,
 }
 
 /// Pure wave-cohort gather decision for the next verification forward.
@@ -74,15 +122,33 @@ pub struct SpeculativeWavePlan {
     pub overlap_waves: NonZeroUsize,
 }
 
+fn nth_completion_eta(
+    needed: usize,
+    queue_eta: OffPrimaryQueueEta,
+    next_completion_eta: Option<Duration>,
+) -> Option<Duration> {
+    let slots = queue_eta.device_slots.map_or(1, NonZeroUsize::get);
+    let first = queue_eta
+        .earliest_remaining
+        .or(queue_eta.ewma_service_time)
+        .or(next_completion_eta)?;
+    let in_parallel = queue_eta.active_dispatches.min(slots).max(1);
+    let extra_waves = needed.saturating_sub(in_parallel).div_ceil(slots);
+    let wave_service = queue_eta.ewma_service_time.unwrap_or(first);
+    Some(first.saturating_add(
+        wave_service.saturating_mul(u32::try_from(extra_waves).unwrap_or(u32::MAX)),
+    ))
+}
+
 /// Plans target lane count and bounded gather wait for speculative verification.
 ///
 /// For `InBand` drafting, all speculating lanes coalesce into one wave bounded
-/// by `SPECULATIVE_COALESCE_WINDOW_CAP`. For `OffPrimary` drafting with `>= 2`
+/// by `wave_config.in_band_coalesce_cap`. For `OffPrimary` drafting with `>= 2`
 /// active lanes, lanes partition into two ping-pong waves (`ceil(c / 2)`) so
 /// one wave verifies on the primary device while the peer wave drafts
-/// off-primary; wait time is bounded by predicted peer ETA and
-/// `max_off_primary_wait`, dropping to zero immediately once the wave target is
-/// met or no off-primary peer is in flight.
+/// off-primary; wait time is bounded by capacity-aware peer ETA and
+/// `wave_config.off_primary_gather_cap`, dropping to zero immediately once the
+/// wave target is met or no off-primary peer is in flight.
 pub fn plan_verify_gather(
     mode: DraftExecutionMode,
     snapshot: OffPrimaryDraftSnapshot,
@@ -90,7 +156,9 @@ pub fn plan_verify_gather(
     let one = NonZeroUsize::MIN;
     let two = NonZeroUsize::new(2).expect("2 is non-zero");
     let max_lanes = snapshot.max_verify_lanes.get();
-    let base_window = speculative_gather_window(snapshot.base_decode_window);
+    let base_window = snapshot
+        .base_decode_window
+        .min(snapshot.wave_config.in_band_coalesce_cap);
 
     match mode {
         DraftExecutionMode::InBand => {
@@ -125,15 +193,21 @@ pub fn plan_verify_gather(
                 } else {
                     let needed = (target - snapshot.queued_verifications)
                         .min(snapshot.in_flight_off_primary);
-                    let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
-                    let eta_wait = snapshot.next_completion_eta.map_or(base_window, |eta| {
-                        let expected = eta.saturating_mul(needed_u32);
+                    let expected = if let Some(queue_eta) = snapshot.queue_eta {
+                        nth_completion_eta(needed, queue_eta, snapshot.next_completion_eta)
+                    } else {
+                        let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
+                        snapshot
+                            .next_completion_eta
+                            .map(|eta| eta.saturating_mul(needed_u32))
+                    };
+                    let cap = snapshot.wave_config.off_primary_gather_cap.max(base_window);
+                    expected.map_or(base_window, |expected| {
                         expected
                             .saturating_add(expected / 4)
-                            .saturating_add(OFF_PRIMARY_ETA_JITTER_MARGIN)
-                            .max(base_window)
-                    });
-                    eta_wait.min(snapshot.max_off_primary_wait.max(base_window))
+                            .saturating_add(snapshot.wave_config.eta_jitter_margin)
+                            .clamp(base_window, cap)
+                    })
                 };
             SpeculativeWavePlan {
                 verify_target: NonZeroUsize::new(target).unwrap_or(one),
@@ -261,6 +335,13 @@ impl BlockCost {
         let intercept = (mean_time - slope * mean_rows).max(0.0);
         Some((intercept + slope * rows as f64).max(1.0))
     }
+
+    /// Decayed mean verification time once at least two verify windows have
+    /// been observed, used when `max_drafts == 1` has zero row variance.
+    pub fn mean_verify_micros(&self) -> Option<f64> {
+        (self.weight >= MIN_SERIAL_SAMPLES * DECAY.powi(2))
+            .then(|| (self.sum_time / self.weight).max(1.0))
+    }
 }
 
 /// Per-position conditional acceptance: probability draft `i` is accepted given
@@ -358,10 +439,16 @@ pub fn choose_block_with_mode(
     if max_drafts == 0 {
         return 0;
     }
-    if cost.verify_micros(1).is_none() {
+    let single_point_verify = (max_drafts == 1)
+        .then(|| cost.verify_micros(2).or_else(|| cost.mean_verify_micros()))
+        .flatten();
+    if cost.verify_micros(1).is_none() && single_point_verify.is_none() {
         if lanes.get() > 1 {
-            let low = max_drafts.min(2);
-            let high = max_drafts.min(4);
+            let (low, high) = if max_drafts == 2 {
+                (1, 2)
+            } else {
+                (max_drafts.min(2), max_drafts.min(4))
+            };
             return if window_index.is_multiple_of(2) {
                 high
             } else {
@@ -379,7 +466,12 @@ pub fn choose_block_with_mode(
     let serial_rate = cost.serial_micros().map_or(0.0, |serial| 1.0 / serial);
     let mut best = (0, serial_rate);
     for drafts in 1..=max_drafts {
-        let Some(verify) = cost.verify_micros(drafts + 1) else {
+        let verify = if max_drafts == 1 {
+            single_point_verify
+        } else {
+            cost.verify_micros(drafts + 1)
+        };
+        let Some(verify) = verify else {
             continue;
         };
         let step_micros = if overlapped {
@@ -416,7 +508,7 @@ struct SharedBlockModel {
 /// serving engine (replacing process-global `OnceLock` state).
 #[derive(Clone, Debug, Default)]
 pub struct SpeculativeBlockPolicy {
-    models: HashMap<(SpeculativeModelKey, NonZeroUsize), SharedBlockModel>,
+    models: HashMap<SpeculativeBucketKey, SharedBlockModel>,
 }
 
 impl SpeculativeBlockPolicy {
@@ -425,20 +517,38 @@ impl SpeculativeBlockPolicy {
     }
 
     /// Creates a new per-request adaptive session seeded from this policy's
-    /// shared model acceptance.
+    /// shared model acceptance in [`SpeculativeCostDomain::LocalSerial`].
     pub fn start_session(
         &self,
         model: SpeculativeModelKey,
         load: SpeculativeLoad,
         align_windows: bool,
     ) -> AdaptiveBlockSession {
+        self.start_session_for_domain(
+            model,
+            SpeculativeCostDomain::LocalSerial,
+            load,
+            align_windows,
+        )
+    }
+
+    /// Creates a new per-request adaptive session scoped to `domain`.
+    pub fn start_session_for_domain(
+        &self,
+        model: SpeculativeModelKey,
+        domain: SpeculativeCostDomain,
+        load: SpeculativeLoad,
+        align_windows: bool,
+    ) -> AdaptiveBlockSession {
+        let bucket = SpeculativeBucketKey::new(model.clone(), domain, load.lanes);
         let acceptance = self
             .models
-            .get(&(model.clone(), load.lanes))
+            .get(&bucket)
             .map(|shared| shared.acceptance.clone().capped())
             .unwrap_or_default();
         AdaptiveBlockSession {
             model,
+            domain,
             load,
             align_windows,
             execution_mode: DraftExecutionMode::InBand,
@@ -450,12 +560,8 @@ impl SpeculativeBlockPolicy {
         }
     }
 
-    fn entry_mut(
-        &mut self,
-        model: &SpeculativeModelKey,
-        lanes: NonZeroUsize,
-    ) -> &mut SharedBlockModel {
-        self.models.entry((model.clone(), lanes)).or_default()
+    fn entry_mut_bucket(&mut self, bucket: &SpeculativeBucketKey) -> &mut SharedBlockModel {
+        self.models.entry(bucket.clone()).or_default()
     }
 
     /// Returns an epoch-aligned concurrent block choice for `(model, lanes, max_drafts)`.
@@ -476,13 +582,44 @@ impl SpeculativeBlockPolicy {
         max_drafts: usize,
         mode: DraftExecutionMode,
     ) -> usize {
+        let bucket =
+            SpeculativeBucketKey::new(model.clone(), SpeculativeCostDomain::LocalSerial, lanes);
+        self.aligned_block_for_bucket(&bucket, max_drafts, mode)
+    }
+
+    /// Returns an epoch-aligned concurrent block choice for `bucket`.
+    pub fn aligned_block_for_bucket(
+        &mut self,
+        bucket: &SpeculativeBucketKey,
+        max_drafts: usize,
+        mode: DraftExecutionMode,
+    ) -> usize {
+        self.aligned_block_for_bucket_with_config(
+            bucket,
+            max_drafts,
+            mode,
+            SpeculativeWaveConfig::default(),
+        )
+    }
+
+    /// Returns an epoch-aligned concurrent block choice for `bucket` using
+    /// `wave_config.aligned_windows_per_lane`.
+    pub fn aligned_block_for_bucket_with_config(
+        &mut self,
+        bucket: &SpeculativeBucketKey,
+        max_drafts: usize,
+        mode: DraftExecutionMode,
+        wave_config: SpeculativeWaveConfig,
+    ) -> usize {
         if max_drafts == 0 {
             return 0;
         }
-        let shared = self.entry_mut(model, lanes);
-        let cost_ready = shared.cost.verify_micros(1).is_some();
+        let lanes = bucket.lanes;
+        let shared = self.entry_mut_bucket(bucket);
+        let cost_ready = shared.cost.verify_micros(1).is_some()
+            || (max_drafts == 1 && shared.cost.mean_verify_micros().is_some());
         let windows_per_lane = if cost_ready {
-            ALIGNED_WINDOWS_PER_LANE
+            wave_config.aligned_windows_per_lane.get()
         } else {
             2
         };
@@ -513,12 +650,48 @@ impl SpeculativeBlockPolicy {
         lanes: NonZeroUsize,
         micros: f64,
     ) {
-        self.entry_mut(model, lanes).cost.observe_serial(micros);
+        let bucket =
+            SpeculativeBucketKey::new(model.clone(), SpeculativeCostDomain::LocalSerial, lanes);
+        self.observe_serial_bucket(&bucket, micros);
+    }
+
+    /// Records a measured serial step directly against `bucket`.
+    pub fn observe_serial_bucket(&mut self, bucket: &SpeculativeBucketKey, micros: f64) {
+        self.entry_mut_bucket(bucket).cost.observe_serial(micros);
+    }
+
+    /// Records a verify window directly against `bucket`.
+    pub fn observe_bucket(
+        &mut self,
+        bucket: &SpeculativeBucketKey,
+        observation: VerifyObservation,
+    ) {
+        let shared = self.entry_mut_bucket(bucket);
+        shared
+            .acceptance
+            .observe(observation.drafts, observation.accepted);
+        shared.windows += 1;
+        if bucket.lanes == observation.load.lanes {
+            shared
+                .cost
+                .observe_verify(observation.verify_rows, observation.verify_micros);
+            shared.cost.observe_draft(observation.draft_micros);
+            shared.choices.retain(|_, (_, choice)| *choice != 0);
+        }
     }
 
     /// Returns the learned cost model for `(model, lanes)` if present.
     pub fn cost(&self, model: &SpeculativeModelKey, lanes: NonZeroUsize) -> Option<&BlockCost> {
-        self.models.get(&(model.clone(), lanes)).map(|m| &m.cost)
+        self.cost_for_bucket(&SpeculativeBucketKey::new(
+            model.clone(),
+            SpeculativeCostDomain::LocalSerial,
+            lanes,
+        ))
+    }
+
+    /// Returns the learned cost model for `bucket` if present.
+    pub fn cost_for_bucket(&self, bucket: &SpeculativeBucketKey) -> Option<&BlockCost> {
+        self.models.get(bucket).map(|m| &m.cost)
     }
 
     /// Returns the aggregate acceptance model for `(model, lanes)` if present.
@@ -527,9 +700,16 @@ impl SpeculativeBlockPolicy {
         model: &SpeculativeModelKey,
         lanes: NonZeroUsize,
     ) -> Option<&Acceptance> {
-        self.models
-            .get(&(model.clone(), lanes))
-            .map(|m| &m.acceptance)
+        self.acceptance_for_bucket(&SpeculativeBucketKey::new(
+            model.clone(),
+            SpeculativeCostDomain::LocalSerial,
+            lanes,
+        ))
+    }
+
+    /// Returns the aggregate acceptance model for `bucket` if present.
+    pub fn acceptance_for_bucket(&self, bucket: &SpeculativeBucketKey) -> Option<&Acceptance> {
+        self.models.get(bucket).map(|m| &m.acceptance)
     }
 }
 
@@ -537,6 +717,7 @@ impl SpeculativeBlockPolicy {
 #[derive(Clone, Debug)]
 pub struct AdaptiveBlockSession {
     model: SpeculativeModelKey,
+    domain: SpeculativeCostDomain,
     load: SpeculativeLoad,
     align_windows: bool,
     execution_mode: DraftExecutionMode,
@@ -566,6 +747,14 @@ impl AdaptiveBlockSession {
 
     pub fn execution_mode(&self) -> DraftExecutionMode {
         self.execution_mode
+    }
+
+    pub fn domain(&self) -> SpeculativeCostDomain {
+        self.domain
+    }
+
+    pub fn bucket_key(&self) -> SpeculativeBucketKey {
+        SpeculativeBucketKey::new(self.model.clone(), self.domain, self.load.lanes)
     }
 
     pub fn load(&self) -> SpeculativeLoad {
@@ -606,17 +795,18 @@ impl AdaptiveBlockSession {
         if limit == 0 {
             return 0;
         }
+        let bucket = self.bucket_key();
         let serial_measured = policy
-            .cost(&self.model, self.load.lanes)
+            .cost_for_bucket(&bucket)
             .is_some_and(BlockCost::serial_measured);
         if self.windows > 0 && !serial_measured {
             self.paused = false;
             return 0;
         }
         let chosen = if self.align_windows && self.load.lanes.get() > 1 {
-            policy.aligned_block_for_mode(&self.model, self.load.lanes, limit, self.execution_mode)
+            policy.aligned_block_for_bucket(&bucket, limit, self.execution_mode)
         } else {
-            let shared = policy.entry_mut(&self.model, self.load.lanes);
+            let shared = policy.entry_mut_bucket(&bucket);
             choose_block_with_mode(
                 &shared.cost,
                 &self.acceptance,
@@ -667,7 +857,8 @@ impl AdaptiveBlockSession {
         if !same_load {
             self.load = observation.load;
         }
-        let shared = policy.entry_mut(&self.model, self.load.lanes);
+        let bucket = self.bucket_key();
+        let shared = policy.entry_mut_bucket(&bucket);
         shared
             .acceptance
             .observe(observation.drafts, observation.accepted);
@@ -690,7 +881,8 @@ impl AdaptiveBlockSession {
         micros: f64,
     ) {
         self.load = current_load;
-        policy.observe_serial(&self.model, current_load.lanes, micros);
+        let bucket = self.bucket_key();
+        policy.observe_serial_bucket(&bucket, micros);
     }
 }
 
@@ -919,7 +1111,11 @@ mod tests {
         assert!(
             !policy
                 .models
-                .get(&(key, nz(2)))
+                .get(&SpeculativeBucketKey::new(
+                    key,
+                    SpeculativeCostDomain::LocalSerial,
+                    nz(2),
+                ))
                 .unwrap()
                 .choices
                 .keys()
@@ -977,8 +1173,9 @@ mod tests {
 
         // Force a cached serial (0) choice, then verify a probe clears it.
         let paused_key = (8, DraftExecutionMode::InBand, false);
+        let bucket = SpeculativeBucketKey::new(key, SpeculativeCostDomain::LocalSerial, nz(2));
         policy
-            .entry_mut(&key, nz(2))
+            .entry_mut_bucket(&bucket)
             .choices
             .insert(paused_key, (0, 0));
         a.record_verify(
@@ -995,7 +1192,7 @@ mod tests {
         assert!(
             !policy
                 .models
-                .get(&(key, nz(2)))
+                .get(&bucket)
                 .unwrap()
                 .choices
                 .contains_key(&paused_key)
@@ -1290,9 +1487,11 @@ mod tests {
                     queued_verifications: queued,
                     in_flight_off_primary: in_flight,
                     next_completion_eta: eta_us.map(Duration::from_micros),
+                    queue_eta: None,
                     max_verify_lanes: nz(8),
                     base_decode_window: Duration::from_millis(2),
                     max_off_primary_wait: cap,
+                    wave_config: SpeculativeWaveConfig::default(),
                 },
             );
             assert_eq!(
@@ -1305,6 +1504,46 @@ mod tests {
                 "case mode={mode:?} spec={spec} queued={queued} in_flight={in_flight} eta={eta_us:?}"
             );
             assert!(plan.gather_window <= cap.max(base));
+        }
+    }
+
+    #[test]
+    fn plan_verify_gather_accounts_for_queue_capacity_and_service_ewma() {
+        let cases = [
+            // (slots, active, earliest_us, ewma_us, speculating, queued, in_flight, expected_wait_us)
+            // slots=1, needed=2: first=1200 + 1*1000 = 2200 -> 2200 + 550 + 1000 = 3750
+            (Some(1), 1, Some(1_200), Some(1_000), 6, 1, 3, 3_750),
+            // slots=2, needed=2, active=2: both run in parallel -> extra_waves=0 -> 1200 + 300 + 1000 = 2500
+            (Some(2), 2, Some(1_200), Some(1_000), 6, 1, 3, 2_500),
+            // slots=2, needed=3, active=2: extra_waves=(3-2).div_ceil(2)=1 -> 2200 + 550 + 1000 = 3750
+            (Some(2), 2, Some(1_200), Some(1_000), 8, 1, 4, 3_750),
+            // idle active=0 falls back to ewma_service_time: first=1000, in_parallel=1, extra=(2-1).div_ceil(1)=1 -> 2000 -> 3500
+            (Some(1), 0, None, Some(1_000), 6, 1, 3, 3_500),
+            // missing EWMA falls back to earliest_remaining: first=1200, extra=1 -> 2400 -> 4000
+            (Some(1), 1, Some(1_200), None, 6, 1, 3, 4_000),
+        ];
+        for (slots, active, earliest_us, ewma_us, spec, queued, in_flight, exp_wait_us) in cases {
+            let plan = plan_verify_gather(
+                DraftExecutionMode::OffPrimary,
+                OffPrimaryDraftSnapshot {
+                    speculating_lanes: spec,
+                    queued_verifications: queued,
+                    in_flight_off_primary: in_flight,
+                    next_completion_eta: None,
+                    queue_eta: Some(OffPrimaryQueueEta {
+                        device_slots: slots.map(nz),
+                        active_dispatches: active,
+                        queued_dispatches: in_flight.saturating_sub(active),
+                        earliest_remaining: earliest_us.map(Duration::from_micros),
+                        ewma_service_time: ewma_us.map(Duration::from_micros),
+                    }),
+                    max_verify_lanes: nz(8),
+                    base_decode_window: Duration::from_millis(2),
+                    max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
+                    wave_config: SpeculativeWaveConfig::default(),
+                },
+            );
+            assert_eq!(plan.gather_window, Duration::from_micros(exp_wait_us));
         }
     }
 
@@ -1342,5 +1581,92 @@ mod tests {
         assert!(
             choose_block_with_mode(&trained, &acc, 6, 0, nz(4), DraftExecutionMode::OffPrimary) > 0
         );
+    }
+
+    #[test]
+    fn warmup_exits_for_max_drafts_two_at_concurrency_and_single_draft_cost_comparison() {
+        let cold = BlockCost::default();
+        let acc = Acceptance::default();
+        assert_eq!(
+            choose_block_with_mode(&cold, &acc, 2, 0, nz(4), DraftExecutionMode::InBand),
+            2
+        );
+        assert_eq!(
+            choose_block_with_mode(&cold, &acc, 2, 1, nz(4), DraftExecutionMode::InBand),
+            1
+        );
+
+        let mut two_draft_cost = BlockCost::default();
+        two_draft_cost.observe_verify(3, 120.0);
+        two_draft_cost.observe_verify(2, 100.0);
+        assert!(two_draft_cost.verify_micros(1).is_some());
+
+        // max_drafts == 1 exits warmup once >= 2 verify windows are observed, even with zero row variance.
+        let mut one_draft_slow = BlockCost::default();
+        for _ in 0..2 {
+            one_draft_slow.observe_serial(100.0);
+            one_draft_slow.observe_verify(2, 400.0);
+            one_draft_slow.observe_draft(200.0);
+        }
+        let mut one_draft_fast = BlockCost::default();
+        for _ in 0..2 {
+            one_draft_fast.observe_serial(1_000.0);
+            one_draft_fast.observe_verify(2, 100.0);
+            one_draft_fast.observe_draft(50.0);
+        }
+        let cases = [
+            (&cold, 1usize),
+            (&one_draft_slow, 0usize),
+            (&one_draft_fast, 1usize),
+        ];
+        for (cost, expected) in cases {
+            assert_eq!(
+                choose_block_with_mode(cost, &acc, 1, 0, nz(4), DraftExecutionMode::InBand),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn speculative_buckets_isolate_cost_domains_for_same_model() {
+        let mut policy = SpeculativeBlockPolicy::new();
+        let model = SpeculativeModelKey::new("draft.gguf");
+        let load = SpeculativeLoad::new(nz(2), 1);
+        let serial_bucket =
+            SpeculativeBucketKey::new(model.clone(), SpeculativeCostDomain::LocalSerial, nz(2));
+        let off_primary_bucket =
+            SpeculativeBucketKey::new(model.clone(), SpeculativeCostDomain::OffPrimaryWave, nz(2));
+        let split_bucket =
+            SpeculativeBucketKey::new(model.clone(), SpeculativeCostDomain::SplitStageZero, nz(2));
+
+        for _ in 0..2 {
+            policy.observe_serial_bucket(&serial_bucket, 500.0);
+        }
+        policy.observe_bucket(
+            &off_primary_bucket,
+            VerifyObservation {
+                load,
+                verify_rows: 3,
+                verify_micros: 120.0,
+                draft_micros: 80.0,
+                drafts: 2,
+                accepted: 2,
+            },
+        );
+
+        assert!(
+            policy
+                .cost_for_bucket(&serial_bucket)
+                .unwrap()
+                .serial_measured()
+        );
+        assert!(policy.cost_for_bucket(&off_primary_bucket).is_some());
+        assert!(
+            !policy
+                .cost_for_bucket(&off_primary_bucket)
+                .unwrap()
+                .serial_measured()
+        );
+        assert!(policy.cost_for_bucket(&split_bucket).is_none());
     }
 }

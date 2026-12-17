@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use skippy_inference_api::{InferenceError, InferenceResult};
 use skippy_scheduler::{
-    AdaptiveBlockSession, DraftExecutionMode, SpeculativeBlockPolicy, SpeculativeLoad,
-    SpeculativeModelKey, VerifyObservation,
+    AdaptiveBlockSession, DraftExecutionMode, SpeculativeBlockPolicy, SpeculativeCostDomain,
+    SpeculativeLoad, SpeculativeModelKey, VerifyObservation,
 };
 
 use crate::frontend::generation::{LocalGeneration, StageOpenAiBackend, TokenControl};
@@ -69,6 +69,7 @@ pub(in crate::frontend) struct AdaptiveBlocks {
 impl AdaptiveBlocks {
     fn new(
         draft_model_path: PathBuf,
+        domain: SpeculativeCostDomain,
         policy: Arc<Mutex<SpeculativeBlockPolicy>>,
         load: SpeculativeLoad,
         service_cost: bool,
@@ -78,8 +79,9 @@ impl AdaptiveBlocks {
         let session = policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .start_session(
+            .start_session_for_domain(
                 SpeculativeModelKey::new(draft_model_path),
+                domain,
                 load,
                 align_windows,
             )
@@ -100,22 +102,20 @@ impl AdaptiveBlocks {
     ) -> Self {
         let shared_verify = crate::frontend::iteration_scheduler::shared_verification::enabled();
         match execution_mode {
-            DraftExecutionMode::OffPrimary => {
-                let mut key = draft_model_path.into_os_string();
-                key.push("#off-primary-service");
-                Self::new(
-                    PathBuf::from(key),
-                    policy,
-                    load,
-                    true,
-                    shared_verify,
-                    DraftExecutionMode::OffPrimary,
-                )
-            }
+            DraftExecutionMode::OffPrimary => Self::new(
+                draft_model_path,
+                SpeculativeCostDomain::OffPrimaryWave,
+                policy,
+                load,
+                true,
+                shared_verify,
+                DraftExecutionMode::OffPrimary,
+            ),
             DraftExecutionMode::InBand => {
                 if !crate::frontend::iteration_scheduler::shared_drafts::enabled() {
                     return Self::new(
                         draft_model_path,
+                        SpeculativeCostDomain::LocalSerial,
                         policy,
                         load,
                         false,
@@ -123,10 +123,9 @@ impl AdaptiveBlocks {
                         DraftExecutionMode::InBand,
                     );
                 }
-                let mut key = draft_model_path.into_os_string();
-                key.push("#shared-draft-service");
                 Self::new(
-                    PathBuf::from(key),
+                    draft_model_path,
+                    SpeculativeCostDomain::SharedInBand,
                     policy,
                     load,
                     true,
@@ -144,11 +143,10 @@ impl AdaptiveBlocks {
         draft_model_path: &Path,
         policy: Arc<Mutex<SpeculativeBlockPolicy>>,
     ) -> Option<Self> {
-        let mut key = draft_model_path.as_os_str().to_owned();
-        key.push("#split");
         adaptive_enabled().then(|| {
             Self::new(
-                PathBuf::from(key),
+                draft_model_path.to_path_buf(),
+                SpeculativeCostDomain::SplitStageZero,
                 policy,
                 SpeculativeLoad::new(NonZeroUsize::MIN, 0),
                 false,
@@ -429,27 +427,27 @@ impl StageOpenAiBackend {
             return Ok(None);
         }
         let scheduler_session_id = session_id.to_string();
-        let (batch_size, uses_ane, eta_fn) =
+        let needs_telemetry = !self.iteration_scheduler.has_off_primary_telemetry();
+        let (batch_size, draft_mode, telemetry) =
             self.iteration_scheduler
                 .execute_runtime("dflash-admission", move |runtime| {
                     let batch_size = runtime
                         .admit_session_batch_size(&scheduler_session_id)
                         .map_err(openai_backend_error)?;
-                    let uses_ane = runtime.dflash_uses_ane(&scheduler_session_id);
-                    let eta_fn = uses_ane
-                        .then(|| runtime.dflash_off_primary_eta_fn())
+                    let draft_mode = runtime.dflash_execution_mode(&scheduler_session_id);
+                    let telemetry = (needs_telemetry
+                        && draft_mode == DraftExecutionMode::OffPrimary)
+                        .then(|| runtime.dflash_off_primary_telemetry())
                         .flatten();
-                    Ok((batch_size, uses_ane, eta_fn))
+                    Ok((batch_size, draft_mode, telemetry))
                 })?;
-        let draft_mode = if uses_ane {
-            if let Some(provider) = eta_fn {
-                self.iteration_scheduler
-                    .set_off_primary_draft_eta(Some(provider));
-            }
-            DraftExecutionMode::OffPrimary
-        } else {
-            DraftExecutionMode::InBand
-        };
+        if draft_mode == DraftExecutionMode::OffPrimary
+            && !self.iteration_scheduler.has_off_primary_telemetry()
+            && let Some(provider) = telemetry
+        {
+            self.iteration_scheduler
+                .set_off_primary_telemetry(Some(provider));
+        }
         let Some(dflash) = DFlashDecodeState::for_request(
             request,
             speculation_admitted,
@@ -525,40 +523,47 @@ impl StageOpenAiBackend {
             sampling: request.sampling,
             chat_sampling_metadata: request.chat_sampling_metadata,
             prompt_token_count: request.prompt_token_ids.len(),
-            mid_window_stop_risk: request.mid_window_stop_risk,
+            stop_contract: request.stop_contract,
         };
         let (draft_tokens, verify_rows, draft_compute_us, draft_micros, execution) =
             match draft_mode {
                 DraftExecutionMode::OffPrimary => {
-                    let off_primary_draft = self.iteration_scheduler.off_primary_drafting();
                     let prepare_session_id = owned_session_id.clone();
                     let job = self.iteration_scheduler.execute_independent_draft(
                         "dflash-off-primary-prepare",
                         move |runtime| {
                             runtime
-                                .dflash_prepare_ane_propose(&prepare_session_id, anchor, limit)
+                                .dflash_prepare_off_primary_propose(
+                                    &prepare_session_id,
+                                    anchor,
+                                    limit,
+                                )
                                 .map_err(openai_backend_error)
                         },
                     )?;
                     let Some(job) = job else {
-                        drop(off_primary_draft);
                         return Ok(DFlashSpanProgress::NotUsed);
                     };
-                    let outcome = job.execute_body();
+                    let off_primary_draft = self.iteration_scheduler.off_primary_drafting();
+                    let draft = job.execute(
+                        request
+                            .cancellation
+                            .map(skippy_inference_api::CancellationToken::as_atomic),
+                    );
                     drop(off_primary_draft);
                     let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
                     if let Some(dflash) = state.dflash.as_mut() {
                         dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
                     }
-                    let draft_tokens = outcome.draft_row_count();
-                    let compute_us = outcome.total_us();
+                    let draft_tokens = draft.draft_row_count();
+                    let compute_us = draft.compute_us();
                     if draft_tokens == 0 {
                         let finish_session_id = owned_session_id;
                         let _ = self.iteration_scheduler.execute_independent_draft(
                             "dflash-off-primary-empty",
                             move |runtime| {
                                 runtime
-                                    .dflash_commit_ane_body(&finish_session_id, outcome)
+                                    .dflash_commit_off_primary_draft(&finish_session_id, draft)
                                     .map_err(openai_backend_error)
                             },
                         )?;
@@ -569,7 +574,7 @@ impl StageOpenAiBackend {
                     exec_params,
                     crate::frontend::iteration_scheduler::shared_verification::PendingDraftProjection {
                         anchor,
-                        outcome,
+                        draft,
                     },
                     request.cancellation,
                     emit_token,
@@ -723,6 +728,7 @@ mod tests {
         let key = SpeculativeModelKey::new(path.clone());
         let mut blocks = AdaptiveBlocks::new(
             path,
+            SpeculativeCostDomain::LocalSerial,
             Arc::clone(&policy),
             load(1, 0),
             true,
@@ -773,6 +779,7 @@ mod tests {
         let key = SpeculativeModelKey::new(path.clone());
         let mut blocks = AdaptiveBlocks::new(
             path,
+            SpeculativeCostDomain::LocalSerial,
             Arc::clone(&policy),
             load(1, 1),
             false,
@@ -805,6 +812,7 @@ mod tests {
         let make = |accepted: usize, align_windows| {
             let mut blocks = AdaptiveBlocks::new(
                 path.clone(),
+                SpeculativeCostDomain::LocalSerial,
                 Arc::clone(&policy),
                 load(1, 0),
                 false,
@@ -873,6 +881,7 @@ mod tests {
         let policy = test_policy();
         let mut blocks = AdaptiveBlocks::new(
             PathBuf::from("/test/serial-pause-draft.gguf"),
+            SpeculativeCostDomain::LocalSerial,
             Arc::clone(&policy),
             load(1, 0),
             false,
@@ -909,6 +918,7 @@ mod tests {
         let policy = test_policy();
         let mut blocks = AdaptiveBlocks::new(
             PathBuf::from("/test/serial-probe-lengths.gguf"),
+            SpeculativeCostDomain::LocalSerial,
             Arc::clone(&policy),
             load(1, 0),
             false,
@@ -1033,8 +1043,51 @@ mod tests {
     }
 
     #[test]
-    fn modelless_runtime_reports_no_ane_draft_for_missing_session() {
+    fn modelless_runtime_reports_in_band_draft_for_missing_session() {
         let runtime = crate::runtime_state::RuntimeState::new_modelless_for_test(2);
-        assert!(!runtime.dflash_uses_ane("missing"));
+        assert_eq!(
+            runtime.dflash_execution_mode("missing"),
+            DraftExecutionMode::InBand
+        );
+    }
+
+    #[test]
+    fn adaptive_blocks_partition_domains_without_path_suffixes() {
+        let policy = test_policy();
+        let path = PathBuf::from("/test/domain-isolation.gguf");
+        let off_primary = AdaptiveBlocks::for_local(
+            path.clone(),
+            Arc::clone(&policy),
+            load(1, 0),
+            DraftExecutionMode::OffPrimary,
+        );
+        let in_band = AdaptiveBlocks::for_local(
+            path.clone(),
+            Arc::clone(&policy),
+            load(1, 0),
+            DraftExecutionMode::InBand,
+        );
+        let expected_in_band = if crate::frontend::iteration_scheduler::shared_drafts::enabled() {
+            SpeculativeCostDomain::SharedInBand
+        } else {
+            SpeculativeCostDomain::LocalSerial
+        };
+        assert_eq!(
+            off_primary.session.domain(),
+            SpeculativeCostDomain::OffPrimaryWave
+        );
+        assert_eq!(in_band.session.domain(), expected_in_band);
+        assert_eq!(
+            off_primary.session.bucket_key().model.as_path(),
+            path.as_path()
+        );
+        if adaptive_enabled() {
+            let split = AdaptiveBlocks::for_split(&path, policy).expect("adaptive enabled");
+            assert_eq!(
+                split.session.domain(),
+                SpeculativeCostDomain::SplitStageZero
+            );
+            assert_eq!(split.session.bucket_key().model.as_path(), path.as_path());
+        }
     }
 }

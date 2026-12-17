@@ -539,30 +539,45 @@ impl RuntimeState {
             .dflash_propose(anchor, max_tokens)
     }
 
-    pub(crate) fn dflash_uses_ane(&self, session_id: &str) -> bool {
+    pub(crate) fn dflash_execution_mode(
+        &self,
+        session_id: &str,
+    ) -> skippy_runtime::DraftExecutionMode {
         self.sessions
             .get(session_id)
-            .is_some_and(|lane| lane.session.dflash_uses_ane())
+            .map_or(skippy_runtime::DraftExecutionMode::InBand, |lane| {
+                lane.session.dflash_execution_mode()
+            })
     }
 
-    pub(crate) fn dflash_prepare_ane_propose(
+    pub(crate) fn dflash_prepare_off_primary_propose(
         &mut self,
         session_id: &str,
         anchor: i32,
-        max_tokens: usize,
-    ) -> Result<Option<skippy_runtime::AneProposalJob>> {
+        max_drafts: usize,
+    ) -> Result<Option<skippy_runtime::OffPrimaryDraftJob>> {
         self.active_session(session_id)?
-            .dflash_prepare_ane_propose(anchor, max_tokens)
+            .dflash_prepare_off_primary_propose(anchor, max_drafts)
     }
 
-    pub(crate) fn dflash_commit_ane_body(
+    pub(crate) fn dflash_commit_off_primary_draft(
         &mut self,
         session_id: &str,
-        outcome: skippy_runtime::AneProposalBodyOutcome,
-    ) -> Result<(Option<skippy_runtime::AneProposalBody>, u64)> {
+        draft: skippy_runtime::UncommittedOffPrimaryDraft,
+    ) -> Result<(Option<skippy_runtime::OffPrimaryDraftOutput>, u64)> {
         Ok(self
             .active_session(session_id)?
-            .dflash_commit_ane_body(outcome))
+            .dflash_commit_off_primary_draft(draft))
+    }
+
+    pub(crate) fn dflash_abort_off_primary_draft(
+        &mut self,
+        session_id: &str,
+        draft: skippy_runtime::UncommittedOffPrimaryDraft,
+    ) {
+        if let Ok(session) = self.active_session(session_id) {
+            session.dflash_abort_off_primary_draft(draft);
+        }
     }
 
     pub(crate) fn dflash_project_output_head_batch(
@@ -575,10 +590,21 @@ impl RuntimeState {
             .dflash_project_output_head_batch(hidden, rows, width)
     }
 
-    pub(crate) fn dflash_off_primary_eta_fn(
+    pub(crate) fn dflash_project_output_head_into(
         &self,
-    ) -> Option<Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>> {
-        self.model.dflash_off_primary_eta_fn()
+        hidden: &[f32],
+        rows: std::num::NonZeroUsize,
+        width: std::num::NonZeroUsize,
+        out_tokens: &mut [i32],
+    ) -> Result<()> {
+        self.model
+            .dflash_project_output_head_into(hidden, rows, width, out_tokens)
+    }
+
+    pub(crate) fn dflash_off_primary_telemetry(
+        &self,
+    ) -> Option<skippy_runtime::OffPrimaryTelemetry> {
+        self.model.dflash_off_primary_telemetry()
     }
 
     /// Whether this stage drafts DFlash blocks for a split target.

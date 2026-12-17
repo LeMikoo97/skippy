@@ -108,6 +108,8 @@ mod tests {
             last_served_direct: true,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
         }
     }
 

@@ -1,21 +1,28 @@
 //! ANE DFlash attachment and package selection.
 
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::ptr::{self, NonNull};
+use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use skippy_ane::dflash::{AneDraft, OutputHeadProjector, PairedGguf};
+use skippy_ane::dflash::{AneDraft, PairedGguf, PendingAneOutput, PendingAneProposal};
 use skippy_ffi::Opaque;
 use skippy_ffi::llama_draft::LlamaDraftApi;
-use skippy_offload::{OffloadModelKey, ResidencyTier};
 
-use super::head_gate::{GatedHeadProjector, output_head_weight_bytes, shared_metal_head_scheduler};
+use super::off_primary::{
+    DraftExecutionMode, DraftHiddenBatch, OffPrimaryDraftBackend, OffPrimaryDraftOutput,
+    OffPrimaryIngestReceipt, OffPrimaryLaneAbort, OffPrimaryTelemetry, PreparedOffPrimaryDraft,
+    UncommittedOffPrimaryDraft,
+};
 use super::{
     BlockLayout, DEFAULT_BLOCK_SIZE, DFlashDraft, DFlashDraftInfo, DFlashDraftOptions,
-    DFlashVariant, DraftBatch, RuntimeConfig, check_head_input, positive_usize, split,
+    DFlashVariant, DraftBatch, PendingIngest, RuntimeConfig, check_head_input, elapsed_us,
+    positive_usize, split,
 };
+use crate::native::StageModelInner;
 use crate::write_native_log_note;
 
 pub(super) fn requested(options: &DFlashDraftOptions, draft_path: &Path) -> bool {
@@ -24,178 +31,7 @@ pub(super) fn requested(options: &DFlashDraftOptions, draft_path: &Path) -> bool
         || super::has_mlmodelc_extension(draft_path)
 }
 
-struct NativeHeadHandle {
-    raw: NonNull<skippy_ffi::OutputHeadProjector>,
-    free_fn: skippy_ffi::SkippyOutputHeadProjectorFreeFn,
-    argmax_fn: skippy_ffi::SkippyOutputHeadProjectorArgmaxFn,
-}
-
-// SAFETY: Ownership of `raw` is moved exclusively into `OffloadPool<MetalHeadDevice, NativeHeadHandle>`,
-// whose atomic slot checkout transfers `&mut NativeHeadHandle` to at most one caller at a time,
-// while `PreparedAneDFlashPropose` / `StageModelInner` keep the target `llama_model` alive.
-unsafe impl Send for NativeHeadHandle {}
-
-impl NativeHeadHandle {
-    fn try_open(target_ctx: *mut Opaque) -> Result<Option<Self>> {
-        let (Some(create_fn), Some(free_fn), Some(argmax_fn)) = (
-            skippy_ffi::skippy_output_head_projector_create_fn(),
-            skippy_ffi::skippy_output_head_projector_free_fn(),
-            skippy_ffi::skippy_output_head_projector_argmax_fn(),
-        ) else {
-            return Ok(None);
-        };
-        let mut raw = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status = unsafe { (create_fn)(target_ctx.cast(), &mut raw, &mut error) };
-        if status == skippy_ffi::Status::Unsupported {
-            crate::error::free_error(error);
-            return Ok(None);
-        }
-        crate::error::ensure_ok(status, error)?;
-        let raw =
-            NonNull::new(raw).context("native runtime created a null output head projector")?;
-        Ok(Some(Self {
-            raw,
-            free_fn,
-            argmax_fn,
-        }))
-    }
-
-    fn project_argmax(&mut self, hidden: &[f32], rows: usize, width: usize) -> Result<Vec<i32>> {
-        let mut tokens = vec![0_i32; rows];
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            (self.argmax_fn)(
-                self.raw.as_ptr(),
-                hidden.as_ptr(),
-                rows,
-                width,
-                tokens.as_mut_ptr(),
-                tokens.len(),
-                &mut error,
-            )
-        };
-        crate::error::ensure_ok(status, error)?;
-        Ok(tokens)
-    }
-}
-
-impl Drop for NativeHeadHandle {
-    fn drop(&mut self) {
-        unsafe { (self.free_fn)(self.raw.as_ptr()) };
-    }
-}
-
-pub(super) struct NativeOutputHeadProjector {
-    gated: GatedHeadProjector<Arc<Mutex<NativeHeadHandle>>>,
-    direct: Arc<Mutex<NativeHeadHandle>>,
-    width: usize,
-}
-
-impl NativeOutputHeadProjector {
-    fn try_open(
-        target_ctx: *mut Opaque,
-        width: usize,
-        target_path: &Path,
-        n_vocab: usize,
-    ) -> Result<Option<Self>> {
-        let Some(handle) = NativeHeadHandle::try_open(target_ctx)? else {
-            return Ok(None);
-        };
-        let shared_handle = Arc::new(Mutex::new(handle));
-        let weight_bytes = output_head_weight_bytes(target_path, n_vocab, width);
-        let model_key = OffloadModelKey::from_name(&target_path.to_string_lossy());
-        let gated = GatedHeadProjector::new(
-            Arc::clone(shared_metal_head_scheduler()),
-            model_key,
-            weight_bytes,
-            ResidencyTier::UnifiedMemorySpill,
-            Arc::clone(&shared_handle),
-        )?;
-        Ok(Some(Self {
-            gated,
-            direct: shared_handle,
-            width,
-        }))
-    }
-
-    /// Projects a batch of `[rows, width]` hidden states directly under the
-    /// caller's already-held primary runtime lock (zero `DeferWhileBusy` wait).
-    pub(super) fn project_argmax_direct(
-        &self,
-        hidden: &[f32],
-        rows: usize,
-        width: usize,
-    ) -> Result<Vec<i32>> {
-        if width != self.width {
-            bail!("output head width {width} != target width {}", self.width);
-        }
-        let expected_hidden = rows
-            .checked_mul(width)
-            .context("output head hidden buffer overflow")?;
-        if hidden.len() != expected_hidden {
-            bail!(
-                "output head hidden buffer length {} != {}",
-                hidden.len(),
-                expected_hidden
-            );
-        }
-        if rows == 0 {
-            return Ok(Vec::new());
-        }
-        skippy_ane::trace_span("ane.dflash.head_exec_batch", || {
-            let mut handle = self
-                .direct
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            handle.project_argmax(hidden, rows, width)
-        })
-    }
-}
-
-impl OutputHeadProjector for NativeOutputHeadProjector {
-    fn project_argmax(&self, hidden: &[f32], rows: usize, width: usize) -> Result<Vec<i32>> {
-        self.project_argmax_cancellable(hidden, rows, width, None)
-    }
-
-    fn project_argmax_cancellable(
-        &self,
-        hidden: &[f32],
-        rows: usize,
-        width: usize,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<i32>> {
-        if width != self.width {
-            bail!("output head width {width} != target width {}", self.width);
-        }
-        let expected_hidden = rows
-            .checked_mul(width)
-            .context("output head hidden buffer overflow")?;
-        if hidden.len() != expected_hidden {
-            bail!(
-                "output head hidden buffer length {} != {}",
-                hidden.len(),
-                expected_hidden
-            );
-        }
-        if rows == 0 {
-            return Ok(Vec::new());
-        }
-        let grant = skippy_ane::trace_span("ane.dflash.head_schedule_wait", || {
-            self.gated.schedule(rows, width, cancel)
-        })
-        .map_err(anyhow::Error::from)?;
-        skippy_ane::trace_span("ane.dflash.head_exec", || {
-            self.gated.run_with_grant(grant, |shared| {
-                let mut handle = shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                handle.project_argmax(hidden, rows, width)
-            })
-        })
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_ane_draft(
     target_ctx: *mut Opaque,
     target_model: *const Opaque,
@@ -204,6 +40,7 @@ pub(super) fn open_ane_draft(
     target_path: Option<&Path>,
     options: &DFlashDraftOptions,
     config: &RuntimeConfig,
+    model_inner: &StageModelInner,
 ) -> Result<DFlashDraft> {
     if config.layer_start != 0 {
         bail!("ANE DFlash currently requires a single-stage target GGUF");
@@ -222,7 +59,7 @@ pub(super) fn open_ane_draft(
     let lanes = usize::try_from(config.lane_count.max(1)).context("lane count exceeds usize")?;
     let lanes_i32 = i32::try_from(lanes).context("lane count exceeds i32")?;
 
-    let mut ane = if super::has_mlmodelc_extension(draft_path) {
+    let ane = if super::has_mlmodelc_extension(draft_path) {
         let embeddings = std::env::var_os("SKIPPY_DFLASH_ANE_EMBEDDINGS");
         AneDraft::from_compiled(
             draft_path,
@@ -316,21 +153,15 @@ pub(super) fn open_ane_draft(
     let causal = profile.causal;
 
     let mut head_backend = "embedded";
-    let mut ane_head_projector = None;
     if ane.is_body_only() {
-        head_backend = "gguf-cpu";
-        if let Some(projector) =
-            NativeOutputHeadProjector::try_open(target_ctx, n_embd_target, target, n_vocab)?
-        {
-            let projector = Arc::new(projector);
-            ane.set_output_projector(Arc::clone(&projector) as Arc<dyn OutputHeadProjector>);
-            ane_head_projector = Some(projector);
-            head_backend = "native";
+        head_backend = if model_inner.ensure_output_head_projector_with_ctx(target_ctx)? {
+            "native"
         } else {
             write_native_log_note(
                 "dflash body-only ANE native output head projector unavailable; using GGUF CPU fallback",
             );
-        }
+            "gguf-cpu"
+        };
     }
 
     unsafe {
@@ -379,8 +210,193 @@ pub(super) fn open_ane_draft(
         noise_batch_layout: super::heads::NoiseBatchLayout::Independent,
         batch: DraftBatch::default(),
         ane: Some(Arc::new(ane)),
-        ane_head_projector,
         backend_readout: None,
         device_features: None,
     })
+}
+
+impl OffPrimaryLaneAbort for AneDraft {
+    fn abort_lane(&self, seq_id: i32, generation: u64) {
+        self.clear_if_generation(seq_id, generation);
+    }
+}
+
+impl OffPrimaryDraftBackend for AneDraft {
+    fn execution_mode(&self) -> DraftExecutionMode {
+        DraftExecutionMode::OffPrimary
+    }
+
+    fn telemetry(&self) -> OffPrimaryTelemetry {
+        OffPrimaryTelemetry::new(Arc::new(|| None))
+    }
+
+    fn abort_lane(&self, seq_id: i32, generation: u64) {
+        self.clear_if_generation(seq_id, generation);
+    }
+}
+
+pub(super) fn telemetry_from_arc(ane: &Arc<AneDraft>) -> OffPrimaryTelemetry {
+    let weak = Arc::downgrade(ane);
+    OffPrimaryTelemetry::new(Arc::new(move || {
+        weak.upgrade().and_then(|draft| draft.queue_eta_snapshot())
+    }))
+}
+
+pub(super) struct PreparedAneDraft {
+    pub(super) ane: Arc<AneDraft>,
+    pub(super) seq_id: i32,
+    pub(super) lane_generation: u64,
+    pub(super) anchor: i32,
+    pub(super) anchor_position: u64,
+    pub(super) max_drafts: usize,
+    pub(super) pending: Option<PendingIngest>,
+    pub(super) pending_clear_from: Option<u64>,
+    pub(super) can_propose: bool,
+    pub(super) propose_clear_from: Option<u64>,
+}
+
+impl PreparedOffPrimaryDraft for PreparedAneDraft {
+    fn draft_row_count(&self) -> usize {
+        if self.can_propose { self.max_drafts } else { 0 }
+    }
+
+    fn execute(self: Box<Self>, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft {
+        let total_started = Instant::now();
+        let abort: Arc<dyn OffPrimaryLaneAbort> =
+            Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
+        if !self.can_propose {
+            let mut ingest_receipt = None;
+            let output = if let Some(pending) = self.pending.as_ref() {
+                if self.ane.lane_generation(self.seq_id).ok() != Some(self.lane_generation) {
+                    Ok(None)
+                } else {
+                    let ingest_started = Instant::now();
+                    if let Some(from) = self.pending_clear_from {
+                        self.ane
+                            .truncate(self.seq_id, i32::try_from(from).unwrap_or(i32::MAX));
+                    }
+                    match self
+                        .ane
+                        .ingest(self.seq_id, &pending.features, &pending.positions)
+                    {
+                        Ok(()) => {
+                            ingest_receipt = Some(OffPrimaryIngestReceipt {
+                                next_position: pending.end,
+                                ingest_us: elapsed_us(ingest_started),
+                            });
+                            Ok(None)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            } else {
+                Ok(None)
+            };
+            return UncommittedOffPrimaryDraft::new(
+                self.seq_id,
+                self.lane_generation,
+                abort,
+                self.anchor_position,
+                ingest_receipt,
+                output,
+                elapsed_us(total_started),
+            );
+        }
+
+        let pending_arg = self
+            .pending
+            .as_ref()
+            .map(|p| (p.end, p.positions.as_slice(), p.features.as_slice()));
+        let raw = self.ane.ingest_and_propose_body(
+            self.seq_id,
+            self.lane_generation,
+            self.pending_clear_from,
+            pending_arg,
+            self.propose_clear_from,
+            self.anchor,
+            self.anchor_position,
+            self.max_drafts,
+            cancel,
+        );
+        let mut ingest_receipt = None;
+        let output = raw.and_then(|maybe_output| match maybe_output {
+            Some(PendingAneOutput::Tokens(proposal)) => {
+                if let Some(pending) = self.pending.as_ref() {
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position: pending.end,
+                        ingest_us: u64::try_from(proposal.ingest_elapsed.as_micros())
+                            .unwrap_or(u64::MAX),
+                    });
+                }
+                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
+            }
+            Some(PendingAneOutput::HiddenStates {
+                rows,
+                width,
+                data,
+                vocabulary,
+                ingest_elapsed,
+            }) => {
+                if let Some(pending) = self.pending.as_ref() {
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position: pending.end,
+                        ingest_us: u64::try_from(ingest_elapsed.as_micros()).unwrap_or(u64::MAX),
+                    });
+                }
+                if rows == 0 {
+                    Ok(Some(OffPrimaryDraftOutput::Tokens(Vec::new())))
+                } else {
+                    let rows_nz = NonZeroUsize::new(rows)
+                        .context("ANE DFlash hidden rows must be non-zero")?;
+                    let width_nz = NonZeroUsize::new(width)
+                        .context("ANE DFlash hidden width must be non-zero")?;
+                    let vocab_nz = NonZeroUsize::new(vocabulary)
+                        .context("ANE DFlash vocabulary must be non-zero")?;
+                    let batch = DraftHiddenBatch::new(rows_nz, width_nz, vocab_nz, data)?;
+                    Ok(Some(OffPrimaryDraftOutput::Hidden(batch)))
+                }
+            }
+            None => Ok(None),
+        });
+        UncommittedOffPrimaryDraft::new(
+            self.seq_id,
+            self.lane_generation,
+            abort,
+            self.anchor_position,
+            ingest_receipt,
+            output,
+            elapsed_us(total_started),
+        )
+    }
+}
+
+pub(super) fn finish_pending_ane_proposal(
+    pending: PendingAneProposal,
+    model_owner: Option<&StageModelInner>,
+) -> Result<Vec<i32>> {
+    match pending.into_output()? {
+        PendingAneOutput::Tokens(proposal) => Ok(proposal.tokens),
+        PendingAneOutput::HiddenStates {
+            rows,
+            width,
+            data,
+            vocabulary,
+            ..
+        } => {
+            if rows == 0 {
+                return Ok(Vec::new());
+            }
+            let model_inner = model_owner.context(
+                "body-only ANE DFlash requires a live target StageModel to project logits",
+            )?;
+            let tokens = model_inner.project_output_head_batch(&data, rows, width)?;
+            if tokens
+                .iter()
+                .any(|&token| token < 0 || token as usize >= vocabulary)
+            {
+                bail!("ANE DFlash output head returned a token outside the target vocabulary");
+            }
+            Ok(tokens)
+        }
+    }
 }

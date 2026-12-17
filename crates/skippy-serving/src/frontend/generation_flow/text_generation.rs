@@ -179,9 +179,6 @@ impl StageOpenAiBackend {
         if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
             return Err(InferenceError::backend("request cancelled"));
         }
-        if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
-            return Err(InferenceError::backend("request cancelled"));
-        }
         let token_admit_timer = PhaseTimer::start();
         let (reserved_tokens, active_reserved_tokens) = token_budget_stats;
         let mut token_admit_attrs = self.openai_attrs(&ids);
@@ -268,7 +265,7 @@ impl StageOpenAiBackend {
         // Work on this thread from here on belongs to the generation span,
         // which `stage.openai_generation_summary` closes below.
         let _generation = self.enter_openai_summary(&generation_timer);
-        let mid_window_stop_risk = collector.mid_window_stop_risk();
+        let stop_contract = collector.verify_stop_contract();
         let mut first_token_at = None;
         let mut push_token = |token: i32| {
             first_token_at.get_or_insert_with(Instant::now);
@@ -291,7 +288,7 @@ impl StageOpenAiBackend {
                     hook_runtime: hook_runtime.clone(),
                     cancellation,
                     ids: &ids,
-                    mid_window_stop_risk,
+                    stop_contract,
                 },
                 &mut push_token,
             ),

@@ -58,14 +58,14 @@ pub use decision::{
 };
 pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_devices_untraced};
 pub use dflash::{
-    AneProposalBody, AneProposalBodyOutcome, AneProposalJob, AneProposalOutcome,
     DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
     DFlashExecutionPolicy, DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal,
-    DFlashVariant, FeatureCaptureMode, ReadoutMode, dflash_feature_identity, dflash_feature_layer,
-    dflash_feature_payload_bytes, frame_has_dflash_features, is_dflash_draft_path,
+    DFlashVariant, DraftExecutionMode, DraftHiddenBatch, FeatureCaptureMode, OffPrimaryDraftJob,
+    OffPrimaryDraftOutput, OffPrimaryQueueEta, OffPrimaryTelemetry, ReadoutMode,
+    TargetOutputHeadProjector, UncommittedOffPrimaryDraft, dflash_feature_identity,
+    dflash_feature_layer, dflash_feature_payload_bytes, frame_has_dflash_features,
+    is_dflash_draft_path,
 };
-#[cfg(target_os = "macos")]
-pub use dflash::{MetalHeadDevice, MetalHeadWorkload, shared_metal_head_scheduler};
 pub use draft::{
     AttachedDFlashProposer, DraftBatchOutput, DraftBatchRequest, DraftKind, DraftProposal,
     DraftProposer,

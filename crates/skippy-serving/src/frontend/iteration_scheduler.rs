@@ -35,8 +35,8 @@ use self::direct_batch::{
 #[cfg(test)]
 use self::direct_batch::{direct_coalesce_target, take_direct_iteration_batch};
 use self::direct_reply::{DirectDecodeContinuation, DirectDecodeEvent, DirectReply};
+pub(crate) use self::direct_sessions::DirectSession;
 use self::direct_sessions::{DirectRole, DirectSessions};
-pub(crate) use self::direct_sessions::{DirectSession, OffPrimaryDraftEtaFn};
 use self::iteration_work::{IterationWork, StepRequestMeta};
 use self::step_planner::{StepPlanSummary, StepPlannerState};
 use self::step_telemetry::{StepTiming, sample_kv_used_cells};
@@ -486,6 +486,8 @@ struct SchedulerWorker {
     last_served_direct: bool,
     last_served_cache_runtime: bool,
     last_emitted_lifecycle_counters: (u64, u64, u64, u64),
+    projection_scratch: Vec<f32>,
+    projection_tokens_scratch: Vec<i32>,
 }
 
 impl IterationScheduler {
@@ -525,12 +527,20 @@ impl IterationScheduler {
         DirectSession::enter(&self.shared.direct_sessions, DirectRole::OffPrimaryDrafting)
     }
 
-    /// Registers or clears the off-primary draft ETA provider used when
+    /// Whether an off-primary draft telemetry provider is currently installed.
+    pub(crate) fn has_off_primary_telemetry(&self) -> bool {
+        self.shared.direct_sessions.has_off_primary_telemetry()
+    }
+
+    /// Registers or clears the off-primary draft telemetry provider used when
     /// coalescing verification cohorts.
-    pub(crate) fn set_off_primary_draft_eta(&self, provider: Option<OffPrimaryDraftEtaFn>) {
+    pub(crate) fn set_off_primary_telemetry(
+        &self,
+        provider: Option<skippy_runtime::OffPrimaryTelemetry>,
+    ) {
         self.shared
             .direct_sessions
-            .set_off_primary_draft_eta(provider);
+            .set_off_primary_telemetry(provider);
     }
 
     /// Sessions generating tokens through direct iterations now.
@@ -740,6 +750,8 @@ impl IterationScheduler {
                     last_served_direct: false,
                     last_served_cache_runtime: false,
                     last_emitted_lifecycle_counters: (0, 0, 0, 0),
+                    projection_scratch: Vec::new(),
+                    projection_tokens_scratch: Vec::new(),
                 }
                 .run();
             })
@@ -1432,7 +1444,7 @@ impl SchedulerWorker {
             {
                 continue;
             }
-            let yield_to_direct = ran_speculative && !self.direct_iterations.is_empty();
+            let yield_to_direct = self.should_yield_speculative_to_work_turn(ran_speculative);
             if !yield_to_direct && (!self.drafts.is_empty() || !self.verifications.is_empty()) {
                 continue;
             }
@@ -1520,6 +1532,13 @@ impl SchedulerWorker {
             SchedulerCommand::Cancel(id) => self.cancel(&id),
             SchedulerCommand::Shutdown => {}
         }
+    }
+
+    pub(super) fn should_yield_speculative_to_work_turn(&self, ran_speculative: bool) -> bool {
+        let has_runnable_work_turn = !self.direct_iterations.is_empty()
+            || !self.requests.is_empty()
+            || (!self.cache_runtime_queue.is_empty() && !self.should_defer_cache_runtime());
+        ran_speculative && has_runnable_work_turn
     }
 
     fn run_cache_runtime_operation(&mut self) {

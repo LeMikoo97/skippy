@@ -182,7 +182,7 @@ impl StageOpenAiBackend {
                     sampling: request.sampling,
                     chat_sampling_metadata: request.chat_sampling_metadata,
                     prompt_token_count: request.prompt_token_ids.len(),
-                    mid_window_stop_risk: request.mid_window_stop_risk,
+                    stop_contract: request.stop_contract,
                 },
                 queried,
                 request.cancellation,
@@ -484,7 +484,7 @@ mod tests {
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
-            mid_window_stop_risk: crate::frontend::linear_proposal::MidWindowStopRisk::Possible,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
         };
         let mut state = DecodeState {
             decoded_tokens: 0,

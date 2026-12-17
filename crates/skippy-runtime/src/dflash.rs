@@ -19,18 +19,19 @@ mod device_features;
 mod draft_batch;
 mod draft_tensors;
 mod feature_wire;
-#[cfg(target_os = "macos")]
-mod head_gate;
 #[cfg(test)]
 mod head_isolation_tests;
 mod heads;
 mod noise_blocks;
+pub mod off_primary;
+pub mod output_head;
 pub mod proposal_batch;
 mod readout;
 mod split;
 mod types;
 
 use std::ffi::CString;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -52,14 +53,18 @@ use draft_tensors::{DraftTensors, inspect_draft_tensors};
 use noise_blocks::NoiseBlock;
 use readout::{BlockLayout, argmax_token, walk_dflash2_lattice};
 #[cfg(target_os = "macos")]
-use skippy_ane::dflash::{AneDraft, PendingAneOutput};
+use skippy_ane::dflash::AneDraft;
 use types::{DraftContextPtr, SeqId, TargetContextPtr};
 #[cfg(target_os = "macos")]
 #[path = "dflash/ane.rs"]
 mod ane;
 
-#[cfg(target_os = "macos")]
-pub use head_gate::{MetalHeadDevice, MetalHeadWorkload, shared_metal_head_scheduler};
+pub use off_primary::{
+    DraftExecutionMode, DraftHiddenBatch, OffPrimaryDraftBackend, OffPrimaryDraftJob,
+    OffPrimaryDraftOutput, OffPrimaryLaneAbort, OffPrimaryQueueEta, OffPrimaryTelemetry,
+    PreparedOffPrimaryDraft, UncommittedOffPrimaryDraft,
+};
+pub use output_head::TargetOutputHeadProjector;
 
 pub use context::DFlashHealth;
 pub use feature_wire::{DFlashFeatureEncoding, dflash_feature_identity, dflash_feature_layer};
@@ -164,223 +169,12 @@ impl DFlashDraftStats {
 /// the next block draft, so that a split final stage can reply to stage 0
 /// first. The rows are copied out of the target's capture buffer, which the
 /// next target decode on any lane overwrites.
-struct PendingIngest {
-    features: Vec<f32>,
-    positions: Vec<i32>,
+pub(super) struct PendingIngest {
+    pub(super) features: Vec<f32>,
+    pub(super) positions: Vec<i32>,
     /// The target position after the rows.
-    end: u64,
-    truncate_from: Option<u64>,
-}
-
-/// Self-contained ANE draft proposal job that executes lock-free outside the
-/// GPU runtime mutex (`Mutex<RuntimeState>`) and `Mutex<DFlashDraft>`.
-pub struct AneProposalJob {
-    #[cfg(target_os = "macos")]
-    ane: Arc<AneDraft>,
-    #[cfg(not(target_os = "macos"))]
-    _uninhabited: std::convert::Infallible,
-    seq_id: i32,
-    anchor: i32,
-    anchor_position: u64,
-    position: i32,
-    max_tokens: usize,
-    pending: Option<PendingIngest>,
-    pending_clear_from: Option<u64>,
-    can_propose: bool,
-    propose_clear_from: Option<i32>,
-}
-
-/// Output of an off-primary ANE draft body execution prior to optional batched
-/// output-head projection on the primary device.
-pub enum AneProposalBody {
-    Tokens(Vec<i32>),
-    HiddenStates {
-        rows: usize,
-        width: usize,
-        data: Vec<f32>,
-        vocabulary: usize,
-    },
-}
-
-/// Result of [`AneProposalJob::execute_body`] ready to commit back into a
-/// session (and batch-project if `HiddenStates`).
-pub struct AneProposalBodyOutcome {
-    anchor_position: u64,
-    pending_ingest: Option<(u64, Result<()>, u64)>,
-    body: Option<Result<AneProposalBody>>,
-    propose_us: u64,
-    total_us: u64,
-}
-
-impl AneProposalBodyOutcome {
-    pub fn total_us(&self) -> u64 {
-        self.total_us
-    }
-
-    pub fn anchor_position(&self) -> u64 {
-        self.anchor_position
-    }
-
-    /// Number of draft rows produced if the body succeeded.
-    pub fn draft_row_count(&self) -> usize {
-        match self.body.as_ref() {
-            Some(Ok(AneProposalBody::Tokens(tokens))) => tokens.len(),
-            Some(Ok(AneProposalBody::HiddenStates { rows, .. })) => *rows,
-            _ => 0,
-        }
-    }
-}
-
-/// Result of [`AneProposalJob::execute`] ready to commit back into a session.
-pub struct AneProposalOutcome {
-    anchor_position: u64,
-    pending_ingest: Option<(u64, Result<()>, u64)>,
-    tokens: Option<Result<Vec<i32>>>,
-    propose_us: u64,
-    total_us: u64,
-}
-
-impl AneProposalJob {
-    #[cfg(target_os = "macos")]
-    fn run_pending_ingest(&mut self) -> (Option<(u64, Result<()>, u64)>, bool) {
-        let mut pending_ok = true;
-        let pending_ingest = self.pending.take().map(|pending| {
-            let ingest_started = Instant::now();
-            if let Some(from) = self.pending_clear_from {
-                self.ane
-                    .truncate(self.seq_id, i32::try_from(from).unwrap_or(i32::MAX));
-            }
-            let injected = self
-                .ane
-                .ingest(self.seq_id, &pending.features, &pending.positions);
-            if injected.is_err() {
-                self.ane.clear(self.seq_id);
-                pending_ok = false;
-            }
-            (pending.end, injected, elapsed_us(ingest_started))
-        });
-        (pending_ingest, pending_ok)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn run_coreml_body(&self) -> Result<Option<skippy_ane::dflash::PendingAneProposal>> {
-        if let Some(from) = self.propose_clear_from {
-            self.ane.truncate(self.seq_id, from);
-        }
-        #[cfg(feature = "ane-scheduler")]
-        {
-            let grant = skippy_ane::dflash::schedule_ane_grant(
-                self.ane.scheduler(),
-                self.ane.ane_request(),
-                None,
-            )?;
-            self.ane.propose_ane_with_grant(
-                grant,
-                None,
-                self.seq_id,
-                self.position,
-                self.anchor,
-                self.max_tokens,
-            )
-        }
-        #[cfg(not(feature = "ane-scheduler"))]
-        {
-            self.ane.propose_ane_direct(
-                None,
-                self.seq_id,
-                self.position,
-                self.anchor,
-                self.max_tokens,
-            )
-        }
-    }
-
-    /// Executes deferred ANE ingest and the ANE Core ML body without running
-    /// host/Metal output-head projection yet, so a scheduler can batch head
-    /// projection across multiple lanes in one primary-device pass.
-    pub fn execute_body(mut self) -> AneProposalBodyOutcome {
-        let total_started = Instant::now();
-        #[cfg(target_os = "macos")]
-        {
-            let (pending_ingest, pending_ok) = self.run_pending_ingest();
-            let (body, propose_us) = if self.can_propose && pending_ok {
-                let propose_started = Instant::now();
-                let outcome = self.run_coreml_body().and_then(|pending| match pending {
-                    Some(pending) => match pending.into_output()? {
-                        PendingAneOutput::Tokens(proposal) => {
-                            Ok(AneProposalBody::Tokens(proposal.tokens))
-                        }
-                        PendingAneOutput::HiddenStates {
-                            rows,
-                            width,
-                            data,
-                            vocabulary,
-                            ..
-                        } => Ok(AneProposalBody::HiddenStates {
-                            rows,
-                            width,
-                            data,
-                            vocabulary,
-                        }),
-                    },
-                    None => Ok(AneProposalBody::Tokens(Vec::new())),
-                });
-                if outcome.is_err() {
-                    self.ane.clear(self.seq_id);
-                }
-                (Some(outcome), elapsed_us(propose_started))
-            } else {
-                (None, 0)
-            };
-            AneProposalBodyOutcome {
-                anchor_position: self.anchor_position,
-                pending_ingest,
-                body,
-                propose_us,
-                total_us: elapsed_us(total_started),
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = total_started;
-            match self._uninhabited {}
-        }
-    }
-
-    /// Executes any deferred ANE ingest and the ANE Core ML block proposal
-    /// (including output-head projection) without holding the target GPU mutex.
-    pub fn execute(mut self) -> AneProposalOutcome {
-        let total_started = Instant::now();
-        #[cfg(target_os = "macos")]
-        {
-            let (pending_ingest, pending_ok) = self.run_pending_ingest();
-            let (tokens, propose_us) = if self.can_propose && pending_ok {
-                let propose_started = Instant::now();
-                let proposed = self.run_coreml_body().and_then(|pending| match pending {
-                    Some(pending) => pending.finish().map(|proposal| proposal.tokens),
-                    None => Ok(Vec::new()),
-                });
-                if proposed.is_err() {
-                    self.ane.clear(self.seq_id);
-                }
-                (Some(proposed), elapsed_us(propose_started))
-            } else {
-                (None, 0)
-            };
-            AneProposalOutcome {
-                anchor_position: self.anchor_position,
-                pending_ingest,
-                tokens,
-                propose_us,
-                total_us: elapsed_us(total_started),
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = total_started;
-            match self._uninhabited {}
-        }
-    }
+    pub(super) end: u64,
+    pub(super) truncate_from: Option<u64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -429,8 +223,6 @@ pub(crate) struct DFlashDraft {
     batch: DraftBatch,
     #[cfg(target_os = "macos")]
     ane: Option<Arc<AneDraft>>,
-    #[cfg(target_os = "macos")]
-    ane_head_projector: Option<Arc<ane::NativeOutputHeadProjector>>,
     backend_readout: Option<backend_readout::BackendReadout>,
     device_features: Option<device_features::DeviceFeatures>,
 }
@@ -450,6 +242,7 @@ impl DFlashDraft {
         options: &DFlashDraftOptions,
         policy: DFlashExecutionPolicy,
         config: &RuntimeConfig,
+        model_inner: &crate::native::StageModelInner,
     ) -> Result<Self> {
         let api = skippy_ffi::llama_draft::llama_draft_api()
             .ok_or_else(|| anyhow!("native runtime does not export the draft-context API"))?;
@@ -467,8 +260,11 @@ impl DFlashDraft {
                 target_path,
                 options,
                 config,
+                model_inner,
             );
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = model_inner;
         let tensors = inspect_draft_tensors(path)?;
         if !tensors.embeds
             && let Some(tensor) = missing_borrowed_tensor(&config.resident_tensor_names)
@@ -510,8 +306,6 @@ impl DFlashDraft {
             device_features: None,
             #[cfg(target_os = "macos")]
             ane: None,
-            #[cfg(target_os = "macos")]
-            ane_head_projector: None,
         };
         // From here the Drop impl owns the native handles.
         draft.configure(
@@ -1485,37 +1279,42 @@ impl StageSession {
         self.dflash_propose_from(anchor, anchor_position, max_tokens)
     }
 
-    /// Whether this session's attached draft executes on Apple Neural Engine
-    /// (Core ML) and can run its proposal outside the GPU runtime mutex.
-    pub fn dflash_uses_ane(&self) -> bool {
+    /// Where this session's attached draft executes relative to the primary
+    /// target device.
+    pub fn dflash_execution_mode(&self) -> DraftExecutionMode {
         #[cfg(target_os = "macos")]
         {
-            self.dflash.as_ref().is_some_and(|link| {
+            let off_primary = self.dflash.as_ref().is_some_and(|link| {
                 link.draft
                     .upgrade()
                     .is_some_and(|draft| lock_draft(&draft).ane.is_some())
-            })
+            });
+            if off_primary {
+                DraftExecutionMode::OffPrimary
+            } else {
+                DraftExecutionMode::InBand
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            false
+            DraftExecutionMode::InBand
         }
     }
 
-    /// Prepares an off-GPU-mutex ANE draft proposal job under a brief runtime
-    /// lock. Returns `Ok(None)` when no ANE draft is attached.
-    pub fn dflash_prepare_ane_propose(
+    /// Prepares an off-primary draft proposal job under a brief runtime lock.
+    /// Returns `Ok(None)` when no off-primary draft backend is attached.
+    pub fn dflash_prepare_off_primary_propose(
         &mut self,
         anchor: i32,
-        max_tokens: usize,
-    ) -> Result<Option<AneProposalJob>> {
+        max_drafts: usize,
+    ) -> Result<Option<OffPrimaryDraftJob>> {
         #[cfg(target_os = "macos")]
         {
-            if !self.dflash_uses_ane() {
+            if self.dflash_execution_mode() != DraftExecutionMode::OffPrimary {
                 return Ok(None);
             }
             let anchor_position = self.native_position()?;
-            let position = i32::try_from(anchor_position).context("anchor position exceeds i32")?;
+            let _ = i32::try_from(anchor_position).context("anchor position exceeds i32")?;
             let Some(link) = self.dflash.as_mut() else {
                 return Ok(None);
             };
@@ -1525,6 +1324,7 @@ impl StageSession {
             let Some(ane) = lock_draft(&draft).ane.clone() else {
                 return Ok(None);
             };
+            let lane_generation = ane.lane_generation(link.seq_id)?;
             let pending = link.pending.take();
             let pending_clear_from = pending
                 .as_ref()
@@ -1534,110 +1334,93 @@ impl StageSession {
                     .as_ref()
                     .is_some_and(|p| p.end >= anchor_position && anchor_position > 0);
             let propose_clear_from = if can_propose {
-                link.context
-                    .take_clear_for_propose(anchor_position)
-                    .map(|p| i32::try_from(p).unwrap_or(i32::MAX))
+                link.context.take_clear_for_propose(anchor_position)
             } else {
                 None
             };
-            Ok(Some(AneProposalJob {
-                ane,
-                seq_id: link.seq_id,
-                anchor,
-                anchor_position,
-                position,
-                max_tokens,
-                pending,
-                pending_clear_from,
-                can_propose,
-                propose_clear_from,
-            }))
+            Ok(Some(OffPrimaryDraftJob::new(Box::new(
+                ane::PreparedAneDraft {
+                    ane,
+                    seq_id: link.seq_id,
+                    lane_generation,
+                    anchor,
+                    anchor_position,
+                    max_drafts,
+                    pending,
+                    pending_clear_from,
+                    can_propose,
+                    propose_clear_from,
+                },
+            ))))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (anchor, max_tokens);
+            let _ = (anchor, max_drafts);
             Ok(None)
         }
     }
 
-    /// Commits the outcome of [`AneProposalJob::execute_body`] into this
-    /// session's draft context and statistics, returning the unprojected body
-    /// (tokens or hidden states) and total compute microseconds.
-    pub fn dflash_commit_ane_body(
+    /// Commits an [`UncommittedOffPrimaryDraft`] into this session's draft
+    /// context and statistics, returning any produced draft output and total
+    /// compute microseconds. If the session has no active draft link or the
+    /// draft failed, the backend lane is aborted cleanly.
+    pub fn dflash_commit_off_primary_draft(
         &mut self,
-        outcome: AneProposalBodyOutcome,
-    ) -> (Option<AneProposalBody>, u64) {
+        draft: UncommittedOffPrimaryDraft,
+    ) -> (Option<OffPrimaryDraftOutput>, u64) {
         let Some(link) = self.dflash.as_mut() else {
-            return (None, outcome.total_us);
+            let compute_us = draft.compute_us();
+            drop(draft);
+            return (None, compute_us);
         };
-        if let Some((ingest_end, ingest_result, ingest_us)) = outcome.pending_ingest {
+        let (seq_id, generation, abort, anchor_position, ingest_receipt, output, compute_us) =
+            draft.disarm_and_take();
+        if let Some(receipt) = ingest_receipt {
             link.stats.ingests += 1;
-            link.stats.ingest_us = link.stats.ingest_us.saturating_add(ingest_us);
-            link.finish_ingest(Some(ingest_result), ingest_end);
+            link.stats.ingest_us = link.stats.ingest_us.saturating_add(receipt.ingest_us);
+            link.finish_ingest(Some(Ok(())), receipt.next_position);
         }
         link.stats.proposals += 1;
-        let body = match outcome.body {
-            Some(Ok(body)) => {
-                link.context.truncated(outcome.anchor_position);
+        let committed_output = match output {
+            Ok(Some(body)) => {
+                link.context.truncated(anchor_position);
                 let non_empty = match &body {
-                    AneProposalBody::Tokens(tokens) => !tokens.is_empty(),
-                    AneProposalBody::HiddenStates { rows, .. } => *rows > 0,
+                    OffPrimaryDraftOutput::Tokens(tokens) => !tokens.is_empty(),
+                    OffPrimaryDraftOutput::Hidden(_) => true,
                 };
                 if non_empty {
-                    link.context.mark_dirty_from(outcome.anchor_position);
+                    link.context.mark_dirty_from(anchor_position);
                 }
                 Some(body)
             }
-            Some(Err(error)) => {
-                write_native_log_note(format!(
-                    "dflash ANE proposal failed, draft context cleared: {error:#}"
-                ));
-                link.context.cleared(outcome.anchor_position);
+            Ok(None) => {
+                if ingest_receipt.is_none() && link.context.can_propose(anchor_position) {
+                    abort.abort_lane(seq_id, generation);
+                    link.context.cleared(anchor_position);
+                }
                 None
             }
-            None => None,
+            Err(error) => {
+                write_native_log_note(format!(
+                    "dflash off-primary proposal failed, draft context cleared: {error:#}"
+                ));
+                abort.abort_lane(seq_id, generation);
+                link.context.cleared(anchor_position);
+                None
+            }
         };
-        link.stats.propose_us = link.stats.propose_us.saturating_add(outcome.propose_us);
-        (body, outcome.total_us)
+        link.stats.propose_us = link.stats.propose_us.saturating_add(compute_us);
+        (committed_output, compute_us)
     }
 
-    /// Commits the outcome of [`AneProposalJob::execute`] back into this
-    /// session's draft context and statistics.
-    pub fn dflash_finish_ane_propose(&mut self, outcome: AneProposalOutcome) -> DFlashProposal {
-        let Some(link) = self.dflash.as_mut() else {
-            return DFlashProposal {
-                tokens: Vec::new(),
-                proposal_compute_us: outcome.total_us,
-            };
-        };
-        if let Some((ingest_end, ingest_result, ingest_us)) = outcome.pending_ingest {
-            link.stats.ingests += 1;
-            link.stats.ingest_us = link.stats.ingest_us.saturating_add(ingest_us);
-            link.finish_ingest(Some(ingest_result), ingest_end);
+    /// Aborts an uncommitted off-primary draft, marking the session's draft
+    /// context dirty from its anchor position before dropping the RAII guard so
+    /// the backend lane is cleared for its captured generation.
+    pub fn dflash_abort_off_primary_draft(&mut self, draft: UncommittedOffPrimaryDraft) {
+        if let Some(link) = self.dflash.as_mut() {
+            link.context.mark_dirty_from(draft.anchor_position());
         }
-        link.stats.proposals += 1;
-        let tokens = match outcome.tokens {
-            Some(Ok(tokens)) => {
-                link.context.truncated(outcome.anchor_position);
-                if !tokens.is_empty() {
-                    link.context.mark_dirty_from(outcome.anchor_position);
-                }
-                tokens
-            }
-            Some(Err(error)) => {
-                write_native_log_note(format!(
-                    "dflash ANE proposal failed, draft context cleared: {error:#}"
-                ));
-                link.context.cleared(outcome.anchor_position);
-                Vec::new()
-            }
-            None => Vec::new(),
-        };
-        link.stats.propose_us = link.stats.propose_us.saturating_add(outcome.propose_us);
-        DFlashProposal {
-            tokens,
-            proposal_compute_us: outcome.total_us,
-        }
+        drop(draft);
     }
 
     /// Drafts tokens that follow `anchor` at `anchor_position`, for a split
@@ -1681,8 +1464,16 @@ impl StageSession {
             .take_clear_for_propose(anchor_position)
             .map(|p| i32::try_from(p).unwrap_or(i32::MAX));
         let propose_started = Instant::now();
+        let model_owner = self._model_owner.as_deref();
         let tokens = link.with_draft(|draft, seq_id| {
-            let tokens = draft.propose(seq_id, position, anchor, max_tokens, clear_from);
+            let tokens = draft.propose(
+                seq_id,
+                position,
+                anchor,
+                max_tokens,
+                clear_from,
+                model_owner,
+            );
             if tokens.is_err() {
                 draft.clear(seq_id);
             }
@@ -2183,6 +1974,7 @@ impl StageModel {
             options,
             policy,
             config,
+            &self.inner,
         )?;
         let info = draft.info().clone();
         refresh_target_program(&probe)?;
@@ -2225,28 +2017,33 @@ impl StageModel {
         })
     }
 
-    /// Whether the attached DFlash draft executes on an off-primary ANE backend.
-    pub fn dflash_uses_ane(&self) -> bool {
+    /// Where the attached DFlash draft executes relative to the primary target
+    /// device.
+    pub fn dflash_execution_mode(&self) -> DraftExecutionMode {
+        #[cfg(target_os = "macos")]
+        {
+            if self
+                .dflash_draft()
+                .is_some_and(|draft| lock_draft(draft).ane.is_some())
+            {
+                DraftExecutionMode::OffPrimary
+            } else {
+                DraftExecutionMode::InBand
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            DraftExecutionMode::InBand
+        }
+    }
+
+    /// Returns a lock-free `Weak`-backed telemetry handle reporting off-primary
+    /// queue occupancy and ETA without extending the backend's lifetime.
+    pub fn dflash_off_primary_telemetry(&self) -> Option<OffPrimaryTelemetry> {
         #[cfg(target_os = "macos")]
         {
             self.dflash_draft()
-                .is_some_and(|draft| lock_draft(draft).ane.is_some())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
-    }
-
-    /// Estimated remaining duration for the earliest in-flight off-primary
-    /// draft, if one is active under the off-primary scheduler.
-    pub fn dflash_off_primary_eta(&self) -> Option<std::time::Duration> {
-        #[cfg(target_os = "macos")]
-        {
-            let ane = self
-                .dflash_draft()
-                .and_then(|draft| lock_draft(draft).ane.clone())?;
-            ane.predicted_completion_eta()
+                .and_then(|draft| lock_draft(draft).ane.as_ref().map(ane::telemetry_from_arc))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2254,22 +2051,34 @@ impl StageModel {
         }
     }
 
-    /// Returns a lock-free closure reporting the off-primary draft completion
-    /// ETA without locking `StageModel` or `RuntimeState`.
-    pub fn dflash_off_primary_eta_fn(
+    fn ensure_output_head_projector(&self) -> Result<bool> {
+        if self.inner.has_output_head_projector() {
+            return Ok(true);
+        }
+        if !self.has_native_model() {
+            return Ok(false);
+        }
+        let probe = self.create_session()?;
+        let target_ctx: *mut Opaque =
+            unsafe { skippy_ffi::skippy_session_llama_context(probe.raw) }.cast();
+        if target_ctx.is_null() {
+            bail!("target session has no llama context");
+        }
+        self.inner.ensure_output_head_projector_with_ctx(target_ctx)
+    }
+
+    /// Projects `[rows, width]` hidden states from a body-only draft into
+    /// caller-owned `out_tokens` using the target model's native output head.
+    pub fn dflash_project_output_head_into(
         &self,
-    ) -> Option<Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>> {
-        #[cfg(target_os = "macos")]
-        {
-            let ane = self
-                .dflash_draft()
-                .and_then(|draft| lock_draft(draft).ane.clone())?;
-            Some(Arc::new(move || ane.predicted_completion_eta()))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
+        hidden: &[f32],
+        rows: NonZeroUsize,
+        width: NonZeroUsize,
+        out_tokens: &mut [i32],
+    ) -> Result<()> {
+        let _ = self.ensure_output_head_projector()?;
+        self.inner
+            .project_output_head_into(hidden, rows, width, out_tokens)
     }
 
     /// Projects a batch of `[rows, width]` hidden states from body-only
@@ -2284,21 +2093,11 @@ impl StageModel {
         if rows == 0 {
             return Ok(Vec::new());
         }
-        #[cfg(target_os = "macos")]
-        {
-            let projector = self
-                .dflash_draft()
-                .and_then(|draft| lock_draft(draft).ane_head_projector.clone())
-                .context(
-                    "no native output-head projector attached for batched DFlash projection",
-                )?;
-            projector.project_argmax_direct(hidden, rows, width)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (hidden, rows, width);
-            bail!("batched DFlash output-head projection is not available on this platform")
-        }
+        let rows_nz = NonZeroUsize::new(rows).expect("checked non-zero");
+        let width_nz = NonZeroUsize::new(width).context("output head width must be non-zero")?;
+        let mut tokens = vec![0_i32; rows];
+        self.dflash_project_output_head_into(hidden, rows_nz, width_nz, &mut tokens)?;
+        Ok(tokens)
     }
 }
 

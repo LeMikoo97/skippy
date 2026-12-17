@@ -55,6 +55,8 @@ pub(in crate::frontend::iteration_scheduler) fn worker() -> SchedulerWorker {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
     }
 }
 
@@ -174,9 +176,14 @@ fn verify_gather_plan_uses_two_wave_cohorts_and_eta_for_off_primary_drafts() {
     let _op1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
     let _op2 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
     let _d1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimaryDrafting);
-    worker
-        .direct_sessions
-        .set_off_primary_draft_eta(Some(Arc::new(|| Some(Duration::from_millis(2)))));
+    worker.direct_sessions.set_off_primary_telemetry(Some(
+        skippy_runtime::OffPrimaryTelemetry::new(Arc::new(|| {
+            Some(skippy_scheduler::OffPrimaryQueueEta {
+                earliest_remaining: Some(Duration::from_millis(2)),
+                ..Default::default()
+            })
+        })),
+    ));
 
     let off_primary_waiting = worker.verify_gather_plan();
     assert_eq!(off_primary_waiting.verify_target.get(), 2);
@@ -340,4 +347,111 @@ fn shared_verification_telemetry_is_not_emitted_when_batch_does_not_succeed() {
             .any(|event| event.event == "stage.shared_verification"),
         "shared verification telemetry must not be emitted without a successful shared forward"
     );
+}
+
+#[test]
+fn coalesce_verifications_expands_wait_when_eta_transitions_none_to_some() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut worker = worker();
+    let (send, receive) = std_mpsc::channel();
+    worker.commands = receive;
+    let _s1 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s2 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s3 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s4 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _op1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op2 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op3 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op4 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _d1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimaryDrafting);
+    let eta_ready = Arc::new(AtomicBool::new(false));
+    let eta_probe = Arc::clone(&eta_ready);
+    worker.direct_sessions.set_off_primary_telemetry(Some(
+        skippy_runtime::OffPrimaryTelemetry::new(Arc::new(move || {
+            eta_probe
+                .load(Ordering::Acquire)
+                .then(|| skippy_scheduler::OffPrimaryQueueEta {
+                    earliest_remaining: Some(Duration::from_millis(4)),
+                    ..Default::default()
+                })
+        })),
+    ));
+    worker.verifications.push_back(operation("lane-1", 4));
+    let initial_plan = worker.verify_gather_plan();
+    assert!(initial_plan.verify_target.get() >= 2);
+    assert!(
+        !initial_plan.gather_window.is_zero()
+            && initial_plan.gather_window <= Duration::from_millis(1)
+    );
+    let eta_flip = Arc::clone(&eta_ready);
+    send.send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+        kind: RuntimeOperationKind::Draft,
+        label: "flip-off-primary-eta",
+        control: None,
+        run: Box::new(move |_| {
+            eta_flip.store(true, Ordering::Release);
+            Duration::ZERO
+        }),
+    }))
+    .unwrap();
+
+    let started = Instant::now();
+    assert!(worker.coalesce_verifications());
+    let elapsed = started.elapsed();
+
+    assert!(eta_ready.load(Ordering::Acquire));
+    assert!(worker.verify_gather_plan().gather_window >= Duration::from_millis(4));
+    assert!(
+        elapsed >= Duration::from_millis(3),
+        "expected coalesce wait to expand after ETA transitioned to 4ms, elapsed={elapsed:?}"
+    );
+}
+
+#[test]
+fn yield_to_direct_predicate_triggers_for_cache_runtime_or_requests_under_verifications() {
+    let mut worker = worker();
+    let _op = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    worker.verifications.push_back(operation("lane-1", 4));
+
+    assert!(!worker.should_yield_speculative_to_work_turn(false));
+    assert!(!worker.should_yield_speculative_to_work_turn(true));
+
+    worker.cache_runtime_queue.enqueue_with_policy(
+        RuntimeOperation {
+            kind: RuntimeOperationKind::Mutation,
+            label: "cache-restore",
+            control: None,
+            run: Box::new(|_| Duration::ZERO),
+        },
+        skippy_scheduler::CacheAffinity::default(),
+        Arc::from([1, 2, 3]),
+        0,
+        CacheSchedulingPolicy::Cooperative,
+        None,
+    );
+    assert!(!worker.should_yield_speculative_to_work_turn(false));
+    assert!(worker.should_yield_speculative_to_work_turn(true));
+
+    worker.direct_wave_full = true;
+    worker.cache_wave_sessions = worker.max_direct_batch_size;
+    assert!(worker.should_defer_cache_runtime());
+    assert!(!worker.should_yield_speculative_to_work_turn(true));
+
+    worker.cache_runtime_queue.clear();
+    let (reply, _events) = std_mpsc::channel();
+    worker.requests.insert(
+        "req-1".to_string(),
+        RequestState {
+            reply,
+            pending_controls: VecDeque::new(),
+            sampling: None,
+            chat_sampling_metadata: None,
+            prompt_token_count: 8,
+            runtime_configured: false,
+            retain_runtime: false,
+        },
+    );
+    assert!(!worker.should_yield_speculative_to_work_turn(false));
+    assert!(worker.should_yield_speculative_to_work_turn(true));
 }

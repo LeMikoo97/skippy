@@ -129,6 +129,8 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
         }
         .run();
     });
@@ -314,6 +316,8 @@ fn server_scheduler_worker_batches_and_completes_default_generations() {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
     };
     let (reply_a, events_a) = std_mpsc::channel();
     let (reply_b, events_b) = std_mpsc::channel();
@@ -432,6 +436,8 @@ fn token_control_is_applied_without_blocking_the_scheduler_iteration() {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
     };
     let (reply, events) = std_mpsc::channel();
     worker.submit(ScheduledRequest {
@@ -554,6 +560,8 @@ fn resumed_request_cancellation_leaves_runtime_for_caller_cleanup() {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
     };
     worker
         .scheduler
@@ -619,6 +627,8 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
         }
         .run();
     });
@@ -675,6 +685,8 @@ fn detached_runtime_operation_returns_before_work_completes() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
         }
         .run();
     });
@@ -828,6 +840,8 @@ fn full_direct_wave_suppresses_cache_runtime_while_direct_queue_is_temporarily_e
         last_served_direct: true,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
     };
     worker.cache_runtime_queue.enqueue_with_policy(
         RuntimeOperation {
@@ -885,6 +899,8 @@ fn resident_kv_does_not_engage_direct_wave_gate() {
         last_served_direct: true,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
     };
     worker.cache_runtime_queue.enqueue(
         RuntimeOperation {
@@ -1083,6 +1099,8 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
         }
         .run();
     });
@@ -1214,6 +1232,8 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
         }
         .run();
     });
@@ -1318,6 +1338,8 @@ fn scheduler_worker_keeps_serving_after_an_operation_panics() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
         }
         .run();
     });
@@ -1388,6 +1410,8 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
         }
         .run();
     });

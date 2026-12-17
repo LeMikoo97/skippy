@@ -1,5 +1,4 @@
 //! Coalesces compatible speculative windows without sharing sampling state.
-use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
 use super::*;
@@ -7,7 +6,8 @@ use crate::runtime_state::RuntimeVerificationRequest;
 use skippy_scheduler::step_plan::VerifyBatchCapability;
 use skippy_scheduler::{
     DEFAULT_OFF_PRIMARY_GATHER_CAP, DraftExecutionMode, OffPrimaryDraftSnapshot,
-    SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate, plan_verify_gather,
+    SpeculativeWaveConfig, SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate,
+    plan_verify_gather,
 };
 
 #[cfg(test)]
@@ -20,11 +20,11 @@ struct VerifiedWindow {
 }
 type Verified = InferenceResult<Option<VerifiedWindow>>;
 
-/// Off-primary draft body awaiting commit and (when `body_only`) batched
+/// Off-primary draft outcome awaiting commit and (when `Hidden`) batched
 /// output-head projection inside [`SchedulerWorker::run_verification_batch`].
 pub(crate) struct PendingDraftProjection {
     pub(crate) anchor: i32,
-    pub(crate) outcome: skippy_runtime::AneProposalBodyOutcome,
+    pub(crate) draft: skippy_runtime::UncommittedOffPrimaryDraft,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +51,16 @@ pub(super) struct VerificationOperation {
     pending_projection: Option<PendingDraftProjection>,
     cancellation: Option<skippy_inference_api::CancellationToken>,
     complete: Completion,
+}
+
+impl VerificationOperation {
+    fn verify_width(&self) -> usize {
+        self.pending_projection
+            .as_ref()
+            .map_or(self.request.token_ids.len(), |p| {
+                p.draft.draft_row_count() + 1
+            })
+    }
 }
 
 pub(crate) fn enabled() -> bool {
@@ -133,21 +143,16 @@ pub(crate) fn resolve_single_pending_projection(
     pending: PendingDraftProjection,
 ) -> InferenceResult<Option<(Vec<i32>, Vec<i32>)>> {
     let (body, _) = runtime
-        .dflash_commit_ane_body(session_id, pending.outcome)
+        .dflash_commit_off_primary_draft(session_id, pending.draft)
         .map_err(openai_backend_error)?;
     let proposal_tokens = match body {
-        Some(skippy_runtime::AneProposalBody::Tokens(tokens)) => tokens,
-        Some(skippy_runtime::AneProposalBody::HiddenStates {
-            rows,
-            width,
-            data,
-            vocabulary,
-        }) => {
-            if rows == 0 {
-                return Ok(None);
-            }
+        Some(skippy_runtime::OffPrimaryDraftOutput::Tokens(tokens)) => tokens,
+        Some(skippy_runtime::OffPrimaryDraftOutput::Hidden(batch)) => {
+            let rows = batch.rows().get();
+            let width = batch.width().get();
+            let vocabulary = batch.vocabulary().get();
             let tokens = runtime
-                .dflash_project_output_head_batch(&data, rows, width)
+                .dflash_project_output_head_batch(batch.as_slice(), rows, width)
                 .map_err(openai_backend_error)?;
             if tokens
                 .iter()
@@ -179,17 +184,17 @@ fn take_batch(
     let Some(first) = queue.front() else {
         return (Vec::new(), false);
     };
-    if first.request.token_ids.is_empty() {
+    if first.verify_width() == 0 {
         return (vec![queue.pop_front().expect("checked non-empty")], false);
     }
     let capability = VerifyBatchCapability {
         max_lanes: NonZeroUsize::new(lanes.max(1)).expect("at least one verify lane"),
         max_tokens: NonZeroUsize::new(budget.max(1)).expect("at least one verify token"),
     };
-    let (selected_sessions, skipped) = {
+    let (selected_mask, selected_count, skipped) = {
         let mut candidates = Vec::with_capacity(queue.len());
         for operation in queue.iter() {
-            let Some(width) = NonZeroUsize::new(operation.request.token_ids.len()) else {
+            let Some(width) = NonZeroUsize::new(operation.verify_width()) else {
                 break;
             };
             candidates.push(VerifyCandidate {
@@ -202,18 +207,24 @@ fn take_batch(
             capability,
             allow_singleton_skip,
         );
-        let sessions: HashSet<String> = selection
-            .selected()
-            .iter()
-            .map(|candidate| candidate.session.to_string())
-            .collect();
-        (sessions, skipped)
+        let mut selected_mask = vec![false; queue.len()];
+        let mut cursor = 0usize;
+        for picked in selection.selected() {
+            while cursor < candidates.len() && queue[cursor].request.session_id != picked.session {
+                cursor += 1;
+            }
+            debug_assert!(cursor < candidates.len());
+            if cursor < candidates.len() {
+                selected_mask[cursor] = true;
+                cursor += 1;
+            }
+        }
+        (selected_mask, selection.selected().len(), skipped)
     };
-    let mut remaining_sessions = selected_sessions;
-    let mut batch = Vec::with_capacity(remaining_sessions.len());
-    let mut deferred = VecDeque::with_capacity(queue.len());
-    for operation in std::mem::take(queue) {
-        if remaining_sessions.remove(operation.request.session_id.as_str()) {
+    let mut batch = Vec::with_capacity(selected_count);
+    let mut deferred = VecDeque::with_capacity(queue.len().saturating_sub(selected_count));
+    for (operation, selected) in std::mem::take(queue).into_iter().zip(selected_mask) {
+        if selected {
             batch.push(operation);
         } else {
             deferred.push_back(operation);
@@ -256,6 +267,9 @@ impl SchedulerWorker {
             } else {
                 DraftExecutionMode::InBand
             };
+        let queue_eta = (mode == DraftExecutionMode::OffPrimary)
+            .then(|| self.direct_sessions.off_primary_queue_eta())
+            .flatten();
         let next_completion_eta = (mode == DraftExecutionMode::OffPrimary)
             .then(|| self.direct_sessions.predicted_off_primary_draft_eta())
             .flatten();
@@ -266,10 +280,12 @@ impl SchedulerWorker {
                 queued_verifications: queued,
                 in_flight_off_primary,
                 next_completion_eta,
+                queue_eta,
                 max_verify_lanes: NonZeroUsize::new(self.max_direct_batch_size.max(1))
                     .expect("at least one verify lane"),
                 base_decode_window: self.batch_policy.tuning().decode_window,
                 max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
+                wave_config: SpeculativeWaveConfig::default(),
             },
         )
     }
@@ -279,14 +295,13 @@ impl SchedulerWorker {
         if self.verifications.is_empty() {
             return true;
         }
-        let initial = self.verify_gather_plan();
-        let mut idle_budget = initial.gather_window;
+        let mut idle_waited = Duration::ZERO;
         for _ in 0..self.max_commands_per_turn {
             let plan = self.verify_gather_plan();
-            idle_budget = idle_budget.min(plan.gather_window);
+            let remaining = plan.gather_window.saturating_sub(idle_waited);
             if self.verifications.is_empty()
                 || self.verifications.len() >= plan.verify_target.get()
-                || idle_budget.is_zero()
+                || remaining.is_zero()
             {
                 break;
             }
@@ -296,9 +311,9 @@ impl SchedulerWorker {
                 "stage.scheduler_verifications_coalesce",
                 SpanLevel::Debug,
             );
-            let received = self.commands.recv_timeout(idle_budget);
+            let received = self.commands.recv_timeout(remaining);
             span.end();
-            idle_budget = idle_budget.saturating_sub(started.elapsed());
+            idle_waited = idle_waited.saturating_add(started.elapsed());
             // Useful draft/repair work may execute here. Charge only idle
             // waiting to this budget, not model work on another lane.
             match received {
@@ -328,10 +343,16 @@ impl SchedulerWorker {
         let mut runtime = lock_runtime(&self.runtime);
         let hold_started = Instant::now();
         let mut live = VecDeque::with_capacity(self.verifications.len());
-        for operation in std::mem::take(&mut self.verifications) {
+        for mut operation in std::mem::take(&mut self.verifications) {
             if let Err(error) =
                 ensure_direct_iteration_active(None, operation.cancellation.as_ref())
             {
+                if let Some(pending) = operation.pending_projection.take() {
+                    runtime.dflash_abort_off_primary_draft(
+                        &operation.request.session_id,
+                        pending.draft,
+                    );
+                }
                 (operation.complete)(
                     None,
                     Err(error),
@@ -344,6 +365,12 @@ impl SchedulerWorker {
             } else if runtime.session_token_count(&operation.request.session_id)
                 != Some(operation.request.base_position)
             {
+                if let Some(pending) = operation.pending_projection.take() {
+                    runtime.dflash_abort_off_primary_draft(
+                        &operation.request.session_id,
+                        pending.draft,
+                    );
+                }
                 (operation.complete)(
                     None,
                     Ok(None),
@@ -367,27 +394,28 @@ impl SchedulerWorker {
         self.skipped_singleton_verify = skipped;
         let mut batched_projection_lanes = 0usize;
         let mut batched_projection_rows = 0usize;
+        let mut lane_head_project_ms = Vec::new();
         if valid.iter().any(|op| op.pending_projection.is_some()) {
             struct HiddenSlice {
                 op_index: usize,
                 anchor: i32,
-                rows: usize,
-                vocabulary: usize,
+                batch: skippy_runtime::DraftHiddenBatch,
             }
             let mut hidden_slices: Vec<HiddenSlice> = Vec::new();
-            let mut concat_hidden: Vec<f32> = Vec::new();
-            let mut hidden_width: Option<usize> = None;
+            let mut hidden_width: Option<NonZeroUsize> = None;
             let mut ready_mask = vec![true; valid.len()];
             let mut lane_errors: Vec<Option<InferenceError>> =
                 (0..valid.len()).map(|_| None).collect();
+            lane_head_project_ms.resize(valid.len(), 0.0);
 
             for (index, operation) in valid.iter_mut().enumerate() {
                 let Some(pending) = operation.pending_projection.take() else {
                     continue;
                 };
-                match runtime.dflash_commit_ane_body(&operation.request.session_id, pending.outcome)
+                match runtime
+                    .dflash_commit_off_primary_draft(&operation.request.session_id, pending.draft)
                 {
-                    Ok((Some(skippy_runtime::AneProposalBody::Tokens(tokens)), _)) => {
+                    Ok((Some(skippy_runtime::OffPrimaryDraftOutput::Tokens(tokens)), _)) => {
                         if tokens.is_empty() {
                             ready_mask[index] = false;
                         } else {
@@ -397,30 +425,19 @@ impl SchedulerWorker {
                             operation.request.token_ids = inputs;
                         }
                     }
-                    Ok((
-                        Some(skippy_runtime::AneProposalBody::HiddenStates {
-                            rows,
-                            width,
-                            data,
-                            vocabulary,
-                        }),
-                        _,
-                    )) => {
-                        if rows == 0 {
-                            ready_mask[index] = false;
-                        } else if hidden_width.is_some_and(|w| w != width) {
+                    Ok((Some(skippy_runtime::OffPrimaryDraftOutput::Hidden(batch)), _)) => {
+                        let width = batch.width();
+                        if hidden_width.is_some_and(|w| w != width) {
                             lane_errors[index] = Some(InferenceError::backend(
                                 "mismatched off-primary DFlash hidden widths in batch",
                             ));
                             ready_mask[index] = false;
                         } else {
                             hidden_width = Some(width);
-                            concat_hidden.extend_from_slice(&data);
                             hidden_slices.push(HiddenSlice {
                                 op_index: index,
                                 anchor: pending.anchor,
-                                rows,
-                                vocabulary,
+                                batch,
                             });
                         }
                     }
@@ -435,29 +452,52 @@ impl SchedulerWorker {
             }
 
             if let Some(width) = hidden_width
-                && !hidden_slices.is_empty()
+                && let Some(total_rows_nz) =
+                    NonZeroUsize::new(hidden_slices.iter().map(|s| s.batch.rows().get()).sum())
             {
-                let total_rows: usize = hidden_slices.iter().map(|s| s.rows).sum();
+                let total_rows = total_rows_nz.get();
                 batched_projection_lanes = hidden_slices.len();
                 batched_projection_rows = total_rows;
+                let hidden_input: &[f32] = if hidden_slices.len() == 1 {
+                    hidden_slices[0].batch.as_slice()
+                } else {
+                    let total_floats: usize =
+                        hidden_slices.iter().map(|s| s.batch.as_slice().len()).sum();
+                    self.projection_scratch.clear();
+                    self.projection_scratch.reserve(total_floats);
+                    for slice in &hidden_slices {
+                        self.projection_scratch
+                            .extend_from_slice(slice.batch.as_slice());
+                    }
+                    &self.projection_scratch
+                };
+                self.projection_tokens_scratch.resize(total_rows, 0);
+                let project_started = Instant::now();
                 let span = ActiveSpan::start(
                     self.telemetry.as_ref(),
                     "stage.batched_output_head_project",
                     SpanLevel::Debug,
                 );
-                let projected =
-                    runtime.dflash_project_output_head_batch(&concat_hidden, total_rows, width);
+                let projected = runtime.dflash_project_output_head_into(
+                    hidden_input,
+                    total_rows_nz,
+                    width,
+                    &mut self.projection_tokens_scratch[..total_rows],
+                );
                 span.end();
+                let head_project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
                 match projected {
-                    Ok(all_tokens) => {
+                    Ok(()) => {
                         let mut offset = 0usize;
-                        for slice in hidden_slices {
-                            let end = offset + slice.rows;
-                            let lane_tokens = &all_tokens[offset..end];
+                        for slice in &hidden_slices {
+                            let rows = slice.batch.rows().get();
+                            let vocabulary = slice.batch.vocabulary().get();
+                            let end = offset + rows;
+                            let lane_tokens = &self.projection_tokens_scratch[offset..end];
                             offset = end;
                             if lane_tokens
                                 .iter()
-                                .any(|&token| token < 0 || token as usize >= slice.vocabulary)
+                                .any(|&token| token < 0 || token as usize >= vocabulary)
                             {
                                 lane_errors[slice.op_index] = Some(InferenceError::backend(
                                     "off-primary DFlash returned a token outside the target vocabulary",
@@ -465,15 +505,17 @@ impl SchedulerWorker {
                                 ready_mask[slice.op_index] = false;
                                 continue;
                             }
-                            let mut inputs = Vec::with_capacity(slice.rows + 1);
+                            let mut inputs = Vec::with_capacity(rows + 1);
                             inputs.push(slice.anchor);
                             inputs.extend_from_slice(lane_tokens);
                             valid[slice.op_index].request.token_ids = inputs;
+                            lane_head_project_ms[slice.op_index] =
+                                head_project_ms * (rows as f64 / total_rows as f64);
                         }
                     }
                     Err(error) => {
                         let error = openai_backend_error(error);
-                        for slice in hidden_slices {
+                        for slice in &hidden_slices {
                             lane_errors[slice.op_index] = Some(error.clone());
                             ready_mask[slice.op_index] = false;
                         }
@@ -482,6 +524,7 @@ impl SchedulerWorker {
             }
 
             let mut ready = Vec::with_capacity(valid.len());
+            let mut ready_project_ms = Vec::with_capacity(valid.len());
             let fallback_timing = VerificationTiming {
                 lock_started,
                 hold_started,
@@ -490,6 +533,7 @@ impl SchedulerWorker {
             for (index, operation) in valid.into_iter().enumerate() {
                 if ready_mask[index] {
                     ready.push(operation);
+                    ready_project_ms.push(lane_head_project_ms[index]);
                 } else if let Some(error) = lane_errors[index].take() {
                     (operation.complete)(None, Err(error), fallback_timing);
                 } else {
@@ -497,6 +541,7 @@ impl SchedulerWorker {
                 }
             }
             valid = ready;
+            lane_head_project_ms = ready_project_ms;
         }
         let mut shared_batch_size = 0usize;
         if !valid.is_empty() {
@@ -517,12 +562,16 @@ impl SchedulerWorker {
                 match result {
                     Ok(outputs) => {
                         shared_batch_size = batch_size;
-                        let timing = VerificationTiming {
-                            lock_started,
-                            hold_started,
-                            verify_share_ms,
-                        };
-                        for (operation, output) in valid.into_iter().zip(outputs) {
+                        for (index, (operation, output)) in
+                            valid.into_iter().zip(outputs).enumerate()
+                        {
+                            let head_project_share =
+                                lane_head_project_ms.get(index).copied().unwrap_or(0.0);
+                            let timing = VerificationTiming {
+                                lock_started,
+                                hold_started,
+                                verify_share_ms: verify_share_ms + head_project_share,
+                            };
                             let proposal_tokens =
                                 operation.request.token_ids.get(1..).unwrap_or(&[]).to_vec();
                             (operation.complete)(
@@ -549,7 +598,7 @@ impl SchedulerWorker {
                     }
                 }
             } else {
-                for operation in valid {
+                for (index, operation) in valid.into_iter().enumerate() {
                     let request = &operation.request;
                     let lane_started = Instant::now();
                     let proposal_tokens = request.token_ids.get(1..).unwrap_or(&[]).to_vec();
@@ -567,7 +616,10 @@ impl SchedulerWorker {
                             })
                         })
                         .map_err(openai_backend_error);
-                    let verify_share_ms = lane_started.elapsed().as_secs_f64() * 1000.0;
+                    let head_project_share =
+                        lane_head_project_ms.get(index).copied().unwrap_or(0.0);
+                    let verify_share_ms =
+                        lane_started.elapsed().as_secs_f64() * 1000.0 + head_project_share;
                     (operation.complete)(
                         Some(&mut runtime),
                         output,

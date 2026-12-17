@@ -161,8 +161,11 @@ impl StageSession {
         };
 
         let started = Instant::now();
+        let model_owner = requests
+            .first()
+            .and_then(|request| request.session._model_owner.as_deref());
         let mut draft = lock_draft(&drafts[0]);
-        let proposed = draft.propose_planned(&blocks, &planned);
+        let proposed = draft.propose_planned(&blocks, &planned, model_owner);
         if proposed.is_err() {
             for block in &blocks {
                 draft.clear(block.seq_id.get());

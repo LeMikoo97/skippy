@@ -31,8 +31,9 @@ pub use sequence::{
 pub use speculative::{
     ADAPTIVE_PROBE_DRAFTS, ADAPTIVE_PROBE_INTERVAL, Acceptance, AdaptiveBlockSession, BlockCost,
     DEFAULT_OFF_PRIMARY_GATHER_CAP, DraftCandidate, DraftExecutionMode, DraftPlan,
-    MIN_SERIAL_SAMPLES, OFF_PRIMARY_ETA_JITTER_MARGIN, OffPrimaryDraftSnapshot,
-    SPECULATIVE_COALESCE_WINDOW_CAP, SpeculativeBlockPolicy, SpeculativeLoad, SpeculativeModelKey,
+    MIN_SERIAL_SAMPLES, OFF_PRIMARY_ETA_JITTER_MARGIN, OffPrimaryDraftSnapshot, OffPrimaryQueueEta,
+    SPECULATIVE_COALESCE_WINDOW_CAP, SpeculativeBlockPolicy, SpeculativeBucketKey,
+    SpeculativeCostDomain, SpeculativeLoad, SpeculativeModelKey, SpeculativeWaveConfig,
     SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate, VerifyObservation, choose_block,
     choose_block_with_mode, plan_verify_gather, should_yield_draft_coalesce,
     speculative_gather_window,

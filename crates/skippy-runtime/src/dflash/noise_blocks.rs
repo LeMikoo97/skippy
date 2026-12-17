@@ -118,6 +118,7 @@ impl DFlashDraft {
         anchor: i32,
         max_tokens: usize,
         clear_from: Option<i32>,
+        model_owner: Option<&crate::native::StageModelInner>,
     ) -> Result<Vec<i32>> {
         let seq_id = SeqId::new(seq_id).context("draft seq_id must be non-negative")?;
         let block = NoiseBlock {
@@ -130,7 +131,7 @@ impl DFlashDraft {
         let planned = self
             .plan_noise_batch(&[block])
             .context("draft block exceeds native capacity")?;
-        let mut outputs = self.propose_planned(&[block], &planned)?;
+        let mut outputs = self.propose_planned(&[block], &planned, model_owner)?;
         Ok(outputs.remove(0))
     }
 
@@ -138,6 +139,7 @@ impl DFlashDraft {
         &mut self,
         blocks: &[NoiseBlock],
         planned: &PlannedNoiseBatch,
+        model_owner: Option<&crate::native::StageModelInner>,
     ) -> Result<Vec<Vec<i32>>> {
         #[cfg(target_os = "macos")]
         if let Some(ane) = self.ane.as_ref() {
@@ -149,10 +151,20 @@ impl DFlashDraft {
             if let Some(clear_from) = block.clear_from {
                 ane.truncate(block.seq_id.get(), clear_from);
             }
-            return ane
-                .propose(block.seq_id.get(), block.position, block.anchor, drafts)
-                .map(|tokens| vec![tokens]);
+            let pending = ane
+                .propose_ane_direct(
+                    None,
+                    block.seq_id.get(),
+                    block.position,
+                    block.anchor,
+                    drafts,
+                )?
+                .context("ANE DFlash lane state changed during proposal")?;
+            let tokens = super::ane::finish_pending_ane_proposal(pending, model_owner)?;
+            return Ok(vec![tokens]);
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = model_owner;
         let ctx = self
             .native_ctx
             .context("DFlash has no native draft context")?;

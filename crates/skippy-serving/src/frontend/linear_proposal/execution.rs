@@ -26,16 +26,34 @@ pub(crate) struct LinearProposalExecution {
     pub(crate) runtime_lock_acquires: usize,
 }
 
-/// Whether `on_token` can stop earlier than the verifier's committed prefix
-/// (for example due to stop sequences or tool-call emulation).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum MidWindowStopRisk {
-    /// Non-dense models must keep verify checkpoints until `on_token` completes.
-    #[default]
-    Possible,
-    /// `on_token` stops only on EOG (already checked by the verifier) or
-    /// cancellation, so non-dense models may fold trim/retire under the verify lock.
-    None,
+/// Verifier and callback stop contract for a speculative verify window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifyStopContract {
+    pub(crate) stop_on_eog: bool,
+    pub(crate) can_stop_on_non_eog: bool,
+}
+
+impl VerifyStopContract {
+    pub(crate) const fn conservative() -> Self {
+        Self {
+            stop_on_eog: true,
+            can_stop_on_non_eog: true,
+        }
+    }
+
+    pub(crate) const fn stops_on_eog(self) -> bool {
+        self.stop_on_eog
+    }
+
+    pub(crate) const fn allows_folded_recurrent_trim(self) -> bool {
+        !self.can_stop_on_non_eog
+    }
+}
+
+impl Default for VerifyStopContract {
+    fn default() -> Self {
+        Self::conservative()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,7 +68,7 @@ pub(crate) struct LinearProposalExecutionParams<'a> {
     pub(crate) sampling: &'a SamplingConfig,
     pub(crate) chat_sampling_metadata: Option<&'a str>,
     pub(crate) prompt_token_count: usize,
-    pub(crate) mid_window_stop_risk: MidWindowStopRisk,
+    pub(crate) stop_contract: VerifyStopContract,
 }
 
 #[derive(Default)]
@@ -228,7 +246,7 @@ impl StageOpenAiBackend {
         let finish_sampling = params.sampling.clone();
         let finish_chat_sampling_metadata = params.chat_sampling_metadata.map(str::to_string);
         let prompt_token_count = params.prompt_token_count;
-        let mid_window_stop_risk = params.mid_window_stop_risk;
+        let stop_contract = params.stop_contract;
         let finish = move |runtime: &mut crate::runtime_state::RuntimeState,
                            proposal_tokens: Vec<i32>,
                            predictions: Vec<i32>,
@@ -240,6 +258,9 @@ impl StageOpenAiBackend {
                 generated_len,
                 max_new_tokens,
                 |token| {
+                    if !stop_contract.stops_on_eog() {
+                        return Ok(false);
+                    }
                     runtime
                         .model
                         .token_is_eog(token)
@@ -268,7 +289,7 @@ impl StageOpenAiBackend {
                 .capability()
                 .is_none_or(|cap| cap.state_kind == skippy_runtime::ModelStateKind::Dense);
             let can_fold = position_after_verification == expected_position_after_verification
-                && (is_dense || mid_window_stop_risk == MidWindowStopRisk::None);
+                && (is_dense || stop_contract.allows_folded_recurrent_trim());
             let folded_canonical = if can_fold {
                 let sampler_history_position = base_position
                     .saturating_add(u64::try_from(predictions.len()).unwrap_or(u64::MAX));
@@ -329,10 +350,7 @@ impl StageOpenAiBackend {
         let verification = if crate::frontend::iteration_scheduler::shared_verification::enabled() {
             let (token_ids, pending_projection) = match input {
                 VerificationInput::Ready { verify_inputs, .. } => (verify_inputs, None),
-                VerificationInput::Pending(pending) => {
-                    let placeholder = vec![pending.anchor; pending.outcome.draft_row_count() + 1];
-                    (placeholder, Some(pending))
-                }
+                VerificationInput::Pending(pending) => (Vec::new(), Some(pending)),
             };
             self.iteration_scheduler
                 .execute_verification_with_projection_timed(
@@ -355,6 +373,9 @@ impl StageOpenAiBackend {
                             InferenceError::backend("linear proposal session is not active")
                         })?;
                     if observed_position != base_position {
+                        if let VerificationInput::Pending(pending) = input {
+                            runtime.dflash_abort_off_primary_draft(&session_id, pending.draft);
+                        }
                         return Ok(None);
                     }
                     let (proposal_tokens, verify_inputs) = match input {
@@ -441,11 +462,10 @@ impl StageOpenAiBackend {
             .ok_or_else(|| {
                 InferenceError::backend("linear proposal canonical position overflow")
             })?;
-        let has_callback_error = callback_error.is_some();
         let repair = finish_linear_proposal_after_repair(callback_error, || {
             if folded_canonical == Some(canonical_position) {
                 Ok(LinearProposalRepairTiming::default())
-            } else if has_callback_error && folded_canonical.is_some() && !is_dense {
+            } else if folded_canonical.is_some() && !is_dense {
                 let drop_session_id = params.session_id.to_string();
                 let retire_timer = Instant::now();
                 let outcome = self.iteration_scheduler.execute_lane_runtime_timed(
