@@ -83,6 +83,7 @@ pub struct RuntimeState {
     session_token_counts: BTreeMap<String, u64>,
     session_resident_prefixes: BTreeMap<String, ResidentLanePrefix>,
     session_lifecycle_observer: Option<Arc<dyn SessionLifecycleObserver>>,
+    pub(crate) local_stream_link: Option<Arc<crate::local_stream_link::LocalStreamLink>>,
     /// Sessions discarded by panic recovery whose requests have not cleaned
     /// up yet; see `panic_recovery`.
     sessions_reset_by_panic: BTreeSet<String>,
@@ -341,6 +342,7 @@ impl RuntimeState {
             next_prefix_capture: None,
             session_resident_prefixes: BTreeMap::new(),
             session_lifecycle_observer: None,
+            local_stream_link: None,
             compute_meter: Arc::default(),
             modelless_for_test: true,
             dflash_drafts_for_test: false,
@@ -508,6 +510,7 @@ fn runtime_from_loaded_model(
         next_prefix_capture: None,
         session_resident_prefixes: BTreeMap::new(),
         session_lifecycle_observer,
+        local_stream_link: None,
         compute_meter: Arc::default(),
         #[cfg(test)]
         modelless_for_test: false,
