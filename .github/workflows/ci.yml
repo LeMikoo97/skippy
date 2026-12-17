@@ -187,6 +187,10 @@ jobs:
       automation: ${{ steps.release.outputs.verified != 'true' && (github.event_name == 'workflow_run' && steps.fork.outputs.automation == 'true' || github.event_name != 'workflow_run' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id) && (!github.event.pull_request || steps.paths.outputs.automation == 'true')) }}
       code: ${{ steps.release.outputs.verified != 'true' && (github.event_name == 'workflow_run' && steps.fork.outputs.code == 'true' || github.event_name != 'workflow_run' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id) && (!github.event.pull_request || steps.paths.outputs.code == 'true' || (github.event_name == 'pull_request' && steps.paths.outputs.packages == 'true'))) }}
       packages: ${{ steps.release.outputs.verified != 'true' && ((github.event_name == 'workflow_run' && steps.fork.outputs.packages == 'true') || (github.event_name == 'pull_request_target' && steps.paths.outputs.packages == 'true') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.main_base.outputs.force == 'true' || steps.paths.outputs.packages == 'true' || steps.paths.outputs.inference == 'true' || steps.paths.outputs.packaging == 'true' || steps.paths.outputs.native == 'true'))) }}
+      # A same-repository PR that changes the native queue runs the CPU
+      # checkpoint CTest subset in the quality canary; the full native
+      # contract job stays on main and full profiles.
+      native_tests: ${{ steps.release.outputs.verified != 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && steps.paths.outputs.native == 'true' }}
       native: ${{ steps.release.outputs.verified != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.main_base.outputs.force == 'true' || steps.paths.outputs.native == 'true') }}
     steps:
       - name: Verify the approved-fork caller and current source
@@ -504,6 +508,9 @@ jobs:
           phase: ${{ steps.lint.outcome == 'skipped' && 'setup' || 'lint' }}
       - id: test
         run: just test
+      - name: Run native checkpoint tests
+        if: ${{ needs.changes.outputs.native_tests == 'true' }}
+        run: just native-checkpoint-tests
       - name: Report sccache statistics after tests
         if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
         uses: ./.github/actions/report-sccache
@@ -533,6 +540,7 @@ jobs:
             target/ci-evidence/**
             target/skippy-api-build/Testing/**
             target/skippy-llama-api-build/Testing/**
+            .deps/llama-build/**/Testing/**
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7

@@ -141,6 +141,18 @@ llama-prepare:
 llama-build: llama-prepare
     @scripts/build-llama.sh
 
+# CPU checkpoint, sampling-history and recurrent-retention CTest entries,
+# including the loop-model checkpoint over the file layer range.
+native-checkpoint-tests: llama-prepare
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LLAMA_STAGE_BACKEND=cpu LLAMA_STAGE_LINK_MODE=static LLAMA_STAGE_BUILD_TESTS=ON
+    scripts/build-llama.sh --build-only --target skippy-sampling-history \
+      --target skippy-model-fixture-generator --target skippy-recurrent-retention
+    build_dir="$(scripts/build-llama.sh --print-build-dir)"
+    ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --timeout 900 \
+      -R '^skippy_(checkpoint|sampling_history|recurrent_retention)'
+
 # Includes placement, released-page compaction, sampling-pool, and row-list
 # operator regressions. Accelerator qualification selects its backend explicitly.
 native-full-replay backend="cpu": llama-prepare
