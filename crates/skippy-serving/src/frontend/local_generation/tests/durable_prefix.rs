@@ -352,11 +352,13 @@ struct ExtensionCapture {
     attention_sha256: String,
     recurrent_sha256: String,
     predictions: Vec<i32>,
-    /// Attention and recurrent bytes that left the runtime for the longer
-    /// prefix.
-    exported_bytes: u64,
-    /// Segment bytes the store grew by for the longer prefix.
+    /// Whether the longer record chains onto its durable ancestor.
+    chained: bool,
+    /// Segment bytes the longer record contributed: every segment of a
+    /// whole record, the new segments of a chained one.
     written_bytes: u64,
+    /// Pack bytes the store grew by for the longer record.
+    grown_bytes: u64,
 }
 
 fn pack_bytes(root: &Path) -> u64 {
@@ -403,11 +405,10 @@ fn capture_extension(
             thread::sleep(Duration::from_millis(2));
         }
     };
-    let record = |session: &str, tokens: &[i32]| -> Result<()> {
-        let mut runtime = backend.runtime.lock().unwrap();
+    let record = |runtime: &mut RuntimeState, session: &str, tokens: &[i32]| -> Result<()> {
         let stored = identity(&backend, tokens);
         let record = kv
-            .record_resident_prefix_for_idle_capture(&mut runtime, session, &stored, tokens)?
+            .record_resident_prefix_for_idle_capture(runtime, session, &stored, tokens)?
             .expect("native checkpoint captured");
         assert!(record.stored);
         Ok(())
@@ -415,7 +416,7 @@ fn capture_extension(
     {
         let mut runtime = backend.runtime.lock().unwrap();
         runtime.prefill("source", &tokens[..ancestor])?;
-        record("source", &tokens[..ancestor])?;
+        record(&mut runtime, "source", &tokens[..ancestor])?;
     }
     backend
         .iteration_scheduler
@@ -434,7 +435,7 @@ fn capture_extension(
             .export_kv_page("longer", 0, tokens.len() as u64)?
             .payload;
         let recurrent = runtime.export_recurrent_state("longer")?;
-        record("longer", tokens)?;
+        record(&mut runtime, "longer", tokens)?;
         let output = inputs
             .iter()
             .map(|&token| runtime.decode("longer", token))
@@ -449,15 +450,40 @@ fn capture_extension(
                 .map_err(crate::frontend::util::openai_backend_error)
         })?;
     wait_for(tokens)?;
-    let written_bytes = pack_bytes(root) - before;
-
-    let mut runtime = backend.runtime.lock().unwrap();
-    runtime.ensure_session_active("eviction")?;
-    assert_eq!(
-        kv.evict_resident_prefix_for_tokens(&mut runtime, "eviction", u64::MAX)?
-            .evicted_entries,
-        1
+    let grown_bytes = pack_bytes(root) - before;
+    let longer = l3
+        .locate_longest(&identity(&backend, tokens).namespace, tokens, 1)?
+        .filter(|location| location.token_count == tokens.len() as u64)
+        .expect("the longer prefix is durable");
+    let manifest = l3.store().load_manifest(&longer.manifest_key)?;
+    let contributed = manifest.chain.as_ref().map_or_else(
+        || (0..manifest.segments.len()).collect::<Vec<_>>(),
+        |chain| {
+            chain
+                .new_segments
+                .iter()
+                .map(|&index| index as usize)
+                .collect()
+        },
     );
+    let written_bytes = contributed
+        .iter()
+        .map(|&index| manifest.segments[index].bytes)
+        .sum::<u64>();
+
+    {
+        let mut runtime = backend.runtime.lock().unwrap();
+        runtime.ensure_session_active("eviction")?;
+        // The ancestor's record and the longer prefix's are both resident.
+        assert_eq!(
+            kv.evict_resident_prefix_for_tokens(&mut runtime, "eviction", u64::MAX)?
+                .evicted_entries,
+            2
+        );
+        // The fixture has one lane; the restored session takes it.
+        runtime.drop_session_timed("eviction")?;
+    }
+    let mut runtime = backend.runtime.lock().unwrap();
     let restored = kv
         .restore_exact_state(&mut runtime, "restored", &[identity(&backend, tokens)])?
         .expect("fresh runtime must restore from persistent cache");
@@ -489,8 +515,9 @@ fn capture_extension(
         attention_sha256: digest(&attention),
         recurrent_sha256: digest(&recurrent),
         predictions: output,
-        exported_bytes: (attention.len() + recurrent.len()) as u64,
+        chained: manifest.chain.is_some(),
         written_bytes,
+        grown_bytes,
     })
 }
 
@@ -506,19 +533,28 @@ fn delta_capture_restores_the_bytes_of_a_whole_capture() -> Result<()> {
     let delta_root = tempfile::tempdir()?;
     let delta = capture_extension(delta_root.path(), true, ancestor, &tokens)?;
     eprintln!(
-        "prefix of {} tokens beyond a {}-token ancestor: whole capture exported {} bytes and wrote {}; delta capture exported {} bytes and wrote {}",
+        "prefix of {} tokens beyond a {}-token ancestor: whole capture contributed {} segment bytes and grew the store by {} pack bytes, chained = {}; delta capture contributed {} segment bytes and grew the store by {} pack bytes, chained = {}",
         tokens.len(),
         ancestor,
-        whole.exported_bytes,
         whole.written_bytes,
-        delta.exported_bytes,
+        whole.grown_bytes,
+        whole.chained,
         delta.written_bytes,
+        delta.grown_bytes,
+        delta.chained,
     );
     assert!(
-        delta.exported_bytes < whole.exported_bytes,
-        "a delta capture must export less than a whole capture"
+        !whole.chained,
+        "with the delta capture off the record is whole"
     );
-    assert!(delta.written_bytes <= whole.written_bytes);
+    assert!(
+        delta.chained,
+        "with the delta capture on the record chains onto its ancestor"
+    );
+    assert!(
+        delta.written_bytes < whole.written_bytes,
+        "a delta capture must contribute fewer segment bytes than a whole capture"
+    );
     assert_eq!(delta.attention_sha256, whole.attention_sha256);
     assert_eq!(delta.recurrent_sha256, whole.recurrent_sha256);
     assert_eq!(delta.predictions, whole.predictions);
