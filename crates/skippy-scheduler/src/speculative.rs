@@ -471,17 +471,15 @@ impl AdaptiveBlockSession {
     ) {
         self.acceptance
             .observe(observation.drafts, observation.accepted);
-        self.windows += 1;
         let same_load = self.load == observation.load;
-        if !same_load {
-            self.load = observation.load;
-        }
+        self.update_load(observation.load);
         let shared = policy.entry_mut(&self.model, self.load.lanes);
         shared
             .acceptance
             .observe(observation.drafts, observation.accepted);
         shared.windows += 1;
         if same_load {
+            self.windows += 1;
             shared
                 .cost
                 .observe_verify(observation.verify_rows, observation.verify_micros);
@@ -498,8 +496,11 @@ impl AdaptiveBlockSession {
         current_load: SpeculativeLoad,
         micros: f64,
     ) {
-        self.load = current_load;
-        policy.observe_serial(&self.model, current_load.lanes, micros);
+        let same_load = self.load == current_load;
+        self.update_load(current_load);
+        if same_load {
+            policy.observe_serial(&self.model, current_load.lanes, micros);
+        }
     }
 }
 
@@ -689,6 +690,23 @@ mod tests {
     }
 
     #[test]
+    fn serial_completion_on_new_load_resets_progress_and_discards_timing() {
+        let mut policy = SpeculativeBlockPolicy::new();
+        let key = SpeculativeModelKey::new("draft.gguf");
+        let mut session = policy.start_session(key.clone(), SpeculativeLoad::new(nz(1), 1), false);
+        session.windows = 2;
+        session.paused = true;
+        session.serial_since_probe = 3;
+        let next = SpeculativeLoad::new(nz(4), 2);
+        session.record_serial_compute(&mut policy, next, 50.0);
+        assert_eq!(session.load(), next);
+        assert!(!session.is_paused());
+        assert_eq!(session.serial_since_probe(), 0);
+        assert!(policy.cost(&key, next.lanes).is_none());
+        assert!(session.next_drafts(&mut policy, 4) > 0);
+    }
+
+    #[test]
     fn limit_zero_is_a_strict_no_op() {
         let mut policy = SpeculativeBlockPolicy::new();
         let key = SpeculativeModelKey::new("draft.gguf");
@@ -767,6 +785,7 @@ mod tests {
         assert!(shared_cost.verify_micros(5).is_none());
         let shared_acc = policy.acceptance(&key, nz(4)).unwrap();
         assert!(shared_acc.expected_tokens(4) > Acceptance::default().expected_tokens(4));
+        assert!(session.next_drafts(&mut policy, 4) > 0);
     }
 
     #[test]
