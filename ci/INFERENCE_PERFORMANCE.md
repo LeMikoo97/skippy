@@ -235,7 +235,10 @@ plan names it in `SERVERS`, so a campaign keeps the same cells. Its flags reach
 Skippy arms only, never `llama-server`, and may not set what the harness sets
 itself (context, lanes, pool, speculation, telemetry). An arm whose build lacks
 one of them fails before any round, since without it the variant would measure
-the server it varies.
+the server it varies. A switch takes its value attached
+(`"prefix-cache-flush-on-shutdown": "false"` reaches Skippy as
+`--prefix-cache-flush-on-shutdown=false`), since Skippy reads a switch's value
+only in that form.
 
 A plan admitted without `BASELINE` compares servers instead of commits: the
 candidate alone, on two or more servers named in `SERVERS` that differ in their
