@@ -478,14 +478,15 @@ impl AdaptiveBlockSession {
             .acceptance
             .observe(observation.drafts, observation.accepted);
         shared.windows += 1;
+        // Clear cached serial choices so paused cohorts re-evaluate after a probe,
+        // whichever cohort the probe landed in.
+        shared.choices.retain(|_, (_, choice)| *choice != 0);
         if same_load {
             self.windows += 1;
             shared
                 .cost
                 .observe_verify(observation.verify_rows, observation.verify_micros);
             shared.cost.observe_draft(observation.draft_micros);
-            // Clear cached serial choices so paused cohorts re-evaluate after a probe.
-            shared.choices.retain(|_, (_, choice)| *choice != 0);
         }
     }
 
@@ -867,6 +868,43 @@ mod tests {
                 .choices
                 .contains_key(&8)
         );
+    }
+
+    #[test]
+    fn cross_load_probe_clears_the_destination_cohorts_paused_choice() {
+        let mut policy = SpeculativeBlockPolicy::new();
+        let key = SpeculativeModelKey::new("draft.gguf");
+        let origin = SpeculativeLoad::new(nz(1), 1);
+        let destination = SpeculativeLoad::new(nz(2), 1);
+        let mut session = policy.start_session(key.clone(), origin, true);
+        policy
+            .entry_mut(&key, destination.lanes)
+            .choices
+            .insert(8, (0, 0));
+        session.record_verify(
+            &mut policy,
+            VerifyObservation {
+                load: destination,
+                verify_rows: 3,
+                verify_micros: 120.0,
+                draft_micros: 40.0,
+                drafts: 2,
+                accepted: 2,
+            },
+        );
+        assert_eq!(session.load(), destination);
+        assert!(
+            !policy
+                .models
+                .get(&(key.clone(), nz(2)))
+                .unwrap()
+                .choices
+                .contains_key(&8)
+        );
+        // Cross-load timings are still not attributed to the destination cohort.
+        let cost = policy.cost(&key, destination.lanes).unwrap();
+        assert_eq!(cost.draft_micros(), 0.0);
+        assert!(cost.verify_micros(3).is_none());
     }
 
     #[test]
