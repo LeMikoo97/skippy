@@ -88,7 +88,7 @@ fn missing_messages_is_a_required_parameter_but_empty_messages_is_an_empty_array
 #[test]
 fn wire_and_generation_validation_preserve_characterized_requests() {
     let cases: Value =
-        serde_json::from_str(include_str!("fixtures/generation-wire-main.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/generation-wire-main.json")).unwrap();
     let mut validated = 0;
     for case in cases.as_array().unwrap() {
         for backend in case["backend"].as_array().unwrap() {

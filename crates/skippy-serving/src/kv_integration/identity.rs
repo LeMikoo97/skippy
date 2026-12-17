@@ -166,7 +166,7 @@ impl KvStageIntegration {
     /// in whole microbatches; unchanged where that would fall below
     /// `min_shared`.
     fn aligned_shared_checkpoint(&self, checkpoint: u64, min_shared: u64) -> u64 {
-        let aligned = checkpoint - checkpoint % self.shared_checkpoint_align.get();
+        let aligned = checkpoint - checkpoint % self.shared_checkpoint_align;
         if aligned > 0 && aligned >= min_shared {
             aligned
         } else {

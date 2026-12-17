@@ -135,6 +135,39 @@ deny:
 test: skippy-api-test
     @cargo test --workspace --no-default-features
 
+# Run cargo test only for crates with uncommitted or branch changes.
+[positional-arguments]
+test-changed base="HEAD":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    changed="$(mktemp "${TMPDIR:-/tmp}/skippy-test-changed.XXXXXX")"
+    trap 'rm -f "$changed"' EXIT
+    # Accept both a positional revision and base=<revision>.
+    git diff --name-only "${1#base=}" -- crates/ > "$changed"
+    git ls-files --others --exclude-standard -- crates/ >> "$changed"
+    sort -u -o "$changed" "$changed"
+    crates=()
+    while IFS= read -r path; do
+      case "$path" in
+        crates/*/*)
+          pkg="${path#crates/}"
+          pkg="${pkg%%/*}"
+          if [[ -f "crates/$pkg/Cargo.toml" ]]; then
+            crates+=("-p" "$pkg")
+          fi
+          ;;
+      esac
+    done < "$changed"
+    if (( ${#crates[@]} == 0 )); then
+      echo "test-changed: no changed crates under crates/"
+      exit 0
+    fi
+    cargo test "${crates[@]}"
+
+# Re-run only failed/incomplete tests from the latest recorded nextest run.
+test-rerun:
+    @NEXTEST_EXPERIMENTAL_RECORD=1 cargo nextest run -R latest
+
 llama-prepare:
     @scripts/prepare-llama.sh pinned
 
@@ -174,7 +207,7 @@ skippy-api-test:
       -DSKIPPY_API_BUILD_TESTS=ON \
       -DSKIPPY_LINK_COMPILE_COMMANDS=ON
     cmake --build "$build_dir" --parallel
-    ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --stop-on-failure
+    ctest --test-dir "$build_dir" --parallel --output-on-failure --no-tests=error --stop-on-failure
 
 skippy-api-format-check:
     #!/usr/bin/env bash

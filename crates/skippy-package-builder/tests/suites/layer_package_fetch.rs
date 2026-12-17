@@ -1,7 +1,6 @@
 //! Offline HTTP acquisition fixtures. No native inference, paid Hub or model data.
-mod fetch_server;
-#[path = "../src/layer_package_inspection/fixtures.rs"]
-mod fixtures;
+use super::fetch_server;
+use super::fixtures;
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 fn fetch(cache: &Path, endpoint: &str, args: &[&str]) -> std::process::Output {
