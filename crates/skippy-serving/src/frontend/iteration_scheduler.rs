@@ -74,6 +74,9 @@ const MAX_NATIVE_ITERATION_TOKENS: usize = 2048;
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MIN_COMMAND_QUEUE_CAPACITY: usize = 8;
 const MAX_COMMANDS_PER_TURN: usize = 64;
+// Overlapping speculative sessions can refill both queues indefinitely.
+// Give eligible direct, planned and cache work a turn even under that load.
+const MAX_SPECULATIVE_PASSES: usize = 4;
 const DIRECT_ITERATION_COALESCE_WINDOW: Duration = Duration::from_millis(2);
 const CACHE_AGING_COST_PER_TURN: u64 = 4_096;
 const SAFE_MODE_ENV: &str = "SKIPPY_ITERATION_SCHEDULER_SAFE_MODE";
@@ -1235,6 +1238,7 @@ impl SchedulerWorker {
     }
 
     fn run_loop(&mut self) {
+        let mut speculative_passes = 0;
         loop {
             if self.requests.is_empty()
                 && self.direct_iterations.is_empty()
@@ -1276,17 +1280,23 @@ impl SchedulerWorker {
             }
             if self.requests.is_empty()
                 && self.direct_iterations.is_empty()
-                && self.verifications.is_empty()
-                && self.drafts.is_empty()
                 && self.cache_runtime_queue.is_empty()
             {
+                speculative_passes = 0;
                 continue;
             }
-            if !self.drafts.is_empty() || !self.verifications.is_empty() {
+            if ran_speculative && speculative_passes < MAX_SPECULATIVE_PASSES {
+                speculative_passes += 1;
+            }
+            let prefer_speculative = speculative_passes < MAX_SPECULATIVE_PASSES;
+            if prefer_speculative && (!self.drafts.is_empty() || !self.verifications.is_empty()) {
                 continue;
             }
             self.refresh_cache_wave_sessions();
             if self.should_defer_cache_runtime() {
+                if !self.drafts.is_empty() || !self.verifications.is_empty() {
+                    continue;
+                }
                 if !self.wait_for_scheduler_command(
                     "stage.scheduler_cache_defer",
                     DIRECT_ITERATION_COALESCE_WINDOW,
@@ -1308,10 +1318,11 @@ impl SchedulerWorker {
             if !cache_fill_wave_pending && coalesce_direct && !self.coalesce_direct_iterations() {
                 return;
             }
-            if !self.drafts.is_empty() || !self.verifications.is_empty() {
+            if prefer_speculative && (!self.drafts.is_empty() || !self.verifications.is_empty()) {
                 continue;
             }
             self.run_work_turn();
+            speculative_passes = 0;
             if !self.run_prefix_capture_after_work() || !self.wait_iteration_interval() {
                 return;
             }

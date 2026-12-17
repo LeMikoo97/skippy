@@ -180,6 +180,40 @@ fn mutations_respect_draft_session_barriers_and_shutdown_returns_errors() {
 }
 
 #[test]
+fn overlapping_speculative_sessions_give_direct_work_a_bounded_turn() {
+    let mut worker = worker();
+    worker.max_direct_batch_size = 1;
+    let (commands, receiver) = std_mpsc::channel();
+    worker.commands = receiver;
+    let mut replies = Vec::new();
+    for index in 0..MAX_SPECULATIVE_PASSES + 2 {
+        let id = if index % 2 == 0 { "a" } else { "b" };
+        lock_runtime(&worker.runtime).track_session_tokens_for_test(id, 0);
+        let (op, result) = operation_with_kind(id, 4, DraftKind::External);
+        worker.drafts.push_back(op);
+        replies.push(result);
+    }
+    let (report, observed) = std_mpsc::channel();
+    let mut direct = super::super::tests::direct_iteration("direct", 1);
+    direct.before_execute = Some(Box::new(move |_| {
+        let completed = replies.iter().filter(|rx| rx.try_recv().is_ok()).count();
+        report.send(completed).unwrap();
+        commands.send(SchedulerCommand::Shutdown).unwrap();
+        // Stop at the execution boundary of the modelless runtime.
+        Err(InferenceError::backend(
+            "direct iteration reached execution",
+        ))
+    }));
+    worker.direct_iterations.push_back(direct);
+    worker.run_loop();
+    let completed = observed.try_recv().unwrap();
+    assert!(
+        (1..=MAX_SPECULATIVE_PASSES).contains(&completed),
+        "{completed} drafts ran before direct work"
+    );
+}
+
+#[test]
 fn ready_verification_prevents_another_draft_gather_wait() {
     let mut worker = worker();
     let (send, receive) = std_mpsc::channel();
