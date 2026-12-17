@@ -112,6 +112,7 @@ pub struct UncommittedOffPrimaryDraft {
 }
 
 impl UncommittedOffPrimaryDraft {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn new(
         seq_id: i32,
         generation: u64,

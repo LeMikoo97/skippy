@@ -2091,13 +2091,13 @@ impl StageModel {
         width: usize,
     ) -> Result<Vec<i32>> {
         if rows == 0 {
+            if !hidden.is_empty() {
+                bail!("output head hidden buffer length {} != 0", hidden.len());
+            }
             return Ok(Vec::new());
         }
-        let rows_nz = NonZeroUsize::new(rows).expect("checked non-zero");
-        let width_nz = NonZeroUsize::new(width).context("output head width must be non-zero")?;
-        let mut tokens = vec![0_i32; rows];
-        self.dflash_project_output_head_into(hidden, rows_nz, width_nz, &mut tokens)?;
-        Ok(tokens)
+        let _ = self.ensure_output_head_projector()?;
+        self.inner.project_output_head_batch(hidden, rows, width)
     }
 }
 

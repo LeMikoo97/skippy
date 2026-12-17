@@ -141,7 +141,7 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
         .map(|_| placement::inspect_function(&compiled_temp, Some("ingest"), "draft ingest"))
         .transpose()?;
     #[cfg(not(target_os = "macos"))]
-    let ingest_placement: Option<placement::Placement> = None;
+    let ingest_placement: Option<crate::mil_common::PlacementReport> = None;
     let main_placement = bucket_placements
         .first()
         .map(|(_, report)| *report)
