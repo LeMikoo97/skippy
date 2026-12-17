@@ -306,6 +306,37 @@ impl LayaModel {
     }
 }
 
+impl LayaModel {
+    pub(crate) fn read_cancellable(
+        &self,
+        mut sequences: &[LayaSequence],
+        cancellation: crate::decision::DecisionCancellation<'_>,
+    ) -> Result<Vec<LayaReadOutput>, crate::decision::DecisionError> {
+        if !cancellation.is_enabled() || sequences.is_empty() {
+            return self.read(sequences).map_err(Into::into);
+        }
+        let budget = self.info.max_len;
+        let mut outputs = Vec::with_capacity(sequences.len());
+        while let Some(first) = sequences.first() {
+            cancellation.checkpoint()?;
+            let mut tokens = first.tokens.len();
+            let mut count = 1;
+            for sequence in &sequences[1..] {
+                tokens += sequence.tokens.len();
+                if tokens > budget {
+                    break;
+                }
+                count += 1;
+            }
+            let (pass, remaining) = sequences.split_at(count);
+            outputs.extend(self.read(pass)?);
+            sequences = remaining;
+        }
+        cancellation.checkpoint()?;
+        Ok(outputs)
+    }
+}
+
 impl Drop for LayaModel {
     fn drop(&mut self) {
         if !self.raw.is_null() {

@@ -1,6 +1,10 @@
 <!-- Use a clear PR title describing the resulting capability or fix.
-Replace prompts with concrete details. Remove optional sections that do not
-apply. Keep this description aligned with the final diff. -->
+The title must satisfy Conventional Commits v1.0.0, for example
+`fix(serving): clamp prefill chunks to the admitted batch` -- the repository
+squash-merges, so the title becomes the commit subject on main and the
+`Check commit convention` job enforces it. The type decides the release-notes
+section. Replace prompts with concrete details. Remove optional sections that
+do not apply. Keep this description aligned with the final diff. -->
 
 ## Original problem
 

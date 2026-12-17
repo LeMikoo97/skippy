@@ -259,3 +259,157 @@ fn only_a_router_of_float_weights_may_fail_no_column() {
     let roles = pool_roles(&[report(4, vec![quantized])]);
     assert!(roles[0].router && roles[0].pass, "{roles:?}");
 }
+
+#[test]
+fn metal_q4k_and_q4_0_profiles_match_kernels_and_reject_cheating() {
+    use crate::ggml_types::{GGML_Q4_0, GGML_Q4_K};
+    use crate::weights::test_gguf;
+    use crate::wire::{LayerOpening, LeafOpening, MatrixOpening, encode_f32};
+
+    let (k, m) = (256usize, 4usize);
+    let mut q4k_rows = Vec::with_capacity(m * 144);
+    let mut q40_rows = Vec::with_capacity(m * 8 * 18);
+    // Small d (0x0455 ≈ 6.61e-5) so Metal's Q4_0 xb->d / 16.h hits half subnormal
+    // rounding while Q4_K (xb->d / 16.f) stays exact.
+    for row in 0..m {
+        let d_bits = 0x0455u16 + (row as u16) * 7;
+        let dmin_bits = 0x0413u16 + (row as u16) * 5;
+        q4k_rows.extend(d_bits.to_le_bytes());
+        q4k_rows.extend(dmin_bits.to_le_bytes());
+        for i in 0..12u8 {
+            q4k_rows.push(((row as u8 * 17 + i * 11 + 3) & 63) | ((i & 3) << 6));
+        }
+        for i in 0..128u8 {
+            q4k_rows.push(i.wrapping_mul(29).wrapping_add(row as u8 * 13));
+        }
+        for blk in 0..8u16 {
+            q40_rows.extend((d_bits + blk * 3).to_le_bytes());
+            for i in 0..16u8 {
+                q40_rows.push(
+                    i.wrapping_mul(23)
+                        .wrapping_add((row as u8 + blk as u8) * 11),
+                );
+            }
+        }
+    }
+    let (mut buf, data_bytes) = test_gguf::header(
+        &[],
+        &[
+            ("blk.0.attn_q.weight", vec![k as u64, m as u64], GGML_Q4_K),
+            ("blk.0.attn_k.weight", vec![k as u64, m as u64], GGML_Q4_0),
+        ],
+    );
+    assert_eq!(data_bytes as usize, q4k_rows.len() + q40_rows.len());
+    buf.extend(&q4k_rows);
+    buf.extend(&q40_rows);
+    let weights = WeightFile::open(Box::new(test_gguf::Memory(buf))).unwrap();
+
+    let x: Vec<f32> = (0..k)
+        .map(|i| (i as f32 * 0.37).sin() * 1.7 + 0.123_456_79)
+        .collect();
+
+    let make_opening = |weight: &str, y: &[f32]| LayerOpening {
+        layer: 0,
+        leaves: vec![LeafOpening {
+            position: 0,
+            residual_in: String::new(),
+            residual_out: None,
+            residual_in_path: Vec::new(),
+            mixing_path: Vec::new(),
+            residual_out_path: Vec::new(),
+            mixing: Vec::new(),
+            matrices: vec![MatrixOpening {
+                index: 0,
+                weight: weight.into(),
+                router: false,
+                experts: None,
+                input: encode_f32(&x),
+                output: encode_f32(y),
+            }],
+            selections: Vec::new(),
+        }],
+    };
+
+    for (weight, profile, rounding) in [
+        ("blk.0.attn_q.weight", Profile::Raw, WeightRounding::Exact),
+        (
+            "blk.0.attn_q.weight",
+            Profile::MetalTf32Rtz,
+            WeightRounding::MetalF16,
+        ),
+        (
+            "blk.0.attn_q.weight",
+            Profile::MetalF16,
+            WeightRounding::MetalF16,
+        ),
+        (
+            "blk.0.attn_q.weight",
+            Profile::MetalF16Raw,
+            WeightRounding::MetalF16,
+        ),
+        ("blk.0.attn_k.weight", Profile::Raw, WeightRounding::Exact),
+        (
+            "blk.0.attn_k.weight",
+            Profile::MetalMmaRaw,
+            WeightRounding::MetalF32,
+        ),
+        (
+            "blk.0.attn_k.weight",
+            Profile::MetalTf32Rtz,
+            WeightRounding::MetalF16,
+        ),
+        (
+            "blk.0.attn_k.weight",
+            Profile::MetalF16,
+            WeightRounding::MetalF16,
+        ),
+        (
+            "blk.0.attn_k.weight",
+            Profile::MetalF16Raw,
+            WeightRounding::MetalF16,
+        ),
+    ] {
+        let xq = profile.apply(&x);
+        let y: Vec<f32> = (0..m)
+            .map(|r| {
+                let w = weights.row_with(weight, r as u64, rounding).unwrap();
+                w.iter().zip(&xq).map(|(a, b)| a * b).sum::<f64>() as f32
+            })
+            .collect();
+        let report = check_rows(
+            &weights,
+            &make_opening(weight, &y),
+            Routers::Unknown,
+            b"seed",
+            "MTL0",
+        )
+        .unwrap();
+        assert!(report.pass, "{weight} {profile:?}: {:?}", report.matrices);
+        assert!(
+            report.matrices[0].max_error < 1e-6,
+            "{weight} {profile:?}: {}",
+            report.matrices[0].max_error
+        );
+    }
+
+    // Cheating: scale outputs by 1.05 -> fails past COLUMN_CAP on MTL0
+    let xq = Profile::MetalTf32Rtz.apply(&x);
+    let cheated: Vec<f32> = (0..m)
+        .map(|r| {
+            let w = weights
+                .row_with("blk.0.attn_q.weight", r as u64, WeightRounding::MetalF16)
+                .unwrap();
+            (w.iter().zip(&xq).map(|(a, b)| a * b).sum::<f64>() * 1.05) as f32
+        })
+        .collect();
+    let report = check_rows(
+        &weights,
+        &make_opening("blk.0.attn_q.weight", &cheated),
+        Routers::Unknown,
+        b"seed",
+        "MTL0",
+    )
+    .unwrap();
+    assert!(!report.pass, "{:?}", report.matrices);
+    assert_eq!(report.matrices[0].past_cap, 1);
+}

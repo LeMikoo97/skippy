@@ -48,13 +48,26 @@ pub struct L3Status {
 /// namespace (which already binds the numerical stage identity) and the
 /// exact token path.
 pub fn l3_prefix_key(namespace: &str, token_ids: &[i32]) -> String {
+    let mut hasher = l3_prefix_hasher(namespace);
+    hash_l3_tokens(&mut hasher, token_ids);
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
+fn l3_prefix_hasher(namespace: &str) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"l3-prefix-key-v1");
     hasher.update(namespace.as_bytes());
-    for token_id in token_ids {
-        hasher.update(&token_id.to_le_bytes());
+    hasher
+}
+
+fn hash_l3_tokens(hasher: &mut blake3::Hasher, token_ids: &[i32]) {
+    let mut encoded = [0; 4096];
+    for tokens in token_ids.chunks(encoded.len() / size_of::<i32>()) {
+        for (bytes, token) in encoded.as_chunks_mut::<4>().0.iter_mut().zip(tokens) {
+            *bytes = token.to_le_bytes();
+        }
+        hasher.update(&encoded[..size_of_val(tokens)]);
     }
-    format!("blake3:{}", hasher.finalize().to_hex())
 }
 
 /// The namespace's own index key.
@@ -583,12 +596,27 @@ impl L3Tier {
         let namespace_key = l3_namespace_key(namespace);
         let query_len = token_ids.len() as u64;
         let lengths = self.store().recorded_prefix_lengths(&namespace_key)?;
-        for length in lengths
+        let candidates: Vec<_> = lengths
             .into_iter()
             .filter(|length| *length > 0 && *length <= query_len)
             .take(max_probes.max(1))
-        {
-            let prefix_key = l3_prefix_key(namespace, &token_ids[..length as usize]);
+            .collect();
+        // Snapshot each selected prefix from the same token stream. Probe
+        // disk in the original longest-first order.
+        let mut hasher = l3_prefix_hasher(namespace);
+        let mut hashed = 0;
+        let digests: Vec<_> = candidates
+            .iter()
+            .rev()
+            .map(|&length| {
+                let end = length as usize;
+                hash_l3_tokens(&mut hasher, &token_ids[hashed..end]);
+                hashed = end;
+                hasher.finalize()
+            })
+            .collect();
+        for (length, digest) in candidates.into_iter().zip(digests.into_iter().rev()) {
+            let prefix_key = format!("blake3:{}", digest.to_hex());
             let Some(manifest) =
                 self.store()
                     .manifest_for_prefix(&namespace_key, length, &prefix_key)?
@@ -740,6 +768,31 @@ mod tests {
     use crate::l3::{
         CODEC_NATIVE_KV_PAGE, CODEC_NATIVE_KV_PAGE_VERSION, GeometryBlock, GeometryKind,
     };
+
+    #[test]
+    fn streaming_prefix_hashes_match_the_existing_disk_keys() {
+        let namespace = "model/prefix-v1";
+        let tokens: Vec<i32> = (-1400..1700).collect();
+        let mut hashed = 0;
+        let mut stream = l3_prefix_hasher(namespace);
+        for end in [1, 19, 1025, 2505, tokens.len()] {
+            hash_l3_tokens(&mut stream, &tokens[hashed..end]);
+            hashed = end;
+
+            let mut original = blake3::Hasher::new();
+            original.update(b"l3-prefix-key-v1");
+            original.update(namespace.as_bytes());
+            for token in &tokens[..end] {
+                original.update(&token.to_le_bytes());
+            }
+            let digest = original.finalize();
+            assert_eq!(stream.finalize(), digest);
+            assert_eq!(
+                l3_prefix_key(namespace, &tokens[..end]),
+                format!("blake3:{}", digest.to_hex()),
+            );
+        }
+    }
 
     fn temp_root(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir()

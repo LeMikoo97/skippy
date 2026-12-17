@@ -1,0 +1,517 @@
+From 791bd7b4186d41c3ed4e9a2fef6ac447bf0f2888 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Fri, 11 Dec 2026 13:20:29 +1100
+Subject: [PATCH] skippy: export resident full state without lane borrow
+
+---
+ include/skippy/common.h               |   2 +-
+ include/skippy/state.h                |  13 ++
+ src/CMakeLists.txt                    |  18 +++
+ src/llama-context.cpp                 |   2 +-
+ src/llama-io.h                        |   2 +
+ src/llama-kv-cache.cpp                |   9 +-
+ src/skippy/resident_prefix.cpp        |  82 +++++++++++++
+ src/skippy/runtime_support.h          |   5 +
+ src/skippy/state.cpp                  |  40 +++----
+ src/skippy/tests/sampling_history.cpp | 163 +++++++++++++++++++++++++-
+ 10 files changed, 309 insertions(+), 27 deletions(-)
+
+diff --git a/include/skippy/common.h b/include/skippy/common.h
+index 465c7bf45e5bd3b0354977a3b6c735d58d12f927..f3887a80e1b3ba7f1d57610a80fe6870e21b9085 100644
+--- a/include/skippy/common.h
++++ b/include/skippy/common.h
+@@ -46,7 +46,7 @@ extern "C" {
+ 
+ #define SKIPPY_ABI_VERSION_MAJOR 0
+ #define SKIPPY_ABI_VERSION_MINOR 2
+-#define SKIPPY_ABI_VERSION_PATCH 0
++#define SKIPPY_ABI_VERSION_PATCH 1
+ 
+ #if defined(_MSC_VER)
+ #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
+diff --git a/include/skippy/state.h b/include/skippy/state.h
+index d0175710105b61af14ad1fd3d43bd84ae89751b8..4447d35fca6d9e585eca576026ec3231af51047f 100644
+--- a/include/skippy/state.h
++++ b/include/skippy/state.h
+@@ -370,6 +370,19 @@ LLAMA_API enum skippy_status skippy_session_copy_resident_recurrent_range(
+         size_t bytes,
+         struct skippy_error ** out_error);
+ 
++/** @brief Exports full sequence state for a resident prefix without borrowing or modifying an execution lane. */
++LLAMA_API enum skippy_status skippy_session_export_resident_full_state(
++        struct skippy_session * session,
++        int32_t cache_seq_id,
++        const llama_token * token_ids,
++        size_t token_count,
++        int32_t layer_start,
++        int32_t layer_end,
++        void * output,
++        size_t output_capacity,
++        size_t * out_bytes,
++        struct skippy_error ** out_error);
++
+ /** @brief Reports cache-owned recurrent checkpoint and token identity bytes; shared attention cells remain in the native pool. */
+ LLAMA_API enum skippy_status skippy_session_resident_prefix_bytes(
+         struct skippy_session * session,
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 32db33f3cbc985c222c05f0fc65b77d7c0d13071..5c84e72ddc6bf1a7042c6bded7cd0bdefb332bd4 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -665,6 +665,15 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     add_skippy_resident_cell_test(qwen35 skippy-noalloc-qwen35-fixture)
+     add_skippy_resident_cell_test(granitehybrid skippy-noalloc-granite-hybrid-fixture)
+ 
++    add_test(NAME skippy_sampling_history_qwen4exp_resident_full
++        COMMAND skippy-sampling-history "${SKIPPY_MODEL_FIXTURE_DIR}/qwen4exp-moe.gguf" resident-full recurrent)
++    set_tests_properties(skippy_sampling_history_qwen4exp_resident_full PROPERTIES
++        FIXTURES_REQUIRED skippy-noalloc-qwen4exp-fixture)
++    add_test(NAME skippy_sampling_history_qwen4exp_resident_full_cells
++        COMMAND skippy-sampling-history "${SKIPPY_MODEL_FIXTURE_DIR}/qwen4exp-moe.gguf" resident-full recurrent)
++    set_tests_properties(skippy_sampling_history_qwen4exp_resident_full_cells PROPERTIES
++        FIXTURES_REQUIRED skippy-noalloc-qwen4exp-fixture ENVIRONMENT "SKIPPY_RESIDENT_CELLS=1")
++
+     function(add_skippy_sampling_history_state_tests family fixture state)
+         add_test(NAME skippy_sampling_history_${family}_state
+             COMMAND skippy-sampling-history
+@@ -728,6 +737,15 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     set_tests_properties(skippy_generate_qwen35_fixture PROPERTIES
+         FIXTURES_SETUP skippy-noalloc-qwen35-fixture)
+ 
++    add_test(
++        NAME skippy_generate_qwen4exp_fixture
++        COMMAND skippy-model-fixture-generator
++            --arch qwen4exp
++            --seed 1
++            --out "${SKIPPY_MODEL_FIXTURE_DIR}")
++    set_tests_properties(skippy_generate_qwen4exp_fixture PROPERTIES
++        FIXTURES_SETUP skippy-noalloc-qwen4exp-fixture)
++
+     add_test(
+         NAME skippy_renamed_multishard_planning_qwen35
+         COMMAND skippy-renamed-multishard-planning
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c96d5b286121a59f28e20a3621633639db36c18c..5dd4d03845abe9d8ec63477ee5bbf0ab5c38e21b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4393,7 +4393,7 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+     }
+ }
+ 
+-static constexpr uint32_t io_magic = 0xaf143cd8;
++static constexpr uint32_t io_magic = LLAMA_STATE_SEQ_IO_MAGIC;
+ 
+ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
+     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+diff --git a/src/llama-io.h b/src/llama-io.h
+index 72aa587182dc81ec24718fae3e4a0e14506f5e4d..9569b84fde766d5cb393364b024ddcca8d6dafe0 100644
+--- a/src/llama-io.h
++++ b/src/llama-io.h
+@@ -38,6 +38,8 @@ public:
+     void read_string(std::string & str);
+ };
+ 
++inline constexpr uint32_t LLAMA_STATE_SEQ_IO_MAGIC = 0xaf143cd8;
++
+ // Uses the same host serializer as llama_state_seq_get_data_ext. The caller
+ // owns the fixed-size destination and source tensors until writer destruction,
+ // which completes the deferred tensor reads before returning.
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index a2441dafd383ac8f750ab29b9ea12e2f11d7f939..d571c4ad0696e5b578b64ec19e9f4f00159d5a9b 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -4496,8 +4496,13 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
+         for (uint32_t i = range.first; i < range.second; ++i) {
+             std::vector<llama_seq_id> seq_ids;
+ 
+-            for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+-                if (cur == seq_id || seq_id == -1) {
++            // Resident cache sequences in a unified pool occupy IDs beyond n_seq_max up to LLAMA_MAX_SEQ.
++            if (seq_id != -1) {
++                if (cells.seq_has(i, seq_id)) {
++                    seq_ids.push_back(seq_id);
++                }
++            } else {
++                for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+                     if (cells.seq_has(i, cur)) {
+                         seq_ids.push_back(cur);
+                     }
+diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
+index 932dfc0b57adeb37e5e32434d64d3c8f1577e463..e61f15fbfc0fd7d67c0a79ea56c52e277c7930c9 100644
+--- a/src/skippy/resident_prefix.cpp
++++ b/src/skippy/resident_prefix.cpp
+@@ -8,7 +8,9 @@
+ #include "llama-io.h"
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
++#include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-idx.h"
++#include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+ #include "ggml-backend.h"
+ #include "skippy/trace_scope.h"
+@@ -324,6 +326,43 @@ size_t recurrent_size(const skippy_resident_recurrent & recurrent) {
+     return 0;
+ }
+ 
++void write_resident_full_state(llama_io_write_i & io, llama_memory_t memory, int32_t cache_seq_id,
++        const skippy_resident_checkpoint & checkpoint) {
++    const uint32_t magic = LLAMA_STATE_SEQ_IO_MAGIC;
++    const llama_seq_id seq_id = cache_seq_id;
++    io.write(&magic, sizeof(magic));
++    io.write(&seq_id, sizeof(seq_id));
++
++    const auto * buffered = std::get_if<skippy_checkpoint_buffer>(&checkpoint.recurrent);
++    if (!buffered) {
++        memory->state_write(io, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        return;
++    }
++    if (auto * hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
++        hybrid_idx->get_mem_attn()->state_write(io, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        io.write(buffered->data(), buffered->size());
++        if (auto * mem_idx = hybrid_idx->get_mem_idx()) {
++            mem_idx->state_write(io, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        }
++        return;
++    }
++    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
++        hybrid->get_mem_attn()->state_write(io, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        io.write(buffered->data(), buffered->size());
++        return;
++    }
++    if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
++        hybrid_iswa->get_mem_attn()->state_write(io, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        io.write(buffered->data(), buffered->size());
++        return;
++    }
++    if (dynamic_cast<llama_memory_recurrent *>(memory) != nullptr) {
++        io.write(buffered->data(), buffered->size());
++        return;
++    }
++    throw std::runtime_error("unsupported memory type for buffered resident full-state export");
++}
++
+ } // namespace
+ 
+ extern "C" {
+@@ -662,6 +701,49 @@ enum skippy_status skippy_session_copy_resident_recurrent_range(skippy_session *
+     } catch (const std::exception & exception) { return native_error(error, exception); }
+ }
+ 
++enum skippy_status skippy_session_export_resident_full_state(skippy_session * session,
++        int32_t cache_seq_id, const llama_token * token_ids, size_t token_count,
++        int32_t layer_start, int32_t layer_end, void * output, size_t output_capacity,
++        size_t * out_bytes, skippy_error ** out_error) {
++    if (out_bytes != nullptr) { *out_bytes = 0; }
++    const auto range_status = skippy_validate_state_range(session, layer_start, layer_end, out_error);
++    if (range_status != SKIPPY_STATUS_OK) { return range_status; }
++    const auto valid = validate_session(session, cache_seq_id, out_error);
++    if (valid != SKIPPY_STATUS_OK) { return valid; }
++    try {
++        std::lock_guard<std::mutex> lock(session->stage_model->resident_prefix_mutex);
++        const auto status = validate_checkpoint(session, cache_seq_id, token_ids, token_count, out_error);
++        if (status != SKIPPY_STATUS_OK) { return status; }
++        const auto & checkpoint = session->stage_model->resident_prefixes.at(cache_seq_id);
++        if (token_count != checkpoint.tokens.size()) {
++            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                    "resident full-state export requires the exact saved prefix boundary");
++            return SKIPPY_STATUS_INVALID_ARGUMENT;
++        }
++        skippy_synchronize_context_if_pending(session->stage_model);
++        auto * memory = session->ctx->get_memory();
++        recurrent_buffer_writer measure;
++        write_resident_full_state(measure, memory, cache_seq_id, checkpoint);
++        const size_t required = measure.n_bytes();
++        if (out_bytes != nullptr) { *out_bytes = required; }
++        if (required == 0) { return skippy_success(out_error); }
++        if (output == nullptr || output_capacity < required) {
++            skippy_set_error(out_error, SKIPPY_STATUS_BUFFER_TOO_SMALL,
++                    "resident full state output buffer is too small");
++            return SKIPPY_STATUS_BUFFER_TOO_SMALL;
++        }
++        auto writer = llama_io_write_host_create(static_cast<uint8_t *>(output), output_capacity);
++        write_resident_full_state(*writer, memory, cache_seq_id, checkpoint);
++        const size_t written = writer->n_bytes();
++        writer.reset();
++        if (written != required) {
++            if (out_bytes != nullptr) { *out_bytes = written; }
++            throw std::runtime_error("resident full-state export size mismatch");
++        }
++        return skippy_success(out_error);
++    } catch (const std::exception & exception) { return native_error(out_error, exception); }
++}
++
+ } // extern "C"
+ 
+ namespace {
+diff --git a/src/skippy/runtime_support.h b/src/skippy/runtime_support.h
+index bbba808a303ae0d2be2fc680f140db069ce7e58d..1d0a807cdcb4433f6e0c74eb21e6aac23f8ea1f0 100644
+--- a/src/skippy/runtime_support.h
++++ b/src/skippy/runtime_support.h
+@@ -28,6 +28,11 @@ inline bool skippy_runtime_is_terminal_stage(const skippy_runtime_config * confi
+ enum skippy_status skippy_require_usable_session(
+         const skippy_session * session,
+         skippy_error ** out_error);
++enum skippy_status skippy_validate_state_range(
++        skippy_session * session,
++        int32_t layer_start,
++        int32_t layer_end,
++        struct skippy_error ** out_error);
+ int32_t skippy_stage_layer_count(const llama_model * model);
+ int32_t skippy_claim_execution_lane(skippy_model * model);
+ void skippy_release_execution_lane(skippy_model * model, int32_t seq_id);
+diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
+index 1323bd48b1e5ee27332b7e47520ff445f1bb04fd..e072c5642bb18737393568b5401ceb31242a252b 100644
+--- a/src/skippy/state.cpp
++++ b/src/skippy/state.cpp
+@@ -21,26 +21,7 @@
+ #include <utility>
+ #include <vector>
+ 
+-extern "C" {
+-
+-// A hybrid or recurrent stage cannot be rebuilt from the partial
+-// (recurrent + sliding-window) sequence state: the full-attention half of the
+-// same stage is dropped, so a restored prefix decodes differently from an
+-// uninterrupted prefill. Pay the larger payload to keep these checkpoints exact.
+-static llama_state_seq_flags skippy_state_seq_flags(skippy_session * session) {
+-    if (session == nullptr || session->ctx == nullptr) {
+-        return LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+-    }
+-    llama_memory_t memory = session->ctx->get_memory();
+-    if (memory == nullptr) {
+-        return LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+-    }
+-    return skippy_memory_recurrent_adapter(memory) != nullptr
+-            ? LLAMA_STATE_SEQ_FLAGS_NONE
+-            : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+-}
+-
+-static enum skippy_status skippy_validate_state_range(
++enum skippy_status skippy_validate_state_range(
+         skippy_session * session,
+         int32_t layer_start,
+         int32_t layer_end,
+@@ -60,6 +41,25 @@ static enum skippy_status skippy_validate_state_range(
+     return SKIPPY_STATUS_OK;
+ }
+ 
++extern "C" {
++
++// A hybrid or recurrent stage cannot be rebuilt from the partial
++// (recurrent + sliding-window) sequence state: the full-attention half of the
++// same stage is dropped, so a restored prefix decodes differently from an
++// uninterrupted prefill. Pay the larger payload to keep these checkpoints exact.
++static llama_state_seq_flags skippy_state_seq_flags(skippy_session * session) {
++    if (session == nullptr || session->ctx == nullptr) {
++        return LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
++    }
++    llama_memory_t memory = session->ctx->get_memory();
++    if (memory == nullptr) {
++        return LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
++    }
++    return skippy_memory_recurrent_adapter(memory) != nullptr
++            ? LLAMA_STATE_SEQ_FLAGS_NONE
++            : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
++}
++
+ static void skippy_update_session_state_after_import(
+         skippy_session * session,
+         uint32_t imported_position) {
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index 626d72a82b92229c50689523f70eaf1ae57b64bb..60e6ef299e601efdbc958de3068e624b0c0c82e9 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -1055,6 +1055,157 @@ void adapter_contracts(skippy_model * model) {
+     release(session);
+ }
+ 
++void resident_full_state_roundtrip(skippy_model * model) {
++    const auto capabilities = skippy_model_memory_cache_capabilities(model);
++    CHECK(capabilities & SKIPPY_MEMORY_CACHE_RESIDENT);
++    CHECK(capabilities & SKIPPY_MEMORY_CACHE_FULL_STATE);
++    const int32_t layers = model->model->hparams.n_layer();
++    constexpr int32_t cache_id = 8;
++    const std::vector<llama_token> prefix(64, 1);
++    const std::vector<llama_token> other_prefix(16, 3);
++    constexpr llama_token probe_token = 7;
++
++    auto * source = create(model);
++    prefill(source, std::vector<llama_token>(prefix.begin(), prefix.end() - 2));
++    prefill(source, std::vector<llama_token>(prefix.end() - 2, prefix.end()));
++    skippy_error * error = nullptr;
++    ok(skippy_session_save_prefix(source, cache_id, prefix.size(), &error), error);
++    release(source);
++
++    auto * restore_ref = create(model);
++    error = nullptr;
++    ok(skippy_session_restore_prefix(restore_ref, cache_id, prefix.data(), prefix.size(), &error), error);
++    const auto expected_restore_logits = decode_logits(restore_ref, probe_token);
++    release(restore_ref);
++
++    const char * cells = std::getenv("SKIPPY_RESIDENT_CELLS");
++    const bool test_host_overflow = require_recurrent && cells && std::strcmp(cells, "1") == 0;
++    std::vector<float> expected_host_logits;
++    if (test_host_overflow) {
++        auto * other = create(model);
++        prefill(other, other_prefix);
++        error = nullptr;
++        ok(skippy_session_save_prefix(other, cache_id + 1, other_prefix.size(), &error), error);
++        CHECK(std::holds_alternative<skippy_checkpoint_buffer>(model->resident_prefixes.at(cache_id + 1).recurrent));
++        release(other);
++
++        auto * host_ref = create(model);
++        error = nullptr;
++        ok(skippy_session_restore_prefix(host_ref, cache_id + 1, other_prefix.data(), other_prefix.size(), &error), error);
++        expected_host_logits = decode_logits(host_ref, probe_token);
++        release(host_ref);
++    }
++
++    const std::vector<llama_token> live_a{9, 10, 11, 12, 13};
++    const std::vector<llama_token> live_b{15, 16, 17, 18};
++    constexpr llama_token live_probe = 14;
++    auto * live_ref = create(model);
++    prefill(live_ref, live_a);
++    const auto expected_caller_logits = decode_logits(live_ref, live_probe);
++    release(live_ref);
++
++    auto * caller_a = create(model);
++    prefill(caller_a, live_a);
++    auto * caller_b = create(model);
++    prefill(caller_b, live_b);
++
++    const auto export_resident_full = [&](int32_t seq_id, const std::vector<llama_token> & tokens) {
++        auto bad_tokens = tokens;
++        bad_tokens.back() ^= 1;
++        size_t size_out = 1;
++        error = nullptr;
++        CHECK(skippy_session_export_resident_full_state(caller_a, seq_id, bad_tokens.data(), bad_tokens.size(),
++                0, layers, nullptr, 0, &size_out, &error) == SKIPPY_STATUS_INVALID_ARGUMENT);
++        skippy_error_free(error);
++        CHECK(size_out == 0);
++
++        error = nullptr;
++        CHECK(skippy_session_export_resident_full_state(caller_a, seq_id, tokens.data(), tokens.size() - 1,
++                0, layers, nullptr, 0, &size_out, &error) == SKIPPY_STATUS_INVALID_ARGUMENT);
++        skippy_error_free(error);
++
++        error = nullptr;
++        CHECK(skippy_session_export_resident_full_state(caller_a, seq_id, tokens.data(), tokens.size(),
++                0, layers + 1, nullptr, 0, &size_out, &error) == SKIPPY_STATUS_INVALID_ARGUMENT);
++        skippy_error_free(error);
++
++        size_t full_bytes = 0;
++        error = nullptr;
++        CHECK(skippy_session_export_resident_full_state(caller_a, seq_id, tokens.data(), tokens.size(),
++                0, layers, nullptr, 0, &full_bytes, &error) == SKIPPY_STATUS_BUFFER_TOO_SMALL);
++        skippy_error_free(error);
++        CHECK(full_bytes > 0);
++
++        std::vector<uint8_t> small(full_bytes - 1);
++        size_t small_bytes = 0;
++        error = nullptr;
++        CHECK(skippy_session_export_resident_full_state(caller_a, seq_id, tokens.data(), tokens.size(),
++                0, layers, small.data(), small.size(), &small_bytes, &error) == SKIPPY_STATUS_BUFFER_TOO_SMALL);
++        skippy_error_free(error);
++        CHECK(small_bytes == full_bytes);
++
++        std::vector<uint8_t> payload(full_bytes);
++        size_t written = 0;
++        error = nullptr;
++        ok(skippy_session_export_resident_full_state(caller_a, seq_id, tokens.data(), tokens.size(),
++                0, layers, payload.data(), payload.size(), &written, &error), error);
++        CHECK(written == full_bytes);
++        return payload;
++    };
++
++    const auto full_payload = export_resident_full(cache_id, prefix);
++    std::vector<uint8_t> host_payload;
++    if (test_host_overflow) {
++        host_payload = export_resident_full(cache_id + 1, other_prefix);
++    }
++
++    CHECK(caller_a->n_past == static_cast<int32_t>(live_a.size()));
++    CHECK(caller_a->token_history == live_a);
++    CHECK(caller_b->n_past == static_cast<int32_t>(live_b.size()));
++    CHECK(caller_b->token_history == live_b);
++
++    const auto check_logits = [](const std::vector<float> & actual, const std::vector<float> & expected) {
++        CHECK(actual.size() == expected.size());
++        float max_delta = 0.0f;
++        for (size_t i = 0; i < actual.size(); ++i) {
++            CHECK(std::isfinite(actual[i]));
++            max_delta = std::max(max_delta, std::fabs(actual[i] - expected[i]));
++        }
++        CHECK(max_delta <= 1e-6f);
++        CHECK(std::max_element(actual.begin(), actual.end()) - actual.begin()
++                == std::max_element(expected.begin(), expected.end()) - expected.begin());
++    };
++    check_logits(decode_logits(caller_a, live_probe), expected_caller_logits);
++
++    release(caller_a);
++    release(caller_b);
++
++    auto * dropper = create(model);
++    error = nullptr;
++    ok(skippy_session_drop_sequence(dropper, cache_id, &error), error);
++    if (test_host_overflow) {
++        error = nullptr;
++        ok(skippy_session_drop_sequence(dropper, cache_id + 1, &error), error);
++    }
++    release(dropper);
++
++    const auto verify_import = [&](const std::vector<uint8_t> & payload,
++            const std::vector<llama_token> & tokens, const std::vector<float> & expected) {
++        auto * imported = create(model);
++        error = nullptr;
++        ok(skippy_import_full_state(imported, 0, layers, payload.data(), payload.size(), &error), error);
++        CHECK(imported->n_past == static_cast<int32_t>(tokens.size()));
++        error = nullptr;
++        ok(skippy_session_restore_token_history(imported, tokens.data(), tokens.size(), &error), error);
++        check_logits(decode_logits(imported, probe_token), expected);
++        release(imported);
++    };
++    verify_import(full_payload, prefix, expected_restore_logits);
++    if (test_host_overflow) {
++        verify_import(host_payload, other_prefix, expected_host_logits);
++    }
++}
++
+ void dense_resident_configuration(const char * path, skippy_runtime_config config) {
+     config.lane_count = 1;
+     config.kv_unified = SKIPPY_TRISTATE_AUTO;
+@@ -1142,8 +1293,9 @@ int main(int argc, char ** argv) {
+     const bool argmax = std::strcmp(argv[2], "argmax") == 0;
+     const bool raw_reclaim = std::strcmp(argv[2], "raw-reclaim") == 0;
+     const bool resident = std::strcmp(argv[2], "resident") == 0;
+-    CHECK(grammar || state || resident || argmax || raw_reclaim || std::strcmp(argv[2], "penalty") == 0);
+-    const bool automatic = resident && std::strcmp(argv[3], "auto") == 0;
++    const bool resident_full = std::strcmp(argv[2], "resident-full") == 0;
++    CHECK(grammar || state || resident || resident_full || argmax || raw_reclaim || std::strcmp(argv[2], "penalty") == 0);
++    const bool automatic = (resident || resident_full) && std::strcmp(argv[3], "auto") == 0;
+     CHECK(automatic || std::strcmp(argv[3], "dense") == 0 || std::strcmp(argv[3], "recurrent") == 0);
+     CHECK(argc == 4 || resident);
+     require_recurrent = std::strcmp(argv[3], "recurrent") == 0;
+@@ -1161,7 +1313,7 @@ int main(int argc, char ** argv) {
+         config.kv_lazy_clear = SKIPPY_TRISTATE_TRUE;
+         config.kv_release_pages = SKIPPY_TRISTATE_TRUE;
+     }
+-    if (resident) { config.lane_count = 2; config.kv_unified = 1; }
++    if (resident || resident_full) { config.lane_count = 2; config.kv_unified = 1; }
+     skippy_model * model = nullptr;
+     skippy_error * error = nullptr;
+     const auto status = skippy_model_open(argv[1], &config, &model, &error);
+@@ -1183,6 +1335,11 @@ int main(int argc, char ** argv) {
+     }
+     if (resident) {
+         resident_prefix_ownership(model, argc == 6);
++        if (argc == 4) {
++            resident_full_state_roundtrip(model);
++        }
++    } else if (resident_full) {
++        resident_full_state_roundtrip(model);
+     } else if (state) {
+         // A dense stage's page already carries its whole checkpoint, so the
+         // partial side payload is intentionally empty there.
+-- 
+2.54.0 (Apple Git-157)
+

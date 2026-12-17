@@ -457,6 +457,7 @@ mod tests {
             linear_proposal_ingress: Some(config),
             kv: None,
             iteration_scheduler,
+            decision_calibration: None,
         };
         let sampling = SamplingConfig::default();
         let ids = InferenceGenerationIds::new_with_trust(
@@ -505,6 +506,7 @@ mod tests {
             post_prefill_hook_checked: false,
             last_mid_generation_hook_at: None,
             direct_iteration_channel: None,
+            decode_headroom_pending: false,
             dflash: None,
         };
         let mut emitted = Vec::new();

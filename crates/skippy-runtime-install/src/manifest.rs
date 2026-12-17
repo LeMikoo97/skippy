@@ -347,10 +347,10 @@ pub(crate) fn manifest_url(options: &NativeRuntimeManifestOptions) -> Option<Str
                 .filter(|value| !value.trim().is_empty())
         })
         .or_else(|| {
-            // Bundle directories no longer suppress the default catalog: an
-            // adjacent CPU bundle must not hide downloadable GPU runtimes
-            // (#1612). Offline hosts fall back to the bundles when the fetch
-            // fails, see `load_release_manifest_with_sources`.
+            // Bundle directories do not suppress the default catalog: an
+            // adjacent CPU bundle must not hide downloadable GPU runtimes.
+            // Offline hosts fall back to the bundles when the fetch fails,
+            // see `load_release_manifest_with_sources`.
             options
                 .allow_default_manifest_url
                 .then(|| options.catalog.manifest_url(&options.release_version))

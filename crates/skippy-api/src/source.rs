@@ -1,8 +1,8 @@
 //! Source identity and preparation shared by standalone Skippy and Mesh.
 use crate::hash_cache::SidecarDigestCache;
-use crate::package::{SkippyPackageIdentity, SkippyPackageSourceFile, source_file};
+use crate::package::{SkippyPackageIdentity, SkippyPackageSourceFile};
 #[cfg(test)]
-use crate::{hash_cache, package::file_sha256};
+use crate::{hash_cache, package::file_sha256, package::source_file};
 use anyhow::{Context, Result};
 use skippy_ffi::TensorRole;
 use std::{
@@ -17,6 +17,12 @@ pub fn synthetic_direct_gguf_package(
     model_id: &str,
     model_path: &Path,
 ) -> Result<SkippyPackageIdentity> {
+    let _span = tracing::info_span!(
+        "synthetic_direct_gguf_package",
+        model_id,
+        model_path = %model_path.display()
+    )
+    .entered();
     synthetic_gguf_package(model_id, model_path)
 }
 
@@ -209,10 +215,37 @@ fn direct_gguf_source_files_from_paths(
     source_paths: Vec<PathBuf>,
     digest_cache: Option<&SidecarDigestCache>,
 ) -> Result<Vec<SkippyPackageSourceFile>> {
-    source_paths
-        .into_iter()
-        .map(|path| source_file(&path, digest_cache))
-        .collect()
+    let file_count = source_paths.len();
+    let digest_cache_present = digest_cache.is_some();
+    let _span = tracing::info_span!(
+        "direct_gguf_source_files_from_paths",
+        file_count,
+        digest_cache_present
+    )
+    .entered();
+    let started = std::time::Instant::now();
+    let mut files = Vec::with_capacity(file_count);
+    let mut bytes = 0_u64;
+    let mut cache_hits = 0_usize;
+    for path in source_paths {
+        let digest = crate::package::source_file_with_cache_status(&path, digest_cache)?;
+        bytes = bytes.saturating_add(digest.file.bytes);
+        if digest.cache_hit {
+            cache_hits += 1;
+        }
+        files.push(digest.file);
+    }
+    let cache_misses = file_count.saturating_sub(cache_hits);
+    tracing::info!(
+        file_count,
+        bytes,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        digest_cache_present,
+        cache_hits,
+        cache_misses,
+        "hashed direct GGUF source files"
+    );
+    Ok(files)
 }
 
 fn gguf_tensor_count(path: &Path) -> Result<u64> {

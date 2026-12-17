@@ -310,6 +310,9 @@ impl InferenceBackend for GuardedInferenceBackend {
     fn http_exchange_policy(&self) -> Option<Arc<dyn crate::http_exchange::HttpExchangePolicy>> {
         self.backend.http_exchange_policy()
     }
+    fn served_model_id(&self) -> Option<&str> {
+        self.backend.served_model_id()
+    }
     async fn count_chat_tokens(&self, request: GenerationRequest) -> InferenceResult<u32> {
         self.backend.count_chat_tokens(request).await
     }
@@ -318,8 +321,20 @@ impl InferenceBackend for GuardedInferenceBackend {
         self.backend.models().await
     }
 
+    fn context_window_tokens(&self) -> Option<std::num::NonZeroUsize> {
+        self.backend.context_window_tokens()
+    }
+
     async fn system_one(&self, request: SystemOneRequest) -> InferenceResult<SystemOneResponse> {
         self.backend.system_one(request).await
+    }
+
+    async fn system_one_with_context(
+        &self,
+        request: SystemOneRequest,
+        context: InferenceRequestContext,
+    ) -> InferenceResult<SystemOneResponse> {
+        self.backend.system_one_with_context(request, context).await
     }
 
     async fn chat_completion(

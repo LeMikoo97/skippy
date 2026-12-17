@@ -463,10 +463,10 @@ index 177b31451e1085360218fb63d6911500320b920e..7544d0d1b5b390ca1b60069562b0fc60
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
 diff --git a/src/models/models.h b/src/models/models.h
-index 3a250b2b708945aeedd49842f2163b711dde382b..3ade1536ebe1d2a93177c3cbdc86f2504fae50fc 100644
+index 04acdd08c1741d97408299db1b41a3c0f5bed52c..348dda5125bb6f26c34b97ce10d7f59ac684dcb4 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -1731,6 +1731,14 @@ struct llama_model_dflash : public llama_model_base {
+@@ -1835,6 +1835,14 @@ struct llama_model_dflash : public llama_model_base {
      void load_tensors_layers_dsv4();
      void load_tensors_layers_mistral_large4();
  

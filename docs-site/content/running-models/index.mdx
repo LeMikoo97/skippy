@@ -13,8 +13,13 @@ Use a [catalog](https://huggingface.co/datasets/meshllm/catalog) name for the
 shortest supported path, a Hugging Face reference when you need a particular
 repository and quantization, and a local path for models you already manage.
 
-For classification, routing, or scoring, see the
-[supported decision models and examples](/running-models/decision-models/).
+- [LLMs](#choose-a-model-source) use GGUF weights for text generation.
+  See [decision models](/running-models/decision-models/) for classification,
+  routing, and scoring.
+- [Native Whisper](/embedding/#embed-native-whisper) provides speech recognition
+  in a Rust host.
+- [ONNX models](/running-models/onnx/) provide transcription, embeddings,
+  document OCR, and image inference.
 
 ## Choose a model source
 
@@ -24,23 +29,42 @@ skippy serve --model unsloth/Qwen3-8B-GGUF:Q4_K_M
 skippy serve --model /models/qwen3-8b-q4_k_m.gguf
 ```
 
-Remote GGUF files resolve to an immutable revision and are cached before
+Remote models resolve to an immutable revision and are cached before
 loading. Serving the same exact reference reuses the Hugging Face cache.
 
 To serve several local models on one listener, put them in a single
 [serving settings file](/configuration/#serve-multiple-local-models) and run
 `skippy serve --settings serving.toml`.
 
+## Serve a Whisper speech model
+
+A whisper.cpp model file (`ggml-*.bin`) is detected by its header and served
+as speech recognition instead of text generation. Point `--model` at a
+Hugging Face reference to the file, or `--model-path` at a local copy.
+
+```console
+skippy serve --model ggerganov/whisper.cpp:ggml-large-v3-turbo-q5_0.bin
+curl -sS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=ggml-large-v3-turbo-q5_0.bin -F file=@recording.wav
+```
+
+The model serves `/v1/audio/transcriptions`, `/v1/audio/translations`, and
+live transcription over `/v1/realtime`, and refuses chat. Select the device
+with `--speech-device` and bound concurrent transcriptions with
+`--speech-lanes`; the same keys work in a settings TOML under `[media]`.
+[CLI reference](/cli/#serve) · [Serving settings](/configuration/)
+
 ## Migrate a SafeTensors checkpoint
 
-Skippy serves GGUF models only. If you have a SafeTensors checkpoint, choose
-a published GGUF for the same model or convert a supported checkpoint offline
-with `skippy-quantize`. For multipart GGUFs, pass the first shard.
+Skippy serves GGUF text models, whisper.cpp speech models, and ONNX bundles.
+If you have a SafeTensors checkpoint, choose a published GGUF, whisper.cpp
+file, or ONNX bundle for the same model, or convert a supported checkpoint
+offline with `skippy-quantize`. For multipart GGUFs, pass the first shard.
 [Convert a SafeTensors checkpoint](/running-models/quantization/#start-from-safetensors)
 
 ## Choose how models are loaded
 
-List Hugging Face references, catalog names, or local GGUF paths in one
+List Hugging Face references, catalog names, or local model paths in one
 settings file to load several models at startup. Clients select a model by ID
 on the same API address. Use a managed server when you need to load, drain,
 or unload models while the listener is running.
@@ -162,7 +186,7 @@ the load instead of silently substituting another model.
 | Task | Command |
 | --- | --- |
 | Show recommended models | `skippy models recommended` |
-| Search Hugging Face | `skippy models search QUERY` |
+| Search Hugging Face | `skippy models search QUERY` for GGUF or `skippy models search QUERY --onnx` for ONNX |
 | Resolve an exact artifact | `skippy models show REFERENCE` |
 | Download before serving | `skippy models download REFERENCE` |
 | List cached models | `skippy models installed` |

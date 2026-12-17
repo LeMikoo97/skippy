@@ -1,4 +1,7 @@
-use std::ffi::{CString, c_char};
+use std::{
+    ffi::{CStr, CString, c_char},
+    ptr::NonNull,
+};
 
 #[cfg(feature = "dynamic-runtime")]
 use crate::dynamic;
@@ -9,7 +12,8 @@ use crate::{Error, Model, Opaque, RuntimeConfig, SkippyRuntimeEventReporterV1, S
 #[cfg(not(feature = "dynamic-runtime"))]
 use crate::{
     LlamaPerfContextData, LlamaPerfContextFn, SkippyDecodeStepSampledMtpFn,
-    SkippyModelAttachMtpDraftModelFn,
+    SkippyModelAttachMtpDraftModelFn, SkippySessionExportResidentFullStateFn,
+    SkippySetGpuCommandTimingCallbackFn, SkippySetNativeSpanCallbackFn, SkippySetTraceTagFn,
 };
 
 #[cfg(not(feature = "dynamic-runtime"))]
@@ -52,6 +56,123 @@ pub enum NativeRuntimeLoadError {
     AlreadyLoaded,
 }
 
+/// Signature of llama.cpp's `llama_model_n_embd`.
+pub type LlamaModelNEmbdFn = unsafe extern "C" fn(model: *const Opaque) -> i32;
+
+/// `llama_model_n_embd` for the runtime in use, or `None` when an older
+/// compatible runtime does not export it.
+pub fn llama_model_n_embd_fn() -> Option<LlamaModelNEmbdFn> {
+    #[cfg(feature = "dynamic-runtime")]
+    {
+        dynamic::llama_model_n_embd_fn()
+    }
+    #[cfg(not(feature = "dynamic-runtime"))]
+    {
+        Some(static_bindings::llama_model_n_embd)
+    }
+}
+
+/// A llama.cpp LoRA adapter loaded for one model. The adapter must be applied
+/// only to contexts created from that model and must outlive every context
+/// using it.
+pub struct LlamaLoraAdapter {
+    raw: NonNull<Opaque>,
+    free: unsafe extern "C" fn(*mut Opaque),
+    set: unsafe extern "C" fn(*mut Opaque, *mut *mut Opaque, usize, *mut f32) -> i32,
+}
+
+impl LlamaLoraAdapter {
+    /// Loads a GGUF LoRA adapter for `model`.
+    ///
+    /// # Safety
+    ///
+    /// `model` must be a live llama.cpp model from the currently loaded runtime.
+    pub unsafe fn load(model: *const Opaque, path: &CStr) -> Result<Self, String> {
+        if model.is_null() {
+            return Err("cannot load a LoRA adapter for a null model".into());
+        }
+        #[cfg(feature = "dynamic-runtime")]
+        let (init, free, set) = dynamic::llama_lora_adapter_api_optional().ok_or_else(|| {
+            "loaded llama.cpp runtime does not export the LoRA adapter API".to_string()
+        })?;
+        #[cfg(not(feature = "dynamic-runtime"))]
+        let (init, free, set) = (
+            static_bindings::llama_adapter_lora_init,
+            static_bindings::llama_adapter_lora_free,
+            static_bindings::llama_set_adapters_lora,
+        );
+
+        // SAFETY: the caller guarantees the model belongs to this runtime;
+        // `path` is NUL-terminated and remains valid for the duration of init.
+        let raw = NonNull::new(unsafe { init(model, path.as_ptr()) }).ok_or_else(|| {
+            format!(
+                "llama.cpp could not load LoRA adapter {}",
+                path.to_string_lossy()
+            )
+        })?;
+        Ok(Self { raw, free, set })
+    }
+
+    /// Applies this adapter to one llama.cpp context at the requested scale.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when llama.cpp rejects the adapter for this context.
+    ///
+    /// # Safety
+    ///
+    /// `context` must be a live llama.cpp context created from the model used
+    /// to load this adapter, and must not be concurrently mutated.
+    pub unsafe fn apply(&self, context: *mut Opaque, scale: f32) -> Result<(), String> {
+        if context.is_null() {
+            return Err("cannot apply a LoRA adapter to a null context".into());
+        }
+        if !scale.is_finite() {
+            return Err("LoRA adapter scale must be finite".into());
+        }
+        let mut adapter = self.raw.as_ptr();
+        let mut scale = scale;
+        // SAFETY: the caller guarantees context/model identity and exclusive
+        // context access; the adapter remains owned by `self`.
+        let status = unsafe { (self.set)(context, &mut adapter, 1, &mut scale) };
+        if status != 0 {
+            return Err(format!(
+                "llama.cpp rejected the LoRA adapter (status {status})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Removes every LoRA adapter from one llama.cpp context.
+    ///
+    /// # Safety
+    ///
+    /// `context` must be a live llama.cpp context created from the model used
+    /// to load this adapter, and must not be concurrently mutated.
+    pub unsafe fn clear(&self, context: *mut Opaque) -> Result<(), String> {
+        if context.is_null() {
+            return Err("cannot clear LoRA adapters from a null context".into());
+        }
+        // SAFETY: an empty list is how llama.cpp clears a context's adapters;
+        // it reads no adapter or scale entry when `n_adapters` is zero.
+        let status = unsafe { (self.set)(context, std::ptr::null_mut(), 0, std::ptr::null_mut()) };
+        if status != 0 {
+            return Err(format!(
+                "llama.cpp did not clear the LoRA adapter (status {status})"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LlamaLoraAdapter {
+    fn drop(&mut self) {
+        // SAFETY: `raw` is the unique adapter handle returned by init and is
+        // freed once, before its owning model is released by StageModelInner.
+        unsafe { (self.free)(self.raw.as_ptr()) };
+    }
+}
+
 impl std::fmt::Display for NativeRuntimeLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -81,6 +202,62 @@ pub fn try_abi_features() -> Option<u64> {
 #[cfg(feature = "dynamic-runtime")]
 pub fn abi_features() -> u64 {
     skippy_abi_features()
+}
+
+/// A Clef read with an optional cooperative native abort callback.
+pub type ClefReadCancellableFn = unsafe extern "C" fn(
+    model: *mut crate::ClefModel,
+    request_json: *const c_char,
+    request_len: usize,
+    out_scores: *mut f32,
+    capacity: usize,
+    out_score_count: *mut usize,
+    abort_callback: crate::bindings::skippy::skippy_clef_abort_callback,
+    abort_user_data: *mut std::ffi::c_void,
+    out_error: *mut *mut Error,
+) -> Status;
+
+/// Returns the cancellable Clef entry point when present in the runtime.
+pub fn skippy_clef_read_cancellable_fn() -> Option<ClefReadCancellableFn> {
+    #[cfg(feature = "dynamic-runtime")]
+    {
+        dynamic::skippy_clef_read_cancellable_fn()
+    }
+    #[cfg(not(feature = "dynamic-runtime"))]
+    {
+        Some(static_bindings::skippy_clef_read_cancellable)
+    }
+}
+
+/// A DiffusionGemma read with an optional cooperative native abort callback.
+pub type SystemOneReadCancellableFn = unsafe extern "C" fn(
+    model: *mut Model,
+    prompt_tokens: *const i32,
+    prompt_token_count: usize,
+    canvas_tokens: *const i32,
+    canvas_token_count: usize,
+    label_token_ids: *const i32,
+    label_token_count: usize,
+    slots: *const crate::SystemOneSlot,
+    slot_count: usize,
+    out_probabilities: *mut f32,
+    output_capacity: usize,
+    out_output_count: *mut usize,
+    abort_callback: crate::bindings::skippy::skippy_system_one_abort_callback,
+    abort_user_data: *mut std::ffi::c_void,
+    out_error: *mut *mut Error,
+) -> Status;
+
+/// Returns the cancellable DiffusionGemma entry point when present.
+pub fn skippy_system_one_read_cancellable_fn() -> Option<SystemOneReadCancellableFn> {
+    #[cfg(feature = "dynamic-runtime")]
+    {
+        dynamic::skippy_system_one_read_cancellable_fn()
+    }
+    #[cfg(not(feature = "dynamic-runtime"))]
+    {
+        Some(static_bindings::skippy_system_one_read_cancellable)
+    }
 }
 
 /// Reports whether the loaded model uses recurrent state when the native
@@ -219,6 +396,12 @@ pub fn skippy_decode_step_sampled_mtp_fn() -> Option<SkippyDecodeStepSampledMtpF
     Some(static_bindings::skippy_decode_step_sampled_mtp)
 }
 
+#[cfg(not(feature = "dynamic-runtime"))]
+pub fn skippy_session_export_resident_full_state_fn()
+-> Option<SkippySessionExportResidentFullStateFn> {
+    Some(static_bindings::skippy_session_export_resident_full_state)
+}
+
 pub(crate) type SkippyModelOpenWithEventsFn = unsafe extern "C" fn(
     path: *const c_char,
     config: *const RuntimeConfig,
@@ -247,6 +430,35 @@ pub fn skippy_model_open_with_events_fn() -> Option<SkippyModelOpenWithEventsFn>
 pub fn skippy_model_open_from_parts_with_events_fn() -> Option<SkippyModelOpenFromPartsWithEventsFn>
 {
     Some(static_bindings::skippy_model_open_from_parts_with_events)
+}
+
+pub(crate) type SkippySetRuntimeEventReporterFn =
+    unsafe extern "C" fn(reporter: *const SkippyRuntimeEventReporterV1) -> Status;
+pub(crate) type SkippyClearRuntimeEventReporterFn = unsafe extern "C" fn();
+
+#[cfg(not(feature = "dynamic-runtime"))]
+pub fn skippy_set_runtime_event_reporter_fn() -> Option<SkippySetRuntimeEventReporterFn> {
+    Some(static_bindings::skippy_set_runtime_event_reporter)
+}
+
+#[cfg(not(feature = "dynamic-runtime"))]
+pub fn skippy_clear_runtime_event_reporter_fn() -> Option<SkippyClearRuntimeEventReporterFn> {
+    Some(static_bindings::skippy_clear_runtime_event_reporter)
+}
+
+#[cfg(not(feature = "dynamic-runtime"))]
+pub fn skippy_set_native_span_callback_fn() -> Option<SkippySetNativeSpanCallbackFn> {
+    Some(static_bindings::skippy_set_native_span_callback)
+}
+
+#[cfg(not(feature = "dynamic-runtime"))]
+pub fn skippy_set_gpu_command_timing_callback_fn() -> Option<SkippySetGpuCommandTimingCallbackFn> {
+    Some(static_bindings::skippy_set_gpu_command_timing_callback)
+}
+
+#[cfg(not(feature = "dynamic-runtime"))]
+pub fn skippy_set_trace_tag_fn() -> Option<SkippySetTraceTagFn> {
+    Some(static_bindings::skippy_set_trace_tag)
 }
 
 /// Graph reuse counters for a statically linked native runtime.

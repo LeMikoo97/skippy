@@ -156,7 +156,7 @@ ABI 0.1.78 -> 0.1.91.
  create mode 100644 tests/test-skippy-receipt-draw.cpp
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 9a58c5af8..28ff6993c 100644
+index 18485449f..358097863 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -28,6 +28,7 @@
@@ -167,7 +167,7 @@ index 9a58c5af8..28ff6993c 100644
  #include "ggml-cuda/fattn.cuh"
  #include "ggml-cuda/fp8.cuh"
  #include "ggml-cuda/fusion.cuh"
-@@ -5209,6 +5210,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -5303,6 +5304,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_cuda_diffusion_sample") == 0) {
          return (void *)ggml_cuda_diffusion_sample;
      }
@@ -1457,7 +1457,7 @@ index 74622f4ea..87eaa0d7e 100644
  
  # The Clef decision read renders the model's `systemone` chat template with
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 8f6cb7345..e8987b7f9 100644
+index ff6538748..c5b2a4aa7 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -17,6 +17,7 @@
@@ -1468,7 +1468,7 @@ index 8f6cb7345..e8987b7f9 100644
  #include "skippy/trace_scope.h"
  
  #include <algorithm>
-@@ -1505,6 +1506,21 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
+@@ -1507,6 +1508,21 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
      cparams.n_threads_batch = n_threads_batch;
  }
  
@@ -1490,7 +1490,7 @@ index 8f6cb7345..e8987b7f9 100644
  void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data) {
      LLAMA_LOG_DEBUG("%s: call\n", __func__);
  
-@@ -2014,6 +2030,26 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2016,6 +2032,26 @@ llm_graph_result * llama_context::process_ubatch(
              return nullptr;
          }
  
@@ -1517,7 +1517,7 @@ index 8f6cb7345..e8987b7f9 100644
          skippy_trace::scope alloc_trace("llama.graph_alloc");
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-@@ -2036,6 +2072,10 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2038,6 +2074,10 @@ llm_graph_result * llama_context::process_ubatch(
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -1528,7 +1528,7 @@ index 8f6cb7345..e8987b7f9 100644
      // submits the graph; the device may still be running it on return
      skippy_trace::scope compute_trace("llama.graph_compute", "nodes", ggml_graph_n_nodes(res->get_gf()));
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-@@ -2046,6 +2086,10 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2048,6 +2088,10 @@ llm_graph_result * llama_context::process_ubatch(
          return nullptr;
      }
  
@@ -1539,7 +1539,7 @@ index 8f6cb7345..e8987b7f9 100644
      ret = GGML_STATUS_SUCCESS;
  
      return res;
-@@ -2455,6 +2499,10 @@ int llama_context::decode(
+@@ -2457,6 +2501,10 @@ int llama_context::decode(
      // handle any pending shifts/copies
      memory_update(false, graph_build_inputs);
  
@@ -1550,7 +1550,7 @@ index 8f6cb7345..e8987b7f9 100644
      llama_memory_context_ptr mctx;
  
      // finds cells for the batch and splits it into ubatches
-@@ -3372,6 +3420,10 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_t
+@@ -3374,6 +3422,10 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_t
      res->reset();
  
      auto * gf = model.build_graph(gparams);
@@ -1593,10 +1593,10 @@ index e09428d41..4b9e2b2a3 100644
  
      // pointers and buffer types used for the compute buffer of each backend
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 562424754..709dd28ee 100644
+index c32fcdde2..8d502e907 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1738,6 +1738,7 @@ void llm_graph_result::reset() {
+@@ -1782,6 +1782,7 @@ void llm_graph_result::reset() {
      fused_nodes.clear();
      hdmd_inputs.clear();
      block_boundaries.clear();
@@ -1604,7 +1604,7 @@ index 562424754..709dd28ee 100644
      state_effects.clear();
      input_choices.clear();
      build_inputs = {};
-@@ -1908,6 +1909,26 @@ void llm_graph_result::add_skippy_input_choice(
+@@ -1952,6 +1953,26 @@ void llm_graph_result::add_skippy_input_choice(
      input_choices.push_back({alternatives, selected});
  }
  
@@ -1632,7 +1632,7 @@ index 562424754..709dd28ee 100644
          ggml_cgraph * graph,
          std::vector<skippy_activation_port> imports,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 8f2faf06c..42132a74d 100644
+index 6e12da792..22d718095 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -18,6 +18,7 @@
@@ -1643,7 +1643,7 @@ index 8f2faf06c..42132a74d 100644
  
  struct ggml_cgraph;
  struct ggml_context;
-@@ -1150,6 +1151,15 @@ public:
+@@ -1177,6 +1178,15 @@ public:
              std::vector<skippy_activation_port> imports,
              std::vector<skippy_activation_port> exports,
              std::vector<skippy_state_effect> effects);
@@ -1659,7 +1659,7 @@ index 8f2faf06c..42132a74d 100644
  
      ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
  
-@@ -1223,6 +1233,8 @@ public:
+@@ -1250,6 +1260,8 @@ public:
      std::vector<llm_graph_input_ptr> inputs;
      std::vector<llm_graph_fused_node> fused_nodes;
      std::vector<skippy_block_boundary> block_boundaries;
@@ -1669,7 +1669,7 @@ index 8f2faf06c..42132a74d 100644
      std::vector<skippy_input_choice> input_choices;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index a994c48e7..b2ccf6efd 100644
+index bc8fdc058..6db5e5b0e 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -551,6 +551,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
@@ -2080,8 +2080,8 @@ index a994c48e7..b2ccf6efd 100644
      if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
          return;
      }
-@@ -4967,6 +5186,24 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
-     return n_kv_rows;
+@@ -4971,6 +5190,24 @@ uint32_t llama_kv_cache_context::get_n_kv_rows(const llama_ubatch & view) const
+     return kv->get_n_kv_rows(view);
  }
  
 +bool llama_kv_cache_context::get_receipt_cells(std::vector<uint32_t> & cells, std::vector<uint32_t> & rows) const {
@@ -2106,7 +2106,7 @@ index a994c48e7..b2ccf6efd 100644
      // Full-cache and update contexts do not carry a concrete ubatch/slot pair.
      if (ubatches.empty() || sinfos.empty() || i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 0519c8afd..b2a006051 100644
+index b719f22c1..e4c3930b3 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -5,7 +5,10 @@
@@ -2199,7 +2199,7 @@ index 0519c8afd..b2a006051 100644
 +
      uint32_t get_n_kv_pos_contiguous() const;
  
-     ggml_type type_k() const;
+     // the rows of a group view of the current ubatch, see llama_ubatch::group_view()
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
 index d30090efd..6f3463d58 100644
 --- a/src/llama-kv-cells.h
@@ -2261,7 +2261,7 @@ index caa9fcd6d..1029871f6 100644
              llama_free(model->ctx);
          }
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 2cf87e158..d2ea1439e 100644
+index 0e3b77c2b..22797b9e3 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -22,6 +22,7 @@
@@ -2272,7 +2272,7 @@ index 2cf87e158..d2ea1439e 100644
  #include "skippy/state_memory.h"
  #include "skippy/trace_scope.h"
  #include "../vendor/nlohmann/json.hpp"
-@@ -788,6 +789,9 @@ enum skippy_status skippy_finish_model_open(
+@@ -803,6 +804,9 @@ enum skippy_status skippy_finish_model_open(
      context_trace.set_detail("target");
      stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs);
      context_trace.end();
@@ -6519,7 +6519,7 @@ new file mode 100644
 index 000000000..c6e584621
 --- /dev/null
 +++ b/src/skippy/receipts_readback.cpp
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1044 @@
 +// Reading a computed ubatch's receipt tensors back to the host, and reporting
 +// them.
 +//
@@ -6660,7 +6660,11 @@ index 000000000..c6e584621
 +            }
 +            std::string job_error;
 +            try {
-+                ggml_backend_event_synchronize(staged[next.s]);
++                // wait on the copier's own stream: synchronizing the event from
++                // this thread would, on Vulkan, reset the command buffer that
++                // recorded it while the decoding thread records on its pool
++                ggml_backend_event_wait(copier, staged[next.s]);
++                ggml_backend_synchronize(copier);
 +                for (const auto & [start, end] : next.ranges) {
 +                    for (size_t at = start; at < end; at += PIECE) {
 +                        const size_t n = std::min(PIECE, end - at);
@@ -7197,6 +7201,10 @@ index 000000000..c6e584621
 +        transfer = std::move(fresh);
 +    }
 +    const int s = transfer->next_staging;
++    // the copy thread only waits on this event; the ubatch that recorded it
++    // has been reported, so synchronizing it here, on the decoding thread,
++    // does not block and lets the backend reuse what recorded it
++    ggml_backend_event_synchronize(transfer->staged[s]);
 +    ggml_backend_buffer_t & staging = transfer->staging[s];
 +    if (staging == nullptr || ggml_backend_buffer_get_size(staging) < size) {
 +        if (staging != nullptr) {
@@ -7943,10 +7951,10 @@ index 000000000..1f4adbb1c
 +}
 diff --git a/src/skippy/receipts_token_axis.cpp b/src/skippy/receipts_token_axis.cpp
 new file mode 100644
-index 000000000..37519bddd
+index 000000000..e0af3744e
 --- /dev/null
 +++ b/src/skippy/receipts_token_axis.cpp
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,431 @@
 +// Token-axis rules of the layer classifier; see receipts_token_axis.h.
 +
 +#include "receipts_token_axis.h"
@@ -8259,8 +8267,10 @@ index 000000000..37519bddd
 +// - CPY: src[1] is the destination, written and not read
 +//   (receipts_layers.cpp, receipts_mixing_state.cpp).
 +// Upstream removed ADD1 and both DIAG_MASK ops, and added SLEEP and SIGMOID_BACK.
-+// The new scheduling/training ops remain refused below.
-+static_assert(GGML_OP_COUNT == 101, "ggml ops changed: review the receipt op table (see the comment above)");
++// The new scheduling/training ops remain refused below. Skippy's core patch
++// 0073 adds GATED_DELTA_NET_AT, which mixes tokens like GATED_DELTA_NET, and
++// 0081 adds SSM_CONV_UPDATE, which mixes tokens like SSM_CONV.
++static_assert(GGML_OP_COUNT == 103, "ggml ops changed: review the receipt op table (see the comment above)");
 +
 +axis_rule token_axis_rules::clean_rule(const ggml_tensor * node) const {
 +    const ggml_tensor * x = node->src[0];
@@ -8378,10 +8388,10 @@ index 000000000..37519bddd
 +}  // namespace skippy_receipt_token_axis
 diff --git a/src/skippy/receipts_token_axis.h b/src/skippy/receipts_token_axis.h
 new file mode 100644
-index 000000000..812d2d1c8
+index 000000000..59930711f
 --- /dev/null
 +++ b/src/skippy/receipts_token_axis.h
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,118 @@
 +#pragma once
 +
 +// How each ggml op treats the token axis of its per-token and constant
@@ -8413,11 +8423,13 @@ index 000000000..812d2d1c8
 +    switch (op) {
 +        case GGML_OP_FLASH_ATTN_EXT:
 +        case GGML_OP_SSM_CONV:
++        case GGML_OP_SSM_CONV_UPDATE:
 +        case GGML_OP_SSM_SCAN:
 +        case GGML_OP_RWKV_WKV6:
 +        case GGML_OP_RWKV_WKV7:
 +        case GGML_OP_GATED_LINEAR_ATTN:
 +        case GGML_OP_GATED_DELTA_NET:
++        case GGML_OP_GATED_DELTA_NET_AT:
 +        case GGML_OP_LIGHTNING_INDEXER:
 +            return true;
 +        default:
@@ -8585,10 +8597,10 @@ index 000000000..04d9a0d8c
 +
 +}  // namespace skippy_receipt_values
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index e610e8205..a7cb1b389 100644
+index c6af63060..a0ac1630e 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
-@@ -9,6 +9,7 @@
+@@ -10,6 +10,7 @@
  #include <atomic>
  #include <cstddef>
  #include <cstdint>
@@ -8596,7 +8608,7 @@ index e610e8205..a7cb1b389 100644
  #include <mutex>
  #include <map>
  #include <string>
-@@ -111,6 +112,12 @@ struct skippy_model {
+@@ -145,6 +146,12 @@ struct skippy_model {
      std::string execution_contract;
      std::vector<const char *> resident_tensor_name_ptrs;
      skippy_glm_dsa_op_timing glm_dsa_timing = {};
@@ -8644,10 +8656,10 @@ index 481528345..9791cd17d 100644
      ggml_cgraph * graph = ggml_new_graph_custom(
              result.get_ctx(), result.get_max_nodes(), false);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 64e6f1cca..e878a157b 100644
+index f07c0fc21..e65d53e4d 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -198,6 +198,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -199,6 +199,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-skippy-kv-release-compact.cpp)
      llama_build_and_test(test-skippy-task-pool.cpp)
      target_include_directories(test-skippy-task-pool PRIVATE ${PROJECT_SOURCE_DIR}/src)

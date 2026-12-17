@@ -130,6 +130,70 @@ The existing `Cohere2` support row covers a Command-R7B-style text GGUF. It is
 not proof that Command A+ / `cohere2_vision` / `cohere2_moe` can be split by
 the current runtime.
 
+## Strands Decider v2 Starter Record
+
+Current request: run Strands Decider v2 — the five Gemma 4-based decision
+models (`StrandsAgents/strands-decider-{E2B,E4B,12B,26B-A4B,31B}-gemma4-v2-2611`,
+Apache-2.0, released 2026-11-23) — on Skippy's System One surface
+(`POST /v1/systemone`, `POST /v1/decisions`).
+
+- Source shape (inspected on the E4B checkpoint, 2026-12-05): safetensors-only.
+  `model.safetensors` (Gemma 4 backbone, `Gemma4ForConditionalGeneration`) plus
+  a separate `readout.safetensors` (the trained 255-row decision head),
+  `decision_config.json`, `golden_vectors.jsonl` (the shipped parity oracle),
+  and tokenizer sidecars. **No official GGUF exists**; the community GGUFs on
+  the Hub cover the v1 2B Qwen3.5 checkpoints, not v2.
+- Decision contract (`decision_config.json`): `attention_mode: prefix_bidir`,
+  `pooling: last`, `final_logit_softcapping: 30.0`, calibration
+  `temperature: 1.4052`, 255 choice codes (A…EZ) with explicit vocabulary token
+  ids, `max_length_validated: 32768`, and image inputs. Inference is one
+  prefill-only forward pass; the model never generates.
+- Wire surface: the Strands Decider server follows the same Jev-shaped
+  request/response contract Skippy already serves. The omitted-`model` form
+  their published examples use is now accepted and resolved to the served
+  model, pinned by wire smoke tests (`skippy-inference-api` router, model
+  dispatch, and serving decision-lane tests).
+
+Known gaps, in dependency order:
+
+1. **No GGUF.** The staged runtime cannot certify a safetensors source. An
+   exporter must carry the trained 255-row readout head — its rows differ from
+   the base LM head rows, so the decider cannot ride the standard-vocabulary
+   causal readout lane — plus the decision metadata (codes, token ids,
+   temperature, softcap, attention mode, pooling).
+2. **No native decision graph.** `prefix_bidir` attention over the Gemma 4
+   graph with a custom readout head is not a causal model graph; the causal
+   readout gate (`skippy_model_supports_causal_readout`) requires
+   `causal_attn` and the standard head. This is upstream-shaped llama.cpp
+   work (a graph/family patch in the model-support queue), gated on
+   `golden_vectors.jsonl` parity — the mask must reproduce training exactly or
+   the scores drift.
+3. **Conversion risks.** Gemma 4 E-series per-layer inputs (token-id
+   sideband) and the 26B-A4B routed-expert adaptation must survive export;
+   E2B/12B/31B need their own family rows even after E4B/A4B machinery is
+   proven.
+
+Current certification status:
+
+| Gate | Strands Decider v2 status |
+| --- | --- |
+| System One wire-contract smoke (Jev dialect, omitted `model`, null criteria) | Passed — router, dispatch, and serving tests |
+| Pinned llama.cpp inspect/load of a decider GGUF | Not run — no GGUF exists |
+| Golden-vector parity of the native decision read | Not run — no native graph |
+| Package write and `verify-package-v2` | Not run |
+| Runtime smoke (`/v1/models`, `/v1/systemone`) against a real checkpoint | Not run |
+| Family certification (E2B/E4B/12B/26B-A4B/31B rows) | Not run |
+
+Treat this as a candidate, not support. Do not add Strands Decider to
+`docs/FAMILY_STATUS.md`, the certification manifest, or the catalog until:
+
+1. A decider GGUF with the readout head and decision metadata exists and the
+   pinned llama.cpp tree can inspect/load it.
+2. The native prefix-bidirectional decision graph reproduces
+   `golden_vectors.jsonl` within the family parity tolerance.
+3. Package validation, runtime smoke, and family certification pass per the
+   promotion rule below.
+
 ## Promotion Rule
 
 Every promotion PR must state:

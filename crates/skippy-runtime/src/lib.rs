@@ -5,6 +5,7 @@ pub(crate) use skippy_ffi::TensorRole;
 mod activation;
 mod capability_probe;
 mod chat_sampling_metadata;
+mod checkpoint_shape;
 pub mod clef;
 mod config;
 pub mod decision;
@@ -41,6 +42,7 @@ pub use activation::{
 };
 pub use capability_probe::{CapabilityReport, probe_capabilities};
 pub use chat_sampling_metadata::chat_sampling_metadata_for_native;
+pub use checkpoint_shape::CheckpointShape;
 pub use clef::{ClefModel, ClefModelInfo};
 pub use config::{
     FlashAttentionType, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_Q4_0,
@@ -49,8 +51,8 @@ pub use config::{
     SplitMode, parse_cache_type,
 };
 pub use decision::{
-    DecisionError, DecisionModel, DecisionOutput, DecisionQuestion, DecisionQuestionKind,
-    DecisionRequest, DecisionValue,
+    DecisionCancellation, DecisionError, DecisionModel, DecisionOutput, DecisionQuestion,
+    DecisionQuestionKind, DecisionRequest, DecisionValue,
 };
 pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_devices_untraced};
 pub use dflash::{
@@ -65,7 +67,7 @@ pub use gguf_writer::{
     ModelInfo, write_gguf_from_parts, write_gguf_from_parts_consuming,
     write_gguf_metadata_from_parts,
 };
-pub use kv_pages::{decode_cachegen_kv_page, encode_cachegen_kv_page};
+pub use kv_pages::{CheckpointParts, decode_cachegen_kv_page, encode_cachegen_kv_page};
 pub use laya::{LayaMemory, LayaModel, LayaModelInfo};
 pub use logging::{
     LLAMA_LOG_LEVEL_DEBUG, MeasuredNativeBuffers, NativeLogEvent, NativeLogParserMode,
@@ -87,6 +89,7 @@ pub use native::{
 pub use native_mtp::NativeMtpDraft;
 pub use native_test_evidence::write_evidence_marker;
 pub use ngram::{Cache as NgramCache, NGRAM_CACHE_MAX_NGRAM};
+pub use resident_prefix::supports_resident_full_state_export;
 pub use runtime_event_reporter::{
     RECORD_RING_CAPACITY, buffered_runtime_events, clear_runtime_event_reporter,
     deliver_runtime_event_for_test, drain_runtime_events, dropped_runtime_events,
@@ -121,6 +124,7 @@ pub use stage_planning::{
 // without taking a direct dependency on the raw ABI crate.
 pub use skippy_ffi::{
     KV_PAGE_FLAG_CANONICAL_POSITIONS, KV_PAGE_FLAG_HAS_K_IDX, KV_PAGE_FLAG_V_TRANSPOSED,
+    KvPageComponentRole,
 };
 // Native renderer identity. Re-exported so callers can fingerprint a chat-template
 // render (for example a rendered-prompt probe) without taking a direct dependency

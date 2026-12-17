@@ -17,9 +17,12 @@ latest run must contain successful plan, summary and every PR matrix job selecte
 by the protected inference ladder. Each job's latest execution governs, including
 successful jobs inherited by partial reruns; a green workflow with skipped jobs
 does not count. Results bind to the current PR head; older runs
-and attempts cannot override newer results. It includes additional automatic PR
-workflows and independent checks/statuses, rather than requiring their names
-in branch protection. The aggregate reads native PR trigger paths for CI,
+and attempts cannot override newer results. GitHub Actions job checks from
+superseded producer runs are ignored even if no replacement job used the same
+name. Inference retries leave the gate pending while the retry is in progress
+or the protected qualification status records an infrastructure retry. It
+includes additional automatic PR workflows and independent checks/statuses,
+rather than requiring their names in branch protection. The aggregate reads native PR trigger paths for CI,
 documentation and images
 from protected workflows, and the inference route from protected
 `.github/path-filters.yml`. Missing matching producers keep it pending even
@@ -37,6 +40,10 @@ Failures identify the missing or incomplete criterion in the status and log.
 PR description edits trigger a new evaluation, and the controller re-reads the
 live description before publishing success. These are contributor declarations;
 passing checkboxes do not establish test results or replace CI and review.
+Verified Dependabot dependency-update PRs (same-repository `dependabot/*` branch
+targeting `main`, authored by Dependabot's bot account ID `49699333`) are exempt
+from this checklist because the bot cannot complete human contributor
+declarations; the review and CI requirements still apply.
 This gate takes effect once the controller reaches `main`, and then applies
 to existing open PRs at their next evaluation as well as new PRs.
 
@@ -52,11 +59,16 @@ the protected `fork-native.yml` controller described below. A pinned
 `dorny/paths-filter` action reads `.github/path-filters.yml` from the PR base
 commit using `some-with-excludes`: each changed file must match an inclusion
 and no exclusion. The routes are independent; mixed PRs run all applicable work.
+The protected path loads its author admission helper from `main` so stacked
+PRs can qualify against base commits that predate the helper. Author admission
+accepts repository collaborators with write access, the configured upgrade
+publisher App on `automation/llama-*` branches, and Dependabot's bot account
+(ID `49699333`) on same-repository `dependabot/*` branches targeting `main`.
 
 | Route | Selected work |
 | --- | --- |
 | `automation` | Hosted offline Python, Node and shell contracts, including report/publication tests. No Rust setup, native source, compiler image or model inputs. |
-| `code` | Quality canary: formatting, Clippy, FFI, Rust and C++ tests, after automation passes. |
+| `code` | Quality canary: formatting, Clippy, FFI, Rust and C++ tests, after automation passes. It also runs a pinned cargo-machete unused-dependency scan before it builds, so a dead dependency fails in about a minute. |
 | `packages` | Linux ARM64 CUDA 13 and macOS ARM64 Metal builds and packaged inference on real devices, after automation and any applicable source checks pass. |
 | `inference` | Qualification on each matching PR head, selected from its complete paginated file list by the protected controller. |
 
@@ -159,7 +171,9 @@ are excluded.
 Main pushes keep conservative source checks with the short CI profile, including
 when the latest push changes only automation. Inference, packaging or native
 changes select the same ARM64 CUDA 13 and Metal device smokes on the exact
-merged SHA; native changes additionally select Graph Contracts. Main-only
+merged SHA; native changes additionally select Graph Contracts and the Windows
+x64 CPU archive build, so a patch that only MSVC rejects fails on the merge push
+instead of at the next nightly, release or llama.cpp upgrade. Main-only
 `packaging` and `native` filters extend the PR package route without changing PR
 admission. Main still treats qualification execution/configuration as smoke
 inputs; the narrower package route applies to PRs.
@@ -186,6 +200,29 @@ its 60-second grace. This execution clock starts once and never resets on
 later status polls or when the other split member starts. The Actions job
 allows 130 minutes in total, leaving nine minutes for setup, evidence and
 cleanup. Nightly/release total deadlines and native lease budgets are unchanged.
+Each leg records `outcome.json` with one of three outcomes. `passed`: the job
+succeeded and its evidence verified. `failed`: the candidate ran and failed, or
+its evidence did not verify (a native lease overrun counts here, since a hang
+causes it too). `infrastructure`: the lab stopped the leg before judging it —
+JY 5xx/overload, sign-in, placement or queue timeouts, a job JY keeps `blocked`
+for ten minutes (for example an unlinked Hugging Face token), an unclaimed
+expiry, an outside cancellation, or an interrupted controller. Only `failed`
+reports a regression. Sign-in retries with a fresh challenge for up to ten
+minutes; launches and cancels resend the identical body (the idempotency key
+returns the original job, so a split placement never moves on resend); 503
+`Retry-After` is honoured; status reads keep polling a running job through a
+control-plane outage until the leg's deadline. A failed run whose every
+non-passing leg is `infrastructure` sets the `Inference qualification` status to
+`pending`, and `inference-retry.yml` re-runs its failed jobs after 5, then 15
+minutes, up to three attempts, unless a newer run or PR head superseded it. A
+retried leg still has to pass; an outage never satisfies `PR checks`. Admission
+or route failures are not retried. Before loading a model, native
+execution waits up to five minutes for enough free unified memory and an idle
+GPU, since the previous job on a Spark may still be releasing memory. A Spark
+that never becomes ready, or CUDA failing to initialise for lack of memory
+before any model allocation, exits with code 75; the controller records that
+leg, or a split whose member reported it, as `infrastructure`. Approved-fork and Release callers keep manual
+re-runs.
 Split readiness uses a control listener on each reserved machine, bound to the
 JY formation, source SHA, model, profile, role and native attempt ID. The leader
 waits for its own worker's ready response; an unrelated stage listener cannot
@@ -275,11 +312,27 @@ compares verified measurements directly with its saved baselines, and uploads
 aggregate Parquet results, the baseline manifest, and the generated card in
 one revision-checked commit to
 [the public qualification dataset](https://huggingface.co/datasets/meshllm/skippy-inference-qualification).
-The tolerance and promotion threshold are 1% per performance metric.
-A changed benchmark recipe seeds its own reference. Passing measurements are
-recorded while the saved reference remains in force until a new source exceeds
-the improvement threshold. Regressions and incomplete evidence fail nightly
-after publication and preserve the affected baseline.
+The tolerance is 1% per performance metric. Nightly comparisons also apply a
+per-series noise band from `scripts/lib/inference_noise_band.py`: the larger of
+the tolerance and three robust standard deviations (1.4826 × median absolute
+change) of the configuration, workload and metric's night-to-night changes
+across the last 14 earlier scheduled runs, using the latest published attempt of
+each. Only consecutive measurements with the same workload fingerprint form a
+change. Changes beyond 1% but inside the band are
+published as `noise` ("Within noise"). A regression beyond the band is
+`unconfirmed` until the latest attempt of the previous scheduled run also
+exceeded the band against the current baseline; only then does it fail. Another
+attempt of the same run never confirms it. Every attempt still publishes its
+own results. Series with fewer than four changes
+report regressions as `inconclusive` without failing. The band appears in the
+Actions summary and the dataset card; Parquet keeps the verdict, and the band
+can be recomputed from the published history. PR comparisons without history
+keep the flat tolerance.
+A changed benchmark recipe seeds its own reference. Passing and within-noise
+measurements are recorded while the saved reference remains in force until a
+new source improves beyond the band. Confirmed regressions, failed or
+incomplete configurations and incomplete evidence fail nightly after
+publication and preserve the affected baseline.
 
 Trend comparisons use the saved reference, with the previous comparable
 measurement as fallback when no saved reference exists. A benchmark change
@@ -301,6 +354,11 @@ nineteen-configuration matrix, collect public measurements, and publish the
 report as a scheduled run. Both triggers require publication to succeed for
 the final qualification status to pass. Manual PR and release profiles retain
 their own qualification contracts.
+`inference-performance.yml` is manual/reusable and compares protected-main commits or admitted same-repository PR heads
+on one host of a chosen backend at a time; it reports into the run summary and gates nothing
+(see [`INFERENCE_PERFORMANCE.md`](INFERENCE_PERFORMANCE.md)). `inference-performance-nightly.yml`
+runs it every night for main against the commit its last successful run measured, one lane per
+pinned node.
 
 Scheduled, manual and reusable full/candidate validation bypass path selection.
 Tagged releases retain their explicit triggers; llama upgrades run each evening
@@ -653,7 +711,7 @@ Jobs that initialize the shared compiler cache send Cargo and CMake C/C++
 compilation through sccache. Pushes, scheduled runs, and manual runs on protected
 `main` warm the GitHub compiler cache when they build the triggering commit. PRs
 and other builds can read compatible entries. The job log shows the access mode.
-sccache 0.19.0 counts writes skipped in read-only mode as write errors. Quality
+sccache can count writes skipped in read-only mode as write errors. Quality
 canary records cumulative statistics after lint and again after tests, including
 JSON counters in its evidence artifact.
 
@@ -671,8 +729,8 @@ still requires absent `target/llama-upgrade/native`,
 `target/llama-upgrade/cargo` and evidence directories, builds independently and
 executes the full qualification battery; those directories are never cached.
 
-The hosted setup action installs full-SHA-pinned Just 1.58.0. The documentation
-job additionally selects Node.js 22.23.0. Both hosted and native runners restore
+The hosted setup action installs full-SHA-pinned Just 1.59.0. The documentation
+job additionally selects Node.js 22.23.5. Both hosted and native runners restore
 Cargo dependencies, debug artifacts and bounded
 sccache compiler results using the shared cache action. Rust follows
 `rust-toolchain.toml`. Build agents must already provide Git, CMake, Ninja, a
@@ -701,9 +759,10 @@ machines are insufficient. The large family battery additionally requests
 model and concurrent baseline contexts, not merely the GGUF file size.
 
 The JY inference ladder additionally permits trusted same-repository PRs from
-verified repository collaborators to use native jobs on persistent dedicated
-Sparks. Protected dispatch code verifies trust before sending a pinned source
-SHA. Jobs use the standard JY account and its existing host permissions without publisher credentials,
+verified repository collaborators, the configured upgrade publisher App, and
+Dependabot's dependency-update branches to use native jobs on persistent
+dedicated Sparks. Protected dispatch code verifies trust by collaborator
+permission or immutable bot account ID before sending a pinned source SHA. Jobs use the standard JY account and its existing host permissions without publisher credentials,
 fresh workspaces, read-only admitted models, exclusive machine reservations and
 bounded leases. Clean up job processes and workspaces after every outcome;
 quarantine an allocation whose cleanup fails. Fork and other untrusted PRs still
@@ -753,8 +812,9 @@ gate against the candidate's plan. Full CI and release validation use the
 workflow and roster from the same protected revision.
 
 1. Each platform's CPU job builds and verifies its CLI once using
-   `just ci-host`. Inference PR jobs build their two CLIs locally because they
-   do not run the CPU package jobs.
+   `just ci-host`. The build places ONNX Runtime's downloaded binaries under
+   `RUNNER_TEMP` on Actions, on the same runner volume as the build. Inference
+   PR jobs build their two CLIs locally because they do not run the CPU package jobs.
 2. Each selected job calls `just ci-runtime` to retain the source-bound
    runtime directory and file receipt. `just ci-package` combines it with the
    shared CLI and compresses the final product. Smoke runs against the extracted
@@ -787,6 +847,16 @@ GitHub Actions. For a rehearsal, run `just release vX.Y.Z true`. The canary stag
 temporary candidate and runs the full package, device, inference and docs
 matrix. It leaves `main`, version tags, GitHub releases and deployed docs
 untouched.
+
+Stable releases draft with GitHub-generated notes against the newest stable tag
+(`release_notes_base`, selected in admission) and the **release_notes** job
+regroups the flat `## What's Changed` list into Keep a Changelog sections after
+publication. Its gates never change the set of referenced pull requests or the
+` by @<author>` credit. Pull request titles must satisfy Conventional Commits
+because the repository squash-merges and the title becomes the commit subject
+the classifier reads: the `Check commit convention` job in CI enforces the
+title, `just check-commits` validates a local range, and `just hooks-install`
+enables the local hook. See `.agents/skills/release-notes/SKILL.md`.
 
 The workflow creates one version commit from the dispatched main SHA. The
 commit updates workspace crate versions, internal path dependency pins and
@@ -944,14 +1014,26 @@ native source-recipe identity used by embedding consumers. Split planning uses
 actual stage graphs, required tensors, activation boundaries and backend
 compatibility. There is no family certification or experimental bypass.
 
+New and continued upgrade PRs include the published llama.cpp release tag and
+short upstream commit in their title, for example
+`Upgrade llama.cpp to v1.1.1 (1579b0254527)`. The description links that release
+and retains the full upstream and qualified candidate SHAs. The publisher matches
+published release tags to the exact qualified commit, peeling annotated tags;
+it does not label an older candidate with the newest release. Explicit commits
+without a matching published release are labeled `unreleased commit`.
+Metadata lookup failures stop publication before any push or PR edit.
+
 On the JY workflow jobs, the default repair command is
 `goose run --with-builtin developer --text`, with the diagnostic
 prompt appended as one argument. The preparation step and both CI repair rounds
-set `GOOSE_MODEL=glm-5.3` and `GOOSE_THINKING_EFFORT=high` in the step environment
-so they take precedence over runner defaults. The JY runner provides Goose and
-provider authentication. Its gateway grant must include `glm-5.3`. The repair
-controller sets `output_config.effort` in the job-scoped Z.AI gateway profile so
-Goose passes the selected effort to the Anthropic-compatible endpoint.
+set `GOOSE_PROVIDER=custom_llama-upgrade`, `GOOSE_MODEL=z-ai/glm-5.3` and
+`GOOSE_THINKING_EFFORT=high` in the step environment so they take precedence
+over runner defaults. JY supplies Goose and the job-scoped profile for its
+`llama-upgrade` model provider, configured with an OpenAI-compatible OpenRouter
+endpoint. The repair controller sets model-specific `reasoning.effort=high`
+in `config/custom_providers/custom_llama-upgrade.json`. Dynamic JY profiles
+receive an entry for the selected model; a static profile missing it fails
+before launching Goose. Provider credentials remain in JY.
 `GOOSE_MODE=auto` keeps repair noninteractive and session naming is disabled.
 The repository variable `SKIPPY_UPGRADE_REPAIR_COMMAND` may override the command
 with a JSON argv array.

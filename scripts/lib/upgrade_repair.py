@@ -20,18 +20,21 @@ def _configure_jy_glm_effort():
     provider_name = os.environ.get("GOOSE_PROVIDER")
     model_name = os.environ.get("GOOSE_MODEL")
     effort = os.environ.get("GOOSE_THINKING_EFFORT")
-    if provider_name != "custom_zai" or model_name != "glm-5.3" or not effort:
+    if provider_name != "custom_llama-upgrade" or model_name != "z-ai/glm-5.3" or not effort:
         return
 
     path = Path(os.environ["GOOSE_PATH_ROOT"]) / "config/custom_providers" / f"{provider_name}.json"
     provider = read_json(path)
     model = next((model for model in provider["models"] if model["name"] == model_name), None)
     if model is None:
-        raise ValueError(f"the JY gateway grant must include {model_name}")
-    # Goose uses the setting for its thinking budget. Z.AI reads the effort
-    # level from output_config on its Anthropic-compatible endpoint.
-    output_config = model.setdefault("request_params", {}).setdefault("output_config", {})
-    output_config["effort"] = effort
+        if not provider.get("dynamic_models"):
+            raise ValueError(f"the JY gateway profile must include {model_name}")
+        # Current JY profiles discover OpenAI-compatible models dynamically.
+        # Give this workflow-selected model its own request parameters.
+        model = {"name": model_name}
+        provider["models"].append(model)
+    reasoning = model.setdefault("request_params", {}).setdefault("reasoning", {})
+    reasoning["effort"] = effort
     write_json(path, provider)
 
 

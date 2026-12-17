@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from .inference_health import health_view
 from .inference_labels import configuration_label
 
-COLORS = {None: "#536574", "passed": "#2457a5", "improved": "#14704e", "regressed": "#ad3535"}
+COLORS = {None: "#536574", "passed": "#2457a5", "improved": "#14704e", "regressed": "#ad3535",
+          "inconclusive": "#906318", "noise": "#4b79a7", "unconfirmed": "#7e5aa6"}
 METRICS = {
     "output_tok_s": ("Output throughput", "tok/s", 1),
     "ttft_p95_ms": ("Time to first token", "seconds", 0.001),

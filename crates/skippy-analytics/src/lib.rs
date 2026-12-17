@@ -61,7 +61,8 @@ pub use version_state::{PendingVersion, VERSION_FILE, VersionTransition};
 use chrono::Utc;
 use client::Envelope;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -85,6 +86,8 @@ const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_
 
 /// The process-global reporter. `None` once consent resolves to disabled.
 static REPORTER: OnceLock<Option<Reporter>> = OnceLock::new();
+static INITIALIZING: Mutex<()> = Mutex::new(());
+static STANDALONE_STATUS: OnceLock<Status> = OnceLock::new();
 
 /// The program Skippy is running inside, fixed by whichever init runs first.
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -115,11 +118,22 @@ impl Host {
 struct Reporter {
     /// Held in an `Option` so [`shutdown`] can drop it. Dropping the last
     /// sender is what tells the flush loop the process is going away.
-    sender: std::sync::Mutex<Option<mpsc::Sender<Envelope>>>,
-    worker: std::sync::Mutex<Option<JoinHandle<()>>>,
+    sender: Mutex<Option<mpsc::Sender<Envelope>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    runtime: Handle,
 }
 
 impl Reporter {
+    fn start(runtime: &Runtime, api_key: String, distinct_id: String, endpoint: String) -> Self {
+        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let worker = runtime.spawn(report(receiver, api_key, distinct_id, endpoint));
+        Self {
+            sender: Mutex::new(Some(sender)),
+            worker: Mutex::new(Some(worker)),
+            runtime: runtime.handle().clone(),
+        }
+    }
+
     fn sender(&self) -> Option<mpsc::Sender<Envelope>> {
         self.sender.lock().ok().and_then(|slot| slot.clone())
     }
@@ -152,14 +166,24 @@ pub struct Status {
 /// disclosure actually happens, so a notice that never reached stderr must not
 /// be recorded as shown.
 pub fn init(config: ConfigPreference) -> Status {
-    let _ = HOST.set(Host::standalone());
+    STANDALONE_STATUS
+        .get_or_init(|| {
+            let _initializing = INITIALIZING
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            init_standalone(config)
+        })
+        .clone()
+}
+
+fn init_standalone(config: ConfigPreference) -> Status {
     let inputs = ConsentInputs::from_env(config);
     let disposition = inputs.resolve();
     let dir = state_dir().ok();
 
     // Nothing is written while reporting is off: no identifier, no marker.
     // An opted-out machine should not accumulate analytics state at all.
-    if !disposition.is_enabled() {
+    if !disposition.is_enabled() || REPORTER.get().is_some() {
         let _ = REPORTER.set(None);
         return Status {
             disposition,
@@ -182,6 +206,16 @@ pub fn init(config: ConfigPreference) -> Status {
             install_id: None,
             endpoint: None,
             install_id_path: None,
+        };
+    };
+
+    let Some((api_key, runtime)) = reporter_inputs() else {
+        let _ = REPORTER.set(None);
+        return Status {
+            disposition,
+            install_id: load(&dir).map(|id| id.as_str().to_owned()),
+            endpoint: None,
+            install_id_path: Some(dir.join(INSTALL_ID_FILE)),
         };
     };
 
@@ -214,12 +248,7 @@ pub fn init(config: ConfigPreference) -> Status {
         };
     };
 
-    // Read now, written only once there is somewhere to report it. Every
-    // path between here and reporter registration can bail out -- no key, no
-    // runtime -- and advancing the record on the way past would mark the
-    // upgrade as seen while queuing nothing, so the next run would find
-    // `Unchanged` and the upgrade would be lost for good. Dropping this
-    // without committing leaves the record alone and releases the lock.
+    // Write the version only once the reporter can queue its event.
     let version = version_state::begin(&dir, BUILD_VERSION);
 
     let endpoint = client::batch_endpoint(&ingestion_host());
@@ -230,41 +259,13 @@ pub fn init(config: ConfigPreference) -> Status {
         install_id_path: Some(dir.join(INSTALL_ID_FILE)),
     };
 
-    let Some(api_key) = project_key() else {
-        // Unreachable: `resolve` already returned `DisabledNoKey`. Handled
-        // rather than unwrapped so a future refactor cannot turn this into a
-        // panic in the shipped binary.
-        let _ = REPORTER.set(None);
-        return Status {
-            endpoint: None,
-            ..status
-        };
-    };
-
-    // `tokio::spawn` panics outside a runtime. Every call site in this binary
-    // is under `block_on`, but this is a public API whose stated contract is
-    // that it is never load-bearing, so an embedder gets a clean disable
-    // rather than a panic.
-    if tokio::runtime::Handle::try_current().is_err() {
-        tracing::debug!("analytics disabled: no tokio runtime at init");
-        let _ = REPORTER.set(None);
-        return Status {
-            endpoint: None,
-            ..status
-        };
-    }
-
-    let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-    let worker = tokio::spawn(report(
-        receiver,
+    let _ = HOST.set(Host::standalone());
+    let _ = REPORTER.set(Some(Reporter::start(
+        runtime,
         api_key,
         install.as_str().to_owned(),
         endpoint,
-    ));
-    let _ = REPORTER.set(Some(Reporter {
-        sender: std::sync::Mutex::new(Some(sender)),
-        worker: std::sync::Mutex::new(Some(worker)),
-    }));
+    )));
 
     if install.is_first_run() {
         // A brand new install has no meaningful version to have come from,
@@ -276,6 +277,29 @@ pub fn init(config: ConfigPreference) -> Status {
     }
 
     status
+}
+
+/// Own the I/O and time drivers so an embedder's Tokio configuration cannot
+/// make collection or shutdown panic. One worker serves the process reporter.
+fn reporter_inputs() -> Option<(String, &'static Runtime)> {
+    let api_key = project_key()?;
+    if Handle::try_current().is_err() {
+        tracing::debug!("analytics disabled: no tokio runtime at init");
+        return None;
+    }
+    static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
+    let runtime = RUNTIME
+        .get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("skippy-analytics")
+                .enable_all()
+                .build()
+                .map_err(|error| tracing::debug!(%error, "analytics runtime unavailable"))
+                .ok()
+        })
+        .as_ref()?;
+    Some((api_key, runtime))
 }
 
 /// Persist the transition and report it, in that order.
@@ -306,34 +330,33 @@ fn report_version_transition(version: PendingVersion) {
 /// identity across both products. No notice is shown, nothing is written to
 /// Skippy's state directory, and no install events are reported: those belong
 /// to the host. Returns whether a reporter started; without a project key or
-/// a tokio runtime it does not.
+/// an active Tokio runtime it does not. The reporter owns its I/O and timer
+/// drivers, so the host runtime can omit those drivers.
 ///
 /// Call once; later calls, and calls after [`init`], do nothing and return
 /// `false`.
 pub fn init_embedded(host: Host, install_id: &str) -> bool {
+    let _initializing = INITIALIZING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if REPORTER.get().is_some() {
         return false;
     }
-    let Some(api_key) = project_key() else {
+    let Some((api_key, runtime)) = reporter_inputs() else {
         let _ = REPORTER.set(None);
         return false;
     };
-    if tokio::runtime::Handle::try_current().is_err() {
-        tracing::debug!("analytics disabled: no tokio runtime at init");
-        let _ = REPORTER.set(None);
-        return false;
-    }
     if HOST.set(host).is_err() {
         return false;
     }
     let endpoint = client::batch_endpoint(&ingestion_host());
-    let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-    let worker = tokio::spawn(report(receiver, api_key, install_id.to_owned(), endpoint));
     REPORTER
-        .set(Some(Reporter {
-            sender: std::sync::Mutex::new(Some(sender)),
-            worker: std::sync::Mutex::new(Some(worker)),
-        }))
+        .set(Some(Reporter::start(
+            runtime,
+            api_key,
+            install_id.to_owned(),
+            endpoint,
+        )))
         .is_ok()
 }
 
@@ -371,8 +394,8 @@ pub async fn shutdown() {
     let Some(Some(reporter)) = REPORTER.get() else {
         return;
     };
-    let mut worker = reporter.worker.lock().ok().and_then(|mut slot| slot.take());
-    let Some(worker) = worker.as_mut() else {
+    let worker = reporter.worker.lock().ok().and_then(|mut slot| slot.take());
+    let Some(mut worker) = worker else {
         // Already shut down. A second call is a no-op rather than a second
         // wait, so repeated shutdowns on an error path stay free.
         return;
@@ -384,17 +407,18 @@ pub async fn shutdown() {
         slot.take();
     }
 
-    if tokio::time::timeout(SHUTDOWN_BUDGET, &mut *worker)
-        .await
-        .is_err()
-    {
-        // `timeout` cancels only its own wait. Dropping the handle would
-        // detach the flush task instead of ending it, so an embedder that
-        // keeps the runtime alive could still see a batch go out after
-        // `shutdown` returned. Abort it: the budget is the promise.
-        worker.abort();
-        tracing::debug!("analytics flush exceeded its shutdown budget; batch aborted");
-    }
+    let _ = reporter
+        .runtime
+        .spawn(async move {
+            if tokio::time::timeout(SHUTDOWN_BUDGET, &mut worker)
+                .await
+                .is_err()
+            {
+                worker.abort();
+                tracing::debug!("analytics flush exceeded its shutdown budget; batch aborted");
+            }
+        })
+        .await;
 }
 
 /// Build the HTTP client, then deliver the queue with it.

@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 # The `hf-xet` package exposes its Rust library as `xet`.
 [package.metadata.cargo-machete]
-ignored = ["hf-xet"]
+ignored = ["hf-xet", "tower-http"]
 
 [dependencies]
 bytes = "1"
@@ -33,12 +33,12 @@ url = "2"
 futures = "0.3"
 bon = "3"
 globset = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 pathdiff = "0.2"
 percent-encoding = "2"
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
-hf-xet = "1.5.3"
+hf-xet = "1.6"
 sha2 = "0.11"
 
 [features]
@@ -47,16 +47,23 @@ blocking = ["tokio/rt"]
 rustls-tls = ["reqwest/rustls"]
 socks = ["reqwest/socks"]
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tempfile = "3"
+# Keep reqwest on the 0.6 line with the bracketed-filename redirect fix.
+tower-http = { version = "0.6.9", default-features = false }
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 # `tokio-retry` -> `rand` 0.8 -> `rand_core` 0.6 -> `getrandom` 0.2 transitively
 # needs the `js` feature on wasm32 to compile.
 getrandom = { version = "0.2", features = ["js"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+tokio = { version = "1", features = ["macros", "sync"] }
 wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tempfile = "3"
-serial_test = "3"
+serial_test = "4"
 http = "1"
 
 [target.'cfg(unix)'.dependencies]

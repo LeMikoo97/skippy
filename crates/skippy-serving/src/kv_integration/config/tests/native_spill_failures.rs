@@ -9,7 +9,8 @@ fn pending(token: i32, bytes: usize) -> PendingDurableSpill {
         payload: skippy_cache::ExactStatePayload::kv_recurrent(
             vec![7; bytes / 2],
             vec![9; bytes - bytes / 2],
-        ),
+        )
+        .into(),
         extra: super::super::super::ExactStateExtra::default(),
         namespace: "native-test".into(),
         token_ids: vec![token],

@@ -87,8 +87,8 @@ its own `instructions` and an optional `name`.
 | `score` | `instructions` and 2 to 10 ordered `levels` | Expected zero-based level index and the probability of each level. Each level has a distinct `label` and an optional `description`. |
 
 The prompt supports `choice` and `predicate` questions. Use the API to submit
-score questions or several questions together. Clients using the System One
-request format can use `POST /v1/systemone`.
+score questions or several questions together. The HTTP API also documents the
+[System One request format](/http-api/#decisions).
 
 ## Serving limits
 
@@ -97,6 +97,10 @@ request format can use `POST /v1/systemone`.
 - Clef loads the complete model on one worker and defaults to a 2,048-token
   context for the rendered input, questions, and choices together. Adjust the
   usual `ctx_size` setting if the request exceeds that budget.
+- Clef accepts a `ctx_size` of up to 8,192 tokens, because it reads the whole
+  context in one batch. A larger value stops startup with an error, including
+  one that a model list inherits from `[defaults]`. Set `ctx_size` under the
+  Clef entry's own `[models.settings]` in that case.
 - If a request reports an unknown model, get the IDs from `GET /v1/models`
   or use `:model` in the prompt. If the model reports an unsupported operation,
   choose a model with a decision backend.

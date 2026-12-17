@@ -79,6 +79,29 @@ impl StageOpenAiBackend {
         write_through_l3: bool,
         kv_export: ExactStateKvExport,
     ) -> bool {
+        let checkpoint_token_count = checkpoint_tokens.len() as u64;
+        let record = self.exact_state_record_operation(
+            session_id,
+            ids,
+            checkpoint_tokens,
+            decision_prefix,
+            write_through_l3,
+            kv_export,
+        );
+        self.enqueue_exact_state_operation(ids, decision_prefix, checkpoint_token_count, record)
+    }
+
+    /// The runtime work that records a recurrent state at `checkpoint_tokens`,
+    /// for a caller that queues it together with work of its own.
+    pub(super) fn exact_state_record_operation(
+        &self,
+        session_id: &str,
+        ids: &InferenceGenerationIds,
+        checkpoint_tokens: Vec<i32>,
+        decision_prefix: &'static str,
+        write_through_l3: bool,
+        kv_export: ExactStateKvExport,
+    ) -> impl FnOnce(&mut RuntimeState) + Send + 'static {
         let scheduler_backend = self.clone();
         let scheduler_session_id = session_id.to_string();
         let scheduler_ids = ids.clone();
@@ -95,29 +118,39 @@ impl StageOpenAiBackend {
                 &kv.exact_state_captures_outstanding,
             ))
         });
-        #[cfg(test)]
-        let checkpoint_token_count = checkpoint_tokens.len() as u64;
-        let enqueue = self.iteration_scheduler.execute_runtime_detached(
-            "feature-exact-state-checkpoint",
-            move |runtime| {
-                #[cfg(test)]
-                let _capture_outstanding_guard = capture_outstanding_guard;
-                #[cfg(test)]
-                if decision_prefix == "post_decode_checkpoint" {
-                    super::capture_trace::POST_DECODE_TASK_EXECUTED
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                }
-                scheduler_backend.record_exact_state_at_tokens(
-                    runtime,
-                    &scheduler_session_id,
-                    &scheduler_ids,
-                    &checkpoint_tokens,
-                    decision_prefix,
-                    write_through_l3,
-                    kv_export,
-                );
-            },
-        );
+        move |runtime| {
+            #[cfg(test)]
+            let _capture_outstanding_guard = capture_outstanding_guard;
+            #[cfg(test)]
+            if decision_prefix == "post_decode_checkpoint" {
+                super::capture_trace::POST_DECODE_TASK_EXECUTED
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            scheduler_backend.record_exact_state_at_tokens(
+                runtime,
+                &scheduler_session_id,
+                &scheduler_ids,
+                &checkpoint_tokens,
+                decision_prefix,
+                write_through_l3,
+                kv_export,
+            );
+        }
+    }
+
+    /// Queue a recording built by [`Self::exact_state_record_operation`]
+    /// without waiting for it. Returns false, and reports why, when the
+    /// scheduler rejects it.
+    pub(super) fn enqueue_exact_state_operation(
+        &self,
+        ids: &InferenceGenerationIds,
+        decision_prefix: &'static str,
+        checkpoint_token_count: u64,
+        operation: impl FnOnce(&mut RuntimeState) + Send + 'static,
+    ) -> bool {
+        let enqueue = self
+            .iteration_scheduler
+            .execute_runtime_detached("feature-exact-state-checkpoint", operation);
         if let Err(error) = enqueue {
             #[cfg(test)]
             super::capture_trace::log_capture_decision(
@@ -131,6 +164,10 @@ impl StageOpenAiBackend {
             attrs.insert(
                 "skippy.kv.decision".to_string(),
                 json!(format!("{decision_prefix}_scheduler_error")),
+            );
+            attrs.insert(
+                "skippy.kv.checkpoint_token_count".to_string(),
+                json!(checkpoint_token_count),
             );
             attrs.insert("skippy.kv.error".to_string(), json!(error.to_string()));
             self.telemetry
@@ -263,6 +300,12 @@ impl StageOpenAiBackend {
                     Some(runtime_token_count),
                     Some(&identity.namespace),
                 );
+            }
+            if recorded && write_through_l3 && kv.l3.is_some() {
+                // A shared grid boundary is also a fallback. It can be
+                // offered before this request's exact chat prompt arrives.
+                let preferred = decision_prefix == "chat_prefix_checkpoint";
+                kv.offer_prefix_capture(runtime, session_id, identity, preferred);
             }
             return recorded;
         }

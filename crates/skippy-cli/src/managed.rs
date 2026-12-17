@@ -12,7 +12,10 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use skippy_api::{
     native_runtime::NativeRuntimeOptions,
-    serving::managed::{Loader, ManagedModels, ModelStatus, StartupPolicy},
+    serving::{
+        managed::{Loader, ManagedModels, ModelStatus, StartupPolicy},
+        onnx::{self, DeviceSelection},
+    },
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -34,6 +37,12 @@ pub struct ServerArgs {
     /// Eager local models in ID=PATH form. May be repeated.
     #[arg(long, value_name = "ID=PATH")]
     eager_model: Vec<String>,
+    /// Default device policy for ONNX models on this managed listener.
+    #[arg(long)]
+    onnx_device: Option<DeviceSelection>,
+    /// Pdfium library for ONNX document inputs.
+    #[arg(long)]
+    onnx_pdfium_library: Option<PathBuf>,
     /// Serve successfully loaded eager models even if some fail.
     #[arg(long)]
     best_effort: bool,
@@ -54,6 +63,9 @@ enum Operation {
     Load {
         id: String,
         path: PathBuf,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        onnx_device: Option<DeviceSelection>,
     },
     Unload {
         id: String,
@@ -77,6 +89,7 @@ struct Reply {
 
 pub async fn serve(args: ServerArgs, native_options: NativeRuntimeOptions) -> Result<()> {
     let (control_listener, _socket) = bind_control(&args.management_socket)?;
+    let (pdfium, max_bytes) = crate::onnx::task_options(args.onnx_pdfium_library)?;
     let models = args
         .eager_model
         .into_iter()
@@ -86,7 +99,12 @@ pub async fn serve(args: ServerArgs, native_options: NativeRuntimeOptions) -> Re
                 .context("eager model must use ID=PATH")?;
             Ok((
                 id.to_owned(),
-                local_loader(id.to_owned(), path.into(), native_options.clone()),
+                local_loader(
+                    id.to_owned(),
+                    path.into(),
+                    native_options.clone(),
+                    args.onnx_device,
+                ),
             ))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -102,15 +120,16 @@ pub async fn serve(args: ServerArgs, native_options: NativeRuntimeOptions) -> Re
     skippy_commands::console::status(&format!("Inference ready at {}", listener.local_addr()?))?;
     let shutdown = crate::shutdown_signal()?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let public = skippy_inference_api::model_dispatch::serve_models(
-        listener,
-        registry.backend(),
-        async move {
-            let _ = stopped.await;
-        },
-    );
+    let router = onnx::managed_router(registry.clone(), pdfium, max_bytes);
+    let public = async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await
+    };
     tokio::pin!(public);
-    let control = control_loop(control_listener, registry, native_options);
+    let control = control_loop(control_listener, registry, native_options, args.onnx_device);
     tokio::pin!(control);
     tokio::select! {
         result = &mut public => return Ok(result?),
@@ -144,13 +163,14 @@ async fn control_loop(
     listener: UnixListener,
     registry: ManagedModels,
     native_options: NativeRuntimeOptions,
+    onnx_device: Option<DeviceSelection>,
 ) -> Result<()> {
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             connection = listener.accept(), if clients.len() < 32 => {
                 let (stream, _) = connection?;
-                clients.spawn(handle(stream, registry.clone(), native_options.clone()));
+                clients.spawn(handle(stream, registry.clone(), native_options.clone(), onnx_device));
             }
             _ = clients.join_next(), if !clients.is_empty() => {},
         }
@@ -161,6 +181,7 @@ async fn handle(
     mut stream: UnixStream,
     registry: ManagedModels,
     native: NativeRuntimeOptions,
+    onnx_default: Option<DeviceSelection>,
 ) -> Result<()> {
     let command = tokio::time::timeout(
         Duration::from_secs(5),
@@ -169,8 +190,15 @@ async fn handle(
     .await??;
     let result = match command {
         Operation::Status => Ok(()),
-        Operation::Load { id, path } => registry
-            .load(id.clone(), local_loader(id, path, native))
+        Operation::Load {
+            id,
+            path,
+            onnx_device,
+        } => registry
+            .load(
+                id.clone(),
+                local_loader(id, path, native, onnx_device.or(onnx_default)),
+            )
             .await
             .map(|_| ()),
         Operation::Unload { id, instance } => registry.unload(&id, instance).await.map(|_| ()),
@@ -197,14 +225,17 @@ async fn handle(
     Ok(())
 }
 
-fn local_loader(id: String, path: PathBuf, _native: NativeRuntimeOptions) -> Loader {
+fn local_loader(
+    id: String,
+    path: PathBuf,
+    _native: NativeRuntimeOptions,
+    onnx_device: Option<DeviceSelection>,
+) -> Loader {
     Box::new(move || {
         ensure!(
-            path.is_absolute() && path.is_file(),
-            "load requires an absolute local model file"
+            path.is_absolute() && (path.is_file() || path.is_dir()),
+            "load requires an absolute model file or ONNX bundle directory"
         );
-        #[cfg(feature = "dynamic-native-runtime")]
-        skippy_api::native_runtime::load_local_native_runtime(&_native)?;
         let parsed = crate::serve_settings::parse([
             "skippy".into(),
             "serve".into(),
@@ -213,9 +244,16 @@ fn local_loader(id: String, path: PathBuf, _native: NativeRuntimeOptions) -> Loa
             "--model-id".into(),
             id.clone().into(),
         ])?;
-        let crate::cli::Command::Serve(args) = parsed.command else {
+        let crate::cli::Command::Serve(mut args) = parsed.command else {
             unreachable!("serve command")
         };
+        if let Some(bundle) = crate::onnx::bundle(&args.public)? {
+            args.public.onnx_device = onnx_device.or(args.public.onnx_device);
+            let config = crate::onnx::model_config(&args.public, bundle)?;
+            return onnx::load(config);
+        }
+        #[cfg(feature = "dynamic-native-runtime")]
+        skippy_api::native_runtime::load_local_native_runtime(&_native)?;
         let (_, request) = crate::conversion::local_openai_options(args.public)?.into_request()?;
         ManagedModels::local_loader(id, request)()
     })

@@ -4,6 +4,7 @@ use crate::models::storage::{
     scan_installed_artifacts_in,
 };
 use anyhow::Result;
+use skippy_model_artifact::ModelFormat;
 use skippy_model_hf::details::{
     find_cached_remote_catalog_model_exact, installed_model_capabilities,
     installed_model_huggingface_ref, remote_catalog_model_ref,
@@ -20,6 +21,7 @@ fn build_installed_rows(cache_root: &Path) -> Vec<InstalledRow> {
     scan_installed_artifacts_in(cache_root)
         .into_iter()
         .map(|artifact| {
+            let onnx = artifact.format == ModelFormat::Onnx;
             let name = artifact.model_ref;
             let path = artifact.path;
             let catalog_model = find_cached_remote_catalog_model_exact(&name);
@@ -29,7 +31,7 @@ fn build_installed_rows(cache_root: &Path) -> Vec<InstalledRow> {
                 .unwrap_or_else(|| name.clone());
             let layer_count =
                 installed_layer_package_count(&name, layered_package_layer_count_for_path(&path));
-            let model_ref = if layer_count.is_some() {
+            let model_ref = if onnx || layer_count.is_some() {
                 name.clone()
             } else if let Some(model) = catalog_model.as_ref() {
                 remote_catalog_model_ref(model)
@@ -54,7 +56,9 @@ fn build_installed_rows(cache_root: &Path) -> Vec<InstalledRow> {
                 "{program} models delete {model_ref}",
                 program = crate::models::output::program()
             );
-            let size = if let Some(bytes) = layered_package_total_bytes_for_path(&path) {
+            let size = if onnx {
+                Some(artifact.size_bytes)
+            } else if let Some(bytes) = layered_package_total_bytes_for_path(&path) {
                 Some(bytes)
             } else if path
                 .extension()
@@ -65,9 +69,14 @@ fn build_installed_rows(cache_root: &Path) -> Vec<InstalledRow> {
             } else {
                 std::fs::metadata(&path).map(|meta| meta.len()).ok()
             };
-            let capabilities = installed_model_capabilities(&name);
+            let capabilities = if onnx {
+                Default::default()
+            } else {
+                installed_model_capabilities(&name)
+            };
             let usage = load_model_usage_record_for_path(&path);
             InstalledRow {
+                format: artifact.format,
                 name: display_name,
                 model_ref,
                 show_command,

@@ -30,6 +30,8 @@ use super::{
     validation::{ClassifiedGuardrailResponse, GuardrailResponseCategory},
 };
 
+mod responses_truncation;
+
 #[derive(Default)]
 struct RecordingBackend {
     seen_chat: Mutex<Option<GenerationRequest>>,
@@ -1381,6 +1383,7 @@ fn response_with_content_with_usage(
             },
             logprobs: None,
             finish_reason: Some(crate::common::FinishReason::Stop),
+            stop_sequence: None,
         }],
         usage,
         timings: None,
@@ -1418,6 +1421,7 @@ fn response_with_tool_calls_with_usage(
             },
             logprobs: None,
             finish_reason: Some(crate::common::FinishReason::ToolCalls),
+            stop_sequence: None,
         }],
         usage,
         timings: None,

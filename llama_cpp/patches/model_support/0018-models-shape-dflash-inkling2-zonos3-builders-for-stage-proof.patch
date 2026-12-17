@@ -463,10 +463,10 @@ index a60780d6a2de86326e04cc182424727cb3a26468..180b080a599056bd68e964d7a392722b
      }
  }
 diff --git a/src/models/models.h b/src/models/models.h
-index 0dfab747277346622d59de18f99dbfc6dab110bc..ea5fce2317336b1b6be91b94fd13f2e93e0006ac 100644
+index fa83389204a2df78d40d73cada468ab4cbb3e4ed..c33f18e60fcfd8e0dcee1e0d31b942715aebef8b 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -1767,13 +1767,16 @@ struct llama_model_dflash : public llama_model_base {
+@@ -1871,13 +1871,16 @@ struct llama_model_dflash : public llama_model_base {
          // DSpine pre-write state of the last layer, read again by the lattice
          dspine_stash dspine;
  
@@ -484,7 +484,7 @@ index 0dfab747277346622d59de18f99dbfc6dab110bc..ea5fce2317336b1b6be91b94fd13f2e9
          ggml_tensor * build_logits(ggml_tensor * cur);
          ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
      };
-@@ -1810,14 +1813,13 @@ struct llama_model_dflash : public llama_model_base {
+@@ -1914,14 +1917,13 @@ struct llama_model_dflash : public llama_model_base {
  
      // graph helpers shared by the backbones
      static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
@@ -501,7 +501,7 @@ index 0dfab747277346622d59de18f99dbfc6dab110bc..ea5fce2317336b1b6be91b94fd13f2e9
  
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
-@@ -2765,8 +2767,8 @@ struct llama_model_inkling2 : public llama_model_base {
+@@ -2869,8 +2871,8 @@ struct llama_model_inkling2 : public llama_model_base {
          struct no_build {};
          graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
  
@@ -512,7 +512,7 @@ index 0dfab747277346622d59de18f99dbfc6dab110bc..ea5fce2317336b1b6be91b94fd13f2e9
          // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
          ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
                  ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
-@@ -2810,6 +2812,11 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+@@ -2914,6 +2916,11 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
  
      struct graph : public llama_model_inkling2::graph {
          graph(const llm_graph_params & params);

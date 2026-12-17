@@ -26,6 +26,7 @@ use crate::kv_integration::KvStageIntegration;
 use crate::kv_integration::proactive_eviction_attrs;
 use crate::kv_integration::proactive_eviction_error_kind;
 use crate::runtime_state::panic_recovery::lock_runtime;
+use crate::stage_session::StageWork;
 use anyhow::Context;
 use serde_json::Value;
 use serde_json::json;
@@ -36,7 +37,6 @@ use skippy_protocol::SCHEMA_VERSION;
 use skippy_protocol::StageConfig;
 use skippy_protocol::binary::StageReplyStats;
 use skippy_protocol::binary::StageSamplingConfig as WireSamplingConfig;
-use skippy_protocol::binary::StageWireMessage;
 use skippy_protocol::binary::WireMessageKind;
 use skippy_protocol::binary::WireReplyKind;
 use skippy_protocol::binary::recv_reply;
@@ -445,7 +445,7 @@ impl StageOpenAiBackend {
                                 .unwrap_or(usize::MAX)
                                 .min(scheduler_token_ids.len());
                             scheduler_kv
-                                .record_resident_prefix(
+                                .record_resident_prefix_for_idle_capture(
                                     runtime,
                                     &scheduler_session_id,
                                     identity,
@@ -558,7 +558,7 @@ impl StageOpenAiBackend {
                             .unwrap_or(usize::MAX)
                             .min(scheduler_token_ids.len());
                         scheduler_kv
-                            .record_resident_prefix(
+                            .record_resident_prefix_for_idle_capture(
                                 runtime,
                                 &scheduler_session_id,
                                 identity,
@@ -569,13 +569,20 @@ impl StageOpenAiBackend {
                     .collect::<InferenceResult<Vec<_>>>()
             },
         )?;
+        // A stage with a downstream peer can only restore the canonical shared
+        // checkpoint, because every peer persists nothing longer. An
+        // off-checkpoint full state here could never be chain-restored, and
+        // keeping it would push the catalog past the host-memory budget the
+        // later checkpoints need.
+        let checkpoint_aligned = kv.full_exact_state_writes_through_l3(token_ids.len());
         let exact_record_queued = kv.retains_recurrent_checkpoints()
+            && (self.config.downstream.is_none() || checkpoint_aligned)
             && self.enqueue_exact_state_record_at_tokens(
                 session_id,
                 ids,
                 token_ids.to_vec(),
                 "embedded_full_prefill_state",
-                kv.full_exact_state_writes_through_l3(token_ids.len()),
+                checkpoint_aligned,
                 kv_export,
             );
         let mut recorded_any = exact_record_queued;
@@ -617,6 +624,14 @@ impl StageOpenAiBackend {
                 json!(record_candidate_count),
             );
             attrs.insert("skippy.kv.token_count".to_string(), json!(token_ids.len()));
+            attrs.insert(
+                "skippy.kv.checkpoint_aligned".to_string(),
+                json!(checkpoint_aligned),
+            );
+            attrs.insert(
+                "skippy.kv.has_downstream".to_string(),
+                json!(self.config.downstream.is_some()),
+            );
             self.telemetry
                 .emit("stage.openai_kv_record_decision", attrs);
         }
@@ -840,6 +855,7 @@ impl StageOpenAiBackend {
                 self.drop_embedded_split_restore(request, session_key, downstream);
                 continue;
             }
+            request.execution.ensure_cached_admission()?;
             let replay = replay_tokens[..replay_len].to_vec();
             let mut attrs = self.openai_attrs(request.ids);
             attrs.insert(
@@ -939,6 +955,7 @@ impl StageOpenAiBackend {
             self.drop_embedded_split_restore(request, session_key, downstream);
             return Ok(None);
         }
+        request.execution.ensure_cached_admission()?;
         let mut attrs = self.openai_attrs(request.ids);
         attrs.insert(
             "skippy.kv.decision".to_string(),
@@ -1009,6 +1026,7 @@ impl StageOpenAiBackend {
             current,
             sampling: wire_sampling.clone(),
             native_mtp_draft_tokens: request.native_mtp_draft_tokens(),
+            request_class: request.ids.request_class(),
         })?;
         let has_downstream = request.config.downstream.is_some();
         let scheduler_kv = Arc::clone(kv);
@@ -1020,6 +1038,7 @@ impl StageOpenAiBackend {
         let native_mtp_enabled = request.native_mtp_enabled;
         let native_mtp_max_tokens = request.speculative.native_mtp.max_draft_tokens;
         let scheduler_decode_message = decode_message.clone();
+        let step = request.execution.reserve(StageWork::Decode(1))?;
         let outcome = self.iteration_scheduler.execute_runtime_timed(
             "embedded-fused-prefix-decode",
             move |runtime| {
@@ -1076,6 +1095,7 @@ impl StageOpenAiBackend {
         let Some((restored_token_count, output)) = outcome.value else {
             return Ok(None);
         };
+        step.complete();
         reply_stats.kv_lookup_hits += 1;
         reply_stats.kv_imported_pages += 1;
         reply_stats.kv_imported_tokens += restored_token_count as i64;
@@ -1094,6 +1114,7 @@ impl StageOpenAiBackend {
                 sampling: wire_sampling,
                 chat_sampling_metadata: request.chat_sampling_metadata,
                 native_mtp_draft_tokens: request.native_mtp_draft_tokens(),
+                request_class: request.ids.request_class(),
             })?;
         let forwarded = forwarded_stage_message_timed(
             request.config,
@@ -1116,6 +1137,7 @@ impl StageOpenAiBackend {
             downstream,
             request.prediction_return.as_ref(),
             &[WireReplyKind::PredictedToken, WireReplyKind::Ack],
+            request.cancellation,
         )?;
         let downstream_wait_ms = wait_timer.elapsed_ms();
         let downstream_missed = downstream_reply.kind != WireReplyKind::PredictedToken
@@ -1202,8 +1224,11 @@ impl StageOpenAiBackend {
                     .map_err(openai_backend_error)
             },
         );
-        let stop =
-            StageWireMessage::stop_with_identity(request.ids.request_id, request.ids.session_id);
+        let stop = crate::frontend::wire_messages::stop_message(
+            request.ids.request_id,
+            request.ids.session_id,
+            request.ids.request_class(),
+        );
         if write_stage_message_conditioned(
             &mut *downstream,
             &stop,
@@ -1316,12 +1341,14 @@ mod tests {
                 max_entries: 8,
                 max_bytes: 0,
                 l2_max_bytes: 0,
+                l1_checkpoint_max_bytes: None,
                 codec: skippy_protocol::StageKvCacheCodec::Native,
                 min_tokens: 1,
                 shared_prefix_stride_tokens: 1,
                 shared_prefix_record_limit: 1,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..Default::default()
         };
@@ -1406,12 +1433,14 @@ mod tests {
                 max_entries: 8,
                 max_bytes: 0,
                 l2_max_bytes: 0,
+                l1_checkpoint_max_bytes: None,
                 codec: skippy_protocol::StageKvCacheCodec::Native,
                 min_tokens: 1,
                 shared_prefix_stride_tokens: 1,
                 shared_prefix_record_limit: 1,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..Default::default()
         };

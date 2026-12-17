@@ -51,6 +51,7 @@ pub struct LocalOpenAiOptions {
     pub prefill_adaptive_max: usize,
     pub prefill_adaptive_target_ms: f64,
     pub metrics_otlp_grpc: Option<String>,
+    pub trace: skippy_serving::telemetry::TraceOptions,
     pub telemetry_queue_capacity: usize,
     pub telemetry_level: skippy_serving::telemetry::TelemetryLevel,
     pub openai_guardrails: skippy_serving::frontend::InferenceGuardrailsMode,
@@ -207,6 +208,7 @@ impl LocalOpenAiOptions {
                     mtp_source,
                     recurrent_rollback_tokens: 0,
                     metrics_otlp_grpc: self.metrics_otlp_grpc.clone(),
+                    trace: self.trace.clone(),
                     telemetry_queue_capacity: self.telemetry_queue_capacity,
                     telemetry_level: self.telemetry_level,
                     session_lifecycle_observer: None,
@@ -250,16 +252,8 @@ pub async fn serve_local_openai_with_default_draft(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let (bind_addr, request) = options.into_request()?;
-    if let Some(backend) = super::decision_model::open(&request)? {
-        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-        skippy_inference_api::model_dispatch::serve_models(listener, backend, shutdown).await?;
-        return Ok(());
-    }
-    let loaded = match draft {
-        Some(draft) => request.load_with_default_draft(draft),
-        None => request.load(),
-    }?;
-    loaded.serve_http_with_shutdown(bind_addr, shutdown).await
+    let served = request.load_served(draft)?;
+    served.serve_http_with_shutdown(bind_addr, shutdown).await
 }
 
 #[cfg(test)]
@@ -288,6 +282,7 @@ mod tests {
             prefill_adaptive_max: 512,
             prefill_adaptive_target_ms: 100.0,
             metrics_otlp_grpc: None,
+            trace: Default::default(),
             telemetry_queue_capacity: 0,
             telemetry_level: skippy_serving::telemetry::TelemetryLevel::Off,
             openai_guardrails: skippy_serving::frontend::InferenceGuardrailsMode::Disabled,

@@ -2,7 +2,7 @@
 
 use super::step_telemetry::{insert_kv_used_cells, sample_kv_used_cells};
 use super::*;
-use skippy_runtime::IterationBatchOutput;
+use skippy_runtime::{IterationBatchOutput, PartialBatchExecution};
 
 #[cfg(test)]
 mod ordered_reply_tests;
@@ -14,38 +14,61 @@ struct BatchTiming {
     lock_wait_ms: f64,
     lock_hold_ms: f64,
     kv_used_cells: Option<u64>,
+    max_context_tokens: u64,
 }
 
 impl SchedulerWorker {
+    /// What one direct batch may hold.
+    pub(super) fn batch_limits(&self) -> BatchLimits {
+        let tuning = self.batch_policy.tuning();
+        BatchLimits {
+            lanes: self.direct_group_batch_size,
+            token_budget: self.max_direct_iteration_tokens,
+            prefill_prompts: tuning.prefill_prompts,
+            mixing: tuning.mixing,
+        }
+    }
+
     /// Align and execute a direct batch, then deliver each request's own result.
     pub(super) fn run_direct_iteration_batch(&mut self) {
-        let (batch, rejection) = take_batch(
-            &mut self.direct_iterations,
-            self.batch_policy.as_ref(),
-            self.active_runtime_sessions,
-            self.direct_group_batch_size,
-            self.max_direct_iteration_tokens,
-        );
-        if let (Some(rejection), Some(telemetry)) = (rejection, self.telemetry.as_ref()) {
-            telemetry.emit(
-                "stage.scheduler_batch_selection_rejected",
-                BTreeMap::from([
-                    (
-                        "skippy.scheduler.batch_policy".to_string(),
-                        json!(self.batch_policy.kind().as_str()),
-                    ),
-                    (
-                        "skippy.scheduler.batch_rejection".to_string(),
-                        json!(rejection.as_str()),
-                    ),
-                ]),
-            );
-        }
-        debug_assert!(!batch.is_empty(), "validated direct queue must yield work");
-        let active = retain_active(batch);
-        if active.is_empty() {
+        // The whole queue, not only the batch: a cancelled prompt waiting
+        // behind older ones would otherwise hold its place until its turn.
+        drop_inactive(&mut self.direct_iterations);
+        if self.direct_iterations.is_empty() {
             return;
         }
+        let limits = self.batch_limits();
+        let planned = self
+            .step_planner
+            .as_mut()
+            .and_then(|planner| planner.plan_batch(&mut self.direct_iterations, limits));
+        let (batch, step_plan_summary) = if let Some((batch, summary)) = planned {
+            (batch, Some(summary))
+        } else {
+            let (batch, rejection) = take_batch(
+                &mut self.direct_iterations,
+                self.batch_policy.as_ref(),
+                self.active_runtime_sessions,
+                limits,
+            );
+            if let (Some(rejection), Some(telemetry)) = (rejection, self.telemetry.as_ref()) {
+                telemetry.emit(
+                    "stage.scheduler_batch_selection_rejected",
+                    BTreeMap::from([
+                        (
+                            "skippy.scheduler.batch_policy".to_string(),
+                            json!(self.batch_policy.kind().as_str()),
+                        ),
+                        (
+                            "skippy.scheduler.batch_rejection".to_string(),
+                            json!(rejection.as_str()),
+                        ),
+                    ]),
+                );
+            }
+            (batch, None)
+        };
+        debug_assert!(!batch.is_empty(), "validated direct queue must yield work");
         // The lease span covers lock request through release; native calls
         // made under it nest beneath it.
         let span = ActiveSpan::start(
@@ -64,7 +87,7 @@ impl SchedulerWorker {
             "stage.scheduler_align",
             SpanLevel::Debug,
         );
-        let runnable = align_requests(&mut runtime, active);
+        let mut runnable = align_requests(&mut runtime, batch);
         align_span.end();
         if runnable.is_empty() {
             drop(entered);
@@ -81,7 +104,7 @@ impl SchedulerWorker {
                 sampling: request.sampling.as_ref(),
                 input: request.input.as_ref(),
                 sample_last: request.sample_last,
-                phase: request.phase,
+                phase: request.work.phase(),
             })
             .collect::<Vec<_>>();
         #[cfg(test)]
@@ -99,23 +122,41 @@ impl SchedulerWorker {
             .iter()
             .map(|(request, _)| request.enqueued_at.elapsed().as_secs_f64() * 1_000.0)
             .collect();
-        let result = runtime
-            .iteration_batch_scored(&requests, &selections)
-            .map_err(openai_backend_error);
+        let step_started = Instant::now();
+        let result = runtime.iteration_batch_scored(&requests, &selections);
+        let step_elapsed = step_started.elapsed();
         let hold = hold_started.elapsed();
         let kv_used_cells = runnable.first().and_then(|(request, _)| {
             sample_kv_used_cells(self.telemetry.as_ref(), &mut runtime, &request.session_id)
         });
+        let max_context_tokens = deepest_context(&runtime, &runnable);
         drop(runtime);
+        let executed = match &result {
+            Ok(_) => runnable.len(),
+            Err(error) => error
+                .downcast_ref::<PartialBatchExecution>()
+                .map_or(0, PartialBatchExecution::executed),
+        };
+        complete_prefix(&mut runnable, executed);
         drop(entered);
         self.record_compute(hold);
+        if result.is_ok()
+            && let Some(planner) = self.step_planner.as_mut()
+        {
+            planner.observe_step(
+                runnable.iter().map(|(request, _)| request),
+                max_context_tokens,
+                step_elapsed,
+            );
+        }
         let timing = BatchTiming {
             wait,
             lock_wait_ms,
             lock_hold_ms: hold.as_secs_f64() * 1_000.0,
             kv_used_cells,
+            max_context_tokens,
         };
-        self.record_direct_batch(&runnable, &timing, span);
+        self.record_direct_batch(&runnable, &timing, step_plan_summary, span);
         let reply_span = ActiveSpan::start(
             self.telemetry.as_ref(),
             "stage.scheduler_reply",
@@ -123,7 +164,7 @@ impl SchedulerWorker {
         );
         match result {
             Ok((output, scores)) => send_outputs(runnable, output, scores, timing),
-            Err(error) => fail_requests(runnable, error),
+            Err(error) => fail_requests(runnable, openai_backend_error(error)),
         }
         reply_span.end();
     }
@@ -134,11 +175,12 @@ impl SchedulerWorker {
         &self,
         requests: &[Runnable],
         timing: &BatchTiming,
+        step_plan: Option<StepPlanSummary>,
         mut span: ActiveSpan,
     ) {
         let decode_steps = requests
             .iter()
-            .filter(|(request, _)| request.phase == IterationBatchPhase::Decode)
+            .filter(|(request, _)| request.work == IterationWork::Generation)
             .count();
         self.compute_meter.record_decode_tokens(decode_steps as u64);
         resource_metrics::record_decode_tokens(decode_steps as u64);
@@ -147,7 +189,11 @@ impl SchedulerWorker {
             self.direct_iterations.len(),
             requests.len(),
         );
-        if self.telemetry.is_some() {
+        if self
+            .telemetry
+            .as_ref()
+            .is_some_and(Telemetry::is_debug_enabled)
+        {
             let mut attrs = BTreeMap::from([
                 (
                     "skippy.scheduler.batch_size".to_string(),
@@ -161,6 +207,30 @@ impl SchedulerWorker {
                             .map(|(r, _)| r.token_ids.len())
                             .sum::<usize>()
                     ),
+                ),
+                // A prefill chunk and a decode step cost very different amounts, and attention
+                // grows with the deepest context, so an iteration's time needs its mix.
+                (
+                    "skippy.scheduler.prefill_requests".to_string(),
+                    json!(requests.len() - decode_steps),
+                ),
+                (
+                    "skippy.scheduler.prefill_tokens".to_string(),
+                    json!(
+                        requests
+                            .iter()
+                            .filter(|(r, _)| r.work.phase() == IterationBatchPhase::Prefill)
+                            .map(|(r, _)| r.token_ids.len())
+                            .sum::<usize>()
+                    ),
+                ),
+                (
+                    "skippy.scheduler.decode_requests".to_string(),
+                    json!(decode_steps),
+                ),
+                (
+                    "skippy.scheduler.max_context_tokens".to_string(),
+                    json!(timing.max_context_tokens),
                 ),
                 (
                     "skippy.scheduler.batch_wait_max_ms".to_string(),
@@ -176,6 +246,67 @@ impl SchedulerWorker {
                 ),
             ]);
             insert_kv_used_cells(&mut attrs, timing.kv_used_cells);
+            if let Some(summary) = step_plan {
+                attrs.insert(
+                    "skippy.scheduler.step_policy".to_string(),
+                    json!(summary.policy),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_class".to_string(),
+                    json!(format!("{:?}", summary.class)),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_predicted_ms".to_string(),
+                    json!(summary.predicted_ms),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_predicted_stall_ms".to_string(),
+                    json!(summary.predicted_stall_ms),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_shrunk".to_string(),
+                    json!(summary.shrunk),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_held".to_string(),
+                    json!(summary.held.total()),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_held_stall_cap".to_string(),
+                    json!(summary.held.stall_cap),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_held_later_group".to_string(),
+                    json!(summary.held.later_group),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_held_barrier".to_string(),
+                    json!(summary.held.barrier),
+                );
+                attrs.insert(
+                    "skippy.scheduler.step_held_step_full".to_string(),
+                    json!(summary.held.step_full),
+                );
+                if summary.held.not_chosen > 0 {
+                    attrs.insert(
+                        "skippy.scheduler.step_held_not_chosen".to_string(),
+                        json!(summary.held.not_chosen),
+                    );
+                }
+                if let Some(planner) = self.step_planner.as_ref() {
+                    let debug = planner.debug_telemetry();
+                    attrs.insert(
+                        "skippy.scheduler.step_cost.observed".to_string(),
+                        json!(debug.observed_steps),
+                    );
+                    for (key, value) in debug.policy {
+                        attrs.insert(format!("skippy.scheduler.step_policy.{key}"), json!(value));
+                    }
+                    for (name, value) in debug.cost_terms {
+                        attrs.insert(format!("skippy.scheduler.step_cost.{name}"), json!(value));
+                    }
+                }
+            }
             requests
                 .iter()
                 .filter_map(|(request, _)| trace_context::sequence_context(&request.session_id))
@@ -187,35 +318,50 @@ impl SchedulerWorker {
 }
 
 /// Remove cancelled requests before a direct batch enters native execution.
-fn retain_active(batch: Vec<DirectIteration>) -> Vec<DirectIteration> {
-    batch
+/// Fail every queued request that is cancelled or past its deadline.
+fn drop_inactive(queue: &mut VecDeque<DirectIteration>) {
+    *queue = std::mem::take(queue)
         .into_iter()
         .filter_map(|request| match request.ensure_active() {
             Ok(()) => Some(request),
             Err(error) => {
-                request.reply.send(Err(error));
+                request.fail(error);
                 None
             }
         })
-        .collect()
+        .collect();
 }
 
-/// Align every retained request with its session's current token position.
+/// The longest session once the batch has run, which is what its deepest
+/// attention addressed. Positions cannot say: a prefill chunk leaves them
+/// empty and continues its session.
+fn deepest_context(runtime: &RuntimeState, requests: &[Runnable]) -> u64 {
+    requests
+        .iter()
+        .filter_map(|(request, _)| runtime.session_token_count(&request.session_id))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Align every retained request with its session's current token position,
+/// running any attached pre-execution hook first under the same runtime lock.
 fn align_requests(runtime: &mut RuntimeState, batch: Vec<DirectIteration>) -> Vec<Runnable> {
     batch
         .into_iter()
-        .filter_map(|request| {
-            let alignment =
-                request
-                    .ensure_active()
-                    .and_then(|()| match request.target_token_count {
-                        Some(target) => align_request(runtime, &request, target),
-                        None => Ok(None),
-                    });
+        .filter_map(|mut request| {
+            let alignment = request.ensure_active().and_then(|()| {
+                if let Some(before_execute) = request.before_execute.take() {
+                    before_execute(runtime)?;
+                }
+                match request.target_token_count {
+                    Some(target) => align_request(runtime, &request, target),
+                    None => Ok(None),
+                }
+            });
             match alignment {
                 Ok(alignment) => Some((request, alignment)),
                 Err(error) => {
-                    request.reply.send(Err(error));
+                    request.fail(error);
                     None
                 }
             }
@@ -250,10 +396,20 @@ fn align_request(
     Ok(alignment)
 }
 
+/// The runtime counts completed requests in native order, after selection
+/// and alignment. A failed batch has no usable replies, even for that prefix.
+fn complete_prefix(runnable: &mut [Runnable], executed: usize) {
+    for (request, _) in runnable.iter_mut().take(executed) {
+        if let Some(reservation) = request.reservation.take() {
+            reservation.complete();
+        }
+    }
+}
+
 /// Deliver the same terminal failure to every affected request.
 fn fail_requests(requests: Vec<Runnable>, error: InferenceError) {
     for (request, _) in requests {
-        request.reply.send(Err(error.clone()));
+        request.fail(error.clone());
     }
 }
 
@@ -310,8 +466,10 @@ fn send_outputs(
             .zip(timing.wait)
             .zip(scores)
     {
+        let consumed_tokens = request.token_ids.len();
         request.reply.send(Ok(SchedulerIterationOutcome {
             predicted: predicted.unwrap_or(-1),
+            consumed_tokens,
             log_probabilities,
             output,
             batch_size,

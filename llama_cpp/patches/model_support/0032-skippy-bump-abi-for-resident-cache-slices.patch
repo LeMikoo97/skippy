@@ -1,0 +1,26 @@
+From 9b64951cfa8bbf243ebbadfb3ef001ddc43adf3f Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 8 Dec 2026 11:17:33 +1100
+Subject: [PATCH 32/32] skippy: bump native ABI for resident cache slice
+ exports
+
+---
+ include/skippy/common.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/skippy/common.h b/include/skippy/common.h
+index 625598b0d..465c7bf45 100644
+--- a/include/skippy/common.h
++++ b/include/skippy/common.h
+@@ -46,7 +46,7 @@ extern "C" {
+ 
+ #define SKIPPY_ABI_VERSION_MAJOR 0
+ #define SKIPPY_ABI_VERSION_MINOR 1
+-#define SKIPPY_ABI_VERSION_PATCH 91
++#define SKIPPY_ABI_VERSION_PATCH 92
+ 
+ #if defined(_MSC_VER)
+ #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
+-- 
+2.54.0 (Apple Git-157)
+

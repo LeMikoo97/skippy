@@ -11,6 +11,7 @@ pub mod model_capacity;
 mod platform;
 pub mod probe;
 mod rocm;
+mod vulkan;
 
 use cuda::*;
 use environment::*;
@@ -98,13 +99,7 @@ fn has_rocm_label(gpus: &[HostGpuProfile]) -> bool {
 
 fn detect_vulkan_profile() -> Option<HostVulkanProfile> {
     let api_version = std::env::var("SKIPPY_VULKAN_API_VERSION").ok();
-    let enabled = std::env::var("SKIPPY_VULKAN_AVAILABLE")
-        .ok()
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    if enabled || api_version.is_some() || command_output("vulkaninfo", &["--summary"]).is_some() {
-        return Some(HostVulkanProfile { api_version });
-    }
-    None
+    vulkan::available(api_version.is_some()).then_some(HostVulkanProfile { api_version })
 }
 
 fn apply_gpu_arch_overrides(gpus: &mut [HostGpuProfile]) {
@@ -131,6 +126,7 @@ fn apply_gpu_arch_overrides_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};

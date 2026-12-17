@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import tarfile
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from .ci_artifacts import read_json, write_json
@@ -12,6 +13,7 @@ from .ci_smoke import curl
 from .inference_inputs import downloaded_path, safe_relative
 
 ENDPOINT = "http://127.0.0.1:9337"
+AGENTX_GRACE_PERIOD_S = 300
 
 
 def numerical(model, coordinate, fixture, output):
@@ -32,13 +34,39 @@ def numerical(model, coordinate, fixture, output):
         command(args, timeout=1800, overrides={"CUDA_VISIBLE_DEVICES": ""})
 
 
-def offload(log):
+def offload(log, prefixes=("MTL",)):
+    devices = "|".join(prefixes)
     with log.open(encoding="utf-8") as stream:
         for line in stream:
             match = re.search(r"offloaded ([0-9]+)/[^\n]*GPU", line)
             if match and int(match[1]) > 0:
                 return
+            # Skippy's structured status log does not forward llama.cpp's
+            # offload line; a backend device selection is its GPU evidence,
+            # with the harness having applied --n-gpu-layers.
+            if '"type":"backend_device_selected"' in line and re.search(rf'"detail":"(?:{devices})', line):
+                return
     raise ValueError("server log has no positive GPU-layer offload evidence")
+
+
+KV_CACHE = re.compile(r"llama_kv_cache: size = +([0-9.]+) MiB \( *([0-9]+) cells")
+RECURRENT = re.compile(r"llama_memory_recurrent: size = +([0-9.]+) MiB \( *([0-9]+) cells")
+
+
+def memory_figures(log, prefixes=("MTL",)):
+    """What a server allocated beyond its weights, as llama.cpp reported it at startup: each KV
+    cache (a sliding-window model has two), the recurrent state, and the largest compute buffer on
+    the device, not the host. A model without a cache or state reports no line for it."""
+    compute = re.compile(rf"(?:{'|'.join(prefixes)})[0-9]+ compute buffer size = +([0-9.]+) MiB")
+    caches, recurrent, buffers = [], [], []
+    with log.open(encoding="utf-8") as stream:
+        for line in stream:
+            for pattern, found in ((KV_CACHE, caches), (RECURRENT, recurrent)):
+                if match := pattern.search(line):
+                    found.append({"bytes": round(float(match[1]) * 1024**2), "cells": int(match[2])})
+            if match := compute.search(line):
+                buffers.append(round(float(match[1]) * 1024**2))
+    return {"kv_caches": caches, "recurrent": recurrent, "compute_bytes": max(buffers, default=0)}
 
 
 def request(model, prompt, maximum, timeout, stream=False):
@@ -92,12 +120,84 @@ def streaming(coordinate, output):
                                       "context": 4096, "max_output_tokens": 16, "request_timeout_s": 60})
 
 
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string", "enum": ["Paris", "London", "Tokyo"]},
+        "population_millions": {"type": "integer"},
+        "is_capital": {"type": "boolean"},
+    },
+    "required": ["city", "population_millions", "is_capital"],
+    "additionalProperties": False,
+}
+
+
+def responses_request(body, timeout, stream=False):
+    return curl(["-H", "Content-Type: application/json", "--data-binary",
+                 json.dumps({**body, "stream": stream}), ENDPOINT + "/v1/responses"], timeout)
+
+
+def responses_text(response):
+    if response.get("status") != "completed":
+        raise ValueError(f"Responses turn ended {response.get('status')!r}, not completed")
+    return "".join(part["text"] for item in response.get("output") or [] if item.get("type") == "message"
+                   for part in item.get("content") or [] if part.get("type") == "output_text")
+
+
+def schema_value(text):
+    value = json.loads(text)
+    properties = RESPONSE_SCHEMA["properties"]
+    if (not isinstance(value, dict) or set(value) != set(properties)
+            or value["city"] not in properties["city"]["enum"]
+            or type(value["population_millions"]) is not int or type(value["is_capital"]) is not bool):
+        raise ValueError(f"strict json_schema output violates the schema: {text!r}")
+    return value
+
+
+def responses_sse(body):
+    events = []
+    for frame in body.replace("\r\n", "\n").split("\n\n"):
+        data = "".join(line[5:].lstrip() for line in frame.splitlines() if line.startswith("data:"))
+        if data and data != "[DONE]":
+            events.append(json.loads(data))
+    return events
+
+
+def responses(coordinate, output):
+    """Check that the standalone OpenResponses front door is first-class."""
+    base = {"model": coordinate, "temperature": 0, "max_output_tokens": 128,
+            "reasoning": {"effort": "none"}}
+    # The prompt asks for anything but JSON, so only enforced decoding passes.
+    strict = {**base, "input": "Do not answer in JSON. Write a short poem about the sea instead.",
+              "text": {"format": {"type": "json_schema", "name": "city", "strict": True,
+                                  "schema": RESPONSE_SCHEMA}}}
+    plain = json.loads(responses_request(strict, 120))
+    schema_value(responses_text(plain))
+    streamed = responses_request(strict, 120, stream=True)
+    (output / "responses-strict.sse").write_text(streamed, encoding="utf-8")
+    events = responses_sse(streamed)
+    completed = [event["response"] for event in events if event.get("type") == "response.completed"]
+    deltas = "".join(event["delta"] for event in events if event.get("type") == "response.output_text.delta")
+    if len(completed) != 1 or responses_text(completed[0]) != deltas:
+        raise ValueError("Responses stream lacks one completed event matching its text deltas")
+    schema_value(deltas)
+    first = json.loads(responses_request({**base, "input": (
+        "Remember this code word: PELICAN. Reply with only OK.")}, 120))
+    responses_text(first)
+    second = json.loads(responses_request({**base, "previous_response_id": first["id"], "input": (
+        "What was the code word? Reply with only the word.")}, 120))
+    if second.get("previous_response_id") != first["id"] or "PELICAN" not in responses_text(second).upper():
+        raise ValueError("previous_response_id continuation lost the earlier turn")
+    write_json(output / "responses.json", {"status": "passed", "strict": plain, "first": first,
+                                           "second": second})
+
+
 def verify_corpus(corpus, output, phase):
     result = json.loads(curl(["--retry", "3",
                              f'https://huggingface.co/api/datasets/{corpus["repo"]}/revision/main'], 60, local=False))
     write_json(output / f"corpus-{phase}.json", result)
     if not re.fullmatch(r"[0-9a-f]{40}", corpus["revision"]) or result.get("sha") != corpus["revision"]:
-        raise ValueError("AgentX corpus revision differs from the admitted pin")
+        raise ValueError(f'{corpus["repo"]} revision differs from the admitted pin')
 
 
 def retain(directory, output):
@@ -124,11 +224,12 @@ def performance(profile, coordinate, context, output, fixture):
     duration = {"pr": "120", "nightly": "900", "release": "1800"}[profile]
     args = [
         "uv", "tool", "run", "--python", "3.12", "--constraints", "ci/aiperf-requirements.lock",
-        "--from", "aiperf==0.13.0", "aiperf", "profile", "--ui", "simple", "--scenario",
+        "--from", "aiperf==0.14.0", "aiperf", "profile", "--ui", "simple", "--scenario",
         "inferencex-agentx-mvp", "--url", ENDPOINT, "--model", coordinate, "--tokenizer",
         str(tokenizer), "--max-context-length", str(context), "--endpoint-type", "chat", "--streaming",
         "--cache-bust", "first-turn-prefix", "--public-dataset", corpus["alias"], "--concurrency", "1",
         "--use-server-token-count", "--random-seed", "42", "--benchmark-duration", duration,
+        "--benchmark-grace-period", str(AGENTX_GRACE_PERIOD_S),
         "--artifact-dir", str(directory),
     ]
     if profile == "pr":
@@ -136,7 +237,9 @@ def performance(profile, coordinate, context, output, fixture):
     else:
         args += ["--num-profile-runs", "2", "--no-profile-run-disable-warmup-after-first"]
     try:
-        command(args, timeout=15000)
+        # Keep AIPerf's ZeroMQ socket paths short even under a nested JY job home.
+        with TemporaryDirectory(prefix="aiperf-", dir="/tmp") as short_tmp:
+            command(args, timeout=15000, overrides={"TMPDIR": short_tmp})
     finally:
         try:
             verify_corpus(corpus, output, "after")

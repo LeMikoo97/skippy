@@ -1,0 +1,44 @@
+name: Inference qualification retry
+# Re-run qualification legs that the lab stopped before judging them (control
+# plane errors, sign-in, blocked or unclaimed jobs, placement timeouts). Legs
+# whose candidate failed are never retried, and a retried leg still has to
+# pass. Runs protected-main code only and never reads candidate source.
+on:
+  workflow_run:
+    workflows: [Inference qualification]
+    types: [completed]
+permissions: {}
+concurrency:
+  group: inference-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+jobs:
+  retry:
+    if: >-
+      github.repository == 'Mesh-LLM/skippy' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      contains(fromJSON('["pull_request_target","schedule","workflow_dispatch"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Collect leg outcomes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: inference-*-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          path: target/inference-outcomes
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Re-run legs the lab did not judge
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { retry } = require('./.github/scripts/inference-outcomes.cjs');
+            await retry({ github, context, core, directory: 'target/inference-outcomes' });

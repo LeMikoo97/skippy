@@ -53,6 +53,7 @@ fn observed_request(config: StageConfig) -> (ModelLoadRequest, Receiver<ModelOpe
             mtp_source: Default::default(),
             recurrent_rollback_tokens: 0,
             metrics_otlp_grpc: None,
+            trace: Default::default(),
             telemetry_queue_capacity: 0,
             telemetry_level: skippy_serving::telemetry::TelemetryLevel::Off,
             session_lifecycle_observer: None,

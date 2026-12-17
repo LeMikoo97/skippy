@@ -13,19 +13,19 @@
     "deploy:prebuilt:beta": "cf deploy out --mode beta"
   },
   "dependencies": {
-    "next": "16.4.6",
+    "next": "16.5.0",
     "nextra": "4.6.1",
     "nextra-theme-docs": "4.6.1",
-    "react": "19.1.0",
-    "react-dom": "19.1.0"
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@types/node": "^24.10.0",
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
-    "cf": "^1.0.0-rc.1",
-    "pagefind": "^1.4.0",
-    "typescript": "^5.9.3"
+    "@types/node": "^24.19.4",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "cf": "^1.0.0-rc.7",
+    "pagefind": "^1.6.0",
+    "typescript": "^6.0.3"
   },
   "engines": {
     "node": ">=22.23.0"

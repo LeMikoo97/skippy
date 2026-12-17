@@ -1,0 +1,172 @@
+From 29cc371b99a15051640edbcbc3efe7641293a2ab Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 9 Dec 2026 16:30:19 +1100
+Subject: [PATCH] ggml-metal: multi-token ssm_conv_update
+
+ssm_conv_update takes kernel_ssm_conv_update_f32_mt for 2 <= nc <= 16 and n_t > 1: the nc - 1 history columns are staged in threadgroup SRAM, tokens are spread over tpitg.y, and the final nc - 1 columns are written back to the cache.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 28 ++++++++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 21 ++++++++
+ ggml/src/ggml-metal/kernels/ssm.metal     | 63 +++++++++++++++++++++++
+ 4 files changed, 113 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 73d505e9a..26c0e12ea 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -694,6 +694,34 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_update(
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_update_mt(ggml_metal_library_t lib, const ggml_tensor * op) {
++    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
++
++    const int32_t nc   = op->src[2]->ne[0];
++    const bool    silu = ggml_get_op_params_i32(op, 0) != 0;
++
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_ssm_conv_update_%s_mt", ggml_type_name(op->src[0]->type));
++    snprintf(name, 256, "%s_nc=%d_silu=%d", base, nc, silu ? 1 : 0);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++        ggml_metal_cv_set_bool (cv, silu, FC_SSM_CONV + 1);
++        ggml_metal_cv_set_int32(cv, nc,   FC_SSM_CONV + 2);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    res.smem = 32 * 16 * sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan(ggml_metal_library_t lib, const ggml_tensor * op, bool tail)  {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 631988f8e..edb15187f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -133,6 +133,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_update   (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_update_mt(ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_ssd_mma  (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv              (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index e9eacaca6..8b2d08b51 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -1995,6 +1995,27 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+         /*.offs_next =*/ offs_next,
+     };
+ 
++    if (n_t > 1 && nc >= 2 && nc <= 16) {
++        const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
++        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_update_mt(lib, op);
++        if (pipeline.pipeline &&
++            ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256 &&
++            props_dev->max_theadgroup_memory_size >= pipeline.smem) {
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s),  1);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),  2);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c),  3);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 4);
++            ggml_metal_encoder_set_buffer  (enc, bid_next,                     5);
++            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++            ggml_metal_encoder_dispatch_threadgroups(enc, (nr + 31) / 32, n_s, 1, 32, 8, 1);
++
++            return n_fuse;
++        }
++    }
++
+     auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_update(lib, op);
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index 09572a915..e285ed6ca 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -125,6 +125,69 @@ kernel void kernel_ssm_conv_update_f32(
+     }
+ }
+ 
++// Multi-token ssm_conv_update: stages the nc - 1 history columns into threadgroup SRAM before
++// processing tokens in parallel across tpitg.y and writing the final nc - 1 columns back to `next`.
++kernel void kernel_ssm_conv_update_f32_mt(
++        constant ggml_metal_kargs_ssm_conv_update & args,
++        device const char * src0,
++        device const char * src1,
++        device const char * src2,
++        device      float * dst,
++        device       char * next,
++        threadgroup float * sh_s [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]]) {
++    constexpr short NR = 32;
++    constexpr short BT = 8;
++
++    const int64_t ir = (int64_t) tgpig.x * NR + tpitg.x;
++    const int64_t is = tgpig.y;
++    const int     nc = FC_ssm_conv_nc;
++    const bool    valid_ir = ir < args.nr;
++
++    if (valid_ir) {
++        device const float * s = (device const float *)(src0 + ir * args.nb01 + is * args.nb02);
++        for (short j = tpitg.y; j < nc - 1; j += BT) {
++            sh_s[tpitg.x * 16 + j] = s[j];
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (!valid_ir) {
++        return;
++    }
++
++    device const float * c = (device const float *)(src2 + ir * args.nb21);
++    float w[16];
++    for (int j = 0; j < nc; ++j) {
++        w[j] = c[j];
++    }
++
++    device const char * x = src1 + ir * args.nb10 + is * args.nb12;
++    device float * y      = dst + ir + args.nr * args.n_t * is;
++    device float * n      = (device float *)(next + args.offs_next + is * args.nb_next) + (nc - 1) * ir;
++
++    for (int64_t t = tpitg.y; t < args.n_t; t += BT) {
++        float sumf = 0.0f;
++        for (int j = 0; j < nc; ++j) {
++            const int64_t col = t - (nc - 1) + j;
++            const float val = col < 0
++                ? sh_s[tpitg.x * 16 + (nc - 1 + col)]
++                : *((device const float *)(x + (uint64_t) col * args.nb11));
++            sumf += val * w[j];
++        }
++        y[args.nr * t] = FC_ssm_conv_silu ? sumf / (1.0f + exp(-sumf)) : sumf;
++    }
++
++    for (short j = tpitg.y; j < nc - 1; j += BT) {
++        const int64_t col = args.n_t - (nc - 1) + j;
++        n[j] = col < 0
++            ? sh_s[tpitg.x * 16 + (nc - 1 + col)]
++            : *((device const float *)(x + (uint64_t) col * args.nb11));
++    }
++}
++
+ constant short FC_ssm_conv_bs   [[function_constant(FC_SSM_CONV + 0)]];
+ 
+ // Batched version: each threadgroup processes multiple tokens for better efficiency
+-- 
+2.54.0 (Apple Git-157)

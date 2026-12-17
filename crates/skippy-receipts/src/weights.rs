@@ -101,7 +101,8 @@ impl ByteSource for Charged<'_> {
     }
 }
 
-use crate::dequant::dequantize_row;
+use crate::activation_rounding::WeightRounding;
+use crate::dequant::{dequantize_row, dequantize_row_with};
 use crate::ggml_types::type_layout;
 use crate::shards::Shards;
 
@@ -431,10 +432,21 @@ impl WeightFile {
 
     /// Dequantized row `row` of a 2D weight, in f64.
     pub fn row(&self, name: &str, row: u64) -> Result<Vec<f64>> {
+        self.row_with(name, row, WeightRounding::Exact)
+    }
+
+    /// Dequantized row `row` of a 2D weight under `rounding`, in f64.
+    pub(crate) fn row_with(
+        &self,
+        name: &str,
+        row: u64,
+        rounding: WeightRounding,
+    ) -> Result<Vec<f64>> {
         let (t, _, n) = self.decoded_rows(name)?;
         let (offset, len) = self.row_range(name, row)?;
         let raw = self.read(offset, len, false)?;
-        dequantize_row(t.ggml_type, &raw, n).with_context(|| format!("dequantize {name} row {row}"))
+        dequantize_row_with(t.ggml_type, &raw, n, rounding)
+            .with_context(|| format!("dequantize {name} row {row}"))
     }
 
     /// Row `row` of a Q4_K or Q5_K weight as its sub-blocks of 32 values.

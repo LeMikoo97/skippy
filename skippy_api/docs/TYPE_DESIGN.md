@@ -1,4 +1,4 @@
-# Types that make the PR #2481 bug classes unrepresentable
+# Types that make the Mesh-LLM/mesh-llm#2481 bug classes unrepresentable
 
 ```yaml
 for: skippy_api (C++23), skippy-api-rs bridge
@@ -47,7 +47,7 @@ attached. Put the rule in the error message.
 
 ```cpp
 // poison.h — C++26 reasons on deleted functions, degraded gracefully
-#if defined(__cpp_deleted_function) && __cpp_deleted_function >= 202403L
+#if defined(__cpp_deleted_function) && __cpp_deleted_function >= 202403L && __cplusplus > 202302L
 #define SKIPPY_DELETE(reason) = delete(reason)
 #else
 #define SKIPPY_DELETE(reason) = delete

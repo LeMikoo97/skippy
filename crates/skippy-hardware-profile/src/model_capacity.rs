@@ -12,9 +12,10 @@ pub fn local_model_fit_budget_bytes() -> u64 {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
-        let ram = system.total_memory();
+        let ram = sysinfo::System::new().map_or(0, |mut system| {
+            system.refresh_memory();
+            system.total_memory()
+        });
         nvidia_capacity()
             .or_else(|| rocm_capacity(ram))
             .or_else(intel_capacity)
@@ -27,7 +28,7 @@ pub fn local_model_fit_budget_bytes() -> u64 {
 /// Host RAM `(total, available)` in bytes, bounded by any cgroup memory limit.
 /// Returns `None` when the OS reports no total memory.
 pub fn host_memory_bytes() -> Option<(u64, u64)> {
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     system.refresh_memory();
     let total = system.total_memory();
     (total > 0).then(|| {

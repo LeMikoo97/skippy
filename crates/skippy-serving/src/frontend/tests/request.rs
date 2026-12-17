@@ -18,6 +18,24 @@ fn chat_runtime_feature_guard_allows_noop_parity_fields() {
     ensure_chat_runtime_features_supported(&request).unwrap();
 }
 
+#[test]
+fn public_response_format_overrides_default_native_constraints() {
+    let defaults = EmbeddedOpenAiRequestDefaults {
+        json_schema: Some(json!({"type":"object", "required":["default_only"]})),
+        ..Default::default()
+    };
+    for format in [json!({"type":"text"}), json!({"type":"json_object"})] {
+        let mut request = chat_request_with(&json!({"response_format":format}));
+        apply_chat_request_defaults(&mut request, &defaults).unwrap();
+        assert!(!request.extra.contains_key("json_schema"));
+        let options = chat_template_options(&request, &defaults).unwrap();
+        assert_eq!(
+            options.json_schema.is_some(),
+            format["type"] == "json_object"
+        );
+    }
+}
+
 /// A one-message chat request with `extra` fields merged in.
 fn chat_request_with(extra: &serde_json::Value) -> GenerationRequest {
     let mut payload = json!({
@@ -924,7 +942,7 @@ fn reasoning_effort_modes_reach_chat_template_kwargs() {
 }
 
 #[test]
-fn explicit_chat_template_kwargs_override_reasoning_effort_and_preserve_custom_values() {
+fn explicit_reasoning_effort_overrides_template_kwargs_and_preserves_custom_values() {
     let request: GenerationRequest = serde_json::from_value::<ChatCompletionRequest>(json!({
         "model": "jc-builds/SmolLM2-135M-Instruct-Q4_K_M-GGUF:Q4_K_M",
         "messages": [{"role": "user", "content": "hello"}],
@@ -938,12 +956,28 @@ fn explicit_chat_template_kwargs_override_reasoning_effort_and_preserve_custom_v
         chat_template_options(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
     let kwargs: Value =
         serde_json::from_str(options.chat_template_kwargs.as_deref().unwrap()).unwrap();
-    assert_eq!(kwargs["reasoning_effort"], "max");
+    assert_eq!(kwargs["reasoning_effort"], "high");
     assert_eq!(kwargs["custom_mode"], 7);
 }
 
 #[test]
-fn provider_enable_thinking_overrides_chat_template_thinking() {
+fn explicit_reasoning_effort_wins_over_deployment_template_kwargs() {
+    let defaults = EmbeddedOpenAiRequestDefaults {
+        chat_template_kwargs: Some(json!({"enableThinking": true, "custom_mode": 7})),
+        ..Default::default()
+    };
+    let request = chat_request_with(&json!({"reasoning_effort": "none"}));
+    let options = chat_template_options(&request, &defaults).unwrap();
+    assert_eq!(options.enable_thinking, Some(false));
+    let kwargs: Value =
+        serde_json::from_str(options.chat_template_kwargs.as_deref().unwrap()).unwrap();
+    assert_eq!(kwargs["enableThinking"], false);
+    assert_eq!(kwargs["reasoning_effort"], "none");
+    assert_eq!(kwargs["custom_mode"], 7);
+}
+
+#[test]
+fn explicit_disable_overrides_provider_enable_thinking() {
     let request: GenerationRequest = serde_json::from_value::<ChatCompletionRequest>(json!({
         "model": "jc-builds/SmolLM2-135M-Instruct-Q4_K_M-GGUF:Q4_K_M",
         "messages": [{"role": "user", "content": "hello"}],
@@ -955,7 +989,7 @@ fn provider_enable_thinking_overrides_chat_template_thinking() {
 
     let options =
         chat_template_options(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
-    assert_eq!(options.enable_thinking, Some(true));
+    assert_eq!(options.enable_thinking, Some(false));
     assert_eq!(options.reasoning_format, Some(ChatReasoningFormat::Auto));
 }
 
@@ -1069,6 +1103,30 @@ fn logit_bias_is_enabled() {
     assert_eq!(sampling.logit_bias[0].bias, -50.0);
     assert_eq!(sampling.logit_bias[1].token_id, 456);
     assert_eq!(sampling.logit_bias[1].bias, 12.5);
+}
+
+#[test]
+fn manual_thinking_budget_takes_precedence_over_effort_and_legacy_budgets() {
+    use skippy_runtime::ReasoningBudget;
+
+    let request = chat_request_with(&json!({
+        "reasoning": {"enabled": true, "max_tokens": 1024},
+        "reasoning_effort": "medium",
+        "reasoning_budget_tokens": 512,
+        "max_completion_tokens": 2048
+    }));
+    let sampling =
+        chat_sampling_config(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
+    assert_eq!(sampling.reasoning_budget, ReasoningBudget::Explicit(1024));
+    assert_eq!(request.effective_max_tokens(), Some(2048));
+
+    let request = chat_request_with(&json!({
+        "reasoning_effort": "medium",
+        "reasoning_budget_tokens": 512
+    }));
+    let sampling =
+        chat_sampling_config(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
+    assert_eq!(sampling.reasoning_budget, ReasoningBudget::Capped(4096));
 }
 
 #[test]

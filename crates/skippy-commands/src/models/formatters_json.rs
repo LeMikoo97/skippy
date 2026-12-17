@@ -15,7 +15,7 @@ use skippy_model_hf::search::{SearchArtifactFilter, SearchHit, SearchSort};
 use std::path::Path;
 
 fn show_payload(details: &ModelDetails, variants: Option<&[ModelDetails]>) -> Value {
-    json!({
+    let mut report = json!({
         "display_name": details.exact_ref,
         "ref": details.exact_ref,
         "type": model_kind_code(details.kind),
@@ -34,7 +34,7 @@ fn show_payload(details: &ModelDetails, variants: Option<&[ModelDetails]>) -> Va
             .unwrap_or_default()
             .iter()
             .map(|variant| {
-                json!({
+                let mut row = json!({
                     "display_name": variant.exact_ref,
                     "ref": variant.exact_ref,
                     "type": model_kind_code(variant.kind),
@@ -45,10 +45,21 @@ fn show_payload(details: &ModelDetails, variants: Option<&[ModelDetails]>) -> Va
                         .as_deref()
                         .and_then(fit_code_for_size_label),
                     "download_url": variant.download_url,
-                })
+                });
+                if let Some(bundle) = variant.onnx_bundle {
+                    row["task"] = json!(bundle.task);
+                    row["variant"] = json!(bundle.variant);
+                }
+                row
             })
             .collect::<Vec<_>>(),
-    })
+    });
+    if let Some(bundle) = details.onnx_bundle {
+        report["task"] = json!(bundle.task);
+        report["variant"] = json!(bundle.variant);
+        report["capabilities"]["text"] = false.into();
+    }
+    report
 }
 
 fn download_payload(input: &DownloadRenderInput<'_>) -> Value {
@@ -165,15 +176,18 @@ impl ModelsFormatter for JsonFormatter {
         let models: Vec<Value> = rows
             .iter()
             .map(|row| {
+                let mut capabilities = capabilities_json(row.capabilities);
+                capabilities["text"] =
+                    (row.format == skippy_model_artifact::ModelFormat::Gguf).into();
                 json!({
                     "name": row.name,
-                    "type": "gguf",
+                    "type": row.format,
                     "size_bytes": row.size,
                     "size": row.size.map(super::formatters::format_installed_size),
                     "layer_count": row.layer_count,
                     "mesh_managed": row.managed_by_product,
                     "last_used_at": row.last_used_at,
-                    "capabilities": capabilities_json(row.capabilities),
+                    "capabilities": capabilities,
                     "ref": row.model_ref,
                     "show": row.show_command.as_deref(),
                     "download": row.download_command.as_deref(),
@@ -277,6 +291,7 @@ mod tests {
             exact_ref: "unsloth/Qwen3.6-35B-A3B-GGUF:BF16".to_string(),
             source: "huggingface",
             kind: "🦙 GGUF",
+                onnx_bundle: None,
             download_url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/BF16/Qwen3.6-35B-A3B-BF16-00001-of-00002.gguf".to_string(),
             size_label: Some("49.9GB".to_string()),
             description: None,
@@ -289,6 +304,7 @@ mod tests {
                 exact_ref: "unsloth/Qwen3.6-35B-A3B-GGUF:BF16".to_string(),
                 source: "huggingface",
                 kind: "🦙 GGUF",
+                onnx_bundle: None,
                 download_url: "https://example.invalid/bf16.gguf".to_string(),
                 size_label: Some("49.9GB".to_string()),
                 description: None,
@@ -300,6 +316,7 @@ mod tests {
                 exact_ref: "unsloth/Qwen3.6-35B-A3B-GGUF:Q4_K_M".to_string(),
                 source: "huggingface",
                 kind: "🦙 GGUF",
+                onnx_bundle: None,
                 download_url: "https://example.invalid/q4_k_m.gguf".to_string(),
                 size_label: Some("21.3GB".to_string()),
                 description: None,

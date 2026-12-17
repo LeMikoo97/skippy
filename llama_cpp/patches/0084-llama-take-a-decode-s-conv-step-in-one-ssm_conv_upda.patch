@@ -1,0 +1,337 @@
+From 732cfefe7e6838b907f4701131256f0990aedb9f Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Tue, 1 Dec 2026 16:32:23 +1100
+Subject: [PATCH] llama: take a decode's conv step in one ssm_conv_update
+
+A gated delta net layer's conv step built concat, cpy, ssm_conv and
+silu, each moving every conv state again. build_conv_step builds one
+ssm_conv_update over the states where build_group_states leaves them,
+then one cpy that stores its next states in the cache, which CUDA and
+Metal fold into the conv kernel.
+
+qwen35, qwen35moe, qwen3next and clover-moe use it. A step that keeps
+rollback slots or state snapshots stays on the old path, which stores
+windows of the concatenated input.
+
+On main's pin the conv states are read by build_conv_states, which under
+rs_replay reads the whole row (window and pending columns), so
+build_conv_step reads them through it too. Replay keeps rollback tokens
+(n_rs_seq > 0), so a replay step stays on the old path. qwen35 and
+qwen35moe take each group's inputs from build_qkv_group, a strided view
+when the projections are fused, which the op reads by its strides.
+---
+ src/models/clover-moe.cpp     |  9 +----
+ src/models/delta-net-base.cpp | 63 +++++++++++++++++++++++++++++++++++
+ src/models/models.h           | 25 ++++++++++++--
+ src/models/qwen35.cpp         | 19 +++--------
+ src/models/qwen35moe.cpp      | 19 +++--------
+ src/models/qwen3next.cpp      |  9 +----
+ 6 files changed, 98 insertions(+), 46 deletions(-)
+
+diff --git a/src/models/clover-moe.cpp b/src/models/clover-moe.cpp
+index bc1519d652970c17ab83dfc876ad14325e485ab3..318f9c24569cf8845d83f5fbb3375852458b1d80 100644
+--- a/src/models/clover-moe.cpp
++++ b/src/models/clover-moe.cpp
+@@ -324,21 +324,14 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
+     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
+ 
+     ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
+-    const int64_t conv_kernel_size = conv_kernel->ne[0];
+     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
+ 
+-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
++    ggml_tensor * conv_output_silu = build_conv_step(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
+ 
+     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+-    cb(conv_output_proper, "conv_output_raw", il);
+-
+-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+-    cb(conv_output_silu, "conv_output_silu", il);
+-
+     ggml_tensor * conv_qkv_mix = conv_output_silu;
+ 
+     int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 4b47e8a0fcbf2e2de3c59dc75ff6a760992c32ac..17ed65fe78ccb395a9b38d68949bedcbd6f6fa7e 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -80,6 +80,69 @@ ggml_tensor * llm_build_delta_net_base::build_conv_states(
+     return conv_states;
+ }
+ 
++ggml_tensor * llm_build_delta_net_base::build_conv_step(
++        llm_graph_input_rs * inp,
++        ggml_tensor *        conv_states_all,
++        ggml_tensor *        qkv_mixed,
++        ggml_tensor *        conv_kernel,
++        int64_t              conv_channels,
++        int                  il) {
++    ggml_tensor * conv_states = build_conv_states(inp, conv_states_all, il);
++
++    return build_conv_step(inp, conv_states_all, conv_states, qkv_mixed, conv_kernel, conv_channels, ubatch.group(0), il);
++}
++
++ggml_tensor * llm_build_delta_net_base::build_conv_step(
++        llm_graph_input_rs *       inp,
++        ggml_tensor *              conv_states_all,
++        ggml_tensor *              conv_states,
++        ggml_tensor *              qkv_mixed,
++        ggml_tensor *              conv_kernel,
++        int64_t                    conv_channels,
++        const llama_ubatch_group & g,
++        int                        il) {
++    const int64_t conv_kernel_size = conv_kernel->ne[0];
++
++    // rollback slots and snapshots store windows of the concatenated input
++    if (cparams.n_rs_seq != 0 || !group_snapshots(inp, g.i_seq, g.n_seqs).empty()) {
++        ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, conv_states, qkv_mixed, conv_kernel_size, conv_channels, g, il);
++
++        ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
++        cb(conv_output_proper, "conv_output_raw", il);
++
++        ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
++        cb(conv_output_silu, "conv_output_silu", il);
++
++        return conv_output_silu;
++    }
++
++    const int64_t n_embd_r     = (conv_kernel_size - 1)*conv_channels;
++    const int64_t n_seq_tokens = qkv_mixed->ne[1];
++
++    conv_states = ggml_reshape_3d(ctx0, build_group_states(conv_states, g), conv_kernel_size - 1, conv_channels, g.n_seqs);
++    cb(conv_states, "conv_states_reshaped", il);
++
++    ggml_tensor * conv_step = ggml_ssm_conv_update(ctx0, conv_states, qkv_mixed, conv_kernel, true);
++    cb(conv_step, "conv_step", il);
++
++    // stored right after the step, so that a backend can fold the store into it
++    ggml_tensor * next = ggml_view_2d(ctx0, conv_step, n_embd_r, g.n_seqs,
++            ggml_row_size(conv_step->type, n_embd_r),
++            ggml_row_size(conv_step->type, conv_channels*n_seq_tokens*g.n_seqs));
++    ggml_tensor * cell = ggml_view_2d(ctx0, conv_states_all, n_embd_r, g.n_seqs, conv_states_all->nb[1],
++            (inp->mctx->get_head() + g.i_seq)*conv_states_all->nb[1]);
++    ggml_tensor * write = ggml_cpy(ctx0, next, cell);
++    ggml_build_forward_expand(gf, write);
++    state_write(skippy_state_kind::recurrent_conv, conv_states_all, write, il);
++
++    ggml_tensor * conv_output_silu = ggml_view_3d(ctx0, conv_step, conv_channels, n_seq_tokens, g.n_seqs,
++            ggml_row_size(conv_step->type, conv_channels),
++            ggml_row_size(conv_step->type, conv_channels*n_seq_tokens), 0);
++    cb(conv_output_silu, "conv_output_silu", il);
++
++    return conv_output_silu;
++}
++
+ ggml_tensor * llm_build_delta_net_base::build_conv_state(
+         llm_graph_input_rs *       inp,
+         ggml_tensor *              conv_states_all,
+diff --git a/src/models/models.h b/src/models/models.h
+index d34c58c72c49b2abc7b97dbcb515d1bc1b3eedd6..79894ed8bcf95ff37bca871e92111a1ab66bd512 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -80,6 +80,27 @@ struct llm_build_delta_net_base : public llm_graph_context {
+             const llama_ubatch_group & g,
+             int                        il);
+ 
++    // the conv of each sequence's state followed by qkv_mixed, through silu, with the next conv states stored
++    // back as build_conv_state stores them; returns (channels, n_seq_tokens, n_seqs)
++    ggml_tensor * build_conv_step(
++            llm_graph_input_rs * inp,
++            ggml_tensor *        conv_states_all,
++            ggml_tensor *        qkv_mixed,
++            ggml_tensor *        conv_kernel,
++            int64_t              conv_channels,
++            int                  il);
++
++    // same, for group g of the ubatch, with the conv states of all its sequence sets read by build_rs
++    ggml_tensor * build_conv_step(
++            llm_graph_input_rs *       inp,
++            ggml_tensor *              conv_states_all,
++            ggml_tensor *              conv_states,
++            ggml_tensor *              qkv_mixed,
++            ggml_tensor *              conv_kernel,
++            int64_t                    conv_channels,
++            const llama_ubatch_group & g,
++            int                        il);
++
+     ggml_tensor * build_kda_conv1d(
+             llm_graph_input_rs * inp,
+             ggml_tensor *        conv_states_all,
+@@ -3052,7 +3073,7 @@ struct llama_model_qwen35 : public llama_model_base {
+         // the delta net of group g, from the projections and states of the whole ubatch
+         ggml_tensor * build_layer_attn_linear_group(
+              llm_graph_input_rs * inp,
+-                    ggml_tensor * conv_input,
++                    ggml_tensor * conv_output,
+                     ggml_tensor * ssm_states,
+     const llm_delta_net_pending & pending,
+                     ggml_tensor * z,
+@@ -3325,7 +3346,7 @@ struct llama_model_qwen35moe : public llama_model_base {
+         // the delta net of group g, from the projections and states of the whole ubatch
+         ggml_tensor * build_layer_attn_linear_group(
+              llm_graph_input_rs * inp,
+-                    ggml_tensor * conv_input,
++                    ggml_tensor * conv_output,
+                     ggml_tensor * ssm_states,
+     const llm_delta_net_pending & pending,
+                     ggml_tensor * z,
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index f9b2365f1fc91609d1d4b9be1c919b68ef770356..a6099de1e8cdc4f52c7598d98def772a423aa68c 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -396,18 +396,17 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
+ 
+-    const int64_t conv_kernel_size = model.layers[il].ssm_conv1d->ne[0];
+     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
+ 
+     // the states of the sequence sets of all the groups are read once
+     ggml_tensor * conv_states = build_conv_states(inp, conv_states_all, il);
+ 
+-    std::vector<ggml_tensor *> conv_inputs;
++    std::vector<ggml_tensor *> conv_outputs;
+ 
+     for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
+         const auto g = ubatch.group(ig);
+ 
+-        conv_inputs.push_back(build_conv_state(inp, conv_states_all, conv_states, build_qkv_group(qkv_mixed, g, il), conv_kernel_size, conv_channels, g, il));
++        conv_outputs.push_back(build_conv_step(inp, conv_states_all, conv_states, build_qkv_group(qkv_mixed, g, il), model.layers[il].ssm_conv1d, conv_channels, g, il));
+     }
+ 
+     ggml_tensor * ssm_states = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
+@@ -417,7 +416,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     ggml_tensor * output = nullptr;
+ 
+     for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
+-        ggml_tensor * output_g = build_layer_attn_linear_group(inp, conv_inputs[ig], ssm_states, pending, z, beta, alpha, ubatch.group(ig), il);
++        ggml_tensor * output_g = build_layer_attn_linear_group(inp, conv_outputs[ig], ssm_states, pending, z, beta, alpha, ubatch.group(ig), il);
+ 
+         output = output ? ggml_concat(ctx0, output, output_g, 1) : output_g;
+     }
+@@ -431,7 +430,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+ 
+ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear_group(
+         llm_graph_input_rs *          inp,
+-        ggml_tensor *                 conv_input,
++        ggml_tensor *                 conv_output,
+         ggml_tensor *                 ssm_states,
+         const llm_delta_net_pending & pending,
+         ggml_tensor *                 z,
+@@ -473,18 +472,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear_group(
+ 
+     ggml_tensor * ssm_states_all = inp->mctx->get_s_l(il);
+ 
+-    ggml_tensor * conv_kernel = model.layers[il].ssm_conv1d;
+-
+     ggml_tensor * state = ggml_reshape_4d(ctx0, build_group_states(ssm_states, g), head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+-    cb(conv_output_proper, "conv_output_raw", il);
+-
+-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+-    cb(conv_output_silu, "conv_output_silu", il);
+-
+-    ggml_tensor * conv_qkv_mix = conv_output_silu;
++    ggml_tensor * conv_qkv_mix = conv_output;
+ 
+     // Calculate the total conv dimension
+     int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index e2ea08ef094bce33803de659bcc4b14628aaefeb..6293fe888605ed900995803d52bf694d259bf7a4 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -359,13 +359,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
+ 
+-    const int64_t conv_kernel_size = model.layers[il].ssm_conv1d->ne[0];
+     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
+ 
+     // the states of the sequence sets of all the groups are read once
+     ggml_tensor * conv_states = build_conv_states(inp, conv_states_all, il);
+ 
+-    std::vector<ggml_tensor *> conv_inputs;
++    std::vector<ggml_tensor *> conv_outputs;
+ 
+     for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
+         const auto g = ubatch.group(ig);
+@@ -373,7 +372,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+         ggml_tensor * qkv_g = ggml_reshape_3d(ctx0, build_group_tokens(qkv_mixed, g), qkv_mixed->ne[0], g.n_seq_tokens, g.n_seqs);
+         cb(qkv_g, "linear_attn_qkv_mixed", il);
+ 
+-        conv_inputs.push_back(build_conv_state(inp, conv_states_all, conv_states, qkv_g, conv_kernel_size, conv_channels, g, il));
++        conv_outputs.push_back(build_conv_step(inp, conv_states_all, conv_states, qkv_g, model.layers[il].ssm_conv1d, conv_channels, g, il));
+     }
+ 
+     ggml_tensor * ssm_states = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
+@@ -383,7 +382,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+     ggml_tensor * output = nullptr;
+ 
+     for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
+-        ggml_tensor * output_g = build_layer_attn_linear_group(inp, conv_inputs[ig], ssm_states, pending, z, beta, alpha, ubatch.group(ig), il);
++        ggml_tensor * output_g = build_layer_attn_linear_group(inp, conv_outputs[ig], ssm_states, pending, z, beta, alpha, ubatch.group(ig), il);
+ 
+         output = output ? ggml_concat(ctx0, output, output_g, 1) : output_g;
+     }
+@@ -397,7 +396,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+ 
+ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_group(
+         llm_graph_input_rs *          inp,
+-        ggml_tensor *                 conv_input,
++        ggml_tensor *                 conv_output,
+         ggml_tensor *                 ssm_states,
+         const llm_delta_net_pending & pending,
+         ggml_tensor *                 z,
+@@ -433,18 +432,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_group(
+ 
+     ggml_tensor * ssm_states_all = inp->mctx->get_s_l(il);
+ 
+-    ggml_tensor * conv_kernel = model.layers[il].ssm_conv1d;
+-
+     ggml_tensor * state = ggml_reshape_4d(ctx0, build_group_states(ssm_states, g), head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+-    cb(conv_output_proper, "conv_output_raw", il);
+-
+-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+-    cb(conv_output_silu, "conv_output_silu", il);
+-
+-    ggml_tensor * conv_qkv_mix = conv_output_silu;
++    ggml_tensor * conv_qkv_mix = conv_output;
+ 
+     // Calculate the total conv dimension
+     int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
+index 58a4801a4f0c8af28f50acf56dac85b6b3a59273..6e513f59e3efb2d6c3adca344df7256c2d65d1c6 100644
+--- a/src/models/qwen3next.cpp
++++ b/src/models/qwen3next.cpp
+@@ -446,21 +446,14 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
+     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
+ 
+     ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
+-    const int64_t conv_kernel_size = conv_kernel->ne[0];
+     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
+ 
+-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
++    ggml_tensor * conv_output_silu = build_conv_step(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
+ 
+     ggml_tensor * state = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, skippy_state_kind::recurrent_ssm, il);
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+-    cb(conv_output_proper, "conv_output_raw", il);
+-
+-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+-    cb(conv_output_silu, "conv_output_silu", il);
+-
+     ggml_tensor * conv_qkv_mix = conv_output_silu;
+ 
+     // Calculate the total conv dimension

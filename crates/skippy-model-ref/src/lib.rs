@@ -4,7 +4,7 @@ use std::{error::Error, fmt, path::Path, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-pub const SAFETENSORS_SERVING_GUIDANCE: &str = "Skippy serves GGUF models only. Convert the SafeTensors checkpoint to GGUF or select a published GGUF.";
+pub const SAFETENSORS_SERVING_GUIDANCE: &str = "Convert the SafeTensors checkpoint to GGUF or select a supported published GGUF or ONNX model bundle.";
 
 pub fn is_safetensors_model_ref(reference: &str) -> bool {
     let reference = reference
@@ -14,6 +14,27 @@ pub fn is_safetensors_model_ref(reference: &str) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     reference.ends_with(".safetensors") || reference.ends_with(".safetensors.index.json")
+}
+
+/// `true` when a reference or selector names a whisper.cpp speech model file,
+/// which uses the `.bin` extension. Like [`is_safetensors_model_ref`], the
+/// query/fragment suffix is dropped before the check.
+pub fn is_speech_ggml_reference(reference: &str) -> bool {
+    reference
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .ends_with(".bin")
+}
+
+/// The stable distribution identity of a whisper.cpp speech model file: the
+/// file name without its `.bin` extension.
+pub fn normalize_speech_distribution_id(file: &str) -> Option<String> {
+    let basename = Path::new(file).file_name()?.to_str()?;
+    let stem = basename.strip_suffix(".bin")?;
+    (!stem.is_empty()).then(|| stem.to_string())
 }
 
 /// Reject checkpoint references before invoking the GGUF reader. A GGUF part

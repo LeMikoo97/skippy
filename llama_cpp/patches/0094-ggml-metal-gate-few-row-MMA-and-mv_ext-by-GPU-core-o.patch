@@ -1,0 +1,269 @@
+From 7f11b2163e13f9842a12fef93ef12f13116a33c5 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 7 Dec 2026 17:10:24 +1100
+Subject: [PATCH] ggml-metal: gate few-row MMA and mv_ext by GPU core occupancy
+
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp |  14 +++
+ ggml/src/ggml-metal/ggml-metal-common.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  17 ++-
+ tests/test-skippy-metal-hw-policy.cpp     | 139 +++++++++++++++++++++-
+ 4 files changed, 168 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index e8c3cdcc1..af3b2cb96 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -159,6 +159,20 @@ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
+     return ggml_metal_mul_mv_mma_type_supported(op->src[0]->type) && op->src[1]->type == GGML_TYPE_F32;
+ }
+ 
++bool ggml_metal_op_mul_mat_occupancy_ok(const struct ggml_tensor * op, int64_t rows_per_tg, int64_t cols_per_tg, uint32_t gpu_core_count) {
++    if (gpu_core_count == 0 || rows_per_tg <= 0) {
++        return true;
++    }
++
++    const ggml_tensor * src0 = op->src[0];
++    const ggml_tensor * src1 = op->src[1];
++    const int64_t tg_rows    = (src0->ne[1] + rows_per_tg - 1) / rows_per_tg;
++    const int64_t tg_cols    = cols_per_tg > 0 ? (src1->ne[1] + cols_per_tg - 1) / cols_per_tg : 1;
++    const int64_t tg_count   = tg_rows * tg_cols * src1->ne[2] * src1->ne[3];
++
++    return tg_count >= (int64_t) gpu_core_count;
++}
++
+ // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)
+ // the type indicates whether it is a source range (i.e. ops read data from it) or a destination range (i.e. ops write data to it)
+ struct ggml_mem_range {
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index c86d92b9d..e2596bbc7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -57,6 +57,7 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
+ 
+ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
++bool ggml_metal_op_mul_mat_occupancy_ok(const struct ggml_tensor * op, int64_t rows_per_tg, int64_t cols_per_tg, uint32_t gpu_core_count);
+ 
+ // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
+ enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 18df6e967..e9eacaca6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2890,7 +2890,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+         return ggml_metal_op_fwht(ctx, idx);
+     }
+ 
+-    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
++    if (props_dev->has_simdgroup_mm &&
++        ggml_metal_op_mul_mat_use_mma(op) &&
++        (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm) ||
++         ggml_metal_op_mul_mat_occupancy_ok(op, 8, 8, props_dev->gpu_core_count))) {
+         return ggml_metal_op_mul_mat_mma(ctx, idx);
+     }
+ 
+@@ -2911,7 +2914,19 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+ 
+     // first try to use small-batch mat-mv kernels
+     // these should be efficient for BS [2, ~8]
++    const int64_t ext_r0ptg = (ne00 % 256 == 0 && ne11 < 3) ? 4 : (ne00 % 128 == 0 ? 8 : 16);
++    int16_t       ext_r1ptg = 4;
++    // mirrors r1ptg below; a ne11 outside [2, 8] never takes mul_mv_ext, so the gate result is unused
++    switch (ne11) {
++        case 2:         ext_r1ptg = 2; break;
++        case 3: case 6: ext_r1ptg = 3; break;
++        case 4: case 7:
++        case 8:         ext_r1ptg = 4; break;
++        case 5:         ext_r1ptg = 5; break;
++        default:        break;
++    }
+     if (op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
++        ggml_metal_op_mul_mat_occupancy_ok(op, ext_r0ptg, ext_r1ptg, props_dev->gpu_core_count) &&
+         (
+          (
+           (
+diff --git a/tests/test-skippy-metal-hw-policy.cpp b/tests/test-skippy-metal-hw-policy.cpp
+index 2a7987836..d4c065e6a 100644
+--- a/tests/test-skippy-metal-hw-policy.cpp
++++ b/tests/test-skippy-metal-hw-policy.cpp
+@@ -1,4 +1,4 @@
+-// Metal hardware properties probe and typed chunk policy verification.
++// Metal hardware properties probe, typed chunk policy, and occupancy-gated mul_mat across c=1..16.
+ 
+ #include "ggml-backend.h"
+ #include "ggml-metal.h"
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -31,12 +32,20 @@ constexpr uint64_t TAG = 0x51a7;
+ 
+ std::mutex                                g_mutex;
+ std::vector<skippy_gpu_command_timing_v1> g_timings;
++std::vector<std::string>                  g_compiled_pipelines;
+ 
+ void on_timing(const skippy_gpu_command_timing_v1 * timing, void *) {
+     std::lock_guard<std::mutex> lock(g_mutex);
+     g_timings.push_back(*timing);
+ }
+ 
++void on_native_span(const skippy_native_span_v1 * span, void *) {
++    if (span->name != nullptr && std::strcmp(span->name, "mtl.pipeline_compile") == 0 && span->detail != nullptr) {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        g_compiled_pipelines.emplace_back(span->detail);
++    }
++}
++
+ int run_chain_and_check_chunks(
+         ggml_backend_t backend,
+         struct ggml_metal_chunk_policy policy,
+@@ -143,6 +152,118 @@ int check_env_schedule(const char * env, enum ggml_metal_chunk_policy_kind kind,
+     return 0;
+ }
+ 
++int check_mul_mat_shape(ggml_backend_t backend, enum ggml_type wtype, int64_t ne00, int64_t ne01, int64_t ne11) {
++    const size_t mem_sz = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
++    std::vector<uint8_t> buf(mem_sz);
++
++    ggml_init_params p = { buf.size(), buf.data(), true };
++    ggml_context * ctx = ggml_init(p);
++    CHECK(ctx != nullptr);
++
++    ggml_tensor * w = ggml_new_tensor_2d(ctx, wtype, ne00, ne01);
++    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne00, ne11);
++    ggml_tensor * y = ggml_mul_mat(ctx, w, x);
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, y);
++
++    ggml_backend_buffer_t tbuf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    CHECK(tbuf != nullptr);
++
++    std::vector<float> hw_f32((size_t) (ne00 * ne01));
++    std::vector<float> hx((size_t) (ne00 * ne11));
++    for (size_t i = 0; i < hw_f32.size(); ++i) {
++        hw_f32[i] = float((int)(i % 13) - 6) * 0.05f;
++    }
++    for (size_t i = 0; i < hx.size(); ++i) {
++        hx[i] = float((int)(i % 11) - 5) * 0.07f;
++    }
++
++    if (wtype == GGML_TYPE_F32) {
++        ggml_backend_tensor_set(w, hw_f32.data(), 0, hw_f32.size() * sizeof(float));
++    } else {
++        std::vector<uint8_t> hw_q(ggml_nbytes(w));
++        ggml_quantize_chunk(wtype, hw_f32.data(), hw_q.data(), 0, ne01, ne00, nullptr);
++        ggml_backend_tensor_set(w, hw_q.data(), 0, hw_q.size());
++    }
++    ggml_backend_tensor_set(x, hx.data(), 0, hx.size() * sizeof(float));
++
++    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++    ggml_backend_synchronize(backend);
++
++    std::vector<float> hy((size_t) (ne01 * ne11));
++    ggml_backend_tensor_get(y, hy.data(), 0, hy.size() * sizeof(float));
++
++    const float tol = (wtype == GGML_TYPE_F32) ? 1e-3f : (wtype == GGML_TYPE_Q8_0 ? 5e-2f : 2e-1f);
++    float max_err = 0.0f;
++    for (int64_t r1 = 0; r1 < ne11; ++r1) {
++        for (int64_t r0 = 0; r0 < ne01; ++r0) {
++            double ref = 0.0;
++            for (int64_t k = 0; k < ne00; ++k) {
++                ref += (double) hw_f32[(size_t) (r0 * ne00 + k)] * (double) hx[(size_t) (r1 * ne00 + k)];
++            }
++            const float err = std::fabs(hy[(size_t) (r1 * ne01 + r0)] - (float) ref);
++            if (err > max_err) {
++                max_err = err;
++            }
++        }
++    }
++
++    ggml_backend_buffer_free(tbuf);
++    ggml_free(ctx);
++
++    if (max_err >= tol) {
++        std::fprintf(stderr, "mul_mat mismatch type=%d [%lld,%lld]x[%lld,%lld] max_err=%g tol=%g\n",
++                (int) wtype, (long long) ne00, (long long) ne01, (long long) ne00, (long long) ne11, max_err, tol);
++        return 1;
++    }
++    return 0;
++}
++
++int check_mul_mat_dispatch(
++        ggml_backend_t backend,
++        enum ggml_type wtype,
++        int64_t ne00,
++        int64_t ne01,
++        int64_t ne11,
++        const char * expected_prefix) {
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        g_compiled_pipelines.clear();
++    }
++    CHECK(check_mul_mat_shape(backend, wtype, ne00, ne01, ne11) == 0);
++
++    std::vector<std::string> compiled;
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        compiled = g_compiled_pipelines;
++    }
++
++    const size_t prefix_len = std::strlen(expected_prefix);
++    const bool expect_mm    = std::strncmp(expected_prefix, "kernel_mul_mm", 13) == 0;
++    bool matched_expected   = false;
++    bool compiled_mm        = false;
++    for (const auto & name : compiled) {
++        if (name.compare(0, prefix_len, expected_prefix) == 0) {
++            matched_expected = true;
++        }
++        if (name.compare(0, 13, "kernel_mul_mm") == 0) {
++            compiled_mm = true;
++        }
++    }
++
++    if (!matched_expected || (!expect_mm && compiled_mm)) {
++        std::fprintf(stderr, "mul_mat dispatch mismatch type=%d [%lld,%lld]x[%lld,%lld] expected=%s got=[",
++                (int) wtype, (long long) ne00, (long long) ne01, (long long) ne00, (long long) ne11, expected_prefix);
++        for (size_t i = 0; i < compiled.size(); ++i) {
++            std::fprintf(stderr, "%s%s", i ? "," : "", compiled[i].c_str());
++        }
++        std::fprintf(stderr, "]\n");
++        return 1;
++    }
++    return 0;
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -253,7 +374,21 @@ int main() {
+         ggml_backend_metal_set_chunk_policy(backend, restore_auto);
+     }
+ 
++    // 3. Narrow & wide mul_mat across c=1..16 (lanes16 coverage: occupancy fallback + MMA path).
++    for (int64_t ne11 : { 1, 2, 4, 8, 16 }) {
++        CHECK(check_mul_mat_shape(backend, GGML_TYPE_F32,  256, 1,    ne11) == 0);
++        CHECK(check_mul_mat_shape(backend, GGML_TYPE_Q8_0, 256, 260,  ne11) == 0);
++        CHECK(check_mul_mat_shape(backend, GGML_TYPE_Q8_0, 256, 1024, ne11) == 0);
++    }
++
++    CHECK(skippy_set_native_span_callback(on_native_span, nullptr) == SKIPPY_STATUS_OK);
++    CHECK(check_mul_mat_dispatch(backend, GGML_TYPE_Q4_1, 256, 8 * (int64_t) props.gpu_core_count, 16, "kernel_mul_mv_mma_q4_1_f32") == 0);
++    CHECK(check_mul_mat_dispatch(backend, GGML_TYPE_Q4_0, 256, 8, 16, "kernel_mul_mv_mma_q4_0_f32") == 0);
++    CHECK(check_mul_mat_dispatch(backend, GGML_TYPE_Q5_0, 256, 8,  8, "kernel_mul_mv_q5_0_f32") == 0);
++    CHECK(check_mul_mat_dispatch(backend, GGML_TYPE_Q5_1, 256, 64, 17, "kernel_mul_mm") == 0);
++    CHECK(skippy_set_native_span_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
++
+     ggml_backend_free(backend);
+-    std::fprintf(stderr, "ok: metal hw props and chunk policy verified\n");
++    std::fprintf(stderr, "ok: metal hw props, chunk policy, and c=1..16 mul_mat verified\n");
+     return 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -25,3 +25,7 @@ skippy-cache = { path = "../skippy-cache", version = "0.80.0" }
 name = "scheduler_lab"
 harness = false
 required-features = ["scheduler-lab"]
+
+[[bench]]
+name = "step_planner"
+harness = false

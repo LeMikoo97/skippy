@@ -256,10 +256,10 @@ index 0000000000000000000000000000000000000000..43260dfc2644db3e053333704f2a6583
 +    return skippy_success(out_error);
 +}
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 57b1d78acff050502af87b8a49bb9c15482f15ab..ebe660b64c9f5411a72bc271468d244dd29ba411 100644
+index 653a911a4a7a58547f5b6cfffd80318ed82398e2..8d4e5f742ed5fbeda130d6382b571261eb1c808e 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
-@@ -172,6 +172,7 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
+@@ -211,6 +211,7 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
      session->n_past = static_cast<int32_t>(count);
      session->token_history = std::move(history);
      session->signal_history.clear();
@@ -268,10 +268,10 @@ index 57b1d78acff050502af87b8a49bb9c15482f15ab..ebe660b64c9f5411a72bc271468d244d
      skippy_clear_verify_windows(session);
      return skippy_success(error);
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index 3a2e3147e92af58ae1d11c844e5c3410e12b6dc0..e610e8205f26d00c36c5642eefbb81ed4bf0a085 100644
+index 69fe501db612cb181f0498836bf3361818062263..c6af6306079e2ec3deb685b181ac82ce4549c626 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
-@@ -153,6 +153,8 @@ struct skippy_session {
+@@ -190,6 +190,8 @@ struct skippy_session {
      int32_t borrowed_prefix_tokens = 0;
      std::vector<llama_token> token_history;
      std::vector<skippy_token_signal> signal_history;

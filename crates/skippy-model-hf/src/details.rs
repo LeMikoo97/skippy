@@ -8,7 +8,11 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use skippy_model_artifact::capabilities::ModelCapabilities;
 use skippy_model_artifact::sizes::format_size_bytes;
-use skippy_model_artifact::{ModelArtifactFile, select_primary_artifact_file};
+use skippy_model_artifact::{
+    ModelArtifactFile,
+    onnx::{OnnxBundle, is_onnx_selector},
+    select_primary_artifact_file,
+};
 use skippy_model_ref::quant_selector_from_gguf_file;
 use skippy_model_resolver::refs::{
     format_huggingface_display_ref, huggingface_resolve_url,
@@ -25,6 +29,7 @@ pub struct ModelDetails {
     pub exact_ref: String,
     pub source: &'static str,
     pub kind: &'static str,
+    pub onnx_bundle: Option<OnnxBundle>,
     pub download_url: String,
     pub size_label: Option<String>,
     pub description: Option<String>,
@@ -71,6 +76,16 @@ enum ExactModelRef {
         file: String,
     },
 }
+struct ResolvedFile {
+    path: String,
+    onnx: Option<OnnxDetails>,
+}
+
+struct OnnxDetails {
+    bundle: OnnxBundle,
+    bytes: Option<u64>,
+}
+
 pub fn merge_capabilities(left: ModelCapabilities, right: ModelCapabilities) -> ModelCapabilities {
     ModelCapabilities {
         multimodal: left.multimodal || right.multimodal,
@@ -92,6 +107,7 @@ pub async fn show_exact_model(input: &str, fit_budget_bytes: u64) -> Result<Mode
                 exact_ref,
                 source: "catalog",
                 kind: "🦙 GGUF",
+                onnx_bundle: None,
                 download_url: model.resolve_url(),
                 size_label: model.size.clone(),
                 description: model.description.clone(),
@@ -104,9 +120,24 @@ pub async fn show_exact_model(input: &str, fit_budget_bytes: u64) -> Result<Mode
             revision,
             file,
         } => {
-            let file =
-                resolve_huggingface_file(&repo, revision.as_deref(), &file, fit_budget_bytes)
-                    .await?;
+            let cached = is_onnx_selector(&file)
+                .then(|| cached_onnx_details(&repo, revision.as_deref(), &file))
+                .flatten();
+            let ResolvedFile { path: file, onnx } = match cached {
+                Some(details) => details,
+                None => {
+                    resolve_huggingface_file(&repo, revision.as_deref(), &file, fit_budget_bytes)
+                        .await?
+                }
+            };
+            if let Some(OnnxDetails { bundle, bytes }) = onnx {
+                return Ok(onnx_model_details(
+                    &repo,
+                    revision.as_deref(),
+                    bundle,
+                    bytes,
+                ));
+            }
             let exact_ref = format_huggingface_display_ref(&repo, revision.as_deref(), &file);
             let catalog =
                 matching_remote_catalog_model_for_huggingface(&repo, revision.as_deref(), &file);
@@ -146,6 +177,7 @@ pub async fn show_exact_model(input: &str, fit_budget_bytes: u64) -> Result<Mode
                 exact_ref,
                 source: "huggingface",
                 kind: "🦙 GGUF",
+                onnx_bundle: None,
                 download_url,
                 size_label,
                 description: catalog.as_ref().and_then(|model| model.description.clone()),
@@ -165,6 +197,12 @@ where
     F: FnMut(ShowVariantsProgress),
 {
     let input = canonicalize_model_ref_input(input).await?;
+    if let Some((repo, revision, Some(selector))) = parse_huggingface_repo_ref(&input)
+        && is_onnx_selector(&selector)
+    {
+        let variants = show_onnx_model_variants(&repo, revision.as_deref(), &selector).await?;
+        return Ok(Some(variants));
+    }
     // An exact ref for a file whose name carries no quant marker the formatter
     // knows (`MXFP4`) is rendered as `org/repo@rev/file.gguf`. The repo parser
     // reads everything after `@` as the revision, so the file form has to be
@@ -220,6 +258,7 @@ where
             exact_ref,
             source: "huggingface",
             kind: "🦙 GGUF",
+            onnx_bundle: None,
             download_url: huggingface_resolve_url(&repo, revision.as_deref(), &file),
             size_label,
             description: None,
@@ -261,6 +300,15 @@ pub fn matching_remote_catalog_model_for_huggingface(
 }
 
 fn parse_exact_model_ref(input: &str) -> Result<ExactModelRef> {
+    if let Some((repo, revision, Some(file))) = parse_huggingface_repo_ref(input)
+        && is_onnx_selector(&file)
+    {
+        return Ok(ExactModelRef::HuggingFace {
+            repo,
+            revision,
+            file,
+        });
+    }
     if let Some((repo, revision, file)) = parse_huggingface_ref(input) {
         return Ok(ExactModelRef::HuggingFace {
             repo,
@@ -286,7 +334,7 @@ fn parse_exact_model_ref(input: &str) -> Result<ExactModelRef> {
         return Ok(ExactModelRef::Catalog(Box::new(model)));
     }
     bail!(
-        "Expected a GGUF model ref like a catalog id, org/repo, org/repo@rev:QUANT, org/repo/file.gguf, or org/repo/file-stem for split GGUFs."
+        "Expected a model ref like a catalog id, org/repo@rev:QUANT, org/repo:file.gguf, or org/repo@rev:onnx."
     )
 }
 
@@ -619,26 +667,99 @@ pub(crate) async fn resolve_huggingface_file_from_sibling_entries(
     fit_budget_bytes: u64,
 ) -> Result<String> {
     let revision = revision.unwrap_or("main");
-    if file.is_empty() {
-        return select_default_hf_file_fit_aware(
+    if file.is_empty()
+        && let Some(default_gguf) = select_default_hf_file_fit_aware(
             repo,
             Some(revision),
             sibling_entries,
             fit_budget_bytes,
         )
         .await
-        .with_context(|| {
-            format!(
-                "no runnable GGUF model files found in {repo}@{revision}. {}",
-                skippy_model_ref::SAFETENSORS_SERVING_GUIDANCE
-            )
-        });
+    {
+        return Ok(default_gguf);
     }
     let siblings = sibling_entries
         .iter()
-        .map(|(path, _)| ModelArtifactFile::new(path))
+        .map(|(path, size_bytes)| ModelArtifactFile {
+            path: path.clone(),
+            size_bytes: *size_bytes,
+            sha256: None,
+        })
         .collect::<Vec<_>>();
-    select_primary_artifact_file(Some(file), &siblings).map(|file| file.path)
+    let selector = (!file.is_empty()).then_some(file);
+    select_primary_artifact_file(selector, &siblings).map(|file| file.path)
+}
+
+fn onnx_model_details(
+    repo: &str,
+    revision: Option<&str>,
+    bundle: OnnxBundle,
+    bytes: Option<u64>,
+) -> ModelDetails {
+    let file = bundle.primary();
+    let exact_ref = skippy_model_ref::format_model_ref(repo, revision, Some(file));
+    ModelDetails {
+        display_name: exact_ref.clone(),
+        exact_ref,
+        source: "huggingface",
+        kind: "ONNX",
+        onnx_bundle: Some(bundle),
+        download_url: huggingface_resolve_url(repo, revision, file),
+        size_label: bytes.map(format_size_bytes),
+        description: None,
+        draft: None,
+        capabilities: ModelCapabilities::default(),
+    }
+}
+
+async fn show_onnx_model_variants(
+    repo: &str,
+    revision: Option<&str>,
+    selector: &str,
+) -> Result<Vec<ModelDetails>> {
+    let reference = skippy_model_ref::format_model_ref(repo, revision, Some(selector));
+    if let Some((directory, _)) = OnnxBundle::from_local(&find_model_path(&reference)) {
+        return Ok(OnnxBundle::local_bundles(&directory)
+            .map(|bundle| {
+                onnx_model_details(repo, revision, bundle, local_onnx_size(bundle, &directory))
+            })
+            .collect());
+    }
+    let entries = fetch_repo_sibling_entries(repo, revision.unwrap_or("main")).await?;
+    let siblings = entries
+        .into_iter()
+        .map(|(path, size_bytes)| ModelArtifactFile {
+            path,
+            size_bytes,
+            sha256: None,
+        })
+        .collect::<Vec<_>>();
+    Ok(OnnxBundle::resolve_all(&siblings)
+        .into_iter()
+        .map(|(bundle, files)| {
+            let bytes = files
+                .into_iter()
+                .try_fold(0u64, |total, file| total.checked_add(file.size_bytes?));
+            onnx_model_details(repo, revision, bundle, bytes)
+        })
+        .collect())
+}
+
+fn local_onnx_size(bundle: OnnxBundle, directory: &Path) -> Option<u64> {
+    bundle.local_files(directory).try_fold(0u64, |total, path| {
+        total.checked_add(path.metadata().ok()?.len())
+    })
+}
+
+fn cached_onnx_details(repo: &str, revision: Option<&str>, selector: &str) -> Option<ResolvedFile> {
+    let reference = skippy_model_ref::format_model_ref(repo, revision, Some(selector));
+    let primary = find_model_path(&reference);
+    let (directory, bundle) = OnnxBundle::from_local(&primary)?;
+    let bytes = local_onnx_size(bundle, &directory);
+    Some(ResolvedFile {
+        path: bundle.primary().into(),
+        onnx: Some(OnnxDetails { bundle, bytes }),
+    })
 }
 
 async fn resolve_huggingface_file(
@@ -646,17 +767,39 @@ async fn resolve_huggingface_file(
     revision: Option<&str>,
     file: &str,
     fit_budget_bytes: u64,
-) -> Result<String> {
+) -> Result<ResolvedFile> {
     let revision = revision.unwrap_or("main");
     let sibling_entries = fetch_repo_sibling_entries(repo, revision).await?;
-    resolve_huggingface_file_from_sibling_entries(
+    let primary = resolve_huggingface_file_from_sibling_entries(
         repo,
         Some(revision),
         file,
         &sibling_entries,
         fit_budget_bytes,
     )
-    .await
+    .await?;
+    let onnx = if primary.ends_with(".onnx") {
+        let siblings = sibling_entries
+            .into_iter()
+            .map(|(path, size_bytes)| ModelArtifactFile {
+                path,
+                size_bytes,
+                sha256: None,
+            })
+            .collect::<Vec<_>>();
+        OnnxBundle::resolve(&siblings, Some(&primary)).map(|(bundle, files)| {
+            let bytes = files
+                .into_iter()
+                .try_fold(0u64, |total, file| total.checked_add(file.size_bytes?));
+            OnnxDetails { bundle, bytes }
+        })
+    } else {
+        None
+    };
+    Ok(ResolvedFile {
+        path: primary,
+        onnx,
+    })
 }
 
 async fn remote_size_label(url: &str) -> Option<String> {

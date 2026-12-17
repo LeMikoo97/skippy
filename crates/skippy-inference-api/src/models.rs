@@ -1,6 +1,6 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, num::NonZeroUsize};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::common::now_unix_secs;
 
@@ -53,12 +53,59 @@ pub struct ModelsResponse {
     pub data: Vec<ModelObject>,
 }
 
+/// Task models discoverable through `/skippy/v1/models`.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTask {
+    DocumentOcr,
+    ImageTextSimilarity,
+    Transcription,
+    DepthEstimation,
+    TextEmbedding,
+    ImageClassification,
+}
+
+/// Keep an absent capability out of the serialized model metadata.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Task and format facts produced by the model runtime and exposed through
+/// Skippy model discovery. Consumers can preserve these facts when building
+/// richer catalogs, while adding their own provider and availability data.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<String>,
+    /// Native embedding width, present for an embedding workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_dimensions: Option<u32>,
+    /// Whether `POST /v1/embeddings` accepts a smaller `dimensions` and returns
+    /// the shortened, renormalized vector.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supports_embedding_dimensions: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ModelObject {
     pub id: String,
     pub object: &'static str,
     pub created: u64,
     pub owned_by: String,
+    /// A task-specific model is omitted from the compatibility model listing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<ModelTask>,
+    /// Token capacity enforced by the serving backend for this loaded model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<NonZeroUsize>,
     /// Render-only observations of the reasoning controls the selected chat
     /// template reacted to, when this model was probed.
     ///
@@ -66,6 +113,10 @@ pub struct ModelObject {
     /// not off. See [`crate::thinking`] for what these observations can claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<crate::thinking::ThinkingControls>,
+    /// Runtime-produced task metadata for non-generation models and runtimes
+    /// that expose more detail than the compatibility `task` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ModelMetadata>,
 }
 
 impl ModelObject {
@@ -80,8 +131,27 @@ impl ModelObject {
             object: "model",
             created: now_unix_secs(),
             owned_by: "skippy-runtime".to_string(),
+            context_window_tokens: None,
             thinking: None,
+            task: None,
+            metadata: None,
         })
+    }
+
+    pub fn with_task(mut self, task: ModelTask) -> Self {
+        self.task = Some(task);
+        self
+    }
+
+    /// Attaches runtime-produced discovery metadata to this model.
+    pub fn with_metadata(mut self, metadata: ModelMetadata) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn with_context_window_tokens(mut self, limit: Option<NonZeroUsize>) -> Self {
+        self.context_window_tokens = limit;
+        self
     }
 
     /// Attaches render-only reasoning-control observations to this model object.
@@ -94,6 +164,19 @@ impl ModelObject {
 #[cfg(test)]
 mod tests {
     use super::{ModelId, ModelObject};
+
+    #[test]
+    fn model_object_only_reports_a_known_context_window() {
+        let model = ModelObject::new("example");
+        let unknown = serde_json::to_value(&model).unwrap();
+        assert!(unknown.get("context_window_tokens").is_none());
+
+        let known = serde_json::to_value(
+            model.with_context_window_tokens(std::num::NonZeroUsize::new(4096)),
+        )
+        .unwrap();
+        assert_eq!(known["context_window_tokens"], 4096);
+    }
 
     #[test]
     fn model_id_accepts_mesh_style_selector_refs_as_opaque_ids() {
@@ -117,15 +200,16 @@ mod tests {
         assert!(bare.get("thinking").is_none());
 
         let controls = crate::thinking::ThinkingControls {
-            toggle: crate::thinking::ThinkingToggle::Observed,
             reasoning_parser: Some(true),
-            efforts: vec!["low".to_string(), "medium".to_string()],
+            efforts: vec![crate::ReasoningEffort::None, crate::ReasoningEffort::High],
         };
         let probed = serde_json::to_value(
             ModelObject::new("org/model:Q4_K_M").with_thinking(Some(controls)),
         )
         .unwrap();
-        assert_eq!(probed["thinking"]["toggle"], "observed");
-        assert_eq!(probed["thinking"]["efforts"][0], "low");
+        assert_eq!(
+            probed["thinking"],
+            serde_json::json!({ "reasoning_parser": true, "efforts": ["none", "high"] })
+        );
     }
 }

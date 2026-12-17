@@ -1,0 +1,247 @@
+---
+title: Auditing and rechecking receipts
+description: Audit a live Skippy serving node with skippy audit-receipt and verify saved evidence with skippy recheck-receipt.
+---
+
+# Auditing and rechecking receipts
+
+`skippy audit-receipt` sends a chat completion request with a fresh VRF key,
+receives the signed receipt, derives an unpredictable challenge, and checks the
+node's opening against the claimed GGUF on your local CPU. `skippy recheck-receipt`
+verifies a saved evidence file later, without contacting the serving node.
+
+Use `audit-receipt` to check a live standalone Skippy server or a Mesh node,
+and pass `--evidence` when you want a self-contained proof bundle that another
+party can re-verify independently with `recheck-receipt` (an evidence file is
+written only when an audit actually runs—not on `NO AUDIT`, `NO ANSWER`, or a
+refused receipt).
+
+## Quick start
+
+Audit a standalone Skippy node serving receipts on `127.0.0.1:9501` against a
+local GGUF, saving evidence for later rechecking:
+
+```console
+skippy audit-receipt \
+  --api http://127.0.0.1:9337 \
+  --receipts http://127.0.0.1:9501 \
+  --claimed-model /models/Qwen3-4B-Q8_0.gguf \
+  --evidence evidence.json
+```
+
+You can also audit against a Hugging Face GGUF without downloading the whole
+model (Skippy fetches the header and checked byte ranges, plus one streaming
+pass over the output matrix on the first audit to build the local head key).
+The coordinate below is illustrative:
+
+```console
+skippy audit-receipt \
+  --api http://127.0.0.1:9337 \
+  --receipts http://127.0.0.1:9501 \
+  --claimed-model unsloth/Qwen3-4B-GGUF@main/Qwen3-4B-Q8_0.gguf \
+  --temperature 0.7 \
+  --seed 42 \
+  --output json
+```
+
+Recheck the saved evidence offline:
+
+```console
+skippy recheck-receipt \
+  --evidence evidence.json \
+  --claimed-model /models/Qwen3-4B-Q8_0.gguf
+```
+
+Without `--receipts`, `audit-receipt` reads the receipt from the chat response
+and posts the challenge to `POST /v1/receipts/open` on `--api`, naming the
+receipt's node key in `x-mesh-target`. That route is mounted by embedded hosts
+such as [Mesh LLM](https://meshllm.cloud/docs/capabilities/inference-receipts/)
+(pass `--model ID` on a Mesh node because Mesh lists its `mesh` router first).
+Standalone `skippy serve` requires `--receipts`.
+
+## How auditing and rechecking work
+
+### Claimed model resolution
+
+`--claimed-model` accepts either a local GGUF path (pass the first shard for a
+split GGUF) or a Hugging Face coordinate in the form `repo@revision/file`.
+
+For Hugging Face models, Skippy does not download the full file. It uses HTTP
+range requests (validated against `Content-Range`, respecting `HF_ENDPOINT` and
+`HF_TOKEN` without sending tokens to CDN redirects) to populate a sparse copy
+under `<platform-cache>/skippy/receipts/claimed/` (`~/.cache/skippy/receipts/claimed/`
+on Linux). On the first audit of a model, Skippy also streams the full output
+matrix once to build the secret head key (the output matrix is not retained in
+the sparse copy):
+
+- Sparse copies are keyed by the resolved commit hash and bounded to **8 GiB**
+  total (least-recently-used copies are evicted on open).
+- A single audit fetches at most **3 GiB** (header included); larger transfers
+  end with `NO AUDIT`.
+- Before loading layers into `llama.cpp`, Skippy strictly checks the GGUF
+  header against size and metadata limits.
+
+When `recheck-receipt` is called without `--claimed-model`, it uses the
+`repo@commit/file` name recorded inside the receipt. Because Hugging Face also
+serves pull-request commits that anyone can create, pass `--claimed-model` with
+a branch or commit you trust when verifying a third party's evidence.
+
+### The ten checks
+
+Before sending a challenge, the auditor verifies from the receipt alone that
+this build supports the receipt version (`7`), runtime identity, stage
+backends, KV cache types, and weight/output-head types. If not, it stops with
+`NO AUDIT`. Otherwise it runs these checks in order:
+
+1. **Receipt.** Bound to the auditor's VRF key, valid turn root and Ed25519
+   node signature, and stages cover every layer of the claimed GGUF from `0`
+   in order.
+2. **Request.** Matches the request ID and sampler parameters. By default
+   `audit-receipt` requests greedy decoding (`temperature = 0`,
+   `reasoning_budget = -1`). With `--temperature` or `--reasoning-budget`, the
+   receipt's `sampled` statement must match the requested parameters and name
+   the `indexed-v1` draw.
+3. **Opening.** Valid node signature over the opening bytes and challenge
+   digest; exact challenged stages, layers, and positions; valid BLAKE3 Merkle
+   paths; matching residuals across stage boundaries; and valid prefix leaves
+   and token digest when continuing a cached prefix.
+4. **Values.** Every opened vector is finite and matches the dimensions from
+   the claimed GGUF.
+5. **Weight rows.** For each matmul in each picked layer, 16 VRF-selected rows
+   (all rows for MoE routers) are recomputed against the claimed weights using
+   the backend's rounding profiles (tolerance `1e-3`, with near-tie repair). A
+   weight role fails if any column exceeds `1e-2` or if more than `2 + n/32` of
+   its `n` columns fail.
+6. **Glue.** Each picked layer is built on CPU with `llama.cpp` from the
+   claimed GGUF and evaluated on the opened matmul/mixing values to verify
+   matmul inputs, mixing inputs, stored KV rows, MoE selections, and residual
+   outputs (tolerance `1e-4`).
+7. **Layer 0 input.** Recomputes layer 0 input embeddings from the receipt's
+   token IDs.
+8. **Output head and sampling.** Checks the opened logits at 4 sampled
+   positions using the client's secret head key (or all rows of the output
+   matrix during `recheck-receipt`, or whenever the head key rejects the
+   logits), plus 16 random output-matrix rows and the sampled token's row. Then
+   checks that the sampled token matches the greedy choice (within a 1% RMS tie
+   band) or the replayed `indexed-v1` draw (within a 0.01% RMS draw band) and
+   any stated reasoning budget.
+9. **Attention (and recurrent mixing).** At 2 positions per picked layer,
+   combines the opened 64-position block partials against the committed
+   attention output, draws 2 blocks (one weighted, one uniform), fetches their
+   K and V rows via `POST /receipts/rows`, and recomputes those blocks within
+   `1e-6`. On recurrent layers of a hybrid model, replays the token-mixing ops
+   on CPU.
+10. **Response and prompt.** Confirms the received response text matches the
+    receipt's sampled tokens and that the client's prompt message ends in the
+    receipt's prompt tokens (or cached prefix).
+
+### Provable vs. client-only failures
+
+A failure in data signed by the node—such as a receipt-shape defect, a bad
+opening or attention rows, or failed every-row output logits—is **provable**
+(`"provable": true` in JSON): anyone running `skippy recheck-receipt` on the
+evidence gets the same failure.
+
+Failures that only this client can observe—including receipt-binding failures,
+request contradictions, response/prompt text mismatches, and any check run
+under `--layer`—are marked `(seen by this client alone)` (`"provable": false`).
+Because the node signs neither the HTTP request nor the HTTP response text,
+`skippy recheck-receipt` skips both the response and prompt checks in check 10
+as well as the request comparison in check 2, and in check 8 verifies opened
+logits against every row of the output matrix instead of using a secret head
+key.
+
+## Outcomes and exit codes
+
+Both `skippy audit-receipt` and `skippy recheck-receipt` end with one of four
+outcomes. With human output, the outcome is printed on the final line; with
+JSON output, it is reported in the `outcome` field. Note that `--output` is a
+global flag defaulting to `auto`, which switches to JSON whenever stdout is
+redirected—pass `--output human` if a script parses the final text line, or
+`--output json` to read JSON unconditionally:
+
+| Final text line | Exit code | JSON `outcome` | Meaning |
+| --- | --- | --- | --- |
+| `AUDIT PASS` | `0` | `pass` | Every check ran and passed. |
+| `AUDIT FAIL` | `1` | `fail` | The receipt or signed answer is defective, or contradicts the request/response. |
+| `NO AUDIT` | `2` | `no_audit` | This machine could not run the audit; says nothing about the node. |
+| `NO ANSWER` | `3` | `unanswered` | The node returned no usable signed answer to `/receipts/open` or `/receipts/rows`. |
+
+Non-outcome CLI errors (such as an unwritable `--evidence` path) also exit with
+`1`. Inspect the JSON `outcome` field (or pass `--output human` and read the
+final line of stdout) to distinguish an `AUDIT FAIL` from a local command
+error.
+
+## Troubleshooting
+
+### Common `NO AUDIT` causes
+
+- **Runtime or receipt version mismatch.** The report reads
+  `the node ran ..., and this verifier runs ...` or `the receipt is version N`.
+  Run the same Skippy release on both node and auditor.
+- **Turn got no receipt.** Check whether the node was started with
+  `--receipts-listen` / `--receipts`, whether the backend/weights/KV cache are
+  supported, and whether `--receipts URL` was passed when auditing standalone
+  `skippy serve`.
+- **Missing cache directory.** Audits refuse to store sparse GGUF copies or
+  secret head keys in a shared temp directory. Ensure `HOME` or the platform
+  cache directory is set.
+- **Unpinned model on recheck.** `recheck-receipt` without `--claimed-model`
+  requires the receipt's `model` field to be a pinned Hugging Face
+  `repo@commit/file`; otherwise pass `--claimed-model`.
+- **Invalid evidence file.** Corrupted signatures or VRF proofs report
+  `not evidence of an audit` and end with `NO AUDIT`.
+
+### Common `NO ANSWER` causes
+
+- **`Connection refused`.** `--receipts` does not point at a listening stage 0
+  `--receipts-listen` address.
+- **HTTP `404` on `/v1/receipts/open`.** Standalone `skippy serve` does not
+  mount `/v1/receipts/*`; pass `--receipts http://127.0.0.1:9501` (stage 0's
+  `--receipts-listen` address).
+- **`409 Conflict` or `410 Gone` (`cannot_open`).** The turn's KV cells were
+  overwritten (`cells_overwritten`), invalidated (`cells_unknown`), dropped
+  (`state_dropped`), or past the 10-minute opening window (`expired`). Audit a
+  fresh turn.
+- **`503 Service Unavailable`.** The stage was unloaded or its opening queue
+  remained busy past the client's 10-second retry window.
+
+## Command reference
+
+### `skippy audit-receipt`
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--api URL` | `http://127.0.0.1:9337` | OpenAI base URL of stage 0. |
+| `--receipts URL` | Unset | Stage 0's `--receipts-listen` URL. Omit only when auditing a host that mounts `/v1/receipts/*` on `--api` (such as a Mesh node). |
+| `--claimed-model MODEL` | Required | Local GGUF path (first shard if split) or Hugging Face `repo@revision/file`. |
+| `--model ID` | First listed model | Model ID sent in the chat request. Required on hosts that list a router first. |
+| `--prompt TEXT` | `Explain in two sentences why the sky is blue.` | Prompt text sent to the node. |
+| `--max-tokens N` | `32` | Maximum completion tokens requested. |
+| `--temperature T` | `0` | Sampling temperature. `0` requests greedy decoding (any `--top-p`, `--top-k`, `--min-p`, or `--seed` is ignored); above `0` enables sampled-draw replay. |
+| `--top-p P` | Node default | Top-p filter for sampled turns. Requires `--temperature` > `0`. |
+| `--top-k K` | Node default | Top-k filter for sampled turns. Requires `--temperature` > `0`. |
+| `--min-p P` | Node default | Min-p filter for sampled turns. Requires `--temperature` > `0`. |
+| `--seed N` | Random | Positive `u32` seed for sampled turns (`0` is replaced with a random seed). Requires `--temperature` > `0`. |
+| `--reasoning-budget N` | Unset (unlimited) | Finite reasoning-token budget for thinking models. |
+| `--evidence FILE` | Unset | Write signed evidence JSON for `recheck-receipt` when an audit runs. Cannot be combined with `--layer`. |
+| `--layer N` | Unset | Challenge one specific layer instead of a VRF draw. Not valid as evidence. |
+| `--timing-runs N` | `1` | Repeat layer glue evaluation `N` times for client timing metrics. |
+| `--output FORMAT` | `auto` | Global flag (`auto`, `human`, `json`, or `jsonl`). `auto` emits text on a TTY and structured JSON when redirected. |
+
+### `skippy recheck-receipt`
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--evidence FILE` | Required | Evidence file written by `skippy audit-receipt --evidence`. |
+| `--claimed-model MODEL` | Receipt's `model` (HF commit only) | Local GGUF path or Hugging Face `repo@revision/file` to verify against. |
+| `--output FORMAT` | `auto` | Global flag (`auto`, `human`, `json`, or `jsonl`). |
+
+### Files and sensitivity
+
+| File | Default location | Sensitivity |
+| --- | --- | --- |
+| Evidence file | Path passed to `--evidence` | **High.** Contains all turn token IDs (reconstructing the prompt and response) plus opened activations and KV rows. Share only with parties allowed to read the conversation. |
+| Secret head key | `<platform-cache>/skippy/receipts/claimed/head-keys/` (`0600` in `0700` dir on Unix) | **Secret.** Used to check logits quickly; deleted and regenerated automatically if a node's logits are rejected. Safe to delete at any time. |
+| Sparse GGUF copy | `<platform-cache>/skippy/receipts/claimed/<owner>--<repo>/<commit>/` | **Low.** Public weight ranges cached up to 8 GiB. Safe to delete at any time. |
+| Node signing key | Path passed to `--receipts-signing-key` | **Secret.** 64-hex-character Ed25519 seed identifying the serving node. |

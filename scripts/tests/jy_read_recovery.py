@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, call, patch
 
 from lib import jy_qualification
+from lib.inference_outcome import INFRASTRUCTURE, InfrastructureError, classify
 from lib.jy_qualification import Pilot, PilotHTTPError
 
 
@@ -85,7 +86,7 @@ class ReadRecoveryTests(unittest.TestCase):
 
     def test_permanent_errors_fail_immediately(self):
         errors = [HTTPError("https://pilot.jianyang.cloud" + self.path, status, "Permanent", {},
-                            io.BytesIO(b"permanent failure")) for status in (400, 401, 403, 404, 409)]
+                            io.BytesIO(b"permanent failure")) for status in (400, 403, 404, 409)]
         errors += [URLError(ssl.SSLCertVerificationError("invalid certificate")), URLError("bad URL"),
                    ValueError("invalid response")]
         for error in errors:
@@ -94,6 +95,42 @@ class ReadRecoveryTests(unittest.TestCase):
                     self.pilot.api("GET", self.path)
                 send.assert_called_once()
         self.sleep.assert_not_called()
+
+    def test_overloaded_control_plane_retry_after_is_honoured(self):
+        overloaded = HTTPError("https://pilot.jianyang.cloud" + self.path, 503, "Overloaded",
+                               {"Retry-After": "12"}, io.BytesIO(b'{"error":"database_overloaded"}'))
+        with patch.object(self.pilot.opener, "open",
+                          side_effect=[overloaded, io.BytesIO(b'{"status":"running"}')]):
+            self.assertEqual(self.pilot.api("GET", self.path), {"status": "running"})
+        self.assertEqual(self.sleep.call_args_list, [call(12.0)])
+
+    def test_expired_session_signs_in_again_once(self):
+        expired = [HTTPError("https://pilot.jianyang.cloud" + self.path, 401, "Expired", {},
+                             io.BytesIO(b"expired")) for _ in range(2)]
+        with patch.object(self.pilot.opener, "open",
+                          side_effect=[expired[0], io.BytesIO(b'{"status":"running"}')]) as send:
+            self.assertEqual(self.pilot.api("GET", self.path), {"status": "running"})
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.auth.call_count, 2)
+        self.auth.reset_mock()
+        with patch.object(self.pilot.opener, "open", side_effect=expired) as send:
+            with self.assertRaisesRegex(PilotHTTPError, "HTTP 401"):
+                self.pilot.api("GET", self.path)
+        self.assertEqual(send.call_count, 2)
+        self.sleep.assert_not_called()
+
+    def test_replayable_launch_and_cancel_recover_from_transient_errors(self):
+        unavailable = HTTPError("https://pilot.jianyang.cloud", 500, "Unavailable", {},
+                                io.BytesIO(b'{"error":"internal"}'))
+        for path in ("/v1/repos/skippy/templates/inference-split/launch", "/v1/formations/frm_test/cancel"):
+            body = {"idempotency_key": "fixture"}
+            with self.subTest(path=path), patch.object(
+                    self.pilot.opener, "open",
+                    side_effect=[unavailable, RemoteDisconnected("lost"), io.BytesIO(b'{"job_id":"job_a"}')]) as send:
+                self.assertEqual(self.pilot.api("POST", path, body, replayable=True), {"job_id": "job_a"})
+                self.assertEqual(send.call_count, 3)
+                self.assertEqual({item.args[0].data for item in send.call_args_list},
+                                 {json.dumps(body).encode()})
 
     def test_launch_cancel_and_authentication_are_not_replayed(self):
         for path in ("/v1/repos/skippy/templates/inference-split/launch", "/v1/formations/frm_test/cancel"):
@@ -171,6 +208,54 @@ class ReadRecoveryTests(unittest.TestCase):
                 self.pilot.api("GET", self.path, status_deadline=2)
         self.assertEqual([item.kwargs["timeout"] for item in send.call_args_list], [2, 1])
 
+    def test_truncated_json_recovers_on_reads_replayable_sends_and_auth(self):
+        truncated = b'{"status":"run'
+        with patch.object(self.pilot.opener, "open",
+                          side_effect=[io.BytesIO(truncated), io.BytesIO(b'{"status":"running"}')]) as send:
+            self.assertEqual(self.pilot.api("GET", self.path), {"status": "running"})
+            self.assertEqual(send.call_count, 2)
+        with patch.object(self.pilot.opener, "open",
+                          side_effect=[io.BytesIO(truncated), io.BytesIO(b'{"job_id":"job_a"}')]) as send:
+            self.assertEqual(self.pilot.api("POST", "/v1/repos/skippy/templates/inference-split/launch",
+                                            {"idempotency_key": "fixture"}, replayable=True),
+                             {"job_id": "job_a"})
+            self.assertEqual(send.call_count, 2)
+        with patch.object(self.pilot.opener, "open", return_value=io.BytesIO(truncated)) as send:
+            with self.assertRaises(json.JSONDecodeError):
+                self.pilot.api("POST", "/v1/repos/skippy/templates/inference-split/launch", {})
+            send.assert_called_once()
+        auth_pilot = Pilot()
+        with patch.dict("os.environ", {"JIANYANG_INFERENCE_SSH_KEY": "fixture"}), \
+                patch.object(auth_pilot, "sign_in",
+                             side_effect=[json.JSONDecodeError("Unterminated string", truncated.decode(), 11),
+                                          "token"]) as sign_in:
+            self.assertEqual(auth_pilot.auth(), "token")
+            self.assertEqual(sign_in.call_count, 2)
+
+    def test_exhausted_truncated_json_classifies_as_infrastructure(self):
+        self.sleep.reset_mock()
+        with patch.object(self.pilot.opener, "open",
+                          side_effect=lambda *_, **__: io.BytesIO(b'{"status":')) as send:
+            with self.assertRaises(json.JSONDecodeError) as ctx:
+                self.pilot.api("GET", self.path)
+        self.assertEqual(send.call_count, 4)
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2), call(4)])
+        self.assertEqual(classify(ctx.exception), INFRASTRUCTURE)
+        self.use_fake_clock()
+        with TemporaryDirectory() as tmp, \
+                patch("sys.stdout", io.StringIO()), \
+                patch.object(self.pilot.opener, "open",
+                             side_effect=lambda *_, **__: io.BytesIO(b'{"job_id":')):
+            dispatch, mocks = self.dispatch()
+            mocks.pop("launch")
+            mocks["plan"] = Mock(return_value={"rows": [{"id": "model-standalone", "model": "Fixture/Model",
+                                                         "mode": "standalone"}]})
+            with patch.dict(dispatch.__globals__, mocks):
+                with self.assertRaisesRegex(InfrastructureError, "timed out waiting for placement"):
+                    dispatch(self.pilot, "pr", "a" * 40, Path(tmp), "model-standalone")
+            self.assertEqual(json.loads((Path(tmp) / "outcome.json").read_text())["outcome"], INFRASTRUCTURE)
+            self.assertEqual(json.loads((Path(tmp) / "jobs.json").read_text()), [])
+
     def test_exhausted_polling_still_cancels_the_native_job(self):
         self.use_fake_clock()
         with TemporaryDirectory() as tmp, \
@@ -178,9 +263,13 @@ class ReadRecoveryTests(unittest.TestCase):
                 patch.object(jy_qualification, "STATUS_READ_BUDGET", 8):
             dispatch, mocks = self.dispatch()
             with patch.dict(dispatch.__globals__, mocks):
-                with self.assertRaises(RemoteDisconnected):
+                # The job may still be running: keep reading until the leg's
+                # deadline, then end unjudged rather than as a failure.
+                with self.assertRaisesRegex(InfrastructureError, "timed out"):
                     dispatch(self.pilot, "nightly", "a" * 40, Path(tmp), "model-split")
-            self.assertEqual(send.call_count, 4)
+            self.assertGreater(send.call_count, 4)
+            self.assertEqual(json.loads((Path(tmp) / "outcome.json").read_text())["outcome"],
+                             "infrastructure")
             mocks["launch"].assert_called_once()
             mocks["cancel"].assert_called_once_with(self.pilot, Path(tmp) / "jobs.json")
             self.assertEqual(json.loads((Path(tmp) / "jobs.json").read_text()), ["job_test"])

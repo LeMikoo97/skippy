@@ -1,5 +1,5 @@
 {
-  "full_patch_sha256": "c198eae0c4308d3f12b3d0390e7e27169585d98dfb8da4264a36015879ba8c03",
+  "full_patch_sha256": "70eb3baaed3e078c60d3e58b954fb4c81aeb7dd273cc18076edd2631bc27dfde",
   "generator_version": "0.5.0",
   "schema_version": 1,
   "shards": [
@@ -111,7 +111,7 @@
         "deepseek32"
       ],
       "file": "0011-family-deepseek32.patch",
-      "sha256": "15d1aad3041c602098fda5ae26bc62b19872d9c26df2686283a4bf9fe2cbc893",
+      "sha256": "ed0e3ab90ccaf66df62edfe34a57450232304a5f45a2ca092d0c95fd6251300a",
       "sources": [
         "src/models/deepseek32.cpp"
       ]
@@ -242,7 +242,7 @@
         "glm-dsa"
       ],
       "file": "0024-family-glm-dsa.patch",
-      "sha256": "2dd40489d56862a8168f097c81b2fe2a2e0debb715dfd62cddd3ec2fda80d9d0",
+      "sha256": "8db3eaf3b3dc1239b8dd6f71a5b396e707b30aaf3d56de34b55dd34d3b8af83d",
       "sources": [
         "src/models/glm-dsa.cpp"
       ]
@@ -559,7 +559,7 @@
         "minimax-m3"
       ],
       "file": "0055-family-minimax-m3.patch",
-      "sha256": "a9d86ff7316e7768c0415209734b592f845eea589b934e4f9d78d2e4cac54c55",
+      "sha256": "bb4c58fac72ad89ce1ae1865a452a441684240bd78cf2b04e1be7571bd474ecb",
       "sources": [
         "src/models/minimax-m3.cpp"
       ]
@@ -692,7 +692,7 @@
         "qwen3-next"
       ],
       "file": "0068-family-qwen3-next.patch",
-      "sha256": "8bb9c704ecaf32ba11c20a2d083458b71299712dc305ebef25a4c2ef304c895c",
+      "sha256": "9f5453a2f761281e70a24c36edad5a5b7290f5d66a71b9cff2349d9bbad750ca",
       "sources": [
         "src/models/qwen3next.cpp"
       ]
@@ -712,7 +712,7 @@
         "qwen35"
       ],
       "file": "0070-family-qwen35.patch",
-      "sha256": "108441c610661f3c9c383179c6cbe7c68e708e673af2c2a6a2e84d16303da5f5",
+      "sha256": "67ba8b7f7d435b819e1ba3e491df4e1b9ecfc309113e655b2eaf46e15556734a",
       "sources": [
         "src/models/qwen35.cpp"
       ]
@@ -722,7 +722,7 @@
         "qwen35moe"
       ],
       "file": "0071-family-qwen35moe.patch",
-      "sha256": "e99c5b6877778838ec7bbfac7f7f988021be6104eb4e87c94ffba62794d9a70a",
+      "sha256": "f05ccd541dd4f899be0ac1b2d9768fb2652b8fb8e4cdb8912c512ffabf41068b",
       "sources": [
         "src/models/qwen35moe.cpp"
       ]
@@ -742,7 +742,7 @@
         "qwen4exp"
       ],
       "file": "0073-family-qwen4exp.patch",
-      "sha256": "596c27f0b4bc7753cf333609b7d7f3880045824d7a22596c7996c583452f3fd9",
+      "sha256": "fa3008e3b1bb987dfbb842f9709f728d42bee2259bb1e8f0f493bbe8c05d91a2",
       "sources": [
         "src/models/qwen4exp.cpp"
       ]
@@ -821,7 +821,7 @@
     {
       "families": [],
       "file": "0081-family-unmapped.patch",
-      "sha256": "6b8d3bd66b1fd5ede7d8863c90667192c5d35f15e32d793db3e0dfe69db93fb2",
+      "sha256": "bcd57e95eac80d82b1863599abdaf0636f8eb046f901c2ee6521f6d4bce4c505",
       "sources": [
         "src/models/arctic.cpp",
         "src/models/baichuan.cpp",
@@ -855,6 +855,7 @@
         "src/models/hunyuan-moe.cpp",
         "src/models/hy-v4-flash.cpp",
         "src/models/hy-v4.cpp",
+        "src/models/inkling2-loop.cpp",
         "src/models/inkling2.cpp",
         "src/models/k2-horizon.cpp",
         "src/models/kimi-k31.cpp",

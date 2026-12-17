@@ -777,6 +777,7 @@ fn prediction_return_open_message(request_id: u64, session_id: u64) -> StageWire
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     }
 }
 

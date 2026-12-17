@@ -621,10 +621,22 @@ fn package_v2_window_policy_info(
     }
 }
 
+pub(crate) struct SourceFileDigest {
+    pub(crate) file: SkippyPackageSourceFile,
+    pub(crate) cache_hit: bool,
+}
+
 pub fn source_file(
     path: &Path,
     digest_cache: Option<&SidecarDigestCache>,
 ) -> Result<SkippyPackageSourceFile> {
+    Ok(source_file_with_cache_status(path, digest_cache)?.file)
+}
+
+pub(crate) fn source_file_with_cache_status(
+    path: &Path,
+    digest_cache: Option<&SidecarDigestCache>,
+) -> Result<SourceFileDigest> {
     let canonical = path
         .canonicalize()
         .with_context(|| format!("canonicalize GGUF source {}", path.display()))?;
@@ -636,11 +648,14 @@ pub fn source_file(
         "GGUF source is not a file: {}",
         canonical.display()
     );
-    let sha256 = source_file_sha256(&canonical, &metadata, digest_cache)?;
-    Ok(SkippyPackageSourceFile {
-        path: canonical.clone(),
-        bytes: metadata.len(),
-        sha256,
+    let (sha256, cache_hit) = source_file_sha256_status(&canonical, &metadata, digest_cache)?;
+    Ok(SourceFileDigest {
+        file: SkippyPackageSourceFile {
+            path: canonical,
+            bytes: metadata.len(),
+            sha256,
+        },
+        cache_hit,
     })
 }
 
@@ -651,13 +666,21 @@ pub fn source_file_sha256(
     metadata: &std::fs::Metadata,
     digest_cache: Option<&SidecarDigestCache>,
 ) -> Result<String> {
+    Ok(source_file_sha256_status(path, metadata, digest_cache)?.0)
+}
+
+fn source_file_sha256_status(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    digest_cache: Option<&SidecarDigestCache>,
+) -> Result<(String, bool)> {
     let mtime_nanos = hash_cache::file_mtime_nanos(metadata);
     let ctime_nanos = hash_cache::file_ctime_nanos(metadata);
     if let (Some(cache), Some(mtime_nanos)) = (digest_cache, mtime_nanos)
         && let Some(sha256) = cache.lookup(path, metadata.len(), mtime_nanos, ctime_nanos)
     {
         tracing::debug!(path = %path.display(), "GGUF source sha256 cache hit");
-        return Ok(sha256);
+        return Ok((sha256, true));
     }
     let started = Instant::now();
     let sha256 = file_sha256(path)?;
@@ -670,7 +693,7 @@ pub fn source_file_sha256(
     if let (Some(cache), Some(mtime_nanos)) = (digest_cache, mtime_nanos) {
         cache.store(path, metadata.len(), mtime_nanos, ctime_nanos, &sha256);
     }
-    Ok(sha256)
+    Ok((sha256, false))
 }
 
 pub fn file_sha256(path: &Path) -> Result<String> {

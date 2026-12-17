@@ -1,18 +1,86 @@
 use crate::native_timing::native_call;
 use std::ptr;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use skippy_cache::cachegen::archive::{
     CacheGenArchive, ComponentLayout, PageLayout, RecordKind, ValidatedArchive, ValueType,
     decode_page, encode_page, validate_archive,
 };
-use skippy_ffi::{CacheGenRecordV1, KvPageDesc as RawKvPageDesc};
+use skippy_ffi::{CacheGenRecordV1, KvPageChunk, KvPageDesc as RawKvPageDesc};
 
 use crate::error::{ensure_ok, free_error};
 use crate::session::StageSession;
 use crate::{
-    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, KV_PAGE_FLAG_V_TRANSPOSED,
+    CheckpointShape, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0,
+    KV_PAGE_FLAG_V_TRANSPOSED,
 };
+
+/// One stage checkpoint, built to the stage's [`CheckpointShape`]: a hybrid
+/// checkpoint cannot be built without both its KV page and its recurrent state.
+#[derive(Debug, Clone, Copy)]
+pub enum CheckpointParts<'a> {
+    Attention {
+        desc: &'a RuntimeKvPageDesc,
+        page: &'a [u8],
+    },
+    Recurrent {
+        state: &'a [u8],
+    },
+    AttentionAndRecurrent {
+        desc: &'a RuntimeKvPageDesc,
+        page: &'a [u8],
+        state: &'a [u8],
+    },
+}
+
+impl<'a> CheckpointParts<'a> {
+    /// Fit exported components to a shape. A part the shape needs and the
+    /// export lacks, or one it does not need, is an error, not a quieter restore.
+    pub fn fit(
+        shape: CheckpointShape,
+        page: Option<(&'a RuntimeKvPageDesc, &'a [u8])>,
+        state: &'a [u8],
+    ) -> Result<Self> {
+        Ok(match (shape, page, state.is_empty()) {
+            (CheckpointShape::Attention, Some((desc, page)), true) => {
+                Self::Attention { desc, page }
+            }
+            (CheckpointShape::Recurrent, None, false) => Self::Recurrent { state },
+            (CheckpointShape::AttentionAndRecurrent, Some((desc, page)), false) => {
+                Self::AttentionAndRecurrent { desc, page, state }
+            }
+            (shape, page, no_state) => bail!(
+                "a {shape:?} checkpoint cannot be built from {} and {}",
+                if page.is_some() {
+                    "a KV page"
+                } else {
+                    "no KV page"
+                },
+                if no_state {
+                    "no recurrent state"
+                } else {
+                    "recurrent state"
+                },
+            ),
+        })
+    }
+
+    fn page(&self) -> Option<(&'a RuntimeKvPageDesc, &'a [u8])> {
+        match *self {
+            Self::Attention { desc, page } | Self::AttentionAndRecurrent { desc, page, .. } => {
+                Some((desc, page))
+            }
+            Self::Recurrent { .. } => None,
+        }
+    }
+
+    fn state(&self) -> &'a [u8] {
+        match *self {
+            Self::Recurrent { state } | Self::AttentionAndRecurrent { state, .. } => state,
+            Self::Attention { .. } => &[],
+        }
+    }
+}
 
 /// Encode one complete runtime KV page into the portable CacheGen archive
 /// consumed directly by the native device import ABI.
@@ -491,12 +559,63 @@ impl StageSession {
             ))
         };
         ensure_ok(status, error)?;
+        self.finish_kv_page_import(desc);
+        Ok(())
+    }
+
+    /// Imports a raw page from borrowed chunks. Returns false when this
+    /// layout or backend needs the contiguous importer.
+    pub fn try_import_kv_page_chunks<'a>(
+        &mut self,
+        desc: &RuntimeKvPageDesc,
+        chunks: impl ExactSizeIterator<Item = &'a [u8]>,
+    ) -> Result<bool> {
+        if chunks.len() < 2 || desc.has_sliding_window_component() {
+            return Ok(false);
+        }
+        let mut raw_chunks = Vec::with_capacity(chunks.len());
+        let mut bytes = 0usize;
+        for chunk in chunks.filter(|chunk| !chunk.is_empty()) {
+            bytes = bytes
+                .checked_add(chunk.len())
+                .ok_or_else(|| anyhow::anyhow!("KV page chunk lengths overflow"))?;
+            raw_chunks.push(KvPageChunk {
+                data: chunk.as_ptr().cast(),
+                bytes: chunk.len(),
+            });
+        }
+        desc.validate_payload(bytes)?;
+        if raw_chunks.len() < 2 {
+            return Ok(false);
+        }
+        let raw = desc.as_raw();
+        let mut error = ptr::null_mut();
+        // SAFETY: the slices and descriptor array stay alive for the call.
+        // The native importer synchronously copies the bytes into KV storage.
+        let status = unsafe {
+            native_call!(skippy_import_kv_page_chunks(
+                self.raw,
+                &raw,
+                raw_chunks.as_ptr(),
+                raw_chunks.len(),
+                &mut error,
+            ))
+        };
+        if status == crate::Status::Unsupported {
+            free_error(error);
+            return Ok(false);
+        }
+        ensure_ok(status, error)?;
+        self.finish_kv_page_import(desc);
+        Ok(true)
+    }
+
+    fn finish_kv_page_import(&mut self, desc: &RuntimeKvPageDesc) {
         self.token_count = self
             .token_count
             .max(desc.token_start.saturating_add(desc.token_count));
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
-        Ok(())
     }
 
     pub fn import_cachegen_kv_page(
@@ -523,11 +642,7 @@ impl StageSession {
             ))
         };
         ensure_ok(status, error)?;
-        self.token_count = self
-            .token_count
-            .max(desc.token_start.saturating_add(desc.token_count));
-        // Imported target state has no matching draft features.
-        self.dflash_after_replace();
+        self.finish_kv_page_import(desc);
         Ok(())
     }
 
@@ -576,7 +691,72 @@ impl StageSession {
                 &mut error,
             ))
         };
-        ensure_ok(status, error)?;
+        if let Err(error) = ensure_ok(status, error) {
+            if !self.raw.is_null() && apply_recurrent_import_error(status, &mut self.token_count) {
+                self.dflash_after_replace();
+            }
+            return Err(error);
+        }
+        // Imported target state has no matching draft features.
+        self.dflash_after_replace();
+        Ok(())
+    }
+
+    /// Import a whole checkpoint into this fresh session. The native side
+    /// checks the parts against the stage again, imports the page, the
+    /// recurrent state, the position and the token history in that order, and
+    /// leaves the session empty if any of them fails. Rejecting an already
+    /// occupied session leaves its existing position untouched.
+    pub fn import_checkpoint(
+        &mut self,
+        parts: &CheckpointParts<'_>,
+        token_count: u64,
+        tokens: &[i32],
+    ) -> Result<()> {
+        ensure!(
+            self.token_count == 0,
+            "a checkpoint is imported into a fresh session"
+        );
+        ensure!(
+            tokens.is_empty() || tokens.len() as u64 == token_count,
+            "checkpoint token history has {} tokens for position {token_count}",
+            tokens.len()
+        );
+        let page = parts.page();
+        if let Some((desc, payload)) = page {
+            desc.validate_payload(payload.len())?;
+        }
+        let raw_desc = page.map(|(desc, _)| desc.as_raw());
+        let state = parts.state();
+        let view = skippy_ffi::CheckpointView {
+            page: raw_desc.as_ref().map_or(ptr::null(), ptr::from_ref),
+            page_payload: page.map_or(ptr::null(), |(_, payload)| payload.as_ptr().cast()),
+            page_payload_bytes: page.map_or(0, |(_, payload)| payload.len()),
+            recurrent: if state.is_empty() {
+                ptr::null()
+            } else {
+                state.as_ptr().cast()
+            },
+            recurrent_bytes: state.len(),
+            token_count,
+            tokens: if tokens.is_empty() {
+                ptr::null()
+            } else {
+                tokens.as_ptr()
+            },
+        };
+        let mut error = ptr::null_mut();
+        // SAFETY: every pointer in the view borrows from `parts`, `raw_desc`
+        // or `tokens`, all of which outlive the call; native code copies them.
+        let status = unsafe { native_call!(skippy_import_checkpoint(self.raw, &view, &mut error)) };
+        if let Err(error) = ensure_ok(status, error) {
+            if !self.raw.is_null() {
+                let position = self.native_position();
+                sync_token_count_after_checkpoint_error(&mut self.token_count, position);
+            }
+            return Err(error);
+        }
+        self.token_count = token_count;
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -592,6 +772,27 @@ impl StageSession {
     }
 }
 
+/// Native `skippy_import_recurrent_state` clears the sequence and resets
+/// `n_past` to 0 on the attention/recurrent position mismatch branch, which is
+/// the only `InvalidArgument` failure reachable with a live session and slice.
+/// Other errors (`Unsupported`, `RuntimeError`) leave prior session state intact.
+fn apply_recurrent_import_error(status: skippy_ffi::Status, token_count: &mut u64) -> bool {
+    if status == skippy_ffi::Status::InvalidArgument {
+        *token_count = 0;
+        return true;
+    }
+    false
+}
+
+/// Synchronize Rust's cached `token_count` with the native position after a
+/// failed `skippy_import_checkpoint` call: preserve an occupied session's
+/// untouched position, and reset to 0 when native rollback emptied the session.
+fn sync_token_count_after_checkpoint_error(token_count: &mut u64, native_position: Result<u64>) {
+    if let Ok(position) = native_position {
+        *token_count = position;
+    }
+}
+
 fn validate_imported_full_state_position(expected: u64, actual: u64) -> Result<()> {
     ensure!(
         actual == expected,
@@ -604,7 +805,44 @@ fn validate_imported_full_state_position(expected: u64, actual: u64) -> Result<(
 mod tests {
     use skippy_cache::cachegen::archive::{Record, RecordKind, ValidatedArchive};
 
-    use super::{cachegen_records, validate_imported_full_state_position};
+    use super::{
+        CheckpointParts, apply_recurrent_import_error, cachegen_records,
+        sync_token_count_after_checkpoint_error, validate_imported_full_state_position,
+    };
+    use crate::{CheckpointShape, RuntimeKvPageDesc};
+
+    #[test]
+    fn a_checkpoint_is_built_only_from_exactly_its_shapes_parts() {
+        let desc = RuntimeKvPageDesc {
+            version: 1,
+            layer_start: 0,
+            layer_end: 1,
+            token_start: 0,
+            token_count: 1,
+            layer_count: 1,
+            k_type: crate::GGML_TYPE_F16,
+            v_type: crate::GGML_TYPE_F16,
+            k_row_bytes: 1,
+            v_row_bytes: 1,
+            v_element_bytes: 1,
+            k_idx_row_bytes: 0,
+            payload_bytes: 1,
+            flags: 0,
+            codec: 0,
+            component_count: 0,
+            components: Box::new([Default::default(); 2]),
+        };
+        let page = Some((&desc, &[1_u8][..]));
+        let state = [2_u8];
+        let hybrid = CheckpointShape::AttentionAndRecurrent;
+        assert!(CheckpointParts::fit(hybrid, page, &state).is_ok());
+        assert!(CheckpointParts::fit(hybrid, None, &state).is_err());
+        assert!(CheckpointParts::fit(hybrid, page, &[]).is_err());
+        assert!(CheckpointParts::fit(CheckpointShape::Recurrent, None, &state).is_ok());
+        assert!(CheckpointParts::fit(CheckpointShape::Recurrent, page, &state).is_err());
+        assert!(CheckpointParts::fit(CheckpointShape::Attention, page, &[]).is_ok());
+        assert!(CheckpointParts::fit(CheckpointShape::Attention, page, &state).is_err());
+    }
 
     #[test]
     fn maps_validated_cachegen_records_to_the_native_abi() {
@@ -712,5 +950,67 @@ mod tests {
             error.to_string(),
             "full-state import restored native position 0, expected 17"
         );
+    }
+
+    #[test]
+    fn import_checkpoint_into_occupied_session_preserves_token_count() {
+        let mut session = crate::session::StageSession {
+            raw: std::ptr::null_mut(),
+            token_count: 11,
+            terminal_stage: true,
+            batched_activation_exports: true,
+            dflash: None,
+            dflash_split: None,
+            _model_owner: None,
+        };
+        let parts = CheckpointParts::fit(CheckpointShape::Recurrent, None, b"state")
+            .expect("valid recurrent checkpoint parts");
+        let error = session
+            .import_checkpoint(&parts, 4, &[1, 2, 3, 4])
+            .expect_err("occupied session must reject checkpoint import");
+        assert!(
+            error.to_string().contains("fresh session"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(session.token_count(), 11);
+    }
+
+    #[test]
+    fn checkpoint_error_sync_preserves_occupied_position_and_zeroes_on_rollback() {
+        let mut token_count = 11;
+        sync_token_count_after_checkpoint_error(&mut token_count, Ok(11));
+        assert_eq!(token_count, 11);
+
+        sync_token_count_after_checkpoint_error(&mut token_count, Ok(0));
+        assert_eq!(token_count, 0);
+
+        token_count = 7;
+        sync_token_count_after_checkpoint_error(
+            &mut token_count,
+            Err(anyhow::anyhow!("unavailable")),
+        );
+        assert_eq!(token_count, 7);
+    }
+
+    #[test]
+    fn recurrent_import_error_clears_state_only_on_mismatch_rollback() {
+        let mut token_count = 64;
+        assert!(!apply_recurrent_import_error(
+            skippy_ffi::Status::Unsupported,
+            &mut token_count
+        ));
+        assert_eq!(token_count, 64);
+
+        assert!(!apply_recurrent_import_error(
+            skippy_ffi::Status::RuntimeError,
+            &mut token_count
+        ));
+        assert_eq!(token_count, 64);
+
+        assert!(apply_recurrent_import_error(
+            skippy_ffi::Status::InvalidArgument,
+            &mut token_count
+        ));
+        assert_eq!(token_count, 0);
     }
 }

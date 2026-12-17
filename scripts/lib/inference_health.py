@@ -92,8 +92,9 @@ def health_view(report, run_id=None):
         reference = (metric_value(row["reference"]["value"], positive=True)
                      if row.get("reference") is not None else previous)
         measured = row["measured"]
-        verdict = (None if reference is None or measured is None
-                   else classify(metric, measured, reference))
+        verdict = None
+        if reference is not None and measured is not None:
+            verdict = row.get("verdict") or classify(metric, measured, reference)
         change = None if reference is None or measured is None else (measured / reference - 1) * 100
         analyzed = {**row, "reference_value": reference, "change_pct": change,
                     "health_verdict": verdict, "points": points}

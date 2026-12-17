@@ -5,7 +5,7 @@
 //! [`HFRepository<T>`](super::HFRepository) and
 //! [`HFRepositorySync<T>`](crate::HFRepositorySync) so the repo kind is encoded in the
 //! type system. Methods that differ per repo kind (such as
-//! [`info`](super::HFRepository::info)) dispatch at compile time.
+//! `info`) dispatch at compile time.
 //!
 //! See [`RepoType`] for the full overview, including the table of strings each marker
 //! returns and how to pass markers to client builders.
@@ -24,7 +24,7 @@ mod sealed {
 /// zero-sized and serves as the type parameter on [`HFRepository<T>`](super::HFRepository)
 /// and [`HFRepositorySync<T>`](crate::HFRepositorySync), so the repo kind is encoded in the
 /// type system and methods that differ per kind (such as
-/// [`info`](super::HFRepository::info)) dispatch at compile time.
+/// `info`) dispatch at compile time.
 ///
 /// # Picking a marker
 ///
@@ -123,7 +123,7 @@ pub struct RepoTypeSpace;
 /// Kernel-repository marker. See [`RepoType`] for the trait, the per-kind string
 /// table, and usage examples; use [`HFClient::kernel`](crate::HFClient::kernel) for the
 /// typed shortcut. Note that
-/// [`HFRepository::<RepoTypeKernel>::info`](super::HFRepository::info) returns a slim
+/// `HFRepository::<RepoTypeKernel>::info` returns a slim
 /// shape — to get full model-style metadata for a kernel repo, build a model handle
 /// for the same id and call `info()` on that.
 #[derive(Default, Copy, Clone, Debug)]
@@ -143,11 +143,13 @@ pub struct RepoTypeKernel;
 /// All the standard file, commit, and repo-management APIs are available on
 /// `HFRepository<RepoTypeAny>` — uploads/downloads, tree listings, commit history and diffs,
 /// branches, tags, settings, and existence checks all work identically to a typed handle and
-/// hit the right Hub endpoint for the runtime variant. The kind-specific
-/// [`HFRepository::<RepoTypeModel>::info`](super::HFRepository::info) (and its per-kind
-/// siblings) and the Space-only runtime helpers (`runtime`, `pause`, `restart`, secrets,
-/// variables, hardware, duplicate) are *not* available — they live on the per-kind typed
-/// handles.
+/// hit the right Hub endpoint for the runtime variant.
+/// `HFRepository::<RepoTypeAny>::info` dispatches on the runtime
+/// variant and returns a runtime-tagged [`RepoInfo`](super::RepoInfo) — its accessor methods
+/// read fields shared across kinds without matching, and matching on the variant yields the
+/// same per-kind struct the typed handles return. The Space-only runtime helpers (`runtime`,
+/// `pause`, `restart`, secrets, variables, hardware, duplicate) are *not* available — they
+/// live on `HFRepository<RepoTypeSpace>`.
 #[derive(Default, Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RepoTypeAny {
     #[default]

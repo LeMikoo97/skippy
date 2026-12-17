@@ -4,6 +4,7 @@ mod conversion;
 mod disk_cache;
 mod draft;
 mod gpu_benchmark;
+mod kv_cache;
 mod local_model;
 mod local_resource_planning;
 #[cfg(unix)]
@@ -11,11 +12,13 @@ mod managed;
 mod model_source;
 mod multi_model;
 mod native_logging;
+mod onnx;
 mod receipts;
 mod residency;
 mod runtime;
 mod serve;
 mod serve_settings;
+mod speech;
 mod tuning;
 
 use anyhow::Context;
@@ -145,12 +148,10 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
         && cli.native_runtime.selection.is_none();
     let native_options = runtime::resolve_options(cli.native_runtime)?;
     #[cfg(feature = "dynamic-native-runtime")]
-    if matches!(&cli.command, Command::Serve(args) if !args.print_effective_config || args.public.config.is_none())
-        || matches!(
-            &cli.command,
-            Command::PlanSplit(_) | Command::AuditReceipt(_) | Command::RecheckReceipt(_)
-        )
-    {
+    if matches!(
+        &cli.command,
+        Command::PlanSplit(_) | Command::AuditReceipt(_) | Command::RecheckReceipt(_)
+    ) {
         runtime::prepare_native_runtime(&native_options, automatic_runtime).await?;
     }
     skippy_runtime::logging::set_native_log_sink(native_logs);
@@ -159,6 +160,7 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
         Command::GpuBenchmark { timeout_secs } => {
             gpu_benchmark::run(&native_options, timeout_secs).await
         }
+        Command::KvCache(args) => kv_cache::run(args).await,
         Command::Prompt(args) => {
             tokio::task::spawn_blocking(move || {
                 skippy_commands::prompt::run(skippy_commands::prompt::PromptCommand {
@@ -174,7 +176,16 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
         }
         Command::Serve(args) => {
             let session = analytics::ServeSession::start(args.stage_transport.is_some());
-            let served = serve::run(*args).await;
+            #[cfg(feature = "dynamic-native-runtime")]
+            let needs_native_runtime = !args.print_effective_config || args.public.config.is_none();
+            let prepare_native = async {
+                #[cfg(feature = "dynamic-native-runtime")]
+                if needs_native_runtime {
+                    runtime::prepare_native_runtime(&native_options, automatic_runtime).await?;
+                }
+                Ok(())
+            };
+            let served = serve::run(*args, prepare_native).await;
             session.finish(served.is_ok());
             skippy_serving::telemetry::finish_process_telemetry();
             served

@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::anthropic::protocol::{
-    AnthropicContentBlock, AnthropicDelta, AnthropicMessageContent, AnthropicMessageDelta,
-    AnthropicMessageStart, AnthropicMessagesRequest, AnthropicMessagesResponse,
-    AnthropicMessagesStreamEvent, AnthropicResponseBlock, AnthropicSystemPrompt, AnthropicUsage,
+    AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicDelta, AnthropicMessageContent,
+    AnthropicMessageDelta, AnthropicMessageStart, AnthropicMessagesRequest,
+    AnthropicMessagesResponse, AnthropicMessagesStreamEvent, AnthropicResponseBlock,
+    AnthropicSystemPrompt, AnthropicUsage,
 };
+use crate::common::PromptCacheRetention;
 use crate::common::{FinishReason, Usage};
-use crate::common::{PromptCacheRetention, ReasoningConfig, ReasoningEffort};
 use crate::errors::InferenceError;
 use crate::generation::{
     GenerationEvent, GenerationMessage, GenerationRequest, GenerationResponse, MessageContent,
@@ -23,15 +24,35 @@ use crate::generation::{
 
 /// Anthropic stop reasons. `refusal` maps from the OpenAI content-filter
 /// finish reason; the `error` stop reason is produced only by in-band
-/// streaming failures, matching the shape-honest failure semantics of #1905.
+/// streaming failures, matching the shape-honest failure semantics of
+/// Mesh-LLM/mesh-llm#1905.
 pub const STOP_REASON_END_TURN: &str = "end_turn";
 pub const STOP_REASON_MAX_TOKENS: &str = "max_tokens";
 pub const STOP_REASON_TOOL_USE: &str = "tool_use";
 pub const STOP_REASON_REFUSAL: &str = "refusal";
+pub const STOP_REASON_STOP_SEQUENCE: &str = "stop_sequence";
+/// Skippy has no verifiable thinking signature. Returned thinking blocks carry
+/// this marker so clients that echo them back keep a well-formed history; the
+/// request translator drops prior thinking blocks from the prompt either way.
+pub const UNSIGNED_THINKING_SIGNATURE: &str = "";
 
 /// Translate a Messages request directly into generation input.
 pub fn messages_request_to_generation(
+    request: AnthropicMessagesRequest,
+) -> Result<GenerationRequest, InferenceError> {
+    let max_tokens = request.max_tokens;
+    translate_request(request, Some(max_tokens))
+}
+
+pub(super) fn count_request_to_generation(
+    request: AnthropicCountTokensRequest,
+) -> Result<GenerationRequest, InferenceError> {
+    translate_request(request.into_messages(), None)
+}
+
+fn translate_request(
     mut request: AnthropicMessagesRequest,
+    thinking_budget_limit: Option<u32>,
 ) -> Result<GenerationRequest, InferenceError> {
     if request.model.trim().is_empty() {
         return Err(InferenceError::invalid_request("model is required"));
@@ -53,24 +74,11 @@ pub fn messages_request_to_generation(
         .and_then(Value::as_bool)
         .map(|disabled| !disabled);
     let output_config = request.extra.remove("output_config").unwrap_or(json!({}));
-    let mut reasoning_effort = output_config
-        .get("effort")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| InferenceError::invalid_request("unsupported output_config.effort"))?;
-    let reasoning = request
-        .extra
-        .remove("thinking")
-        .map(|thinking| reasoning_from_thinking(&thinking))
-        .transpose()?;
-    if reasoning_effort.is_none()
-        && reasoning
-            .as_ref()
-            .is_some_and(|reasoning| reasoning.enabled == Some(true))
-    {
-        reasoning_effort = Some(ReasoningEffort::High);
-    }
+    let (reasoning, reasoning_effort) = super::reasoning::translate_thinking(
+        request.extra.remove("thinking"),
+        output_config.get("effort"),
+        thinking_budget_limit,
+    )?;
     request.extra.remove("context_management");
     let response_format = match output_config.get("format") {
         None => None,
@@ -177,29 +185,7 @@ pub fn messages_request_to_generation(
             extra: BTreeMap::new(),
         }),
         extra: request.extra,
-    })
-}
-
-fn reasoning_from_thinking(value: &Value) -> Result<ReasoningConfig, InferenceError> {
-    let kind = value["type"]
-        .as_str()
-        .ok_or_else(|| InferenceError::invalid_request("thinking.type is required"))?;
-    Ok(match kind {
-        "adaptive" => ReasoningConfig {
-            enabled: Some(true),
-            ..Default::default()
-        },
-        "enabled" => ReasoningConfig {
-            enabled: Some(true),
-            max_tokens: value["budget_tokens"].as_u64().map(|budget| budget as u32),
-            ..Default::default()
-        },
-        "disabled" => ReasoningConfig {
-            enabled: Some(false),
-            effort: Some(ReasoningEffort::None),
-            ..Default::default()
-        },
-        _ => return Err(InferenceError::invalid_request("unsupported thinking.type")),
+        request_class: Default::default(),
     })
 }
 
@@ -655,9 +641,19 @@ fn translate_tool_choice(
     }
 }
 
-/// Build the non-streaming Messages response from a generation result.
+/// Build the non-streaming Messages response from a generation result,
+/// omitting any thinking text.
 pub fn messages_response_from_generation(
     response: &GenerationResponse,
+) -> Result<AnthropicMessagesResponse, InferenceError> {
+    messages_response_with_thinking(response, false)
+}
+
+/// Build the non-streaming Messages response; `emit_thinking` returns the
+/// generation's reasoning as a leading `thinking` block.
+pub fn messages_response_with_thinking(
+    response: &GenerationResponse,
+    emit_thinking: bool,
 ) -> Result<AnthropicMessagesResponse, InferenceError> {
     let Some(choice) = response.choices.first() else {
         return Err(InferenceError::internal(
@@ -666,6 +662,15 @@ pub fn messages_response_from_generation(
     };
     let message = &choice.message;
     let mut content = Vec::new();
+    if let Some(thinking) = message.reasoning_content.as_deref()
+        && emit_thinking
+        && !thinking.is_empty()
+    {
+        content.push(AnthropicResponseBlock::Thinking {
+            thinking: thinking.to_string(),
+            signature: UNSIGNED_THINKING_SIGNATURE.to_string(),
+        });
+    }
     if let Some(text) = message.content.as_deref()
         && !text.is_empty()
     {
@@ -691,8 +696,11 @@ pub fn messages_response_from_generation(
         role: "assistant",
         model: response.model.clone(),
         content,
-        stop_reason: Some(stop_reason_from_finish(choice.finish_reason)),
-        stop_sequence: None,
+        stop_reason: Some(stop_reason(
+            choice.finish_reason,
+            choice.stop_sequence.as_deref(),
+        )),
+        stop_sequence: stop_sequence_value(choice.finish_reason, choice.stop_sequence.as_deref()),
         usage: anthropic_usage(&response.usage),
     })
 }
@@ -743,6 +751,21 @@ fn tool_use_blocks(tool_calls: &[Value]) -> Result<Vec<AnthropicResponseBlock>, 
     Ok(blocks)
 }
 
+/// Anthropic `stop_reason`, distinguishing a request stop sequence from a natural end.
+fn stop_reason(finish: Option<FinishReason>, stop_sequence: Option<&str>) -> &'static str {
+    if stop_sequence_value(finish, stop_sequence).is_some() {
+        return STOP_REASON_STOP_SEQUENCE;
+    }
+    stop_reason_from_finish(finish)
+}
+
+fn stop_sequence_value(finish: Option<FinishReason>, stop_sequence: Option<&str>) -> Option<Value> {
+    match (finish, stop_sequence) {
+        (Some(FinishReason::Stop) | None, Some(sequence)) => Some(json!(sequence)),
+        _ => None,
+    }
+}
+
 pub fn stop_reason_from_finish(finish: Option<FinishReason>) -> &'static str {
     match finish {
         Some(FinishReason::Stop) | None => STOP_REASON_END_TURN,
@@ -758,7 +781,8 @@ fn anthropic_usage(usage: &Usage) -> AnthropicUsage {
         .as_ref()
         .map(|details| details.cached_tokens.min(usage.prompt_tokens));
     AnthropicUsage {
-        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: cached.unwrap_or(0),
         input_tokens: usage.prompt_tokens.saturating_sub(cached.unwrap_or(0)),
         output_tokens: usage.completion_tokens,
     }
@@ -777,7 +801,8 @@ pub fn message_start_event(id: &str, model: &str) -> AnthropicMessagesStreamEven
             stop_reason: None,
             stop_sequence: None,
             usage: AnthropicUsage {
-                cache_read_input_tokens: None,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
                 input_tokens: 0,
                 output_tokens: 0,
             },
@@ -827,14 +852,15 @@ pub fn content_block_stop(index: usize) -> AnthropicMessagesStreamEvent {
     AnthropicMessagesStreamEvent::ContentBlockStop { index }
 }
 
-pub fn message_delta_event(
+fn message_delta_with_stop(
     stop_reason: Option<&'static str>,
+    stop_sequence: Option<Value>,
     usage: &Usage,
 ) -> AnthropicMessagesStreamEvent {
     AnthropicMessagesStreamEvent::MessageDelta {
         delta: AnthropicMessageDelta {
             stop_reason,
-            stop_sequence: None,
+            stop_sequence,
         },
         usage: anthropic_usage(usage),
     }
@@ -881,6 +907,10 @@ struct ToolStreamBlock {
 
 #[derive(Debug, Default)]
 pub struct MessagesStreamAssembler {
+    emit_thinking: bool,
+    thinking_block_open: bool,
+    thinking_index: usize,
+    stop_sequence: Option<String>,
     text_block_open: bool,
     text_index: usize,
     next_index: usize,
@@ -891,8 +921,54 @@ pub struct MessagesStreamAssembler {
 }
 
 impl MessagesStreamAssembler {
-    pub fn new() -> Self {
-        Self::default()
+    /// Stream generation reasoning as `thinking` blocks instead of dropping it.
+    pub fn with_thinking(emit_thinking: bool) -> Self {
+        Self {
+            emit_thinking,
+            ..Self::default()
+        }
+    }
+
+    fn absorb_thinking(&mut self, thinking: &str, events: &mut Vec<AnthropicMessagesStreamEvent>) {
+        if !self.thinking_block_open {
+            // Reasoning can follow emitted text. Close that block first so the
+            // thinking block gets its own index and later text opens a new
+            // block instead of appending to a block that already stopped.
+            if self.text_block_open {
+                events.push(content_block_stop(self.text_index));
+                self.text_block_open = false;
+            }
+            self.thinking_index = self.next_index;
+            self.next_index += 1;
+            events.push(AnthropicMessagesStreamEvent::ContentBlockStart {
+                index: self.thinking_index,
+                content_block: AnthropicResponseBlock::Thinking {
+                    thinking: String::new(),
+                    signature: String::new(),
+                },
+            });
+            self.thinking_block_open = true;
+        }
+        events.push(AnthropicMessagesStreamEvent::ContentBlockDelta {
+            index: self.thinking_index,
+            delta: AnthropicDelta::Thinking {
+                thinking: thinking.to_string(),
+            },
+        });
+    }
+
+    fn close_thinking(&mut self, events: &mut Vec<AnthropicMessagesStreamEvent>) {
+        if !self.thinking_block_open {
+            return;
+        }
+        self.thinking_block_open = false;
+        events.push(AnthropicMessagesStreamEvent::ContentBlockDelta {
+            index: self.thinking_index,
+            delta: AnthropicDelta::Signature {
+                signature: UNSIGNED_THINKING_SIGNATURE.to_string(),
+            },
+        });
+        events.push(content_block_stop(self.thinking_index));
     }
 
     pub fn fail(&mut self) {
@@ -913,12 +989,24 @@ impl MessagesStreamAssembler {
         if let Some(reason) = choice.finish_reason {
             self.finish_reason = Some(reason);
         }
+        if choice.stop_sequence.is_some() {
+            self.stop_sequence.clone_from(&choice.stop_sequence);
+        }
+        if let Some(thinking) = choice
+            .delta
+            .reasoning_content
+            .as_deref()
+            .filter(|thinking| self.emit_thinking && !thinking.is_empty())
+        {
+            self.absorb_thinking(thinking, &mut events);
+        }
         if let Some(text) = choice
             .delta
             .content
             .as_deref()
             .filter(|text| !text.is_empty())
         {
+            self.close_thinking(&mut events);
             if !self.text_block_open {
                 self.text_index = self.next_index;
                 self.next_index += 1;
@@ -937,6 +1025,7 @@ impl MessagesStreamAssembler {
 
     fn absorb_tool(&mut self, fragment: &Value, events: &mut Vec<AnthropicMessagesStreamEvent>) {
         let index = fragment.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        self.close_thinking(events);
         if self.text_block_open {
             events.push(content_block_stop(self.text_index));
             self.text_block_open = false;
@@ -979,6 +1068,7 @@ impl MessagesStreamAssembler {
         }
         self.finished = true;
         let mut events = Vec::new();
+        self.close_thinking(&mut events);
         if self.text_block_open {
             events.push(content_block_stop(self.text_index));
         }
@@ -990,9 +1080,11 @@ impl MessagesStreamAssembler {
             }
             events.push(content_block_stop(tool.wire_index));
         }
-        let stop_reason = stop_reason_from_finish(finish_reason.or(self.finish_reason));
-        events.push(message_delta_event(
-            Some(stop_reason),
+        let finish = finish_reason.or(self.finish_reason);
+        let stop_sequence = self.stop_sequence.as_deref();
+        events.push(message_delta_with_stop(
+            Some(stop_reason(finish, stop_sequence)),
+            stop_sequence_value(finish, stop_sequence),
             &self.last_usage.clone().unwrap_or_default(),
         ));
         events.push(AnthropicMessagesStreamEvent::MessageStop {});

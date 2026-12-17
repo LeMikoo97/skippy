@@ -30,6 +30,7 @@ fn loaded_capabilities_select_complete_state_without_configuration_labels() {
         ),
     ] {
         let config = enabled_auto_config("arbitrary-model-name");
+        let max_entries = config.kv_cache.as_ref().unwrap().max_entries;
         let kv = KvStageIntegration::from_loaded_model(
             &config,
             Some(kind),
@@ -46,9 +47,10 @@ fn loaded_capabilities_select_complete_state_without_configuration_labels() {
         .unwrap();
         assert_eq!(kv.payload, expected);
         assert_eq!(kv.payload_selection_reason, "loaded_graph_and_memory");
-        if matches!(kind, ModelStateKind::Recurrent | ModelStateKind::Hybrid) {
-            assert_eq!(kv.exact_max_entries, RECURRENT_CACHE_MAX_ENTRIES);
-        }
+        assert_eq!(
+            kv.exact_max_entries, max_entries,
+            "byte limits, not the state kind, bound the catalog"
+        );
     }
 }
 

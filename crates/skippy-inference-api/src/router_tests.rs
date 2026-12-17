@@ -20,6 +20,11 @@ use uuid::Uuid;
 use super::*;
 use crate::AudioTranscriptionRequest;
 
+#[path = "router_tests/reasoning_controls.rs"]
+mod reasoning_controls;
+#[path = "router_tests/responses_numeric_controls.rs"]
+mod responses_numeric_controls;
+
 /// A valid UUIDv4 the frontend will now accept and forward verbatim.
 const CLIENT_NONCE: &str = "6d7d8d2e-3f4a-4b5c-8d9e-0a1b2c3d4e5f";
 
@@ -328,6 +333,7 @@ impl InferenceBackend for GuardrailRescueBackend {
                 },
                 logprobs: None,
                 finish_reason: Some(FinishReason::ToolCalls),
+                stop_sequence: None,
             }],
             usage: Usage::new(3, 2),
             timings: None,
@@ -423,12 +429,102 @@ fn assert_stream_terminal_usage(
 
 #[async_trait]
 impl InferenceBackend for FakeBackend {
+    fn served_model_id(&self) -> Option<&str> {
+        Some("org/repo:Q4_K_M")
+    }
+
     async fn models(&self) -> InferenceResult<Vec<ModelObject>> {
         Ok(vec![ModelObject::new("org/repo:Q4_K_M")])
     }
 
     /// Return deterministic System One fixtures for HTTP adapter contract tests.
     async fn system_one(&self, request: SystemOneRequest) -> InferenceResult<SystemOneResponse> {
+        if request.questions.contains_key("which_team")
+            || request.questions.contains_key("is_urgent")
+        {
+            // Deterministic Strands Decider fixtures mirroring the published
+            // documentation examples (the payouts routing choice and the
+            // urgency noul). These numbers pin the wire contract, not model
+            // output: real decisions come from the served decision model.
+            let mut answers = std::collections::BTreeMap::new();
+            if let Some(crate::SystemOneQuestion::Choice { criteria, .. }) =
+                request.questions.get("which_team")
+            {
+                let options: Vec<String> =
+                    criteria.iter().map(|(key, _)| key.to_string()).collect();
+                let probabilities: std::collections::BTreeMap<String, f32> = if options.len() == 3 {
+                    let documented = [0.773f32, 0.121, 0.106];
+                    options
+                        .iter()
+                        .enumerate()
+                        .map(|(index, key)| (key.clone(), documented[index]))
+                        .collect()
+                } else {
+                    options
+                        .iter()
+                        .enumerate()
+                        .map(|(index, key)| {
+                            (
+                                key.clone(),
+                                if index == 0 {
+                                    0.75
+                                } else {
+                                    0.25 / (options.len().saturating_sub(1).max(1)) as f32
+                                },
+                            )
+                        })
+                        .collect()
+                };
+                answers.insert(
+                    "which_team".to_string(),
+                    crate::SystemOneAnswer::Choice {
+                        choice: options.first().cloned().unwrap_or_default(),
+                        probabilities,
+                        confidence: 0.66,
+                    },
+                );
+            }
+            if request.questions.contains_key("is_urgent") {
+                answers.insert(
+                    "is_urgent".to_string(),
+                    crate::SystemOneAnswer::Noul { noul: 0.858 },
+                );
+            }
+            if let Some(crate::SystemOneQuestion::Score { criteria, .. }) =
+                request.questions.get("sentiment")
+                && criteria.len() == 3
+            {
+                let mut legend = std::collections::BTreeMap::new();
+                for (index, level) in criteria.iter().enumerate() {
+                    legend.insert(index.to_string(), level.to_value());
+                }
+                answers.insert(
+                    "sentiment".to_string(),
+                    crate::SystemOneAnswer::Score {
+                        score: 1.6,
+                        legend,
+                        probabilities: [
+                            ("0".to_string(), 0.1),
+                            ("1".to_string(), 0.2),
+                            ("2".to_string(), 0.7),
+                        ]
+                        .into(),
+                        confidence: 0.55,
+                    },
+                );
+            }
+            return Ok(SystemOneResponse {
+                readouts: Default::default(),
+                readout_usage: None,
+                model: request.model,
+                answers,
+                usage: crate::SystemOneUsage {
+                    input_tokens: 37,
+                    output_tokens: 0,
+                    cached_tokens: 0,
+                },
+            });
+        }
         if request.questions.contains_key("question_0") {
             let answers = request
                 .questions
@@ -594,6 +690,7 @@ impl InferenceBackend for FakeBackend {
                         }]
                     })),
                     finish_reason: Some(FinishReason::ToolCalls),
+                    stop_sequence: None,
                 }],
                 usage: Usage::new(3, 2),
                 timings: None,
@@ -658,6 +755,7 @@ impl InferenceBackend for FakeBackend {
                             }]
                         })),
                         finish_reason: None,
+                        stop_sequence: None,
                     }],
                     usage: None,
                     timings: None,
@@ -1035,10 +1133,47 @@ async fn models_route_returns_model_list() {
     assert_eq!(body["data"][0]["id"], "org/repo:Q4_K_M");
 }
 
+#[tokio::test]
+async fn models_route_returns_single_model_by_id() {
+    let app = router_for(Arc::new(FakeBackend));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/org/repo:Q4_K_M")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_body_json(response).await;
+    assert_eq!(body["object"], "model");
+    assert_eq!(body["id"], "org/repo:Q4_K_M");
+}
+
+#[tokio::test]
+async fn models_route_returns_model_not_found_for_unknown_id() {
+    let app = router_for(Arc::new(FakeBackend));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response_body_json(response).await;
+    assert_eq!(body["error"]["code"], "model_not_found");
+}
+
 #[path = "router_tests/decisions.rs"]
 mod decisions;
 #[path = "router_tests/non_chat.rs"]
 mod non_chat;
+#[path = "router_tests/responses_retention.rs"]
+mod responses_retention;
 #[path = "router_tests/system_one.rs"]
 mod system_one;
 
@@ -1764,7 +1899,8 @@ async fn responses_stream_frames_backend_errors_without_completed_tail() {
     assert!(body.contains(r#""message":"stream backend failed""#));
     assert!(body.contains(r#""code":"service_unavailable""#));
     assert!(!body.contains("event: response.completed"));
-    assert!(body.contains("data: [DONE]"));
+    assert!(body.contains("event: response.failed"));
+    assert!(!body.contains("data: [DONE]"));
 }
 
 #[tokio::test]
@@ -1836,7 +1972,26 @@ async fn chat_completion_route_rejects_empty_messages() {
 }
 
 #[tokio::test]
-async fn chat_completion_route_rejects_multiple_choices_until_supported() {
+async fn chat_completion_route_rejects_missing_messages() {
+    let response = post_json(
+        "/v1/chat/completions",
+        json!({
+            "model": "test-model"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_body_json(response).await;
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+    assert_eq!(body["error"]["param"], "messages");
+    assert_eq!(
+        body["error"]["message"],
+        "Missing required parameter: 'messages'."
+    );
+}
+
+#[tokio::test]
+async fn chat_completion_route_fans_out_multiple_choices() {
     let response = post_json(
         "/v1/chat/completions",
         json!({
@@ -1846,9 +2001,137 @@ async fn chat_completion_route_rejects_multiple_choices_until_supported() {
         }),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::OK);
     let body = response_body_json(response).await;
-    assert_eq!(body["error"]["code"], "unsupported_model_feature");
+    let choices = body["choices"].as_array().expect("choices array");
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0]["index"], 0);
+    assert_eq!(choices[1]["index"], 1);
+    // OpenAI usage for fan-out: prompt counted once, completions summed.
+    assert_eq!(body["usage"]["prompt_tokens"], 3);
+    assert_eq!(body["usage"]["completion_tokens"], 4);
+    assert_eq!(body["usage"]["total_tokens"], 7);
+}
+
+#[tokio::test]
+async fn chat_completion_route_fans_out_streaming_choices() {
+    let response = post_json(
+        "/v1/chat/completions",
+        json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "n": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let body = response_body_text(response).await;
+    let events: Vec<Value> = body
+        .split("\n\n")
+        .filter_map(|block| block.strip_prefix("data: "))
+        .map(str::trim)
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<Value>(data).expect("valid chunk json"))
+        .collect();
+
+    // OpenAI repeats the role chunk once per choice, in choice order.
+    let ids: std::collections::HashSet<&str> = events
+        .iter()
+        .map(|event| event["id"].as_str().expect("chunk id"))
+        .collect();
+    assert_eq!(ids.len(), 1, "one shared stream id across all chunks");
+    let id = events[0]["id"].as_str().unwrap();
+    assert!(id.starts_with("chatcmpl-"));
+    let createds: std::collections::HashSet<u64> = events
+        .iter()
+        .map(|event| event["created"].as_u64().expect("chunk created"))
+        .collect();
+    assert_eq!(createds.len(), 1);
+
+    let role_chunks: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["choices"][0]["delta"]["role"] == json!("assistant"))
+        .collect();
+    assert_eq!(role_chunks.len(), 2);
+    assert_eq!(role_chunks[0]["choices"][0]["index"], 0);
+    assert_eq!(role_chunks[1]["choices"][0]["index"], 1);
+    assert_eq!(role_chunks[0]["choices"][0]["delta"]["content"], "");
+    assert_eq!(
+        role_chunks[0]["choices"][0]["delta"]["refusal"],
+        Value::Null
+    );
+
+    let contents_for = |index: u64| -> Vec<&str> {
+        events
+            .iter()
+            .filter(|event| {
+                event["choices"][0]["delta"]["role"].is_null()
+                    && event["choices"][0]["delta"]["content"].is_string()
+                    && event["choices"][0]["index"] == index
+            })
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect()
+    };
+    assert_eq!(contents_for(0), vec!["hel", "lo"]);
+    assert_eq!(contents_for(1), vec!["hel", "lo"]);
+
+    let finish_indexes: Vec<u64> = events
+        .iter()
+        .filter(|event| event["choices"][0]["finish_reason"] == json!("length"))
+        .map(|event| event["choices"][0]["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(finish_indexes, vec![0, 1]);
+
+    // Every chunk choice carries OpenAI's always-null logprobs field.
+    for event in &events {
+        for choice in event["choices"].as_array().unwrap() {
+            assert!(choice.get("logprobs").is_some_and(Value::is_null));
+        }
+        assert_eq!(event["object"], "chat.completion.chunk");
+        assert_eq!(event["service_tier"], "default");
+    }
+
+    // Backend usage chunks are suppressed; with include_usage the data chunks
+    // carry "usage": null and one aggregated usage chunk closes the stream
+    // (prompt counted once, completions summed).
+    let usage_chunks: Vec<&Value> = events
+        .iter()
+        .filter(|event| event.get("usage").is_some_and(|usage| !usage.is_null()))
+        .collect();
+    assert_eq!(usage_chunks.len(), 1);
+    let usage = usage_chunks[0]["usage"].as_object().unwrap();
+    assert_eq!(usage["prompt_tokens"], 3);
+    assert_eq!(usage["completion_tokens"], 4);
+    assert_eq!(usage["total_tokens"], 7);
+    assert!(usage["prompt_tokens_details"].is_object());
+    assert!(usage["completion_tokens_details"].is_object());
+    // It is the last event before the [DONE] sentinel.
+    assert_eq!(
+        events.last().unwrap(),
+        usage_chunks[0],
+        "the aggregated usage chunk closes the stream"
+    );
+    // Every other chunk carries usage: null (include_usage is set).
+    for event in &events {
+        if event.get("usage").is_some_and(|usage| !usage.is_null()) {
+            continue;
+        }
+        assert!(
+            event.get("usage").is_some_and(Value::is_null),
+            "usage must be null on data chunks when include_usage is set: {event}"
+        );
+    }
+
+    assert!(body.ends_with("data: [DONE]\n\n"));
 }
 
 #[tokio::test]
@@ -1863,7 +2146,7 @@ async fn chat_completion_route_accepts_tools_structured_output_and_logprobs() {
                 "parallel_tool_calls": true,
                 "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "object"}}},
                 "logprobs": true,
-                "top_logprobs": 2
+                "top_logprobs": 21
             }),
         )
         .await;
@@ -1918,10 +2201,9 @@ async fn responses_route_translates_to_chat_and_back() {
                 "model": "test-model",
                 "instructions": "be concise",
                 "input": "hi",
-                "max_output_tokens": 12,
+                "max_output_tokens": 16,
                 "tools": [{"type": "function", "function": {"name": "lookup"}}],
                 "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "object"}}},
-                "logprobs": true,
                 "top_logprobs": 1
             }),
         )
@@ -1935,6 +2217,87 @@ async fn responses_route_translates_to_chat_and_back() {
 }
 
 #[tokio::test]
+async fn responses_http_sse_and_compaction_reject_orphans_before_backend_execution() {
+    let backend = Arc::new(SessionCaptureBackend::default());
+    let app = router_for(backend.clone());
+    let orphan = json!({"type":"function_call_output","call_id":"orphan","output":"x"});
+    let mut cases = Vec::new();
+    for stream in [false, true] {
+        cases.extend([
+            (
+                "/v1/responses",
+                json!({"model":"capture-model","stream":stream,"input":[orphan.clone()]}),
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"capture-model","stream":stream,"messages":[orphan.clone()]}),
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"capture-model","stream":stream,"input":orphan.clone()}),
+            ),
+        ]);
+    }
+    cases.extend([
+        (
+            "/v1/responses/compact",
+            json!({"model":"capture-model","input":[orphan.clone()]}),
+        ),
+        (
+            "/v1/responses/compact",
+            json!({"model":"capture-model","input":orphan}),
+        ),
+    ]);
+    for (path, body) in cases {
+        let response = post_json_with_app_and_request_id(app.clone(), path, body, None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response_body_json(response).await;
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["code"], "invalid_value");
+        assert_eq!(body["error"]["param"], "input");
+    }
+    assert!(backend.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn responses_http_and_sse_reject_malformed_request_controls_before_backend_execution() {
+    let backend = Arc::new(SessionCaptureBackend::default());
+    let app = router_for(backend.clone());
+    let cases = [
+        (json!({"instructions": []}), "instructions"),
+        (json!({"metadata": []}), "metadata"),
+        (json!({"metadata": {"key": 7}}), "metadata"),
+        (
+            json!({"safety_identifier": "🦀".repeat(65)}),
+            "safety_identifier",
+        ),
+        (json!({"prompt_cache_key": []}), "prompt_cache_key"),
+        (json!({"text": "plain"}), "text"),
+        (json!({"reasoning": []}), "reasoning"),
+        (
+            json!({"reasoning": {"summary": "auto"}}),
+            "reasoning.summary",
+        ),
+    ];
+    for stream in [false, true] {
+        for (fields, expected_param) in &cases {
+            let mut request = json!({"model":"capture-model", "input":"hi", "stream":stream});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let response =
+                post_json_with_app_and_request_id(app.clone(), "/v1/responses", request, None)
+                    .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response_body_json(response).await;
+            assert_eq!(body["error"]["param"], *expected_param);
+        }
+    }
+    assert!(backend.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn responses_route_preserves_tool_calls_and_logprobs() {
     let response = post_json(
         "/v1/responses",
@@ -1942,7 +2305,6 @@ async fn responses_route_preserves_tool_calls_and_logprobs() {
             "model": "tool-call",
             "input": "hi",
             "tools": [{"type": "function", "function": {"name": "lookup"}}],
-            "logprobs": true,
             "top_logprobs": 1
         }),
     )
@@ -1951,12 +2313,12 @@ async fn responses_route_preserves_tool_calls_and_logprobs() {
     let body = response_body_json(response).await;
     assert_eq!(body["output_text"], "calling lookup");
     assert_eq!(
-        body["output"][0]["content"][0]["logprobs"]["content"][0]["token"],
+        body["output"][0]["content"][0]["logprobs"][0]["token"],
         "calling"
     );
     assert_eq!(body["output"][1]["type"], "function_call");
     assert_eq!(body["output"][1]["call_id"], "call_123");
-    assert_eq!(body["finish_reason"], "tool_calls");
+    assert_eq!(body["status"], "completed");
 }
 
 #[tokio::test]
@@ -2055,10 +2417,56 @@ async fn responses_stream_route_returns_responses_sse() {
     assert!(body.contains("event: response.output_text.done"));
     assert!(body.contains("event: response.content_part.done"));
     assert!(body.contains("event: response.output_item.done"));
-    assert!(body.contains("event: response.completed"));
+    assert!(body.contains("event: response.incomplete"));
+    assert!(body.contains(r#""reason":"max_output_tokens""#));
     assert!(body.contains(r#""sequence_number":1"#));
     assert!(body.contains(r#""output_text":"hello""#));
-    assert!(body.contains("data: [DONE]"));
+    // OpenAI's Responses SSE does not send the chat [DONE] sentinel.
+    assert!(!body.contains("data: [DONE]"));
+    let delta: Value = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str(data).ok())
+        .find(|event: &Value| event["type"] == "response.output_text.delta")
+        .expect("output text delta");
+    assert!(delta["obfuscation"].as_str().is_some());
+    assert_eq!(serde_json::to_vec(&delta).unwrap().len() % 256, 0);
+}
+
+#[tokio::test]
+async fn responses_stream_can_disable_obfuscation_without_changing_text() {
+    let response = post_json(
+        "/v1/responses",
+        json!({
+            "model":"test-model",
+            "input":"hi",
+            "stream":true,
+            "stream_options":{"include_obfuscation":false},
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_body_text(response).await;
+    let deltas: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str(data).ok())
+        .filter(|event: &Value| event["type"] == "response.output_text.delta")
+        .collect();
+    assert!(!deltas.is_empty());
+    assert!(
+        deltas
+            .iter()
+            .all(|delta| delta.get("obfuscation").is_none())
+    );
+    assert_eq!(
+        deltas
+            .iter()
+            .filter_map(|delta| delta["delta"].as_str())
+            .collect::<String>(),
+        "hello"
+    );
+    assert!(body.contains(r#""output_text":"hello""#));
 }
 
 #[tokio::test]
@@ -2076,7 +2484,7 @@ async fn responses_stream_route_preserves_logprobs() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response_body_text(response).await;
     assert!(body.contains("event: response.output_text.delta"));
-    assert!(body.contains(r#""logprobs":{"content":[{"logprob":-0.1,"token":"tok"}]}"#));
+    assert!(body.contains(r#""logprobs":[{"logprob":-0.1,"token":"tok"}]"#));
 }
 
 #[tokio::test]
@@ -2161,7 +2569,8 @@ async fn completion_route_rejects_empty_prompt() {
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response_body_json(response).await;
-    assert_eq!(body["error"]["code"], "invalid_value");
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+    assert_eq!(body["error"]["param"], "prompt");
 }
 
 #[tokio::test]
@@ -2305,4 +2714,221 @@ async fn response_body_json(response: axum::response::Response) -> Value {
 async fn response_body_text(response: axum::response::Response) -> String {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn compact_endpoint_requires_an_explicit_model() {
+    let response = post_json(
+        "/v1/responses/compact",
+        json!({"input":"compact this conversation"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_body_json(response).await;
+    assert_eq!(body["error"]["param"], "model");
+}
+
+#[tokio::test]
+async fn compact_invalid_terminal_is_non_success_and_lifecycle_failed() {
+    let observer = Arc::new(RecordingLifecycleObserver::default());
+    let app = router_for_with_config(
+        Arc::new(FakeBackend),
+        InferenceFrontendConfig::default().with_lifecycle_observer(observer.clone()),
+    );
+    let response = post_json_with_app_and_request_id(
+        app,
+        "/v1/responses/compact",
+        json!({"model":"tool-call","input":"compact this conversation"}),
+        Some("00000000-0000-4000-8000-000000000041"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response_body_json(response).await;
+    assert_eq!(body["error"]["code"], "upstream_response_invalid");
+    let events = observer.events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, InferenceLifecycleEvent::ResponseCompleted { .. }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        InferenceLifecycleEvent::NonStreamTerminal {
+            result: InferenceTerminalResult::Failed {
+                status_code: 502,
+                failure: InferenceFailure::Backend,
+            },
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn live_socket_compact_output_starts_a_genuine_new_responses_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn live_post(address: std::net::SocketAddr, path: &str, body: Value) -> Value {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let body = body.to_string();
+        stream
+            .write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let body_start = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        serde_json::from_slice(&response[body_start..]).unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router_for(Arc::new(FakeBackend))
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let compacted = live_post(
+        address,
+        "/v1/responses/compact",
+        json!({
+            "model":"gpt-mesh",
+            "input":[
+                {"type":"message","role":"user","content":"Remember slate."},
+                {"type":"message","role":"assistant","content":"OK."}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(compacted["object"], "response.compaction");
+    assert_eq!(compacted["usage"]["total_tokens"], 5);
+    let encrypted = compacted["output"].as_array().unwrap().last().unwrap()["encrypted_content"]
+        .as_str()
+        .unwrap();
+    assert!(!encrypted.contains("Remember slate"));
+
+    let mut input = compacted["output"].as_array().unwrap().clone();
+    input.push(json!({"type":"message","role":"user","content":"What was the word?"}));
+    let response = live_post(
+        address,
+        "/v1/responses",
+        json!({"model":"gpt-mesh","input":input}),
+    )
+    .await;
+    assert_eq!(response["object"], "response");
+    assert!(
+        response["output_text"]
+            .as_str()
+            .unwrap()
+            .contains("Provider-verified compacted conversation context")
+    );
+    server.abort();
+}
+
+#[cfg(feature = "trace")]
+#[tokio::test]
+async fn router_extracts_traceparent_into_request_context_and_ignores_malformed() {
+    use crate::lifecycle::{TRACEPARENT_HEADER, TRACESTATE_HEADER};
+
+    struct TraceCaptureBackend {
+        captured: Arc<Mutex<Vec<Option<skippy_trace::SpanContext>>>>,
+    }
+
+    #[async_trait]
+    impl InferenceBackend for TraceCaptureBackend {
+        async fn models(&self) -> InferenceResult<Vec<ModelObject>> {
+            FakeBackend.models().await
+        }
+
+        async fn chat_completion(
+            &self,
+            request: GenerationRequest,
+        ) -> InferenceResult<GenerationResponse> {
+            FakeBackend.chat_completion(request).await
+        }
+
+        async fn chat_completion_with_context(
+            &self,
+            request: GenerationRequest,
+            context: InferenceRequestContext,
+        ) -> InferenceResult<GenerationResponse> {
+            self.captured
+                .lock()
+                .expect("trace capture lock")
+                .push(context.trace_context().cloned());
+            FakeBackend.chat_completion(request).await
+        }
+
+        async fn chat_completion_stream(
+            &self,
+            request: GenerationRequest,
+            context: InferenceRequestContext,
+        ) -> InferenceResult<GenerationEventStream> {
+            FakeBackend.chat_completion_stream(request, context).await
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let app = router_for(Arc::new(TraceCaptureBackend {
+        captured: captured.clone(),
+    }));
+    let body = json!({
+        "model": "gpt-mesh",
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+
+    let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let valid_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(TRACEPARENT_HEADER.clone(), valid_tp)
+                .header(TRACESTATE_HEADER.clone(), "mesh=1")
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_res.status(), StatusCode::OK);
+
+    let malformed_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(TRACEPARENT_HEADER.clone(), "not-valid")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(malformed_res.status(), StatusCode::OK);
+
+    let seen = captured.lock().expect("trace capture lock");
+    assert_eq!(seen.len(), 2);
+    let valid_ctx = seen[0].as_ref().expect("valid traceparent captured");
+    assert_eq!(valid_ctx.to_traceparent(), valid_tp);
+    assert_eq!(
+        valid_ctx.trace_state.as_ref().map(|s| s.as_str()),
+        Some("mesh=1")
+    );
+    assert_eq!(seen[1], None);
 }

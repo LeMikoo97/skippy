@@ -1,0 +1,186 @@
+From 51fad0f3b63a1fb56af52a74e64f9503202fc51e Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Sat, 28 Nov 2026 20:47:39 +1100
+Subject: [PATCH] ggml-metal: gated delta net snapshots at chosen tokens
+
+GGML_OP_GATED_DELTA_NET_AT had no Metal kernel, so a Metal graph that
+used it would run every recurrent layer on the CPU.
+
+The kernel copies the state into a snapshot slot after each token the
+op names, as it already does for the last K tokens, and writes the
+final state to slot 0. A function constant selects the mapping, so the
+plain op's pipelines are unchanged.
+
+On main's pin the kernel already takes a replay function constant and
+four replay buffers, so the snapshot mapping is function constant 4 and
+the token indices bind after the replay buffers. Replay reads sources 6
+to 9 only for GGML_OP_GATED_DELTA_NET, and the pipeline name carries
+both flags.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp     |  7 +++++--
+ ggml/src/ggml-metal/ggml-metal-device.m       |  3 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp        | 12 +++++++----
+ ggml/src/ggml-metal/ggml-metal-timing.cpp     |  1 +
+ .../ggml-metal/kernels/gated_delta_net.metal  | 20 +++++++++++++++++--
+ 5 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 77dbbe7a04cf21f354c8955a93bb5db979bb1526..20b6261eda00ad9a9635651673276c2bd9045417 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -764,7 +764,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+     // state is src[5], 4D [S_v, S_v, H_v, n_seqs] (s0 only); K is op param 0.
+     const int K = ggml_get_op_params_i32(op, 0);
+     // replay of pending tokens, see ggml_gated_delta_net_ext
+-    const bool replay = op->src[6] != nullptr;
++    const bool replay = op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr;
++    // GGML_OP_GATED_DELTA_NET_AT: slots after the final state follow src[6], not the last tokens
++    const bool at = op->op == GGML_OP_GATED_DELTA_NET_AT;
+ 
+     const int nsg = op->src[2]->ne[0]/32;
+ 
+@@ -773,7 +775,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+     GGML_ASSERT(ne20 % 32 == 0);
+ 
+     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+-    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
++    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d_at=%d", base, ne20, ne30, K, replay ? 1 : 0, at ? 1 : 0);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+@@ -783,6 +785,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+         ggml_metal_cv_set_int16(cv, ne30,   FC_GATED_DELTA_NET + 1);
+         ggml_metal_cv_set_int16(cv, K,      FC_GATED_DELTA_NET + 2);
+         ggml_metal_cv_set_bool (cv, replay, FC_GATED_DELTA_NET + 3);
++        ggml_metal_cv_set_bool (cv, at,     FC_GATED_DELTA_NET + 4);
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 52fe84b044002cc9d90810c3735790323e176412..d7780975fc89f1158aec6d6851a3e25d927db0d4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2138,6 +2138,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+             return true;
+         case GGML_OP_GATED_DELTA_NET:
+             return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
++        case GGML_OP_GATED_DELTA_NET_AT:
++            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0 &&
++                op->src[6]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[6]);
+         case GGML_OP_SOLVE_TRI:
+             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_MUL_MAT:
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index e853e57d65fe396c155b3f8089521e223e59334c..90b1f09bf2fcd701c9d61e80262ee923436dd529 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -419,6 +419,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+                 n_fuse = ggml_metal_op_rwkv(ctx, idx);
+             } break;
+         case GGML_OP_GATED_DELTA_NET:
++        case GGML_OP_GATED_DELTA_NET_AT:
+             {
+                 n_fuse = ggml_metal_op_gated_delta_net(ctx, idx);
+             } break;
+@@ -2153,10 +2154,11 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+     }
+ 
+     // replay of pending tokens, see ggml_gated_delta_net_ext
+-    const ggml_tensor * pk  = op->src[6];
+-    const ggml_tensor * pv  = op->src[7];
+-    const ggml_tensor * pgb = op->src[8];
+-    const ggml_tensor * rep = op->src[9];
++    const bool          at  = op->op == GGML_OP_GATED_DELTA_NET_AT;
++    const ggml_tensor * pk  = at ? nullptr : op->src[6];
++    const ggml_tensor * pv  = at ? nullptr : op->src[7];
++    const ggml_tensor * pgb = at ? nullptr : op->src[8];
++    const ggml_tensor * rep = at ? nullptr : op->src[9];
+ 
+     int ida = 0;
+ 
+@@ -2224,6 +2226,8 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pv  ? pv  : op->src[0]), ida++); // pend_v
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pgb ? pgb : op->src[0]), ida++); // pend_gb
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), ida++); // n_rep
++    // only GGML_OP_GATED_DELTA_NET_AT reads its snapshot tokens; the plain op binds any buffer there
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(at ? op->src[6] : op->src[0]), ida++);
+ 
+     const int nsg = pipeline.nsg;
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-timing.cpp b/ggml/src/ggml-metal/ggml-metal-timing.cpp
+index 43957b592423f12e4af2ac0e432e42b3d68cdbf8..9db2ec479b7ab7ffc3158c9ec65b631fbe03ac2e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-timing.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-timing.cpp
+@@ -136,6 +136,7 @@ int op_class(const ggml_tensor * node) {
+         case GGML_OP_RWKV_WKV7:
+         case GGML_OP_GATED_LINEAR_ATTN:
+         case GGML_OP_GATED_DELTA_NET:
++        case GGML_OP_GATED_DELTA_NET_AT:
+             return GGML_BACKEND_OP_CLASS_RECURRENT;
+         case GGML_OP_SOFT_MAX:
+             // a masked soft max is unfused attention; MoE routing has no mask
+diff --git a/ggml/src/ggml-metal/kernels/gated_delta_net.metal b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+index 8e8e04963f5afd8e4ec860c2eb8db2b9754deaf3..f58034ebde73d826dca99da9bc5c713a3a0fac82 100644
+--- a/ggml/src/ggml-metal/kernels/gated_delta_net.metal
++++ b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+@@ -4,6 +4,7 @@ constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET +
+ constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 1)]];
+ constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
+ constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
++constant bool  FC_gated_delta_net_at   [[function_constant(FC_GATED_DELTA_NET + 4)]];
+ 
+ #if 1
+ template<short NSG>
+@@ -21,12 +22,14 @@ kernel void kernel_gated_delta_net_impl(
+         device const char * pv,
+         device const char * pgb,
+         device const char * n_rep,
++        device const int32_t * at,
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]])  {
+ #define S_v FC_gated_delta_net_ne20
+ #define G   FC_gated_delta_net_ne30
+ #define K   FC_gated_delta_net_K
++#define AT  FC_gated_delta_net_at
+ 
+     const uint tx = tpitg.x;
+     const uint ty = tpitg.y;
+@@ -181,7 +184,19 @@ kernel void kernel_gated_delta_net_impl(
+         b_ptr += args.ne21;
+         g_ptr += args.ne21*G;
+ 
+-        if (K > 1) {
++        if (AT) {
++            // GGML_OP_GATED_DELTA_NET_AT: slot 0 is the final state, slot s follows at[s - 1]
++            device const int32_t * at_seq = at + i23*(K - 1);
++            for (short slot = 1; slot < K; slot++) {
++                if (at_seq[slot - 1] == t) {
++                    device float * dst_state = (device float *)state_out + (uint)slot * slot_stride + state_out_base;
++                    FOR_UNROLL (short j = 0; j < NSG; j++) {
++                        const short is = tx*NSG + j;
++                        dst_state[is] = ls[j];
++                    }
++                }
++            }
++        } else if (K > 1) {
+             const int target_slot = (int)args.ne22 - 1 - (int)t;
+             if (target_slot >= 0 && target_slot < (int)K) {
+                 device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_out_base;
+@@ -194,7 +209,7 @@ kernel void kernel_gated_delta_net_impl(
+     }
+ 
+     // replay with keep: the state output is the state after the replay
+-    if (K == 1 && !(FC_gated_delta_net_rep && args.keep)) {
++    if ((K == 1 && !(FC_gated_delta_net_rep && args.keep)) || AT) {
+         device float * dst_state = (device float *)state_out + state_out_base;
+         FOR_UNROLL (short j = 0; j < NSG; j++) {
+             const short is = tx*NSG + j;
+@@ -205,6 +220,7 @@ kernel void kernel_gated_delta_net_impl(
+ #undef S_v
+ #undef G
+ #undef K
++#undef AT
+ }
+ 
+ typedef decltype(kernel_gated_delta_net_impl<4>) kernel_gated_delta_net_t;

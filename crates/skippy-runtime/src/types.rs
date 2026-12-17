@@ -447,6 +447,40 @@ pub struct RuntimeKvPageDesc {
 }
 
 impl RuntimeKvPageDesc {
+    /// Describe one component using the same layout as a native single page.
+    pub fn component_page(&self, role: skippy_ffi::KvPageComponentRole) -> Option<Self> {
+        if !self.has_sliding_window_component() || self.component_count != 2 {
+            return None;
+        }
+        let index = match role {
+            skippy_ffi::KvPageComponentRole::Base => 0,
+            skippy_ffi::KvPageComponentRole::Swa => 1,
+        };
+        let component = &self.components[index];
+        if component.role != role as u32 {
+            return None;
+        }
+        Some(Self {
+            version: component.version,
+            layer_start: self.layer_start,
+            layer_end: self.layer_end,
+            token_start: component.token_start,
+            token_count: component.token_count,
+            layer_count: component.layer_count,
+            k_type: component.k_type,
+            v_type: component.v_type,
+            k_row_bytes: component.k_row_bytes,
+            v_row_bytes: component.v_row_bytes,
+            v_element_bytes: component.v_element_bytes,
+            k_idx_row_bytes: component.k_idx_row_bytes,
+            payload_bytes: component.payload_bytes,
+            flags: component.flags,
+            codec: skippy_ffi::KV_PAGE_CODEC_SINGLE_V1,
+            component_count: 0,
+            components: Box::default(),
+        })
+    }
+
     /// Whether the page includes a sliding-window cache's rows. That cache
     /// reuses rows that fall out of the window as the sequence grows, so its
     /// rows below a position do not stay resident.

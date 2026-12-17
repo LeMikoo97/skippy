@@ -91,6 +91,7 @@ impl StageWireMessage {
             session_id: 0,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),

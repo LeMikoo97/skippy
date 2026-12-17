@@ -140,6 +140,7 @@ impl StageOpenAiBackend {
             tokens: &verify_inputs,
             sampling: wire_sampling.clone(),
             native_mtp_draft_tokens: request.native_mtp_draft_tokens(),
+            request_class: request.ids.request_class(),
         })?;
         message.state.set_split_dflash(request.split_dflash());
         message
@@ -267,6 +268,7 @@ impl StageOpenAiBackend {
                         downstream,
                         request.prediction_return.as_ref(),
                         WireReplyKind::PredictedTokens,
+                        request.cancellation,
                     )?;
                     native_mtp_counters.observe_early_verdict_draft_wait(draft_wait.elapsed_ms());
                     request.observe_reply_stats(&draft_reply.stats);

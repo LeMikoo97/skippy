@@ -12,7 +12,10 @@ use bon::bon;
 use futures::stream::Stream;
 use reqwest::Url;
 
-use super::files::{extract_commit_hash, extract_etag, extract_file_size, extract_xet_hash};
+#[cfg(not(target_family = "wasm"))]
+use super::files::{
+    extract_commit_hash, extract_etag, extract_file_size, extract_xet_file_size, extract_xet_hash,
+};
 use super::{FileMetadataInfo, HFRepository, RepoTreeEntry, RepoType};
 use crate::client::encode_ref;
 use crate::error::{HFError, HFResult};
@@ -140,6 +143,14 @@ impl<T: RepoType> HFRepository<T> {
     ///
     /// Endpoint: `HEAD {endpoint}/{prefix}{repo_id}/resolve/{revision}/{filepath}`.
     ///
+    /// For LFS- and Xet-backed files the Hub sets `X-Repo-Commit`, `X-Linked-Etag`,
+    /// `X-Linked-Size` and `X-Xet-Hash` on the 302 to the CDN, not on the CDN response,
+    /// so native targets stop at the first absolute redirect and read them off it.
+    /// The browser owns redirect handling on wasm and only exposes the final response's
+    /// headers, so there this dispatches to `paths-info` plus a revision lookup instead:
+    /// two requests rather than one, and `location` is the resolve URL rather than the CDN
+    /// URL the redirect would have named.
+    ///
     /// # Parameters
     ///
     /// - `filepath` (required): path of the file to inspect within the repository.
@@ -153,8 +164,23 @@ impl<T: RepoType> HFRepository<T> {
         /// Git revision. Defaults to the main branch.
         revision: Option<&str>,
     ) -> HFResult<FileMetadataInfo> {
-        let filename = filepath;
         let revision = revision.unwrap_or(constants::DEFAULT_REVISION);
+
+        #[cfg(target_family = "wasm")]
+        return self.file_metadata_via_paths_info(filepath, revision).await;
+
+        #[cfg(not(target_family = "wasm"))]
+        self.file_metadata_via_head(filepath, revision).await
+    }
+
+    /// HEAD the resolve URL and read the metadata off the response headers, stopping at the
+    /// first absolute redirect so the Hub's headers survive.
+    #[cfg(not(target_family = "wasm"))]
+    async fn file_metadata_via_head(
+        &self,
+        filename: String,
+        revision: &str,
+    ) -> HFResult<FileMetadataInfo> {
         let repo_path = self.repo_path();
         let url = self.hf_client.download_url(
             self.repo_type.url_prefix(),
@@ -219,13 +245,17 @@ impl<T: RepoType> HFRepository<T> {
             )
         })?;
         let xet_hash = extract_xet_hash(&response);
-        let file_size = extract_file_size(&response).unwrap_or_else(|| {
-            tracing::warn!(
-                file = %filename,
-                "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0"
-            );
-            0
-        });
+        let file_size = if xet_hash.is_some() {
+            extract_xet_file_size(&response, &filename)?
+        } else {
+            extract_file_size(&response).unwrap_or_else(|| {
+                tracing::warn!(
+                    file = %filename,
+                    "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0"
+                );
+                0
+            })
+        };
 
         Ok(FileMetadataInfo {
             filename,
@@ -234,6 +264,70 @@ impl<T: RepoType> HFRepository<T> {
             xet_hash,
             file_size,
             location,
+        })
+    }
+
+    /// Assemble the same metadata from non-redirecting JSON endpoints, for targets that
+    /// cannot see a redirect's headers. `paths-info` carries everything but the revision's
+    /// commit, which the repo info endpoint supplies.
+    ///
+    /// Only wasm dispatches here, but it stays compiled everywhere so the native test suite
+    /// can cover it — CI never executes wasm tests.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    async fn file_metadata_via_paths_info(
+        &self,
+        filename: String,
+        revision: &str,
+    ) -> HFResult<FileMetadataInfo> {
+        #[derive(serde::Deserialize)]
+        struct RevisionSha {
+            sha: String,
+        }
+
+        let commit_hash = self
+            .fetch_repo_info::<RevisionSha>(Some(revision.to_string()), None)
+            .await?
+            .sha;
+        let entries = self
+            .get_paths_info()
+            .paths(vec![filename.clone()])
+            .revision(commit_hash.clone())
+            .send()
+            .await?;
+        let entry = entries
+            .into_iter()
+            .find(|entry| matches!(entry, RepoTreeEntry::File { path, .. } if *path == filename));
+        let (oid, size, lfs, xet_hash) = match entry {
+            Some(RepoTreeEntry::File {
+                oid,
+                size,
+                lfs,
+                xet_hash,
+                ..
+            }) => (oid, size, lfs, xet_hash),
+            _ => {
+                return Err(HFError::EntryNotFound {
+                    path: filename,
+                    repo_id: self.repo_path(),
+                    context: None,
+                });
+            }
+        };
+
+        Ok(FileMetadataInfo {
+            // The Hub serves `X-Linked-Etag` (the LFS object's sha256) for LFS-backed files
+            // and the git blob oid otherwise; `paths-info` reports both separately.
+            etag: lfs.and_then(|lfs| lfs.sha256).unwrap_or(oid),
+            xet_hash,
+            file_size: size,
+            location: Some(self.hf_client.download_url(
+                self.repo_type.url_prefix(),
+                &self.repo_path(),
+                &commit_hash,
+                &filename,
+            )?),
+            commit_hash,
+            filename,
         })
     }
 }
@@ -248,11 +342,6 @@ const MAX_SAME_HOST_REDIRECTS: usize = 5;
 #[cfg(not(target_family = "wasm"))]
 fn head_client(client: &crate::HFClient) -> &reqwest::Client {
     client.no_redirect_client()
-}
-
-#[cfg(target_family = "wasm")]
-fn head_client(client: &crate::HFClient) -> &reqwest::Client {
-    client.http_client()
 }
 
 /// Where `response` redirects to, if that keeps the scheme, host and port of
@@ -283,10 +372,10 @@ fn location_header(response: &reqwest::Response) -> Option<&str> {
         .ok()
 }
 
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(target_family = "wasm")))]
 use futures::stream::StreamExt as _;
 
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(target_family = "wasm")))]
 #[bon]
 impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
     /// Blocking counterpart of [`HFRepository::list_tree`]. Returns the collected stream as a
@@ -550,5 +639,189 @@ mod tests {
             .await;
 
         assert!(result.is_err(), "{result:?}");
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod upstream_tests {
+    use crate::test_support::mock_hub;
+
+    const XET_REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: https://cdn.example/model.bin\r\nX-Repo-Commit: deadbeef\r\nX-Linked-Etag: \"realsha\"\r\nX-Linked-Size: 42\r\nX-Xet-Hash: abc123\r\nETag: \"hubetag\"\r\nContent-Length: 1102\r\nConnection: close\r\n\r\n";
+    const CDN_OK: &str =
+        "HTTP/1.1 200 OK\r\nETag: \"cdnetag\"\r\nContent-Length: 42\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn file_metadata_reads_headers_from_the_cdn_redirect() {
+        let (client, server) = mock_hub(&[
+            (
+                "HEAD /owner/repo/resolve/main/model.bin HTTP/1.1",
+                XET_REDIRECT,
+            ),
+            ("HEAD /cdn HTTP/1.1", CDN_OK),
+        ])
+        .await;
+        let metadata = client
+            .model("owner", "repo")
+            .get_file_metadata()
+            .filepath("model.bin")
+            .send()
+            .await;
+        server.abort();
+
+        let metadata = metadata.unwrap();
+        assert_eq!(metadata.xet_hash.as_deref(), Some("abc123"));
+        assert_eq!(metadata.commit_hash, "deadbeef");
+        assert_eq!(metadata.etag, "realsha");
+        assert_eq!(metadata.file_size, 42);
+        assert_eq!(
+            metadata.location.as_deref(),
+            Some("https://cdn.example/model.bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn file_metadata_reads_headers_from_a_direct_response() {
+        let (client, server) = mock_hub(&[(
+            "HEAD /owner/repo/resolve/main/config.json HTTP/1.1",
+            "HTTP/1.1 200 OK\r\nX-Repo-Commit: deadbeef\r\nETag: \"abc\"\r\nContent-Length: 570\r\nConnection: close\r\n\r\n",
+        )])
+        .await;
+        let metadata = client
+            .model("owner", "repo")
+            .get_file_metadata()
+            .filepath("config.json")
+            .send()
+            .await;
+        server.abort();
+
+        let metadata = metadata.unwrap();
+        assert!(metadata.xet_hash.is_none());
+        assert_eq!(metadata.commit_hash, "deadbeef");
+        assert_eq!(metadata.etag, "abc");
+        assert_eq!(metadata.file_size, 570);
+        assert!(
+            metadata
+                .location
+                .unwrap()
+                .ends_with("/owner/repo/resolve/main/config.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn file_metadata_rejects_xet_file_without_linked_size() {
+        let (client, server) = mock_hub(&[(
+            "HEAD /owner/repo/resolve/main/model.bin HTTP/1.1",
+            "HTTP/1.1 302 Found\r\nLocation: https://cdn.example/model.bin\r\nX-Repo-Commit: deadbeef\r\nX-Linked-Etag: \"realsha\"\r\nX-Xet-Hash: abc123\r\nContent-Length: 1102\r\nConnection: close\r\n\r\n",
+        )])
+        .await;
+        let result = client
+            .model("owner", "repo")
+            .get_file_metadata()
+            .filepath("model.bin")
+            .send()
+            .await;
+        server.abort();
+        assert!(
+            matches!(&result, Err(crate::HFError::MalformedResponse { what, .. }) if what.contains("X-Linked-Size") && what.contains("model.bin")),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_metadata_surfaces_missing_file_errors() {
+        let (client, server) = mock_hub(&[]).await;
+        let result = client
+            .model("owner", "repo")
+            .get_file_metadata()
+            .filepath("missing.bin")
+            .send()
+            .await;
+        server.abort();
+        assert!(
+            matches!(result, Err(crate::HFError::EntryNotFound { repo_id, path, .. }) if repo_id == "owner/repo" && path == "missing.bin")
+        );
+    }
+
+    // The wasm dispatch is exercised here because CI never runs wasm tests; the helper
+    // itself is target-independent.
+    #[tokio::test]
+    async fn paths_info_fallback_matches_the_header_path_for_an_lfs_file() {
+        let (client, server) = mock_hub(&[
+            (
+                "POST /api/models/owner/repo/paths-info/deadbeef HTTP/1.1",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 133\r\nConnection: close\r\n\r\n[{\"type\":\"file\",\"oid\":\"blobsha\",\"size\":42,\"lfs\":{\"oid\":\"realsha\",\"size\":42,\"pointerSize\":134},\"xetHash\":\"abc123\",\"path\":\"model.bin\"}]",
+            ),
+            (
+                "GET /api/models/owner/repo/revision/main HTTP/1.1",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"sha\":\"deadbeef\"}",
+            ),
+        ])
+        .await;
+        let metadata = client
+            .model("owner", "repo")
+            .file_metadata_via_paths_info("model.bin".to_string(), "main")
+            .await;
+        server.abort();
+
+        let metadata = metadata.unwrap();
+        // Same values the redirect-header path produces for the equivalent file.
+        assert_eq!(metadata.xet_hash.as_deref(), Some("abc123"));
+        assert_eq!(metadata.commit_hash, "deadbeef");
+        assert_eq!(metadata.etag, "realsha");
+        assert_eq!(metadata.file_size, 42);
+        assert!(
+            metadata
+                .location
+                .unwrap()
+                .ends_with("/resolve/deadbeef/model.bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn paths_info_fallback_uses_the_blob_oid_for_a_plain_file() {
+        let (client, server) = mock_hub(&[
+            (
+                "POST /api/models/owner/repo/paths-info/deadbeef HTTP/1.1",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 65\r\nConnection: close\r\n\r\n[{\"type\":\"file\",\"oid\":\"blobsha\",\"size\":570,\"path\":\"config.json\"}]",
+            ),
+            (
+                "GET /api/models/owner/repo/revision/main HTTP/1.1",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"sha\":\"deadbeef\"}",
+            ),
+        ])
+        .await;
+        let metadata = client
+            .model("owner", "repo")
+            .file_metadata_via_paths_info("config.json".to_string(), "main")
+            .await;
+        server.abort();
+
+        let metadata = metadata.unwrap();
+        assert_eq!(metadata.etag, "blobsha");
+        assert!(metadata.xet_hash.is_none());
+        assert_eq!(metadata.file_size, 570);
+    }
+
+    #[tokio::test]
+    async fn paths_info_fallback_surfaces_missing_file_errors() {
+        let (client, server) = mock_hub(&[
+            (
+                "GET /api/models/owner/repo/revision/main HTTP/1.1",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"sha\":\"deadbeef\"}",
+            ),
+            (
+                "POST /api/models/owner/repo/paths-info/deadbeef HTTP/1.1",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+            ),
+        ])
+        .await;
+        let result = client
+            .model("owner", "repo")
+            .file_metadata_via_paths_info("missing.bin".to_string(), "main")
+            .await;
+        server.abort();
+        assert!(
+            matches!(result, Err(crate::HFError::EntryNotFound { repo_id, path, .. }) if repo_id == "owner/repo" && path == "missing.bin")
+        );
     }
 }

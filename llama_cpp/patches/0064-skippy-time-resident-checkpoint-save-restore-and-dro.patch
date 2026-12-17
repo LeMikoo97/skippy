@@ -1,0 +1,248 @@
+From 017ec35f177ed6eda0d5378aee81a02ca8754782 Mon Sep 17 00:00:00 2001
+From: Jared Wyles <jared.wyles@gmail.com>
+Date: Wed, 2 Dec 2026 18:06:39 +1100
+Subject: [PATCH] skippy: time resident checkpoint save, restore and drop
+
+skippy-sampling-history resident-gpu-timing opens the model named by
+SKIPPY_NATIVE_TEST_REAL_MODEL (on the GPU with SKIPPY_NATIVE_TEST_GPU_LAYERS),
+prefills SKIPPY_NATIVE_TEST_PREFIX_TOKENS tokens (512 by default) and times,
+over twelve rounds, saving the prefix as a resident checkpoint, restoring a
+session from it, freeing that session and dropping the checkpoint. It also
+times copying the session's recurrent state to the host into a newly
+allocated vector, a reused one and pinned host memory, and allocating and
+freeing that much host memory alone, so a checkpoint's cost splits into its
+allocation and its transfer. Each line reads
+checkpoint-timing op=<name> n= p50_ms= min_ms= max_ms= bytes= gib_per_s=.
+It exits 77 when no model is named.
+---
+ src/CMakeLists.txt                            |   1 +
+ .../tests/resident_checkpoint_timing.cpp      | 180 ++++++++++++++++++
+ src/skippy/tests/sampling_history.cpp         |   9 +
+ 3 files changed, 190 insertions(+)
+ create mode 100644 src/skippy/tests/resident_checkpoint_timing.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 87eaa0d7ec8daf40eaa492eca1891773965c1243..08a6e0c04384c602e1b769e5ce99eac8e16cfe34 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -603,6 +603,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     add_executable(skippy-sampling-history
+         skippy/tests/sampling_history.cpp
+         skippy/tests/resident_checkpoint_gpu.cpp
++        skippy/tests/resident_checkpoint_timing.cpp
+         skippy/tests/resident_checkpoint_writer.cpp)
+     target_include_directories(skippy-sampling-history PRIVATE .)
+     target_compile_features(skippy-sampling-history PRIVATE cxx_std_17)
+diff --git a/src/skippy/tests/resident_checkpoint_timing.cpp b/src/skippy/tests/resident_checkpoint_timing.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7e622c115
+--- /dev/null
++++ b/src/skippy/tests/resident_checkpoint_timing.cpp
+@@ -0,0 +1,180 @@
++// Opt-in real-model timing of resident checkpoints: what saving, restoring and
++// dropping one costs, and how copying a recurrent state to the host splits into
++// allocating host memory and moving the bytes.
++#include "skippy.h"
++#include "../runtime_types.h"
++#include "llama-model.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <string>
++#include <vector>
++
++int skippy_test_resident_checkpoint_timing(const char * model_path, skippy_runtime_config config);
++
++namespace {
++constexpr int32_t cache_id = 8;
++constexpr size_t rounds = 12;
++
++#define REQUIRE(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "checkpoint timing failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::exit(1); } } while (0)
++
++void ok(skippy_status status, skippy_error * error) {
++    if (status != SKIPPY_STATUS_OK) {
++        std::fprintf(stderr, "checkpoint timing native error: %s\n", error ? error->message : "no detail");
++        std::exit(1);
++    }
++    skippy_error_free(error);
++}
++
++double now_ms() {
++    using clock = std::chrono::steady_clock;
++    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
++}
++
++struct Samples {
++    std::string name;
++    std::vector<double> ms;
++};
++
++void report(const Samples & samples, size_t bytes) {
++    auto sorted = samples.ms;
++    std::sort(sorted.begin(), sorted.end());
++    const double p50 = sorted[sorted.size() / 2];
++    const double gib_s = bytes && p50 > 0 ? (static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0)) / (p50 / 1000.0) : 0;
++    std::printf("checkpoint-timing op=%s n=%zu p50_ms=%.3f min_ms=%.3f max_ms=%.3f bytes=%zu gib_per_s=%.2f\n",
++            samples.name.c_str(), sorted.size(), p50, sorted.front(), sorted.back(), bytes, gib_s);
++}
++
++double timed(const std::function<void()> & work) {
++    const double start = now_ms();
++    work();
++    return now_ms() - start;
++}
++
++size_t recurrent_bytes(skippy_session * session) {
++    size_t bytes = 0;
++    skippy_error * error = nullptr;
++    const auto status = skippy_export_recurrent_state(session, nullptr, 0, &bytes, &error);
++    REQUIRE(status == SKIPPY_STATUS_BUFFER_TOO_SMALL || status == SKIPPY_STATUS_OK);
++    skippy_error_free(error);
++    return bytes;
++}
++
++void export_into(skippy_session * session, uint8_t * output, size_t capacity) {
++    size_t bytes = 0;
++    skippy_error * error = nullptr;
++    const auto status = skippy_export_recurrent_state(session, output, capacity, &bytes, &error);
++    ok(status, error);
++    REQUIRE(bytes == capacity);
++}
++
++// Pinned host memory from the device that holds the model, when it offers one.
++ggml_backend_buffer_t pinned_buffer(size_t bytes) {
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        auto * device = ggml_backend_dev_get(i);
++        const auto type = ggml_backend_dev_type(device);
++        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) { continue; }
++        auto * host = ggml_backend_dev_host_buffer_type(device);
++        if (!host) { return nullptr; }
++        return ggml_backend_buft_alloc_buffer(host, bytes);
++    }
++    return nullptr;
++}
++
++} // namespace
++
++int skippy_test_resident_checkpoint_timing(const char * model_path, skippy_runtime_config config) {
++    REQUIRE(model_path && *model_path);
++    const char * prefix = std::getenv("SKIPPY_NATIVE_TEST_PREFIX_TOKENS");
++    const size_t count = prefix ? std::strtoul(prefix, nullptr, 10) : 512;
++    REQUIRE(count >= 16 && count <= 32768);
++    config.ctx_size = static_cast<int32_t>(std::max<size_t>(4096, count + 256) * 4);
++    config.lane_count = 4;
++    config.kv_unified = 1;
++    config.n_batch = 2048;
++    config.n_ubatch = 512;
++    skippy_model * model = nullptr;
++    skippy_error * error = nullptr;
++    ok(skippy_model_open(model_path, &config, &model, &error), error);
++    const auto capabilities = skippy_model_memory_cache_capabilities(model);
++    REQUIRE(capabilities & SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT);
++    const int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model->model));
++    std::vector<llama_token> tokens(count);
++    for (size_t i = 0; i < count; ++i) { tokens[i] = 32 + static_cast<llama_token>((i * 17) % (vocab - 32)); }
++
++    skippy_session * session = nullptr;
++    error = nullptr;
++    ok(skippy_session_create(model, &session, &error), error);
++    for (size_t offset = 0; offset < count; offset += 512) {
++        const size_t chunk = std::min<size_t>(512, count - offset);
++        size_t bytes = 0;
++        error = nullptr;
++        ok(skippy_prefill_chunk(session, tokens.data() + offset, chunk, nullptr, 0, nullptr, 0, &bytes, &error), error);
++    }
++    const size_t bytes = recurrent_bytes(session);
++    std::printf("checkpoint-timing prefix_tokens=%zu recurrent_bytes=%zu\n", count, bytes);
++
++    Samples save{"save_prefix", {}}, restore{"create_from_resident_prefix", {}}, release{"free_restored_session", {}},
++            drop{"drop_sequence", {}}, drop_absent{"drop_absent_sequence", {}}, fresh{"export_into_new_vector", {}},
++            reused{"export_into_reused_vector", {}}, pinned{"export_into_pinned_buffer", {}},
++            alloc{"allocate_zero_and_free_vector", {}}, free_vector{"free_vector", {}};
++    std::vector<uint8_t> warm(bytes);
++    auto * pinned_memory = bytes ? pinned_buffer(bytes) : nullptr;
++    for (size_t round = 0; round < rounds; ++round) {
++        save.ms.push_back(timed([&] {
++            skippy_error * e = nullptr;
++            ok(skippy_session_save_prefix(session, cache_id, count, &e), e);
++        }));
++        skippy_session * restored = nullptr;
++        restore.ms.push_back(timed([&] {
++            skippy_error * e = nullptr;
++            ok(skippy_session_create_from_resident_prefix(model, cache_id, tokens.data(), count, &restored, &e), e);
++        }));
++        release.ms.push_back(timed([&] {
++            skippy_error * e = nullptr;
++            ok(skippy_session_free(restored, &e), e);
++        }));
++        drop.ms.push_back(timed([&] {
++            skippy_error * e = nullptr;
++            ok(skippy_session_drop_sequence(session, cache_id, &e), e);
++        }));
++        drop_absent.ms.push_back(timed([&] {
++            skippy_error * e = nullptr;
++            ok(skippy_session_drop_sequence(session, cache_id, &e), e);
++        }));
++        if (!bytes) { continue; }
++        auto * vector = new std::vector<uint8_t>();
++        fresh.ms.push_back(timed([&] {
++            vector->resize(bytes);
++            export_into(session, vector->data(), bytes);
++        }));
++        free_vector.ms.push_back(timed([&] { delete vector; }));
++        reused.ms.push_back(timed([&] { export_into(session, warm.data(), bytes); }));
++        if (pinned_memory) {
++            pinned.ms.push_back(timed([&] {
++                export_into(session, static_cast<uint8_t *>(ggml_backend_buffer_get_base(pinned_memory)), bytes);
++            }));
++        }
++        alloc.ms.push_back(timed([&] {
++            std::vector<uint8_t> zeroed(bytes);
++            REQUIRE(zeroed.back() == 0);
++        }));
++    }
++    for (const auto * samples : {&save, &restore, &release, &drop, &drop_absent}) { report(*samples, bytes); }
++    for (const auto * samples : {&fresh, &free_vector, &reused, &pinned, &alloc}) {
++        if (!samples->ms.empty()) { report(*samples, bytes); }
++    }
++    if (pinned_memory) { ggml_backend_buffer_free(pinned_memory); }
++    error = nullptr;
++    ok(skippy_session_free(session, &error), error);
++    error = nullptr;
++    ok(skippy_model_free(model, &error), error);
++    return 0;
++}
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index 9d465e25f0336754cd56a19bd3cc21a6eb116072..d97b86a43569d2a3fc58248e149195a55cc253e5 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -27,6 +27,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
+     std::exit(1); } } while (0)
+ 
+ int skippy_test_resident_checkpoint_gpu(const char * model_path, skippy_runtime_config config);
++int skippy_test_resident_checkpoint_timing(const char * model_path, skippy_runtime_config config);
+ int skippy_test_resident_checkpoint_writer();
+ 
+ namespace {
+@@ -1018,6 +1019,14 @@ int main(int argc, char ** argv) {
+         configure_test_gpu(config);
+         return skippy_test_resident_checkpoint_gpu(model_path, config);
+     }
++    if (argc == 2 && std::strcmp(argv[1], "resident-gpu-timing") == 0) {
++        const char * model_path = std::getenv("SKIPPY_NATIVE_TEST_REAL_MODEL");
++        if (!model_path) { std::fprintf(stderr, "SKIPPY_NATIVE_TEST_REAL_MODEL is unset; skipping resident checkpoint timing\n"); return 77; }
++        auto config = skippy_runtime_config_default();
++        config.selected_backend_device = "CPU";
++        configure_test_gpu(config);
++        return skippy_test_resident_checkpoint_timing(model_path, config);
++    }
+     CHECK(argc == 4 || argc == 6);
+     const bool grammar = std::strcmp(argv[2], "grammar") == 0;
+     const bool state = std::strcmp(argv[2], "state") == 0;

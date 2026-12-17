@@ -1,0 +1,405 @@
+From de5814d49935445cd7142107c92ed4ebf63d1b39 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 12 Dec 2026 12:07:36 +1100
+Subject: [PATCH] skippy: pack embedding inputs into one native decode
+
+An embedding request decoded one input at a time, so every input paid the
+per-decode graph reserve, scheduling and synchronize cost even though the
+stage already admits a whole batch of tokens.
+
+Decode a pack of inputs under one llama_batch by giving input i its own
+sequence id inside the lane's block of the shared attention pool, then read
+each pooled row with llama_get_embeddings_seq (server pooling) or the last
+row of that input with llama_get_embeddings_ith (pooling NONE). Positions
+restart at 0 for the pack.
+
+The sequence-id block only exists behind a unified KV cache: a split cache
+multiplies n_ctx by n_seq_max, so a pooled stage now requires kv_unified and
+raises n_seq_max to the lane's pack width.
+
+Expose skippy_session_embed_batch and skippy_session_embed_batch_capacity so
+a frontend can pack up to `pack width` inputs totalling the stage's token
+capacity per decode. A single input stays on skippy_session_embed.
+---
+ include/skippy/common.h         |   4 +-
+ include/skippy/workloads.h      |  34 +++++
+ src/skippy/model_loading.cpp    |  12 ++
+ src/skippy/workloads.cpp        | 220 +++++++++++++++++++++++++++-----
+ src/skippy/workloads_internal.h |   6 +
+ 5 files changed, 245 insertions(+), 31 deletions(-)
+
+diff --git a/include/skippy/common.h b/include/skippy/common.h
+index 465c7bf45..1e943acf7 100644
+--- a/include/skippy/common.h
++++ b/include/skippy/common.h
+@@ -45,8 +45,8 @@ extern "C" {
+ //   runtime validation has completed.
+ 
+ #define SKIPPY_ABI_VERSION_MAJOR 0
+-#define SKIPPY_ABI_VERSION_MINOR 1
+-#define SKIPPY_ABI_VERSION_PATCH 92
++#define SKIPPY_ABI_VERSION_MINOR 2
++#define SKIPPY_ABI_VERSION_PATCH 0
+ 
+ #if defined(_MSC_VER)
+ #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
+diff --git a/include/skippy/workloads.h b/include/skippy/workloads.h
+index 6aff32414..daa64f3b5 100644
+--- a/include/skippy/workloads.h
++++ b/include/skippy/workloads.h
+@@ -71,6 +71,40 @@ LLAMA_API enum skippy_status skippy_session_embed(struct skippy_session * sessio
+                                                   size_t *                out_dimensions,
+                                                   struct skippy_error **  out_error);
+ 
++/**
++ * @brief Reports how many inputs one packed embedding decode accepts.
++ *
++ * A caller splits a request into calls that satisfy both limits. max_inputs is
++ * the number of sequence IDs a lane may pack into one decode; max_tokens is the
++ * largest token sum across those inputs.
++ */
++LLAMA_API enum skippy_status skippy_session_embed_batch_capacity(struct skippy_session * session,
++                                                                 size_t *                out_max_inputs,
++                                                                 size_t *                out_max_tokens,
++                                                                 struct skippy_error **  out_error);
++
++/**
++ * @brief Computes one normalized embedding per tokenized input in one decode.
++ *
++ * token_ids holds the concatenated inputs and token_counts holds their
++ * lengths, both in input order. Each input gets its own sequence ID and starts
++ * at position zero, so no input sees another input's tokens. The context is
++ * cleared before the decode and holds no state afterwards.
++ *
++ * On success out_vectors equals input_count, and output holds input_count
++ * contiguous rows of out_dimensions floats in input order. The call must
++ * satisfy skippy_session_embed_batch_capacity.
++ */
++LLAMA_API enum skippy_status skippy_session_embed_batch(struct skippy_session * session,
++                                                        const llama_token *     token_ids,
++                                                        const size_t *          token_counts,
++                                                        size_t                  input_count,
++                                                        float *                 output,
++                                                        size_t                  output_capacity,
++                                                        size_t *                out_dimensions,
++                                                        size_t *                out_vectors,
++                                                        struct skippy_error **  out_error);
++
+ /** @brief Computes one scalar relevance score for a query-document pair. */
+ LLAMA_API enum skippy_status skippy_session_rerank(struct skippy_session * session,
+                                                    const char *            query,
+diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
+index f4df14487..e294ba646 100644
+--- a/src/skippy/model_loading.cpp
++++ b/src/skippy/model_loading.cpp
+@@ -26,6 +26,7 @@
+ #include "skippy/receipts_internal.h"
+ #include "skippy/state_memory.h"
+ #include "skippy/trace_scope.h"
++#include "skippy/workloads_internal.h"
+ #include "../vendor/nlohmann/json.hpp"
+ 
+ #include <algorithm>
+@@ -805,6 +806,17 @@ enum skippy_status skippy_finish_model_open(
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     };
++    // A pooled stage decodes every embedding input of a packed batch under its
++    // own sequence id, so a lane owns a block of `pack width` ids in the shared
++    // attention pool. A split cache would multiply n_ctx by the seq count, so
++    // the block only exists behind a unified cache.
++    if (embedding_workload) {
++        if (!params.kv_unified) {
++            return reject_configuration("a pooled workload requires a unified KV cache");
++        }
++        params.n_seq_max = std::max<uint32_t>(
++                params.n_seq_max, stage_model->lane_count * skippy_embedding_pack_width(stage_model->lane_count));
++    }
+     // A configured pool is the whole pool: the lanes share it instead of each
+     // holding a ctx_size window, as llama-server's slots do with --kv-unified.
+     // A split cache gives every lane n_ctx / lanes, so it cannot be shared.
+diff --git a/src/skippy/workloads.cpp b/src/skippy/workloads.cpp
+index 3ca967bf3..0dbd50a61 100644
+--- a/src/skippy/workloads.cpp
++++ b/src/skippy/workloads.cpp
+@@ -1,6 +1,7 @@
+ #include "skippy/workloads.h"
+ 
+ #include "llama.h"
++#include "llama-cparams.h"
+ #include "llama-model.h"
+ #include "model_load_config_internal.h"
+ #include "skippy/errors.h"
+@@ -82,6 +83,16 @@ enum skippy_status validate_tokens(skippy_session *    session,
+ 
+ }  // namespace
+ 
++// The attention mask covers a whole packed decode, so a pack of short inputs
++// gains on the per-decode overhead while a pack of long ones only pays for mask
++// it cannot use. This bounds the mask; a longer input decodes alone.
++constexpr uint32_t kEmbeddingPackTokens = 2048;
++
++uint32_t skippy_embedding_pack_width(uint32_t lane_count) {
++    const uint32_t lanes = std::max<uint32_t>(lane_count, 1);
++    return std::max<uint32_t>(1, LLAMA_MAX_SEQ / lanes);
++}
++
+ void skippy_prepare_non_chat_workload(skippy_session * session) {
+     skippy_synchronize_context_if_pending(session->stage_model);
+     skippy_clear_chat_sampling(session);
+@@ -96,28 +107,44 @@ void skippy_prepare_non_chat_workload(skippy_session * session) {
+ 
+ namespace {
+ 
+-llama_batch make_embedding_batch(skippy_session * session, const llama_token * token_ids, size_t token_count) {
+-    llama_batch batch = llama_batch_init(static_cast<int32_t>(token_count), 0, 1);
+-    batch.n_tokens    = static_cast<int32_t>(token_count);
+-    for (int32_t index = 0; index < batch.n_tokens; ++index) {
+-        batch.token[index]     = token_ids[index];
+-        batch.pos[index]       = index;
+-        batch.n_seq_id[index]  = 1;
+-        batch.seq_id[index][0] = session->seq_id;
+-        batch.logits[index]    = 1;
+-    }
+-    return batch;
+-}
++// Decodes one packed embedding batch and leaves each pooled row in out_rows.
++// Input i owns sequence id session->seq_id * pack width + i, so lanes never
++// share a sequence id in the unified attention pool.
++enum skippy_status decode_embedding_pack(skippy_session *    session,
++                                         const llama_token * token_ids,
++                                         const size_t *      token_counts,
++                                         size_t              input_count,
++                                         const float **      out_rows,
++                                         skippy_error **     out_error) {
++    const uint32_t     pack_width = skippy_embedding_pack_width(session->stage_model->lane_count);
++    const llama_seq_id seq_base =
++            static_cast<llama_seq_id>(session->seq_id) * static_cast<llama_seq_id>(pack_width);
++
++    size_t token_total = 0;
++    for (size_t input = 0; input < input_count; ++input) {
++        token_total += token_counts[input];
++    }
+ 
+-enum skippy_status decode_embedding(skippy_session *    session,
+-                                    const llama_token * token_ids,
+-                                    size_t              token_count,
+-                                    const float **      out_embedding,
+-                                    skippy_error **     out_error) {
+     skippy_prepare_non_chat_workload(session);
+-    llama_batch   batch         = make_embedding_batch(session, token_ids, token_count);
+-    int32_t decode_status = 0;
+-    const bool decoded = skippy_contain_native_failure(
++    llama_batch batch = llama_batch_init(static_cast<int32_t>(token_total), 0, 1);
++    batch.n_tokens    = static_cast<int32_t>(token_total);
++    std::vector<int32_t> last_row(input_count, 0);
++    size_t               at = 0;
++    for (size_t input = 0; input < input_count; ++input) {
++        const llama_seq_id seq_id = seq_base + static_cast<llama_seq_id>(input);
++        for (size_t offset = 0; offset < token_counts[input]; ++offset) {
++            batch.token[at]     = token_ids[at];
++            batch.pos[at]       = static_cast<llama_pos>(offset);
++            batch.n_seq_id[at]  = 1;
++            batch.seq_id[at][0] = seq_id;
++            batch.logits[at]    = 1;
++            last_row[input]     = static_cast<int32_t>(at);
++            ++at;
++        }
++    }
++
++    int32_t    decode_status = 0;
++    const bool decoded       = skippy_contain_native_failure(
+             out_error, [&] { decode_status = llama_decode(session->ctx, batch); });
+     llama_batch_free(batch);
+     if (!decoded) {
+@@ -130,17 +157,40 @@ enum skippy_status decode_embedding(skippy_session *    session,
+     skippy_mark_context_work_pending(session->stage_model);
+     session->sampling_backend_row_invalid = false;
+ 
+-    const enum llama_pooling_type pooling   = llama_pooling_type(session->ctx);
+-    const float *                 embedding = pooling == LLAMA_POOLING_TYPE_NONE ?
+-                                                  llama_get_embeddings_ith(session->ctx, static_cast<int32_t>(token_count - 1)) :
+-                                                  llama_get_embeddings_seq(session->ctx, session->seq_id);
++    const enum llama_pooling_type pooling = llama_pooling_type(session->ctx);
++    for (size_t input = 0; input < input_count; ++input) {
++        out_rows[input] = pooling == LLAMA_POOLING_TYPE_NONE ?
++                                  llama_get_embeddings_ith(session->ctx, last_row[input]) :
++                                  llama_get_embeddings_seq(session->ctx,
++                                                           seq_base + static_cast<llama_seq_id>(input));
++        if (out_rows[input] == nullptr) {
++            skippy_mark_context_synchronized(session->stage_model);
++            skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR,
++                             ("model produced no workload output for input " + std::to_string(input)).c_str());
++            return SKIPPY_STATUS_RUNTIME_ERROR;
++        }
++    }
+     skippy_mark_context_synchronized(session->stage_model);
+-    if (embedding == nullptr) {
+-        skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "model produced no workload output");
+-        return SKIPPY_STATUS_RUNTIME_ERROR;
++    // A packed batch spans many sequences, so the session holds no history.
++    session->n_past = 0;
++    session->token_history.clear();
++    return SKIPPY_STATUS_OK;
++}
++
++// One input still fills the session's own sequence, as generation does.
++enum skippy_status decode_embedding(skippy_session *    session,
++                                    const llama_token * token_ids,
++                                    size_t              token_count,
++                                    const float **      out_embedding,
++                                    skippy_error **     out_error) {
++    const float *           rows[1]   = {nullptr};
++    const size_t            counts[1] = {token_count};
++    const enum skippy_status status   = decode_embedding_pack(session, token_ids, counts, 1, rows, out_error);
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
+     }
+-    *out_embedding  = embedding;
+-    session->n_past = static_cast<int32_t>(token_count);
++    *out_embedding          = rows[0];
++    session->n_past         = static_cast<int32_t>(token_count);
+     session->token_history.assign(token_ids, token_ids + token_count);
+     return SKIPPY_STATUS_OK;
+ }
+@@ -284,6 +334,118 @@ enum skippy_status skippy_session_embed(skippy_session *    session,
+     return skippy_success(out_error);
+ }
+ 
++enum skippy_status skippy_session_embed_batch_capacity(skippy_session * session,
++                                                       size_t *         out_max_inputs,
++                                                       size_t *         out_max_tokens,
++                                                       skippy_error **  out_error) {
++    if (out_max_inputs != nullptr) {
++        *out_max_inputs = 0;
++    }
++    if (out_max_tokens != nullptr) {
++        *out_max_tokens = 0;
++    }
++    const enum skippy_status status = require_workload(session, SKIPPY_WORKLOAD_EMBEDDING, out_error);
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
++    }
++    if (out_max_inputs == nullptr || out_max_tokens == nullptr) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "out_max_inputs and out_max_tokens are required");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    const uint32_t tokens =
++            std::min(std::min(llama_n_batch(session->ctx), llama_n_ubatch(session->ctx)),
++                     std::min(llama_n_ctx(session->ctx), kEmbeddingPackTokens));
++    if (tokens == 0) {
++        skippy_set_error(out_error, SKIPPY_STATUS_MODEL_ERROR, "model context admits no embedding input");
++        return SKIPPY_STATUS_MODEL_ERROR;
++    }
++    *out_max_inputs = skippy_embedding_pack_width(session->stage_model->lane_count);
++    *out_max_tokens = static_cast<size_t>(tokens);
++    return skippy_success(out_error);
++}
++
++enum skippy_status skippy_session_embed_batch(skippy_session *    session,
++                                              const llama_token * token_ids,
++                                              const size_t *      token_counts,
++                                              size_t              input_count,
++                                              float *             output,
++                                              size_t              output_capacity,
++                                              size_t *            out_dimensions,
++                                              size_t *            out_vectors,
++                                              skippy_error **     out_error) {
++    if (out_dimensions != nullptr) {
++        *out_dimensions = 0;
++    }
++    if (out_vectors != nullptr) {
++        *out_vectors = 0;
++    }
++    enum skippy_status status = require_workload(session, SKIPPY_WORKLOAD_EMBEDDING, out_error);
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
++    }
++    if (output == nullptr || token_ids == nullptr || token_counts == nullptr || out_dimensions == nullptr ||
++        out_vectors == nullptr) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                         "token_ids, token_counts, output, out_dimensions, and out_vectors are required");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    if (input_count == 0) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "at least one embedding input is required");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    const uint32_t pack_width = skippy_embedding_pack_width(session->stage_model->lane_count);
++    if (input_count > pack_width) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                         ("input count " + std::to_string(input_count) + " exceeds the packed batch capacity " +
++                          std::to_string(pack_width))
++                                 .c_str());
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    size_t token_total = 0;
++    for (size_t input = 0; input < input_count; ++input) {
++        if (token_counts[input] == 0) {
++            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                             ("input " + std::to_string(input) + " has no tokens").c_str());
++            return SKIPPY_STATUS_INVALID_ARGUMENT;
++        }
++        token_total += token_counts[input];
++    }
++    const uint32_t pack_tokens =
++            std::min(llama_n_batch(session->ctx), std::min(llama_n_ubatch(session->ctx), kEmbeddingPackTokens));
++    if (token_total > static_cast<size_t>(pack_tokens)) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                         ("packed token count " + std::to_string(token_total) + " exceeds the packed decode capacity " +
++                          std::to_string(pack_tokens))
++                                 .c_str());
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    const int32_t native_dimensions = llama_model_n_embd_out(session->stage_model->model);
++    if (native_dimensions <= 0) {
++        skippy_set_error(out_error, SKIPPY_STATUS_MODEL_ERROR, "model has no embedding output dimensions");
++        return SKIPPY_STATUS_MODEL_ERROR;
++    }
++    const size_t dimensions = static_cast<size_t>(native_dimensions);
++    *out_dimensions         = dimensions;
++    if (output_capacity / dimensions < input_count) {
++        skippy_set_error(out_error, SKIPPY_STATUS_BUFFER_TOO_SMALL,
++                         ("embedding output buffer holds " + std::to_string(output_capacity / dimensions) +
++                          " rows, need " + std::to_string(input_count))
++                                 .c_str());
++        return SKIPPY_STATUS_BUFFER_TOO_SMALL;
++    }
++
++    std::vector<const float *> rows(input_count, nullptr);
++    status = decode_embedding_pack(session, token_ids, token_counts, input_count, rows.data(), out_error);
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
++    }
++    for (size_t input = 0; input < input_count; ++input) {
++        normalize_embedding(rows[input], output + input * dimensions, dimensions);
++    }
++    *out_vectors = input_count;
++    return skippy_success(out_error);
++}
++
+ enum skippy_status skippy_session_rerank(skippy_session * session,
+                                          const char *     query,
+                                          const char *     document,
+diff --git a/src/skippy/workloads_internal.h b/src/skippy/workloads_internal.h
+index cc9279e7e..8208c24dc 100644
+--- a/src/skippy/workloads_internal.h
++++ b/src/skippy/workloads_internal.h
+@@ -1,8 +1,14 @@
+ #pragma once
+ 
++#include <cstdint>
++
+ struct skippy_session;
+ 
+ // Prepare a pooled session for a non-chat workload. Embedding and rerank
+ // batches request output for every input row, so no backend sampler may remain
+ // attached from an earlier chat request.
+ void skippy_prepare_non_chat_workload(skippy_session * session);
++
++// Sequence IDs one lane may use for a packed embedding decode. Every lane owns
++// a disjoint block of the shared attention pool, and the blocks fit LLAMA_MAX_SEQ.
++uint32_t skippy_embedding_pack_width(uint32_t lane_count);
+-- 
+2.56.1
+

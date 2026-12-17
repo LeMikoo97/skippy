@@ -1,0 +1,703 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy <build@skippy.local>
+Date: Fri, 11 Dec 2026 17:45:00 +1100
+Subject: [PATCH] models: support inkling2 recurrent state, planner inputs,
+ contracts and retention
+
+The whole inkling2 family support in one model-support patch:
+
+- convolve registers the per-layer conv history as a recurrent_conv
+  state effect, so resident checkpoints save and restore it and the
+  KV-cache reuse round trip keeps inkling 2's recurrent state
+- the hybrid ISWA relative-position gathers register their request
+  inputs, so the stage planner admits inkling2 graphs
+- a looped trunk reports that its entries re-enter an earlier block
+  exit instead of a chaining symptom
+- test-llama-archs and the contract fixtures give inkling2 and
+  inkling2_loop the production geometry of Inkling 2 Mini, and the
+  looped-trunk-rejection mode pins the planner rejection
+- the recurrent-retention harness runs inkling2 on a generated flat
+  fixture, groups only when the graph takes grouped ubatches, judges a
+  re-placed session against recomputing the same tokens where it sits,
+  and keeps the exact limit for a session restored to its own cells
+- state admission logs a warning when unserialized graph state or a
+  failed state inference disables prefix caching
+
+Consolidates the former 0033, 0034 and 0035 model-support patches. The
+loop graph's block boundaries stay in the generated family shard 0081,
+where the rewriter emits them.
+---
+ src/CMakeLists.txt                          |  16 ++-
+ src/llama-graph.cpp                         |   4 +
+ src/models/inkling2.cpp                     |  15 +--
+ src/models/models.h                         |   3 +-
+ src/skippy/block_boundaries.cpp             |  10 +-
+ src/skippy/state_memory.cpp                 |   3 +
+ src/skippy/tests/graph_contract_cases.cmake |  28 +++++
+ src/skippy/tests/graph_contract_models.cpp  |  29 ++++-
+ src/skippy/tests/noalloc_graph_planning.cpp |  15 +++
+ src/skippy/tests/recurrent_retention.cpp    | 125 +++++++++++++++++---
+ tests/test-graph-contract-fixture.h         |  11 +-
+ tests/test-llama-archs.cpp                  |  67 +++++++++--
+ 12 files changed, 287 insertions(+), 39 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 32db33f3c..b76652826 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -598,7 +598,21 @@ if (LLAMA_STAGE_BUILD_TESTS)
+         COMMAND skippy-recurrent-retention "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf")
+     set_tests_properties(skippy_recurrent_retention_qwen35 PROPERTIES
+         FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RS_SEQ=")
+-    set_property(TEST skippy_recurrent_retention_gemma skippy_recurrent_retention_qwen35 PROPERTY RESOURCE_LOCK skippy_recurrent_retention)
++    add_test(
++        NAME skippy_generate_inkling2_fixture
++        COMMAND skippy-model-fixture-generator
++            --arch inkling2
++            --seed 1
++            --out "${SKIPPY_MODEL_FIXTURE_DIR}")
++    set_tests_properties(skippy_generate_inkling2_fixture PROPERTIES
++        FIXTURES_SETUP skippy-inkling2-fixture)
++    # inkling2 runs its recurrent layers per equal ubatch: the one lane that never groups
++    add_test(NAME skippy_recurrent_retention_inkling2
++        COMMAND skippy-recurrent-retention "${SKIPPY_MODEL_FIXTURE_DIR}/inkling2-moe.gguf")
++    set_tests_properties(skippy_recurrent_retention_inkling2 PROPERTIES
++        FIXTURES_REQUIRED skippy-inkling2-fixture ENVIRONMENT "SKIPPY_RS_SEQ=")
++    set_property(TEST skippy_recurrent_retention_gemma skippy_recurrent_retention_qwen35
++        skippy_recurrent_retention_inkling2 PROPERTY RESOURCE_LOCK skippy_recurrent_retention)
+ 
+     add_executable(skippy-rs-snapshots skippy/tests/rs_snapshots.cpp)
+     target_include_directories(skippy-rs-snapshots PRIVATE .)
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8d502e907..d08b33f1f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5520,6 +5520,10 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+     ggml_set_input(inp->self_rel_pos_swa);
+     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+ 
++    // the bias gather reads the position of each cell of the K/V view, like the cell indices above
++    request_input(inp->self_rel_pos, "attention.base.relative_positions");
++    request_input(inp->self_rel_pos_swa, "attention.swa.relative_positions");
++
+     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
+ }
+ 
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 5560c1820..524154c74 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -214,7 +214,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+         ggml_tensor * state,
+         ggml_tensor * history,
+         llm_graph_input_rs * inp,
+-        int64_t offset) {
++        int64_t offset,
++        int il) {
+     const int64_t n_conv       = hparams.n_shortconv_l_cache;
+     const int64_t n_channels   = cur->ne[0];
+     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+@@ -230,7 +231,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
+     x = ggml_concat(ctx0, past, x, 0);
+ 
+-    build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
++    build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state), il);
+ 
+     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
+@@ -303,7 +304,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+     };
+ 
+     ggml_tensor * state   = recr->mctx->get_r_l(il);
+-    ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
++    ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
+     history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+ 
+     ggml_tensor * inpSA = cur;
+@@ -341,9 +342,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+     {
+         ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
+         ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
++                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0, il);
+         ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
++                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa, il);
+         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+ 
+         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+@@ -380,7 +381,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+                 Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
+ 
+         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+-        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
++        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa, il);
+         cb(cur, "attn_out", il);
+     }
+ 
+@@ -417,7 +418,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             nullptr,
+             layer.ffn_gate_up_exps);
+ 
+-    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
++    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, il);
+     cb(cur, "ffn_out", il);
+ 
+     cur = ggml_add(ctx0, ffn_inp, cur);
+diff --git a/src/models/models.h b/src/models/models.h
+index c33f18e60..0aa5e514f 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2863,7 +2863,8 @@ struct llama_model_inkling2 : public llama_model_base {
+                 ggml_tensor * state,
+                 ggml_tensor * history,
+                 llm_graph_input_rs * inp,
+-                int64_t offset);
++                int64_t offset,
++                int il);
+         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+ 
+     protected:
+diff --git a/src/skippy/block_boundaries.cpp b/src/skippy/block_boundaries.cpp
+index e72a49b0c..12bd49ffe 100644
+--- a/src/skippy/block_boundaries.cpp
++++ b/src/skippy/block_boundaries.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml.h"
+ 
++#include <algorithm>
+ #include <cinttypes>
+ #include <cstdio>
+ 
+@@ -54,7 +55,14 @@ bool skippy_validate_block_boundaries(
+             return false;
+         }
+         if (prev_exit != nullptr && entry.tensor != prev_exit) {
+-            error = boundary_error("layer %" PRId32 " entry does not chain from the previous exit", layer);
++            // a looped trunk restarts from the output of a block before the previous one
++            const bool reenters = std::any_of(boundaries.begin(), boundaries.begin() + (index - 2),
++                    [&](const skippy_block_boundary & earlier) {
++                        return earlier.kind == skippy_block_boundary_kind::exit && earlier.tensor == entry.tensor;
++                    });
++            error = reenters
++                    ? boundary_error("layer %" PRId32 " entry re-enters an earlier block exit; a looped trunk is not a linear block chain", layer)
++                    : boundary_error("layer %" PRId32 " entry does not chain from the previous exit", layer);
+             return false;
+         }
+         prev_exit = exit.tensor;
+diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
+index a8a3757ca..abb6a5853 100644
+--- a/src/skippy/state_memory.cpp
++++ b/src/skippy/state_memory.cpp
+@@ -1,4 +1,5 @@
+ #include "skippy/state_memory.h"
++#include "llama-impl.h"
+ #include "skippy/state.h"
+ #include "skippy/runtime.h"
+ #include "skippy/runtime_types.h"
+@@ -129,6 +130,7 @@ uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result) {
+     }
+     for (const auto & input : result.inputs) {
+         if (input->has_unserialized_context_state()) {
++            LLAMA_LOG_WARN("%s: graph input holds unserialized context state; prefix caching is disabled\n", __func__);
+             return 0;
+         }
+     }
+@@ -136,6 +138,7 @@ uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result) {
+     std::string error;
+     if (!skippy_infer_state_effects(result.get_state_effects(), result.get_gf(),
+                 result.get_block_boundaries(), effects, error)) {
++        LLAMA_LOG_WARN("%s: graph state inference failed, prefix caching is disabled: %s\n", __func__, error.c_str());
+         return 0;
+     }
+     // A phase with no persistent effects adds no cache restrictions. It must
+diff --git a/src/skippy/tests/graph_contract_cases.cmake b/src/skippy/tests/graph_contract_cases.cmake
+index 725b75ad2..ee5f27b10 100644
+--- a/src/skippy/tests/graph_contract_cases.cmake
++++ b/src/skippy/tests/graph_contract_cases.cmake
+@@ -181,3 +181,31 @@ add_test(NAME skippy_laguna_stage_layer_inputs COMMAND skippy-graph-build-inputs
+     "${SKIPPY_MODEL_FIXTURE_DIR}/contract-laguna/graph-contract.gguf" 2,14,26,34,40)
+ set_tests_properties(skippy_laguna_stage_layer_inputs PROPERTIES
+     FIXTURES_REQUIRED contract-laguna TIMEOUT 900)
++
++# Inkling 2 Mini has no registry-backed family row: its weights are far too
++# large for the fixture battery. Keep the production trunk depth, width, head
++# geometry, expert count and attention blocks of inkling2 in one synthetic lane
++# and the looped trunk of inkling2_loop, the architecture of the released
++# model, in another, so neither can be mistaken for a real-artifact
++# certification. Every pass of a looped trunk restarts from the prelude output,
++# so the stage planner has no linear block chain through it: that lane pins the
++# rejection instead of a split contract.
++set(inkling2_contract_dir "${SKIPPY_MODEL_FIXTURE_DIR}/contract-inkling2-synthetic")
++file(MAKE_DIRECTORY "${inkling2_contract_dir}")
++add_test(NAME skippy_generate_contract_inkling2_synthetic COMMAND skippy-model-fixture-generator
++    --arch inkling2 --graph-contract 24 2304 --contract-mtp 0 --out "${inkling2_contract_dir}")
++set_tests_properties(skippy_generate_contract_inkling2_synthetic PROPERTIES FIXTURES_SETUP contract-inkling2-synthetic)
++add_test(NAME skippy_graph_contract_inkling2_synthetic COMMAND skippy-graph-contract-models
++    "${inkling2_contract_dir}/graph-contract.gguf" causal)
++set_tests_properties(skippy_graph_contract_inkling2_synthetic PROPERTIES
++    FIXTURES_REQUIRED contract-inkling2-synthetic TIMEOUT 900)
++
++set(inkling2_mini_contract_dir "${SKIPPY_MODEL_FIXTURE_DIR}/contract-inkling2-mini-synthetic")
++file(MAKE_DIRECTORY "${inkling2_mini_contract_dir}")
++add_test(NAME skippy_generate_contract_inkling2_mini_synthetic COMMAND skippy-model-fixture-generator
++    --arch inkling2_loop --graph-contract 24 2304 --contract-mtp 0 --out "${inkling2_mini_contract_dir}")
++set_tests_properties(skippy_generate_contract_inkling2_mini_synthetic PROPERTIES FIXTURES_SETUP contract-inkling2-mini-synthetic)
++add_test(NAME skippy_graph_contract_inkling2_mini_synthetic COMMAND skippy-graph-contract-models
++    "${inkling2_mini_contract_dir}/graph-contract.gguf" looped-trunk-rejection)
++set_tests_properties(skippy_graph_contract_inkling2_mini_synthetic PROPERTIES
++    FIXTURES_REQUIRED contract-inkling2-mini-synthetic TIMEOUT 900)
+diff --git a/src/skippy/tests/graph_contract_models.cpp b/src/skippy/tests/graph_contract_models.cpp
+index 5dd31d608..072509f14 100644
+--- a/src/skippy/tests/graph_contract_models.cpp
++++ b/src/skippy/tests/graph_contract_models.cpp
+@@ -33,7 +33,16 @@ static int run_contract(int argc, char ** argv) {
+     const std::string mtp_key = std::string(arch) + ".nextn_predict_layers";
+     const int64_t mtp_index = gguf_find_key(metadata.get(), mtp_key.c_str());
+     const int32_t mtp_layers = mtp_index < 0 ? 0 : gguf_get_val_u32(metadata.get(), mtp_index);
+-    const int32_t layers = gguf_get_val_u32(metadata.get(), gguf_find_key(metadata.get(), layers_key.c_str())) - mtp_layers;
++    int32_t layers = gguf_get_val_u32(metadata.get(), gguf_find_key(metadata.get(), layers_key.c_str())) - mtp_layers;
++    // a looped trunk visits its core several times, and the loader adds one cache slot per extra visit
++    const auto loop_value = [&](const char * key) -> int64_t {
++        const int64_t index = gguf_find_key(metadata.get(), (std::string(arch) + "." + key).c_str());
++        return index < 0 ? -1 : gguf_get_val_u32(metadata.get(), index);
++    };
++    const int64_t loop_start = loop_value("loop.start"), loop_end = loop_value("loop.end"), loop_count = loop_value("loop.count");
++    if (loop_start >= 0 && loop_end >= 0 && loop_count >= 0) {
++        layers += (loop_count - 1) * (loop_end - loop_start);
++    }
+     const std::string mode = argc == 3 ? argv[2] : "causal";
+     const int32_t shared_tail = mode == "shared-kv-18" ? 18 : mode == "shared-kv-22" ? 22 : layers;
+     std::vector<skippy_stage_planner_tensor_v1> tensors;
+@@ -75,6 +84,24 @@ static int run_contract(int argc, char ** argv) {
+         return 1;
+     }
+     check_invalid_contract_requests(planner, config, layers);
++    if (mode == "looped-trunk-rejection") {
++        // every pass of a looped trunk restarts from the prelude output, so no range of it is a linear block chain
++        for (int32_t start = 0; start < layers; ++start) {
++            for (const int32_t end : { start + 1, layers }) {
++                skippy_stage_plan * rejected = nullptr;
++                status = skippy_stage_planner_realize_v1(planner, start, end, &rejected, &error);
++                if (status != SKIPPY_STATUS_UNSUPPORTED || rejected != nullptr || error == nullptr ||
++                        std::string(error->message).find("a looped trunk is not a linear block chain") == std::string::npos) {
++                    skippy_stage_plan_free(rejected);
++                    skippy_error_free(error);
++                    throw std::runtime_error("looped trunk must be rejected as a non-linear block chain");
++                }
++                skippy_error_free(error);
++                error = nullptr;
++            }
++        }
++        return 0;
++    }
+     if (mode == "encoder-decoder-rejection") {
+         for (int32_t start = 0; start < layers; ++start) {
+             skippy_stage_plan * rejected = nullptr;
+diff --git a/src/skippy/tests/noalloc_graph_planning.cpp b/src/skippy/tests/noalloc_graph_planning.cpp
+index 19c998e6a..d9960454a 100644
+--- a/src/skippy/tests/noalloc_graph_planning.cpp
++++ b/src/skippy/tests/noalloc_graph_planning.cpp
+@@ -1004,6 +1004,21 @@ static bool check_boundary_validation_rejects() {
+             return false;
+         }
+     }
++    // a looped trunk re-enters from an earlier block exit instead of the previous one
++    const std::vector<skippy_block_boundary> looped = {
++        {skippy_block_boundary_kind::entry, 0, &a},
++        {skippy_block_boundary_kind::exit,  0, &b},
++        {skippy_block_boundary_kind::entry, 1, &b},
++        {skippy_block_boundary_kind::exit,  1, &c},
++        {skippy_block_boundary_kind::entry, 2, &b},
++        {skippy_block_boundary_kind::exit,  2, &a},
++    };
++    error.clear();
++    if (skippy_validate_block_boundaries(looped, 0, 3, error) ||
++            error != "layer 2 entry re-enters an earlier block exit; a looped trunk is not a linear block chain") {
++        std::fprintf(stderr, "looped trunk boundary chain was not rejected for its re-entry: %s\n", error.c_str());
++        return false;
++    }
+     return true;
+ }
+ 
+diff --git a/src/skippy/tests/recurrent_retention.cpp b/src/skippy/tests/recurrent_retention.cpp
+index fa982d575..5ac556099 100644
+--- a/src/skippy/tests/recurrent_retention.cpp
++++ b/src/skippy/tests/recurrent_retention.cpp
+@@ -158,7 +158,7 @@ Trace teacher_trace(skippy_session * session) {
+     return result;
+ }
+ 
+-void compare(const Trace & reference, const Trace & candidate, const char * label) {
++float difference(const Trace & reference, const Trace & candidate) {
+     CHECK(reference.size() == teacher_steps && candidate.size() == reference.size());
+     float maximum = 0;
+     for (size_t step = 0; step < reference.size(); ++step) {
+@@ -168,9 +168,30 @@ void compare(const Trace & reference, const Trace & candidate, const char * labe
+             maximum = std::max(maximum, std::fabs(reference[step][token] - candidate[step][token]));
+         }
+     }
+-    std::fprintf(stderr, "FULL_VOCAB label=%s steps=%zu max_abs=%.9g limit=%.9g\n",
+-            label, reference.size(), maximum, logit_limit);
+-    CHECK(maximum <= logit_limit);
++    return maximum;
++}
++
++// A model can amplify the arithmetic of another batch or cell layout into whole logits. A session
++// that lands in other cells is therefore judged against recomputing the same tokens there, which
++// transfers nothing: its budget is the exactness limit plus a multiple of that recompute error. A
++// session restored to its original cells passes no recompute and must stay within logit_limit.
++constexpr float recompute_factor = 4;
++
++float compare(const Trace & reference, const Trace & candidate, const char * label, float recompute = 0) {
++    const float maximum = difference(reference, candidate);
++    const float limit = logit_limit + recompute_factor * recompute;
++    std::fprintf(stderr, "FULL_VOCAB label=%s steps=%zu max_abs=%.9g recompute=%.9g limit=%.9g\n",
++            label, reference.size(), maximum, recompute, limit);
++    CHECK(maximum <= limit);
++    return maximum;
++}
++
++// The recompute itself is plain arithmetic with no transfer in play: measured, not judged.
++float measure(const Trace & reference, const Trace & candidate, const char * label) {
++    const float maximum = difference(reference, candidate);
++    std::fprintf(stderr, "FULL_VOCAB label=%s steps=%zu max_abs=%.9g limit=none\n",
++            label, reference.size(), maximum);
++    return maximum;
+ }
+ 
+ struct Snapshot {
+@@ -226,11 +247,17 @@ void same_snapshot(const Snapshot & before, const Snapshot & after) {
+ 
+ void fresh_context_restore(const char * path, const skippy_runtime_config & config,
+         const Snapshot & saved, const Trace & reference) {
++    // control: recompute the same tokens in an equally fresh context, without any transfer
++    auto plain = open(path, &config);
++    Session recomputed_session(plain.value);
++    prefill(recomputed_session.value, prefix);
++    const float noise = measure(reference, teacher_trace(recomputed_session.value),
++            "fresh-context-recompute");
+     auto fresh = open(path, &config);
+     Session restored(fresh.value);
+     saved.restore(restored.value);
+     same_snapshot(saved, Snapshot(restored.value));
+-    compare(reference, teacher_trace(restored.value), "fresh-context-import");
++    compare(reference, teacher_trace(restored.value), "fresh-context-import", noise);
+ }
+ 
+ Trace cache_continuation(skippy_model * model, const char * path,
+@@ -256,15 +283,25 @@ Trace cache_continuation(skippy_model * model, const char * path,
+     compare(reference, teacher_trace(restored.value), "resident-restore");
+     same_snapshot(parked_before, Snapshot(parked.value));
+     restored.release();
++    // the parked session and the saved prefix keep the low cells: the control is a session that
++    // never held state and recomputes the prefix into the rows the import lands in below
++    Session replaced(model);
++    prefill(replaced.value, prefix);
++    const Trace recomputed = teacher_trace(replaced.value);
++    const float noise = measure(reference, recomputed, "replaced-prefill");
++    replaced.release();
+     Session imported(model);
+     saved.restore(imported.value);
+     same_snapshot(saved, Snapshot(imported.value));
+-    compare(reference, teacher_trace(imported.value), "component-import");
++    compare(reference, teacher_trace(imported.value), "component-import", noise);
+     same_snapshot(parked_before, Snapshot(parked.value));
+     ok([&](auto error) { return skippy_session_reset(imported.value, error); });
+     CHECK(imported.value->verify_checkpoints.empty() && !imported.value->inplace_verify_window.valid);
+     prefill(imported.value, prefix);
+-    compare(reference, teacher_trace(imported.value), "reset");
++    // a reset session must behave as one that never held state, and match the reference as closely
++    const Trace reset = teacher_trace(imported.value);
++    compare(recomputed, reset, "reset-versus-replaced");
++    compare(reference, reset, "reset", noise);
+     fresh_context_restore(path, config, saved, reference);
+     return reference;
+ }
+@@ -343,8 +380,30 @@ Trace decode_rows(skippy_model * model, const std::vector<llama_seq_id> & seqs,
+ 
+ // A batch of other rows takes other kernels than a batch of one sequence on some GPU backends,
+ // so this compares as live_graph_reference.h compares logits across graph shapes: 1e-5 relative.
++// That limit is qualified on its own — measured against the apart rows and never derived from the
++// executions under test — because a budget grown from either candidate lets two executions that
++// drift the same way both pass: each error enlarges the other's tolerance. The fixture models
++// measure 1.3e-6 (gemma), 1.4e-6 (qwen35) and 4.0e-6 (inkling2) against it.
+ constexpr float batch_shape_limit = 1e-5f;
+ 
++// Both executions are judged against the apart rows, so one shared absolute budget qualifies
++// them independently. Kept as a function so the regression below can drive it with synthetic
++// deltas instead of a live decode.
++bool within_batch_shape_budget(float maximum, float order_noise) {
++    return maximum <= batch_shape_limit && order_noise <= batch_shape_limit;
++}
++
++// The earlier rule gave each execution a budget grown from the other execution's error, so a
++// correlated drift of 1e-3 in both runs raised both limits to about 4e-3 and both passed. That
++// shape must fail now, while a delta inside the qualified floor must still pass.
++void batch_shape_budget_regression() {
++    const float correlated = 1e-3f;
++    CHECK(!within_batch_shape_budget(correlated, correlated));
++    CHECK(!within_batch_shape_budget(batch_shape_limit * 4, batch_shape_limit / 2));
++    CHECK(!within_batch_shape_budget(batch_shape_limit / 2, batch_shape_limit * 4));
++    CHECK(within_batch_shape_budget(batch_shape_limit / 2, batch_shape_limit / 2));
++}
++
+ float row_difference(const std::vector<float> & reference, const std::vector<float> & candidate) {
+     CHECK(reference.size() == candidate.size());
+     return std::transform_reduce(reference.begin(), reference.end(), candidate.begin(), 0.0f,
+@@ -371,54 +430,91 @@ void set_grouped_replay_environment(const char * value) {
+ // itself. The reference decodes the same tokens one sequence per batch: the rows, the rollbacks
+ // each memory accepts and what the next step replays must all match. With rs_replay the steps
+ // group only when LLAMA_GROUPED_UBATCH_REPLAY is set, and split as before when it is not.
++// A graph that runs its recurrent layers per equal ubatch, like inkling2, never groups: its
++// memory keeps the equal splits at every depth, and the comparison covers those splits instead.
+ void mixed_steps_match_apart(const char * path, uint32_t retention, bool grouped_replay) {
+     auto config = config_for(retention);
+     config.lane_count = mixed_lanes;
+     set_grouped_replay_environment(grouped_replay ? "1" : nullptr);
+     auto together = open(path, &config);
++    auto reordered = open(path, &config);
+     set_grouped_replay_environment(nullptr);
+-    const bool grouped = !recurrent(together.value) || retention == 0 || grouped_replay;
++    // grouping is a property of the graph: a model whose graph does not take grouped ubatches
++    // splits every unequal step, whatever the retention depth
++    const bool groupable = !recurrent(together.value) || together.value->model->graph_takes_grouped_ubatches();
++    const bool grouped = groupable && (!recurrent(together.value) || retention == 0 || grouped_replay);
+     auto apart = open(path, &config);
+     const std::vector<llama_seq_id> seqs = {0, 1, 2};
++    const std::vector<llama_seq_id> reversed = {2, 1, 0};
+     const std::array<uint32_t, mixed_lanes> prefix_take = {5, 6, 7};
+     std::array<llama_pos, mixed_lanes> past{};
+     for (const auto seq : seqs) {
+         decode_rows(together.value, {seq}, past, prefix_take);
+         decode_rows(apart.value, {seq}, past, prefix_take);
++        decode_rows(reordered.value, {seq}, past, prefix_take);
+         past[seq] = static_cast<llama_pos>(prefix_take[seq]);
+     }
+     size_t ubatches = 0;
++    size_t split_ubatches = 0;
+     CHECK(skippy_set_native_span_callback(count_ubatch, &ubatches) == SKIPPY_STATUS_OK);
+     float maximum = 0;
++    float order_noise = 0;
+     for (const auto & step : mixed_steps) {
+         ubatches = 0;
+         const Trace mixed = decode_rows(together.value, seqs, past, step.take);
+-        // equal splits would pass the comparison below without ever grouping
++        // a groupable step must land in one ubatch: equal splits would pass the comparison below
++        // without ever grouping; a step that cannot group must really be split
+         const bool equal_step = std::all_of(step.take.begin(), step.take.end(),
+                 [&](uint32_t take) { return take == step.take.front(); });
+         CHECK(grouped || equal_step ? ubatches == 1 : ubatches > 1);
++        split_ubatches += ubatches;
++        const Trace shuffled = decode_rows(reordered.value, reversed, past, step.take);
++        std::array<Trace, mixed_lanes> apart_rows;
++        for (const auto seq : seqs) {
++            apart_rows[seq] = decode_rows(apart.value, {seq}, past, step.take);
++        }
+         Trace reference;
+         for (const auto seq : seqs) {
+-            const Trace rows = decode_rows(apart.value, {seq}, past, step.take);
+-            reference.insert(reference.end(), rows.begin(), rows.end());
++            reference.insert(reference.end(), apart_rows[seq].begin(), apart_rows[seq].end());
+         }
+         CHECK(reference.size() == mixed.size());
+         maximum = std::transform_reduce(reference.begin(), reference.end(), mixed.begin(), maximum,
+                 [](float a, float b) { return std::max(a, b); }, row_difference);
++        // The reordered execution is judged against the apart rows arranged in its own listing
++        // order — the same reference the grouped execution is judged by, never the other
++        // candidate: a candidate-vs-candidate difference would let one execution's wrong rows
++        // enlarge the very budget both are judged under.
++        Trace reference_shuffled;
++        reference_shuffled.reserve(reference.size());
++        for (const auto seq : reversed) {
++            reference_shuffled.insert(reference_shuffled.end(), apart_rows[seq].begin(),
++                    apart_rows[seq].end());
++        }
++        CHECK(reference_shuffled.size() == shuffled.size());
++        order_noise = std::transform_reduce(reference_shuffled.begin(), reference_shuffled.end(),
++                shuffled.begin(), order_noise,
++                [](float a, float b) { return std::max(a, b); }, row_difference);
+         for (const auto seq : seqs) {
+             past[seq] += static_cast<llama_pos>(step.take[seq]);
+             if (step.reject[seq] == 0) { continue; }
+             const llama_pos kept = past[seq] - static_cast<llama_pos>(step.reject[seq]);
+             const bool rejected = llama_memory_seq_rm(llama_get_memory(together.value->ctx), seq, kept, -1);
+             CHECK(rejected == llama_memory_seq_rm(llama_get_memory(apart.value->ctx), seq, kept, -1));
++            llama_memory_seq_rm(llama_get_memory(reordered.value->ctx), seq, kept, -1);
+             CHECK(rejected == (retention > 0 || !recurrent(together.value)));
+             if (rejected) { past[seq] = kept; }
+         }
+     }
+     CHECK(skippy_set_native_span_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
+-    std::fprintf(stderr, "MIXED_STEPS retention=%u grouped=%d steps=%zu max_rel=%.9g limit=%.9g\n",
+-            retention, grouped ? 1 : 0, mixed_steps.size(), maximum, batch_shape_limit);
+-    CHECK(maximum <= batch_shape_limit);
++    // Both executions are judged against the apart rows under one absolute, independently
++    // qualified budget. Neither candidate's own error can enlarge the tolerance it is judged
++    // under, so a wrong grouped row and a wrong reordered row are both rejected outright, even
++    // when the two executions drift the same way.
++    std::fprintf(stderr, "MIXED_STEPS retention=%u grouped=%d steps=%zu ubatches=%zu max_rel=%.9g "
++            "order=%.9g limit=%.9g\n",
++            retention, grouped ? 1 : 0, mixed_steps.size(), split_ubatches, maximum, order_noise,
++            batch_shape_limit);
++    CHECK(within_batch_shape_budget(maximum, order_noise));
+ }
+ 
+ void defaults(const char * path) {
+@@ -455,6 +551,7 @@ int main(int argc, char ** argv) {
+         test_backend = ggml_backend_dev_name(device);
+     }
+     std::fprintf(stderr, "TEST_BACKEND name=%s gpu=%d\n", test_backend, test_gpu);
++    batch_shape_budget_regression();
+     const char * override_depth = std::getenv("SKIPPY_RS_SEQ");
+     CHECK(override_depth == nullptr || override_depth[0] == '\0');
+     defaults(argv[1]);
+diff --git a/tests/test-graph-contract-fixture.h b/tests/test-graph-contract-fixture.h
+index 252811ec1..a1203f841 100644
+--- a/tests/test-graph-contract-fixture.h
++++ b/tests/test-graph-contract-fixture.h
+@@ -117,7 +117,16 @@ static int save_graph_contract_fixture(llm_arch arch, const std::string & out, u
+     }
+     const uint32_t runtime_width = arch == LLM_ARCH_DEEPSEEK4
+             ? model->hparams.n_embd : model->hparams.n_embd_out();
+-    if (model->hparams.n_layer() != layers || (model->hparams.router_layer >= 0 ? 0 : model->hparams.n_layer_nextn) != mtp_layers ||
++    // a looped trunk visits its core several times, and the loader adds one cache slot per extra visit
++    uint32_t slots = layers;
++    const int32_t loop_start = gguf_find_key(metadata.get(), llama_arch_kv_name(arch, LLM_KV_LOOP_START).c_str());
++    const int32_t loop_end   = gguf_find_key(metadata.get(), llama_arch_kv_name(arch, LLM_KV_LOOP_END).c_str());
++    const int32_t loop_count = gguf_find_key(metadata.get(), llama_arch_kv_name(arch, LLM_KV_LOOP_COUNT).c_str());
++    if (loop_start >= 0 && loop_end >= 0 && loop_count >= 0) {
++        slots += (gguf_get_val_u32(metadata.get(), loop_count) - 1) *
++                (gguf_get_val_u32(metadata.get(), loop_end) - gguf_get_val_u32(metadata.get(), loop_start));
++    }
++    if (model->hparams.n_layer() != slots || (model->hparams.router_layer >= 0 ? 0 : model->hparams.n_layer_nextn) != mtp_layers ||
+             runtime_width != width) {
+         throw std::runtime_error("synthetic runtime dimensions differ from canary registry");
+     }
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index a66d76a91..b428f464d 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -301,6 +301,10 @@ static gguf_context_ptr get_gguf_ctx(
+     uint32_t n_head  = 2;
+     uint32_t n_ff    = 384;
+     uint32_t n_layer = 2;
++    // Inkling 2 Mini's production geometry. A contract fixture keeps the trunk
++    // depth and width it is given and takes the model's heads, experts, loop core
++    // and attention shapes; without a contract the small toy shape stays.
++    const bool inkling2_contract = contract_layers != 0 && (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP);
+     if (arch == LLM_ARCH_LLAMA4) {
+         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
+     } else if (arch == LLM_ARCH_MAION_CODER) {
+@@ -380,6 +384,10 @@ static gguf_context_ptr get_gguf_ctx(
+         n_head  = 4;
+         n_ff    = 24;
+         n_layer = 3;
++        if (inkling2_contract) {
++            n_head = 24; // 128-wide heads
++            n_ff   = 1152;
++        }
+     }
+ 
+     if (arch == LLM_ARCH_GLM_DSA) {
+@@ -407,6 +415,9 @@ static gguf_context_ptr get_gguf_ctx(
+         n_head = n_embd / 128;
+         n_head_kv = 2;
+     }
++    if (inkling2_contract) {
++        n_head_kv = 8;
++    }
+     if (arch == LLM_ARCH_BEAM) {
+         n_head    = 4;
+         n_head_kv = 2;
+@@ -882,19 +893,42 @@ static gguf_context_ptr get_gguf_ctx(
+ 
+     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+         const bool loop = arch == LLM_ARCH_INKLING2_LOOP;
+-        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,   uint32_t(4));
+-        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,   uint32_t(16));
+-        ms.add_kv(LLM_KV_ATTENTION_QK_CLIP,           0.25f);
+-        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,     0.1f);
+-        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,   uint32_t(4));
++        // the inkling2_loop core boundaries must be multiples of the block size
++        const uint32_t block = inkling2_contract ? 6 : loop ? 1 : 12;
++        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,   uint32_t(inkling2_contract ? 16 : 4));
++        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,   uint32_t(inkling2_contract ? 1024 : 16));
++        ms.add_kv(LLM_KV_ATTENTION_QK_CLIP,           inkling2_contract ? 22.627416610717773f : 0.25f);
++        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,     inkling2_contract ? 8.0f : 0.1f);
++        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,   uint32_t(inkling2_contract ? 8192 : 4));
+         ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,   0.1f);
+-        ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(2));
++        if (inkling2_contract) {
++            // the attention projections are not square: 24 heads and 8 KV heads of 128
++            const uint32_t head = 128;
++            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       head);
++            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     head);
++            ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,   uint32_t(1024));
++            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,   head);
++            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, head);
++        }
+         if (loop) {
+-            // prelude 0, core 1, coda 2; the loader adds slot 3 for the second pass over the core
+-            ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
+-            ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+-            ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+-            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
++            if (inkling2_contract) {
++                // Inkling 2 Mini: three passes over the middle half of the trunk
++                const uint32_t core  = (contract_layers / 2) / block * block;
++                const uint32_t start = core == 0 ? 0 : (contract_layers - core) / 2 / block * block;
++                if (core == 0 || start == 0) {
++                    throw std::runtime_error("inkling2_loop graph contract needs at least four attention blocks of layers");
++                }
++                ms.add_kv(LLM_KV_LOOP_START,     start);
++                ms.add_kv(LLM_KV_LOOP_END,       start + core);
++                ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(3));
++                ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(64));
++            } else {
++                // prelude 0, core 1, coda 2; the loader adds slot 3 for the second pass over the core
++                ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
++                ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
++                ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
++                ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
++            }
+             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+         }
+         ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
+@@ -908,7 +942,8 @@ static gguf_context_ptr get_gguf_ctx(
+         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,           uint32_t(2));
+         std::vector<bool> pattern(n_layer);
+         for (uint32_t i = 0; i < n_layer; ++i) {
+-            pattern[i] = i % 2 == 0;
++            // the contract shape: the last layer of every attention block attends in full
++            pattern[i] = inkling2_contract ? (i + 1) % block != 0 : i % 2 == 0;
+         }
+         std::vector<uint8_t> values(pattern.begin(), pattern.end());
+         gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, values.data(), values.size());
+@@ -966,6 +1001,12 @@ static gguf_context_ptr get_gguf_ctx(
+         }
+     }
+ 
++    if (inkling2_contract) {
++        // the production expert count; the generic MoE shape above is the small toy one
++        ms.add_kv(LLM_KV_EXPERT_COUNT,      uint32_t(128));
++        ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(8));
++    }
++
+     if (arch == LLM_ARCH_BEAM) {
+         ms.add_kv(LLM_KV_EXPERT_COUNT,            uint32_t(8));
+         ms.add_kv(LLM_KV_EXPERT_GROUP_COUNT,      uint32_t(4));
+@@ -1025,7 +1066,7 @@ static gguf_context_ptr get_gguf_ctx(
+     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(3));
+     ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
+     // the inkling2_loop core boundaries must be multiples of the block size
+-    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP ? 1 : 12));
++    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(inkling2_contract ? 6 : arch == LLM_ARCH_INKLING2_LOOP ? 1 : 12));
+     ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
+     ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
+     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
+-- 
+2.56.1
+

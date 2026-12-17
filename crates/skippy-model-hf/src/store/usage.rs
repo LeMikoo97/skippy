@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use skippy_model_artifact::onnx::OnnxBundle;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -105,7 +106,12 @@ pub fn load_model_usage_record_for_path_in(
     let usage_dir = model_usage_cache_dir_in(cache_root);
     let root = huggingface_hub_cache_dir();
     let lookup_key = usage_lookup_key(path, &root)?;
-    resolve_record_location(&usage_dir, &lookup_key, &[normalize_path(path)]).record
+    let candidates = if path.extension().is_some_and(|ext| ext == "onnx") {
+        Vec::new()
+    } else {
+        vec![normalize_path(path)]
+    };
+    resolve_record_location(&usage_dir, &lookup_key, &candidates).record
 }
 
 pub fn track_model_usage(
@@ -253,9 +259,22 @@ fn record_model_usage_in_dir(
         return Ok(());
     };
     let now = Utc::now().to_rfc3339();
-    let primary_path = normalize_path(path);
-    let normalized_managed_paths = unique_paths(managed_paths.to_vec());
-    let candidate_paths = usage_record_candidate_paths(&primary_path, &normalized_managed_paths);
+    let onnx = path.extension().is_some_and(|ext| ext == "onnx");
+    let (primary_path, normalized_managed_paths, candidate_paths) = if onnx {
+        (
+            snapshot_pointer(path),
+            managed_paths
+                .iter()
+                .map(|path| snapshot_pointer(path))
+                .collect(),
+            Vec::new(),
+        )
+    } else {
+        let primary = normalize_path(path);
+        let managed = unique_paths(managed_paths.to_vec());
+        let candidates = usage_record_candidate_paths(&primary, &managed);
+        (primary, managed, candidates)
+    };
     let location = resolve_record_location(usage_dir, &lookup_key, &candidate_paths);
     let record_path = location.record_path;
     let existing = location.record;
@@ -282,9 +301,20 @@ fn record_model_usage_in_dir(
             merged_paths.extend(normalized_managed_paths.iter().cloned());
         }
     }
-    merged_paths = unique_paths(merged_paths);
-    let hf_identity = infer_record_hf_identity(&primary_path, &merged_paths, track_root)
-        .or_else(|| existing.as_ref().and_then(record_hf_identity));
+    let hf_identity = if onnx {
+        merged_paths.sort();
+        merged_paths.dedup();
+        hf_identity_for_snapshot_pointer(&primary_path, track_root).map(|identity| {
+            HuggingFaceRecordIdentity {
+                repo_id: identity.repo_id,
+                revision: identity.revision,
+            }
+        })
+    } else {
+        merged_paths = unique_paths(merged_paths);
+        infer_record_hf_identity(&primary_path, &merged_paths, track_root)
+    }
+    .or_else(|| existing.as_ref().and_then(record_hf_identity));
 
     let record = ModelUsageRecord {
         lookup_key: location.lookup_key,
@@ -388,12 +418,20 @@ fn plan_cleanup_entries(
             continue;
         }
 
-        let removable_paths: Vec<PathBuf> = unique_paths(record.managed_paths.clone())
-            .into_iter()
-            .filter(|path| is_trackable_path(path, track_root))
-            .filter(|path| path_matches_record_identity(&record, path, track_root))
-            .filter(|path| path.exists())
-            .collect();
+        let removable_paths = if record
+            .primary_path
+            .extension()
+            .is_some_and(|ext| ext == "onnx")
+        {
+            onnx_cleanup_pointers(&record, track_root)
+        } else {
+            unique_paths(record.managed_paths.clone())
+                .into_iter()
+                .filter(|path| is_trackable_path(path, track_root))
+                .filter(|path| path_matches_record_identity(&record, path, track_root))
+                .filter(|path| path.exists())
+                .collect()
+        };
         let total_bytes = removable_paths
             .iter()
             .filter_map(|path| std::fs::metadata(path).ok().map(|meta| meta.len()))
@@ -424,9 +462,23 @@ fn execute_model_cleanup_entries(
     cache_root: &Path,
 ) -> Result<ModelCleanupResult> {
     let mut result = ModelCleanupResult::default();
+    let hub_root = huggingface_hub_cache_dir();
     for entry in entries {
-        for path in &entry.removable_paths {
-            if let Ok(meta) = std::fs::metadata(path) {
+        let removable_paths = if entry
+            .record
+            .primary_path
+            .extension()
+            .is_some_and(|ext| ext == "onnx")
+        {
+            let paths = onnx_cleanup_pointers(&entry.record, &hub_root);
+            super::delete::collect_onnx_delete_paths(&paths, &hub_root, cache_root)?
+        } else {
+            entry.removable_paths
+        };
+        for path in &removable_paths {
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && meta.is_file()
+            {
                 result.reclaimed_bytes += meta.len();
             }
             if path.exists() {
@@ -455,6 +507,11 @@ fn execute_model_cleanup_entries(
 fn usage_lookup_key(path: &Path, track_root: &Path) -> Option<String> {
     if !is_trackable_path(path, track_root) {
         return None;
+    }
+    if path.extension().is_some_and(|ext| ext == "onnx")
+        && let Some(identity) = hf_identity_for_snapshot_pointer(path, track_root)
+    {
+        return Some(format!("hf:{}", identity.canonical_ref));
     }
     if let Some(identity) = hf_identity_for_path_in_root(path, track_root) {
         return Some(format!("hf:{}", identity.canonical_ref));
@@ -575,7 +632,31 @@ fn path_matches_record_identity(record: &ModelUsageRecord, path: &Path, track_ro
 }
 
 fn hf_identity_for_path_in_root(path: &Path, track_root: &Path) -> Option<PathHuggingFaceIdentity> {
-    let path = normalize_path(path);
+    hf_identity_for_snapshot_pointer(&normalize_path(path), track_root)
+}
+
+pub(super) fn snapshot_pointer(path: &Path) -> PathBuf {
+    path.parent()
+        .and_then(|parent| Some(normalize_path(parent).join(path.file_name()?)))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn onnx_cleanup_pointers(record: &ModelUsageRecord, track_root: &Path) -> Vec<PathBuf> {
+    let Some((directory, bundle)) = OnnxBundle::from_local(&record.primary_path) else {
+        return Vec::new();
+    };
+    bundle
+        .exclusively_owned_files(&directory)
+        .into_iter()
+        .filter(|path| record.managed_paths.contains(path) && is_trackable_path(path, track_root))
+        .collect()
+}
+
+fn hf_identity_for_snapshot_pointer(
+    path: &Path,
+    track_root: &Path,
+) -> Option<PathHuggingFaceIdentity> {
+    let path = snapshot_pointer(path);
     let root = normalize_path(track_root);
     let relative = path.strip_prefix(&root).ok()?;
     let mut components = relative.components();
@@ -727,6 +808,42 @@ mod tests {
             serde_json::to_vec_pretty(record).expect("record JSON should serialize"),
         )
         .expect("record should be written");
+    }
+
+    #[test]
+    fn onnx_usage_keeps_variant_records_and_shared_files_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = dir.path().join("hub");
+        let usage = dir.path().join("usage");
+        let model = hub.join("models--org--clip/snapshots/revision");
+        std::fs::create_dir_all(model.join("onnx")).unwrap();
+        for file in [
+            "tokenizer.json",
+            "config.json",
+            "preprocessor_config.json",
+            "tokenizer_config.json",
+            "onnx/vision_model.onnx",
+            "onnx/text_model.onnx",
+            "onnx/vision_model_int8.onnx",
+            "onnx/text_model_int8.onnx",
+        ] {
+            std::fs::write(model.join(file), b"asset").unwrap();
+        }
+        for selector in ["onnx", "onnx-int8"] {
+            let bundle = OnnxBundle::in_directory(&model, Some(selector)).unwrap();
+            let primary = model.join(bundle.primary());
+            let paths = bundle.local_files(&model).collect::<Vec<_>>();
+            record_model_usage_in_dir(&usage, &hub, &primary, &paths, None, None, None, true)
+                .unwrap();
+        }
+        let records = load_model_usage_records_from_dir(&usage);
+        assert_eq!(records.len(), 2);
+        for record in records {
+            let removable = onnx_cleanup_pointers(&record, &hub);
+            assert_eq!(removable.len(), 2);
+            assert!(removable.contains(&record.primary_path));
+            assert!(!removable.contains(&model.join("tokenizer.json")));
+        }
     }
 
     #[test]

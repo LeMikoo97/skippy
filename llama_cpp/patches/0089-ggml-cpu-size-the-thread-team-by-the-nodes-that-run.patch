@@ -1,0 +1,69 @@
+From 6df3cec85ed08fe40c6c404716549cb75a691a66 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Thu, 3 Dec 2026 14:08:15 +1100
+Subject: [PATCH] ggml-cpu: size the thread team by the nodes that run
+
+A CPU graph is planned for as many threads as its widest node asks for,
+and two things made a small graph ask for all of them.
+
+The plan counted every node, including the ones in an unselected
+ggml_build_forward_select branch, which the compute loop skips. A graph
+whose unselected branch holds a copy or a row scatter was planned for
+every thread although neither ran.
+
+A multiply or a divide asked for every thread whatever its size, where
+a lookup asks for one below 262144 elements (#32514).
+
+Plan only for the nodes that will be computed, and give a multiply or a
+divide the lookup's rule. Neither op keeps per-thread scratch, so the
+work size does not depend on their task count.
+
+gemma3n shows it: with every layer offloaded its CPU graph is two
+embedding lookups, the multiply that scales the token embedding, and
+the unselected mixed-input branch. Each decode step woke a full thread
+team for it while the GPU waited.
+---
+ ggml/src/ggml-cpu/ggml-cpu.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 8560eb00d..c9a90ae73 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2515,8 +2515,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+             break;
+         case GGML_OP_SILU_BACK:
+         case GGML_OP_SIGMOID_BACK:
+-        case GGML_OP_MUL:
+-        case GGML_OP_DIV:
+         case GGML_OP_NORM:
+         case GGML_OP_RMS_NORM:
+         case GGML_OP_RMS_NORM_BACK:
+@@ -2530,9 +2528,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+             {
+                 n_tasks = n_threads;
+             } break;
++        case GGML_OP_MUL:
++        case GGML_OP_DIV:
+         case GGML_OP_GET_ROWS:
+             {
+-                // waking the other threads costs more than a small lookup, e.g. when this is the only CPU node of an offloaded model
++                // waking the other threads costs more than a small lookup, multiply or divide, e.g. when these are the only CPU nodes of an offloaded model
+                 n_tasks = ggml_nelements(node) >= 262144 ? n_threads : 1;
+             } break;
+         case GGML_OP_SCALE:
+@@ -3004,6 +3004,11 @@ struct ggml_cplan ggml_graph_plan(
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         struct ggml_tensor * node = cgraph->nodes[i];
+ 
++        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++            // the compute loop skips this node: it sizes neither the thread count nor the work buffer
++            continue;
++        }
++
+         const int n_tasks = ggml_get_n_tasks(node, n_threads);
+ 
+         max_tasks = MAX(max_tasks, n_tasks);
+-- 
+2.54.0 (Apple Git-157)
+

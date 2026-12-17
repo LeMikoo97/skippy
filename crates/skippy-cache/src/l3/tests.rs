@@ -948,7 +948,7 @@ fn future_version_raw_manifest_is_refused_before_assembly() {
     );
 }
 
-/// Rewrites the on-disk manifest as a v3 (#1750) build wrote it: payload-level
+/// Rewrites the on-disk manifest as a v3 build wrote it: payload-level
 /// codec identity only, no per-segment identity.
 fn rewrite_on_disk_as_v3(store: &HandoffSegmentStore, digest: &str) {
     let path = store.manifest_path(digest);
@@ -1260,4 +1260,101 @@ fn gc_ignores_atomic_publish_temporary_files() {
         temporary.is_file(),
         "GC removed an in-flight temporary file"
     );
+}
+
+#[derive(Debug)]
+struct LargestPayloadFirstRanker;
+
+impl L3EvictionRanker for LargestPayloadFirstRanker {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]) {
+        candidates.sort_by(|left, right| {
+            right
+                .payload_bytes
+                .cmp(&left.payload_bytes)
+                .then_with(|| left.recency_rank.cmp(&right.recency_rank))
+        });
+    }
+}
+
+#[test]
+fn custom_eviction_ranker_overrides_lru_while_skipping_pinned_manifests() {
+    let root = temp_root("custom-eviction-ranker");
+    let store = store(&root, 0).with_eviction_ranker(Arc::new(LargestPayloadFirstRanker));
+
+    // Oldest is smallest; middle is largest (pinned); newest unpinned is larger than oldest.
+    let oldest_small = commit_payload(&store, &vec![1u8; 4_096], 4096);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let pinned_largest = commit_payload(&store, &vec![2u8; 16_384], 4096);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let newer_medium = commit_payload(&store, &vec![3u8; 8_192], 4096);
+
+    let _pin = store.pin(&pinned_largest.payload_digest);
+    let usage_before = store.managed_usage_bytes().expect("usage before");
+    let freed = store
+        .enforce_budget_to(usage_before.saturating_sub(4_096))
+        .expect("enforce budget");
+    assert!(freed > 0);
+
+    let remaining = store.list_manifests().expect("list manifests");
+    assert!(
+        remaining.contains(&pinned_largest.payload_digest),
+        "pinned manifest must survive regardless of ranker: {remaining:?}"
+    );
+    assert!(
+        remaining.contains(&oldest_small.payload_digest),
+        "oldest small entry should survive when ranker targets larger unpinned entry: {remaining:?}"
+    );
+    assert!(
+        !remaining.contains(&newer_medium.payload_digest),
+        "ranker should evict newer medium entry before oldest small entry: {remaining:?}"
+    );
+}
+
+#[derive(Debug)]
+struct CorruptingRanker {
+    pinned_digest: String,
+}
+
+impl L3EvictionRanker for CorruptingRanker {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]) {
+        for (idx, candidate) in candidates.iter_mut().enumerate() {
+            candidate.payload_digest = if idx == 0 {
+                self.pinned_digest.clone()
+            } else {
+                "nonexistent-digest".to_string()
+            };
+        }
+    }
+}
+
+#[test]
+fn faulty_eviction_ranker_falls_back_to_lru_and_preserves_pinned_manifests() {
+    let root = temp_root("faulty-eviction-ranker");
+    let base_store = store(&root, 0);
+    let oldest = commit_payload(&base_store, &vec![11u8; 8_192], 4096);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let pinned = commit_payload(&base_store, &vec![22u8; 8_192], 4096);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let newest = commit_payload(&base_store, &vec![33u8; 8_192], 4096);
+
+    let store = base_store.with_eviction_ranker(Arc::new(CorruptingRanker {
+        pinned_digest: pinned.payload_digest.clone(),
+    }));
+    let _pin = store.pin(&pinned.payload_digest);
+    let usage_before = store.managed_usage_bytes().expect("usage before");
+    let target = usage_before.saturating_sub(4_096);
+    let freed = store.enforce_budget_to(target).expect("enforce budget");
+    assert!(freed > 0);
+    assert!(
+        store.managed_usage_bytes().expect("usage after") <= target,
+        "LRU fallback must bring usage within target when custom ranker corrupts digests"
+    );
+
+    let remaining = store.list_manifests().expect("list manifests");
+    assert!(remaining.contains(&pinned.payload_digest));
+    assert!(
+        !remaining.contains(&oldest.payload_digest),
+        "LRU fallback should evict oldest unpinned manifest first: {remaining:?}"
+    );
+    assert!(remaining.contains(&newest.payload_digest));
 }

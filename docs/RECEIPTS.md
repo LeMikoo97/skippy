@@ -117,24 +117,32 @@ The full list, with the threat model, is in
   the models that it serves alone and for the splits that it coordinates,
   when `[receipts] enabled` is on.
 - The weights are F32, Q8_0, Q4_0, Q5_0, IQ4_NL, IQ4_XS or a K-quant
-  from Q2_K to Q6_K on the CPU or CUDA, or F16 or BF16 on the CPU. Dense
+  from Q2_K to Q6_K on the CPU, CUDA or Metal, the same except Q2_K on
+  ROCm, F16 or BF16 on the CPU or Metal, and Q4_1 or Q5_1 on Metal. Dense
   and MoE models are supported. A stage whose weights have another type
-  for its backend, for example F16 or BF16 on CUDA, or Q4_1 anywhere,
-  issues no receipts. It serves normally, and `skippy serve` prints the
-  same warning as for a backend without profiles, with the type and the
-  tensor. The stage reads the types from the tensor directory of its
-  GGUF files when it starts. It checks the matrices of its own layers
-  and, on the last stage, the output head. CUDA sums F16 products in
-  half precision, which no profile models: an honest CUDA node with F16
-  weights failed every audit. BF16 was never measured on CUDA.
-- The backend is the CPU or CUDA. A stage on another backend (Vulkan,
-  Metal or ROCm) issues no receipts: its recorder does not start, the
+  for its backend, for example F16 or BF16 on CUDA or ROCm, Q2_K on ROCm,
+  or Q4_1 on the CPU, CUDA or ROCm, issues no receipts. Output heads of
+  type Q4_K or Q5_K on CUDA or ROCm, or Q4_0 or Q4_1 on Metal, also issue
+  no receipts because their small-batch kernels transform weights in ways
+  the linear head check does not model. The stage serves normally, and
+  `skippy serve` prints the same warning as for a backend without
+  profiles, with the type and the tensor. The stage reads the types from
+  the tensor directory of its GGUF files when it starts. It checks the
+  matrices of its own layers and, on the last stage, the output head. CUDA
+  and ROCm sum F16 products in half precision, which no profile models: an
+  honest CUDA node with F16 weights failed every audit. BF16 was not
+  qualified on CUDA or ROCm.
+- The backend is the CPU, CUDA, ROCm or Metal. A stage on another backend
+  (such as Vulkan) issues no receipts: its recorder does not start, the
   stage serves normally, and `skippy serve` prints one warning,
   `Receipts stay off for this model stage`, with the reason. The auditor
   has no rounding profiles for those backends, so a receipt that names
-  one gets no audit. The CPU runtime for macOS uses the Accelerate
-  BLAS, which is such a backend, so no stage on macOS issues receipts.
-  A Mesh node does not advertise receipts for a runtime on such a
+  one gets no audit. On ROCm, `GGML_CUDA_CUBLAS_COMPUTE_TYPE` must stay
+  unset (or `auto`/`f32`) so it does not override the recorder's f32
+  hipBLAS accumulation. A CPU stage on macOS uses the Accelerate BLAS,
+  which has no profile, so macOS stages issue receipts only when fully
+  offloaded to Metal (`--n-gpu-layers -1` or at least `n + 1 - s`).
+  A Mesh node does not advertise receipts for a runtime on an unaudited
   backend. Vulkan lost its profiles on 2026-11-10: an
   honest Vulkan node with Q4_K_M weights on an integrated GPU passed 2 of
   16 audits.
@@ -1184,7 +1192,7 @@ places:
 | `op ... is not in the receipt op table` | The graph uses a ggml op that the classifier does not know | Serve this model without receipts. Report the op |
 | `the V cache is stored transposed; receipts need flash attention` | Flash attention is off | Turn flash attention on |
 | `no audit covers a quantized KV cache` | A KV cache type of the stage is q8_0 or q4_0. Such a stage also logs `receipts stay off for this stage` when it starts, and then no response carries a receipt | Set both KV cache types of the stage to f16 |
-| `an audit covers CPU and CUDA alone` | The stage runs on Vulkan, Metal, ROCm or another backend without rounding profiles, or on two backends: `partial offload` or `op offload of large batches`. It logs `receipts stay off for this stage` when it starts, and no response carries a receipt | Serve on the CPU or CUDA. Offload every layer of the stage (`--n-gpu-layers -1`), or none with `--op-offload=false` |
+| `an audit covers CPU, CUDA, ROCm and Metal alone` | The stage runs on Vulkan or another backend without rounding profiles, or on two backends: `partial offload` or `op offload of large batches`. It logs `receipts stay off for this stage` when it starts, and no response carries a receipt | Serve on the CPU, CUDA, ROCm or Metal. Offload every layer of the stage (`--n-gpu-layers -1`), or none with `--op-offload=false` |
 | `which nothing commits` | A layer reads a value from another layer that is not the residual stream | Serve this model without receipts |
 | `more than receipts leave unchecked` | Token-mixing ops read more than 1% of the weight bytes of the layer directly | Serve this model without receipts |
 | `token mixing reaches the layer output without a weight matmul` | The classifier cannot bound a token-mixing region | Serve this model without receipts |
@@ -1282,7 +1290,7 @@ that key. A Mesh node signs with the key of its mesh identity.
 - **Receipt version.** This build writes and checks receipt version 7. An
   auditor gives `NO AUDIT` for another version.
 - **Runtime.** A bound receipt names the runtime: the `skippy-abi` version
-  (0.1.89 in this build), the llama.cpp commit and a hash of the patch
+  (0.1.90 in this build), the llama.cpp commit and a hash of the patch
   queue. The auditor must run the same runtime, because its glue check
   must build the layer as the node does. If the runtimes differ, the
   result is `NO AUDIT`. Upgrade the node and the auditor to the same
@@ -1385,7 +1393,7 @@ tables, and the numbers of earlier builds, are in
 
 - The limits that are still open are in
   [Open limitations](design/RECEIPTS.md#open-limitations).
-  The most important ones for an operator: only CPU and CUDA stages are
+  The most important ones for an operator: only CPU, CUDA, ROCm and Metal stages are
   audited, attention is a loose check, an audit checks two positions of a
   cached prefix, and the tags of a reasoning budget are the statement of
   the node.

@@ -54,6 +54,9 @@ enum DeviceQuery {
 }
 
 fn query_backend_devices(query: DeviceQuery) -> Result<Vec<BackendDevice>> {
+    if !skippy_ffi::native_runtime_loaded() {
+        return Err(anyhow!("Skippy native runtime library has not been loaded"));
+    }
     let mut error = ptr::null_mut();
     let mut count = 0usize;
     // SAFETY: both pointers are valid for the call.
