@@ -448,10 +448,10 @@ pub(crate) fn receive_embedded_stage_reply(
 
 /// Wait for the downstream stage's reply to the message just forwarded.
 ///
-/// With a direct prediction return the wait also ends as soon as
-/// `cancellation` fires: a request whose client is gone, or whose stage the
-/// host has declared lost, should give its lane back without sitting out the
-/// whole stage reply timeout.
+/// The wait ends as soon as `cancellation` fires, with or without a direct
+/// prediction return: a request whose client is gone, or whose stage the host
+/// has declared lost, should give its lane back without sitting out the whole
+/// stage reply timeout.
 pub(crate) fn receive_embedded_stage_reply_one_of(
     downstream: &mut TcpStream,
     prediction_return: Option<&PredictionReturnReceiver>,
@@ -464,7 +464,16 @@ pub(crate) fn receive_embedded_stage_reply_one_of(
         ));
     }
     let Some(prediction_return) = prediction_return else {
-        return receive_downstream_stage_reply_one_of(downstream, expected_replies);
+        return match cancellation {
+            Some(cancellation) => poll_downstream_reply_with_timeouts(
+                downstream,
+                expected_replies,
+                DIRECT_RETURN_FALLBACK_POLL,
+                stage_reply_timeout(),
+                cancellation,
+            ),
+            None => receive_downstream_stage_reply_one_of(downstream, expected_replies),
+        };
     };
     poll_direct_or_downstream_reply(
         downstream,
@@ -555,14 +564,145 @@ fn poll_direct_or_downstream_reply_with_timeouts(
             if remaining.is_zero() {
                 break Err(timeout_error());
             }
-            downstream
-                .set_read_timeout(Some(remaining))
-                .map_err(openai_io_error)?;
-            break receive_downstream_stage_reply_one_of(downstream, expected_replies);
+            break receive_downstream_reply_in_slices(
+                downstream,
+                expected_replies,
+                fallback_poll,
+                started + reply_timeout,
+                cancellation,
+                timeout_error,
+            );
         }
     };
     timeout_restore.restore()?;
     result
+}
+
+/// Read the downstream reply in short slices so a cancelled request stops
+/// waiting within one slice. Each slice is an availability peek under a read
+/// timeout, which returns as soon as the first byte lands, so a reply is not
+/// delayed to the slice boundary. The previous read timeout is restored on
+/// every exit.
+fn poll_downstream_reply_with_timeouts(
+    downstream: &mut TcpStream,
+    expected_replies: &[WireReplyKind],
+    slice: Duration,
+    reply_timeout: Duration,
+    cancellation: &CancellationToken,
+) -> InferenceResult<StageReply> {
+    let mut timeout_restore = DirectReturnFallbackTimeout::install(downstream, slice)?;
+    let started = Instant::now();
+    let timeout_error = || {
+        InferenceError::backend(format!(
+            "timed out waiting for one of {expected_replies:?} from downstream"
+        ))
+    };
+    let result = loop {
+        if cancellation.is_cancelled() {
+            break Err(InferenceError::cancelled(
+                "request cancelled while waiting for a stage reply",
+            ));
+        }
+        let remaining = reply_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break Err(timeout_error());
+        }
+        downstream
+            .set_read_timeout(Some(remaining.min(slice)))
+            .map_err(openai_io_error)?;
+        if downstream_reply_available(downstream)? {
+            // The first byte is here; decode the whole frame under what is
+            // left of the deadline, since a reply may arrive fragmented.
+            let remaining = reply_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break Err(timeout_error());
+            }
+            break receive_downstream_reply_in_slices(
+                downstream,
+                expected_replies,
+                slice,
+                started + reply_timeout,
+                Some(cancellation),
+                timeout_error,
+            );
+        }
+    };
+    timeout_restore.restore()?;
+    result
+}
+
+/// Decodes a reply frame whose first byte has arrived. Each socket read waits
+/// at most one `slice`, so a peer that sends part of a frame and stalls, or
+/// trickles it byte by byte, cannot hold the lane past `deadline` or past a
+/// cancellation; bytes already read stay in the decoder across slices.
+fn receive_downstream_reply_in_slices(
+    downstream: &TcpStream,
+    expected_replies: &[WireReplyKind],
+    slice: Duration,
+    deadline: Instant,
+    cancellation: Option<&CancellationToken>,
+    timeout_error: impl Fn() -> InferenceError,
+) -> InferenceResult<StageReply> {
+    let reader = SlicedReplyReader {
+        downstream,
+        slice,
+        deadline,
+        cancellation,
+    };
+    match recv_reply(reader) {
+        Ok(reply) if expected_replies.contains(&reply.kind) => Ok(reply),
+        Ok(reply) => Err(InferenceError::backend(format!(
+            "expected one of {expected_replies:?} from downstream, got {:?}",
+            reply.kind
+        ))),
+        Err(_) if cancellation.is_some_and(CancellationToken::is_cancelled) => Err(
+            InferenceError::cancelled("request cancelled while waiting for a stage reply"),
+        ),
+        Err(_) if Instant::now() >= deadline => Err(timeout_error()),
+        Err(error) => Err(openai_io_error(error)),
+    }
+}
+
+/// A reader over the downstream socket that gives up at a deadline or on
+/// cancellation, checked between reads of at most one slice each.
+struct SlicedReplyReader<'a> {
+    downstream: &'a TcpStream,
+    slice: Duration,
+    deadline: Instant,
+    cancellation: Option<&'a CancellationToken>,
+}
+
+impl std::io::Read for SlicedReplyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self
+                .cancellation
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "request cancelled while reading a stage reply",
+                ));
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stage reply deadline passed mid-frame",
+                ));
+            }
+            self.downstream
+                .set_read_timeout(Some(remaining.min(self.slice)))?;
+            match std::io::Read::read(&mut &*self.downstream, buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                other => return other,
+            }
+        }
+    }
 }
 
 fn downstream_reply_available(downstream: &TcpStream) -> InferenceResult<bool> {
@@ -704,6 +844,7 @@ mod tests {
                         activation: Vec::new(),
                         readout_tokens: Vec::new(),
                         raw_bytes: Vec::new(),
+                        trace_context: None,
                     },
                     direct_server,
                 )
@@ -1029,5 +1170,215 @@ mod tests {
         assert_eq!(reply.predicted_tokens, vec![17, 23]);
         assert_eq!(downstream.read_timeout().unwrap(), None);
         writer.join().unwrap();
+    }
+
+    /// Without a direct return, a cancelled request still stops waiting for a
+    /// stage that will never reply, and the socket keeps its read timeout.
+    #[test]
+    fn cancelled_request_stops_waiting_without_a_direct_return() {
+        const PREVIOUS_TIMEOUT: Duration = Duration::from_secs(3);
+        let (mut downstream, _peer) = connected_stream_pair();
+        downstream.set_read_timeout(Some(PREVIOUS_TIMEOUT)).unwrap();
+        let cancellation = CancellationToken::new();
+        let canceller = {
+            let cancellation = cancellation.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                cancellation.cancel();
+            })
+        };
+
+        let started = Instant::now();
+        let error = receive_embedded_stage_reply_one_of(
+            &mut downstream,
+            None,
+            &[WireReplyKind::PredictedToken],
+            Some(&cancellation),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+
+        assert_eq!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a cancelled request waited {elapsed:?} for a stage reply"
+        );
+        assert_eq!(downstream.read_timeout().unwrap(), Some(PREVIOUS_TIMEOUT));
+    }
+
+    /// A stage that sends the first bytes of a reply and stalls does not hold
+    /// a cancelled request until the reply deadline.
+    #[test]
+    fn cancelled_request_stops_waiting_on_a_stalled_partial_reply() {
+        use std::io::Write;
+
+        let (mut downstream, mut peer) = connected_stream_pair();
+        peer.write_all(&[0u8]).unwrap();
+        let cancellation = CancellationToken::new();
+        let canceller = {
+            let cancellation = cancellation.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                cancellation.cancel();
+            })
+        };
+
+        let started = Instant::now();
+        let error = poll_downstream_reply_with_timeouts(
+            &mut downstream,
+            &[WireReplyKind::PredictedToken],
+            Duration::from_millis(20),
+            Duration::from_secs(30),
+            &cancellation,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+
+        assert_eq!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "a cancelled request waited {elapsed:?} on a stalled partial reply"
+        );
+        drop(peer);
+    }
+
+    /// A stage that trickles a reply one byte at a time cannot stretch the
+    /// wait past the reply deadline, even though every single read succeeds.
+    #[test]
+    fn trickled_reply_stops_at_the_reply_deadline() {
+        use std::io::Write;
+
+        let (mut downstream, mut peer) = connected_stream_pair();
+        // A whole reply frame, sent one byte every 50 ms: each read gets a
+        // byte, so only the overall deadline can stop the wait.
+        let mut frame = Vec::new();
+        skippy_protocol::binary::send_reply_message(
+            &mut frame,
+            &StageReply {
+                kind: WireReplyKind::PredictedToken,
+                predicted: 0,
+                predicted_tokens: Vec::new(),
+                log_probabilities: Vec::new(),
+                native_mtp_draft: None,
+                window: Default::default(),
+                stats: StageReplyStats::default(),
+            },
+        )
+        .unwrap();
+        assert!(
+            frame.len() > 20,
+            "the frame must outlast the deadline when trickled"
+        );
+        let trickler = std::thread::spawn(move || {
+            for byte in frame {
+                if peer.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let cancellation = CancellationToken::new();
+
+        let started = Instant::now();
+        let error = poll_downstream_reply_with_timeouts(
+            &mut downstream,
+            &[WireReplyKind::PredictedToken],
+            Duration::from_millis(20),
+            Duration::from_millis(400),
+            &cancellation,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        drop(downstream);
+        trickler.join().unwrap();
+
+        assert_ne!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "a trickled reply held the wait for {elapsed:?} past a 400ms deadline"
+        );
+    }
+
+    /// The sliced read still takes a fragmented reply whole.
+    #[test]
+    fn sliced_downstream_read_accepts_fragmented_reply() {
+        use std::io::Write;
+
+        let (mut downstream, mut downstream_peer) = connected_stream_pair();
+        let mut bytes = Vec::new();
+        skippy_protocol::binary::send_reply_message(
+            &mut bytes,
+            &StageReply {
+                kind: WireReplyKind::PredictedTokens,
+                predicted: 0,
+                predicted_tokens: vec![17, 23],
+                log_probabilities: Vec::new(),
+                native_mtp_draft: None,
+                window: Default::default(),
+                stats: StageReplyStats::default(),
+            },
+        )
+        .unwrap();
+        let writer = std::thread::spawn(move || {
+            downstream_peer.write_all(&bytes[..1]).unwrap();
+            downstream_peer.flush().unwrap();
+            std::thread::sleep(DIRECT_RETURN_FALLBACK_POLL * 3);
+            downstream_peer.write_all(&bytes[1..]).unwrap();
+        });
+        let cancellation = CancellationToken::new();
+
+        let reply = receive_embedded_stage_reply_one_of(
+            &mut downstream,
+            None,
+            &[WireReplyKind::PredictedTokens],
+            Some(&cancellation),
+        )
+        .unwrap();
+
+        assert_eq!(reply.predicted_tokens, vec![17, 23]);
+        assert_eq!(downstream.read_timeout().unwrap(), None);
+        writer.join().unwrap();
+    }
+
+    /// The sliced read gives up at the reply deadline, not later.
+    #[test]
+    fn sliced_downstream_read_stays_within_reply_deadline() {
+        const REPLY_TIMEOUT: Duration = Duration::from_millis(50);
+        let (mut downstream, _peer) = connected_stream_pair();
+        let cancellation = CancellationToken::new();
+
+        let started = Instant::now();
+        let error = poll_downstream_reply_with_timeouts(
+            &mut downstream,
+            &[WireReplyKind::PredictedToken],
+            Duration::from_secs(2),
+            REPLY_TIMEOUT,
+            &cancellation,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(error.to_string().contains("timed out waiting for one of"));
+        assert!(elapsed >= REPLY_TIMEOUT);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "reply wait took {elapsed:?} with a {REPLY_TIMEOUT:?} deadline; the slice is not bounded by the remaining budget"
+        );
+        assert_eq!(downstream.read_timeout().unwrap(), None);
     }
 }

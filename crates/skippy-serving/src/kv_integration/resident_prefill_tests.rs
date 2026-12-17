@@ -24,6 +24,7 @@ fn config(capacity: u32) -> StageConfig {
             codec: skippy_protocol::StageKvCacheCodec::Native,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            persistence: None,
         }),
         ..StageConfig::default()
     }

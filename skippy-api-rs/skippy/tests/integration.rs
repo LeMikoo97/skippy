@@ -252,6 +252,29 @@ fn batch_beyond_the_session_sequence_budget_is_rejected() {
 }
 
 #[test]
+fn a_native_failure_in_a_batch_carries_the_backend_text() {
+    let Some(path) = model_path("SKIPPY_TEST_MODEL") else { return };
+    let runtime = Runtime::new().unwrap();
+    let model = runtime.load_model(&path).unwrap();
+    let mut session = model.create_session(SessionConfig::default()).unwrap();
+
+    // No vocabulary holds this id, so the backend refuses the input itself: the
+    // cheapest native failure there is, and its text is the evidence of whose
+    // failure it was. A batch owes the caller the same evidence a single embed
+    // gives.
+    let single = session.embed(&[Token(i32::MAX)]).unwrap_err();
+    let batched = session.embed_batch(&[&[Token(i32::MAX)]]).unwrap_err();
+
+    match (single, batched) {
+        (WorkloadError::DecodeFailed { message: single }, WorkloadError::DecodeFailed { message: batched }) => {
+            assert!(!single.is_empty(), "the backend's reason was empty");
+            assert_eq!(single, batched, "the batch dropped the backend's reason");
+        }
+        (single, batched) => panic!("expected DecodeFailed from both, got {single:?} and {batched:?}"),
+    }
+}
+
+#[test]
 fn released_sessions_do_not_leak_previous_state() {
     let Some(path) = model_path("SKIPPY_TEST_MODEL") else { return };
     let runtime = Runtime::new().unwrap();

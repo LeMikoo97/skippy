@@ -167,8 +167,10 @@ pub(super) fn insert_kv_used_cells(attrs: &mut BTreeMap<String, Value>, used: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "trace")]
     use crate::telemetry::TelemetryLevel;
 
+    #[cfg(feature = "trace")]
     fn stage_config() -> StageConfig {
         serde_json::from_value(json!({
             "run_id": "run",
@@ -185,6 +187,7 @@ mod tests {
         .expect("minimal stage config")
     }
 
+    #[cfg(feature = "trace")]
     fn worker_with(telemetry: Telemetry) -> SchedulerWorker {
         let (_commands, receiver) = std_mpsc::channel();
         SchedulerWorker {
@@ -217,6 +220,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "trace")]
     #[test]
     fn planned_iteration_is_a_span_over_the_whole_step() {
         let (telemetry, rx) = Telemetry::captured(stage_config(), TelemetryLevel::Debug);
@@ -244,6 +248,7 @@ mod tests {
         assert_eq!(event.attributes["skippy.kv.used_cells"], json!(512));
     }
 
+    #[cfg(feature = "trace")]
     #[test]
     fn idle_iterations_are_not_exported() {
         let (telemetry, rx) = Telemetry::captured(stage_config(), TelemetryLevel::Debug);
@@ -263,5 +268,41 @@ mod tests {
         assert!(attrs.is_empty());
         insert_kv_used_cells(&mut attrs, Some(23_499));
         assert_eq!(attrs["skippy.kv.used_cells"], json!(23_499));
+    }
+
+    #[cfg(feature = "trace")]
+    #[test]
+    fn scheduler_iteration_links_preserve_distinct_remote_trace_ids() {
+        let (telemetry, rx) = Telemetry::captured(stage_config(), TelemetryLevel::Debug);
+        let mut worker = worker_with(telemetry);
+        let span = ActiveSpan::start(
+            worker.telemetry.as_ref(),
+            "stage.scheduler_iteration",
+            SpanLevel::Debug,
+        );
+        let first_remote = SpanContext::from_traceparent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            None,
+        )
+        .expect("first traceparent");
+        let second_remote = SpanContext::from_traceparent(
+            "00-7bf92f3577b34da6a3ce929d0e0e4737-10f067aa0ba902b8-01",
+            None,
+        )
+        .expect("second traceparent");
+
+        worker.emit_step_telemetry(
+            &skippy_scheduler::IterationTelemetry::default(),
+            StepTiming {
+                span,
+                execution_elapsed: Duration::from_millis(1),
+                kv_used_cells: None,
+                links: vec![first_remote.clone(), second_remote.clone()],
+            },
+        );
+
+        let event = rx.try_recv().expect("iteration span captured");
+        assert_eq!(event.event, "stage.scheduler_iteration");
+        assert_eq!(event.links, vec![first_remote, second_remote]);
     }
 }

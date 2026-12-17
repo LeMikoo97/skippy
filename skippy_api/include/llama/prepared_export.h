@@ -1,7 +1,9 @@
 #ifndef SKIPPY_API_LLAMA_PREPARED_EXPORT_H
 #define SKIPPY_API_LLAMA_PREPARED_EXPORT_H
 
-/// A stage's export buffer, prepared once and reused across calls.
+/// A stage's export, prepared once and reused across calls: the frame buffer
+/// (`skippy::ExportBuffer`, llama-free) plus the descriptor the native call
+/// fills in for it.
 ///
 /// The frame a stage produces is sized by the stage's own geometry, so the
 /// buffer can be owned by the stage and never reallocated after the first call.
@@ -9,48 +11,53 @@
 /// prefill still maps the parts into its own buffers, but we stop allocating a
 /// fresh frame per boundary and stop rebuilding a descriptor per call.
 
+#include "export_buffer.h"
+
 #include "skippy.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <span>
-#include <vector>
+#include <type_traits>
+#include <utility>
 
 namespace skippy::llama {
 
 class PreparedExport {
 public:
     PreparedExport() = default;
-    PreparedExport(PreparedExport&&) noexcept = default;
-    PreparedExport& operator=(PreparedExport&&) noexcept = default;
+    /// The descriptor moves with the frame; the source is left as constructed,
+    /// so a reused export never reports a frame it handed over.
+    PreparedExport(PreparedExport&& other) noexcept
+        : desc(std::exchange(other.desc, skippy_activation_desc{})),
+          frame_(std::move(other.frame_)) {}
+    PreparedExport& operator=(PreparedExport&& other) noexcept {
+        frame_ = std::move(other.frame_);
+        desc = std::exchange(other.desc, skippy_activation_desc{});
+        return *this;
+    }
     PreparedExport(const PreparedExport&) = delete;
     PreparedExport& operator=(const PreparedExport&) = delete;
 
-    /// Grows the buffer to `needed` and returns all of it. Capacity is never
-    /// released, so a repeated call with the same size performs no allocation.
     [[nodiscard]] std::span<std::byte> reserve(std::size_t needed) {
-        if (buffer_.size() < needed) buffer_.resize(needed);
-        return std::span<std::byte>{buffer_};
+        return frame_.reserve(needed);
     }
-
-    /// The frame as last produced, trimmed to what the native call reported.
-    [[nodiscard]] std::span<const std::byte> written() const noexcept {
-        return std::span<const std::byte>{buffer_.data(), written_};
-    }
-
-    /// Reports the frame size written by the native call, clamped to the
-    /// buffer: a lying descriptor yields a short frame, never a span that
-    /// outruns its storage.
-    void set_written(std::size_t size) noexcept { written_ = std::min(size, buffer_.size()); }
-    [[nodiscard]] std::size_t capacity() const noexcept { return buffer_.size(); }
+    /// View into `frame_`, as last written by the native call.
+    [[nodiscard]] std::span<const std::byte> written() const noexcept { return frame_.written(); }
+    void set_written(std::size_t size) noexcept { frame_.set_written(size); }
+    [[nodiscard]] std::size_t capacity() const noexcept { return frame_.capacity(); }
 
     /// Descriptor shaped for this stage's export; written by the native call.
     skippy_activation_desc desc{};
 
 private:
-    std::vector<std::byte> buffer_;
-    std::size_t written_ = 0;
+    ExportBuffer frame_;
 };
+
+// Pins (TYPE-RULES.md 3.4): an owner whose move stays nothrow.
+static_assert(!std::is_copy_constructible_v<PreparedExport>);
+static_assert(std::is_nothrow_move_constructible_v<PreparedExport>);
+static_assert(std::is_nothrow_move_assignable_v<PreparedExport>);
+static_assert(std::is_nothrow_destructible_v<PreparedExport>);
 
 } // namespace skippy::llama
 

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use skippy_scheduler::step_plan::{
-    FixedStepCost, PartitionParams, SetupAwarePartition, StallCap, StepCostTerms, StepPolicy,
-    Ubatch,
+    CacheIoCostTerms, FixedStepCost, PartitionParams, SetupAwarePartition, StallCap, StepCostTerms,
+    StepPolicy, Ubatch,
 };
 use std::num::NonZeroUsize;
 use steps::{StepRequest, StepSimConfig, StepSimReport, simulate_steps};
@@ -276,6 +276,7 @@ fn auto_stall_cap_is_pareto_superior_on_qwen38_and_zero_loss_on_m3_ultra_and_poo
         mix_gains: None,
         one_row: 1.65,
         ubatch: Ubatch::new(NonZeroUsize::new(2_048).unwrap()),
+        cache_io: CacheIoCostTerms::DEFAULT,
     };
     let m3_ultra = FixedStepCost {
         terms: StepCostTerms {
@@ -293,6 +294,7 @@ fn auto_stall_cap_is_pareto_superior_on_qwen38_and_zero_loss_on_m3_ultra_and_poo
         mix_gains: None,
         one_row: -0.60,
         ubatch: Ubatch::DEFAULT,
+        cache_io: CacheIoCostTerms::DEFAULT,
     };
     let pool16k_families = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4];
     let c4_short = round_robin(4, (0..16).map(|i| short(format!("s{i:02}"), 128)).collect());
@@ -338,6 +340,7 @@ fn auto_stall_cap_is_pareto_superior_on_qwen38_and_zero_loss_on_m3_ultra_and_poo
         mix_gains: None,
         one_row: 0.65,
         ubatch: Ubatch::new(NonZeroUsize::new(2_048).unwrap()),
+        cache_io: CacheIoCostTerms::DEFAULT,
     };
     for (name, lanes) in [
         ("c4-short", c4_short.clone()),

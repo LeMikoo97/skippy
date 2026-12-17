@@ -485,12 +485,15 @@ The stage listener is enabled with `--receipts-listen`.
 
 ```console
 curl -fsS http://127.0.0.1:9501/receipts/RECEIPT_ID
-curl -fsS http://127.0.0.1:9337/v1/receipts/open \
+curl -fsS http://127.0.0.1:9501/receipts/open \
   -H 'Content-Type: application/json' -d @challenge.json
 ```
 
 Use `skippy audit-receipt` to create challenges and verify receipt openings.
-A busy receipts listener can respond with `503` and `Retry-After`.
+A busy receipts listener can respond with `503` and `Retry-After`. For request
+headers, the version 7 receipt schema, status codes, and backend requirements,
+see [Inference receipts](/inference-receipts/) and
+[Receipt format and HTTP API](/inference-receipts/protocol/).
 
 ## Errors
 

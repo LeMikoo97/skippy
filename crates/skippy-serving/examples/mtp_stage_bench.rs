@@ -120,6 +120,7 @@ fn message(
         positions: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     })
 }
 

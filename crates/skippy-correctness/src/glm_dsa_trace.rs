@@ -781,6 +781,7 @@ fn run_prompt(args: &GlmDsaStage0TraceArgs, prompt_log_path: &Path) -> Result<Tr
         positions: Vec::new(),
         activation: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     };
     let started = Instant::now();
     write_stage_message(&mut stream, &message).context("send stage0 trace prefill")?;

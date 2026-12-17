@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import tarfile
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from .ci_artifacts import read_json, write_json
@@ -236,7 +237,9 @@ def performance(profile, coordinate, context, output, fixture):
     else:
         args += ["--num-profile-runs", "2", "--no-profile-run-disable-warmup-after-first"]
     try:
-        command(args, timeout=15000)
+        # Keep AIPerf's ZeroMQ socket paths short even under a nested JY job home.
+        with TemporaryDirectory(prefix="aiperf-", dir="/tmp") as short_tmp:
+            command(args, timeout=15000, overrides={"TMPDIR": short_tmp})
     finally:
         try:
             verify_corpus(corpus, output, "after")

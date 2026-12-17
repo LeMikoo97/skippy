@@ -623,6 +623,13 @@ template <bool UseFfi> void BatchBuild(benchmark::State& state) {
 
     for (auto _ : state) {
         if constexpr (UseFfi) {
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
             llama_batch batch = llama_batch_init(count, 0, 1);
             for (std::int32_t i = 0; i < count; ++i) {
                 batch.token[i] = static_cast<llama_token>(tokens[static_cast<std::size_t>(i)]);
@@ -633,6 +640,11 @@ template <bool UseFfi> void BatchBuild(benchmark::State& state) {
             }
             benchmark::DoNotOptimize(batch.n_tokens);
             llama_batch_free(batch);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#elifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
         } else {
             skippy::detail::fill_embedding_batch(**reusable, view, skippy::SequenceId{0});
             benchmark::DoNotOptimize((*reusable)->n_tokens);
@@ -1003,15 +1015,15 @@ public:
             error = "plan: " + lease.error().message;
             return false;
         }
-        if (lease->configs.size() != ranges_.size()) {
-            error = "planner returned " + std::to_string(lease->configs.size()) + " configs for " +
-                    std::to_string(ranges_.size()) + " ranges";
+        if (lease->configs().size() != ranges_.size()) {
+            error = "planner returned " + std::to_string(lease->configs().size()) +
+                    " configs for " + std::to_string(ranges_.size()) + " ranges";
             return false;
         }
         lease_ = std::move(*lease);
         stages_.resize(ranges_.size());
         for (std::size_t index = 0; index < ranges_.size(); ++index) {
-            if (!open_stage(path, lease_.configs[index], stages_[index], error)) return false;
+            if (!open_stage(path, lease_.configs()[index], stages_[index], error)) return false;
         }
         return true;
     }
@@ -1276,15 +1288,15 @@ void stage_chain_body(benchmark::State& state, bool use_ffi) {
 void stage_chain_ffi(benchmark::State& state) { stage_chain_body(state, true); }
 void stage_chain_api(benchmark::State& state) { stage_chain_body(state, false); }
 
-void token_args(benchmark::internal::Benchmark* benchmark) {
+void token_args(benchmark::Benchmark* benchmark) {
     benchmark->Arg(1)->Arg(2)->Arg(8)->Arg(32)->Arg(128)->Arg(512)->UseRealTime();
 }
 
-void character_args(benchmark::internal::Benchmark* benchmark) {
+void character_args(benchmark::Benchmark* benchmark) {
     benchmark->Arg(64)->Arg(512)->Arg(4096)->UseRealTime();
 }
 
-void dimension_args(benchmark::internal::Benchmark* benchmark) { benchmark->Arg(384)->Arg(768); }
+void dimension_args(benchmark::Benchmark* benchmark) { benchmark->Arg(384)->Arg(768); }
 
 } // namespace
 

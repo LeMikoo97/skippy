@@ -98,7 +98,7 @@ jobs:
     steps:
       # Controller and harness source always come from protected main; the arms are
       # admitted from main or an open same-repository PR authored by a collaborator.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: main
           persist-credentials: false

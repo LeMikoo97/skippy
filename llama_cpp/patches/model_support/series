@@ -40,3 +40,4 @@
 0040-llama-metal-fast-async-host-input-device-ordered-rec.patch
 0041-llama-cuda-igpu-async-host-input-staging.patch
 0042-ggml-metal-compute-receipt-blake3-digests-on-gpu.patch
+0043-skippy-validate-loop-model-checkpoint-ranges.patch

@@ -239,6 +239,49 @@ class PublisherAdmissionTests(unittest.TestCase):
                 self.admit(self.sha)
 
 
+class DependabotAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.admit = run_path(str(Path(__file__).resolve().parents[1] / "inference-plan.py"))["admit_pr"]
+        self.sha = "a" * 40
+        self.pr = {"number": 489, "state": "open",
+                   "user": {"login": "dependabot[bot]", "type": "Bot", "id": 49699333},
+                   "head": {"sha": self.sha, "ref": "dependabot/cargo/sha2-0.11.3",
+                            "repo": {"full_name": "Mesh-LLM/skippy"}},
+                   "base": {"ref": "main"}}
+
+    def test_dependabot_updates_are_admitted_without_a_publisher_configuration(self):
+        for ref in ("dependabot/cargo/sha2-0.11.3",
+                    "dependabot/github_actions/actions/checkout-7.0.1",
+                    "dependabot/npm_and_yarn/docs-site/typescript-7.0.2"):
+            pr = {**self.pr, "head": {**self.pr["head"], "ref": ref}}
+            with self.subTest(ref=ref), \
+                    patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request_target"), \
+                    patch.dict(self.admit.__globals__, github=Mock(side_effect=[[pr], pr])):
+                self.admit(self.sha)
+
+    def test_only_dependabot_identity_and_branch_are_admitted(self):
+        cases = [
+            ("user", {"login": "other-bot[bot]", "type": "Bot", "id": 49699333}),
+            ("user", {"login": "dependabot[bot]", "type": "Bot", "id": 999}),
+            ("head", {**self.pr["head"], "ref": "feature"}),
+            ("head", {**self.pr["head"], "ref": "dependabot/../main"}),
+            ("base", {**self.pr["base"], "ref": "feature"}),
+        ]
+        for field, value in cases:
+            pr = {**self.pr, field: value}
+            with self.subTest(field=field, value=value), \
+                    patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request_target"), \
+                    patch.dict(self.admit.__globals__, github=Mock(return_value=[pr])):
+                with self.assertRaisesRegex(ValueError, "configured upgrade publisher App or Dependabot"):
+                    self.admit(self.sha)
+        human = {**self.pr, "user": {"login": "dependabot", "type": "User", "id": 49699333}}
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request_target"), \
+                patch.dict(self.admit.__globals__,
+                           github=Mock(side_effect=[[human], {"permission": "none"}])):
+            with self.assertRaisesRegex(ValueError, "not a trusted collaborator"):
+                self.admit(self.sha)
+
+
 class ReleaseAdmissionTests(unittest.TestCase):
     def setUp(self):
         self.admission = run_path(str(Path(__file__).resolve().parents[1] / "inference-plan.py"))
@@ -334,7 +377,7 @@ class MetalAdmissionTests(unittest.TestCase):
 
 
 class AgentXProfileTests(unittest.TestCase):
-    def test_performance_sets_bounded_drain_grace_period_without_breaking_validity(self):
+    def test_performance_sets_grace_period_and_short_socket_directory(self):
         cases = [("pr", "120", 1), ("nightly", "900", 2), ("release", "1800", 2)]
         model_fixture = {
             "tokenizer_repo": "org/model",
@@ -359,11 +402,16 @@ class AgentXProfileTests(unittest.TestCase):
                 output_dir = root / "out"
                 output_dir.mkdir()
                 recorded_cmds = []
+                socket_dirs = []
 
                 def fake_command(args, *, timeout=None, capture_stdout=False, overrides=None):
                     recorded_cmds.append(list(args))
                     if args[0] == "hf":
                         return str(tokenizer_dir)
+                    socket_dir = Path(overrides["TMPDIR"])
+                    self.assertEqual(socket_dir.parent, Path("/tmp"))
+                    self.assertTrue(socket_dir.is_dir())
+                    socket_dirs.append(socket_dir)
                     artifact_dir = Path(args[args.index("--artifact-dir") + 1])
                     for index in range(expected_runs):
                         run_dir = artifact_dir / "profile_runs" / f"run_{index + 1:04d}"
@@ -376,11 +424,14 @@ class AgentXProfileTests(unittest.TestCase):
                         return corpus
                     return real_read_json(path)
 
-                with patch.object(inference_checks, "verify_corpus"), \
+                with patch.dict(os.environ, {"TMPDIR": str(root / ("long-job-home-" * 12))}), \
+                        patch.object(inference_checks, "verify_corpus"), \
                         patch.object(inference_checks, "read_json", side_effect=fake_read_json), \
                         patch.object(inference_checks, "command", side_effect=fake_command):
                     inference_checks.performance(profile, "org/model@rev", 65536, output_dir, model_fixture)
 
+                self.assertEqual(len(socket_dirs), 1)
+                self.assertFalse(socket_dirs[0].exists())
                 aiperf_cmd = next(cmd for cmd in recorded_cmds if cmd[0] == "uv")
                 self.assertEqual(aiperf_cmd[aiperf_cmd.index("--benchmark-duration") + 1], expected_duration)
                 self.assertEqual(aiperf_cmd[aiperf_cmd.index("--benchmark-grace-period") + 1], "300")

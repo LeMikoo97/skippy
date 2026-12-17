@@ -7,13 +7,30 @@
 namespace skippy::llama {
 namespace {
 
-StagedFailure failure(skippy_status status, skippy_error* error) {
-    StagedFailure result{.status = static_cast<int>(status), .message = {}};
-    if (error != nullptr) {
-        if (error->message != nullptr) result.message = error->message;
-        skippy_error_free(error);
+/// Owns the native error until the call's scope ends, so no path leaks it —
+/// not even the message copy in `check` throwing `std::bad_alloc`.
+struct ErrorSlot {
+    skippy_error* raw = nullptr; // NOLINT(skippy-no-raw-pointer): owning cell for the ABI's error
+
+    ErrorSlot() = default;
+    ErrorSlot(const ErrorSlot&) = delete;
+    ErrorSlot& operator=(const ErrorSlot&) = delete;
+
+    ~ErrorSlot() {
+        if (raw != nullptr) skippy_error_free(raw);
     }
-    return result;
+};
+
+/// Turns a native status into our failure type, copying the error's message
+/// before the slot frees it. The copy may throw; the slot still releases.
+std::expected<void, StagedFailure> check(enum skippy_status status, ErrorSlot& error) {
+    if (status == SKIPPY_STATUS_OK) return {};
+    StagedFailure failure{
+        .status = static_cast<int>(status), // bounded by: skippy_status enumerators are 0..7
+        .message = {},
+    };
+    if (error.raw != nullptr && error.raw->message != nullptr) failure.message = error.raw->message;
+    return std::unexpected(std::move(failure));
 }
 
 } // namespace
@@ -41,16 +58,12 @@ StageSpec own(const StageLoadConfig& config) {
     return spec;
 }
 
-StagedModel::~StagedModel() {
-    if (model_ != nullptr) {
-        skippy_error* error = nullptr;
-        (void)skippy_model_free(model_, &error);
-        if (error != nullptr) skippy_error_free(error);
-    }
+// NOLINTNEXTLINE(skippy-no-raw-pointer): the unique_ptr's own cell hands its deleter the pointer it owns (TYPE-RULES.md §4)
+void StagedModelDeleter::operator()(skippy_model* model) const noexcept {
+    if (model == nullptr) return;
+    ErrorSlot error;
+    skippy_model_free(model, &error.raw);
 }
-
-StagedModel::StagedModel(StagedModel&& other) noexcept
-    : model_(std::exchange(other.model_, nullptr)), layers_(other.layers_) {}
 
 std::expected<StagedModel, StagedFailure> StagedModel::open(const std::string& path,
                                                             const StageSpec& spec) {
@@ -95,40 +108,43 @@ std::expected<StagedModel, StagedFailure> StagedModel::open(const std::string& p
     config.activation_export_identity_count = exports.size();
     config.activation_export_bindings = export_bindings.empty() ? nullptr : export_bindings.data();
 
+    ErrorSlot error;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): the ABI returns the handle through an out-parameter; the unique_ptr on the next statement owns it from there
     skippy_model* model = nullptr;
-    skippy_error* error = nullptr;
-    const skippy_status status = skippy_model_open(path.c_str(), &config, &model, &error);
-    if (status != SKIPPY_STATUS_OK) return std::unexpected(failure(status, error));
-    return StagedModel{model, spec.layers};
+    const skippy_status status = skippy_model_open(path.c_str(), &config, &model, &error.raw);
+    std::unique_ptr<skippy_model, StagedModelDeleter> owned{model};
+    if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+    return StagedModel{std::move(owned), spec.layers};
 }
 
 std::expected<StagedSession, StagedFailure> StagedModel::create_session() const {
+    ErrorSlot error;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): the ABI returns the handle through an out-parameter; the unique_ptr on the next statement owns it from there
     skippy_session* session = nullptr;
-    skippy_error* error = nullptr;
-    const skippy_status status = skippy_session_create(model_, &session, &error);
-    if (status != SKIPPY_STATUS_OK) return std::unexpected(failure(status, error));
-    return StagedSession{session};
+    const skippy_status status = skippy_session_create(model_.get(), &session, &error.raw);
+    std::unique_ptr<skippy_session, StagedSessionDeleter> owned{session};
+    if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+    return StagedSession{std::move(owned)};
 }
 
-StagedSession::~StagedSession() {
-    if (session_ != nullptr) {
-        skippy_error* error = nullptr;
-        (void)skippy_session_free(session_, &error);
-        if (error != nullptr) skippy_error_free(error);
-    }
+// NOLINTNEXTLINE(skippy-no-raw-pointer): the unique_ptr's own cell hands its deleter the pointer it owns (TYPE-RULES.md §4)
+void StagedSessionDeleter::operator()(skippy_session* session) const noexcept {
+    if (session == nullptr) return;
+    ErrorSlot error;
+    skippy_session_free(session, &error.raw);
 }
-
-StagedSession::StagedSession(StagedSession&& other) noexcept
-    : session_(std::exchange(other.session_, nullptr)) {}
 
 std::expected<std::uint32_t, StagedFailure>
 StagedSession::embed(std::span<const llama_token> tokens, std::span<float> output) {
     std::size_t written = 0;
-    skippy_error* error = nullptr;
-    const skippy_status status = skippy_session_embed(
-        session_, tokens.data(), tokens.size(), output.data(), output.size(), &written, &error);
-    if (status != SKIPPY_STATUS_OK) return std::unexpected(failure(status, error));
-    return static_cast<std::uint32_t>(written);
+    ErrorSlot error;
+    const skippy_status status =
+        skippy_session_embed(session_.get(), tokens.data(), tokens.size(), output.data(),
+                             output.size(), &written, &error.raw);
+    if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+    // `skippy_session_embed` writes the model's output width, which it has checked to be a
+    // positive int32_t.
+    return static_cast<std::uint32_t>(written); // bounded by: positive int32_t, see above
 }
 
 } // namespace skippy::llama

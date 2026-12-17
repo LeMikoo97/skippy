@@ -2837,3 +2837,98 @@ async fn live_socket_compact_output_starts_a_genuine_new_responses_turn() {
     );
     server.abort();
 }
+
+#[cfg(feature = "trace")]
+#[tokio::test]
+async fn router_extracts_traceparent_into_request_context_and_ignores_malformed() {
+    use crate::lifecycle::{TRACEPARENT_HEADER, TRACESTATE_HEADER};
+
+    struct TraceCaptureBackend {
+        captured: Arc<Mutex<Vec<Option<skippy_trace::SpanContext>>>>,
+    }
+
+    #[async_trait]
+    impl InferenceBackend for TraceCaptureBackend {
+        async fn models(&self) -> InferenceResult<Vec<ModelObject>> {
+            FakeBackend.models().await
+        }
+
+        async fn chat_completion(
+            &self,
+            request: GenerationRequest,
+        ) -> InferenceResult<GenerationResponse> {
+            FakeBackend.chat_completion(request).await
+        }
+
+        async fn chat_completion_with_context(
+            &self,
+            request: GenerationRequest,
+            context: InferenceRequestContext,
+        ) -> InferenceResult<GenerationResponse> {
+            self.captured
+                .lock()
+                .expect("trace capture lock")
+                .push(context.trace_context().cloned());
+            FakeBackend.chat_completion(request).await
+        }
+
+        async fn chat_completion_stream(
+            &self,
+            request: GenerationRequest,
+            context: InferenceRequestContext,
+        ) -> InferenceResult<GenerationEventStream> {
+            FakeBackend.chat_completion_stream(request, context).await
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let app = router_for(Arc::new(TraceCaptureBackend {
+        captured: captured.clone(),
+    }));
+    let body = json!({
+        "model": "gpt-mesh",
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+
+    let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let valid_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(TRACEPARENT_HEADER.clone(), valid_tp)
+                .header(TRACESTATE_HEADER.clone(), "mesh=1")
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_res.status(), StatusCode::OK);
+
+    let malformed_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(TRACEPARENT_HEADER.clone(), "not-valid")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(malformed_res.status(), StatusCode::OK);
+
+    let seen = captured.lock().expect("trace capture lock");
+    assert_eq!(seen.len(), 2);
+    let valid_ctx = seen[0].as_ref().expect("valid traceparent captured");
+    assert_eq!(valid_ctx.to_traceparent(), valid_tp);
+    assert_eq!(
+        valid_ctx.trace_state.as_ref().map(|s| s.as_str()),
+        Some("mesh=1")
+    );
+    assert_eq!(seen[1], None);
+}
