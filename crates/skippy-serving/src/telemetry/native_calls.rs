@@ -5,16 +5,50 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
-use skippy_runtime::native_timing::{NativeCall, NativeCallObserver, set_native_call_observer};
+use skippy_runtime::native_timing::{
+    NativeCall, NativeCallObserver, set_ane_span_observer, set_native_call_observer,
+};
 use skippy_runtime::native_tracing::request_native_tracing;
 
-use super::{Telemetry, gpu_commands, native_spans, trace_context::Frame};
+use super::{
+    Telemetry,
+    active_span::{ActiveSpan, SpanLevel},
+    gpu_commands, native_spans,
+    trace_context::{Entered, Frame},
+};
 
 thread_local! {
     /// Calls begun on this thread and not yet observed, innermost last.
     static OPEN_CALLS: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    /// ANE spans entered on this thread and not yet exited, innermost last.
+    static OPEN_ANE_SPANS: RefCell<Vec<(u64, ActiveSpan, Entered)>> = const { RefCell::new(Vec::new()) };
+}
+
+static NEXT_ANE_SPAN_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn enter_ane_span(telemetry: &Telemetry, name: &'static str) -> u64 {
+    let token = NEXT_ANE_SPAN_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let span = ActiveSpan::start(Some(telemetry), name, SpanLevel::Debug);
+    let entered = span.enter();
+    OPEN_ANE_SPANS.with(|open| open.borrow_mut().push((token, span, entered)));
+    token
+}
+
+fn exit_ane_span(token: u64) {
+    let entry = OPEN_ANE_SPANS.with(|open| {
+        let mut open = open.borrow_mut();
+        let index = open
+            .iter()
+            .rposition(|(open_token, _, _)| *open_token == token)?;
+        Some(open.remove(index))
+    });
+    if let Some((_, span, entered)) = entry {
+        drop(entered);
+        span.end();
+    }
 }
 
 struct NativeCallSpans(Telemetry);
@@ -65,6 +99,11 @@ pub(super) fn install(telemetry: &Telemetry) {
     if set_native_call_observer(Box::new(NativeCallSpans(telemetry.clone()))) {
         request_native_tracing();
     }
+    let ane_telemetry = telemetry.clone();
+    let _ = set_ane_span_observer(
+        move |name| enter_ane_span(&ane_telemetry, name),
+        exit_ane_span,
+    );
 }
 
 #[cfg(test)]

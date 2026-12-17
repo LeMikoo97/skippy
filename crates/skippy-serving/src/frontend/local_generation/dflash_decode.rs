@@ -429,16 +429,23 @@ impl StageOpenAiBackend {
             return Ok(None);
         }
         let scheduler_session_id = session_id.to_string();
-        let (batch_size, uses_ane) =
+        let (batch_size, uses_ane, eta_fn) =
             self.iteration_scheduler
                 .execute_runtime("dflash-admission", move |runtime| {
                     let batch_size = runtime
                         .admit_session_batch_size(&scheduler_session_id)
                         .map_err(openai_backend_error)?;
                     let uses_ane = runtime.dflash_uses_ane(&scheduler_session_id);
-                    Ok((batch_size, uses_ane))
+                    let eta_fn = uses_ane
+                        .then(|| runtime.dflash_off_primary_eta_fn())
+                        .flatten();
+                    Ok((batch_size, uses_ane, eta_fn))
                 })?;
         let draft_mode = if uses_ane {
+            if let Some(provider) = eta_fn {
+                self.iteration_scheduler
+                    .set_off_primary_draft_eta(Some(provider));
+            }
             DraftExecutionMode::OffPrimary
         } else {
             DraftExecutionMode::InBand
@@ -507,107 +514,137 @@ impl StageOpenAiBackend {
         let propose_started = Instant::now();
         let owned_session_id = session_id.to_string();
         let anchor = state.current;
-        let proposal = match draft_mode {
-            DraftExecutionMode::OffPrimary => {
-                let _off_primary_draft = self.iteration_scheduler.off_primary_drafting();
-                let prepare_session_id = owned_session_id.clone();
-                let job = self.iteration_scheduler.execute_independent_draft(
-                    "dflash-off-primary-prepare",
-                    move |runtime| {
-                        runtime
-                            .dflash_prepare_ane_propose(&prepare_session_id, anchor, limit)
-                            .map_err(openai_backend_error)
-                    },
-                )?;
-                match job {
-                    Some(job) => {
-                        let outcome = job.execute();
+        let exec_params = LinearProposalExecutionParams {
+            request_id: request.ids.request_id,
+            request_session_id: request.ids.session_id,
+            session_id,
+            current: state.current,
+            base_position,
+            generated_len: state.decoded_tokens,
+            max_new_tokens: request.max_tokens as usize,
+            sampling: request.sampling,
+            chat_sampling_metadata: request.chat_sampling_metadata,
+            prompt_token_count: request.prompt_token_ids.len(),
+            mid_window_stop_risk: request.mid_window_stop_risk,
+        };
+        let (draft_tokens, verify_rows, draft_compute_us, draft_micros, execution) =
+            match draft_mode {
+                DraftExecutionMode::OffPrimary => {
+                    let off_primary_draft = self.iteration_scheduler.off_primary_drafting();
+                    let prepare_session_id = owned_session_id.clone();
+                    let job = self.iteration_scheduler.execute_independent_draft(
+                        "dflash-off-primary-prepare",
+                        move |runtime| {
+                            runtime
+                                .dflash_prepare_ane_propose(&prepare_session_id, anchor, limit)
+                                .map_err(openai_backend_error)
+                        },
+                    )?;
+                    let Some(job) = job else {
+                        drop(off_primary_draft);
+                        return Ok(DFlashSpanProgress::NotUsed);
+                    };
+                    let outcome = job.execute_body();
+                    drop(off_primary_draft);
+                    let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
+                    if let Some(dflash) = state.dflash.as_mut() {
+                        dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
+                    }
+                    let draft_tokens = outcome.draft_row_count();
+                    let compute_us = outcome.total_us();
+                    if draft_tokens == 0 {
                         let finish_session_id = owned_session_id;
-                        let proposal = self.iteration_scheduler.execute_independent_draft(
-                            "dflash-off-primary-finish",
+                        let _ = self.iteration_scheduler.execute_independent_draft(
+                            "dflash-off-primary-empty",
                             move |runtime| {
                                 runtime
-                                    .dflash_finish_ane_propose(&finish_session_id, outcome)
+                                    .dflash_commit_ane_body(&finish_session_id, outcome)
                                     .map_err(openai_backend_error)
                             },
                         )?;
-                        Some(skippy_runtime::DraftProposal::from(proposal))
+                        return Ok(DFlashSpanProgress::NotUsed);
                     }
-                    None => None,
+                    let verify_rows = draft_tokens + 1;
+                    let Some(execution) = self.execute_local_linear_proposal_pending(
+                    exec_params,
+                    crate::frontend::iteration_scheduler::shared_verification::PendingDraftProjection {
+                        anchor,
+                        outcome,
+                    },
+                    request.cancellation,
+                    emit_token,
+                )?
+                else {
+                    return Ok(DFlashSpanProgress::NotUsed);
+                };
+                    (
+                        draft_tokens,
+                        verify_rows,
+                        compute_us,
+                        draft_micros,
+                        execution,
+                    )
                 }
-            }
-            DraftExecutionMode::InBand => {
-                if crate::frontend::iteration_scheduler::shared_drafts::enabled() {
-                    self.iteration_scheduler
-                        .execute_draft_timed(
-                            crate::runtime_state::draft_batch::RuntimeDraftRequest::dflash(
-                                owned_session_id,
-                                anchor,
-                                limit,
-                                base_position,
-                            ),
-                            request.cancellation,
-                        )?
-                        .value
-                } else {
-                    self.iteration_scheduler
-                        .execute_independent_draft("dflash-propose", move |runtime| {
-                            runtime
-                                .dflash_propose(&owned_session_id, anchor, limit)
-                                .map_err(openai_backend_error)
-                        })?
-                        .map(skippy_runtime::DraftProposal::from)
+                DraftExecutionMode::InBand => {
+                    let proposal = if crate::frontend::iteration_scheduler::shared_drafts::enabled()
+                    {
+                        self.iteration_scheduler
+                            .execute_draft_timed(
+                                crate::runtime_state::draft_batch::RuntimeDraftRequest::dflash(
+                                    owned_session_id,
+                                    anchor,
+                                    limit,
+                                    base_position,
+                                ),
+                                request.cancellation,
+                            )?
+                            .value
+                    } else {
+                        self.iteration_scheduler
+                            .execute_independent_draft("dflash-propose", move |runtime| {
+                                runtime
+                                    .dflash_propose(&owned_session_id, anchor, limit)
+                                    .map_err(openai_backend_error)
+                            })?
+                            .map(skippy_runtime::DraftProposal::from)
+                    };
+                    let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
+                    if let Some(dflash) = state.dflash.as_mut() {
+                        dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
+                    }
+                    let Some(proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty())
+                    else {
+                        return Ok(DFlashSpanProgress::NotUsed);
+                    };
+                    let mut verify_inputs = Vec::with_capacity(proposal.tokens.len() + 1);
+                    verify_inputs.push(state.current);
+                    verify_inputs.extend_from_slice(&proposal.tokens);
+                    let Some(execution) = self.execute_local_linear_proposal_inner(
+                        exec_params,
+                        &proposal.tokens,
+                        &verify_inputs,
+                        request.cancellation,
+                        emit_token,
+                    )?
+                    else {
+                        return Ok(DFlashSpanProgress::NotUsed);
+                    };
+                    (
+                        proposal.tokens.len(),
+                        verify_inputs.len(),
+                        proposal.compute_us,
+                        draft_micros,
+                        execution,
+                    )
                 }
-            }
-        };
-        let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
+            };
         if let Some(dflash) = state.dflash.as_mut() {
-            dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
-        }
-        let Some(proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty()) else {
-            return Ok(DFlashSpanProgress::NotUsed);
-        };
-
-        let mut verify_inputs = Vec::with_capacity(proposal.tokens.len() + 1);
-        verify_inputs.push(state.current);
-        verify_inputs.extend_from_slice(&proposal.tokens);
-        let Some(execution) = self.execute_local_linear_proposal_inner(
-            LinearProposalExecutionParams {
-                request_id: request.ids.request_id,
-                request_session_id: request.ids.session_id,
-                session_id,
-                current: state.current,
-                base_position,
-                generated_len: state.decoded_tokens,
-                max_new_tokens: request.max_tokens as usize,
-                sampling: request.sampling,
-                chat_sampling_metadata: request.chat_sampling_metadata,
-                prompt_token_count: request.prompt_token_ids.len(),
-                mid_window_stop_risk: request.mid_window_stop_risk,
-            },
-            &proposal.tokens,
-            &verify_inputs,
-            request.cancellation,
-            emit_token,
-        )?
-        else {
-            return Ok(DFlashSpanProgress::NotUsed);
-        };
-        if let Some(dflash) = state.dflash.as_mut() {
-            let accepted = record_window(
-                &mut dflash.stats,
-                proposal.tokens.len(),
-                verify_inputs.len(),
-                &execution,
-            );
+            let accepted = record_window(&mut dflash.stats, draft_tokens, verify_rows, &execution);
             dflash.backoff.record_window(accepted);
             if let Some(adaptive) = dflash.adaptive.as_mut() {
                 let current_load = self.generation_limit.generation_load();
                 let (verify_cost, draft_cost) = if adaptive.service_cost {
-                    (
-                        execution.compute_share_us as f64,
-                        proposal.compute_us as f64,
-                    )
+                    (execution.compute_share_us as f64, draft_compute_us as f64)
                 } else {
                     (
                         (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
@@ -616,10 +653,10 @@ impl StageOpenAiBackend {
                 };
                 adaptive.record_at_load(
                     current_load,
-                    verify_inputs.len(),
+                    verify_rows,
                     verify_cost,
                     draft_cost,
-                    proposal.tokens.len(),
+                    draft_tokens,
                     accepted,
                 );
             }

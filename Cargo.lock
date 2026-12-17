@@ -5880,6 +5880,7 @@ dependencies = [
  "clap",
  "half",
  "hex",
+ "memmap2",
  "mil_spec",
  "objc2",
  "objc2-core-ml",
@@ -5887,8 +5888,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "skippy-ane-scheduler",
  "syntrop-runtimed-gguf",
  "tempfile",
+]
+
+[[package]]
+name = "skippy-ane-scheduler"
+version = "0.80.0"
+dependencies = [
+ "skippy-offload",
+ "tokio",
 ]
 
 [[package]]
@@ -6282,6 +6292,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "skippy-offload"
+version = "0.80.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "skippy-onnx"
 version = "0.80.0"
 dependencies = [
@@ -6444,6 +6462,7 @@ dependencies = [
  "skippy-ffi",
  "skippy-model",
  "skippy-model-ref",
+ "skippy-offload",
  "skippy-package-format",
  "skippy-protocol",
  "tempfile",

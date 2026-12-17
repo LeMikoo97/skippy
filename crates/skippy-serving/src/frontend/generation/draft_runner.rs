@@ -285,7 +285,7 @@ fn attach_planned_dflash_draft(
         return Ok(None);
     }
     let path = dflash.draft_model_path.as_path();
-    if !path.is_file() {
+    if !skippy_runtime::is_dflash_draft_path(path) {
         bail!("DFlash draft model does not exist: {}", path.display());
     }
     // The draft mirrors the target's lanes and must see the complete target.

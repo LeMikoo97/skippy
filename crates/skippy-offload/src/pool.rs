@@ -1,0 +1,549 @@
+//! Lock-free device resource pool whose checkouts are bound to [`OffloadGrant`] moves
+//! and registered on [`crate::OffloadScheduler`].
+
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+
+use crate::device::OffloadDevice;
+use crate::plan::{OffloadModelKey, ResidencyTier};
+use crate::scheduler::{
+    OffloadAssignment, OffloadGrant, OffloadRequest, OffloadScheduleError, SchedulerInner,
+};
+
+fn encode_residency(tier: ResidencyTier) -> u8 {
+    match tier {
+        ResidencyTier::DeviceLocal => 0,
+        ResidencyTier::UnifiedMemorySpill => 1,
+        ResidencyTier::HostStaged => 2,
+    }
+}
+
+fn decode_residency(raw: u8) -> ResidencyTier {
+    match raw {
+        1 => ResidencyTier::UnifiedMemorySpill,
+        2 => ResidencyTier::HostStaged,
+        _ => ResidencyTier::DeviceLocal,
+    }
+}
+
+/// Error returned when creating or checking out from an [`OffloadPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OffloadPoolError {
+    #[error("offload pool requires at least one resource")]
+    EmptyPool,
+    #[error("all offload pool resources are currently checked out")]
+    Exhausted,
+    #[error("offload grant belongs to a different scheduler")]
+    WrongScheduler,
+    #[error("offload dispatch model does not match pool model")]
+    WrongModel,
+    #[error("offload scheduler state lock poisoned")]
+    LockPoisoned,
+}
+
+/// Outcome of scheduling and optionally running work through [`OffloadPool::schedule_and_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffloadPoolOutcome<T> {
+    Executed(T),
+    Fallback,
+}
+
+/// Error returned when [`OffloadPool::schedule_and_run`] fails to schedule or execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OffloadPoolRunError {
+    #[error(transparent)]
+    Schedule(#[from] OffloadScheduleError),
+    #[error(transparent)]
+    Pool(#[from] OffloadPoolError),
+}
+
+/// Fixed-capacity lock-free pool of `R` resources bound to a specific model key on
+/// an [`crate::OffloadScheduler`] and scoped to [`OffloadGrant<D>`] moves.
+pub struct OffloadPool<D: OffloadDevice, R: Send> {
+    inner: Arc<SchedulerInner<D>>,
+    pool_id: NonZeroU64,
+    model_key: OffloadModelKey,
+    residency: AtomicU8,
+    slots: Box<[AtomicPtr<R>]>,
+}
+
+// SAFETY: Each non-null slot uniquely owns a heap-allocated `R: Send` and grants
+// mutable access to at most one caller at a time; `inner` is `Arc<SchedulerInner<D>>`
+// which is `Send + Sync` for all `D: OffloadDevice`.
+unsafe impl<D: OffloadDevice, R: Send> Send for OffloadPool<D, R> {}
+
+// SAFETY: Concurrent callers claim disjoint slots via `swap(null_mut(), AcqRel)`
+// and restore them via `store(..., Release)`, transferring `&mut R` safely across threads.
+unsafe impl<D: OffloadDevice, R: Send> Sync for OffloadPool<D, R> {}
+
+struct PoolCheckout<'a, R> {
+    slot: &'a AtomicPtr<R>,
+    ptr: NonNull<R>,
+}
+
+impl<R> Deref for PoolCheckout<'_, R> {
+    type Target = R;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `ptr` was atomically taken from `slot` via `swap(null_mut())`,
+        // giving this guard exclusive access until `Drop` restores it.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl<R> DerefMut for PoolCheckout<'_, R> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: `ptr` was atomically taken from `slot`, and `&mut self`
+        // guarantees unique mutable access until `Drop` restores it.
+        unsafe { self.ptr.as_mut() }
+    }
+}
+
+impl<R> Drop for PoolCheckout<'_, R> {
+    fn drop(&mut self) {
+        self.slot.store(self.ptr.as_ptr(), Ordering::Release);
+    }
+}
+
+impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
+    /// Registers a non-empty pool with `inner` under `model_key`, capping per-model
+    /// concurrency to `resources.len()` and advertising `residency`.
+    pub(crate) fn register(
+        inner: Arc<SchedulerInner<D>>,
+        model_key: OffloadModelKey,
+        residency: ResidencyTier,
+        resources: Vec<R>,
+    ) -> Result<Self, OffloadPoolError> {
+        let Some(capacity) = NonZeroUsize::new(resources.len()) else {
+            return Err(OffloadPoolError::EmptyPool);
+        };
+        let pool_id = inner
+            .register_pool(model_key, capacity, residency)
+            .map_err(|err| match err {
+                OffloadScheduleError::LockPoisoned => OffloadPoolError::LockPoisoned,
+                OffloadScheduleError::Cancelled
+                | OffloadScheduleError::PlanFailed(_)
+                | OffloadScheduleError::InvalidView(_) => OffloadPoolError::LockPoisoned,
+            })?;
+        let slots = resources
+            .into_iter()
+            .map(|r| AtomicPtr::new(Box::into_raw(Box::new(r))))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Ok(Self {
+            inner,
+            pool_id,
+            model_key,
+            residency: AtomicU8::new(encode_residency(residency)),
+            slots,
+        })
+    }
+
+    /// Number of pooled resource slots.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Model key whose concurrency is bounded by this pool.
+    pub const fn model_key(&self) -> OffloadModelKey {
+        self.model_key
+    }
+
+    /// Current backing memory residency tier advertised to the scheduler.
+    pub fn residency(&self) -> ResidencyTier {
+        decode_residency(self.residency.load(Ordering::Acquire))
+    }
+
+    /// Updates this pool's backing residency tier on the scheduler and wakes waiters
+    /// if a relaxation allows blocked work to proceed.
+    pub fn set_residency(&self, residency: ResidencyTier) -> Result<(), OffloadPoolError> {
+        self.inner
+            .update_pool_residency(self.model_key, self.pool_id, residency)
+            .map_err(|err| match err {
+                OffloadScheduleError::LockPoisoned => OffloadPoolError::LockPoisoned,
+                OffloadScheduleError::Cancelled
+                | OffloadScheduleError::PlanFailed(_)
+                | OffloadScheduleError::InvalidView(_) => OffloadPoolError::LockPoisoned,
+            })?;
+        self.residency
+            .store(encode_residency(residency), Ordering::Release);
+        Ok(())
+    }
+
+    /// Validates that `grant` belongs to this pool's scheduler and model, checks out a
+    /// resource without locking, runs `f` with `grant`, then returns the resource before
+    /// releasing the scheduler grant.
+    ///
+    /// ```compile_fail,E0382
+    /// use skippy_offload::{
+    ///     OffloadAssignment, OffloadCostTerms, OffloadDevice, OffloadModelKey,
+    ///     OffloadRequest, OffloadScheduler, OffloadSchedulerConfig, OffloadSlots, OffloadWorkload,
+    /// };
+    ///
+    /// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    /// enum TestWorkload {
+    ///     Graph,
+    /// }
+    /// impl OffloadWorkload for TestWorkload {
+    ///     fn as_str(self) -> &'static str {
+    ///         "graph"
+    ///     }
+    /// }
+    /// struct TestDevice;
+    /// impl OffloadDevice for TestDevice {
+    ///     type Workload = TestWorkload;
+    ///     const NAME: &'static str = "test";
+    ///     const DEFAULT_COST_TERMS: OffloadCostTerms = OffloadCostTerms::GENERIC_DEFAULT;
+    ///     const DEFAULT_SLOTS: OffloadSlots = OffloadSlots::DEFAULT;
+    /// }
+    ///
+    /// let scheduler = OffloadScheduler::<TestDevice>::new(OffloadSchedulerConfig::default());
+    /// let pool = scheduler.pool(OffloadModelKey::from_name("m"), vec![1usize]).unwrap();
+    /// let req = OffloadRequest::new(OffloadModelKey::from_name("m"), TestWorkload::Graph);
+    /// if let Ok(OffloadAssignment::Device(grant)) = scheduler.schedule_blocking(req, None) {
+    ///     let _ = pool.run_with(grant, |slot, _| *slot += 1);
+    ///     let _ = grant.elapsed();
+    /// }
+    /// ```
+    pub fn run_with<T>(
+        &self,
+        grant: OffloadGrant<D>,
+        f: impl FnOnce(&mut R, &OffloadGrant<D>) -> T,
+    ) -> Result<T, OffloadPoolError> {
+        if !Arc::ptr_eq(&self.inner, grant.scheduler_inner()) {
+            return Err(OffloadPoolError::WrongScheduler);
+        }
+        if grant.shape().model != Some(self.model_key) {
+            return Err(OffloadPoolError::WrongModel);
+        }
+        let Some(checkout) = self.slots.iter().find_map(|slot| {
+            NonNull::new(slot.swap(std::ptr::null_mut(), Ordering::AcqRel))
+                .map(|ptr| PoolCheckout { slot, ptr })
+        }) else {
+            return Err(OffloadPoolError::Exhausted);
+        };
+        // Move `checkout` into `grant.run` so the resource returns on return or
+        // unwind before `grant` drops and wakes waiting scheduler callers.
+        Ok(grant.run(|g| {
+            let mut checkout = checkout;
+            f(&mut *checkout, g)
+        }))
+    }
+
+    /// Blocks until the scheduler admits `request` (or sheds to fallback) and runs `f`
+    /// with an exclusively checked-out pool resource while holding the grant.
+    pub fn schedule_and_run<T>(
+        &self,
+        request: OffloadRequest<D>,
+        cancel: Option<&AtomicBool>,
+        f: impl FnOnce(&mut R, &OffloadGrant<D>) -> T,
+    ) -> Result<OffloadPoolOutcome<T>, OffloadPoolRunError> {
+        if request.model != self.model_key {
+            return Err(OffloadPoolRunError::Pool(OffloadPoolError::WrongModel));
+        }
+        match self.inner.schedule_blocking(request, cancel)? {
+            OffloadAssignment::Device(grant) => self
+                .run_with(grant, f)
+                .map(OffloadPoolOutcome::Executed)
+                .map_err(Into::into),
+            OffloadAssignment::Fallback => Ok(OffloadPoolOutcome::Fallback),
+        }
+    }
+}
+
+impl<D: OffloadDevice, R: Send> Drop for OffloadPool<D, R> {
+    fn drop(&mut self) {
+        self.inner.unregister_pool(self.model_key, self.pool_id);
+        for slot in &mut self.slots {
+            let ptr = *slot.get_mut();
+            if !ptr.is_null() {
+                // SAFETY: Every non-null slot owns a pointer created with
+                // `Box::into_raw(Box::new(r))` in `Self::register`, and `&mut self`
+                // ensures no active `PoolCheckout` borrows `self.slots`.
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+
+    use crate::device::OffloadWorkload;
+    use crate::plan::{
+        FallbackWait, LatencyBoundedParams, LatencyBoundedPolicy, OffloadCostTerms, OffloadLimits,
+        OffloadModelKey, OffloadSlots,
+    };
+    use crate::scheduler::{
+        OffloadAssignment, OffloadRequest, OffloadScheduler, OffloadSchedulerConfig,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum TestWorkload {
+        Graph,
+    }
+
+    impl OffloadWorkload for TestWorkload {
+        fn as_str(self) -> &'static str {
+            "graph"
+        }
+    }
+
+    struct TestDevice;
+
+    impl OffloadDevice for TestDevice {
+        type Workload = TestWorkload;
+        const NAME: &'static str = "test";
+        const DEFAULT_COST_TERMS: OffloadCostTerms = OffloadCostTerms::GENERIC_DEFAULT;
+        const DEFAULT_SLOTS: OffloadSlots = OffloadSlots::DEFAULT;
+    }
+
+    fn test_scheduler(slots: usize) -> Arc<OffloadScheduler<TestDevice>> {
+        OffloadScheduler::new(OffloadSchedulerConfig {
+            limits: OffloadLimits {
+                max_in_flight: OffloadSlots::new(NonZeroUsize::new(slots).unwrap()),
+                max_batch_pick: NonZeroUsize::new(slots).unwrap(),
+                max_per_model: NonZeroUsize::new(slots).unwrap(),
+            },
+            ..OffloadSchedulerConfig::default()
+        })
+    }
+
+    fn next_grant(
+        scheduler: &OffloadScheduler<TestDevice>,
+        model: &str,
+        exclusive_model: bool,
+    ) -> OffloadGrant<TestDevice> {
+        let req = OffloadRequest::new(OffloadModelKey::from_name(model), TestWorkload::Graph)
+            .with_exclusive_model(exclusive_model);
+        match scheduler.try_schedule_sync(req).unwrap() {
+            Some(OffloadAssignment::Device(grant)) => grant,
+            other => panic!(
+                "expected device grant, got {}",
+                if other.is_some() { "fallback" } else { "none" }
+            ),
+        }
+    }
+
+    #[test]
+    fn empty_pool_returns_empty_pool_error() {
+        let scheduler = test_scheduler(1);
+        let err = scheduler
+            .pool::<usize>(OffloadModelKey::from_name("m1"), Vec::new())
+            .err();
+        assert_eq!(err, Some(OffloadPoolError::EmptyPool));
+    }
+
+    #[test]
+    fn run_with_lends_resource_and_restores_on_return_and_panic() {
+        let scheduler = test_scheduler(1);
+        let model = OffloadModelKey::from_name("m1");
+        let pool = scheduler.pool(model, vec![10usize]).unwrap();
+        assert_eq!(pool.capacity(), 1);
+        assert_eq!(pool.model_key(), model);
+
+        let grant = next_grant(&scheduler, "m1", true);
+        let out = pool
+            .run_with(grant, |slot, g| {
+                assert_eq!(scheduler.snapshot().active, 1);
+                assert_eq!(g.shape().model, Some(model));
+                *slot += 5;
+                *slot
+            })
+            .unwrap();
+        assert_eq!(out, 15);
+        assert_eq!(scheduler.snapshot().active, 0);
+
+        let grant_panic = next_grant(&scheduler, "m1", true);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = pool.run_with(grant_panic, |slot, _| {
+                assert_eq!(scheduler.snapshot().active, 1);
+                *slot += 3;
+                panic!("boom");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(scheduler.snapshot().active, 0);
+
+        let grant_after = next_grant(&scheduler, "m1", true);
+        let restored = pool.run_with(grant_after, |slot, _| *slot).unwrap();
+        assert_eq!(restored, 18);
+        assert_eq!(scheduler.snapshot().active, 0);
+    }
+
+    #[test]
+    fn run_with_rejects_wrong_scheduler_and_wrong_model_and_drops_grant() {
+        let sched_a = test_scheduler(2);
+        let sched_b = test_scheduler(2);
+        let model_m1 = OffloadModelKey::from_name("m1");
+        let pool = sched_a.pool(model_m1, vec![42usize]).unwrap();
+
+        let wrong_sched_grant = next_grant(&sched_b, "m1", false);
+        assert_eq!(sched_b.snapshot().active, 1);
+        assert_eq!(
+            pool.run_with(wrong_sched_grant, |_, _| ()).err(),
+            Some(OffloadPoolError::WrongScheduler)
+        );
+        assert_eq!(sched_b.snapshot().active, 0);
+
+        let wrong_model_grant = next_grant(&sched_a, "m2", false);
+        assert_eq!(sched_a.snapshot().active, 1);
+        assert_eq!(
+            pool.run_with(wrong_model_grant, |_, _| ()).err(),
+            Some(OffloadPoolError::WrongModel)
+        );
+        assert_eq!(sched_a.snapshot().active, 0);
+    }
+
+    #[test]
+    fn pool_capacity_caps_scheduler_admission_and_unregisters_on_drop() {
+        let scheduler = test_scheduler(4);
+        let model = OffloadModelKey::from_name("m");
+        let pool = scheduler.pool(model, vec![1usize, 2]).unwrap();
+
+        let grant1 = next_grant(&scheduler, "m", false);
+        let grant2 = next_grant(&scheduler, "m", false);
+        let req3 = OffloadRequest::new(model, TestWorkload::Graph).with_exclusive_model(false);
+        assert!(scheduler.try_schedule_sync(req3).unwrap().is_none());
+        assert_eq!(scheduler.snapshot().active, 2);
+
+        drop((grant1, grant2, pool));
+        assert_eq!(scheduler.snapshot().active, 0);
+
+        // After pool drops, the scheduler limit of 4 applies again.
+        let mut grants = Vec::new();
+        for _ in 0..4 {
+            grants.push(next_grant(&scheduler, "m", false));
+        }
+        assert_eq!(scheduler.snapshot().active, 4);
+    }
+
+    #[test]
+    fn schedule_and_run_enforces_pool_capacity_across_threads() {
+        let scheduler = test_scheduler(4);
+        let model = OffloadModelKey::from_name("m");
+        let pool = Arc::new(scheduler.pool(model, vec![0usize, 0]).unwrap());
+        let active_checkouts = Arc::new(AtomicUsize::new(0));
+        let peak_checkouts = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let pool = Arc::clone(&pool);
+            let active_checkouts = Arc::clone(&active_checkouts);
+            let peak_checkouts = Arc::clone(&peak_checkouts);
+            handles.push(thread::spawn(move || {
+                let req =
+                    OffloadRequest::new(model, TestWorkload::Graph).with_exclusive_model(false);
+                pool.schedule_and_run(req, None, |slot, _| {
+                    let cur = active_checkouts.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_checkouts.fetch_max(cur, Ordering::AcqRel);
+                    thread::sleep(std::time::Duration::from_millis(15));
+                    *slot += 1;
+                    active_checkouts.fetch_sub(1, Ordering::AcqRel);
+                    *slot
+                })
+            }));
+        }
+
+        let mut executed = 0usize;
+        for handle in handles {
+            let outcome = handle.join().unwrap().unwrap();
+            assert!(matches!(outcome, OffloadPoolOutcome::Executed(_)));
+            executed += 1;
+        }
+        assert_eq!(executed, 4);
+        assert!(peak_checkouts.load(Ordering::Acquire) <= 2);
+        assert_eq!(scheduler.snapshot().active, 0);
+    }
+
+    #[test]
+    fn schedule_and_run_rejects_wrong_model_and_handles_fallback() {
+        let scheduler = OffloadScheduler::new(OffloadSchedulerConfig {
+            limits: OffloadLimits {
+                max_in_flight: OffloadSlots::new(NonZeroUsize::new(1).unwrap()),
+                max_batch_pick: NonZeroUsize::new(1).unwrap(),
+                max_per_model: NonZeroUsize::new(1).unwrap(),
+            },
+            policy: Box::new(LatencyBoundedPolicy::<TestDevice>::new(
+                LatencyBoundedParams::default().with_fallback_wait(FallbackWait::IMMEDIATE),
+            )),
+            ..OffloadSchedulerConfig::default()
+        });
+        let model = OffloadModelKey::from_name("m1");
+        let other = OffloadModelKey::from_name("m2");
+        let pool = scheduler.pool(model, vec![10usize]).unwrap();
+
+        let wrong = OffloadRequest::new(other, TestWorkload::Graph);
+        assert_eq!(
+            pool.schedule_and_run(wrong, None, |_, _| ()).err(),
+            Some(OffloadPoolRunError::Pool(OffloadPoolError::WrongModel))
+        );
+
+        let active_grant = next_grant(&scheduler, "m2", true);
+        let fallback_req = OffloadRequest::new(model, TestWorkload::Graph).with_fallback(true);
+        let outcome = pool
+            .schedule_and_run(fallback_req, None, |_, _| 99usize)
+            .unwrap();
+        assert_eq!(outcome, OffloadPoolOutcome::Fallback);
+        drop(active_grant);
+        assert_eq!(scheduler.snapshot().active, 0);
+    }
+
+    #[test]
+    fn residency_tier_mismatch_sheds_to_fallback_and_promotes_on_update() {
+        let scheduler = OffloadScheduler::new(OffloadSchedulerConfig {
+            limits: OffloadLimits {
+                max_in_flight: OffloadSlots::new(NonZeroUsize::new(2).unwrap()),
+                max_batch_pick: NonZeroUsize::new(2).unwrap(),
+                max_per_model: NonZeroUsize::new(2).unwrap(),
+            },
+            policy: Box::new(LatencyBoundedPolicy::<TestDevice>::new(
+                LatencyBoundedParams::default()
+                    .with_max_residency(ResidencyTier::DeviceLocal)
+                    .with_fallback_wait(FallbackWait::IMMEDIATE),
+            )),
+            ..OffloadSchedulerConfig::default()
+        });
+        let model = OffloadModelKey::from_name("spilled-dflash");
+        let pool = Arc::new(
+            scheduler
+                .pool_with_residency(model, ResidencyTier::UnifiedMemorySpill, vec![7usize])
+                .unwrap(),
+        );
+        assert_eq!(pool.residency(), ResidencyTier::UnifiedMemorySpill);
+
+        let fallback_req = OffloadRequest::new(model, TestWorkload::Graph).with_fallback(true);
+        let outcome = pool
+            .schedule_and_run(fallback_req, None, |_, _| 1usize)
+            .unwrap();
+        assert_eq!(outcome, OffloadPoolOutcome::Fallback);
+
+        // Non-fallback request blocks on TierMismatch until another thread promotes residency.
+        let sched_wait = Arc::clone(&scheduler);
+        let pool_wait = Arc::clone(&pool);
+        let waiter = thread::spawn(move || {
+            let req = OffloadRequest::new(model, TestWorkload::Graph);
+            pool_wait.schedule_and_run(req, None, |slot, _| *slot + 1)
+        });
+        while sched_wait.snapshot().waiting == 0 {
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        pool.set_residency(ResidencyTier::DeviceLocal).unwrap();
+        assert_eq!(pool.residency(), ResidencyTier::DeviceLocal);
+        assert_eq!(
+            waiter.join().unwrap().unwrap(),
+            OffloadPoolOutcome::Executed(8)
+        );
+        assert_eq!(scheduler.snapshot().active, 0);
+        assert_eq!(scheduler.snapshot().waiting, 0);
+    }
+}

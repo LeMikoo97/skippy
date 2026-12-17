@@ -140,7 +140,7 @@ impl DFlashDraft {
         planned: &PlannedNoiseBatch,
     ) -> Result<Vec<Vec<i32>>> {
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
+        if let Some(ane) = self.ane.as_ref() {
             let block = &blocks[0];
             let drafts = planned.spans[0].drafts;
             if drafts == 0 {

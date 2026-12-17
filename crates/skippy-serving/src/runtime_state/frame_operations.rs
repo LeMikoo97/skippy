@@ -555,14 +555,30 @@ impl RuntimeState {
             .dflash_prepare_ane_propose(anchor, max_tokens)
     }
 
-    pub(crate) fn dflash_finish_ane_propose(
+    pub(crate) fn dflash_commit_ane_body(
         &mut self,
         session_id: &str,
-        outcome: skippy_runtime::AneProposalOutcome,
-    ) -> Result<skippy_runtime::DFlashProposal> {
+        outcome: skippy_runtime::AneProposalBodyOutcome,
+    ) -> Result<(Option<skippy_runtime::AneProposalBody>, u64)> {
         Ok(self
             .active_session(session_id)?
-            .dflash_finish_ane_propose(outcome))
+            .dflash_commit_ane_body(outcome))
+    }
+
+    pub(crate) fn dflash_project_output_head_batch(
+        &self,
+        hidden: &[f32],
+        rows: usize,
+        width: usize,
+    ) -> Result<Vec<i32>> {
+        self.model
+            .dflash_project_output_head_batch(hidden, rows, width)
+    }
+
+    pub(crate) fn dflash_off_primary_eta_fn(
+        &self,
+    ) -> Option<Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>> {
+        self.model.dflash_off_primary_eta_fn()
     }
 
     /// Whether this stage drafts DFlash blocks for a split target.

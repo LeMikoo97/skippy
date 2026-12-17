@@ -61,6 +61,14 @@ struct LinearProposalRepairTiming {
     runtime_lock_acquires: usize,
 }
 
+enum VerificationInput {
+    Ready {
+        proposal_tokens: Vec<i32>,
+        verify_inputs: Vec<i32>,
+    },
+    Pending(crate::frontend::iteration_scheduler::shared_verification::PendingDraftProjection),
+}
+
 struct LinearProposalRepairParams<'a> {
     session_id: &'a str,
     checkpoint_start: u64,
@@ -173,26 +181,61 @@ impl StageOpenAiBackend {
         cancellation: Option<&skippy_inference_api::CancellationToken>,
         on_token: &mut (impl FnMut(i32) -> InferenceResult<TokenControl> + ?Sized),
     ) -> InferenceResult<Option<LinearProposalExecution>> {
+        self.execute_local_linear_proposal_with_input(
+            params,
+            VerificationInput::Ready {
+                proposal_tokens: proposal_tokens.to_vec(),
+                verify_inputs: verify_inputs.to_vec(),
+            },
+            cancellation,
+            on_token,
+        )
+    }
+
+    /// Commits a pending off-primary draft body (batch-projecting hidden states
+    /// with any peer lanes in the same verify wave), verifies `[anchor] + draft`,
+    /// emits the committed prefix, and trims or retires the speculative suffix.
+    pub(crate) fn execute_local_linear_proposal_pending(
+        &self,
+        params: LinearProposalExecutionParams<'_>,
+        pending: crate::frontend::iteration_scheduler::shared_verification::PendingDraftProjection,
+        cancellation: Option<&skippy_inference_api::CancellationToken>,
+        on_token: &mut (impl FnMut(i32) -> InferenceResult<TokenControl> + ?Sized),
+    ) -> InferenceResult<Option<LinearProposalExecution>> {
+        self.execute_local_linear_proposal_with_input(
+            params,
+            VerificationInput::Pending(pending),
+            cancellation,
+            on_token,
+        )
+    }
+
+    fn execute_local_linear_proposal_with_input(
+        &self,
+        params: LinearProposalExecutionParams<'_>,
+        input: VerificationInput,
+        cancellation: Option<&skippy_inference_api::CancellationToken>,
+        on_token: &mut (impl FnMut(i32) -> InferenceResult<TokenControl> + ?Sized),
+    ) -> InferenceResult<Option<LinearProposalExecution>> {
         ensure_request_active(cancellation)?;
         let verify_timer = Instant::now();
         let session_id = params.session_id.to_string();
-        let owned_verify_inputs = verify_inputs.to_vec();
-        let owned_proposal_tokens = proposal_tokens.to_vec();
         let sampling = params.sampling.enabled.then_some(params.sampling.clone());
         let base_position = params.base_position;
         let generated_len = params.generated_len;
         let max_new_tokens = params.max_new_tokens;
-        let verify_inputs_len = verify_inputs.len();
         let finish_session_id = session_id.clone();
         let finish_sampling = params.sampling.clone();
         let finish_chat_sampling_metadata = params.chat_sampling_metadata.map(str::to_string);
         let prompt_token_count = params.prompt_token_count;
         let mid_window_stop_risk = params.mid_window_stop_risk;
         let finish = move |runtime: &mut crate::runtime_state::RuntimeState,
+                           proposal_tokens: Vec<i32>,
                            predictions: Vec<i32>,
                            batch_size: usize| {
+            let verify_inputs_len = proposal_tokens.len().saturating_add(1);
             let decision = classify_native_mtp_verify_window(
-                &owned_proposal_tokens,
+                &proposal_tokens,
                 &predictions,
                 generated_len,
                 max_new_tokens,
@@ -274,6 +317,7 @@ impl StageOpenAiBackend {
                 None
             };
             Ok((
+                verify_inputs_len,
                 predictions,
                 decision,
                 position_after_verification,
@@ -283,16 +327,25 @@ impl StageOpenAiBackend {
             ))
         };
         let verification = if crate::frontend::iteration_scheduler::shared_verification::enabled() {
-            self.iteration_scheduler.execute_verification_timed(
-                crate::runtime_state::RuntimeVerificationRequest {
-                    session_id,
-                    token_ids: owned_verify_inputs,
-                    sampling,
-                    base_position,
-                },
-                cancellation,
-                finish,
-            )?
+            let (token_ids, pending_projection) = match input {
+                VerificationInput::Ready { verify_inputs, .. } => (verify_inputs, None),
+                VerificationInput::Pending(pending) => {
+                    let placeholder = vec![pending.anchor; pending.outcome.draft_row_count() + 1];
+                    (placeholder, Some(pending))
+                }
+            };
+            self.iteration_scheduler
+                .execute_verification_with_projection_timed(
+                    crate::runtime_state::RuntimeVerificationRequest {
+                        session_id,
+                        token_ids,
+                        sampling,
+                        base_position,
+                    },
+                    pending_projection,
+                    cancellation,
+                    finish,
+                )?
         } else {
             self.iteration_scheduler.execute_runtime_timed(
                 "linear-proposal-verify",
@@ -304,10 +357,28 @@ impl StageOpenAiBackend {
                     if observed_position != base_position {
                         return Ok(None);
                     }
+                    let (proposal_tokens, verify_inputs) = match input {
+                        VerificationInput::Ready {
+                            proposal_tokens,
+                            verify_inputs,
+                        } => (proposal_tokens, verify_inputs),
+                        VerificationInput::Pending(pending) => {
+                            let Some(resolved) =
+                                crate::frontend::iteration_scheduler::shared_verification::resolve_single_pending_projection(
+                                    runtime,
+                                    &session_id,
+                                    pending,
+                                )?
+                            else {
+                                return Ok(None);
+                            };
+                            resolved
+                        }
+                    };
                     let predictions = runtime
-                        .verify_tokens_sampled(&session_id, &owned_verify_inputs, sampling.as_ref())
+                        .verify_tokens_sampled(&session_id, &verify_inputs, sampling.as_ref())
                         .map_err(openai_backend_error)?;
-                    finish(runtime, predictions, 1).map(Some)
+                    finish(runtime, proposal_tokens, predictions, 1).map(Some)
                 },
             )?
         };
@@ -315,6 +386,7 @@ impl StageOpenAiBackend {
         let verification_lock_hold_us = millis_to_micros(verification.runtime_lock_hold_ms);
         let execution = verification.value;
         let Some((
+            verify_inputs_len,
             predictions,
             decision,
             position_after_verification,
@@ -328,7 +400,7 @@ impl StageOpenAiBackend {
         let expected_position_after_verification = params
             .base_position
             .checked_add(
-                u64::try_from(verify_inputs.len())
+                u64::try_from(verify_inputs_len)
                     .map_err(|_| InferenceError::backend("verification row count exceeds u64"))?,
             )
             .ok_or_else(|| InferenceError::backend("linear proposal position overflow"))?;
@@ -394,7 +466,7 @@ impl StageOpenAiBackend {
                 self.trim_branch_suffix_or_retire(LinearProposalRepairParams {
                     session_id: params.session_id,
                     checkpoint_start: params.base_position,
-                    checkpoint_count: verify_inputs.len(),
+                    checkpoint_count: verify_inputs_len,
                     canonical_position,
                     position_after_verification,
                     sampler_history_position: params

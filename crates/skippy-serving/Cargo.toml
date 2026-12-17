@@ -14,6 +14,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
+ane-scheduler = ["skippy-runtime/ane-scheduler"]
 dynamic-native-runtime = ["skippy-runtime/dynamic-native-runtime"]
 test-support = []
 # Tracy as a telemetry sink; see src/telemetry/tracy_sink.rs

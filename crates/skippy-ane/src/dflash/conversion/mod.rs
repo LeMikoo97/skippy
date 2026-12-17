@@ -9,15 +9,16 @@ mod normalization;
 mod placement;
 mod weights;
 
-use std::collections::HashSet;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use mil_spec::write_mlpackage_stream;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+
+use crate::mil_common::{
+    compile_package, install_artifacts, output_parent, sha256_file, validate_output_destinations,
+};
+use crate::{DFlashHeadMode, WeightQuant};
 
 use self::gguf::Pair;
 use self::weights::Weights;
@@ -27,207 +28,206 @@ pub struct ConversionOptions {
     pub draft: PathBuf,
     pub target: PathBuf,
     pub out: PathBuf,
-    pub embeddings_out: PathBuf,
+    pub embeddings_out: Option<PathBuf>,
     pub context: usize,
     pub rows: usize,
+    pub extra_propose_rows: Vec<usize>,
+    pub head_mode: DFlashHeadMode,
+    pub body_quant: WeightQuant,
+    pub keep_package: bool,
 }
 
-/// Convert a paired draft and target GGUF into an ANE package and compiled model.
+/// Convert a paired draft and target GGUF into an ANE compiled model.
 ///
-/// The compiled model, embeddings and manifest are installed beside `out`.
+/// The manifest (and optional `.mlpackage` / embeddings dump) are installed beside `out`.
 /// Existing output paths are rejected.
 pub fn convert(args: &ConversionOptions) -> Result<()> {
-    if args.out.extension().is_none_or(|ext| ext != "mlpackage") {
-        bail!("--out must end in .mlpackage");
+    let valid_ext = args
+        .out
+        .extension()
+        .is_some_and(|ext| ext == "mlpackage" || ext == "mlmodelc");
+    if !valid_ext {
+        bail!("--out must end in .mlmodelc or .mlpackage");
     }
     if args.rows < 2 || args.context < args.rows {
         bail!("DFlash conversion requires at least two rows and context >= rows");
     }
+    for &extra in &args.extra_propose_rows {
+        if extra <= args.rows || extra > args.context {
+            bail!(
+                "extra propose rows ({extra}) must satisfy {} < rows <= {}",
+                args.rows,
+                args.context
+            );
+        }
+    }
     let compiled = args.out.with_extension("mlmodelc");
     let metadata = args.out.with_extension("json");
-    validate_output_destinations(&[&args.out, &compiled, &metadata, &args.embeddings_out])?;
+    let package_out = args.out.with_extension("mlpackage");
+    let mut destinations: Vec<&std::path::Path> = vec![compiled.as_path(), metadata.as_path()];
+    if args.keep_package {
+        destinations.push(package_out.as_path());
+    }
+    if let Some(embeddings_out) = &args.embeddings_out {
+        destinations.push(embeddings_out.as_path());
+    }
+    validate_output_destinations(&destinations)?;
     let parent = output_parent(&args.out);
     let staging =
         tempfile::tempdir_in(parent).context("create ANE conversion staging directory")?;
     let package = staging.path().join("draft.mlpackage");
-    let embeddings = staging.path().join("embeddings.f16");
-    let pair = Pair::open(&args.draft, &args.target)?;
+    let staged_embeddings = staging.path().join("embeddings.f16");
+    let pair = Pair::open(&args.draft, &args.target, args.context)?;
     if args.rows > pair.profile.block_size {
         bail!("ANE proposal rows exceed the draft's trained block size");
     }
-    let mask_embedding = pair.target_embeddings(&embeddings)?;
+    for &extra in &args.extra_propose_rows {
+        if extra > pair.profile.block_size {
+            bail!("ANE extra proposal rows ({extra}) exceed the draft's trained block size");
+        }
+    }
+    let (mask_embedding, embeddings_sha256) = if args.embeddings_out.is_some() {
+        let mask = pair.target_embeddings(&staged_embeddings)?;
+        (mask, Some(sha256_file(&staged_embeddings)?))
+    } else {
+        (pair.mask_embedding_row()?, None)
+    };
     let weight_path = package.join("Data/com.apple.CoreML/weights/weight.bin");
     std::fs::create_dir_all(weight_path.parent().expect("weight path has parent"))?;
     let mut weights = Weights::create(&pair, &weight_path)?;
-    let spec = graph::build(
+    let ingest_rows =
+        (args.context > args.rows).then_some(args.context.min(graph::DEFAULT_INGEST_ROWS));
+    let (spec, buckets) = graph::build(
         &mut weights,
         &mask_embedding,
         args.context,
         args.rows,
+        &args.extra_propose_rows,
+        ingest_rows,
+        args.head_mode,
+        args.body_quant,
         &pair.profile,
     )?;
     weights.finish()?;
     write_mlpackage_stream(&package, &spec, Some(&weight_path))?;
     let compiled_temp = compile_package(&package)?;
     #[cfg(target_os = "macos")]
-    let placement = placement::inspect(&compiled_temp)?;
-    let manifest = json!({
-        "format_version": 2,
+    let bucket_placements: Vec<_> = buckets
+        .iter()
+        .map(|bucket| {
+            let placement = placement::inspect_function(
+                &compiled_temp,
+                Some(bucket.function_name.as_str()),
+                &format!("draft {}", bucket.function_name),
+            )?;
+            Ok((bucket, placement))
+        })
+        .collect::<Result<_>>()?;
+    #[cfg(not(target_os = "macos"))]
+    let bucket_placements: Vec<_> = buckets
+        .iter()
+        .map(|bucket| {
+            (
+                bucket,
+                crate::mil_common::PlacementReport {
+                    neural_operations: 0,
+                    neural_operations_on_ane: 0,
+                },
+            )
+        })
+        .collect();
+    #[cfg(target_os = "macos")]
+    let ingest_placement = ingest_rows
+        .map(|_| placement::inspect_function(&compiled_temp, Some("ingest"), "draft ingest"))
+        .transpose()?;
+    #[cfg(not(target_os = "macos"))]
+    let ingest_placement: Option<placement::Placement> = None;
+    let main_placement = bucket_placements
+        .first()
+        .map(|(_, report)| *report)
+        .unwrap_or(crate::mil_common::PlacementReport {
+            neural_operations: 0,
+            neural_operations_on_ane: 0,
+        });
+    let bucket_manifest: Vec<_> = bucket_placements
+        .iter()
+        .map(|(bucket, report)| {
+            json!({
+                "function": bucket.function_name,
+                "rows": bucket.rows,
+                "neural_operations": report.neural_operations,
+                "neural_operations_on_ane": report.neural_operations_on_ane,
+            })
+        })
+        .collect();
+    let body_only = matches!(args.head_mode, DFlashHeadMode::BodyOnly);
+    let head_quant = match args.head_mode {
+        DFlashHeadMode::Baked(quant) => json!(quant),
+        DFlashHeadMode::BodyOnly => serde_json::Value::Null,
+    };
+    let int8_all = args.head_mode == DFlashHeadMode::Baked(WeightQuant::Int8PerChannel)
+        && args.body_quant == WeightQuant::Int8PerChannel;
+    let mut manifest = json!({
+        "format_version": 4,
         "draft_sha256": sha256_file(&args.draft)?,
-        "target_sha256": sha256_file(&args.target)?,
-        "embeddings_sha256": sha256_file(&embeddings)?,
+        "target_fingerprint": crate::gguf_structural_fingerprint(&args.target)?,
+        "embeddings_source": if embeddings_sha256.is_some() { "f16" } else { "gguf" },
         "context": args.context,
         "rows": args.rows,
-        "body_only": false,
-        "int8": true,
-        "token_output": true,
+        "propose_buckets": bucket_manifest,
+        "ingest_rows": ingest_rows,
+        "ingest_function": ingest_rows.map(|_| "ingest"),
+        "head_quant": head_quant,
+        "body_quant": args.body_quant,
+        "body_only": body_only,
+        "int8": int8_all,
+        "token_output": !body_only,
         "taps": pair.profile.target_layers,
         "profile": pair.profile,
         "compiled_model": compiled.file_name().context("compiled model has no name")?.to_string_lossy(),
     });
+    if let Some(sha) = embeddings_sha256 {
+        manifest
+            .as_object_mut()
+            .expect("manifest is an object")
+            .insert("embeddings_sha256".into(), json!(sha));
+    }
     #[cfg(target_os = "macos")]
     let manifest = {
         let mut manifest = manifest;
         let fields = manifest.as_object_mut().expect("manifest is an object");
         fields.insert(
             "neural_operations".into(),
-            json!(placement.neural_operations),
+            json!(main_placement.neural_operations),
         );
         fields.insert(
             "neural_operations_on_ane".into(),
-            json!(placement.neural_operations_on_ane),
+            json!(main_placement.neural_operations_on_ane),
         );
+        if let Some(ingest) = ingest_placement {
+            fields.insert(
+                "ingest_neural_operations".into(),
+                json!(ingest.neural_operations),
+            );
+            fields.insert(
+                "ingest_neural_operations_on_ane".into(),
+                json!(ingest.neural_operations_on_ane),
+            );
+        }
         manifest
     };
     let staged_metadata = staging.path().join("draft.json");
     std::fs::write(&staged_metadata, serde_json::to_vec_pretty(&manifest)?)?;
-    install_artifacts(&[
-        (&package, &args.out),
-        (&compiled_temp, &compiled),
-        (&embeddings, &args.embeddings_out),
-        (&staged_metadata, &metadata),
-    ])?;
+    let mut installs: Vec<(&std::path::Path, &std::path::Path)> =
+        vec![(&compiled_temp, &compiled), (&staged_metadata, &metadata)];
+    if args.keep_package {
+        installs.push((&package, &package_out));
+    }
+    if let Some(embeddings_out) = &args.embeddings_out {
+        installs.push((&staged_embeddings, embeddings_out));
+    }
+    install_artifacts(&installs)?;
     Ok(())
-}
-
-fn output_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn validate_output_destinations(paths: &[&Path]) -> Result<()> {
-    let mut destinations = HashSet::new();
-    for path in paths {
-        let parent = output_parent(path);
-        let canonical_parent = std::fs::canonicalize(parent)
-            .with_context(|| format!("output directory does not exist: {}", parent.display()))?;
-        if !canonical_parent.is_dir() {
-            bail!("output parent is not a directory: {}", parent.display());
-        }
-        let name = path
-            .file_name()
-            .with_context(|| format!("output path has no file name: {}", path.display()))?;
-        if !destinations.insert(canonical_parent.join(name)) {
-            bail!(
-                "output destinations refer to the same path: {}",
-                path.display()
-            );
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => bail!("output already exists: {}", path.display()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
-        }
-    }
-    Ok(())
-}
-
-fn install_artifacts(artifacts: &[(&Path, &Path)]) -> Result<()> {
-    let mut installed = Vec::new();
-    for &(source, destination) in artifacts {
-        if let Err(error) = install_artifact(source, destination) {
-            let mut cleanup_errors = Vec::new();
-            for path in installed.into_iter().rev() {
-                if let Err(cleanup_error) = remove_installed_output(path) {
-                    cleanup_errors.push(cleanup_error.to_string());
-                }
-            }
-            if !cleanup_errors.is_empty() {
-                return Err(error.context(format!("cleanup failed: {}", cleanup_errors.join("; "))));
-            }
-            return Err(error);
-        }
-        installed.push(destination);
-    }
-    Ok(())
-}
-
-fn install_artifact(source: &Path, destination: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(destination) {
-        Ok(_) => bail!("output already exists: {}", destination.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspect {}", destination.display()));
-        }
-    }
-    std::fs::rename(source, destination)
-        .with_context(|| format!("install {}", destination.display()))
-}
-
-fn remove_installed_output(path: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect installed output {}", path.display()))?;
-    if metadata.is_dir() {
-        std::fs::remove_dir_all(path)
-            .with_context(|| format!("remove incomplete output {}", path.display()))
-    } else {
-        std::fs::remove_file(path)
-            .with_context(|| format!("remove incomplete output {}", path.display()))
-    }
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut stream = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
-    loop {
-        let count = stream.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    Ok(hex::encode(hash.finalize()))
-}
-
-#[cfg(target_os = "macos")]
-fn compile_package(path: &Path) -> Result<PathBuf> {
-    use std::sync::mpsc;
-
-    use anyhow::anyhow;
-    use block2::RcBlock;
-    use objc2_core_ml::MLModel;
-    use objc2_foundation::{NSError, NSString, NSURL};
-
-    let source = path.to_str().context("ANE package path is not UTF-8")?;
-    let url = NSURL::fileURLWithPath(&NSString::from_str(source));
-    let (tx, rx) = mpsc::channel::<Result<PathBuf>>();
-    let callback = RcBlock::new(move |compiled: *mut NSURL, error: *mut NSError| {
-        let result = unsafe { compiled.as_ref() }
-            .and_then(NSURL::path)
-            .map(|path| PathBuf::from(path.to_string()))
-            .ok_or_else(|| anyhow!("Core ML compilation failed: {error:p}"));
-        let _ = tx.send(result);
-    });
-    unsafe { MLModel::compileModelAtURL_completionHandler(&url, &callback) };
-    rx.recv()
-        .context("Core ML compiler did not return a result")?
-}
-
-#[cfg(not(target_os = "macos"))]
-fn compile_package(_path: &Path) -> Result<PathBuf> {
-    bail!("Core ML compilation requires macOS");
 }
 
 #[cfg(test)]

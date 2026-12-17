@@ -527,7 +527,6 @@ impl IterationScheduler {
 
     /// Registers or clears the off-primary draft ETA provider used when
     /// coalescing verification cohorts.
-    #[allow(dead_code)]
     pub(crate) fn set_off_primary_draft_eta(&self, provider: Option<OffPrimaryDraftEtaFn>) {
         self.shared
             .direct_sessions

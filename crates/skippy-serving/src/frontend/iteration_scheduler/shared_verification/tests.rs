@@ -19,6 +19,7 @@ pub(in crate::frontend::iteration_scheduler) fn operation(
             sampling: None,
             base_position: 0,
         },
+        pending_projection: None,
         cancellation: None,
         complete: Box::new(|_, _, _| {}),
     }

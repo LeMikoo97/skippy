@@ -1,0 +1,23 @@
+[package]
+name = "skippy-ane-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = ["crates-io"]
+description = "Std-only work-unit planning and runtime coordinator for Apple Neural Engine dispatches"
+repository.workspace = true
+readme = "README.md"
+categories = ["concurrency", "artificial-intelligence"]
+
+[features]
+default = []
+ane-async = ["skippy-offload/async"]
+
+[dependencies]
+skippy-offload = { path = "../skippy-offload", version = "0.80.0" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

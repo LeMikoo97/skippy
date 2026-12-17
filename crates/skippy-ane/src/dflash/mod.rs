@@ -2,12 +2,16 @@
 
 #[cfg(feature = "conversion")]
 pub mod conversion;
+pub(crate) mod gguf_rows;
 pub mod profile;
 
 #[cfg(target_os = "macos")]
 mod runtime;
 
-#[cfg(target_os = "macos")]
-pub use runtime::AneDraft;
+pub use gguf_rows::{GgufOutputHeadProjector, OutputHeadProjector};
 #[cfg(all(target_os = "macos", feature = "conversion"))]
 pub use runtime::PairedGguf;
+#[cfg(all(target_os = "macos", feature = "ane-scheduler"))]
+pub use runtime::schedule_ane_grant;
+#[cfg(target_os = "macos")]
+pub use runtime::{AneDraft, AneProposal, PendingAneOutput, PendingAneProposal};
