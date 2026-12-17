@@ -251,12 +251,11 @@ impl VerifyBatchCapability {
     /// Maximum lanes of equal `width` that fit in one shared verify forward.
     pub const fn max_lanes_for_width(self, width: NonZeroUsize) -> usize {
         let by_tokens = self.max_tokens.get() / width.get();
-        let capped = if by_tokens < self.max_lanes.get() {
+        if by_tokens < self.max_lanes.get() {
             by_tokens
         } else {
             self.max_lanes.get()
-        };
-        if capped == 0 { 1 } else { capped }
+        }
     }
 
     /// Whether `lanes` windows of equal `width` fit within this capability.

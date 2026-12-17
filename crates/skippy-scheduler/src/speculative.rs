@@ -525,9 +525,9 @@ impl<S: Copy + Eq + Hash> DraftPlan<S> {
         max_lanes: NonZeroUsize,
     ) -> Self {
         let cap = max_lanes.get();
-        let mut selected = Vec::with_capacity(cap);
+        let mut selected = Vec::new();
         let mut deferred = Vec::new();
-        let mut seen = HashSet::with_capacity(cap);
+        let mut seen = HashSet::new();
         for candidate in candidates {
             if selected.len() < cap && seen.insert(candidate.session) {
                 selected.push(candidate);
@@ -579,8 +579,9 @@ impl<S: Copy + Eq + Hash> VerifyBatchSelection<S> {
             };
         };
         let width = head.width;
-        let max_batch = capability.max_lanes_for_width(width);
-        let mut selected = Vec::with_capacity(max_batch);
+        // A head wider than the shared budget still runs independently.
+        let max_batch = capability.max_lanes_for_width(width).max(1);
+        let mut selected = Vec::new();
         let mut deferred = Vec::new();
         let mut blocked_sessions = HashSet::new();
         blocked_sessions.insert(head.session);
@@ -629,7 +630,7 @@ impl<S: Copy + Eq + Hash> VerifyBatchSelection<S> {
                 blocked.insert(anchor.session);
                 let mut picked = vec![false; candidates.len()];
                 picked[start] = true;
-                let mut selected = Vec::with_capacity(max_batch);
+                let mut selected = Vec::new();
                 selected.push(anchor);
                 for (offset, candidate) in candidates[start + 1..].iter().enumerate() {
                     if selected.len() < max_batch
@@ -704,6 +705,49 @@ mod tests {
         assert_eq!(session.serial_since_probe(), 0);
         assert!(policy.cost(&key, next.lanes).is_none());
         assert!(session.next_drafts(&mut policy, 4) > 0);
+    }
+
+    #[test]
+    fn unlimited_draft_cap_does_not_reserve_empty_lanes() {
+        let plan = DraftPlan::<u8>::new([], NonZeroUsize::MAX);
+        assert!(plan.selected().is_empty() && plan.deferred().is_empty());
+    }
+
+    #[test]
+    fn unlimited_verify_cap_reserves_only_candidates() {
+        let cap = VerifyBatchCapability {
+            max_lanes: NonZeroUsize::MAX,
+            max_tokens: NonZeroUsize::MAX,
+        };
+        let item = |session, width| VerifyCandidate {
+            session,
+            width: nz(width),
+        };
+        let queue = [item(1, 2), item(2, 1), item(3, 1)];
+        let (batch, skipped) = VerifyBatchSelection::select_with_singleton_skip(&queue, cap, true);
+        assert!(skipped);
+        assert_eq!(batch.selected(), &queue[1..]);
+    }
+
+    #[test]
+    fn oversized_window_has_zero_shared_capacity_and_a_singleton_fallback() {
+        let cap = VerifyBatchCapability {
+            max_lanes: nz(4),
+            max_tokens: nz(8),
+        };
+        assert_eq!(cap.max_lanes_for_width(nz(16)), 0);
+        let first = VerifyCandidate {
+            session: 1,
+            width: nz(16),
+        };
+        let next = VerifyCandidate {
+            session: 2,
+            width: nz(16),
+        };
+        let batch = VerifyBatchSelection::new([first, next], cap);
+        assert_eq!(batch.selected(), &[first]);
+        assert_eq!(batch.deferred(), &[next]);
+        assert!(!batch.can_share());
     }
 
     #[test]
