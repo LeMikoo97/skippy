@@ -285,6 +285,8 @@ fn shared_verification_timing_isolates_each_lanes_finish_duration() {
     assert!(fast_outcome.runtime_lock_hold_ms < 6.0);
 }
 
+// Telemetry capture exists only in the tracing build; the disabled build has no events to assert on.
+#[cfg(feature = "trace")]
 #[test]
 fn shared_verification_telemetry_is_not_emitted_when_batch_does_not_succeed() {
     let config = StageConfig {
