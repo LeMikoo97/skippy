@@ -257,6 +257,22 @@ class ConversationTests(unittest.TestCase):
                          ["sharegpt", "32", "4", "ignore_eos:true"])
         self.assertFalse([arg for arg in chat if arg.startswith("--synthetic") or arg == "--scenario"])
 
+    def test_a_point_with_no_warmup_requests_passes_no_warmup_count_to_aiperf(self):
+        # AIPerf 0.14 rejects --warmup-request-count 0 and runs no warmup phase without the flag.
+        gen = {"id": "p1", "concurrency": 8, "depth": 2048, "input_tokens": 512, "output_tokens": 128,
+               "requests": 32}
+        sharegpt = CONVERSATIONS["points"][1]
+        for warmup in (0, 2):
+            profile = profile_args("http://e", gen, "m@r", "/t", warmup, Path("/a"))
+            chat = conversation_args("http://e", sharegpt, "m@r", "/t", warmup, Path("/a"), 16384,
+                                     {"alias": "sharegpt"})
+            for args in (profile, chat):
+                self.assertEqual("--warmup-request-count" in args, warmup > 0)
+                if warmup:
+                    self.assertEqual(args[args.index("--warmup-request-count") + 1], "2")
+        self.assertEqual(performance_load.warmup_args(0), [])
+        self.assertEqual(performance_load.warmup_args(2), ["--warmup-request-count", "2"])
+
     def test_a_conversation_point_checks_its_pin_before_and_after_even_when_aiperf_fails(self):
         from subprocess import CalledProcessError
         from tempfile import TemporaryDirectory

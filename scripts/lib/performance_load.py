@@ -94,6 +94,13 @@ def common_args(endpoint, point, coordinate, tokenizer_path, directory):
     ]
 
 
+def warmup_args(warmup):
+    """AIPerf's warmup request count. A count of 0 leaves it out: AIPerf 0.14 rejects
+    `--warmup-request-count 0`, and with no count and no duration it runs no warmup phase, so
+    the point's first request reaches the server as it was left."""
+    return ["--warmup-request-count", str(warmup)] if warmup else []
+
+
 def conversation_args(endpoint, point, coordinate, tokenizer_path, warmup, directory, context, corpus):
     args = [*common_args(endpoint, point, coordinate, tokenizer_path, directory),
             "--public-dataset", corpus["alias"]]
@@ -108,14 +115,14 @@ def conversation_args(endpoint, point, coordinate, tokenizer_path, warmup, direc
         return args + (["--unsafe-override"] if point["duration_s"] < AGENTX_MINIMUM_S else [])
     # Each turn asks for its recorded reply's length and gets all of it, so every arm
     # generates the same tokens whatever its model would have stopped at.
-    return args + ["--request-count", str(point["requests"]), "--warmup-request-count", str(warmup),
+    return args + ["--request-count", str(point["requests"]), *warmup_args(warmup),
                    "--extra-inputs", "ignore_eos:true"]
 
 
 def profile_args(endpoint, point, coordinate, tokenizer_path, warmup, directory, rate=None):
     args = [
         *common_args(endpoint, point, coordinate, tokenizer_path, directory),
-        "--request-count", str(point["requests"]), "--warmup-request-count", str(warmup),
+        "--request-count", str(point["requests"]), *warmup_args(warmup),
         "--synthetic-input-tokens-mean", str(point["input_tokens"]),
         "--synthetic-input-tokens-stddev", "0", "--output-tokens-mean", str(point["output_tokens"]),
         "--output-tokens-stddev", "0", "--extra-inputs", "ignore_eos:true",

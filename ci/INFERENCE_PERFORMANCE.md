@@ -274,7 +274,8 @@ conversation re-reads its own growing prefix the way a chat client does:
 Generated points with `depth > 0` may set `prefix_pool_size` (defaulting to
 `concurrency`) to fan multiple lanes onto fewer shared prefixes or oversubscribe
 exact-state retention caps. Any point after the first on a server may set
-`"restart_before": true` (and an optional per-point `warmup_requests`, such as `0`)
+`"restart_before": true` (and an optional per-point `warmup_requests`, such as `0`,
+which passes AIPerf no warmup count so it runs no warmup phase)
 to restart the server while keeping its isolated L3 disk cache directory intact.
 
 Every Skippy measurement step receives its own temporary `--kv-cache-disk-dir`
