@@ -5447,6 +5447,7 @@ dependencies = [
  "skippy-cache",
  "skippy-config",
  "skippy-coordinator",
+ "skippy-events",
  "skippy-ffi",
  "skippy-hf-hub",
  "skippy-inference-api",
