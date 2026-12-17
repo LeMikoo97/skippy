@@ -451,6 +451,37 @@ def rounds(o):
         m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
         m['valid'] = 1.0 if o.get('valid') else 0.0
         m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_arms') else 0.0
+    elif k == 'm6bns-fainner':
+        # round 52 c20 of the M6 climb: the FLASH_ATTN_EXT vec kernel with its inner products in half (qk / hv) against the kept arm at
+        # depth 0 (tools/m6bns_fainner.py writes the file); the candidate = the arm with the larger paired mean; KEPT / REVERT
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        for name, arm in (o.get('arms') or {}).items():
+            m['tps/' + name] = f(arm.get('mean_tps'))
+            m['tps_robust/' + name] = f(arm.get('robust_mean_tps'))
+        g = o.get('kept_vs_old_d0') or {}
+        m['gain_pct/kept_vs_old'] = f(g.get('mean_pct'))
+        m['se_pct/kept_vs_old'] = f(g.get('se_pct'))
+        for lab, a in (o.get('arms_decision') or {}).items():
+            g = a.get('gain_d0') or {}
+            m['gain_pct/' + lab] = f(g.get('mean_pct'))
+            m['se_pct/' + lab] = f(g.get('se_pct'))
+            m['pairs_in_favour/' + lab] = f(g.get('pairs_in_favour'))
+            m['n_pairs/' + lab] = f(g.get('n'))
+            m['robust_gain_pct/' + lab] = f(g.get('robust_gain_pct'))
+            g7 = a.get('gain_d7_reported_only') or {}
+            m['gain_d7_pct/' + lab] = f(g7.get('mean_pct'))
+            g0 = a.get('gain_d0_vs_old') or {}
+            m['gain_vs_old_pct/' + lab] = f(g0.get('mean_pct'))
+            m['candidate/' + lab] = 1.0 if o.get('kept_arm') == lab else 0.0
+        m['bar_pct'] = f(o.get('bar_pct'))
+        m['kept'] = 1.0 if o.get('decision') == 'KEPT' else 0.0
+        m['revert'] = 1.0 if o.get('decision') == 'REVERT' else 0.0
+        for h in ('CONFIRMED', 'FALSIFIED', 'UNRESOLVED'):
+            m['hypothesis_' + h.lower()] = 1.0 if o.get('hypothesis') == h else 0.0
+        m['v3/kept_vs_r50_pct'] = f((o.get('v3') or {}).get('diff_pct'))
+        m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
+        m['valid'] = 1.0 if o.get('valid') else 0.0
+        m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_arms') else 0.0
     elif k == 'm3uns-c12':
         # round 34 c12: the tuning-log A/B of the M3 Ultra climb (tools/m3uns_c12.py writes the file): the c6 A/B metrics plus the proof
         # of this round (the MUL_MV_ID_TUNING lines per decode run: 0 with the switch set, above 0 in the kept runs; identical step numbers)
@@ -526,6 +557,11 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
                               '(old-d7 | new-<label>-d7 for kept, pf2, pf4 | new-<label>-d0 for the same | old-d0), the software-pipelined '
                               'chunk loop of the MoE gate_up iq2_xxs GEMV of the bundle 2294f890b023 behind GGML_METAL_IQ2XXS_MV=<pf2|pf4> on the kept env, '
                               'GGML_METAL_C6_DISPATCH=1 in every new arm (kept = the selector unset, cg_oh), decision each new-<label>-d0 vs new-kept-d0, '
+                              'the candidate = the larger paired mean; KEPT at the +1.0 pct bar as written, else REVERT',
+             'm6bns-fainner': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, eight cells x 6 '
+                              '(old-d7 | new-<label>-d7 for kept, qk, hv | new-<label>-d0 for the same | old-d0), the inner products of the '
+                              'FLASH_ATTN_EXT vec kernel of the bundle 9560744f4f04 in half behind GGML_METAL_FA_VEC_INNER=<qk|hv> on the kept env, '
+                              'GGML_METAL_C6_DISPATCH=1 in every new arm (kept = the selector unset, f32), decision each new-<label>-d0 vs new-kept-d0, '
                               'the candidate = the larger paired mean; KEPT at the +1.0 pct bar as written, else REVERT',
              'm3uns-c12': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, six arms x 6 '
                           '(old-d7 | new-kept-d7 | new-kept-d0 | new-c12-d7 | new-c12-d0 | old-d0), decision new-c12-d0 vs new-kept-d0, '
