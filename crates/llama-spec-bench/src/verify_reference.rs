@@ -114,6 +114,26 @@ pub(super) fn run(args: &Args, target: &StageModel, baselines: &[Baseline]) -> R
     Ok(())
 }
 
+/// Group each round by actual window length, preserving the original lane indices.
+fn reference_windows(
+    lengths: &[usize],
+    width: usize,
+) -> Result<impl Iterator<Item = (std::ops::Range<usize>, Vec<usize>)> + '_> {
+    let longest = *lengths.iter().max().context("no reference lanes")?;
+    Ok((0..longest).step_by(width).flat_map(move |offset| {
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for (index, &length) in lengths.iter().enumerate() {
+            if offset < length {
+                let end = offset.saturating_add(width).min(length);
+                groups.entry(end).or_default().push(index);
+            }
+        }
+        groups
+            .into_iter()
+            .map(move |(end, lanes)| (offset..end, lanes))
+    }))
+}
+
 /// Forces identical continuations through a shared target without attaching
 /// any draft, so cross-sequence kernel numerics can be inspected directly.
 fn trace_shared(
@@ -122,18 +142,11 @@ fn trace_shared(
     width: usize,
 ) -> Result<(Vec<Vec<TokenLogprobs>>, usize)> {
     use skippy_runtime::{StageSession, verification_batch::VerifyBatchRequest};
-    let length = baselines
-        .first()
-        .context("no reference lanes")?
-        .generation
-        .tokens
-        .len();
-    ensure!(
-        baselines
-            .iter()
-            .all(|baseline| baseline.generation.tokens.len() == length),
-        "shared reference tracing requires equal continuation lengths"
-    );
+    let lengths: Vec<_> = baselines
+        .iter()
+        .map(|b| b.generation.tokens.len())
+        .collect();
+    let windows = reference_windows(&lengths, width)?;
     let mut sessions = Vec::new();
     let mut inputs = Vec::new();
     for baseline in baselines {
@@ -147,7 +160,7 @@ fn trace_shared(
                 .context("empty reference prompt")?,
         ];
         tokens.extend_from_slice(&baseline.generation.tokens);
-        tokens.truncate(length);
+        tokens.truncate(baseline.generation.tokens.len());
         inputs.push(tokens);
     }
     let sampling = SamplingConfig {
@@ -158,30 +171,41 @@ fn trace_shared(
     };
     let mut rows = vec![Vec::new(); baselines.len()];
     let mut forwards = 0;
-    for offset in (0..length).step_by(width) {
-        let end = (offset + width).min(length);
-        let bases: Vec<_> = sessions.iter().map(StageSession::token_count).collect();
-        let mut requests: Vec<_> = sessions
-            .iter_mut()
-            .zip(&inputs)
-            .map(|(session, inputs)| VerifyBatchRequest {
-                session,
-                token_ids: &inputs[offset..end],
-                sampling: Some(&sampling),
-            })
-            .collect();
-        StageSession::verify_batch_sampled(&mut requests)?;
-        forwards += 1;
-        for (index, request) in requests.into_iter().enumerate() {
-            let chunk_rows = request.session.take_token_logprobs()?;
+    for (range, lanes) in windows {
+        if let [index] = lanes.as_slice() {
+            trace_chunk(
+                &mut sessions[*index],
+                &inputs[*index][range.clone()],
+                &sampling,
+                false,
+            )?;
+        } else {
+            let bases: Vec<_> = lanes.iter().map(|&i| sessions[i].token_count()).collect();
+            let mut requests: Vec<_> = sessions
+                .iter_mut()
+                .enumerate()
+                .filter(|(index, _)| lanes.binary_search(index).is_ok())
+                .map(|(index, session)| VerifyBatchRequest {
+                    session,
+                    token_ids: &inputs[index][range.clone()],
+                    sampling: Some(&sampling),
+                })
+                .collect();
+            StageSession::verify_batch_sampled(&mut requests)?;
+            forwards += 1;
+            for (request, base) in requests.into_iter().zip(bases) {
+                request
+                    .session
+                    .retire_verify_checkpoint(base, range.len() as u64)?;
+            }
+        }
+        for index in lanes {
+            let chunk_rows = sessions[index].take_token_logprobs()?;
             ensure!(
-                !chunk_rows.is_empty() && chunk_rows.len() <= end - offset,
+                !chunk_rows.is_empty() && chunk_rows.len() <= range.len(),
                 "missing shared trace logprobs"
             );
             rows[index].extend(chunk_rows);
-            request
-                .session
-                .retire_verify_checkpoint(bases[index], (end - offset) as u64)?;
         }
         if rows.iter().zip(baselines).any(|(rows, baseline)| {
             rows.iter()
@@ -250,4 +274,33 @@ fn trace_chunk(
         session.retire_verify_checkpoint(start, chunk.len() as u64)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unequal_continuations_share_only_matching_windows() {
+        let windows = reference_windows(&[6, 9], 4).unwrap().collect::<Vec<_>>();
+        assert_eq!(
+            windows,
+            [
+                (0..4, vec![0, 1]),
+                (4..6, vec![0]),
+                (4..8, vec![1]),
+                (8..9, vec![1]),
+            ]
+        );
+    }
+
+    #[test]
+    fn matching_short_tails_share_a_forward_and_empty_lanes_stop() {
+        let windows = reference_windows(&[6, 6, 0], 4)
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(windows, [(0..4, vec![0, 1]), (4..6, vec![0, 1])]);
+        let equal = reference_windows(&[6, 6], 4).unwrap().collect::<Vec<_>>();
+        assert_eq!(equal, windows);
+    }
 }
