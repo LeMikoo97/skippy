@@ -1,6 +1,5 @@
 //! Actual local product command, with declared byte fixtures and no ABI or network invocation.
-#[path = "../src/layer_package_inspection/fixtures.rs"]
-mod fixtures;
+use super::fixtures;
 use std::{fs, process::Command};
 #[test]
 fn actual_cli_checks_full_cache_and_refuses_missing_projector_before_output() {

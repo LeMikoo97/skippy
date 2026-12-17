@@ -62,6 +62,7 @@ impl KvStageIntegration {
         Ok(())
     }
 
+    /// Whether a durable record of `kind` holds every part of this stage's prefix.
     pub(super) fn native_payload_is_complete(
         &self,
         kind: skippy_cache::ExactStatePayloadKind,
@@ -69,8 +70,19 @@ impl KvStageIntegration {
         if !self.records_resident_prefixes() {
             return kind != skippy_cache::ExactStatePayloadKind::RecurrentOnly;
         }
+        if !self.page_is_complete() {
+            return kind == skippy_cache::ExactStatePayloadKind::FullState;
+        }
         self.resident_checkpoint_shape()
             .is_some_and(|shape| shape.payload_kind() == kind)
+    }
+
+    /// Whether a KV page with the recurrent state covers the stage: false
+    /// while it keeps cell tiers a page leaves out, such as an indexer key
+    /// cache, which only whole state carries.
+    fn page_is_complete(&self) -> bool {
+        self.loaded_memory_cache
+            .is_none_or(|capabilities| capabilities.kv_recurrent)
     }
 
     /// The parts a resident prefix of this stage is checkpointed by.
@@ -129,16 +141,25 @@ impl KvStageIntegration {
         identity: &PrefillKvIdentity,
     ) -> Result<bool> {
         let mut capture = None;
-        const SESSION: &str = "test-durable-prefix-capture";
-        runtime.ensure_session_active(SESSION)?;
+        const IDLE_SESSION: &str = "test-durable-prefix-capture";
+        let active = runtime.active_session_id();
+        let session = match active.as_deref() {
+            Some(session) => session,
+            None => {
+                runtime.ensure_session_active(IDLE_SESSION)?;
+                IDLE_SESSION
+            }
+        };
         let result = loop {
-            match self.advance_prefix_capture(runtime, SESSION, identity, &mut capture) {
+            match self.advance_prefix_capture(runtime, session, identity, &mut capture) {
                 Ok(std::ops::ControlFlow::Continue(())) => {}
                 Ok(std::ops::ControlFlow::Break(committed)) => break Ok(committed),
                 Err(error) => break Err(error),
             }
         };
-        runtime.drop_session_timed(SESSION)?;
+        if active.is_none() {
+            runtime.drop_session_timed(IDLE_SESSION)?;
+        }
         result
     }
 }
@@ -157,5 +178,60 @@ mod tests {
         drop(claim);
         assert!(NativeOffloadClaim::acquire(&claims, "model", &[1, 2]).is_some());
         assert!(claims.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_resident_prefix_is_durable_only_as_the_representation_its_page_covers() {
+        use skippy_cache::ExactStatePayloadKind;
+        use skippy_protocol::{StageConfig, StageKvCacheConfig, StageKvCacheMode};
+        let config = StageConfig {
+            kv_cache: Some(StageKvCacheConfig {
+                mode: StageKvCacheMode::LookupRecord,
+                max_entries: 64,
+                max_bytes: 0,
+                l2_max_bytes: 128,
+                l1_checkpoint_max_bytes: None,
+                exact_max_bytes: None,
+                codec: Default::default(),
+                min_tokens: 1,
+                shared_prefix_stride_tokens: 128,
+                shared_prefix_record_limit: 2,
+                prefill_admission: Default::default(),
+                retention: Default::default(),
+                persistence: None,
+            }),
+            ..StageConfig::default()
+        };
+        for (kv_recurrent, durable) in [
+            (true, ExactStatePayloadKind::KvRecurrent),
+            (false, ExactStatePayloadKind::FullState),
+        ] {
+            let integration = KvStageIntegration::from_loaded_model_with_l3_manager(
+                &config,
+                Some(skippy_runtime::ModelStateKind::Hybrid),
+                Some(MemoryCacheCapabilities {
+                    resident: true,
+                    resident_attention: true,
+                    resident_checkpoint: true,
+                    kv_recurrent,
+                    full_state: true,
+                }),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            for kind in [
+                ExactStatePayloadKind::KvRecurrent,
+                ExactStatePayloadKind::FullState,
+                ExactStatePayloadKind::RecurrentOnly,
+            ] {
+                assert_eq!(
+                    integration.native_payload_is_complete(kind),
+                    kind == durable,
+                    "{kind:?}"
+                );
+            }
+        }
     }
 }

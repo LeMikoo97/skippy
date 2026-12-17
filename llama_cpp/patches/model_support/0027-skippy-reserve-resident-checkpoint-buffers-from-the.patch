@@ -1,4 +1,4 @@
-From 17389ede1de22445d54d1e4b84ebea8b073cb5eb Mon Sep 17 00:00:00 2001
+From 93df83510becf2df63076b89d5491ed6c80e3d89 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 19:23:26 +1100
 Subject: [PATCH] skippy: reserve resident checkpoint buffers from the cache
@@ -131,10 +131,10 @@ index 2077ca1fb79a6e08e2deb9a8ac93b4f089917edf..aa254681b60935d960fe9d92c8933eda
      return 0;
  }
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index e38d8755b2eafa4d5da9dc3fa663a5a2a715995d..b6b25ad5c1818fb77f8d468b48a321b40167f45d 100644
+index 713fd73c996a2f6e3392dc545e49dab56b4c291a..2b96be4aac4f7449e015d2ccd9066be1ce0523d2 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -758,6 +758,17 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+@@ -946,6 +946,17 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
      const auto source_page = export_page(source, prefix.size());
      snapshot persistent(source, false);
      CHECK(model->checkpoint_pool.buffer_size() == persistent.recurrent.size());

@@ -1,4 +1,4 @@
-From 295fe4dd67aeed96b1159a0311f83c136eaa014c Mon Sep 17 00:00:00 2001
+From 5ba7b22f2d53b2669283244a8bc9b312711ca44b Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Tue, 8 Dec 2026 13:11:49 -0600
 Subject: [PATCH] skippy: use f32 tile attention for ROCm receipts

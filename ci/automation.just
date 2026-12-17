@@ -34,6 +34,7 @@ inference-contracts:
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_host.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_markdown.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_nightly.py
+    @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_noise_band.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_performance_contracts.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_performance_nightly.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_performance_publish.py
@@ -54,6 +55,7 @@ automation-contracts: inference-contracts ci-vulkan-contracts
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_windows_vm_profile.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_process_environment.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/automation_contracts.py
+    @"{{ automation_python }}" scripts/tests/justfile_contracts.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_process_contracts.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_smoke_readiness.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_product_contracts.py

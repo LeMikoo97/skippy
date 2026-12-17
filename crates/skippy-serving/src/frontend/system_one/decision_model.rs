@@ -9,15 +9,16 @@ use skippy_inference_api::{
     generation::GenerationRequest, generation::GenerationResponse,
 };
 use skippy_runtime::DecisionModel;
-use tokio::task;
+use tokio::{sync::Semaphore, task};
 
-use super::run_on_model;
+use super::{CancelDecisionOnDrop, run_on_model};
 
 /// Serves `POST /v1/decisions` and `POST /v1/systemone` from a native decision model.
 #[derive(Clone)]
 pub struct DecisionModelBackend {
     model_id: String,
     model: Arc<dyn DecisionModel + Send + Sync>,
+    lane: Arc<Semaphore>,
 }
 
 impl DecisionModelBackend {
@@ -25,6 +26,7 @@ impl DecisionModelBackend {
         Self {
             model_id: model_id.into(),
             model,
+            lane: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -47,14 +49,47 @@ impl InferenceBackend for DecisionModelBackend {
     }
 
     async fn system_one(&self, request: SystemOneRequest) -> InferenceResult<SystemOneResponse> {
+        self.system_one_with_context(request, InferenceRequestContext::new())
+            .await
+    }
+
+    async fn system_one_with_context(
+        &self,
+        request: SystemOneRequest,
+        context: InferenceRequestContext,
+    ) -> InferenceResult<SystemOneResponse> {
+        let cancellation = context.cancellation_token();
+        let mut cancel_on_drop = CancelDecisionOnDrop(Some(cancellation.clone()));
+        // Dedicated decision models serialize native reads. Queue here so
+        // cancelled waiters never consume a blocking worker or native lane.
+        let permit = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return Err(InferenceError::cancelled("decision request cancelled"));
+            }
+            permit = self.lane.clone().acquire_owned() => {
+                permit.map_err(|_| InferenceError::cancelled("decision lane is closed"))?
+            }
+        };
         let backend = self.clone();
-        task::spawn_blocking(crate::telemetry::trace_context::propagate(move || {
-            run_on_model(backend.model.as_ref(), &backend.model_id, request)
+        let result = task::spawn_blocking(crate::telemetry::trace_context::propagate(move || {
+            let _permit = permit;
+            let result = run_on_model(
+                backend.model.as_ref(),
+                &backend.model_id,
+                request,
+                context.cancellation_token(),
+            );
+            // Keep the execution lease until the blocking model call exits.
+            drop(context);
+            result
         }))
         .await
         .map_err(|error| {
             InferenceError::backend(format!("System One execution task failed: {error}"))
-        })?
+        })?;
+        cancel_on_drop.0 = None;
+        result
     }
 
     async fn chat_completion(
@@ -131,6 +166,157 @@ mod tests {
                 input_tokens: 42,
             })
         }
+    }
+
+    struct ParkedDecision {
+        worker_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        worker_cancelled: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        worker_exit: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl DecisionModel for ParkedDecision {
+        fn decide(&self, _: &DecisionRequest) -> Result<DecisionOutput, DecisionError> {
+            unreachable!("the context-aware path must be used")
+        }
+
+        fn decide_cancellable(
+            &self,
+            _: &DecisionRequest,
+            cancellation: skippy_runtime::DecisionCancellation<'_>,
+        ) -> Result<DecisionOutput, DecisionError> {
+            self.worker_started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            let deadline = std::time::Instant::now() + WAIT_LIMIT;
+            while cancellation.checkpoint().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker was never cancelled"
+                );
+                std::thread::yield_now();
+            }
+            self.worker_cancelled
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            self.worker_exit
+                .lock()
+                .unwrap()
+                .recv_timeout(WAIT_LIMIT)
+                .unwrap();
+            Err(DecisionError::cancelled())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ObservedLease(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl skippy_inference_api::InferenceExecutionLease for ObservedLease {}
+
+    impl Drop for ObservedLease {
+        fn drop(&mut self) {
+            if let Some(released) = self.0.take() {
+                let _ = released.send(());
+            }
+        }
+    }
+
+    const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn request() -> SystemOneRequest {
+        serde_json::from_value(json!({
+            "model": "decision",
+            "state": "pending",
+            "questions": {"work": {"type": "noul"}}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pre_cancelled_decision_does_not_enter_the_model() {
+        let model = Arc::new(FakeModel::default());
+        let backend = DecisionModelBackend::new("decision", model.clone());
+        let context = InferenceRequestContext::new();
+        context.cancel();
+        let error = backend
+            .system_one_with_context(request(), context)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert!(model.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_does_not_enter_the_decision_lane() {
+        let model = Arc::new(FakeModel::default());
+        let backend = DecisionModelBackend::new("decision", model.clone());
+        let _occupied = backend.lane.acquire().await.unwrap();
+        let context = InferenceRequestContext::new();
+        let mut waiting = Box::pin(backend.system_one_with_context(request(), context.clone()));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+
+        context.cancel();
+        let error = tokio::time::timeout(WAIT_LIMIT, waiting)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert!(model.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn abandoning_a_decision_signals_the_worker_and_retains_its_lease() {
+        let (started, worker_started) = tokio::sync::oneshot::channel();
+        let (cancelled, worker_cancelled) = tokio::sync::oneshot::channel();
+        let (finish, worker_exit) = std::sync::mpsc::channel();
+        let (release, mut released) = tokio::sync::oneshot::channel();
+        let backend = DecisionModelBackend::new(
+            "decision",
+            Arc::new(ParkedDecision {
+                worker_started: Mutex::new(Some(started)),
+                worker_cancelled: Mutex::new(Some(cancelled)),
+                worker_exit: Mutex::new(worker_exit),
+            }),
+        );
+        let context = InferenceRequestContext::new().with_execution_scope(
+            skippy_inference_api::InferenceExecutionScope::new(),
+            Arc::new(ObservedLease(Some(release))),
+        );
+        let waiter =
+            task::spawn(async move { backend.system_one_with_context(request(), context).await });
+        tokio::time::timeout(WAIT_LIMIT, worker_started)
+            .await
+            .unwrap()
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(WAIT_LIMIT, worker_cancelled)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            released.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+
+        finish.send(()).unwrap();
+        tokio::time::timeout(WAIT_LIMIT, released)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     async fn post(model: Arc<FakeModel>, path: &str, body: Value) -> (StatusCode, Value) {

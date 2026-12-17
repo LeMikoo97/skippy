@@ -2,6 +2,7 @@
 """Dispatch source-pinned inference qualification and retain native job evidence."""
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -28,7 +29,8 @@ FAILURE = TERMINAL - {"succeeded"}
 # A job JY blocks (for example on an unlinked Hugging Face token) never starts
 # on its own. Allow a short grace for the block to clear, then stop waiting.
 BLOCKED_GRACE = 600
-UNREADABLE = (ConnectionError, TimeoutError, URLError, IncompleteRead, PilotHTTPError)
+UNREADABLE = (ConnectionError, TimeoutError, URLError, IncompleteRead, PilotHTTPError,
+              json.JSONDecodeError)
 
 
 def unjudged(job):
@@ -128,7 +130,7 @@ def launch(pilot, path, body, deadline, split):
         try:
             # The idempotency key makes a resent launch return the same job.
             return pilot.api("POST", path, body, replayable=True)
-        except (RuntimeError, OSError) as error:
+        except (RuntimeError, OSError, json.JSONDecodeError) as error:
             resend = transient(error)
             if resend:
                 print(f"JY unavailable while launching; retrying: {error}", flush=True)

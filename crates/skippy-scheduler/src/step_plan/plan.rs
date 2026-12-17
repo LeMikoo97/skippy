@@ -2,7 +2,7 @@
 //! [`StepPlan::new`], which checks it against the view, so a plan that
 //! breaks the step's limits or a prompt's offer cannot exist.
 
-use super::view::StepView;
+use super::view::{StepMixing, StepView};
 use std::num::NonZeroUsize;
 
 /// Whether the generating requests' rows join the step.
@@ -53,6 +53,21 @@ pub struct Held {
     pub reason: HoldReason,
 }
 
+/// A prefix-cache capture scheduled for this step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedCapture {
+    /// Position in [`StepView::captures`].
+    pub capture: usize,
+}
+
+/// A prefix-cache capture left out of this step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureHeld {
+    /// Position in [`StepView::captures`].
+    pub capture: usize,
+    pub reason: HoldReason,
+}
+
 /// Why a plan was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanError {
@@ -68,6 +83,11 @@ pub enum PlanError {
     OverLanes,
     OverPoolRoom,
     HeldAndPlanned,
+    MixedWhenSeparate,
+    NoSuchCapture,
+    CaptureTwice,
+    CaptureHeldAndPlanned,
+    CaptureHeldTwice,
 }
 
 /// One step: the generating rows, or not, and a chunk of each prompt taken.
@@ -76,6 +96,8 @@ pub struct StepPlan {
     decode: DecodeRows,
     chunks: Vec<PlannedChunk>,
     held: Vec<Held>,
+    captures: Vec<PlannedCapture>,
+    held_captures: Vec<CaptureHeld>,
 }
 
 impl StepPlan {
@@ -92,6 +114,9 @@ impl StepPlan {
         };
         if decode_rows == 0 && chunks.is_empty() {
             return Err(PlanError::Empty);
+        }
+        if view.mixing() == StepMixing::Separate && decode_rows > 0 && !chunks.is_empty() {
+            return Err(PlanError::MixedWhenSeparate);
         }
         let mut step_tokens_left = limits
             .step_tokens
@@ -152,6 +177,46 @@ impl StepPlan {
             decode,
             chunks,
             held,
+            captures: Vec::new(),
+            held_captures: Vec::new(),
+        })
+    }
+
+    pub fn capture(
+        view: &StepView<'_>,
+        captures: Vec<PlannedCapture>,
+        held_captures: Vec<CaptureHeld>,
+    ) -> Result<Self, PlanError> {
+        if captures.is_empty() {
+            return Err(PlanError::Empty);
+        }
+        let mut seen = vec![false; view.captures().len()];
+        for planned in &captures {
+            if planned.capture >= view.captures().len() {
+                return Err(PlanError::NoSuchCapture);
+            }
+            if std::mem::replace(&mut seen[planned.capture], true) {
+                return Err(PlanError::CaptureTwice);
+            }
+        }
+        let mut held_seen = vec![false; view.captures().len()];
+        for hold in &held_captures {
+            if hold.capture >= view.captures().len() {
+                return Err(PlanError::NoSuchCapture);
+            }
+            if seen[hold.capture] {
+                return Err(PlanError::CaptureHeldAndPlanned);
+            }
+            if std::mem::replace(&mut held_seen[hold.capture], true) {
+                return Err(PlanError::CaptureHeldTwice);
+            }
+        }
+        Ok(Self {
+            decode: DecodeRows::None,
+            chunks: Vec::new(),
+            held: Vec::new(),
+            captures,
+            held_captures,
         })
     }
 
@@ -165,6 +230,14 @@ impl StepPlan {
 
     pub fn held(&self) -> &[Held] {
         &self.held
+    }
+
+    pub fn captures(&self) -> &[PlannedCapture] {
+        &self.captures
+    }
+
+    pub fn held_captures(&self) -> &[CaptureHeld] {
+        &self.held_captures
     }
 
     pub fn prompt_tokens(&self) -> usize {
@@ -194,10 +267,14 @@ pub enum StepClass {
     Mixed,
     /// Prompts only, with generating requests left for the next step.
     Separate,
+    CacheCapture,
 }
 
 impl StepClass {
     pub fn of(view: &StepView<'_>, plan: &StepPlan) -> Self {
+        if !plan.captures().is_empty() {
+            return Self::CacheCapture;
+        }
         let generating = !view.generating().is_empty();
         match (plan.decode(), plan.chunks().is_empty()) {
             (DecodeRows::All, true) => Self::DecodeOnly,
@@ -214,6 +291,7 @@ impl StepClass {
             Self::PromptOnly => "prompt_only",
             Self::Mixed => "mixed",
             Self::Separate => "separate",
+            Self::CacheCapture => "cache_capture",
         }
     }
 }

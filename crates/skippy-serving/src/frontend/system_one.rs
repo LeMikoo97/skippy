@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 use skippy_inference_api::{
-    InferenceError, InferenceResult, SystemOneAnswer, SystemOneJson, SystemOneQuestion,
-    SystemOneRequest, SystemOneResponse, SystemOneUsage,
+    CancellationToken, InferenceError, InferenceResult, SystemOneAnswer, SystemOneJson,
+    SystemOneQuestion, SystemOneRequest, SystemOneResponse, SystemOneUsage,
 };
 use skippy_runtime::{
-    DecisionError, DecisionModel, DecisionOutput, DecisionQuestion, DecisionQuestionKind,
-    DecisionRequest, DecisionValue,
+    DecisionCancellation, DecisionError, DecisionModel, DecisionOutput, DecisionQuestion,
+    DecisionQuestionKind, DecisionRequest, DecisionValue,
 };
 
 use crate::frontend::{InferenceBackendMode, StageOpenAiBackend};
@@ -25,6 +25,17 @@ mod decision_model;
 pub use decision_model::DecisionModelBackend;
 pub use decision_model::DecisionModelBackend as LayaSystemOneBackend;
 
+/// Cancels backend work when its frontend future is abandoned.
+struct CancelDecisionOnDrop(Option<CancellationToken>);
+
+impl Drop for CancelDecisionOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancellation) = self.0.take() {
+            cancellation.cancel();
+        }
+    }
+}
+
 /// Jev's bounds on options per question.
 const MAX_CHOICES: usize = 26;
 const MAX_SCORE_LEVELS: usize = 10;
@@ -33,14 +44,19 @@ impl StageOpenAiBackend {
     pub(super) fn run_system_one(
         &self,
         request: SystemOneRequest,
+        cancelled: CancellationToken,
     ) -> InferenceResult<SystemOneResponse> {
         self.validate_system_one_request(&request)?;
         let decision = decision_request(&request)?;
-        let output = self
-            .iteration_scheduler
-            .execute_runtime("system-one-read", move |runtime| {
-                runtime.model.decide(&decision).map_err(decision_error)
-            })?;
+        let output =
+            self.iteration_scheduler
+                .execute_runtime("system-one-read", move |runtime| {
+                    let is_cancelled = || cancelled.is_cancelled();
+                    runtime
+                        .model
+                        .decide_cancellable(&decision, DecisionCancellation::new(&is_cancelled))
+                        .map_err(decision_error)
+                })?;
         response(request, output)
     }
 
@@ -67,10 +83,16 @@ fn run_on_model(
     model: &dyn DecisionModel,
     model_id: &str,
     request: SystemOneRequest,
+    cancelled: CancellationToken,
 ) -> InferenceResult<SystemOneResponse> {
+    let is_cancelled = || cancelled.is_cancelled();
+    let cancellation = DecisionCancellation::new(&is_cancelled);
+    cancellation.checkpoint().map_err(decision_error)?;
     validate_request_fields(&request, model_id)?;
     let decision = decision_request(&request)?;
-    let output = model.decide(&decision).map_err(decision_error)?;
+    let output = model
+        .decide_cancellable(&decision, cancellation)
+        .map_err(decision_error)?;
     response(request, output)
 }
 
@@ -212,6 +234,9 @@ fn decision_value(value: &SystemOneJson) -> DecisionValue {
 }
 
 fn decision_error(error: DecisionError) -> InferenceError {
+    if error.is_cancelled() {
+        return InferenceError::cancelled(error.to_string());
+    }
     match error {
         DecisionError::InvalidRequest(message) => InferenceError::invalid_request(message),
         DecisionError::Unsupported(message) => InferenceError::unsupported(message),

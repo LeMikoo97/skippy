@@ -16,10 +16,10 @@ use skippy_protocol::{
 use skippy_runtime::{ModelStateKind, RuntimeKvPageDesc};
 
 use super::{
-    EXACT_STATE_RECORD_CAPACITY, EXACT_STATE_RECORD_QUEUE_BYTES, ExactStateByteLimits,
-    KvLifecycleEvent, KvLifecycleObserver, KvStageIntegration, PendingExactStateRecord,
-    RadixExactEntry, ResidentSequencePool, StageKvMode, StagePrefixCachePayload,
-    output_tokens::OutputTokenCache,
+    EXACT_STATE_RECORD_CAPACITY, EXACT_STATE_RECORD_QUEUE_BYTES, ExactStateAdmissionBudget,
+    ExactStateByteLimits, KvLifecycleEvent, KvLifecycleObserver, KvStageIntegration,
+    PendingExactStateRecord, RadixExactEntry, ResidentSequencePool, StageKvMode,
+    StagePrefixCachePayload, output_tokens::OutputTokenCache,
 };
 
 use super::cache_payload::{durable_cache_payload, effective_cache_payload};
@@ -35,13 +35,9 @@ use durable_spill::{
 use exact_state_limits::exact_state_byte_limits;
 use exact_state_retention::enforce_exact_state_limits;
 
-// Recurrent and hybrid payloads share the native n_ctx cell pool across
-// sequence lanes, so their exact-state catalog must remain deliberately small.
-const RECURRENT_CACHE_MAX_ENTRIES: usize = 16;
-
-// Operator override for the limit above, in bytes, for workers whose memory
-// headroom does not match the attention-derived estimate. The last indivisible
-// snapshot may exceed it. Zero disables the limit.
+// Operator override for the catalog's hard byte limit, in bytes, for workers
+// whose memory headroom does not match the attention-derived estimate. The
+// last indivisible snapshot may exceed it. Zero disables the limit.
 const EXACT_STATE_MAX_BYTES_ENV: &str = "SKIPPY_KV_CACHE_EXACT_MAX_BYTES";
 
 impl KvStageIntegration {
@@ -103,7 +99,7 @@ impl KvStageIntegration {
             std::env::var_os("SKIPPY_KV_CACHE_PAYLOAD").is_none(),
             "SKIPPY_KV_CACHE_PAYLOAD was removed; the loaded runtime selects complete cache state"
         );
-        let Some(mut cache_config) = effective_cache_config(config) else {
+        let Some(cache_config) = effective_cache_config(config) else {
             return Ok(None);
         };
         let mode = match cache_config.mode {
@@ -129,6 +125,10 @@ impl KvStageIntegration {
         };
         let payload_selection_reason = "loaded_graph_and_memory";
         let dense_without_recurrent = admitted.resident && !admitted.resident_checkpoint;
+        anyhow::ensure!(
+            cache_config.persistence.is_none(),
+            "kv_cache.persistence must be unset because L3 persistence policies are not enforced yet"
+        );
         // Model resolution and package admission own content verification.
         // Reuse their identity instead of reopening model files in the cache.
         let l3_manager = if config.source_model_sha256.is_some() || config.manifest_sha256.is_some()
@@ -166,16 +166,6 @@ impl KvStageIntegration {
                     exact_state_identity_for_stage(config, l3_payload_kind(payload)),
                 )
             });
-        // Complete exporters are admitted by the native graph and memory; state
-        // kind only limits retention for larger recurrent snapshots.
-        if !admitted.resident
-            && matches!(
-                model_state_kind,
-                Some(ModelStateKind::Recurrent | ModelStateKind::Hybrid)
-            )
-        {
-            cache_config.max_entries = cache_config.max_entries.min(RECURRENT_CACHE_MAX_ENTRIES);
-        }
         let mut checkpoint_policy = SparseCheckpointPolicy::from_cache(&cache_config);
         let admission_override = std::env::var(super::scheduling::PREFILL_ADMISSION_ENV).ok();
         let prefill_admission = super::scheduling::resolve_prefill_admission(
@@ -210,6 +200,9 @@ impl KvStageIntegration {
             cache_config.max_bytes,
             cache_config.exact_max_bytes,
             std::env::var(EXACT_STATE_MAX_BYTES_ENV).ok().as_deref(),
+            // Without a native resident tier the exact-state catalog is the
+            // stage's host-RAM checkpoint store, so it owns that budget.
+            (!admitted.resident).then_some(resident_checkpoint_max_bytes),
         );
         let radix = Arc::new(Mutex::new(UnifiedRadixCache::new()));
         let exact_blobs = Arc::new(Mutex::new(CacheBlobStore::default()));
@@ -398,6 +391,7 @@ impl KvStageIntegration {
             exact_state_records_pending,
             admission_outstanding,
             admission_best_effort_outstanding,
+            exact_state_admission_budget: ExactStateAdmissionBudget::for_lanes(config.lane_count),
             #[cfg(test)]
             exact_state_captures_outstanding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -763,15 +757,15 @@ fn store_exact_radix_record_with_codec(
                 // `exact_state_retention`.
                 while radix.stats().recurrent_entries > max_entries {
                     let Some(victim_retention) =
-                        radix.recurrent_victim_retention(RadixExactEntry::retention_priority)
+                        radix.recurrent_victim_retention(RadixExactEntry::retention_rank)
                     else {
                         break;
                     };
-                    if victim_retention > retention_priority {
+                    if victim_retention > retention_priority.as_u64() {
                         break;
                     }
                     let Some(evicted) =
-                        radix.evict_recurrent_by_retention(RadixExactEntry::retention_priority)
+                        radix.evict_recurrent_by_retention(RadixExactEntry::retention_rank)
                     else {
                         break;
                     };
@@ -951,6 +945,7 @@ pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCach
         shared_prefix_record_limit,
         prefill_admission: Default::default(),
         retention: Default::default(),
+        persistence: None,
     })
 }
 
@@ -1002,6 +997,7 @@ mod tests {
 
         fn credit(&self) -> crate::kv_integration::exact_state::ExactStateAdmissionCredit {
             crate::kv_integration::exact_state::ExactStateAdmissionCredit::acquire(
+                ExactStateAdmissionBudget::for_lanes(1),
                 &self.total,
                 &self.best_effort,
                 crate::kv_integration::exact_state::CaptureAdmission::Continuation,
@@ -1023,7 +1019,7 @@ mod tests {
             payload: skippy_cache::ExactStatePayload::full_state(bytes.to_vec()),
             extra: super::super::ExactStateExtra::default(),
             namespace: "model".to_string(),
-            retention_priority: 0,
+            retention_priority: super::super::ExactStateRetentionPriority::default(),
             token_ids: tokens.to_vec(),
             l3_fill_claim: None,
             write_through_l3: true,
@@ -1076,7 +1072,7 @@ mod tests {
                 kv_desc: Some(desc),
             },
             namespace: "model".to_string(),
-            retention_priority: 0,
+            retention_priority: super::super::ExactStateRetentionPriority::default(),
             token_ids: tokens.to_vec(),
             l3_fill_claim: None,
             write_through_l3: true,
@@ -1630,6 +1626,7 @@ mod tests {
             shared_prefix_record_limit: 1,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            persistence: None,
         });
         config
     }
@@ -1653,6 +1650,8 @@ mod reserved_admission_harness {
         StageConfig {
             stage_id: "stage-0".to_string(),
             model_id: NAMESPACE.to_string(),
+            // One lane: the delivery test below walks the budget slot by slot.
+            lane_count: 1,
             kv_cache: Some(StageKvCacheConfig {
                 exact_max_bytes: None,
                 mode: StageKvCacheMode::LookupRecord,
@@ -1666,6 +1665,7 @@ mod reserved_admission_harness {
                 shared_prefix_record_limit: 0,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..StageConfig::default()
         }
@@ -1713,7 +1713,7 @@ mod reserved_admission_harness {
             payload: ExactStatePayload::full_state(vec![1, 2, 3]),
             extra: ExactStateExtra::default(),
             namespace: NAMESPACE.to_string(),
-            retention_priority: 0,
+            retention_priority: crate::kv_integration::ExactStateRetentionPriority::default(),
             token_ids,
             l3_fill_claim: None,
             write_through_l3: true,
@@ -1728,6 +1728,7 @@ mod reserved_admission_harness {
         class: CaptureAdmission,
     ) -> Option<ExactStateAdmissionCredit> {
         ExactStateAdmissionCredit::acquire(
+            kv.exact_state_admission_budget,
             &kv.admission_outstanding,
             &kv.admission_best_effort_outstanding,
             class,

@@ -518,24 +518,6 @@ configs_from(const std::vector<std::shared_ptr<const StagePlan>>& plans) {
 
 } // namespace
 
-std::shared_ptr<const PlanIndex>
-PlanStore::publish(const std::string& key,
-                   const std::vector<std::shared_ptr<const StagePlan>>& plans) {
-    std::shared_ptr<const PlanIndex> current = index_.load(std::memory_order_acquire);
-    for (;;) {
-        if (current->by_key.contains(key)) return current; // a racing publisher won
-        auto next = std::make_shared<PlanIndex>(*current); // copy-on-write
-        next->by_key.emplace(key, plans);
-        // CAS on the index handle: the winner installs its index, the loser's
-        // `current` is refreshed by the failed exchange and the loop observes
-        // the winner.
-        if (index_.compare_exchange_weak(current, next, std::memory_order_acq_rel,
-                                         std::memory_order_acquire)) {
-            return next;
-        }
-    }
-}
-
 std::expected<std::vector<StagePlan>, PlanFailure>
 plan_model_plans(LlamaBackend& backend, const std::string& path,
                  std::span<const LayerRange> ranges) {
@@ -620,7 +602,7 @@ std::expected<PlanLease, PlanFailure> plan_model_stages(LlamaBackend& backend,
     if (const auto found = snapshot->by_key.find(key); found != snapshot->by_key.end()) {
         auto configs = configs_from(found->second);
         if (!configs) return std::unexpected(configs.error());
-        return PlanLease{.configs = std::move(*configs), .pinned = std::move(snapshot)};
+        return PlanLease{std::move(snapshot), std::move(*configs)};
     }
 
     auto planner = StagePlanner::create(inputs);
@@ -643,10 +625,10 @@ std::expected<PlanLease, PlanFailure> plan_model_stages(LlamaBackend& backend,
     for (StagePlan& plan : realized) {
         stored.push_back(std::make_shared<const StagePlan>(std::move(plan)));
     }
-    const std::shared_ptr<const PlanIndex> winner = store.publish(key, stored);
+    std::shared_ptr<const PlanIndex> winner = store.publish(key, stored);
     auto configs = configs_from(winner->by_key.at(key));
     if (!configs) return std::unexpected(configs.error());
-    return PlanLease{.configs = std::move(*configs), .pinned = winner};
+    return PlanLease{std::move(winner), std::move(*configs)};
 }
 
 std::expected<void, PlanFailure> validate_chain(std::span<const StagePlanHandle> plans) {

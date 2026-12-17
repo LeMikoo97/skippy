@@ -173,6 +173,20 @@ impl<L: ModelLookup> InferenceBackend for ModelDispatcher<L> {
     }
 
     async fn system_one(&self, request: SystemOneRequest) -> InferenceResult<SystemOneResponse> {
+        self.system_one_with_context(request, InferenceRequestContext::new())
+            .await
+    }
+
+    async fn system_one_with_context(
+        &self,
+        request: SystemOneRequest,
+        context: InferenceRequestContext,
+    ) -> InferenceResult<SystemOneResponse> {
+        if context.is_cancelled() {
+            return Err(crate::InferenceError::cancelled(
+                "decision request cancelled",
+            ));
+        }
         // A Strands Decider or Jev-shape client may omit `model`; a registry
         // serving exactly one ready model resolves the omission to it. With
         // several ready models the omission stands and `acquire` rejects it.
@@ -182,8 +196,11 @@ impl<L: ModelLookup> InferenceBackend for ModelDispatcher<L> {
         {
             request.model = only.id.clone();
         }
-        let lease = self.0.acquire(&request.model, None).await?;
-        lease.backend.system_one(request).await
+        let lease = self.0.acquire(&request.model, Some(&context)).await?;
+        lease
+            .backend
+            .system_one_with_context(request, context.with_backend_lease(lease.clone()))
+            .await
     }
 
     async fn embeddings(
@@ -245,7 +262,7 @@ impl<L: ModelLookup> InferenceBackend for ModelDispatcher<L> {
         let lease = self.0.acquire(&request.model, Some(&context)).await?;
         let session = lease
             .backend
-            .realtime_transcription(request, context)
+            .realtime_transcription(request, context.with_backend_lease(lease.clone()))
             .await?;
         Ok(retain_realtime(session, lease))
     }
@@ -341,6 +358,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingSystemOneBackend {
         seen: Mutex<Vec<String>>,
+        cancellation: Mutex<Option<crate::CancellationToken>>,
     }
 
     #[async_trait]
@@ -349,10 +367,12 @@ mod tests {
             Ok(vec![ModelObject::new("served-model")])
         }
 
-        async fn system_one(
+        async fn system_one_with_context(
             &self,
             request: SystemOneRequest,
+            context: InferenceRequestContext,
         ) -> InferenceResult<SystemOneResponse> {
+            *self.cancellation.lock().unwrap() = Some(context.cancellation_token());
             self.seen.lock().unwrap().push(request.model.clone());
             Ok(SystemOneResponse {
                 model: request.model,
@@ -427,6 +447,30 @@ mod tests {
         assert_eq!(
             *backend.seen.lock().unwrap(),
             vec!["served-model".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_dispatch_forwards_the_callers_cancellation() {
+        let backend = Arc::new(RecordingSystemOneBackend::default());
+        let dispatcher = ModelDispatcher(FixedRegistry {
+            ids: vec!["served-model".to_string()],
+            backend: backend.clone(),
+        });
+        let context = InferenceRequestContext::new();
+        dispatcher
+            .system_one_with_context(system_one_request("served-model"), context.clone())
+            .await
+            .unwrap();
+        context.cancel();
+        assert!(
+            backend
+                .cancellation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_cancelled()
         );
     }
 

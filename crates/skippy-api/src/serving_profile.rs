@@ -192,7 +192,9 @@ fn resolve_stage(
             sources.entry(key.clone()).or_insert(ValueLayer::Base);
         }
     }
-    let stage: StageConfig = serde_json::from_value(stage).context("invalid runtime settings")?;
+    let mut stage: StageConfig =
+        serde_json::from_value(stage).context("invalid runtime settings")?;
+    crate::family_policy::apply_default_n_ubatch(&mut stage);
     validate_stage(&stage)?;
     Ok(stage)
 }
@@ -227,7 +229,9 @@ pub fn apply_stage_overrides(base: &StageConfig, patch: Value) -> Result<StageCo
     }
     let mut value = serde_json::to_value(base)?;
     merge(&mut value, patch);
-    let config = serde_json::from_value(value).context("invalid runtime settings")?;
+    let mut config: StageConfig =
+        serde_json::from_value(value).context("invalid runtime settings")?;
+    crate::family_policy::apply_default_n_ubatch(&mut config);
     validate_stage(&config)?;
     Ok(config)
 }

@@ -1,4 +1,4 @@
-From f1c78824e186bd62caa66daa3bb42d484ab9cc5a Mon Sep 17 00:00:00 2001
+From 7d5c3d6d635b780f3b03cfb7e53e18368079d1ac Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Fri, 6 Nov 2026 10:37:00 -0800
 Subject: [PATCH] models: add Qwen3-MoE native MTP

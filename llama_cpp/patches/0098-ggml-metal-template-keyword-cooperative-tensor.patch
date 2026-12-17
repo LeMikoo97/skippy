@@ -1,0 +1,71 @@
+From c631514dbcd1a4615ab9fa0158da98595c087d37 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 15 Dec 2026 09:32:03 +1100
+Subject: [PATCH] ggml-metal: add template keyword for dependent cooperative
+ tensor calls
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.m         | 4 ++--
+ ggml/src/ggml-metal/kernels/conv.metal          | 2 +-
+ ggml/src/ggml-metal/kernels/mul_mm_tensor.metal | 6 +++---
+ 3 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 8bbea9a496d33f20f912096379edf81f9e876102..9e4dd824c21512b179c5b54dd30b3f25a100fb6e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1569,7 +1569,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+                         "        matmul2d_descriptor(16, 16, dynamic_extent), \n"
+                         "        execution_simdgroups<4>> mm; \n"
+                         " \n"
+-                        "    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \n"
++                        "    auto cT = mm.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \n"
+                         " \n"
+                         "    auto sA = tA.slice(0, 0); \n"
+                         "    auto sB = tB.slice(0, 0); \n"
+@@ -1619,7 +1619,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+                         "        matmul2d_descriptor(16, 16, dynamic_extent), \n"
+                         "        execution_simdgroups<4>> mm; \n"
+                         " \n"
+-                        "    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \n"
++                        "    auto cT = mm.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \n"
+                         " \n"
+                         "    auto sA = tA.slice(0, 0); \n"
+                         "    auto sB = tB.slice(0, 0); \n"
+diff --git a/ggml/src/ggml-metal/kernels/conv.metal b/ggml/src/ggml-metal/kernels/conv.metal
+index 02ed4ba84fdf575b2b2c6abf99e6c7bfca1023da..9c392b07db3407db2237d5efebc59868c754a148 100644
+--- a/ggml/src/ggml-metal/kernels/conv.metal
++++ b/ggml/src/ggml-metal/kernels/conv.metal
+@@ -536,7 +536,7 @@ kernel void kernel_conv_2d_mm_tensor(
+ 
+     auto tB0 = tensor(ptrB, dextents<int32_t, 2>(K, args.OC), array<int, 2>({1, strideB}));
+     auto tA0 = tensor(sa,   dextents<int32_t, 2>(NK, NRA));
+-    auto cT  = mm.get_destination_cooperative_tensor<decltype(tB0), decltype(tA0), float>();
++    auto cT  = mm.template get_destination_cooperative_tensor<decltype(tB0), decltype(tA0), float>();
+ 
+     for (int k0 = k_begin; k0 < k_end; k0 += NK) {
+         // the reduction indices past k_end are beyond the extent given to the matmul, they are not gathered
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+index 1fcfb32280eee15a39118f92db320acb491229dd..9bcc429d7e9f45f894f6f042cd0649bd79922f04 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+@@ -117,7 +117,7 @@ kernel void kernel_mul_mm_tensor(
+             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+         execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
+ 
+-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
++    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+ 
+     // Accumulate partial results over K dimension
+     for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
+@@ -358,8 +358,8 @@ static inline void kernel_mul_mm_id_tensor_impl(
+ 
+     const bool has_hi = (NR1 == 32) && (nr1 > NR1_TILE);
+ 
+-    auto cT0 = mm.get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
+-    auto cT1 = mm.get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
++    auto cT0 = mm.template get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
++    auto cT1 = mm.template get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
+ 
+     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+         // load data and store to threadgroup memory

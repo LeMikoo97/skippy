@@ -1,4 +1,4 @@
-From 4effc7656f3f715b3a2a745586cc78173ddd1a53 Mon Sep 17 00:00:00 2001
+From c9c80f236e3195d5834530121292d6c764460f9d Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Sat, 28 Nov 2026 08:27:27 +1100
 Subject: [PATCH] skippy: add receipt recorder and replay
@@ -613,10 +613,10 @@ index 0000000000000000000000000000000000000000..c4100f38c138c380b97d649e68253036
 +        uint64_t       * bases,
 +        void           * out);
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index c54e571c84e773c65b6a880628a2a729880ad04d..449980b74ec8856a652a4b3d6fae7d9eebaeb304 100644
+index 53bb01fcffb53ec7ea77e9a25088d6494dbdc3e0..b05423a6976ceea6889bd0c6977cb58bacc89901 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
-@@ -1018,7 +1018,15 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
+@@ -1056,7 +1056,15 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
      ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
  }
  
@@ -1593,7 +1593,7 @@ index e93a8f13fade523db407960d94038774555f8125..b1dfe885fe9046cd4d0ff69258579df0
  
      // pointers and buffer types used for the compute buffer of each backend
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 063c9a225aecad3bceeec2d32f33e11277edf759..0363692abdd9141803235acc9bb9dc94b4072041 100644
+index 339f45c4f3bd486e96dae0469d891ae3f1f710b8..a7c64f398a23fbbd51d61fb6d7dab55db282f0a2 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1820,6 +1820,7 @@ void llm_graph_result::reset() {
@@ -8656,7 +8656,7 @@ index 481528345e1e9f936ab159cd78e6c901f0b794ec..9791cd17daab9b74728b282c2cf1f6a8
      ggml_cgraph * graph = ggml_new_graph_custom(
              result.get_ctx(), result.get_max_nodes(), false);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 8a5537bb2f016c0ecd36f45d03a81430e1974a9f..e408c4d8fe515514ede91d40c1c9db0a6b63a0a8 100644
+index e94c7d4699918d264515f6eb881bec6ad1040c52..afcb828b7e1a2b16d47faad9d90d712d07791ca1 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -199,6 +199,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)

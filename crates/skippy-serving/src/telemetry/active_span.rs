@@ -8,28 +8,16 @@ use std::{
 
 use serde_json::{Value, json};
 use skippy_metrics::semconv;
+use skippy_trace::AttrValue;
 
+pub(crate) use super::sink::SpanLevel;
 use super::{
-    OpenSpans, Telemetry, TelemetryLevel, now_unix_nanos,
+    OpenSpans, Telemetry, now_unix_nanos,
     resource_metrics::SpanWindow,
-    sink::{SpanRecord, SpanStart, SpanStatus},
+    sink::{LanePolicy, SpanKind, SpanRecord, SpanStart, SpanStatus},
+    span_components::component,
     trace_context::{self, Entered, Frame, SpanContext},
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SpanLevel {
-    Summary,
-    Debug,
-}
-
-impl SpanLevel {
-    fn recorded_at(self, level: TelemetryLevel) -> bool {
-        match self {
-            Self::Summary => level != TelemetryLevel::Off,
-            Self::Debug => level == TelemetryLevel::Debug,
-        }
-    }
-}
 
 #[must_use = "a span is exported when it ends; dropping it immediately records nothing useful"]
 pub(crate) struct ActiveSpan {
@@ -42,6 +30,9 @@ pub(crate) struct ActiveSpan {
     window: Option<SpanWindow>,
     frame: Frame,
     name: &'static str,
+    kind: SpanKind,
+    level: SpanLevel,
+    lane_policy: LanePolicy,
     start_unix_nanos: u64,
     started: Instant,
     attributes: BTreeMap<String, Value>,
@@ -60,7 +51,9 @@ impl ActiveSpan {
             &trace_context::current_frame_or_root(),
             telemetry,
             name,
+            SpanKind::Internal,
             level,
+            LanePolicy::Inherit,
         )
     }
 
@@ -71,32 +64,75 @@ impl ActiveSpan {
         name: &'static str,
         level: SpanLevel,
     ) -> Self {
-        Self::start_under(trace_context::process().root(), telemetry, name, level)
+        Self::start_under(
+            trace_context::process().root(),
+            telemetry,
+            name,
+            SpanKind::Internal,
+            level,
+            LanePolicy::Inherit,
+        )
+    }
+
+    /// Start a request root span either under a remote W3C parent or under the
+    /// process root when standalone.
+    pub(crate) fn start_request(
+        telemetry: Option<&Telemetry>,
+        remote_parent: Option<SpanContext>,
+        name: &'static str,
+        level: SpanLevel,
+    ) -> Self {
+        let recorded = telemetry.filter(|t| level.recorded_at(t.level)).cloned();
+        let frame = match remote_parent {
+            Some(parent) => Frame::from_remote_parent(parent),
+            None if recorded.is_some() => trace_context::process().root().new_child(),
+            None => trace_context::process().root().clone(),
+        };
+        Self::begin_with_frame(
+            recorded,
+            frame,
+            name,
+            SpanKind::Server,
+            level,
+            LanePolicy::RequestRoot,
+        )
     }
 
     fn start_under(
         parent: &Frame,
         telemetry: Option<&Telemetry>,
         name: &'static str,
+        kind: SpanKind,
         level: SpanLevel,
+        lane_policy: LanePolicy,
     ) -> Self {
-        let telemetry = telemetry
-            .filter(|telemetry| level.recorded_at(telemetry.level))
-            .cloned();
-        let frame = if telemetry.is_some() {
+        let recorded = telemetry.filter(|t| level.recorded_at(t.level)).cloned();
+        let frame = if recorded.is_some() {
             parent.new_child()
         } else {
             parent.clone()
         };
+        Self::begin_with_frame(recorded, frame, name, kind, level, lane_policy)
+    }
+
+    fn begin_with_frame(
+        telemetry: Option<Telemetry>,
+        frame: Frame,
+        name: &'static str,
+        kind: SpanKind,
+        level: SpanLevel,
+        lane_policy: LanePolicy,
+    ) -> Self {
         let start_unix_nanos = u64::try_from(now_unix_nanos()).unwrap_or_default();
         let open = telemetry.as_ref().map(|telemetry| {
             telemetry.begin_span(&SpanStart {
-                name,
-                #[cfg(test)]
+                name: name.to_string(),
                 level,
-                context: frame.context(),
+                kind,
+                lane_policy,
+                is_genai_client: false,
+                context: frame.context().clone(),
                 parent: frame.parent_span_id(),
-                #[cfg(test)]
                 start_time_unix_nanos: start_unix_nanos,
             })
         });
@@ -106,6 +142,9 @@ impl ActiveSpan {
             window: None,
             frame,
             name,
+            kind,
+            level,
+            lane_policy,
             start_unix_nanos,
             started: Instant::now(),
             attributes: BTreeMap::new(),
@@ -154,7 +193,7 @@ impl ActiveSpan {
 
     /// Link to a span this one served, such as a request in a batch.
     pub(crate) fn link(&mut self, context: SpanContext) {
-        if context != self.frame.context() && !self.links.contains(&context) {
+        if &context != self.frame.context() && !self.links.contains(&context) {
             self.links.push(context);
         }
     }
@@ -178,13 +217,23 @@ impl ActiveSpan {
             self.attributes.extend(window.close());
         }
         let elapsed = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let typed_attrs = std::mem::take(&mut self.attributes)
+            .into_iter()
+            .map(|(k, v)| (k, AttrValue::from_json(v)))
+            .collect();
         let mut record = SpanRecord::of_frame(
             &self.frame,
             self.name,
-            std::mem::take(&mut self.attributes),
+            typed_attrs,
             self.start_unix_nanos,
             self.start_unix_nanos.saturating_add(elapsed),
         );
+        record.kind = self.kind;
+        record.level = self.level;
+        record.lane_policy = self.lane_policy;
+        record.service_name = Some(component(self.name).to_string());
+        record.scope_name = "skippy-serving";
+        record.scope_version = env!("CARGO_PKG_VERSION");
         record.links = std::mem::take(&mut self.links);
         record.status = self.status;
         telemetry.end_span(open, &self.frame, record);
@@ -202,12 +251,14 @@ mod tests {
     use std::{collections::HashMap, sync::mpsc as std_mpsc, thread};
 
     use super::*;
-    use crate::telemetry::{CapturedEvent, capture_stage_config as config};
+    use crate::telemetry::{
+        CapturedEvent, TelemetryLevel, capture_stage_config as config, trace_context::SpanId,
+    };
 
     /// Exported spans by name, as (context, parent span id).
     fn spans(
         rx: &std_mpsc::Receiver<CapturedEvent>,
-    ) -> HashMap<String, (SpanContext, Option<[u8; 8]>)> {
+    ) -> HashMap<String, (SpanContext, Option<SpanId>)> {
         rx.try_iter()
             .filter_map(|event| event.span.map(|span| (event.event, span)))
             .collect()
@@ -216,7 +267,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn request_work_nests_under_its_request_across_threads() {
         let (telemetry, rx) = Telemetry::captured(config(), TelemetryLevel::Debug);
-        let root = trace_context::process().root().context();
+        let root = trace_context::process().root().context().clone();
         let request = ActiveSpan::start(
             Some(&telemetry),
             "stage.openai_http_request",
@@ -252,8 +303,8 @@ mod tests {
         request.end();
 
         let spans = spans(&rx);
-        let (request, request_parent) = spans["stage.openai_http_request"];
-        let (phase, phase_parent) = spans["stage.openai_generation"];
+        let (ref request, request_parent) = spans["stage.openai_http_request"];
+        let (ref phase, phase_parent) = spans["stage.openai_generation"];
         assert_eq!(request_parent, Some(root.span_id));
         assert_eq!(phase_parent, Some(request.span_id));
         assert_eq!(spans["native.skippy_prefill"].1, Some(phase.span_id));

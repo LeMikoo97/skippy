@@ -40,6 +40,10 @@ Failures identify the missing or incomplete criterion in the status and log.
 PR description edits trigger a new evaluation, and the controller re-reads the
 live description before publishing success. These are contributor declarations;
 passing checkboxes do not establish test results or replace CI and review.
+Verified Dependabot dependency-update PRs (same-repository `dependabot/*` branch
+targeting `main`, authored by Dependabot's bot account ID `49699333`) are exempt
+from this checklist because the bot cannot complete human contributor
+declarations; the review and CI requirements still apply.
 This gate takes effect once the controller reaches `main`, and then applies
 to existing open PRs at their next evaluation as well as new PRs.
 
@@ -56,7 +60,10 @@ the protected `fork-native.yml` controller described below. A pinned
 commit using `some-with-excludes`: each changed file must match an inclusion
 and no exclusion. The routes are independent; mixed PRs run all applicable work.
 The protected path loads its author admission helper from `main` so stacked
-PRs can qualify against base commits that predate the helper.
+PRs can qualify against base commits that predate the helper. Author admission
+accepts repository collaborators with write access, the configured upgrade
+publisher App on `automation/llama-*` branches, and Dependabot's bot account
+(ID `49699333`) on same-repository `dependabot/*` branches targeting `main`.
 
 | Route | Selected work |
 | --- | --- |
@@ -301,11 +308,27 @@ compares verified measurements directly with its saved baselines, and uploads
 aggregate Parquet results, the baseline manifest, and the generated card in
 one revision-checked commit to
 [the public qualification dataset](https://huggingface.co/datasets/meshllm/skippy-inference-qualification).
-The initial tolerance and promotion threshold are 5% per performance metric.
-A changed benchmark recipe seeds its own reference. Passing measurements are
-recorded while the saved reference remains in force until a new source exceeds
-the improvement threshold. Regressions and incomplete evidence fail nightly
-after publication and preserve the affected baseline.
+The tolerance is 5% per performance metric. Nightly comparisons also apply a
+per-series noise band from `scripts/lib/inference_noise_band.py`: the larger of
+the tolerance and three robust standard deviations (1.4826 × median absolute
+change) of the configuration, workload and metric's night-to-night changes
+across the last 14 earlier scheduled runs, using the latest published attempt of
+each. Only consecutive measurements with the same workload fingerprint form a
+change. Changes beyond 5% but inside the band are
+published as `noise` ("Within noise"). A regression beyond the band is
+`unconfirmed` until the latest attempt of the previous scheduled run also
+exceeded the band against the current baseline; only then does it fail. Another
+attempt of the same run never confirms it. Every attempt still publishes its
+own results. Series with fewer than four changes
+report regressions as `inconclusive` without failing. The band appears in the
+Actions summary and the dataset card; Parquet keeps the verdict, and the band
+can be recomputed from the published history. PR comparisons without history
+keep the flat tolerance.
+A changed benchmark recipe seeds its own reference. Passing and within-noise
+measurements are recorded while the saved reference remains in force until a
+new source improves beyond the band. Confirmed regressions, failed or
+incomplete configurations and incomplete evidence fail nightly after
+publication and preserve the affected baseline.
 
 The scheduled publisher uses the existing `HF_TOKEN` Actions secret. It needs
 write access to this Hugging Face dataset. Only the publisher step receives
@@ -718,9 +741,10 @@ machines are insufficient. The large family battery additionally requests
 model and concurrent baseline contexts, not merely the GGUF file size.
 
 The JY inference ladder additionally permits trusted same-repository PRs from
-verified repository collaborators to use native jobs on persistent dedicated
-Sparks. Protected dispatch code verifies trust before sending a pinned source
-SHA. Jobs use the standard JY account and its existing host permissions without publisher credentials,
+verified repository collaborators, the configured upgrade publisher App, and
+Dependabot's dependency-update branches to use native jobs on persistent
+dedicated Sparks. Protected dispatch code verifies trust by collaborator
+permission or immutable bot account ID before sending a pinned source SHA. Jobs use the standard JY account and its existing host permissions without publisher credentials,
 fresh workspaces, read-only admitted models, exclusive machine reservations and
 bounded leases. Clean up job processes and workspaces after every outcome;
 quarantine an allocation whose cleanup fails. Fork and other untrusted PRs still

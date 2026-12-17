@@ -1,0 +1,61 @@
+From 19589b336f459d7589291e718e26b8d809bd4f2a Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Fri, 18 Dec 2026 10:15:17 +1100
+Subject: [PATCH] fix(clef): retain cancellation with upstream pooled spans
+
+---
+ src/skippy/clef.cpp | 30 +++++++++++++++++++++++++-----
+ 1 file changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/src/skippy/clef.cpp b/src/skippy/clef.cpp
+index 583930712f4c51f7fad1e855de8f6cc9c66b7815..f43fa97a4b9045bd439f73cb113d3ad6e20239d4 100644
+--- a/src/skippy/clef.cpp
++++ b/src/skippy/clef.cpp
+@@ -536,12 +536,29 @@ extern "C" enum skippy_status skippy_clef_read_cancellable(
+         }
+ 
+         clef_batch_guard batch_guard(llama_batch_ext_init(model->ctx));
++        std::vector<int32_t> option_spans;
++        int32_t span_id = 0;
++        int32_t span_role = 0;
+         for (size_t i = 0; i < plan.tokens.size(); i++) {
+             const int32_t idx = llama_batch_ext_add_token(batch_guard.batch, 0, plan.tokens[i]);
+             const llama_pos pos = static_cast<llama_pos>(i);
+-            if (idx < 0 || !llama_batch_ext_set_pos(batch_guard.batch, idx, &pos) ||
+-                    !llama_batch_ext_set_output_embd(batch_guard.batch, idx, true) ||
+-                    !llama_batch_ext_set_decision_order(batch_guard.batch, idx, static_cast<llama_decision_order>(plan.orders[i]))) {
++            const int32_t order = plan.orders[i];
++            bool ok = idx >= 0;
++            if (ok && order > 0) {
++                if (order != span_role) {
++                    span_id++;
++                    span_role = order;
++                    ok = llama_batch_ext_set_pool_span_type(batch_guard.batch, span_id, static_cast<llama_pool_span_type>(order));
++                    if (order == SKIPPY_CLEF_ORDER_OPTION) {
++                        option_spans.push_back(span_id);
++                    }
++                }
++                ok = ok && llama_batch_ext_set_pool_span(batch_guard.batch, idx, span_id);
++            } else {
++                span_role = 0;
++            }
++            if (!ok || !llama_batch_ext_set_pos(batch_guard.batch, idx, &pos) ||
++                    !llama_batch_ext_set_output_embd(batch_guard.batch, idx, true)) {
+                 return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to build the clef batch");
+             }
+         }
+@@ -560,9 +577,12 @@ extern "C" enum skippy_status skippy_clef_read_cancellable(
+             return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef decode failed");
+         }
+ 
+-        // the scores are the first rows of the embeddings output
++        if (option_spans.size() != plan.n_options) {
++            return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef head could not use the decision order of the prompt");
++        }
++        // the head writes one score for each option span
+         for (size_t i = 0; i < plan.n_options; i++) {
+-            const float * embd = llama_get_embeddings_ith(model->ctx, static_cast<int32_t>(i));
++            const float * embd = llama_get_embeddings_pool_span(model->ctx, option_spans[i]);
+             if (embd == nullptr) {
+                 return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef head returned no score for option " + std::to_string(i));
+             }

@@ -426,7 +426,7 @@ index 27282045d198a69a0fdf85c45e2bc2ae323c6b34..bbe43c49e0b7d799bea00469867cc4e1
  
      cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
 diff --git a/src/models/dots3note.cpp b/src/models/dots3note.cpp
-index 206557b12205b3c9034204e12b1894ee3a048adc..28bd48af112582da674646238ed9ab16dc5015ba 100644
+index 4c141dc5950fbbac0b00cdca09ad0db3647c67fa..63300c5dd719bc3b58dbca9c1bf47ff393064d75 100644
 --- a/src/models/dots3note.cpp
 +++ b/src/models/dots3note.cpp
 @@ -182,6 +182,8 @@ llama_model_dots3note::graph::graph(const llm_graph_params & params) :
@@ -438,7 +438,7 @@ index 206557b12205b3c9034204e12b1894ee3a048adc..28bd48af112582da674646238ed9ab16
          ggml_tensor * inpSA = inpL;
  
          const bool is_swa = hparams.is_swa(il);
-@@ -422,6 +424,7 @@ llama_model_dots3note::graph::graph(const llm_graph_params & params) :
+@@ -421,6 +423,7 @@ llama_model_dots3note::graph::graph(const llm_graph_params & params) :
          cb(cur, "l_out", il);
  
          inpL = cur;
@@ -615,10 +615,10 @@ index 3dcc4d9c992fab4bfa47568e362036d474114993..b2fc17c805719d61f89450080e284432
  
      cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 diff --git a/src/models/glm5-next.cpp b/src/models/glm5-next.cpp
-index e8774067cb60b0e860bdc2e4afab7a8275e67bb0..373e316ddda45ced173243aec72e68fb8e5af6cd 100644
+index cd1f3f8fed031738978bfb042e25de16935a0dc9..5e233bbffb0a667498fb1d52df217f7b516ac56c 100644
 --- a/src/models/glm5-next.cpp
 +++ b/src/models/glm5-next.cpp
-@@ -712,6 +712,8 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
+@@ -711,6 +711,8 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
      ggml_tensor * prev_sel = nullptr;
  
      for (int il = 0; il < n_layer; ++il) {
@@ -627,7 +627,7 @@ index e8774067cb60b0e860bdc2e4afab7a8275e67bb0..373e316ddda45ced173243aec72e68fb
          // Speculative drafters (DFlash, EAGLE3) read the stream-mean residual entering each layer.
          if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
              res->t_layer_inp[il] = build_hc_mean(inpL);
-@@ -785,6 +787,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
+@@ -784,6 +786,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
          inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
          inpL = build_cvec(inpL, il);
          cb(inpL, "l_out", il);
@@ -720,10 +720,10 @@ index 76e950962fed34378aa326e7dce09a275b675d03..7a8455ea7640484e4d85b6bf06e2a722
  
      // prune the output rows after all streams, or after the nextn state when it needs every row
 diff --git a/src/models/hy-v4.cpp b/src/models/hy-v4.cpp
-index 08291d392b4169db46f579e8aff7c633a94a30eb..9f9da68b41cdc1047b248b14bfec42503fc2d235 100644
+index c16e3aabc91b95386d8f730ceb3db2e1b98b37d0..166fdd37f97961b9dd9d3713aa0ce236bb716da0 100644
 --- a/src/models/hy-v4.cpp
 +++ b/src/models/hy-v4.cpp
-@@ -501,6 +501,8 @@ llama_model_hy_v4::graph::graph(const llm_graph_params & params) :
+@@ -500,6 +500,8 @@ llama_model_hy_v4::graph::graph(const llm_graph_params & params) :
      cb(inpL, "hc_init", -1);
  
      for (int il = 0; il < n_layer; ++il) {
@@ -732,7 +732,7 @@ index 08291d392b4169db46f579e8aff7c633a94a30eb..9f9da68b41cdc1047b248b14bfec4250
          ggml_tensor * residual = inpL;
          hc_pre attn_hc = build_hc_pre(inpL, model.layers[il].hc_attn_fn, model.layers[il].hc_attn_scale,
                  model.layers[il].hc_attn_base, il);
-@@ -564,6 +566,7 @@ llama_model_hy_v4::graph::graph(const llm_graph_params & params) :
+@@ -563,6 +565,7 @@ llama_model_hy_v4::graph::graph(const llm_graph_params & params) :
          inpL = build_hc_post(cur, residual, ffn_hc.post, il);
          inpL = build_cvec(inpL, il);
          cb(inpL, "l_out", il);
@@ -1053,7 +1053,7 @@ index eed269ac59a73ae28a54b374069a17da3d4aaccb..1e94e892c17b1e0d176662280d136d46
  
      cur = inpL;
 diff --git a/src/models/mistral-large4.cpp b/src/models/mistral-large4.cpp
-index 952313804d55ef0422b72986ea57298d4ed053a7..4a2a79343766213945d0ed8831fafe03b1c5121e 100644
+index 4be2014ed08fe49dcc4f5197213158ade2d411a5..7522d4e692a4c4f7f8641010267522392c441702 100644
 --- a/src/models/mistral-large4.cpp
 +++ b/src/models/mistral-large4.cpp
 @@ -216,6 +216,8 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
@@ -1065,7 +1065,7 @@ index 952313804d55ef0422b72986ea57298d4ed053a7..4a2a79343766213945d0ed8831fafe03
          const auto & layer = model.layers[il];
  
          res->t_layer_inp[il] = inpL;
-@@ -440,6 +442,7 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
+@@ -439,6 +441,7 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
          cb(cur, "l_out", il);
  
          inpL = cur;

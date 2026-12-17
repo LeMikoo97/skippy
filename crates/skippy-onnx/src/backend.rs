@@ -10,6 +10,8 @@ use std::{
 };
 
 use async_trait::async_trait;
+#[cfg(feature = "live-transcription")]
+use skippy_inference_api::realtime::{RealtimeTranscriptionConfig, RealtimeTranscriptionSession};
 use skippy_inference_api::{
     AudioTranscriptionRequest, AudioTranscriptionResponse, EmbeddingResponse, EmbeddingsRequest,
     InferenceBackend, InferenceError, InferenceRequestContext, InferenceResult, ModelMetadata,
@@ -29,6 +31,8 @@ use crate::{
 
 pub struct Backend {
     model: Arc<Model>,
+    #[cfg(feature = "live-transcription")]
+    live: Option<skippy_serving::frontend::LiveSpeechBackend>,
 }
 
 impl Backend {
@@ -36,6 +40,9 @@ impl Backend {
         let object = Self::model_object(&model);
         let backend = Arc::new(Self {
             model: model.clone(),
+            #[cfg(feature = "live-transcription")]
+            live: (model.task() == OnnxTask::Transcription)
+                .then(|| crate::live_transcription::backend(model.clone())),
         });
         (
             object,
@@ -102,6 +109,7 @@ impl Backend {
 }
 
 fn discovery_metadata(task: OnnxTask) -> (ModelTask, ModelMetadata) {
+    let live = cfg!(feature = "live-transcription") && task == OnnxTask::Transcription;
     let (task, workload_class, operation, inputs, outputs) = match task {
         OnnxTask::DocumentOcr => (
             ModelTask::DocumentOcr,
@@ -151,7 +159,11 @@ fn discovery_metadata(task: OnnxTask) -> (ModelTask, ModelMetadata) {
         ModelMetadata {
             workload_class: Some(workload_class.to_owned()),
             artifact_format: Some("onnx".to_owned()),
-            operations: vec![operation.to_owned()],
+            operations: if live {
+                vec![operation.to_owned(), "live_transcription".to_owned()]
+            } else {
+                vec![operation.to_owned()]
+            },
             input_modalities: inputs.iter().map(|value| (*value).to_owned()).collect(),
             output_modalities: outputs.iter().map(|value| (*value).to_owned()).collect(),
             ..ModelMetadata::default()
@@ -236,6 +248,22 @@ impl InferenceBackend for Backend {
             Ok(AudioTranscriptionResponse::text(transcript.text))
         })
         .await
+    }
+
+    #[cfg(feature = "live-transcription")]
+    async fn realtime_transcription(
+        &self,
+        config: RealtimeTranscriptionConfig,
+        context: InferenceRequestContext,
+    ) -> InferenceResult<RealtimeTranscriptionSession> {
+        self.validate_route(&config.model, OnnxTask::Transcription)?;
+        crate::live_transcription::validate_prompt(config.prompt.as_deref())?;
+        let live = self.live.as_ref().ok_or_else(|| {
+            InferenceError::unsupported(
+                "the selected ONNX model does not support live transcription",
+            )
+        })?;
+        Ok(live.start(config, context))
     }
 
     async fn embeddings(

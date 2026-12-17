@@ -1,4 +1,4 @@
-From c3cf2444fba4bf6e429e503c357998430edf7e0f Mon Sep 17 00:00:00 2001
+From 8f8a146979a031cd01908bf53c5dcb9002d2d2c9 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 11:11:17 +1100
 Subject: [PATCH] models: preserve checkpoint layouts and head scales

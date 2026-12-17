@@ -1,5 +1,5 @@
 {
-  "full_patch_sha256": "c83a05f01e3d89e840d59867e6426d54a48b04a99acd1d654f06eec36a67c3c6",
+  "full_patch_sha256": "28a667eba40543ec2e00c291d636a5d532fe9ffec49bd8af3e1fc936ea45769b",
   "generator_version": "0.5.0",
   "schema_version": 1,
   "shards": [
@@ -111,7 +111,7 @@
         "deepseek32"
       ],
       "file": "0011-family-deepseek32.patch",
-      "sha256": "15d1aad3041c602098fda5ae26bc62b19872d9c26df2686283a4bf9fe2cbc893",
+      "sha256": "ed0e3ab90ccaf66df62edfe34a57450232304a5f45a2ca092d0c95fd6251300a",
       "sources": [
         "src/models/deepseek32.cpp"
       ]
@@ -242,7 +242,7 @@
         "glm-dsa"
       ],
       "file": "0024-family-glm-dsa.patch",
-      "sha256": "2dd40489d56862a8168f097c81b2fe2a2e0debb715dfd62cddd3ec2fda80d9d0",
+      "sha256": "8db3eaf3b3dc1239b8dd6f71a5b396e707b30aaf3d56de34b55dd34d3b8af83d",
       "sources": [
         "src/models/glm-dsa.cpp"
       ]
@@ -559,7 +559,7 @@
         "minimax-m3"
       ],
       "file": "0055-family-minimax-m3.patch",
-      "sha256": "e30de8a067768acfe64b09b39e5f162657e309c563f0bb3c59d3ad465084753c",
+      "sha256": "2ad53cec8fcf907c138139937dba5a1c120c3d74478b5453b8af4b84e31ec987",
       "sources": [
         "src/models/minimax-m3.cpp"
       ]
@@ -742,7 +742,7 @@
         "qwen4exp"
       ],
       "file": "0073-family-qwen4exp.patch",
-      "sha256": "9f4c4b1bc25a1b0fdc63c03f50a7ae7ed87bb7c5a7692159155df5e845ccebcd",
+      "sha256": "381e483a70a34f44c11de8de69f6abed3d1ae333a146583609af52c6d21975e8",
       "sources": [
         "src/models/qwen4exp.cpp"
       ]
@@ -821,7 +821,7 @@
     {
       "families": [],
       "file": "0081-family-unmapped.patch",
-      "sha256": "e73d221a5c508779ff2ec5b7bc31a90add81b0bd45648cf35815a408ba2f9a7e",
+      "sha256": "053d626bd8c5bce420d8ccf5037b005542ead54578a761577e8aa040ccd5b883",
       "sources": [
         "src/models/arctic.cpp",
         "src/models/baichuan.cpp",

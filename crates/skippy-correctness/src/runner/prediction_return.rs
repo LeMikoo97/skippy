@@ -270,6 +270,7 @@ mod tests {
                 positions: Vec::new(),
                 activation: Vec::new(),
                 raw_bytes: Vec::new(),
+                trace_context: None,
             };
             write_stage_message(&mut stream, &open).unwrap();
             send_reply_predicted(&mut stream, 674).unwrap();
@@ -297,6 +298,7 @@ mod tests {
             positions: Vec::new(),
             activation: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         };
         let mut bytes = Vec::new();
         write_stage_message(&mut bytes, &open).unwrap();
@@ -409,6 +411,7 @@ mod tests {
                 positions: Vec::new(),
                 activation: Vec::new(),
                 raw_bytes: Vec::new(),
+                trace_context: None,
             };
             write_stage_message(&mut stream, &open).unwrap();
         });

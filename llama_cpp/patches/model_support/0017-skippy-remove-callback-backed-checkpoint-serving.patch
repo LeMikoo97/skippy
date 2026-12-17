@@ -1,4 +1,4 @@
-From c7c80112ec169f6d8f545186e23f132a10be144d Mon Sep 17 00:00:00 2001
+From 6974101e125d56606f5685167ffa7b603b522bab Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Fri, 20 Nov 2026 16:34:51 +1100
 Subject: [PATCH] skippy: remove callback-backed checkpoint serving

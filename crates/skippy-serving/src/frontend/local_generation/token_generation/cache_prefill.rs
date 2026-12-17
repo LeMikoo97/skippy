@@ -1,5 +1,6 @@
 //! Checkpoint-aware prefill yields native iterations between exact boundaries.
 use super::*;
+use crate::frontend::iteration_scheduler::iteration_work::{CheckpointTarget, prefix_key_of};
 use crate::frontend::local_generation::resident_prefill::PromptPrefill;
 
 pub(super) fn deferred_suffix_prefill_enabled(
@@ -199,8 +200,11 @@ impl StageOpenAiBackend {
             max_tokens,
         );
         if deferred_suffix_prefill && capacity.admitted {
-            let prompt = PromptPrefill::begin(
+            let mut prompt = PromptPrefill::begin(
                 session_id,
+                request.prompt_token_ids.len(),
+                std::num::NonZeroU32::new(max_tokens),
+                restored_prefill_tokens,
                 prefill_deadline,
                 request.cancellation,
                 self.iteration_scheduler.prefilling(),
@@ -235,12 +239,19 @@ impl StageOpenAiBackend {
                 else {
                     continue;
                 };
+                let target = CheckpointTarget {
+                    boundary,
+                    key: prefix_key_of(&checkpoint.page_id),
+                };
                 let checkpoint_prefill = self.prefill_suffix(
                     &prompt,
+                    suffix_start,
+                    Some(target),
                     &request.prompt_token_ids[suffix_start..boundary],
                     None,
                     false,
                 )?;
+                prompt.note_captured_prefix(target.key, boundary);
                 checkpoint_chunks =
                     checkpoint_chunks.saturating_add(checkpoint_prefill.chunk_count);
                 scheduler_batch_size_max =
@@ -266,6 +277,8 @@ impl StageOpenAiBackend {
 
             let suffix_outcome = self.prefill_suffix(
                 &prompt,
+                suffix_start,
+                None,
                 &request.prompt_token_ids[suffix_start..],
                 request.sampling.enabled.then_some(request.sampling),
                 max_tokens > 0,

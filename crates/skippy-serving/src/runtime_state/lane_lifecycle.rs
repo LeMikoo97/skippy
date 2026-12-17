@@ -79,21 +79,23 @@ impl RuntimeState {
             .unwrap_or(0);
         // Binary startup may already have parked every native lane in the idle
         // pool. Borrow a clean session instead of requesting an extra lane.
-        // Never overwrite an idle session's retained prefix just for warmup.
         self.complete_parked_session_ends();
-        let idle_index = self
-            .idle_sessions
-            .iter()
-            .position(|idle| idle.resident_prefix.is_none());
-        let mut lane = match idle_index {
-            Some(index) => self.idle_sessions.swap_remove(index),
-            None => self.create_lane_session()?,
+        let Some(borrowed) = self.borrow_clean_lane()? else {
+            bail!("all execution lanes are busy");
         };
+        let mut lane = borrowed.lane;
         let result = lane
             .session
             .decode_step(token_id)
             .and_then(|_| lane.session.reset());
-        self.finish_generation_warmup(lane, result, idle_index.is_some())?;
+        self.park_borrowed_lane(
+            BorrowedLane {
+                lane,
+                from_pool: borrowed.from_pool,
+            },
+            result.is_ok(),
+        );
+        result?;
         Ok(true)
     }
 
@@ -143,20 +145,20 @@ impl RuntimeState {
     }
 
     fn warmup_prefill_shape(&mut self, token_id: i32, prefill_tokens: usize) {
-        let idle_index = self
-            .idle_sessions
-            .iter()
-            .position(|idle| idle.resident_prefix.is_none());
-        let mut lane = match idle_index {
-            Some(index) => self.idle_sessions.swap_remove(index),
-            None => match self.create_lane_session() {
-                Ok(lane) => lane,
-                Err(error) => {
-                    tracing::warn!(?error, "serving prefill warmup could not borrow a lane");
-                    return;
-                }
-            },
+        let borrowed = match self.borrow_clean_lane() {
+            Ok(Some(borrowed)) => borrowed,
+            Ok(None) => {
+                tracing::warn!(
+                    "serving prefill warmup could not borrow a lane: all execution lanes are busy"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "serving prefill warmup could not borrow a lane");
+                return;
+            }
         };
+        let mut lane = borrowed.lane;
         let warmed = (|| {
             // The native context clamps configured limits during loading.
             let tokens = vec![token_id; prefill_tokens.min(lane.session.batch_size()?)];
@@ -175,7 +177,14 @@ impl RuntimeState {
             StageSession::iteration_batch_sampled(&mut [request]).map(|_| ())
         })();
         let result = warmed.and_then(|_| lane.session.reset());
-        if let Err(error) = self.finish_generation_warmup(lane, result, idle_index.is_some()) {
+        self.park_borrowed_lane(
+            BorrowedLane {
+                lane,
+                from_pool: borrowed.from_pool,
+            },
+            result.is_ok(),
+        );
+        if let Err(error) = result {
             tracing::warn!(
                 ?error,
                 "serving prefill warmup failed; keeping lazy reservation"
@@ -187,25 +196,25 @@ impl RuntimeState {
         let mut lanes = Vec::new();
         let mut wave_limit = self.lane_count as usize;
         while lanes.len() < wave_limit {
-            let idle_index = self
-                .idle_sessions
-                .iter()
-                .position(|idle| idle.resident_prefix.is_none());
-            let lane = match idle_index {
-                Some(index) => self.idle_sessions.swap_remove(index),
-                None => match self.create_lane_session() {
-                    Ok(lane) => lane,
-                    Err(_) => break,
-                },
+            let borrowed = match self.borrow_clean_lane() {
+                Ok(Some(borrowed)) => borrowed,
+                Ok(None) | Err(_) => break,
             };
+            let lane = borrowed.lane;
             match lane.session.batch_size() {
                 Ok(batch_size) => wave_limit = wave_limit.min(batch_size),
-                Err(error) => {
-                    let _ = self.finish_generation_warmup(lane, Err(error), false);
+                Err(_) => {
+                    self.park_borrowed_lane(
+                        BorrowedLane {
+                            lane,
+                            from_pool: borrowed.from_pool,
+                        },
+                        false,
+                    );
                     break;
                 }
             }
-            lanes.push((lane, idle_index.is_some()));
+            lanes.push((lane, borrowed.from_pool));
         }
         if lanes.is_empty() {
             return;
@@ -255,12 +264,14 @@ impl RuntimeState {
                 "serving decode-wave warmup failed; keeping lazy reservation"
             );
         }
-        for (mut lane, borrowed) in lanes {
+        for (mut lane, from_pool) in lanes {
             // Only successfully warmed and reset borrowed lanes are reusable.
             let result = lane.session.reset();
-            if let Err(error) =
-                self.finish_generation_warmup(lane, result, borrowed && warmed.is_ok())
-            {
+            self.park_borrowed_lane(
+                BorrowedLane { lane, from_pool },
+                warmed.is_ok() && result.is_ok(),
+            );
+            if let Err(error) = result {
                 tracing::warn!(?error, "serving decode-wave warmup cleanup failed");
             }
         }
@@ -271,26 +282,33 @@ impl RuntimeState {
         // worst-case graph re-reserve. One decode with a sampler attached
         // guarantees the reservation is rebuilt sampler-aware (or confirmed
         // already covering) before traffic arrives.
-        let idle_index = self
-            .idle_sessions
-            .iter()
-            .position(|idle| idle.resident_prefix.is_none());
-        let mut lane = match idle_index {
-            Some(index) => self.idle_sessions.swap_remove(index),
-            None => match self.create_lane_session() {
-                Ok(lane) => lane,
-                Err(error) => {
-                    tracing::warn!(?error, "sampler-aware warmup could not borrow a lane");
-                    return;
-                }
-            },
+        let borrowed = match self.borrow_clean_lane() {
+            Ok(Some(borrowed)) => borrowed,
+            Ok(None) => {
+                tracing::warn!(
+                    "sampler-aware warmup could not borrow a lane: all execution lanes are busy"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "sampler-aware warmup could not borrow a lane");
+                return;
+            }
         };
+        let mut lane = borrowed.lane;
         let converged = lane
             .session
             .configure_chat_sampling(WARMUP_SAMPLING_METADATA, 0, Some(&warmup_sampling))
             .and_then(|_| lane.session.decode_step(token_id))
             .and_then(|_| lane.session.reset());
-        if let Err(error) = self.finish_generation_warmup(lane, converged, idle_index.is_some()) {
+        self.park_borrowed_lane(
+            BorrowedLane {
+                lane,
+                from_pool: borrowed.from_pool,
+            },
+            converged.is_ok(),
+        );
+        if let Err(error) = converged {
             tracing::warn!(
                 ?error,
                 "sampler-aware warmup failed; keeping lazy reservation"
@@ -298,22 +316,83 @@ impl RuntimeState {
         }
     }
 
-    fn finish_generation_warmup(
-        &mut self,
-        lane: RuntimeLaneSession,
-        result: Result<()>,
-        return_to_pool: bool,
-    ) -> Result<()> {
-        if result.is_ok() && return_to_pool {
+    /// Takes an idle lane that kept no resident prefix, or a new one while a
+    /// lane is free. `None` when every lane is busy. Never overwrite an idle
+    /// session's retained prefix.
+    fn borrow_clean_lane(&mut self) -> Result<Option<BorrowedLane>> {
+        if let Some(index) = self
+            .idle_sessions
+            .iter()
+            .position(|idle| idle.resident_prefix.is_none())
+        {
+            return Ok(Some(BorrowedLane {
+                lane: self.idle_sessions.swap_remove(index),
+                from_pool: true,
+            }));
+        }
+        if !self.lane_is_free() {
+            return Ok(None);
+        }
+        Ok(Some(BorrowedLane {
+            lane: self.create_lane_session()?,
+            from_pool: false,
+        }))
+    }
+
+    /// Whether a lane is free for a new session: a discarded lane's index, or
+    /// one never handed out.
+    fn lane_is_free(&self) -> bool {
+        !self.free_lane_indices.is_empty() || self.next_lane_index < self.lane_count as usize
+    }
+
+    /// Parks a borrowed lane that finished its job clean when the idle pool
+    /// lent it. Any other lane is dropped, which frees it for the next session.
+    fn park_borrowed_lane(&mut self, borrowed: BorrowedLane, clean: bool) {
+        let BorrowedLane { lane, from_pool } = borrowed;
+        if clean && from_pool {
             self.idle_sessions.push(lane);
         } else {
-            // A failed decode/reset must not leave a dirty session reusable.
-            // Temporary warmup sessions also release their native lane here.
+            // A failed decode or reset must not leave a dirty session reusable.
             let index = lane.index;
             drop(lane);
             self.free_lane_indices.push(index);
         }
-        result
+    }
+
+    /// Runs `work` on a clean lane and parks the lane again once it is reset.
+    /// `None` when every lane is busy.
+    pub(super) fn with_clean_lane<T>(
+        &mut self,
+        work: impl FnOnce(&mut StageSession) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let Some(borrowed) = self.borrow_clean_lane()? else {
+            return Ok(None);
+        };
+        let mut lane = borrowed.lane;
+        let outcome = work(&mut lane.session);
+        let clean = outcome.is_ok() && lane.session.reset().is_ok();
+        self.park_borrowed_lane(
+            BorrowedLane {
+                lane,
+                from_pool: borrowed.from_pool,
+            },
+            clean,
+        );
+        outcome
+    }
+
+    /// Runs `work` on a lane that holds a copy of resident prefix `cache_seq_id`.
+    /// `None` when every lane is busy.
+    pub(super) fn with_resident_prefix_copy<T>(
+        &mut self,
+        cache_seq_id: i32,
+        token_ids: &[i32],
+        work: impl FnOnce(&mut StageSession) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        self.with_clean_lane(|lane| {
+            lane.restore_prefix(cache_seq_id, token_ids)?;
+            work(lane)
+        })
     }
 
     /// Release the session slot identified by `session_id`.

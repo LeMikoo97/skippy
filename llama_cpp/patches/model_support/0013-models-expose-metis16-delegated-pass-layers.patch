@@ -1,4 +1,4 @@
-From 055217aa0fd8564292cce44ff7b01d64ec413032 Mon Sep 17 00:00:00 2001
+From 3e1c2b308459d0583268c1158806eab04305940e Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Fri, 6 Nov 2026 10:38:07 -0800
 Subject: [PATCH] models: expose Metis16 delegated pass layers

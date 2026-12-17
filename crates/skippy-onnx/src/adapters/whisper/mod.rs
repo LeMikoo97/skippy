@@ -197,7 +197,34 @@ impl Whisper {
         check_cancel(cancel)?;
         self.validate_request(language, max_output_tokens)?;
         let samples = audio::decode_wav(wav)?;
-        let features = audio::log_mel_with_threads(&samples, cancel, self.frontend_threads)?;
+        self.transcribe_validated(&samples, language, max_output_tokens, cancel)
+    }
+
+    #[cfg(feature = "live-transcription")]
+    pub(super) fn transcribe_pcm(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        max_output_tokens: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Transcription> {
+        check_cancel(cancel)?;
+        self.validate_request(language, max_output_tokens)?;
+        anyhow::ensure!(
+            samples.len() <= audio::SAMPLES,
+            "Whisper input exceeds 30 seconds"
+        );
+        self.transcribe_validated(samples, language, max_output_tokens, cancel)
+    }
+
+    fn transcribe_validated(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        max_output_tokens: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Transcription> {
+        let features = audio::log_mel_with_threads(samples, cancel, self.frontend_threads)?;
         check_cancel(cancel)?;
         #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
         let mut review = None;
@@ -927,6 +954,9 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "live-transcription"))]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {

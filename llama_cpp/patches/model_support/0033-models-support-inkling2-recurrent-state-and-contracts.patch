@@ -1,4 +1,4 @@
-From 7eda1ac970a65288759676cd8e9d6c092bbae60d Mon Sep 17 00:00:00 2001
+From ff04018e038bb2fe18bee09cd8ec1f5b05e43909 Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Fri, 11 Dec 2026 17:45:00 +1100
 Subject: [PATCH] models: support inkling2 recurrent state, planner inputs,
@@ -69,7 +69,7 @@ index 32db33f3cbc985c222c05f0fc65b77d7c0d13071..b76652826116ca1cfefc61613d4fd0df
      add_executable(skippy-rs-snapshots skippy/tests/rs_snapshots.cpp)
      target_include_directories(skippy-rs-snapshots PRIVATE .)
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 0363692abdd9141803235acc9bb9dc94b4072041..187ec43fb7a2baa6b9d14988c3e8e0a961e60b59 100644
+index a7c64f398a23fbbd51d61fb6d7dab55db282f0a2..5f091ce2a02b40a563a35990cc643778d47f953c 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -5553,6 +5553,10 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is

@@ -1,4 +1,4 @@
-From 7e03599d519e0adbc45bf2a2fde77e7bf10b659a Mon Sep 17 00:00:00 2001
+From 9615019ded24aac090972997b4153a65a43379fa Mon Sep 17 00:00:00 2001
 From: James Dumay <jameswdumay@gmail.com>
 Date: Fri, 6 Nov 2026 10:32:22 -0800
 Subject: [PATCH] models: add inkling family support
@@ -887,7 +887,7 @@ index 54ed001f921717b13f9a3909bd5727ef146b1f3b..4a86585fc3302627bb31836b6d539f27
      // the trunk tensors through ctx_other (see graph_mtp in nemotron-h-moe.cpp).
      // Without this clause the constructor silently drops params.ctx_other and
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index bee48f83a288e8ffe8d7d9879995f0560f168030..063c9a225aecad3bceeec2d32f33e11277edf759 100644
+index fe93e49827fadb0e44568028f9387f38222788a2..339f45c4f3bd486e96dae0469d891ae3f1f710b8 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -3990,10 +3990,29 @@ ggml_tensor * llm_graph_context::build_attn_mha(

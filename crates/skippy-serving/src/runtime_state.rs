@@ -132,6 +132,13 @@ struct RuntimeLaneSession {
     resident_prefix: Option<ResidentLanePrefix>,
 }
 
+/// An execution lane taken for a job that ends within one call, with whether
+/// the idle pool lent it.
+struct BorrowedLane {
+    lane: RuntimeLaneSession,
+    from_pool: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeSessionLaneStats {
     pub index: usize,
@@ -382,6 +389,11 @@ impl RuntimeState {
 
     pub(crate) fn active_session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_session_id(&self) -> Option<String> {
+        self.sessions.keys().next().cloned()
     }
 
     #[cfg(test)]

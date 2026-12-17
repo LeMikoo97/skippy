@@ -1,0 +1,65 @@
+From 5e624a1df23bfb39d8f3f23f5add3f8be9e86d49 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 16 Dec 2026 21:31:50 +1100
+Subject: [PATCH] skippy: validate full-model checkpoints in physical layer
+ coordinates
+
+The serving range comes from GGUF block_count. A loop model can add native cache slots for repeated execution without adding any physical layers. Validate the caller range against the physical count and continue to export and import the entire sequence.
+---
+ src/llama-model.h    | 3 +++
+ src/models/models.h  | 3 ---
+ src/skippy/state.cpp | 5 ++++-
+ 3 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/src/llama-model.h b/src/llama-model.h
+index e8c341a4c16a85904c407af5baa1d5a274064115..cecf568a90a816f37b638fab0def4cae1d7cf057 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1115,6 +1115,9 @@ struct llama_model {
+     // this with their calibrated estimate, the default covers the rest
+     virtual uint32_t graph_nodes_per_tensor() const { return 32; }
+ 
++    // The model file counts a repeated layer once, even when each pass has separate memory.
++    virtual int n_layer_phys() const { return hparams.n_layer(); }
++
+     // apply Hadamard transform to the lightning indexer keys
+     virtual bool lid_k_hdmd() const { return false; }
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 8c359156217cf119289cb04378894c2bc90633a8..a337897ad0cb4c218f73730f8d51a8ec16562769 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2867,9 +2867,6 @@ struct llama_model_inkling2 : public llama_model_base {
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
+-    // the layers stored in the file
+-    virtual int n_layer_phys() const { return hparams.n_layer(); }
+-
+     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
+     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
+ 
+diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
+index e072c5642bb18737393568b5401ceb31242a252b..a5596f5d32b35a39acf9f49521987c54235e840f 100644
+--- a/src/skippy/state.cpp
++++ b/src/skippy/state.cpp
+@@ -14,6 +14,7 @@
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
++#include "llama-model.h"
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -32,8 +33,10 @@ enum skippy_status skippy_validate_state_range(
+     }
+     const skippy_runtime_config & config = session->stage_model->config;
+     const int32_t expected_layer_start = skippy_runtime_has_stage_plan(&config) ? config.layer_start : 0;
++    // The serving range is in model-file layers. An unsplit checkpoint still
++    // serializes the whole session, including every repeated layer's memory.
+     const int32_t expected_layer_end = skippy_runtime_has_stage_plan(&config) ?
+-            config.layer_end : skippy_stage_layer_count(session->stage_model->model);
++            config.layer_end : session->stage_model->model->n_layer_phys();
+     if (layer_start != expected_layer_start || layer_end != expected_layer_end) {
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "state range must match the session layer range");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;

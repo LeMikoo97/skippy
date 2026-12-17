@@ -1,4 +1,4 @@
-From c9693ded9153b692f4eb7f51b3e0e96da25089c1 Mon Sep 17 00:00:00 2001
+From 44ae471bddb3a67185bdd9982e9994ab3c1bb2f2 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 21 Nov 2026 22:30:00 +1100
 Subject: [PATCH] skippy: import stage checkpoints whole, and check recurrent
@@ -249,10 +249,10 @@ index b43944ef1b4910bc6558d99d3b24a52c211b8add..7574766896162065e7fa0a157e11fac7
          int32_t cache_seq_id, void * output, size_t capacity, size_t * bytes, skippy_error ** error) {
      if (!bytes) {
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index b6b25ad5c1818fb77f8d468b48a321b40167f45d..db222ef065d6510dcfe95f6eafebcddfe80bd3f3 100644
+index 2b96be4aac4f7449e015d2ccd9066be1ce0523d2..e027b4bec00be184e9750e132e6ad9281f67cfcd 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -233,23 +233,23 @@ struct snapshot {
+@@ -238,23 +238,23 @@ struct snapshot {
          }
      }
  
@@ -289,7 +289,7 @@ index b6b25ad5c1818fb77f8d468b48a321b40167f45d..db222ef065d6510dcfe95f6eafebcddf
          CHECK(session->token_history == prefix);
      }
  };
-@@ -679,9 +679,12 @@ void raw_import_reclaims_chunks(skippy_model * model) {
+@@ -867,9 +867,12 @@ void raw_import_reclaims_chunks(skippy_model * model) {
  
  // A hybrid checkpoint is the composition of an independently exported attention
  // page and recurrent-only component. Restoring the recurrent component alone
@@ -304,7 +304,7 @@ index b6b25ad5c1818fb77f8d468b48a321b40167f45d..db222ef065d6510dcfe95f6eafebcddf
      const std::vector<llama_token> prefix(128, 1);
      auto * source = create(model);
      prefill(source, prefix);
-@@ -692,6 +695,27 @@ void state_round_trip(skippy_model * model) {
+@@ -880,6 +883,27 @@ void state_round_trip(skippy_model * model) {
      const snapshot checkpoint(source, false);
      release(source);
  

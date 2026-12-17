@@ -1,4 +1,4 @@
-From e8ed9f4da24706017989e7b03b16ad5dd8845b51 Mon Sep 17 00:00:00 2001
+From bf59443403f763ceff3bfcf1c6c756c6585fbc11 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Sat, 12 Dec 2026 12:07:36 +1100
 Subject: [PATCH] skippy: pack embedding inputs into one native decode

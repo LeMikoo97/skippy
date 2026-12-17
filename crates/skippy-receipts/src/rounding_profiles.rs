@@ -7,17 +7,14 @@ use anyhow::{Context, Result};
 
 use crate::activation_rounding::Profile;
 
-/// The backends with measured rounding profiles. Metal has none: through
-/// `skippy serve`, its prefill outputs differ from every profile by up to
-/// 8/10,000, which would fail honest nodes (RECEIPTS_MEASUREMENTS.md,
-/// "Detection").
+/// The backends with measured rounding profiles.
 ///
-/// Vulkan has none either. Its integer-dot kernels round K-quant weights
-/// in a way no profile models, so an honest node with Q4_K_M weights on
-/// an integrated GPU passed 2 of 16 audits, and Q8_0 weights there passed
-/// with 1% of margin (RECEIPTS_MEASUREMENTS.md, "Vulkan on the final
-/// build"). A stage on a backend without a family issues no receipts, and
-/// a receipt that names one is not audited (`coverage`).
+/// Vulkan has none: its integer-dot kernels round K-quant weights in a way
+/// no profile models, so an honest node with Q4_K_M weights on an integrated
+/// GPU passed 2 of 16 audits, and Q8_0 weights there passed with 1% of
+/// margin (RECEIPTS_MEASUREMENTS.md, "Vulkan on the final build"). A stage
+/// on a backend without a family issues no receipts, and a receipt that
+/// names one is not audited (`coverage`).
 ///
 /// ROCm compiles llama.cpp's `ggml-cuda` kernels with HIP: MMVQ
 /// (`Q8DivHalf`) for decode, MMQ (`Q8Mul*`) for prefill (with MMA `Q8_0`
@@ -31,11 +28,12 @@ pub enum BackendFamily {
     Cpu,
     Cuda,
     Rocm,
+    Metal,
 }
 
 impl BackendFamily {
-    /// The family of a receipt's backend name, such as `CPU`, `CUDA0`, or
-    /// `ROCm0`.
+    /// The family of a receipt's backend name, such as `CPU`, `CUDA0`,
+    /// `ROCm0`, or `MTL0`.
     pub fn of(backend: &str) -> Option<Self> {
         if backend.eq_ignore_ascii_case("cpu") {
             Some(Self::Cpu)
@@ -43,6 +41,8 @@ impl BackendFamily {
             Some(Self::Cuda)
         } else if backend.starts_with("ROCm") {
             Some(Self::Rocm)
+        } else if backend.starts_with("MTL") || backend.eq_ignore_ascii_case("metal") {
+            Some(Self::Metal)
         } else {
             None
         }
@@ -72,20 +72,33 @@ impl BackendFamily {
 /// honest node failed every audit, with 278 of 1,120 columns past
 /// [`crate::audit`]'s tolerance. bf16 was never measured on CUDA.
 ///
-/// Q4_1 and Q5_1 have none: their kernels round the product of the weight
-/// and activation scales, and the activation block sum, which a profile of
-/// the activation alone cannot reproduce (RECEIPTS_MEASUREMENTS.md, "Detection").
+/// Metal picks its kernel by batch size and GPU generation: `mul_mv` /
+/// `mul_mv_ext` (`Raw`) for decode and small batches, `mul_mv_mma` (`Raw`,
+/// or `MetalMmaRaw` for `Q4_0`/`Q4_1` whose `dequantize_*` computes
+/// `xb->d / 16.h` in half precision) for 2..16-row batches, `mul_mm` /
+/// `mul_mm_id*` (`MetalF16`, or `F16`/`Bf16` for 16-bit float weights) on
+/// simdgroup matrix units and MoE prefill, and `mul_mm_tensor`
+/// (`MetalTf32Rtz`, or `Tf32Rtz` for `F16`/`BF16` weights) on Apple
+/// Silicon's Metal 4 tensor ops, which truncate `f32` activations to TF32
+/// round-toward-zero against threadgroup `half` (or `bfloat`) weight tiles.
+///
+/// Q4_1 and Q5_1 have none on CPU or CUDA: their kernels round the product
+/// of the weight and activation scales, and the activation block sum, which
+/// a profile of the activation alone cannot reproduce
+/// (RECEIPTS_MEASUREMENTS.md, "Detection"). Metal dequantizes them without
+/// quantizing the activation, so Metal covers them too.
 pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static [Profile]> {
     use crate::ggml_types::{
         GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_NL, GGML_IQ4_XS, GGML_Q2_K, GGML_Q3_K, GGML_Q4_0,
-        GGML_Q4_K, GGML_Q5_0, GGML_Q5_K, GGML_Q6_K, GGML_Q8_0,
+        GGML_Q4_1, GGML_Q4_K, GGML_Q5_0, GGML_Q5_1, GGML_Q5_K, GGML_Q6_K, GGML_Q8_0,
     };
     use Profile::{
-        Bf16, CpuQ8, CpuQ8K, F16, Q8DivHalf, Q8Mul64F32, Q8MulF32, Q8MulHalf, Q8MulHalfSums,
-        Q8MulHalfSumsDp4a, Raw,
+        Bf16, CpuQ8, CpuQ8K, F16, MetalF16, MetalF16Raw, MetalMmaRaw, MetalTf32Rtz, Q8DivHalf,
+        Q8Mul64F32, Q8MulF32, Q8MulHalf, Q8MulHalfSums, Q8MulHalfSumsDp4a, Raw, Tf32Rtz,
     };
     let profiles: &'static [Profile] = match (family, weight_type) {
-        (_, GGML_F32) | (BackendFamily::Cpu, GGML_F16) => &[Raw],
+        (BackendFamily::Cpu | BackendFamily::Cuda | BackendFamily::Rocm, GGML_F32)
+        | (BackendFamily::Cpu, GGML_F16) => &[Raw],
         (BackendFamily::Cpu, GGML_BF16) => &[Bf16],
         (BackendFamily::Cpu, GGML_Q8_0 | GGML_Q4_0 | GGML_Q5_0 | GGML_IQ4_NL) => &[CpuQ8],
         (
@@ -109,9 +122,43 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
         (BackendFamily::Rocm, GGML_Q5_0 | GGML_Q3_K | GGML_Q6_K | GGML_IQ4_NL | GGML_IQ4_XS) => {
             &[Q8DivHalf, Q8MulF32, Raw]
         }
+        (BackendFamily::Metal, GGML_F16) => &[Raw, Tf32Rtz, F16],
+        (BackendFamily::Metal, GGML_BF16) => &[Raw, Tf32Rtz, Bf16],
+        (
+            BackendFamily::Metal,
+            GGML_F32 | GGML_Q8_0 | GGML_Q5_0 | GGML_Q5_1 | GGML_Q2_K | GGML_Q3_K | GGML_Q4_K
+            | GGML_Q5_K | GGML_Q6_K | GGML_IQ4_NL | GGML_IQ4_XS,
+        ) => &[Raw, MetalTf32Rtz, MetalF16, MetalF16Raw],
+        (BackendFamily::Metal, GGML_Q4_0 | GGML_Q4_1) => {
+            &[Raw, MetalMmaRaw, MetalTf32Rtz, MetalF16, MetalF16Raw]
+        }
         _ => return None,
     };
     Some(profiles)
+}
+
+/// The profiles an output head check (`head::key`, `head::every_row`) may
+/// use for `weight_type` on `family`.
+///
+/// Head checks compare opened logits against linear products `W · x` using
+/// the exact reference dequantization of `W`, so they cannot model kernels
+/// that transform `W` on small batches: CUDA `block_sums` MMQ (`Q4_K`,
+/// `Q5_K`) and Metal `mul_mv_mma_gen` (`Q4_0`, `Q4_1`, which divide `xb->d`
+/// by `16.h` in half precision for batches of 2..16 or 3..16).
+pub fn head_profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static [Profile]> {
+    use crate::ggml_types::{GGML_BF16, GGML_F16, GGML_Q4_0, GGML_Q4_1};
+    use Profile::{Bf16, F16, Raw, Tf32Rtz};
+    let profiles = profiles_for(family, weight_type)?;
+    if profiles.iter().any(|p| p.block_sums().is_some()) {
+        return None;
+    }
+    match (family, weight_type) {
+        (BackendFamily::Metal, GGML_Q4_0 | GGML_Q4_1) => None,
+        (BackendFamily::Metal, GGML_F16) => Some(&[Raw, Tf32Rtz, F16]),
+        (BackendFamily::Metal, GGML_BF16) => Some(&[Raw, Tf32Rtz, Bf16]),
+        (BackendFamily::Metal, _) => Some(&[Raw]),
+        _ => Some(profiles),
+    }
 }
 
 /// Why no audit can check a stage on `family` that multiplies `tensors`
@@ -130,19 +177,14 @@ pub fn unprofiled<'a>(
 }
 
 /// Why no audit can check the output head `(name, ggml_type)` on `family`.
-///
-/// The output head checks (`head::key`, `head::every_row`) compare opened
-/// logits against linear products `W · x` for each activation profile, so
-/// they do not model `block_sums` MMQ kernels (CUDA `Q4_K` / `Q5_K`) that
-/// also depend on per-block f16 sums and f16-rounded weight scales.
 pub fn unprofiled_head(family: BackendFamily, name: &str, ggml_type: u32) -> Option<String> {
-    let Some(profiles) = profiles_for(family, ggml_type) else {
+    if profiles_for(family, ggml_type).is_none() {
         return Some(format!(
             "no rounding profile for {} weights ({name}) on {family:?}",
             crate::ggml_types::type_name(ggml_type)
         ));
-    };
-    if profiles.iter().any(|p| p.block_sums().is_some()) {
+    }
+    if head_profiles_for(family, ggml_type).is_none() {
         return Some(format!(
             "no head rounding profile for {} output weights ({name}) on {family:?}",
             crate::ggml_types::type_name(ggml_type)
@@ -165,8 +207,8 @@ mod tests {
         assert_eq!(BackendFamily::of("CUDA0"), Some(BackendFamily::Cuda));
         assert_eq!(BackendFamily::of("ROCm0"), Some(BackendFamily::Rocm));
         // a backend without measured profiles has no family: Vulkan's kernels
-        // round in ways no profile models, and Metal's prefill fits none
-        for unprofiled in ["Vulkan0", "Vulkan1", "MTL0", "Metal", ""] {
+        // round in ways no profile models
+        for unprofiled in ["Vulkan0", "Vulkan1", ""] {
             assert_eq!(BackendFamily::of(unprofiled), None, "{unprofiled}");
             assert!(BackendFamily::checked(unprofiled).is_err());
         }
@@ -218,6 +260,43 @@ mod tests {
         assert_eq!(profiles_for(BackendFamily::Cpu, 19), None);
         assert_eq!(profiles_for(BackendFamily::Cuda, GGML_Q4_1), None);
         assert_eq!(profiles_for(BackendFamily::Rocm, GGML_Q4_1), None);
+    }
+
+    #[test]
+    fn metal_profiles_cover_quantized_and_float_weights() {
+        assert_eq!(BackendFamily::of("MTL0"), Some(BackendFamily::Metal));
+        assert_eq!(BackendFamily::of("Metal"), Some(BackendFamily::Metal));
+        let metal_q4k = profiles_for(BackendFamily::Metal, GGML_Q4_K).unwrap();
+        assert!(metal_q4k.contains(&Profile::Raw));
+        assert!(metal_q4k.contains(&Profile::MetalTf32Rtz));
+        assert!(metal_q4k.contains(&Profile::MetalF16));
+        assert!(metal_q4k.contains(&Profile::MetalF16Raw));
+        assert!(!metal_q4k.contains(&Profile::MetalMmaRaw));
+        for q4 in [GGML_Q4_0, GGML_Q4_1] {
+            assert!(
+                profiles_for(BackendFamily::Metal, q4)
+                    .unwrap()
+                    .contains(&Profile::MetalMmaRaw)
+            );
+        }
+        assert_eq!(
+            profiles_for(BackendFamily::Metal, GGML_F16),
+            Some(&[Profile::Raw, Profile::Tf32Rtz, Profile::F16][..])
+        );
+        assert_eq!(
+            profiles_for(BackendFamily::Metal, GGML_BF16),
+            Some(&[Profile::Raw, Profile::Tf32Rtz, Profile::Bf16][..])
+        );
+        assert_eq!(head_profiles_for(BackendFamily::Metal, GGML_Q4_0), None);
+        assert_eq!(head_profiles_for(BackendFamily::Metal, GGML_Q4_1), None);
+        assert_eq!(
+            head_profiles_for(BackendFamily::Metal, GGML_Q4_K),
+            Some(&[Profile::Raw][..])
+        );
+        assert_eq!(
+            head_profiles_for(BackendFamily::Metal, GGML_Q8_0),
+            Some(&[Profile::Raw][..])
+        );
     }
 
     /// CUDA and ROCm sum f16 products in half precision and run BLAS with a

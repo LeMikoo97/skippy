@@ -587,6 +587,7 @@ async fn real_multimodal_split_smoke_when_fixture_is_set() -> Result<()> {
             topology: None,
             bind_addr: stage1_addr,
             metrics_otlp_grpc: None,
+            trace: Default::default(),
             telemetry_queue_capacity: 1,
             telemetry_level: crate::telemetry::TelemetryLevel::Off,
             max_inflight: 4,

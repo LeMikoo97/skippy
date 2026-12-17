@@ -32,6 +32,41 @@ fn absent_weight_identity_disables_disk_without_disabling_native_cache() {
 }
 
 #[test]
+fn l3_admission_rejects_unenforced_persistence_policies() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1_000_000, 0)).unwrap();
+    let mut config = enabled_auto_config("persistence-policy");
+    let admit = |config: &StageConfig| {
+        KvStageIntegration::from_loaded_model_with_l3_manager(
+            config,
+            Some(ModelStateKind::Dense),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident: true,
+                resident_attention: true,
+                resident_checkpoint: false,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            Some(manager.clone()),
+            None,
+        )
+    };
+    assert!(admit(&config).unwrap().unwrap().l3.is_some());
+
+    config.kv_cache.as_mut().unwrap().persistence = Some(skippy_protocol::CachePersistencePolicy {
+        model_disk_budget: Some(skippy_protocol::ModelDiskBudget {
+            budget_bytes: NonZeroU64::new(4_096).unwrap(),
+            low_water: skippy_protocol::LowWaterPercent::DEFAULT,
+        }),
+        ..Default::default()
+    });
+    let Err(error) = admit(&config) else {
+        panic!("L3 admission accepted an unenforced persistence policy");
+    };
+    assert!(error.to_string().contains("kv_cache.persistence"));
+}
+
+#[test]
 fn admitted_model_identity_enables_disk_without_reopening_model_files() {
     let root = tempfile::tempdir().unwrap();
     let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1_000_000, 0)).unwrap();
@@ -357,6 +392,50 @@ fn only_a_resident_prefix_tier_reserves_checkpoint_buffers() {
 
     assert_eq!(reservation(true), Some(64 * 1024 * 1024));
     assert_eq!(reservation(false), None);
+}
+
+#[test]
+fn exact_state_catalog_owns_the_checkpoint_budget_only_without_a_resident_tier() {
+    let mib = |mib: u64| mib * 1024 * 1024;
+    let limits = |soft_bytes, hard_bytes, hard_is_explicit| ExactStateByteLimits {
+        soft_bytes,
+        hard_bytes,
+        hard_is_explicit,
+    };
+    for (resident, max_bytes, exact_max_bytes, expected) in [
+        // Eight times 1 MiB sits under the 64 MiB budget: the floor lifts it.
+        (false, mib(1), None, limits(mib(1), mib(64), false)),
+        // An unbounded stage budget stays unbounded.
+        (false, 0, None, limits(0, 0, false)),
+        // The native resident tier owns the budget; the catalog gets none.
+        (true, mib(1), None, limits(mib(1), mib(8), false)),
+        (false, mib(1), Some(0), limits(mib(1), 0, true)),
+        (false, mib(1), Some(mib(32)), limits(mib(1), mib(32), true)),
+    ] {
+        let mut config = enabled_auto_config("future/model");
+        let cache = config.kv_cache.as_mut().expect("enabled cache config");
+        cache.l1_checkpoint_max_bytes = std::num::NonZeroU64::new(mib(64));
+        cache.max_bytes = max_bytes;
+        cache.exact_max_bytes = exact_max_bytes;
+        let kv = KvStageIntegration::from_loaded_model(
+            &config,
+            Some(ModelStateKind::Hybrid),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident_attention: resident,
+                resident_checkpoint: resident,
+                resident,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            None,
+        )
+        .unwrap()
+        .expect("prefix cache should remain enabled");
+        assert_eq!(
+            kv.exact_byte_limits, expected,
+            "resident={resident} max_bytes={max_bytes} exact_max_bytes={exact_max_bytes:?}"
+        );
+    }
 }
 
 #[test]

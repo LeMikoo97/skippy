@@ -1,22 +1,22 @@
-From 016a5e570d263111c154a4dd0e2c384d4b31be72 Mon Sep 17 00:00:00 2001
+From ce5db2a25726d11557e60281c6c7d9547aeba394 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
-Date: Fri, 11 Dec 2026 09:40:00 +0000
-Subject: [PATCH] abi: distinguish 88405c1a upstream C layouts
+Date: Fri, 18 Dec 2026 10:13:24 +1100
+Subject: [PATCH] abi: distinguish b13171 upstream C layouts from Skippy 0.2.1
 
 ---
  include/skippy/common.h | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 1e943acf703ac0f85b15842174bb2a02b7aa1cea..837d41ff447bcf458045851a622133bc165d6704 100644
+index 837d41ff447bcf458045851a622133bc165d6704..239b0ca9c19d1b8a17bc9c121aa707cf66efefa9 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
  
  #define SKIPPY_ABI_VERSION_MAJOR 0
  #define SKIPPY_ABI_VERSION_MINOR 2
--#define SKIPPY_ABI_VERSION_PATCH 0
-+#define SKIPPY_ABI_VERSION_PATCH 1
+-#define SKIPPY_ABI_VERSION_PATCH 1
++#define SKIPPY_ABI_VERSION_PATCH 2
  
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))

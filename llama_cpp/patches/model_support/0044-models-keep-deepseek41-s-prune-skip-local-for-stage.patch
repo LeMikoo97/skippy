@@ -1,4 +1,4 @@
-From d21aeb8270cab5435e54b27e5c093e9a2659e1b8 Mon Sep 17 00:00:00 2001
+From 6e2b69d2d58716f9282d91e97cf47cad3ac478ce Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Fri, 11 Dec 2026 10:08:00 +0000
 Subject: [PATCH] models: keep deepseek41's prune skip local for stage proofs

@@ -33,7 +33,9 @@ pub(crate) mod scheduling;
 pub use scheduling::{PREFILL_ADMISSION_ENV, prefill_admission_override};
 mod snapshot_validation;
 pub(crate) use exact_state::PreparedExactStateRestore;
-pub(crate) use exact_state::{CaptureAdmission, ExactStateKvExport, SessionEndCapture};
+pub(crate) use exact_state::{
+    CaptureAdmission, ExactStateAdmissionBudget, ExactStateKvExport, SessionEndCapture,
+};
 mod identity;
 mod l2_serving;
 pub mod lifecycle;
@@ -49,10 +51,10 @@ mod resident_prefix;
 
 pub use lifecycle::{KvLifecycleEvent, KvLifecycleObserver};
 pub use records::{
-    AttachedPage, ExactStateRecord, ExactStateRestore, LookupBatchOutcome, PrefillKvIdentity,
-    RecordPageOutcome, ResidentActivationRecord, ResidentActivationRestore, ResidentMissDiagnosis,
-    ResidentMissReason, ResidentPrefixRecord, ResidentPrefixRestore, ResidentRecordOutcome,
-    ResidentRecordSkip,
+    AttachedPage, ExactStateRecord, ExactStateRestore, ExactStateRetentionPriority,
+    LookupBatchOutcome, PrefillKvIdentity, RecordPageOutcome, ResidentActivationRecord,
+    ResidentActivationRestore, ResidentMissDiagnosis, ResidentMissReason, ResidentPrefixRecord,
+    ResidentPrefixRestore, ResidentRecordOutcome, ResidentRecordSkip,
 };
 pub use resident_prefix::{ResidentCapacityDecision, ResidentPrefixEviction};
 
@@ -212,6 +214,7 @@ pub struct KvStageIntegration {
     /// the worker. See `ExactStateAdmissionCredit`.
     pub(crate) admission_outstanding: Arc<AtomicUsize>,
     pub(crate) admission_best_effort_outstanding: Arc<AtomicUsize>,
+    pub(crate) exact_state_admission_budget: ExactStateAdmissionBudget,
     /// Test-only outstanding-capture tracking: incremented when a capture task
     /// is scheduled onto the iteration scheduler, released when that task
     /// reaches ANY terminal outcome (recorded, skipped, error, panic) via a
@@ -292,8 +295,8 @@ pub(crate) struct PendingExactStateRecord {
     pub(crate) extra: ExactStateExtra,
     pub(crate) namespace: String,
     /// Eviction order: lower values are evicted first. See
-    /// [`PrefillKvIdentity::retention_priority`].
-    pub(crate) retention_priority: u64,
+    /// [`PrefillKvIdentity::exact_state_retention_priority`].
+    pub(crate) retention_priority: ExactStateRetentionPriority,
     pub(crate) token_ids: Vec<i32>,
     /// When this record re-warms the radix after an L3 fill, the fill's
     /// claim key. The worker releases it only once the radix insert lands,
@@ -336,8 +339,8 @@ pub(crate) struct RadixExactEntry {
     pub(crate) extra: ExactStateExtra,
     /// Whether a later resident hit may promote this entry into durable L3.
     pub(crate) l3_promotion_eligible: bool,
-    /// Eviction order; see [`RadixResidentEntry::retention_priority`].
-    retention_priority: u64,
+    /// Eviction order; see [`PendingExactStateRecord::retention_priority`].
+    retention_priority: ExactStateRetentionPriority,
 }
 
 impl RadixExactEntry {
@@ -352,19 +355,23 @@ impl RadixExactEntry {
             payload,
             extra,
             l3_promotion_eligible,
-            retention_priority: skippy_inference_api::InferenceRequestTier::Local.priority(),
+            retention_priority: ExactStateRetentionPriority::default(),
         }
     }
 
-    /// Record the tier priority of the request that produced this state.
-    pub(crate) fn with_retention_priority(mut self, retention_priority: u64) -> Self {
+    /// Record the combined tier and capture-class priority of the request that
+    /// produced this state.
+    pub(crate) fn with_retention_priority(
+        mut self,
+        retention_priority: ExactStateRetentionPriority,
+    ) -> Self {
         self.retention_priority = retention_priority;
         self
     }
 
-    /// Eviction order: lower values are evicted first.
-    pub(crate) fn retention_priority(&self) -> u64 {
-        self.retention_priority
+    /// Numeric eviction rank (lower evicted first) for `UnifiedRadixCache`.
+    pub(crate) fn retention_rank(&self) -> u64 {
+        self.retention_priority.as_u64()
     }
 }
 
@@ -1431,7 +1438,9 @@ mod exact_state_record_queue_tests {
         ExactStateRecordWorker, ExactStateWorkerHandles, KvLifecycleEvent, KvLifecycleObserver,
         PendingExactStateRecord, enqueue_exact_state_record, run_exact_state_record_job,
     };
-    use crate::kv_integration::exact_state::{CaptureAdmission, ExactStateAdmissionCredit};
+    use crate::kv_integration::exact_state::{
+        CaptureAdmission, ExactStateAdmissionBudget, ExactStateAdmissionCredit,
+    };
 
     /// A fresh, observable budget: the SAME counters back every credit a test
     /// creates, so release paths are asserted on real accounting, not on
@@ -1445,8 +1454,13 @@ mod exact_state_record_queue_tests {
         best_effort: &Arc<AtomicUsize>,
         class: CaptureAdmission,
     ) -> ExactStateAdmissionCredit {
-        ExactStateAdmissionCredit::acquire(total, best_effort, class)
-            .expect("a fresh budget must admit")
+        ExactStateAdmissionCredit::acquire(
+            ExactStateAdmissionBudget::for_lanes(1),
+            total,
+            best_effort,
+            class,
+        )
+        .expect("a fresh budget must admit")
     }
 
     struct RecordingObserver(Arc<Mutex<Vec<KvLifecycleEvent>>>);
@@ -1466,7 +1480,7 @@ mod exact_state_record_queue_tests {
             payload: ExactStatePayload::full_state(vec![1]),
             extra: ExactStateExtra::default(),
             namespace: "test".to_string(),
-            retention_priority: 0,
+            retention_priority: super::ExactStateRetentionPriority::default(),
             token_ids: vec![1],
             l3_fill_claim: None,
             write_through_l3: true,

@@ -1,4 +1,4 @@
-From 38a075ccbc1874bb3d23d0b120a45c13814a806f Mon Sep 17 00:00:00 2001
+From 0d5a9fce1838f181805a7050e5e919dd648d78f3 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Sun, 20 Sep 2026 11:38:59 +1000
 Subject: [PATCH] skippy: query diffusion canvas length
@@ -14,7 +14,7 @@ Signed-off-by: Michael Neale <14976+michaelneale@users.noreply.github.com>
  2 files changed, 32 insertions(+)
 
 diff --git a/include/skippy/system_one.h b/include/skippy/system_one.h
-index 4faf057ba9d302358e7924642ffbe5e715625141..6046c77ec841af67796159e9fe674fabfb5cf4a7 100644
+index 672d1da7dcf5e5f4e9881e46af1cc5f013a6eeb4..482f32a5d5c263a3d2a7b8b7de813d10c5124576 100644
 --- a/include/skippy/system_one.h
 +++ b/include/skippy/system_one.h
 @@ -27,6 +27,17 @@ struct skippy_system_one_slot {
@@ -36,10 +36,10 @@ index 4faf057ba9d302358e7924642ffbe5e715625141..6046c77ec841af67796159e9fe674fab
   * @brief Scores structured labels with one DiffusionGemma read.
   *
 diff --git a/src/skippy/system_one.cpp b/src/skippy/system_one.cpp
-index d0c51d87ad62835a675e62f72d430161c0242000..9cbe792ae3cc73e6bb09b3f016199887d13d1f3b 100644
+index a8021d071828757784b6050cd30be3902f246163..6f6cb88a5081056259c1c9e89f7a80e5c8b272a6 100644
 --- a/src/skippy/system_one.cpp
 +++ b/src/skippy/system_one.cpp
-@@ -55,6 +55,27 @@ public:
+@@ -76,6 +76,27 @@ public:
  
  } // namespace
  

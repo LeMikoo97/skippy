@@ -1,4 +1,4 @@
-From 8ad550a0b0065f1d5405230aa2e9e8c6365538e8 Mon Sep 17 00:00:00 2001
+From 2bd6b76ec4dc8d642f213c245830dba5a179f1c5 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Fri, 6 Nov 2026 10:37:22 -0800
 Subject: [PATCH] models: expose glm5-next stage graph semantics
@@ -42,7 +42,7 @@ index 8918bc6bc97adb8f03ca240c013fbfad4a1dd4c1..c345ca30c9adf71cd82695efbb7532cd
      target_include_directories(skippy-backend-sample-capacity PRIVATE .)
      target_compile_features(skippy-backend-sample-capacity PRIVATE cxx_std_17)
 diff --git a/src/models/glm5-next.cpp b/src/models/glm5-next.cpp
-index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a8275e67bb0 100644
+index 41352f781b4f0e3042b88050c9bb3fb92918a5ad..cd1f3f8fed031738978bfb042e25de16935a0dc9 100644
 --- a/src/models/glm5-next.cpp
 +++ b/src/models/glm5-next.cpp
 @@ -215,7 +215,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
@@ -54,7 +54,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
      }
  
      ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
-@@ -329,6 +329,15 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
+@@ -328,6 +328,15 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
      inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
      ggml_set_input(inp->new_pool_rep);
  
@@ -70,7 +70,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
      return (llm_graph_input_kpool *) res->add_input(std::move(inp));
  }
  
-@@ -556,7 +565,14 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -555,7 +564,14 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
      auto * inp_attn  = inp_hyb->get_attn();
      auto * inp_kpool = build_inp_kpool(mctx_hyb);
  
@@ -86,7 +86,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
  
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
-@@ -696,6 +712,13 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
+@@ -695,6 +711,13 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
      ggml_tensor * prev_sel = nullptr;
  
      for (int il = 0; il < n_layer; ++il) {
@@ -100,7 +100,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
          const auto & layer = model.layers[il];
  
          ggml_tensor * residual = inpL;
-@@ -764,6 +787,12 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
+@@ -763,6 +786,12 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
          cb(inpL, "l_out", il);
      }
  
@@ -113,7 +113,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
      // narrow to the output tokens, then collapse the streams
      // Unmasked nextn embeddings need all rows.
      if (crop_before_nextn(inp_out_ids)) {
-@@ -802,7 +831,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
+@@ -801,7 +830,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
      const auto * mctx_cur = inp_rs->mctx;
  
      ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
@@ -122,7 +122,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
  
      ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
      ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
-@@ -838,7 +867,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
+@@ -837,7 +866,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
      cb(beta, "kda_beta", il);
  
      ggml_tensor * ssm_states_all = mctx_cur->get_s_l(il);
@@ -131,7 +131,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
      state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head_kda, n_seqs);
  
      // Match FLA l2 norm
-@@ -898,7 +927,10 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
+@@ -897,7 +926,10 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
      ggml_tensor * pzero = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_indexer, n_tokens), 0.0f);
      ggml_tensor * packed = ggml_concat(ctx0, ggml_concat(ctx0, ik, ig, 0), pzero, 0);
      packed = ggml_reshape_3d(ctx0, packed, 3*n_embd_indexer, 1, n_tokens);
@@ -143,7 +143,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
  
      auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, n_embd_indexer);
      const int64_t n_kv = mctx_lid->get_n_kv();
-@@ -926,7 +958,9 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
+@@ -925,7 +957,9 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
  
      // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
      // the older pools come from the rows earlier ubatches wrote
@@ -154,7 +154,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
      ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
      pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
      cb(pooled, "indexer_pool_k", il);
-@@ -1045,6 +1079,7 @@ llama_model_glm5_next::graph::build_dsa_layer(
+@@ -1044,6 +1078,7 @@ llama_model_glm5_next::graph::build_dsa_layer(
      cb(q_absorbed, "q_absorbed", il);
  
      ggml_tensor * k = mctx_mla->get_k(ctx0, il);
@@ -162,7 +162,7 @@ index 1d8c8d7052e58a5e249c6adca93d2d3600ec4ea0..e8774067cb60b0e860bdc2e4afab7a82
      ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
  
      ggml_tensor * sel = prev_sel;
-@@ -1061,7 +1096,9 @@ llama_model_glm5_next::graph::build_dsa_layer(
+@@ -1060,7 +1095,9 @@ llama_model_glm5_next::graph::build_dsa_layer(
  
      ggml_build_forward_expand(gf, q_absorbed);
      ggml_build_forward_expand(gf, kv_cmpr);

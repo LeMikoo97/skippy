@@ -6,6 +6,8 @@ use skippy_model_artifact::gguf::{GgufCompactMeta, scan_gguf_compact_meta};
 
 const DEFAULT_PREFIX_CACHE_MIN_TOKENS: u64 = 256;
 const DEFAULT_PREFIX_CACHE_MAX_ENTRIES: usize = 512;
+const MOE_MIN_EXPERT_COUNT: u32 = 16;
+const MOE_DEFAULT_N_UBATCH: u32 = 2048;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FamilyPolicy {
@@ -60,6 +62,7 @@ impl FamilyPolicy {
             shared_prefix_record_limit: derive_shared_prefix_record_limit(bounded_entries),
             prefill_admission: Default::default(),
             retention: Default::default(),
+            persistence: None,
         })
     }
 }
@@ -101,15 +104,18 @@ fn derive_max_entries_from_kv_cells(
 }
 
 pub fn family_policy_for_stage_config(config: &StageConfig) -> FamilyPolicy {
-    let metadata = [
+    generic_model_policy(stage_model_meta(config).as_ref())
+}
+
+fn stage_model_meta(config: &StageConfig) -> Option<GgufCompactMeta> {
+    [
         config.materialized_path.as_deref(),
         config.source_model_path.as_deref(),
         config.model_path.as_deref(),
     ]
     .into_iter()
     .flatten()
-    .find_map(|path| scan_stage_cache_meta(Path::new(path)));
-    generic_model_policy(metadata.as_ref())
+    .find_map(|path| scan_stage_cache_meta(Path::new(path)))
 }
 
 pub fn family_policy_for_compact_meta(meta: &GgufCompactMeta) -> FamilyPolicy {
@@ -119,6 +125,28 @@ pub fn family_policy_for_compact_meta(meta: &GgufCompactMeta) -> FamilyPolicy {
 pub fn family_policy_for_model_path(path: impl AsRef<Path>) -> FamilyPolicy {
     let metadata = scan_stage_cache_meta(path.as_ref());
     generic_model_policy(metadata.as_ref())
+}
+
+/// Sets an unset `n_ubatch` for an MoE stage: its expert routing amortizes over a
+/// 2048-token chunk bounded by `n_batch`. Everything else, including a stage
+/// exporting an activation frame (one microbatch bounds what a step reads of its
+/// exports), keeps the unset default.
+pub(crate) fn apply_default_n_ubatch(config: &mut StageConfig) {
+    if config.n_ubatch.is_some() || config.emits_activation_frame() {
+        return;
+    }
+    let Some(meta) = stage_model_meta(config) else {
+        return;
+    };
+    if meta.expert_count >= MOE_MIN_EXPERT_COUNT {
+        config.n_ubatch = Some(
+            MOE_DEFAULT_N_UBATCH.min(
+                config
+                    .n_batch
+                    .unwrap_or(skippy_runtime::LLAMA_SERVER_DEFAULT_N_BATCH),
+            ),
+        );
+    }
 }
 
 fn generic_model_policy(_meta: Option<&GgufCompactMeta>) -> FamilyPolicy {
@@ -140,15 +168,7 @@ fn derive_stage_cache_max_bytes(
         return Some(max_bytes);
     }
 
-    [
-        config.materialized_path.as_deref(),
-        config.source_model_path.as_deref(),
-        config.model_path.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|path| scan_stage_cache_meta(Path::new(path)))
-    .and_then(|meta| estimate_stage_cache_max_bytes(config, &meta))
+    stage_model_meta(config).and_then(|meta| estimate_stage_cache_max_bytes(config, &meta))
 }
 
 fn scan_stage_cache_meta(path: &Path) -> Option<GgufCompactMeta> {
@@ -214,6 +234,7 @@ fn ggml_block_bytes(elements: u64, block_size: u64, type_size: u64) -> Option<u6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn stage_config() -> StageConfig {
         StageConfig {
@@ -285,5 +306,58 @@ mod tests {
         assert_eq!(derive_shared_prefix_record_limit(1), 2);
         assert_eq!(derive_shared_prefix_record_limit(16), 4);
         assert_eq!(derive_shared_prefix_record_limit(512), 6);
+    }
+
+    fn gguf_with_experts(expert_count: u32) -> PathBuf {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0i64.to_le_bytes());
+        bytes.extend_from_slice(&2i64.to_le_bytes());
+        let string = |bytes: &mut Vec<u8>, value: &str| {
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        };
+        string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut bytes, "moe");
+        string(&mut bytes, "moe.expert_count");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&expert_count.to_le_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "skippy-api-n-ubatch-{expert_count}-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn unset_microbatch_follows_the_model_header() {
+        // (experts, n_batch, exports activation frame, explicit n_ubatch)
+        for (experts, n_batch, exports, explicit, expected) in [
+            (128, None, false, None, Some(2048)),
+            (128, Some(1024), false, None, Some(1024)),
+            (0, None, false, None, None),
+            (128, None, true, None, None),
+            (128, None, false, Some(256), Some(256)),
+        ] {
+            let model = gguf_with_experts(experts);
+            let mut config = StageConfig {
+                model_path: Some(model.to_string_lossy().into_owned()),
+                n_batch,
+                n_ubatch: explicit,
+                ..stage_config()
+            };
+            if exports {
+                config.resident_tensor_names = vec!["hidden".to_string()];
+                config.activation_export_identities = vec!["export".to_string()];
+            }
+            apply_default_n_ubatch(&mut config);
+            assert_eq!(
+                config.n_ubatch, expected,
+                "experts={experts} n_batch={n_batch:?} exports={exports} explicit={explicit:?}"
+            );
+            std::fs::remove_file(model).unwrap();
+        }
     }
 }

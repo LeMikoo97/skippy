@@ -1,0 +1,462 @@
+From c7abe5eaa51c83d1cb237991a532b94b300f4c29 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 9 Dec 2026 16:30:53 +1100
+Subject: [PATCH] llama: Metal fast_async_host_input, device-ordered recurrent
+ sync skip, and max(32, 4*lanes) checkpoint warmup
+
+Metal reports fast_async_host_input together with the new host_input_read_before_return device cap: set_tensor_async has read the host data when it returns, so the scheduler's input copy no longer forces a host synchronization.
+
+decode() keeps a single device's per-ubatch recurrent sync as a pending guard instead of synchronizing after every ubatch: when exactly one non-CPU, non-ACCEL device takes every graph input as a scheduler copy that runs on the device behind the running graph (sched_copies_graph_inputs), the sync before the next ubatch is skipped and only runs before an output read. Several devices, or a device that reads host inputs in place, keep the wait.
+
+skippy_model_reserve_resident_checkpoints maps up to max(32, 4 * lane_count) checkpoint buffers now; the rest of the budget stays free and is page-locked on demand (checkpoint_pool::reserve_budget takes a warm_limit).
+---
+ ggml/include/ggml-backend.h              |  2 ++
+ ggml/src/ggml-backend-meta.cpp           |  1 +
+ ggml/src/ggml-backend.cpp                |  4 ++-
+ ggml/src/ggml-blas/ggml-blas.cpp         |  1 +
+ ggml/src/ggml-cann/ggml-cann.cpp         |  1 +
+ ggml/src/ggml-cpu/ggml-cpu.cpp           |  1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu          | 13 ++++----
+ ggml/src/ggml-et/ggml-et.cpp             |  1 +
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp   |  1 +
+ ggml/src/ggml-metal/ggml-metal.cpp       | 13 ++++----
+ ggml/src/ggml-opencl/ggml-opencl.cpp     |  1 +
+ ggml/src/ggml-openvino/ggml-openvino.cpp |  1 +
+ ggml/src/ggml-rpc/ggml-rpc.cpp           |  1 +
+ ggml/src/ggml-sycl/ggml-sycl.cpp         |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     |  1 +
+ ggml/src/ggml-webgpu/ggml-webgpu.cpp     |  1 +
+ ggml/src/ggml-zdnn/ggml-zdnn.cpp         |  1 +
+ ggml/src/ggml-zendnn/ggml-zendnn.cpp     |  1 +
+ src/llama-context.cpp                    | 40 +++++++++++++++++++++---
+ src/llama-context.h                      |  4 +++
+ src/skippy/checkpoint_pool.h             |  6 ++--
+ src/skippy/resident_prefix.cpp           |  4 ++-
+ src/skippy/tests/checkpoint_pool.cpp     | 19 +++++++++++
+ src/skippy/tests/sampling_history.cpp    |  7 +++++
+ 24 files changed, 105 insertions(+), 21 deletions(-)
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index b13c9186ce6d5254522b1708654bad821fe288a6..0846d139f29b49679b6a3c1df434c99797faf4f3 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -165,6 +165,8 @@ extern "C" {
+         bool mmap_support;
+         // set_tensor_async from host memory can be ordered with the graph computation and can therefore be faster than a blocking write
+         bool fast_async_host_input;
++        // set_tensor_async has read the host data when it returns, so the caller can overwrite it without a synchronization
++        bool host_input_read_before_return;
+     };
+ 
+     // all the device properties
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 3812e01cf946baf548da6940d15c2e2b3ff2a5d0..2ad7a4ed71e28f92db6065f39904ff7ba5239d13 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -134,6 +134,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
+         /* .events                = */ false, // Not implemented.
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+     for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
+         ggml_backend_dev_props tmp_props;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index b85a1530aa504f2be2015e88f72007f4b15bb5b5..9e1422bb0de488a6a580ea44c08a211b2ceb1a8c 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1348,6 +1348,7 @@ struct ggml_backend_sched {
+ 
+     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
+     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
++    bool host_input_read_before_return[GGML_SCHED_MAX_BACKENDS];
+     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+@@ -2334,7 +2335,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+-        return true;
++        return !sched->host_input_read_before_return[split_backend_id];
+     }
+ 
+     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+@@ -2591,6 +2592,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
+         struct ggml_backend_dev_props props;
+         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
+         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
++        sched->host_input_read_before_return[b] = props.caps.host_input_read_before_return;
+ 
+         if (sched->n_copies > 1) {
+             for (int c = 0; c < sched->n_copies; c++) {
+diff --git a/ggml/src/ggml-blas/ggml-blas.cpp b/ggml/src/ggml-blas/ggml-blas.cpp
+index 140b86d81cce00678d196c2b09768e17edcf11c9..58d12598e1c0f21fd251443b893abcb4e57bc586 100644
+--- a/ggml/src/ggml-blas/ggml-blas.cpp
++++ b/ggml/src/ggml-blas/ggml-blas.cpp
+@@ -371,6 +371,7 @@ static void ggml_backend_blas_device_get_props(ggml_backend_dev_t dev, struct gg
+         /* .events                = */ false,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-cann/ggml-cann.cpp b/ggml/src/ggml-cann/ggml-cann.cpp
+index 91f835af3add5bb5ea38c7927b67d7b987d71309..81e541b65db0da1704c655f390681bce1c321c0c 100644
+--- a/ggml/src/ggml-cann/ggml-cann.cpp
++++ b/ggml/src/ggml-cann/ggml-cann.cpp
+@@ -2855,6 +2855,7 @@ static void ggml_backend_cann_device_get_props(ggml_backend_dev_t dev, ggml_back
+         /* .events                = */ true,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 4c6499dfea3236cf8d8823d75e05b08890267163..7c9ca0e985f0bb445d3b6187bfc5709c734d293a 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -399,6 +399,7 @@ static void ggml_backend_cpu_device_get_props(ggml_backend_dev_t dev, struct ggm
+         /* .events                = */ false,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 79e1f45704924e857601c8a84a3fc01b03233b2a..0b98c782c123439358037f1fd97c6c27ecdb54e6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4263,12 +4263,13 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
+ #endif
+ 
+     props->caps = {
+-        /* .async                 = */ true,
+-        /* .host_buffer           = */ host_buffer,
+-        /* .buffer_from_host_ptr  = */ false,
+-        /* .events                = */ events,
+-        /* .mmap_support          = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
+-        /* .fast_async_host_input = */ true,
++        /* .async                         = */ true,
++        /* .host_buffer                   = */ host_buffer,
++        /* .buffer_from_host_ptr          = */ false,
++        /* .events                        = */ events,
++        /* .mmap_support                  = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
++        /* .fast_async_host_input         = */ true,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-et/ggml-et.cpp b/ggml/src/ggml-et/ggml-et.cpp
+index 2e5c6de7a975bcaf6f452d16106967c05d8ba46f..697e100c48285cff1ce4e425cbee8317d904c763 100644
+--- a/ggml/src/ggml-et/ggml-et.cpp
++++ b/ggml/src/ggml-et/ggml-et.cpp
+@@ -1664,6 +1664,7 @@ static void ggml_backend_et_device_get_props(ggml_backend_dev_t dev, struct ggml
+         /* .events                = */ false,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 24dccfa914c29010dec7695b39a1d3d04ae9cf24..58d5077cba7c27dc0c848147c6e7934963ef0bf5 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -3231,6 +3231,7 @@ static void ggml_backend_hexagon_device_get_props(ggml_backend_dev_t dev, struct
+         /* .events                = */ true,
+         /* .mmap_support          = */ false,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index b05423a6976ceea6889bd0c6977cb58bacc89901..b12b4e9d4bd500319045619e310b5813f2c1f972 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -812,12 +812,13 @@ static void ggml_backend_metal_device_get_props(ggml_backend_dev_t dev, ggml_bac
+     ggml_backend_metal_device_get_memory(dev, &props->memory_free, &props->memory_total);
+ 
+     props->caps = {
+-        /* .async                 = */ true,
+-        /* .host_buffer           = */ false,
+-        /* .buffer_from_host_ptr  = */ true,
+-        /* .events                = */ true,
+-        /* .mmap_support          = */ true,
+-        /* .fast_async_host_input = */ false,
++        /* .async                         = */ true,
++        /* .host_buffer                   = */ false,
++        /* .buffer_from_host_ptr          = */ true,
++        /* .events                        = */ true,
++        /* .mmap_support                  = */ true,
++        /* .fast_async_host_input         = */ true,
++        /* .host_input_read_before_return = */ true,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 7d1851e3abc9594e933defe95be215b4cc2e0a9d..8cea0afdb8d4e92366fddb602e1a8b7f3efcf857 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2191,6 +2191,7 @@ static void ggml_backend_opencl_device_get_props(ggml_backend_dev_t dev, struct
+         /* .events                = */ false,
+         /* .mmap_support          = */ false,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-openvino/ggml-openvino.cpp b/ggml/src/ggml-openvino/ggml-openvino.cpp
+index d1a8c71fb7c0d364d754861c67f69d976427a32f..0367dc64556b31766ff3588b077f45721448cefa 100644
+--- a/ggml/src/ggml-openvino/ggml-openvino.cpp
++++ b/ggml/src/ggml-openvino/ggml-openvino.cpp
+@@ -1898,6 +1898,7 @@ static void ggml_backend_openvino_device_get_props(ggml_backend_dev_t dev, ggml_
+         /* .events                = */ false,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 19e2bcb1a5241be8904e72bf20444d6badc7f9cd..75459f83c6e1020cf6b626efb2a2e0745faffb15 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -2904,6 +2904,7 @@ static void ggml_backend_rpc_device_get_props(ggml_backend_dev_t dev, struct ggm
+         /* .events                = */ true,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index a9ad25867fbd46d5d5ffbf11dcb50af643a2a370..34f5cdeda4cb4742bda5fef0948d3e1d7bc7a851 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -7611,6 +7611,7 @@ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_back
+         /* .events                = */ events,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c96af263a0267bc91353850a7ca93c0e361d5d66..5684f1491276312a2ccb80fb577afb158fc4e713 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -17861,6 +17861,7 @@ static void ggml_backend_vk_device_get_props(ggml_backend_dev_t dev, struct ggml
+         /* .events                = */ true,
+         /* .mmap_support          = */ !ctx->is_integrated_gpu,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+index a8ea1466dc020faad8835888e2cf6646fc1f1817..25c597b7aa90a793a1528b10dba2c231d037e3f3 100644
+--- a/ggml/src/ggml-webgpu/ggml-webgpu.cpp
++++ b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+@@ -4852,6 +4852,7 @@ static void ggml_backend_webgpu_device_get_props(ggml_backend_dev_t dev, struct
+         /* .events                = */ false,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-zdnn/ggml-zdnn.cpp b/ggml/src/ggml-zdnn/ggml-zdnn.cpp
+index df8df09b3701d200cab61ecb7d72ac13dc7592ad..64fa9747fcdcc9e4591909c4ae8aeb152e2283f4 100644
+--- a/ggml/src/ggml-zdnn/ggml-zdnn.cpp
++++ b/ggml/src/ggml-zdnn/ggml-zdnn.cpp
+@@ -643,6 +643,7 @@ static void ggml_backend_zdnn_device_get_props(ggml_backend_dev_t dev, ggml_back
+         /* .events                = */ false,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/ggml/src/ggml-zendnn/ggml-zendnn.cpp b/ggml/src/ggml-zendnn/ggml-zendnn.cpp
+index 05bf41d998e5bd5aa878c63ed2cc84d6024c6130..d55f63b8ea0eac14b3ff7133b9507af7285fcd5c 100644
+--- a/ggml/src/ggml-zendnn/ggml-zendnn.cpp
++++ b/ggml/src/ggml-zendnn/ggml-zendnn.cpp
+@@ -662,6 +662,7 @@ static void ggml_backend_zendnn_device_get_props(ggml_backend_dev_t dev, struct
+         /* .events                = */ false,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
++        /* .host_input_read_before_return = */ false,
+     };
+ }
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4a5704ce3d4dee3f8b1c87d31e6bf901cd54af6e..e4c942bb6b3fec0d5ed0d178484e82814c710881 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -621,6 +621,19 @@ llama_context::llama_context(
+ 
+         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
+ 
++        // a device reading host inputs in place (CUDA on integrated memory) would read the next ubatch's
++        // host writes while the previous graph still runs; with several devices nothing orders the state
++        // handoff between them, so both keep the per-ubatch wait in decode(). Accelerators such as BLAS
++        // share the CPU backend's host memory and do not count as devices here.
++        std::vector<ggml_backend_t> devices;
++        for (auto & backend : backends) {
++            const auto type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
++            if (type != GGML_BACKEND_DEVICE_TYPE_CPU && type != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
++                devices.push_back(backend.get());
++            }
++        }
++        sched_copies_graph_inputs = devices.size() == 1 && !ggml_backend_supports_buft(devices.front(), backend_buft.back());
++
+         // TODO: move these checks to ggml_backend_sched
+         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
+         bool pipeline_parallel =
+@@ -2653,6 +2666,18 @@ int llama_context::decode(
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+ 
++    // a graph still running when decode() returns would race the caller's next use of the context
++    struct ubatch_sync_guard {
++        ggml_backend_sched_t sched;
++        bool pending = false;
++        ~ubatch_sync_guard() {
++            if (pending) {
++                ggml_backend_sched_synchronize(sched);
++            }
++        }
++    } sync_guard{sched.get()};
++
++    bool has_next_ubatch;
+     do {
+         const auto & ubatch = mctx->get_ubatch();
+ 
+@@ -2867,12 +2892,19 @@ int llama_context::decode(
+ 
+         n_outputs_prev += n_outputs;
+         n_tokens_prev  += ubatch.n_tokens;
++
++        has_next_ubatch = mctx->next();
+         if (llm_arch_is_recurrent(model.arch) || llm_arch_is_hybrid(model.arch)) {
+-            // Recurrent state written by this graph must be ready before the next ubatch or output read.
+-            skippy_trace::scope sync_trace("llama.recurrent_sync");
+-            ggml_backend_sched_synchronize(sched.get());
++            sync_guard.pending = has_next_ubatch && n_outputs == 0 && sched_copies_graph_inputs;
++            if (!sync_guard.pending) {
++                // Recurrent state written by this graph must be ready before an output read. Before the next ubatch
++                // reads it, the scheduler copies that ubatch's inputs on the device behind this graph; a device
++                // reading host inputs in place, or several devices, has no such ordering and waits here.
++                skippy_trace::scope sync_trace("llama.recurrent_sync");
++                ggml_backend_sched_synchronize(sched.get());
++            }
+         }
+-    } while (mctx->next());
++    } while (has_next_ubatch);
+ 
+     if (layer_inp_dev && ev_layer_inp_written) {
+         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index b1dfe885fe9046cd4d0ff69258579df0509c14cf..b05755248530821d8493dbd4304d462f6178590f 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -568,6 +568,10 @@ private:
+     std::vector<ggml_backend_buffer_type_t> backend_buft;
+     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+ 
++    // one device taking every graph input as a scheduler copy that runs on the device behind the running graph
++    // (ggml_backend_sched_copy_input); false with several devices or a device reading host inputs in place
++    bool sched_copies_graph_inputs = false;
++
+     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
+     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+     llm_graph_result_ptr gf_res_reserve;
+diff --git a/src/skippy/checkpoint_pool.h b/src/skippy/checkpoint_pool.h
+index 21eb200794973fbf3ae7f72c6222b16b547c345c..f7a5d33c97335a4245e644152b11bca9f25fbd65 100644
+--- a/src/skippy/checkpoint_pool.h
++++ b/src/skippy/checkpoint_pool.h
+@@ -87,13 +87,13 @@ public:
+             slots->filled.publish(std::move(*claim));
+         }
+     }
+-    // Keeps free, and maps now, every buffer `max_bytes` holds, so saves take
++    // Keeps free every buffer `max_bytes` holds and maps `warm_limit` of them now, so saves take
+     // from the pool instead of allocating. Returns the bytes of the buffers then free.
+-    uint64_t reserve_budget(uint64_t max_bytes) {
++    uint64_t reserve_budget(uint64_t max_bytes, size_t warm_limit = std::numeric_limits<size_t>::max()) {
+         if (buffer_bytes == 0) { return 0; }
+         const auto fits = static_cast<size_t>(std::min<uint64_t>(max_bytes / buffer_bytes,
+                 std::numeric_limits<size_t>::max()));
+-        reserve(fits, fits);
++        reserve(fits, warm_limit);
+         return static_cast<uint64_t>(free_count()) * buffer_bytes;
+     }
+     // Keeps at most `capacity` buffers free and maps `warm` of them now.
+diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
+index e61f15fbfc0fd7d67c0a79ea56c52e277c7930c9..6e8a5b4aa3ec3757af63620edc68ab183df77ffc 100644
+--- a/src/skippy/resident_prefix.cpp
++++ b/src/skippy/resident_prefix.cpp
+@@ -494,7 +494,9 @@ enum skippy_status skippy_model_reserve_resident_checkpoints(skippy_model * mode
+             return SKIPPY_STATUS_INVALID_ARGUMENT;
+         }
+         std::lock_guard<std::mutex> lock(model->resident_prefix_mutex);
+-        *output = model->checkpoint_pool.reserve_budget(max_bytes);
++        // only the lanes' working set is mapped now; the rest of the budget is page-locked on demand
++        const size_t warm = std::max<size_t>(32, static_cast<size_t>(model->lane_count) * 4);
++        *output = model->checkpoint_pool.reserve_budget(max_bytes, warm);
+         return skippy_success(error);
+     } catch (const std::exception & exception) { return native_error(error, exception); }
+ }
+diff --git a/src/skippy/tests/checkpoint_pool.cpp b/src/skippy/tests/checkpoint_pool.cpp
+index aa254681b60935d960fe9d92c8933eda0a4d9332..96e9fdf61ee8c47940fbfba885e6b07a79c731e0 100644
+--- a/src/skippy/tests/checkpoint_pool.cpp
++++ b/src/skippy/tests/checkpoint_pool.cpp
+@@ -139,6 +139,25 @@ int skippy_test_checkpoint_pool() {
+     REQUIRE(budgeted.free_count() == 3);
+     REQUIRE(budgeted.reserve_budget(2 * size) == 2 * size && budgeted.free_count() == 2);
+     REQUIRE(budgeted.reserve_budget(size - 1) == 0 && budgeted.free_count() == 0);
++    // the budget caps what stays free; warm_limit caps what is mapped now
++    struct { uint64_t bytes; size_t warm_limit; size_t kept; size_t mapped; } budgets[] = {
++        { 5 * size, 2, 5, 2 },
++        { 5 * size, 9, 5, 5 },
++        { 5 * size, 0, 5, 0 },
++        { size / 2, 4, 0, 0 },
++    };
++    for (const auto & [bytes, warm_limit, kept, mapped] : budgets) {
++        skippy_checkpoint_pool pool(size);
++        REQUIRE(pool.reserve_budget(bytes, warm_limit) == mapped * size && pool.free_count() == mapped);
++        std::vector<skippy_checkpoint_buffer> held;
++        std::generate_n(std::back_inserter(held), kept, [&pool] { return pool.take(); });
++        REQUIRE(pool.allocations_after_reserve() == kept - mapped);
++        std::for_each(std::make_move_iterator(held.begin()), std::make_move_iterator(held.end()),
++                [&pool](skippy_checkpoint_buffer buffer) { pool.give_back(std::move(buffer)); });
++        REQUIRE(pool.free_count() == kept);
++        pool.give_back(skippy_checkpoint_buffer(size));
++        REQUIRE(pool.free_count() == kept);
++    }
+     skippy_checkpoint_pool without_recurrent_state;
+     REQUIRE(without_recurrent_state.reserve_budget(uint64_t{1} << 40) == 0);
+     REQUIRE(without_recurrent_state.free_count() == 0);
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index 7d288b6a64b62b6c43915aa68e7700ec6243777c..dd478e7c1ab24fcfc4d05a0b1d3b20808c32523b 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -979,6 +979,13 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+     ok(skippy_model_reserve_resident_checkpoints(model, 3 * checkpoint_size + 1, &reserved, &error), error);
+     CHECK(reserved == 3 * checkpoint_size);
+     error = nullptr;
++    // two lanes warm up to max(32, 4 * 2) = 32 checkpoints; budgets up to 32 map in full, above 32 map on demand
++    ok(skippy_model_reserve_resident_checkpoints(model, 6 * checkpoint_size, &reserved, &error), error);
++    CHECK(reserved == 6 * checkpoint_size);
++    error = nullptr;
++    ok(skippy_model_reserve_resident_checkpoints(model, 40 * checkpoint_size, &reserved, &error), error);
++    CHECK(reserved == 32 * checkpoint_size);
++    error = nullptr;
+     ok(skippy_model_reserve_resident_checkpoints(model, checkpoint_size, &reserved, &error), error);
+     CHECK(reserved == checkpoint_size);
+     if (typed) { verify_typed_attention(model, persistent.page); }

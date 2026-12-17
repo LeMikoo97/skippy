@@ -1,0 +1,36 @@
+[package]
+name = "skippy-trace"
+edition.workspace = true
+license.workspace = true
+publish = ["crates-io"]
+version.workspace = true
+description = "Backend-agnostic W3C trace context, typed OTel GenAI spans, and pluggable trace sinks"
+repository = "https://github.com/Mesh-LLM/skippy"
+
+[features]
+default = []
+tokio = ["dep:tokio"]
+otlp-proto = ["dep:opentelemetry-proto"]
+otlp-http = ["otlp-proto", "tokio", "dep:prost", "dep:reqwest", "dep:sha2"]
+otlp-grpc = ["otlp-proto", "tokio", "dep:tonic"]
+otlp-file = ["otlp-proto"]
+tracy = ["dep:tracy-client"]
+
+[dependencies]
+opentelemetry-proto = { version = "0.33", optional = true }
+prost = { version = "0.14", optional = true }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+tonic = { version = "0.14", optional = true }
+tracy-client = { version = "0.19", optional = true, default-features = false, features = ["enable", "fibers", "ondemand", "only-localhost"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

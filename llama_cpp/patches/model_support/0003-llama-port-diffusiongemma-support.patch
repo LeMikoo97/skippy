@@ -1,4 +1,4 @@
-From 02070377bef8f60194bbc9ea059487ddb4838245 Mon Sep 17 00:00:00 2001
+From 567b7d1afac2c98e58d7806c8c13d9b95e5b7355 Mon Sep 17 00:00:00 2001
 From: Daniel Han <danielhanchen@gmail.com>
 Date: Fri, 6 Nov 2026 10:33:32 -0800
 Subject: [PATCH] llama: port DiffusionGemma support

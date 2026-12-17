@@ -328,13 +328,43 @@ impl BindingGenerator {
     }
 }
 
-/// Writes `content` to `path`, replacing the file only when the content
-/// differs so regeneration never perturbs mtimes for unchanged bindings.
+struct StripDocs;
+
+impl syn::visit_mut::VisitMut for StripDocs {
+    fn visit_attributes_mut(&mut self, attrs: &mut Vec<syn::Attribute>) {
+        attrs.retain(|attr| !attr.path().is_ident("doc"));
+        for attr in attrs {
+            self.visit_attribute_mut(attr);
+        }
+    }
+}
+
+/// Canonicalises generated bindings into a doc-free, formatter-independent Rust
+/// AST string so ABI freshness checks ignore libclang comment-attachment
+/// differences (e.g. LLVM 22 vs 23 macro docs) and host `rustfmt` drift.
+pub fn canonical_abi(source: &str, label: &str) -> Result<String, String> {
+    let mut file = syn::parse_file(source)
+        .map_err(|error| format!("failed to parse Rust bindings ({label}): {error}"))?;
+    syn::visit_mut::VisitMut::visit_file_mut(&mut StripDocs, &mut file);
+    Ok(prettyplease::unparse(&file))
+}
+
+/// Writes `content` to `path`, replacing the file only when its canonical ABI
+/// differs so regeneration preserves doc comments on ABI updates without
+/// churning unchanged files across libclang or rustfmt versions.
 pub fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
-    if let Ok(existing) = std::fs::read_to_string(path)
-        && existing == content
-    {
-        return Ok(false);
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return Ok(false);
+        }
+        let label = path.display().to_string();
+        if let (Ok(existing_abi), Ok(generated_abi)) = (
+            canonical_abi(&existing, &label),
+            canonical_abi(content, &label),
+        ) && existing_abi == generated_abi
+        {
+            return Ok(false);
+        }
     }
     std::fs::write(path, content)
         .map_err(|error| format!("failed to write {}: {error}", path.display()))?;

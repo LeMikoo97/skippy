@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/minimax-m3.cpp b/src/models/minimax-m3.cpp
-index ff71528919aca8d3729f291ba080bd882bad32b8..7b03818eba7a8ae7de0d6a9d5c6804d97ad524e3 100644
+index 16fbda9e0e6ed78a8806e5634a106a1b1f5d661f..b867299a1637b4d4bb492cc0d4b4400bd5781ebb 100644
 --- a/src/models/minimax-m3.cpp
 +++ b/src/models/minimax-m3.cpp
 @@ -329,6 +329,8 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
@@ -21,7 +21,7 @@ index ff71528919aca8d3729f291ba080bd882bad32b8..7b03818eba7a8ae7de0d6a9d5c6804d9
          res->t_layer_inp[il] = inpL;
  
          ggml_tensor * inpSA = inpL;
-@@ -614,6 +616,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
+@@ -619,6 +621,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
  
          // input for next layer
          inpL = cur;

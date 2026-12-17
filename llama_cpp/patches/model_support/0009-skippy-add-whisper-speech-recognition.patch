@@ -1,4 +1,4 @@
-From 36d9e43ccba84e7ec3eae6c396b5638977dbab44 Mon Sep 17 00:00:00 2001
+From efb187b11e231030723e367911c47b4e6cc5a860 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Thu, 22 Oct 2026 17:15:05 +1100
 Subject: [PATCH] skippy: add Whisper speech recognition

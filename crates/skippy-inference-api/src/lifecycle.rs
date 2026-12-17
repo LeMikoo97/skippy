@@ -36,6 +36,12 @@ pub static CLIENT_NONCE_ORIGIN_HEADER: HeaderName =
 /// "this frontend minted the value it is forwarding."
 pub const CLIENT_NONCE_ORIGIN_FRONTEND: &str = "frontend";
 
+/// The canonical W3C `traceparent` ingress header.
+pub static TRACEPARENT_HEADER: HeaderName = HeaderName::from_static("traceparent");
+
+/// The canonical W3C `tracestate` ingress header.
+pub static TRACESTATE_HEADER: HeaderName = HeaderName::from_static("tracestate");
+
 /// Metadata that identifies a frontend request without retaining its payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InferenceLifecycleContext {
@@ -45,6 +51,9 @@ pub struct InferenceLifecycleContext {
     /// The receipt binding the request's headers ask for
     /// ([`ReceiptRequest::from_headers`]).
     pub receipt: Option<ReceiptRequest>,
+    /// Inbound W3C Trace Context extracted at HTTP ingress, if valid.
+    #[cfg(feature = "trace")]
+    pub trace_context: Option<skippy_trace::SpanContext>,
 }
 
 impl InferenceLifecycleContext {
@@ -58,6 +67,8 @@ impl InferenceLifecycleContext {
             method,
             route,
             receipt: None,
+            #[cfg(feature = "trace")]
+            trace_context: None,
         }
     }
 
@@ -65,6 +76,57 @@ impl InferenceLifecycleContext {
         self.receipt = receipt;
         self
     }
+
+    #[cfg(feature = "trace")]
+    pub fn with_trace_context(mut self, trace_context: Option<skippy_trace::SpanContext>) -> Self {
+        self.trace_context = trace_context;
+        self
+    }
+}
+
+/// Extract a validated W3C Trace Context from inbound HTTP headers.
+///
+/// Missing, malformed, or duplicate `traceparent` headers return `None` without
+/// failing the request; oversized or invalid `tracestate` values are dropped
+/// while preserving a valid `traceparent`.
+#[cfg(feature = "trace")]
+pub fn trace_context_from_headers(headers: &HeaderMap) -> Option<skippy_trace::SpanContext> {
+    let mut traceparents = headers.get_all(&TRACEPARENT_HEADER).iter();
+    let traceparent = traceparents.next()?.to_str().ok()?;
+    if traceparents.next().is_some() {
+        return None;
+    }
+
+    let tracestate = collect_tracestate(headers);
+    skippy_trace::SpanContext::from_traceparent(traceparent, tracestate.as_deref()).ok()
+}
+
+#[cfg(feature = "trace")]
+fn collect_tracestate(headers: &HeaderMap) -> Option<String> {
+    let mut parts = headers
+        .get_all(&TRACESTATE_HEADER)
+        .iter()
+        .map(|value| value.to_str().ok());
+    let first = parts.next()??;
+    let Some(second) = parts.next() else {
+        return Some(first.to_string());
+    };
+    let second = second?;
+    let mut joined = String::with_capacity(first.len() + 1 + second.len());
+    joined.push_str(first);
+    joined.push(',');
+    joined.push_str(second);
+    if joined.len() > skippy_trace::w3c::MAX_TRACESTATE_BYTES {
+        return None;
+    }
+    for part in parts {
+        joined.push(',');
+        joined.push_str(part?);
+        if joined.len() > skippy_trace::w3c::MAX_TRACESTATE_BYTES {
+            return None;
+        }
+    }
+    Some(joined)
 }
 
 /// A bounded HTTP method classification for lifecycle metadata.
@@ -674,5 +736,57 @@ mod tests {
             !manifest.contains("mesh-llm-host-runtime"),
             "skippy-inference-api must not depend on mesh-llm-host-runtime"
         );
+    }
+
+    #[cfg(feature = "trace")]
+    #[test]
+    fn trace_context_from_headers_parses_valid_and_ignores_invalid_or_duplicate() {
+        let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            TRACEPARENT_HEADER.clone(),
+            HeaderValue::from_static(valid_tp),
+        );
+        headers.insert(
+            TRACESTATE_HEADER.clone(),
+            HeaderValue::from_static("mesh=abc,vendor=1"),
+        );
+
+        let parsed = trace_context_from_headers(&headers).expect("valid traceparent");
+        assert_eq!(parsed.to_traceparent(), valid_tp);
+        assert_eq!(
+            parsed.trace_state.as_ref().map(|s| s.as_str()),
+            Some("mesh=abc,vendor=1")
+        );
+
+        // Duplicate traceparent is rejected silently.
+        headers.append(
+            TRACEPARENT_HEADER.clone(),
+            HeaderValue::from_static(valid_tp),
+        );
+        assert_eq!(trace_context_from_headers(&headers), None);
+
+        // Malformed traceparent returns None.
+        let mut malformed = HeaderMap::new();
+        malformed.insert(
+            TRACEPARENT_HEADER.clone(),
+            HeaderValue::from_static("not-a-traceparent"),
+        );
+        assert_eq!(trace_context_from_headers(&malformed), None);
+
+        // Oversized tracestate (>512 bytes) is dropped while traceparent survives.
+        let mut oversized_ts = HeaderMap::new();
+        oversized_ts.insert(
+            TRACEPARENT_HEADER.clone(),
+            HeaderValue::from_static(valid_tp),
+        );
+        let long_ts = "k=".to_string() + &"a".repeat(skippy_trace::w3c::MAX_TRACESTATE_BYTES + 10);
+        oversized_ts.insert(
+            TRACESTATE_HEADER.clone(),
+            HeaderValue::from_str(&long_ts).expect("valid ascii header"),
+        );
+        let kept = trace_context_from_headers(&oversized_ts).expect("traceparent still valid");
+        assert_eq!(kept.to_traceparent(), valid_tp);
+        assert_eq!(kept.trace_state, None);
     }
 }

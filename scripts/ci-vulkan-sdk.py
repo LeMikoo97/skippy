@@ -6,6 +6,7 @@ import platform
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 from lib.ci_artifacts import digest
@@ -21,13 +22,31 @@ PACKAGES = {
 }
 
 
+def cleanup_download(download, archive, system):
+    # Windows can hold a sharing lock on the installer after its process exits.
+    for attempt in range(4):
+        try:
+            download.cleanup()
+            return
+        except PermissionError as error:
+            if (system != "Windows" or getattr(error, "winerror", None) != 32
+                    or error.filename is None or Path(error.filename) != archive):
+                raise
+            if attempt == 3:
+                print(f"Vulkan SDK installer is still locked; runner cleanup will remove {archive}",
+                      file=sys.stderr)
+                return
+            time.sleep(1)
+
+
 def install(version):
     system = platform.system()
     if version != VERSION or system not in PACKAGES or platform.machine().lower() not in {"amd64", "x86_64"}:
         raise ValueError("Vulkan CI requires the pinned SDK on Linux or Windows x64")
     operating_system, filename, expected = PACKAGES[system]
-    with tempfile.TemporaryDirectory(prefix="skippy-vulkan-download-", dir=os.environ["RUNNER_TEMP"]) as temporary:
-        archive = Path(temporary) / filename
+    download = tempfile.TemporaryDirectory(prefix="skippy-vulkan-download-", dir=os.environ["RUNNER_TEMP"])
+    archive = Path(download.name) / filename
+    try:
         url = f"https://sdk.lunarg.com/sdk/download/{VERSION}/{operating_system}/{filename}"
         print(f"Downloading {url}", flush=True)
         command(["curl", "--fail", "--location", "--retry", "3", "--output", str(archive), url], timeout=600)
@@ -47,6 +66,8 @@ def install(version):
             command([str(archive), "--root", str(sdk), "--accept-licenses", "--default-answer",
                      "--confirm-command", "install"], timeout=1800, terminate_descendants=True)
             binary = sdk / "Bin"
+    finally:
+        cleanup_download(download, archive, system)
     compiler = binary / ("glslc.exe" if system == "Windows" else "glslc")
     if not compiler.is_file() or not (sdk / "include/vulkan/vulkan_core.h").is_file():
         raise ValueError("Vulkan SDK installation is missing the shader compiler or headers")

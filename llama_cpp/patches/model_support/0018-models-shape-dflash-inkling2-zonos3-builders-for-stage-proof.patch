@@ -1,4 +1,4 @@
-From 7f49765033b11eb81133429b54f86108b4c02e7b Mon Sep 17 00:00:00 2001
+From 063c1a3fefbc57350b0c0ac992fd808c885c1315 Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Tue, 24 Nov 2026 12:35:20 +0000
 Subject: [PATCH] models: shape dflash inkling2 zonos3 builders for stage

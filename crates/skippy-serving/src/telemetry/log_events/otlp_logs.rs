@@ -48,8 +48,8 @@ pub(super) fn record(
         severity_number: severity.number(),
         attributes: key_values(attributes),
         flags: SAMPLED,
-        trace_id: context.trace_id.to_vec(),
-        span_id: context.span_id.to_vec(),
+        trace_id: context.trace_id.as_bytes().to_vec(),
+        span_id: context.span_id.as_bytes().to_vec(),
         event_name: name.to_string(),
         ..Default::default()
     }
@@ -188,13 +188,16 @@ mod tests {
 
     #[test]
     fn an_event_is_a_named_log_record_on_its_span() {
+        use crate::telemetry::trace_context::{SpanId, TraceFlags, TraceId};
+
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("events.jsonl");
         let sinks = LogSinks::open(Some(path.clone().into_os_string()), None).expect("file sink");
-        let context = SpanContext {
-            trace_id: [0xab; 16],
-            span_id: [0xcd; 8],
-        };
+        let context = SpanContext::new(
+            TraceId::try_from([0xab; 16]).expect("nonzero trace_id"),
+            SpanId::try_from([0xcd; 8]).expect("nonzero span_id"),
+            TraceFlags::SAMPLED,
+        );
         sinks.send(
             &stage_config(),
             record(

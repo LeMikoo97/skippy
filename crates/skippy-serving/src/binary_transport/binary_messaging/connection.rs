@@ -212,6 +212,7 @@ fn handle_binary_connection_messages(
         let recv_read_ms = elapsed_ms(recv_started);
         let message_start_unix_nanos = now_unix_nanos() as u64;
         let message_started = Instant::now();
+        let _remote_trace = RemoteWireTraceGuard::enter(telemetry, message.trace_context);
         let admission = FrameAdmission::resolve(sessions, &message)?;
         let session_id = binary_message_session_id(connection_session_id, &message);
         let session_key = session_id.to_string();
@@ -1421,5 +1422,100 @@ fn deferred_dflash_draft_reply(
             draft_follows: false,
         },
         stats,
+    }
+}
+
+struct RemoteWireTraceGuard {
+    #[cfg(feature = "trace")]
+    _entered: crate::telemetry::trace_context::Entered,
+    #[cfg(feature = "trace")]
+    _span: crate::telemetry::active_span::ActiveSpan,
+}
+
+impl RemoteWireTraceGuard {
+    #[cfg(feature = "trace")]
+    fn enter(
+        telemetry: &Telemetry,
+        wire: Option<skippy_protocol::binary::StageTraceContext>,
+    ) -> Option<Self> {
+        if !telemetry.is_enabled() {
+            return None;
+        }
+        let wire_ctx = wire?;
+        let span = crate::telemetry::active_span::ActiveSpan::start_request(
+            Some(telemetry),
+            Some(wire_ctx.into()),
+            "stage.binary_stage_message",
+            crate::telemetry::active_span::SpanLevel::Summary,
+        );
+        let entered = span.enter();
+        Some(Self {
+            _entered: entered,
+            _span: span,
+        })
+    }
+
+    #[cfg(not(feature = "trace"))]
+    fn enter(
+        _telemetry: &Telemetry,
+        _wire: Option<skippy_protocol::binary::StageTraceContext>,
+    ) -> Option<Self> {
+        None
+    }
+}
+
+#[cfg(all(test, feature = "trace"))]
+mod tests {
+    use super::*;
+    use crate::telemetry::{
+        TelemetryLevel,
+        active_span::{ActiveSpan, SpanLevel},
+        capture_stage_config,
+        sink::SpanKind,
+        trace_context::SpanContext,
+    };
+
+    fn sample_wire_context() -> skippy_protocol::binary::StageTraceContext {
+        let remote = SpanContext::from_traceparent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            None,
+        )
+        .expect("valid traceparent");
+        skippy_protocol::binary::StageTraceContext::from(&remote)
+    }
+
+    #[test]
+    fn remote_wire_trace_guard_parents_server_and_child_spans_when_enabled() {
+        let (telemetry, rx) = Telemetry::captured(capture_stage_config(), TelemetryLevel::Summary);
+        let wire = sample_wire_context();
+
+        {
+            let _guard = RemoteWireTraceGuard::enter(&telemetry, Some(wire)).expect("active guard");
+            ActiveSpan::start(Some(&telemetry), "stage.binary_child", SpanLevel::Summary).end();
+        }
+
+        let first = rx.try_recv().expect("child");
+        let second = rx.try_recv().expect("server span");
+        let (child, server) = if first.event == "stage.binary_child" {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(server.event, "stage.binary_stage_message");
+        assert_eq!(server.kind, SpanKind::Server);
+        let (server_ctx, server_parent) = server.span.expect("server span");
+        assert_eq!(server_ctx.trace_id, wire.trace_id());
+        assert_eq!(server_parent, Some(wire.parent_span_id()));
+        let (child_ctx, child_parent) = child.span.expect("child span");
+        assert_eq!(child_ctx.trace_id, wire.trace_id());
+        assert_eq!(child_parent, Some(server_ctx.span_id));
+    }
+
+    #[test]
+    fn remote_wire_trace_guard_stays_silent_when_telemetry_is_off() {
+        let (telemetry, rx) = Telemetry::captured(capture_stage_config(), TelemetryLevel::Off);
+        let wire = sample_wire_context();
+        assert!(RemoteWireTraceGuard::enter(&telemetry, Some(wire)).is_none());
+        assert!(rx.try_recv().is_err());
     }
 }
