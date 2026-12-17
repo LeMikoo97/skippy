@@ -1276,6 +1276,7 @@ class CacheRunnerTests(unittest.TestCase):
             ["lanes1-agentx-ctx64k-disk-off", "lanes1-agentx-ctx64k-disk-auto"],
             ["lanes4-pool32k-l3-disk-off", "lanes4-pool32k-l3-disk-auto"],
             ["lanes4-agentx-shared-disk-off", "lanes4-agentx-shared-disk-auto"],
+            ["lanes4-sharegpt-disk-auto", "lanes4-sharegpt-turn-end"],
         ]
         for group in groups:
             self.assertEqual(performance_plan.comparison(alone, group), "servers", group)
