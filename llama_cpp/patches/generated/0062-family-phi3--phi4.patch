@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/phi3.cpp b/src/models/phi3.cpp
-index 815ab0465b2a987daf01ad9383b568f4c0188b24..94e0061e505a3df3e4a68184aa126b22c7860807 100644
+index 4a856865de31c86f6decb284a17401526ed375b4..6c1d129bf6a9db29fffce21f765f39ea5d76e1fe 100644
 --- a/src/models/phi3.cpp
 +++ b/src/models/phi3.cpp
 @@ -89,6 +89,8 @@ llama_model_phi3::graph<iswa>::graph(const llm_graph_params & params) : llm_grap

@@ -24,11 +24,12 @@ pub use admission::{
     StageAdmissionSidecar, StageAdmissionSidecarKind,
 };
 pub use config::{
-    ActivationDType, ActivationDescriptor, ActivationLayout, BatchConfig, BatchPolicyKind,
-    FlashAttentionType, GlmDsaPolicy, HostExpertLayers, HostExpertPolicy, LoadMode, PeerConfig,
+    ActivationDType, ActivationDescriptor, ActivationLayout, BatchConfig, BatchMixing,
+    BatchPolicyKind, CheckpointAlign, FlashAttentionType, GlmDsaPolicy, HostExpertLayers,
+    HostExpertPolicy, LoadMode, PeerConfig, PrefillChunk, PrefillPrompts, PrefillWait,
     SampleThreads, SplitMode, StageActivationCodec, StageActivationCodecPolicy, StageConfig,
     StageDevice, StageIdentity, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode,
-    StageKvRetention, StagePrefillAdmission, StageTopology, StageTopologyEntry,
+    StageKvRetention, StagePrefillAdmission, StageTopology, StageTopologyEntry, WaitSessions,
 };
 pub use messages::{
     AckMessage, DecodeTokenMessage, ErrorMessage, FinalPrefillChunkMessage, MessageBase,
@@ -43,7 +44,7 @@ pub use validation::{
     STAGE_SUBPROTOCOL_FEATURE_LOCAL_GGUF_CONTENT_ID_V1,
     STAGE_SUBPROTOCOL_FEATURE_PERSISTENT_LANE_MARKER, STAGE_SUBPROTOCOL_FEATURE_STAGE_CONTROL,
     STAGE_SUBPROTOCOL_FEATURE_STAGE_GENERATION,
-    STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V17, STAGE_SUBPROTOCOL_FEATURE_STATUS_LIST,
+    STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V20, STAGE_SUBPROTOCOL_FEATURE_STATUS_LIST,
     STAGE_SUBPROTOCOL_MAJOR, STAGE_SUBPROTOCOL_NAME, StageFrameError,
     validate_stage_admission_descriptor, validate_stage_artifact_transfer_request,
     validate_stage_artifact_transfer_response, validate_stage_control_request,
@@ -304,7 +305,7 @@ mod tests {
         );
     }
     use super::{
-        STAGE_PROTOCOL_GENERATION, STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V17,
+        STAGE_PROTOCOL_GENERATION, STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V20,
         StageFrameError, validate_stage_admission_descriptor,
         validate_stage_artifact_transfer_request, validate_stage_artifact_transfer_response,
         validate_stage_control_request, validate_stage_control_response,
@@ -315,7 +316,7 @@ mod tests {
     #[test]
     fn stage_protocol_generation_feature_names_current_generation() {
         assert_eq!(
-            STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V17,
+            STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V20,
             format!("stage-generation-{STAGE_PROTOCOL_GENERATION}")
         );
     }
@@ -399,18 +400,15 @@ mod tests {
                 activation_codec_policy: super::proto::stage::StageActivationCodecPolicy::FixedV1
                     as i32,
                 load_mode: StageLoadMode::RuntimeSlice as i32,
-                projector_path: Some("/models/mmproj.gguf".to_string()),
                 source_model_sha256: Some("b6".repeat(32)),
                 source_resolution_policy: SourceResolutionPolicy::Fallback as i32,
                 runtime_profile: Some("strict-profile".to_string()),
-                bind_addr: "127.0.0.1:9000".to_string(),
                 topology_stages: vec![StageTopologyStage {
                     stage_id: "stage-0".to_string(),
                     stage_index: 0,
                     node_id: vec![7u8; 32],
                     layer_start: 0,
                     layer_end: 16,
-                    bind_addr: "127.0.0.1:9000".to_string(),
                 }],
                 ..Default::default()
             })),
@@ -419,7 +417,6 @@ mod tests {
         let decoded = StageControlRequest::decode(load.encode_to_vec().as_slice()).unwrap();
         match decoded.command {
             Some(stage_control_request::Command::LoadStage(load)) => {
-                assert_eq!(load.projector_path.as_deref(), Some("/models/mmproj.gguf"));
                 assert_eq!(
                     load.source_model_sha256.as_deref(),
                     Some("b6".repeat(32).as_str())
@@ -511,7 +508,6 @@ mod tests {
             validate_stage_control_request(&fallback_strict_load),
             Err(StageFrameError::LocalSourceCommandRequired)
         ));
-        strict_load_stage.projector_path = None;
         let strict_load = StageControlRequest {
             command: Some(stage_control_request::Command::LoadLocalStage(
                 strict_load_stage.clone(),
@@ -519,17 +515,40 @@ mod tests {
             ..frame.clone()
         };
         validate_stage_control_request(&strict_load).unwrap();
-        let mut projector_path_injection = strict_load.clone();
-        let Some(stage_control_request::Command::LoadLocalStage(load)) =
-            projector_path_injection.command.as_mut()
-        else {
-            unreachable!("strict fixture must contain LoadLocalStage")
-        };
-        load.projector_path = Some("/peer/private/mmproj.gguf".to_string());
-        assert!(matches!(
-            validate_stage_control_request(&projector_path_injection),
-            Err(StageFrameError::LocalSourceProjectorPathForbidden)
-        ));
+        for request in [&load, &strict_load] {
+            // End stages can omit the neighbour entirely.
+            validate_stage_control_request(request).unwrap();
+            for upstream in [true, false] {
+                for (node_id, expected) in [
+                    (None, Err(StageFrameError::MissingStagePeerNodeId)),
+                    (
+                        Some(vec![8u8; 31]),
+                        Err(StageFrameError::InvalidEndpointId { got: 31 }),
+                    ),
+                    (Some(vec![8u8; 32]), Ok(())),
+                ] {
+                    let mut with_peer = request.clone();
+                    let stage = match with_peer.command.as_mut() {
+                        Some(
+                            stage_control_request::Command::LoadStage(stage)
+                            | stage_control_request::Command::LoadLocalStage(stage),
+                        ) => stage,
+                        _ => unreachable!("load fixture must contain a stage load"),
+                    };
+                    let peer = Some(super::proto::stage::StagePeer {
+                        stage_id: "neighbour".to_string(),
+                        stage_index: 1,
+                        node_id,
+                    });
+                    if upstream {
+                        stage.upstream = peer;
+                    } else {
+                        stage.downstream = peer;
+                    }
+                    assert_eq!(validate_stage_control_request(&with_peer), expected);
+                }
+            }
+        }
         let mut malformed_reference = strict_load.clone();
         let Some(stage_control_request::Command::LoadLocalStage(load)) =
             malformed_reference.command.as_mut()
@@ -637,7 +656,6 @@ mod tests {
                     shutdown_generation: 7,
                     ctx_size: 8192,
                     lane_count: 2,
-                    projector_path: Some("/models/mmproj.gguf".to_string()),
                     ..Default::default()
                 }),
                 error: None,
@@ -648,10 +666,6 @@ mod tests {
         match decoded.response {
             Some(stage_control_response::Response::StageReady(ready)) => {
                 let status = ready.status.expect("stage-ready status");
-                assert_eq!(
-                    status.projector_path.as_deref(),
-                    Some("/models/mmproj.gguf")
-                );
                 assert_eq!(status.lane_count, 2);
             }
             other => panic!("expected StageReady, got {other:?}"),
@@ -664,7 +678,6 @@ mod tests {
                     package_ref: "hf://repo/model".to_string(),
                     manifest_sha256: "a5".repeat(32),
                     layer_count: 16,
-                    source_model_path: Some("/model.gguf".to_string()),
                     source_model_bytes: Some(1024),
                     source_model_kind: SourceModelKind::PlainGguf as i32,
                     source_model_sha256: Some("b6".repeat(32)),

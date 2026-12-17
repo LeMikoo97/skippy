@@ -1,0 +1,104 @@
+From 6d8a6e34746864ff157604e154bb0c40e236efbc Mon Sep 17 00:00:00 2001
+From: Jared Wyles <jared.wyles@gmail.com>
+Date: Wed, 2 Dec 2026 18:22:06 +1100
+Subject: [PATCH] skippy: reuse a dropped checkpoint's bytes for the next save
+
+Recording a resident prefix evicts a checkpoint and then saves one. Each
+save allocated its recurrent bytes afresh and each drop freed them. At
+this size (54 MiB for Qwen3.5) glibc maps the allocation on its own, so
+every save faulted in and zeroed new pages and every drop unmapped them.
+On a GB10 that cost about 25 ms per save and 8 ms per drop, against
+2 ms to copy the state itself.
+
+Keep the last dropped checkpoint's bytes and save into them when the
+size matches. The copy overwrites every byte, so nothing needs clearing.
+At most one spare is kept, so the memory held beyond the resident
+budget is one checkpoint.
+---
+ src/skippy/resident_prefix.cpp        | 15 +++++++++++++--
+ src/skippy/runtime_types.h            |  6 ++++++
+ src/skippy/tests/sampling_history.cpp | 21 +++++++++++++++++++++
+ 3 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
+index 57b1d78acff050502af87b8a49bb9c15482f15ab..f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868 100644
+--- a/src/skippy/resident_prefix.cpp
++++ b/src/skippy/resident_prefix.cpp
+@@ -251,7 +251,12 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
+         if (auto * recurrent = skippy_memory_recurrent_adapter(memory)) {
+             recurrent_buffer_writer measure;
+             recurrent->state_write(measure, session->seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+-            checkpoint.recurrent.resize(measure.n_bytes());
++            auto & spare = session->stage_model->spare_checkpoint_bytes;
++            if (spare.size() == measure.n_bytes()) {
++                checkpoint.recurrent.swap(spare);
++            } else {
++                checkpoint.recurrent.resize(measure.n_bytes());
++            }
+             auto writer = llama_io_write_host_create(checkpoint.recurrent.data(), checkpoint.recurrent.size());
+             recurrent->state_write(*writer, session->seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+             if (writer->n_bytes() != checkpoint.recurrent.size()) {
+@@ -319,7 +324,13 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
+                 return SKIPPY_STATUS_RUNTIME_ERROR;
+             }
+         }
+-        session->stage_model->resident_prefixes.erase(cache_seq_id);
++        auto & checkpoints = session->stage_model->resident_prefixes;
++        const auto found = checkpoints.find(cache_seq_id);
++        if (found != checkpoints.end()) {
++            auto & spare = session->stage_model->spare_checkpoint_bytes;
++            if (spare.empty()) { spare.swap(found->second.recurrent); }
++            checkpoints.erase(found);
++        }
+         return skippy_success(error);
+     } catch (const std::exception & exception) { return native_error(error, exception); }
+ }
+diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
+index 3a2e3147e92af58ae1d11c844e5c3410e12b6dc0..363ebfd3d2e17116f9b0d3f5c0bb9deb09881128 100644
+--- a/src/skippy/runtime_types.h
++++ b/src/skippy/runtime_types.h
+@@ -121,6 +121,12 @@ struct skippy_model {
+     std::vector<bool> lane_in_use;
+     std::mutex resident_prefix_mutex;
+     std::map<int32_t, skippy_resident_checkpoint> resident_prefixes;
++    // Recurrent bytes of the last dropped checkpoint, kept for the next save.
++    // Recording evicts a checkpoint before it saves one, and on Linux a fresh
++    // allocation of this size is mapped, faulted in and unmapped again: for a
++    // 54 MiB state on a GB10 that costs about 25 ms to allocate and 8 ms to
++    // free, against 2 ms to copy the state. Guarded by resident_prefix_mutex.
++    std::vector<uint8_t> spare_checkpoint_bytes;
+     std::mutex chat_templates_mutex;
+     void * chat_templates = nullptr;
+     void (*chat_templates_free)(void *) = nullptr;
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index d97b86a43569d2a3fc58248e149195a55cc253e5..69202bf7e9c92b13dda0541f7c193b0dd37fbdc9 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -891,6 +891,27 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+         CHECK(std::fabs(persisted_logits[i] - expected_a[i]) <= 1e-6f);
+     }
+     release(persisted);
++    if (require_recurrent) {
++        // The dropped checkpoint's bytes are kept for the next save, which
++        // must overwrite every one of them.
++        const std::vector<llama_token> other(64, 3);
++        auto * next = create(model);
++        prefill(next, other);
++        const snapshot expected_next(next, false);
++        CHECK(expected_next.recurrent != persistent.recurrent);
++        error = nullptr;
++        ok(skippy_session_save_prefix(next, cache_id + 1, other.size(), &error), error);
++        std::vector<uint8_t> saved(expected_next.recurrent.size());
++        size_t saved_bytes = 0;
++        error = nullptr;
++        ok(skippy_session_export_resident_recurrent_state(next, cache_id + 1,
++                saved.data(), saved.size(), &saved_bytes, &error), error);
++        CHECK(saved_bytes == saved.size());
++        CHECK(saved == expected_next.recurrent);
++        error = nullptr;
++        ok(skippy_session_drop_sequence(next, cache_id + 1, &error), error);
++        release(next);
++    }
+     }
+ 
+ void adapter_contracts(skippy_model * model) {

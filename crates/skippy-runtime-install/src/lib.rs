@@ -118,6 +118,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_catalog_without_a_bundle_returns_a_fetch_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut options = test_manifest_options();
+        options.manifest_url = Some(format!("http://{address}/native-runtimes.json"));
+        let error = runtime
+            .block_on(load_release_manifest_from_explicit_sources(options))
+            .unwrap_err();
+        assert!(error.downcast_ref::<NativeRuntimeFetchError>().is_some());
+    }
+
+    #[test]
     fn explicit_sources_ignore_product_environment() {
         const CHILD: &str = "SKIPPY_TEST_EXPLICIT_BUNDLE";
         if let Some(bundle) = std::env::var_os(CHILD) {

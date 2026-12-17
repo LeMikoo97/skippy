@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
-index aadc71bb1c7d721f8fb9613aa791619d1205b8e3..01fdd8067fe5e06de37560ecee206f3cb4c56557 100644
+index e1c9c3c146e9332652e82e2310a4b08c7f9b9121..aa8b8439d770659329ee86322285c37103840216 100644
 --- a/src/models/bailingmoe3.cpp
 +++ b/src/models/bailingmoe3.cpp
-@@ -217,6 +217,8 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -225,6 +225,8 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
      GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index aadc71bb1c7d721f8fb9613aa791619d1205b8e3..01fdd8067fe5e06de37560ecee206f3c
          res->t_layer_inp[il] = inpL;
  
          const auto & layer = model.layers[il];
-@@ -359,6 +361,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -367,6 +369,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
          cur = build_cvec(cur, il);
          cb(cur, "l_out", il);
          inpL = cur;

@@ -23,7 +23,23 @@ impl KvStageIntegration {
         // load-time digest through a strong file fingerprint; other platforms
         // recheck bytes when equivalent identity/change-time evidence is absent.
         let content = content.and_then(|proof| proof.revalidate(config));
-        Self::from_loaded_model_with_l3(config, kind, memory, content, || Ok(manager), observer)
+        let integration = Self::from_loaded_model_with_l3(
+            config,
+            kind,
+            memory,
+            content,
+            || Ok(manager),
+            observer,
+        )?;
+        if let Some(max_bytes) = integration
+            .as_ref()
+            .and_then(Self::resident_checkpoint_reservation)
+        {
+            crate::runtime_state::panic_recovery::lock_runtime(runtime)
+                .model
+                .reserve_resident_checkpoints(max_bytes)?;
+        }
+        Ok(integration)
     }
 
     #[cfg(test)]

@@ -9,8 +9,16 @@ pub(super) struct Instructions {
 impl Client {
     pub(in crate::snapshot_promotion) async fn bounded(
         &self,
+        response: reqwest::Response,
+        until: Instant,
+    ) -> Result<Vec<u8>> {
+        self.bounded_to(response, until, 65536).await
+    }
+    async fn bounded_to(
+        &self,
         mut response: reqwest::Response,
         until: Instant,
+        limit: usize,
     ) -> Result<Vec<u8>> {
         if !response.status().is_success() {
             bail!("LFS HTTP status {}", response.status().as_u16());
@@ -22,7 +30,7 @@ impl Client {
             .map_err(|_| anyhow!("LFS response stream failed"))?
         {
             custody::check(until)?;
-            if chunk.len() > 65536_usize.saturating_sub(bytes.len()) {
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
                 bail!("LFS response bound exceeded");
             }
             bytes.extend_from_slice(&chunk);
@@ -55,8 +63,11 @@ impl Client {
         let response=self.http.post(url).bearer_auth(&self.token)
             .header("Accept","application/vnd.git-lfs+json").header("Content-Type","application/vnd.git-lfs+json")
             .json(&serde_json::json!({"operation":"upload","transfers":["basic","multipart"],"hash_algo":"sha256","objects":[{"oid":object.oid,"size":object.size}]})).send().await.map_err(|_|anyhow!("LFS batch request failed"))?;
-        let value: Value = serde_json::from_slice(&self.bounded(response, until).await?)
-            .map_err(|_| anyhow!("LFS batch JSON invalid"))?;
+        // A multipart batch carries one presigned URL (about 2 KiB) per part, and
+        // the Hub issues up to 1,000 parts, so its reply reaches about 2 MiB.
+        let value: Value =
+            serde_json::from_slice(&self.bounded_to(response, until, 8 * 1024 * 1024).await?)
+                .map_err(|_| anyhow!("LFS batch JSON invalid"))?;
         if !matches!(
             value["transfer"].as_str(),
             None | Some("basic" | "multipart")

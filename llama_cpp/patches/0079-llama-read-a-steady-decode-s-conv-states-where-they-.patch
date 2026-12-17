@@ -1,0 +1,129 @@
+From 1f83c8cb203102c5b210f887dd79858291fea5c4 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Mon, 30 Nov 2026 21:43:28 +1100
+Subject: [PATCH] llama: read a steady decode's conv states where they sit
+
+Each delta-net layer gathered its sequences' conv states into a scratch
+tensor before it appended the new tokens to them, although a steady
+decode finds every state already in the cell its conv history is
+written back to. For qwen35 at 16 sequences that is 1.5 MiB per layer
+read and written once more per step.
+
+Conv states now take the in-place read the ssm states got: the concat
+reads each state from its cell, and the store that overwrites the cell
+consumes the concat, so nothing can run it first. qwen35, qwen35moe and
+the models on the shared delta-net conv helper, qwen3next and
+clover-moe, read them this way.
+
+On main's pin every one of them takes its conv states from
+build_conv_states, so the change sits there. Under rs_replay that
+helper reads the whole row (the window, then the pending columns), and
+the replay step's concat reads it before its copy writes the row back,
+so that read is in place too. The test does not count the replay's
+pick of a row's window columns (rs_rep_cols), which reads that row's
+own columns and gathers no other cell.
+
+skippy-rs-in-place checks that a steady decode gathers no conv state
+either.
+---
+ src/CMakeLists.txt               |  2 +-
+ src/models/delta-net-base.cpp    |  4 ++--
+ src/skippy/tests/rs_in_place.cpp | 22 +++++++++++++---------
+ 3 files changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 948696eb53ea5cd3c0a67a650c5bac9cb1d0e8f8..5d5d8a749cc8f3155e95c9a666d3be4215f3ee83 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -496,7 +496,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     target_compile_features(skippy-rs-in-place PRIVATE cxx_std_17)
+     target_link_libraries(skippy-rs-in-place PRIVATE llama)
+     add_dependencies(skippy-noalloc-graph-planning skippy-rs-in-place)
+-    # A steady decode reads the ssm states in place; forks and joining sequences still match what they copy.
++    # A steady decode reads the conv and ssm states in place; forks and joining sequences still match what they copy.
+     foreach(mode none rollback)
+         add_test(NAME skippy_rs_in_place_qwen35_${mode}
+             COMMAND skippy-rs-in-place "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf" ${mode})
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 463ae4bcf6be14b8ca11a64e37ae4bb5f8f88eff..4b47e8a0fcbf2e2de3c59dc75ff6a760992c32ac 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -71,10 +71,10 @@ ggml_tensor * llm_build_delta_net_base::build_conv_states(
+         int                  il) {
+     if (cparams.rs_replay) {
+         // the whole row: the conv window, then the pending columns
+-        return build_rs(inp, conv_states_all, conv_states_all->ne[0], ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
++        return build_rs_in_place(inp, conv_states_all, conv_states_all->ne[0], ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
+     }
+ 
+-    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
++    ggml_tensor * conv_states = build_rs_in_place(inp, conv_states_all, hparams.n_embd_r(), ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
+     cb(conv_states, "conv_states", il);
+ 
+     return conv_states;
+diff --git a/src/skippy/tests/rs_in_place.cpp b/src/skippy/tests/rs_in_place.cpp
+index 3ad0ea686c03e308aecfe1c7a9b49d56e8b43207..27532406658db1b3a6422a57ae4a2cc07dcd64b8 100644
+--- a/src/skippy/tests/rs_in_place.cpp
++++ b/src/skippy/tests/rs_in_place.cpp
+@@ -1,5 +1,5 @@
+-// A steady decode of a recurrent model reads its ssm states where they sit instead of gathering them, and a
+-// fork or a joining sequence makes the graph gather them again. A fork fed its parent's tokens matches its
++// A steady decode of a recurrent model reads its conv and ssm states where they sit instead of gathering them,
++// and a fork or a joining sequence makes the graph gather them again. A fork fed its parent's tokens matches its
+ // parent, and a joining sequence fed an earlier sequence's tokens matches what that sequence produced.
+ #include "skippy.h"
+ #include "log_gate.h"
+@@ -115,8 +115,9 @@ void prompt(llama_context * ctx, llama_seq_id seq, llama_seq_id stream) {
+     decode(ctx, rows);
+ }
+ 
+-// the gathers of ssm state rows in the graph of the last decode
+-size_t ssm_gathers(llama_context * ctx, const llama_memory_recurrent & memory) {
++// the gathers of conv or ssm state rows in the graph of the last decode; under rs_replay a conv row also has its
++// window columns picked (rs_rep_cols), which reads that row's own columns and gathers no other cell
++size_t state_gathers(llama_context * ctx, const llama_memory_recurrent & memory) {
+     const llm_graph_result * res = ctx->get_gf_res_prev_active();
+     CHECK(res != nullptr);
+     ggml_cgraph * gf = res->get_gf();
+@@ -124,8 +125,11 @@ size_t ssm_gathers(llama_context * ctx, const llama_memory_recurrent & memory) {
+     const auto nodes = range(0, ggml_graph_n_nodes(gf));
+     return std::count_if(nodes.begin(), nodes.end(), [&](llama_pos i) {
+         const ggml_tensor * node = ggml_graph_node(gf, i);
++        const ggml_tensor * storage = skippy_state_canonical_storage(node->src[0]);
+         return node->op == GGML_OP_GET_ROWS && node->ne[1] > 0 &&
+-               std::find(memory.s_l.begin(), memory.s_l.end(), skippy_state_canonical_storage(node->src[0])) != memory.s_l.end();
++               std::strncmp(node->src[1]->name, "rs_rep_cols", std::strlen("rs_rep_cols")) != 0 &&
++               (std::find(memory.s_l.begin(), memory.s_l.end(), storage) != memory.s_l.end() ||
++                std::find(memory.r_l.begin(), memory.r_l.end(), storage) != memory.r_l.end());
+     });
+ }
+ 
+@@ -152,8 +156,8 @@ int main(int argc, char ** argv) {
+     CHECK(memory != nullptr);
+     CHECK(std::any_of(memory->s_l.begin(), memory->s_l.end(), [](const ggml_tensor * t) { return t != nullptr; }));
+ 
+-    // a step from the third on decodes the same sequences as the one before, so it gathers no ssm state
+-    const auto steady = [&](llama_pos step) { CHECK(step < 2 || ssm_gathers(ctx, *memory) == 0); };
++    // a step from the third on decodes the same sequences as the one before, so it gathers no state
++    const auto steady = [&](llama_pos step) { CHECK(step < 2 || state_gathers(ctx, *memory) == 0); };
+ 
+     prompt(ctx, 0, 0);
+     prompt(ctx, 1, 1);
+@@ -176,7 +180,7 @@ int main(int argc, char ** argv) {
+         const llama_pos pos = PROMPT + STEPS + step;
+         const auto logits = decode(ctx, {{0, 0, pos, true}, {1, 1, pos, false}, {2, 0, pos, true}});
+         fork = std::max(fork, difference(logits[1], logits[0]));
+-        fork_gathers += step == 0 ? ssm_gathers(ctx, *memory) : 0;
++        fork_gathers += step == 0 ? state_gathers(ctx, *memory) : 0;
+         steady(step);
+     });
+ 
+@@ -189,7 +193,7 @@ int main(int argc, char ** argv) {
+         const llama_pos pos = PROMPT + 2*STEPS + step;
+         const auto logits = decode(ctx, {{0, 0, pos, false}, {1, 1, pos, false}, {2, 0, pos, false}, {3, 1, PROMPT + step, true}});
+         join = std::max(join, difference(logits[0], seq1[step]));
+-        join_gathers += step == 0 ? ssm_gathers(ctx, *memory) : 0;
++        join_gathers += step == 0 ? state_gathers(ctx, *memory) : 0;
+         steady(step);
+     });
+ 

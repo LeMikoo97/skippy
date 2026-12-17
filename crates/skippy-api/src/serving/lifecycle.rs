@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use skippy_inference_api::model_dispatch::BackendLease;
 use skippy_inference_api::thinking::ThinkingControls;
 use skippy_inference_api::{GuardrailTelemetrySink, InferenceBackend, InferenceHookPolicy};
 use skippy_protocol::{LoadMode, StageConfig};
@@ -48,7 +49,36 @@ pub struct LoadedModelBackend {
     _device_reservation: Option<crate::placement::DeviceReservation>,
 }
 
+/// A loaded model as a listener or registry serves it. The model's GGUF picks
+/// the variant, so serving paths load through
+/// [`ModelLoadRequest::load_served`] and never choose a loader themselves.
+pub enum ServedModel {
+    /// A llama stage runtime behind the OpenAI surface.
+    Stage(Box<LoadedModelBackend>),
+    /// A native decision model. Its backend owns the weights and serves
+    /// decisions only.
+    Decision(Arc<dyn InferenceBackend>),
+}
+
 impl ModelLoadRequest {
+    /// Load the backend this model's GGUF calls for: its native decision
+    /// backend when the metadata names one, otherwise the stage runtime, with
+    /// `draft` tried first as the default DFlash draft. [`Self::load`] opens
+    /// the stage runtime whatever the GGUF holds.
+    pub fn load_served(
+        self,
+        draft: Option<&crate::speculative::PreparedDraft>,
+    ) -> Result<ServedModel> {
+        if let Some(backend) = super::decision_model::open(&self)? {
+            return Ok(ServedModel::Decision(backend));
+        }
+        let loaded = match draft {
+            Some(draft) => self.load_with_default_draft(draft),
+            None => self.load(),
+        }?;
+        Ok(ServedModel::Stage(Box::new(loaded)))
+    }
+
     /// Try a verified default DFlash draft, then retry the original plan only
     /// when the runtime cannot attach the draft.
     pub fn load_with_default_draft(
@@ -283,6 +313,54 @@ impl LoadedModelBackend {
     }
 }
 
+impl ServedModel {
+    pub fn backend(&self) -> &Arc<dyn InferenceBackend> {
+        match self {
+            Self::Stage(loaded) => &loaded.backend,
+            Self::Decision(backend) => backend,
+        }
+    }
+
+    /// Reasoning controls to publish on `/v1/models`. A decision model renders
+    /// no chat template, so it has none.
+    pub fn thinking(&self) -> Option<ThinkingControls> {
+        match self {
+            Self::Stage(loaded) => loaded.thinking.clone(),
+            Self::Decision(_) => None,
+        }
+    }
+
+    /// Hand the backend to a model registry. The lease keeps a stage runtime
+    /// alive through every request and stream; a decision backend owns its
+    /// native model itself.
+    pub fn into_lease(self) -> BackendLease {
+        match self {
+            Self::Stage(loaded) => {
+                let loaded: Arc<LoadedModelBackend> = Arc::from(loaded);
+                BackendLease::new(loaded.backend.clone(), loaded)
+            }
+            Self::Decision(backend) => BackendLease::new(backend, Arc::new(())),
+        }
+    }
+
+    /// Serve this model alone on `bind_addr` until `shutdown` resolves.
+    pub async fn serve_http_with_shutdown(
+        self,
+        bind_addr: std::net::SocketAddr,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        match self {
+            Self::Stage(stage) => stage.serve_http_with_shutdown(bind_addr, shutdown).await,
+            Self::Decision(backend) => {
+                let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+                skippy_inference_api::model_dispatch::serve_models(listener, backend, shutdown)
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +385,7 @@ mod tests {
                 telemetry_queue_capacity: 0,
                 telemetry_level: skippy_serving::telemetry::TelemetryLevel::Off,
                 session_lifecycle_observer: None,
+                receipts: None,
             },
             open_events: ModelOpenEvents::Disabled,
             hooks_factory: None,
@@ -399,5 +478,79 @@ mod tests {
             .err()
             .expect("legacy package must fail closed");
         assert!(error.to_string().contains("package-v2 graph admission"));
+    }
+
+    /// A header-only GGUF that declares `architecture` and nothing else.
+    fn gguf_declaring(architecture: &str) -> Vec<u8> {
+        fn string(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        let mut bytes = Vec::from(*b"GGUF");
+        // Version 3, no tensors, one string key.
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut bytes, architecture);
+        bytes
+    }
+
+    /// A worker-stage request for a GGUF declaring `architecture`. Each loader
+    /// refuses a worker stage before any native call, in its own words, so the
+    /// refusal names the loader the request reached.
+    fn worker_request(directory: &std::path::Path, architecture: &str) -> ModelLoadRequest {
+        let model = directory.join(format!("{architecture}.gguf"));
+        std::fs::write(&model, gguf_declaring(architecture)).unwrap();
+        let mut request = request();
+        request.runtime.config.stage_index = 1;
+        request.runtime.config.layer_start = 1;
+        request.runtime.config.model_path = Some(model.to_string_lossy().into_owned());
+        request
+    }
+
+    fn refusal<T>(loaded: Result<T>) -> String {
+        format!("{:#}", loaded.err().expect("the load must be refused"))
+    }
+
+    #[test]
+    fn the_gguf_chooses_between_the_decision_and_stage_loaders() {
+        let directory = tempfile::tempdir().unwrap();
+        let clef = worker_request(directory.path(), "clef").load_served(None);
+        assert!(refusal(clef).contains("Clef requires the complete model"));
+        let llama = worker_request(directory.path(), "llama").load_served(None);
+        assert!(refusal(llama).contains("requires stage 0"));
+    }
+
+    #[test]
+    fn registries_load_a_decision_gguf_through_its_own_loader() {
+        use crate::serving::{
+            managed::ManagedModels,
+            multi_model::{LocalModelDefinition, MultiModelServer},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let managed =
+            ManagedModels::local_loader("clef".into(), worker_request(directory.path(), "clef"))();
+        assert!(refusal(managed).contains("Clef requires the complete model"));
+        let listed = MultiModelServer::load(
+            vec![LocalModelDefinition {
+                id: "clef".into(),
+                request: worker_request(directory.path(), "clef"),
+            }],
+            None,
+        );
+        assert!(refusal(listed).contains("Clef requires the complete model"));
+    }
+
+    #[test]
+    fn a_decision_gguf_refuses_an_oversized_context_before_its_weights_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let model = directory.path().join("clef.gguf");
+        std::fs::write(&model, gguf_declaring("clef")).unwrap();
+        let mut request = request();
+        request.runtime.config.model_path = Some(model.to_string_lossy().into_owned());
+        request.runtime.config.ctx_size = 32_768;
+        assert!(refusal(request.load_served(None)).contains("ctx_size 32768"));
     }
 }

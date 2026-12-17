@@ -70,7 +70,7 @@ pub(crate) struct SpeculationGateConfig {
     ///
     /// This was 0.15, justified as "comfortably above the ~8% noise floor".
     /// That floor was measured on **window-to-window wall-clock rates**, and
-    /// this gate does not use them: #2260 moved it to a mean of per-request
+    /// this gate does not use them: it compares a mean of per-request
     /// `predicted_per_second`, precisely because a wall-clock window rate
     /// below saturation measures offered load rather than capacity. The
     /// justification outlived the quantity it was about.
@@ -115,7 +115,7 @@ pub(crate) struct SpeculationGateConfig {
 ///
 /// Separate from [`SpeculationGateConfig`] because that one holds `Duration`s
 /// for the controller to compare against, while a config file states seconds.
-/// Promoted out of the environment because #2112 workstream 5 puts the gate
+/// Configured outside the environment because #2112 puts the gate
 /// under the `balanced` strategy, and a strategy composes configuration — an
 /// environment-only switch cannot be composed, and a 1800s cooldown nobody can
 /// shorten cannot be validated either.
@@ -468,7 +468,7 @@ impl SpeculationGate {
 /// two-box freeform arm and #1581's documented regression — rather than from
 /// #1935's rebalance windows, which measured a different quantity on a
 /// wall-clock rate this gate no longer uses. Flipping the default on is
-/// #2112 workstream 5's last step and wants its own run.
+/// deliberately held back until it gets its own measured run.
 ///
 /// The intended destination is `--strategy balanced`, whose composition in
 /// #2112 is "package-declared speculation, gated on live break-even".

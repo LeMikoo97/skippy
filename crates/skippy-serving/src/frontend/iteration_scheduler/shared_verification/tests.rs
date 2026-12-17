@@ -32,6 +32,7 @@ pub(in crate::frontend::iteration_scheduler) fn worker() -> SchedulerWorker {
         scheduler: Scheduler::new(build_scheduler_config(2, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        direct_sessions: Arc::default(),
         verifications: VecDeque::new(),
         drafts: VecDeque::new(),
         max_verify_iteration_tokens: 512,

@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/hunyuan-vl.cpp b/src/models/hunyuan-vl.cpp
-index 219ba39bda1ac71cadaba2cb5b7637ca6a04e8a2..1edf4bbfc19e745b7867c910c0edb64a17416988 100644
+index cf4020499af10e093f82f6ad0f62a73128f18d43..a084805a2d63ff7f82e4d1b62a7f40e74413241a 100644
 --- a/src/models/hunyuan-vl.cpp
 +++ b/src/models/hunyuan-vl.cpp
 @@ -78,6 +78,8 @@ llama_model_hunyuan_vl::graph::graph(const llm_graph_params & params) : llm_grap

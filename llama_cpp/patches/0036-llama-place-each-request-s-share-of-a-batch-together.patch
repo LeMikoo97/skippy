@@ -1,4 +1,4 @@
-From 9788e714b6cf40f1cd8704bf26f332d3591d7bc0 Mon Sep 17 00:00:00 2001
+From 30dd8fb5e2529173c8c878fe58c05844e6eec51e Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 08:42:32 +1100
 Subject: [PATCH] llama: place each request's share of a batch together in the
@@ -31,7 +31,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 tests/test-skippy-kv-place-together.cpp
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 778c4de61..7625ddf87 100644
+index 1053cebfe58bf82c484e90ca9518d6bfecf28bec..cb016ab007eba72cf073c43a1ed5ce59d0b7a692 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1251,79 +1251,18 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
@@ -125,7 +125,7 @@ index 778c4de61..7625ddf87 100644
  
  llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
-index 94caf7c83..d30090efd 100644
+index 94caf7c83d2f13b6e879905d3f0de2658a027362..d30090efd63eb042f97f5dafd00d4870fd586b27 100644
 --- a/src/llama-kv-cells.h
 +++ b/src/llama-kv-cells.h
 @@ -4,12 +4,14 @@
@@ -266,7 +266,7 @@ index 94caf7c83..d30090efd 100644
  
      // note: call only if the cell is not empty
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index bf1e23046..8ceab864c 100644
+index 26fe9aa16111bcb8d91f7bf0428fbd8a19650a24..4189d102dead13cc2a14bf48e8d76d67ae1dc9ba 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -194,6 +194,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
@@ -279,7 +279,7 @@ index bf1e23046..8ceab864c 100644
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
 diff --git a/tests/test-skippy-kv-place-together.cpp b/tests/test-skippy-kv-place-together.cpp
 new file mode 100644
-index 000000000..b7c50f142
+index 0000000000000000000000000000000000000000..b7c50f142b4007e2a5fe88373876c1952da40677
 --- /dev/null
 +++ b/tests/test-skippy-kv-place-together.cpp
 @@ -0,0 +1,200 @@
@@ -483,6 +483,3 @@ index 000000000..b7c50f142
 +    }
 +    return failures == 0 ? 0 : 1;
 +}
--- 
-2.56.1
-

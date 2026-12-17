@@ -5,9 +5,9 @@
 //! overrides it for a bench or an incident without a replan, the same shape
 //! as `SKIPPY_KV_CACHE`.
 use super::KvStageIntegration;
-use skippy_protocol::StagePrefillAdmission;
+use skippy_protocol::{BatchConfig, StageConfig, StagePrefillAdmission};
 
-pub(crate) const PREFILL_ADMISSION_ENV: &str = "SKIPPY_PREFILL_ADMISSION";
+pub const PREFILL_ADMISSION_ENV: &str = "SKIPPY_PREFILL_ADMISSION";
 
 // The internal default stays Serialized: it is what a cache operation without a
 // configured policy (no kv integration, lazy queue entries) assumes. The configured
@@ -51,6 +51,52 @@ pub(crate) fn resolve_prefill_admission(
     configured: StagePrefillAdmission,
 ) -> CacheSchedulingPolicy {
     prefill_admission_from_value(env_value).unwrap_or_else(|| configured.into())
+}
+
+/// The admission a `SKIPPY_PREFILL_ADMISSION` value forces, when it parses.
+pub fn prefill_admission_override(env_value: Option<&str>) -> Option<StagePrefillAdmission> {
+    prefill_admission_from_value(env_value).map(|policy| match policy {
+        CacheSchedulingPolicy::Serialized => StagePrefillAdmission::Serialized,
+        CacheSchedulingPolicy::Cooperative => StagePrefillAdmission::Cooperative,
+    })
+}
+
+/// Serialized admission prefills one microbatch at a time, so a configured
+/// batch prefill chunk goes unread. The override stays an escape hatch; this
+/// says what it left unread and which setting chose it.
+pub(crate) fn unread_prefill_chunk_warning(
+    env_value: Option<&str>,
+    admission: CacheSchedulingPolicy,
+    batch: &BatchConfig,
+) -> Option<String> {
+    let chunk = batch.prefill_chunk.filter(|_| !admission.cooperative())?;
+    let source = if prefill_admission_from_value(env_value).is_some() {
+        PREFILL_ADMISSION_ENV
+    } else {
+        "kv_cache.prefill_admission"
+    };
+    Some(format!(
+        "{source} selects serialized prefill admission, so batch prefill_chunk {} goes unread and prompts prefill one microbatch at a time",
+        chunk.as_str()
+    ))
+}
+
+pub(crate) fn warn_on_unread_prefill_chunk(
+    env_value: Option<&str>,
+    admission: CacheSchedulingPolicy,
+    config: &StageConfig,
+) {
+    if let Some(message) = unread_prefill_chunk_warning(env_value, admission, &config.batch) {
+        let _ = skippy_events::diagnostics::emit(
+            skippy_events::diagnostics::ServingDiagnostic::Warning {
+                message,
+                context: Some(format!(
+                    "stage_id={} model_id={}",
+                    config.stage_id, config.model_id
+                )),
+            },
+        );
+    }
 }
 
 impl KvStageIntegration {
@@ -141,5 +187,54 @@ mod tests {
             CacheSchedulingPolicy::Serialized
         );
         assert_eq!(prefill_admission_from_value(None), None);
+        assert_eq!(
+            prefill_admission_override(Some(" Cooperative ")),
+            Some(StagePrefillAdmission::Cooperative)
+        );
+        assert_eq!(prefill_admission_override(Some("sometimes")), None);
+    }
+
+    #[test]
+    fn serialized_admission_names_the_batch_prefill_chunk_it_leaves_unread() {
+        use skippy_protocol::PrefillChunk;
+        let adaptive = BatchConfig {
+            prefill_chunk: Some(PrefillChunk::Adaptive {
+                shared_tokens: None,
+            }),
+            ..BatchConfig::default()
+        };
+        let overridden = unread_prefill_chunk_warning(
+            Some("serialized"),
+            CacheSchedulingPolicy::Serialized,
+            &adaptive,
+        )
+        .expect("override warning");
+        assert!(
+            overridden.starts_with(PREFILL_ADMISSION_ENV),
+            "{overridden}"
+        );
+        assert!(
+            overridden.contains("prefill_chunk adaptive"),
+            "{overridden}"
+        );
+        let configured =
+            unread_prefill_chunk_warning(None, CacheSchedulingPolicy::Serialized, &adaptive)
+                .expect("configured warning");
+        assert!(
+            configured.starts_with("kv_cache.prefill_admission"),
+            "{configured}"
+        );
+        assert_eq!(
+            unread_prefill_chunk_warning(None, CacheSchedulingPolicy::Cooperative, &adaptive),
+            None
+        );
+        assert_eq!(
+            unread_prefill_chunk_warning(
+                Some("serialized"),
+                CacheSchedulingPolicy::Serialized,
+                &BatchConfig::default(),
+            ),
+            None
+        );
     }
 }

@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/ernie4-5-moe.cpp b/src/models/ernie4-5-moe.cpp
-index 7edf9f508bcc6dd05fa5ffb1ba5d3a69ebbefb1e..2003980a83c5c5230b58f92ab2740b9874776b5b 100644
+index c1af284a0481ad377c5017f6ab397108a0db4994..f0a5a4fccddf8449b32652f80c90ab7b760f57b6 100644
 --- a/src/models/ernie4-5-moe.cpp
 +++ b/src/models/ernie4-5-moe.cpp
 @@ -25,6 +25,8 @@ llama_model_ernie4_5_moe::graph::graph(const llm_graph_params & params) :

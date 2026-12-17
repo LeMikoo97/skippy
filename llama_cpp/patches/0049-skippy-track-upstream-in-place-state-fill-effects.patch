@@ -1,4 +1,4 @@
-From ee45a5a07c6f1ed4fdffdb02dc40e7a756b1d711 Mon Sep 17 00:00:00 2001
+From fc16088634df1efe3f781968167faa462e657521 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:22:58 +1100
 Subject: [PATCH] skippy: track upstream in-place state fill effects
@@ -11,7 +11,7 @@ Subject: [PATCH] skippy: track upstream in-place state fill effects
  create mode 100644 src/skippy/tests/fill_state_regression.h
 
 diff --git a/src/skippy/state_effects.cpp b/src/skippy/state_effects.cpp
-index b33ed2d5d..3b5690fc3 100644
+index b33ed2d5d881faa7aaff49767c907944c83069c8..3b5690fc348052f6282c5c90082bf04978a67180 100644
 --- a/src/skippy/state_effects.cpp
 +++ b/src/skippy/state_effects.cpp
 @@ -150,6 +150,7 @@ static const ggml_tensor * write_destination(const ggml_tensor * node) {
@@ -44,7 +44,7 @@ index b33ed2d5d..3b5690fc3 100644
          const ggml_tensor * storage = skippy_state_canonical_storage(write_destination(node));
 diff --git a/src/skippy/tests/fill_state_regression.h b/src/skippy/tests/fill_state_regression.h
 new file mode 100644
-index 000000000..460e175a5
+index 0000000000000000000000000000000000000000..460e175a5a3c7f4b87b72983b48fe8a9cf961c26
 --- /dev/null
 +++ b/src/skippy/tests/fill_state_regression.h
 @@ -0,0 +1,56 @@
@@ -105,7 +105,7 @@ index 000000000..460e175a5
 +    return 0;
 +}
 diff --git a/src/skippy/tests/stage_slice_plan.cpp b/src/skippy/tests/stage_slice_plan.cpp
-index 21f659cbd..ec3878c1a 100644
+index 21f659cbd3ba2c14ae0cbf24417334da3d32a791..ec3878c1a18ba3978656eda3b0a5da489c032412 100644
 --- a/src/skippy/tests/stage_slice_plan.cpp
 +++ b/src/skippy/tests/stage_slice_plan.cpp
 @@ -1177,9 +1177,11 @@ static int check_auxiliary_graph_parameter_closure() {
@@ -120,6 +120,3 @@ index 21f659cbd..ec3878c1a 100644
      if (!result) { result = check_input_leaf_state_inference(); }
      if (!result) { result = check_raw_embedding_checkpoint(); }
      if (!result) { result = check_semantic_identities(); }
--- 
-2.56.0
-

@@ -349,7 +349,7 @@ pub async fn resolve(
     ];
 
     let spec = JobSpec {
-        docker_image: "ubuntu:22.04".into(),
+        docker_image: crate::jobs::LAYER_JOB_IMAGE.into(),
         command: vec!["bash".into(), "/bucket/split-model-job.sh".into()],
         arguments: vec![],
         environment,

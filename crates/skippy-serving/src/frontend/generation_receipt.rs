@@ -817,7 +817,7 @@ impl StageOpenAiBackend {
 /// generation -- is health-only observability: it is reported through
 /// [`GenerationReceiptConfig::receipt_unavailable`] and the original
 /// generation's success is returned unchanged. The receipt is never on the
-/// request's error path (review defect D1).
+/// request's error path.
 pub(crate) fn deliver_generation_receipt_outcome(
     config: &GenerationReceiptConfig,
     request_id: u64,

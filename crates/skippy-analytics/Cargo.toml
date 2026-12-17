@@ -5,7 +5,7 @@ edition.workspace = true
 # stable since 1.89.
 rust-version = "1.89"
 license.workspace = true
-publish = false
+publish = ["crates-io"]
 version.workspace = true
 description = "Anonymous, opt-out product analytics for Skippy"
 repository = "https://github.com/Mesh-LLM/skippy"
@@ -25,7 +25,7 @@ skippy-hardware-profile = { path = "../skippy-hardware-profile", version = "0.80
 skippy-native-runtime = { path = "../skippy-native-runtime", version = "0.80.0" }
 skippy-runtime = { path = "../skippy-runtime", version = "0.80.0" }
 skippy-serving = { path = "../skippy-serving", version = "0.80.0" }
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 

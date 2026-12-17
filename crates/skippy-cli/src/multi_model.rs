@@ -8,11 +8,12 @@ use skippy_api::serving::{
 };
 use skippy_commands::console;
 use skippy_inference_api::ModelId;
+use tokio::sync::oneshot;
 
 use crate::{
     cli::{ServeCommandArgs, ServeOpenAiArgs},
     conversion::local_openai_options,
-    serve::default_public_bind_addr,
+    serve::{default_public_bind_addr, readiness_addr, run_prompt},
     serve_settings::ServeSettings,
 };
 
@@ -26,6 +27,7 @@ pub async fn run(mut args: ServeCommandArgs) -> Result<()> {
             .await
             .with_context(|| format!("resolve {}", describe_model(model)))?;
     }
+    let prompt = args.prompt;
     let server = tokio::task::spawn_blocking(move || {
         let models = prepare_models(args.local_models)?;
         if args.print_effective_config {
@@ -43,18 +45,31 @@ pub async fn run(mut args: ServeCommandArgs) -> Result<()> {
                 Ok(LocalModelDefinition { id, request })
             })
             .collect::<Result<Vec<_>>>()?;
-        MultiModelServer::load(definitions, None).map(Some)
+        let first_model_id = definitions
+            .first()
+            .context("no configured models")?
+            .id
+            .clone();
+        let server = MultiModelServer::load(definitions, None)?;
+        Ok::<_, anyhow::Error>(Some((server, first_model_id)))
     })
     .await??;
-    let Some(server) = server else {
+    let Some((server, first_model_id)) = server else {
         return Ok(());
     };
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    console::status(&format!(
-        "Serving local models at {}",
-        listener.local_addr()?
-    ))?;
-    server.serve(listener, crate::shutdown_signal()?).await
+    let bound = listener.local_addr()?;
+    console::status(&format!("Serving local models at {bound}"))?;
+    let shutdown = crate::shutdown_signal()?;
+    if !prompt {
+        return server.serve(listener, shutdown).await;
+    }
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(server.serve(listener, async move {
+        tokio::select! { _ = shutdown => {}, _ = stopped => {} }
+    }));
+    let api_base = format!("http://{}/v1", readiness_addr(bound));
+    run_prompt(&api_base, &first_model_id, server, stop).await
 }
 
 pub(crate) fn describe_model(model: &ServeOpenAiArgs) -> String {

@@ -76,7 +76,6 @@ kv_cache_disk = "off"
 [scheduling]
 generation_concurrency = 2
 continuous_batching = true
-prefill_chunk_size = 64
 
 [sampling]
 temperature = 0.6
@@ -330,6 +329,7 @@ with their runtime purpose; existing controls follow in the same sections.
 | `--no-host-buffer` | `no_host_buffer` | Bypass the model host buffer |
 | `--model` | `model` | See `skippy serve --help` for values and defaults. |
 | `--model-path` | `model_path` | See `skippy serve --help` for values and defaults. |
+| `--receipts` | `receipts` | Issue inference receipts on a later stage of a binary split, without a receipts API; see [RECEIPTS.md](RECEIPTS.md). The settings resolver files this key in `[model]`, not in `[distributed]` with the other receipts keys |
 
 ### [execution]
 
@@ -396,7 +396,14 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--pipeline-decode-groups` | `pipeline_decode_groups` | Number of decode dispatch groups |
 | `--prefill-coalesce-max-ms` | `prefill_coalesce_max_ms` | Longest a prompt waits for others to join its prefill wave, in milliseconds; zero never waits |
 | `--sample-threads` | `sample_threads` | Threads that sample one decode wave: 0 as many as the wave and the hardware allow, 1 the scheduler thread alone, N at most N |
-| `--batch-policy` | `batch_policy` | Algorithm that forms the scheduler's batches: arrival_order |
+| `--batch-policy` | `batch_policy` | Algorithm that forms the scheduler's batches: arrival_order, or prompt_order to prefill the oldest prompts first |
+| `--batch-prefill-prompts` | `batch_prefill_prompts` | How many prompts one batch prefills: all, or at most N; unset, all under arrival_order and 1 under prompt_order |
+| `--batch-prefill-wait` | `batch_prefill_wait` | How long a batch that holds a prompt waits for more requests: wave (default) for a full set of lanes, or active for the sessions already running |
+| `--batch-mixing` | `batch_mixing` | Whether a batch may hold prompt chunks and generated tokens together: mixed (default), or separate for one kind per batch |
+| `--batch-wait-sessions` | `batch_wait_sessions` | Which sessions a batch waits for: runtime (default) for every session the runtime holds, or direct for only the prompts in their chunked prefill and the requests generating tokens |
+| `--batch-prefill-chunk` | `batch_prefill_chunk` | How many prompt tokens one step takes: microbatch (default) for one microbatch, or adaptive for up to a whole batch while no other request is generating tokens and batch-prefill-shared-tokens while some are; single-stage servers with cooperative admission only |
+| `--batch-prefill-shared-tokens` | `batch_prefill_shared_tokens` | Tokens in an adaptive step shared with requests generating tokens, theirs included (default: one microbatch); requires batch-prefill-chunk adaptive and at most one batch, capped at 2048; single-stage servers with cooperative admission only |
+| `--batch-checkpoint-align` | `batch_checkpoint_align` | Where a prompt's shared-prefix checkpoint lands: stride (default), one cache stride before the prompt's tail, or microbatch, the microbatch boundary at or below that |
 | `--batch-decode-window-us` | `batch_decode_window_us` | How long generated tokens wait for the other active requests to join their batch, in microseconds |
 | `--batch-prefill-window-per-token-us` | `batch_prefill_window_per_token_us` | How long a prompt waits for others to join its prefill wave, per prompt token, in microseconds |
 | `--generation-signal-window` | `generation_signal_window` | Generation signal observation window in tokens |
@@ -405,13 +412,13 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--adaptive-generation-min-concurrency` | `adaptive_generation_min_concurrency` | See `skippy serve --help` for values and defaults. |
 | `--generation-queue-capacity` | `generation_queue_capacity` | See `skippy serve --help` for values and defaults. |
 | `--generation-admission-timeout-secs` | `generation_admission_timeout_secs` | See `skippy serve --help` for values and defaults. |
-| `--prefill-chunk-size` | `prefill_chunk_size` | See `skippy serve --help` for values and defaults. |
-| `--prefill-chunk-policy` | `prefill_chunk_policy` | See `skippy serve --help` for values and defaults. |
-| `--prefill-chunk-schedule` | `prefill_chunk_schedule` | See `skippy serve --help` for values and defaults. |
-| `--prefill-adaptive-start` | `prefill_adaptive_start` | See `skippy serve --help` for values and defaults. |
-| `--prefill-adaptive-step` | `prefill_adaptive_step` | See `skippy serve --help` for values and defaults. |
-| `--prefill-adaptive-max` | `prefill_adaptive_max` | See `skippy serve --help` for values and defaults. |
-| `--prefill-adaptive-target-ms` | `prefill_adaptive_target_ms` | See `skippy serve --help` for values and defaults. |
+| `--prefill-chunk-size` | `prefill_chunk_size` | Tokens per fixed chunk that stage 0 of a split model prefills and sends downstream. Split stage 0 only; a single-stage server rejects it and sizes chunks with `batch_prefill_chunk` |
+| `--prefill-chunk-policy` | `prefill_chunk_policy` | How stage 0 of a split model sizes its chunks: fixed, schedule, or adaptive-ramp. Split stage 0 only. See `skippy serve --help` for defaults |
+| `--prefill-chunk-schedule` | `prefill_chunk_schedule` | Chunk sizes for the schedule policy. Split stage 0 only. See `skippy serve --help` for the format |
+| `--prefill-adaptive-start` | `prefill_adaptive_start` | First chunk size of the adaptive-ramp policy. Split stage 0 only |
+| `--prefill-adaptive-step` | `prefill_adaptive_step` | Tokens the adaptive-ramp policy adds when it grows a chunk. Split stage 0 only |
+| `--prefill-adaptive-max` | `prefill_adaptive_max` | Largest adaptive-ramp chunk. Split stage 0 only |
+| `--prefill-adaptive-target-ms` | `prefill_adaptive_target_ms` | Processing time per chunk the adaptive-ramp policy aims for, in milliseconds. Split stage 0 only |
 
 ### [sampling]
 
@@ -546,6 +553,11 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--async-prefill-forward` | `async_prefill_forward` | See `skippy serve --help` for values and defaults. |
 | `--no-async-prefill-forward` | `no_async_prefill_forward` | See `skippy serve --help` for values and defaults. |
 | `--downstream-connect-timeout-secs` | `downstream_connect_timeout_secs` | See `skippy serve --help` for values and defaults. |
+| `--receipts-listen` | `receipts_listen` | Issue inference receipts and serve the receipts API on this address; see [RECEIPTS.md](RECEIPTS.md). Use it or `--receipts`, not both |
+| `--receipts-allow-remote` | `receipts_allow_remote` | Permit a receipts address that is not loopback |
+| `--receipts-downstream` | `receipts_downstream` | Receipts API of the next stage. Without it, receipts use the stage connection |
+| `--receipts-claimed-model` | `receipts_claimed_model` | Model named in receipts. The default is the stage model id |
+| `--receipts-signing-key` | `receipts_signing_key` | File with the Ed25519 seed that signs receipts, as 64 hex digits |
 
 ### [runtime]
 
@@ -672,6 +684,22 @@ span shows, rerun the same workload with
 `/tmp/perf-metal-<pid>.gputrace`. Every Metal context counts separately, and
 the first to reach that index is the one captured.
 
+The CUDA backend, which ROCm and MUSA builds also compile, names its spans
+`cuda.*`, `rocm.*` or `musa.*`. Each graph compute is one `command_buffer`
+span with `encode`, `queue` and `execute` children and the same attributes,
+timed by a pair of events and reported when the stream is next synchronized.
+`upload`, `download` and `copy` are blocking copies (detail: the tensor, or
+the count for a batch), timed on the host. `upload_async`, `download_async`
+and `copy_async` are copies queued on a backend's stream, such as each step's
+logits, timed on the stream. `buffer_alloc` (detail: `device`, `managed` or
+`failed`) and `host_buffer_alloc` are device and pinned allocations,
+`pool_grow` adds memory to the pool, `pool_flush` is a failed allocation that
+synchronized the device to free the pool's cache, and `blas_init` creates a
+device's BLAS handle, which on ROCm initializes rocBLAS. On CUDA,
+`host_register` and `host_unregister` pin a caller's memory around a batched
+read and release it. Copies, allocations and pinning carry
+`skippy.native.bytes`.
+
 Debug telemetry also samples resource gauges, every 250 ms by default
 (`SKIPPY_TELEMETRY_METRICS_INTERVAL_MS`), and exports them as OTLP metrics to
 the same `--metrics-otlp-grpc` endpoint and, when
@@ -687,6 +715,8 @@ same JSON-lines format as the trace file. They cover:
 | `skippy.system.swap.used`, `skippy.system.memory.pressure`, `skippy.system.paging` | Swap in use, macOS pressure (1, 2, 4) and page-in/out and swap-in/out rates |
 | `skippy.gpu.busy`, `skippy.gpu.command_buffers`, `skippy.gpu.queue_wait` | GPU execution time per wall second, command buffers per second, and the mean wait before the GPU starts one |
 | `skippy.gpu.memory.usage`, `skippy.gpu.memory.limit` | Memory the device has allocated, and its recommended working set, by `device` |
+| `skippy.gpu.amdgpu.memory.usage`, `skippy.gpu.amdgpu.memory.limit` | On amdgpu cards, the driver's count of used memory by every process, and its size, by `card` and `region` (`vram`, `gtt`); on an APU such as Strix Halo most of a model is in GTT, which the device gauges do not see |
+| `skippy.process.gpu_memory.usage` | Memory this process holds resident on amdgpu cards, by `region` (`vram`, `gtt`) |
 | `skippy.gpu.input_bytes` | Bytes GPU commands read per second, by `op_class` (`attention`, `matmul`, `recurrent`, `kv_write`, `other`): gathers from and row writes into a cache count only their rows, and attention only the K/V rows it addresses |
 | `skippy.gpu.class_busy` | GPU execution time per wall second by `op_class`, only from graphs split by class (`GGML_METAL_OP_PROFILE=1`) |
 | `skippy.attention.kv_cells`, `skippy.attention.queries` | The most KV cells one attention query addressed in the interval (its row list, or the whole K/V span), and the most query rows one attention node processed |

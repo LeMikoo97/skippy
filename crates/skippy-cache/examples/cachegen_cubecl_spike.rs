@@ -12,7 +12,7 @@
 //! 5. peak temporary device memory
 //! 6. output equality against the CPU reference (bitwise)
 //!
-//! Measurement honesty, per the review of PR #1752: every timed stage
+//! Measurement honesty: every timed stage
 //! ends with a `client.sync()` *inside* the timer, so the number covers
 //! real completion — not unsynchronized enqueue. "Cold JIT" is the first
 //! launch of a kernel specialization in this process (compile + pipeline
@@ -104,7 +104,7 @@ struct StageTiming {
 
 /// Blocks until the client's stream drains. Called inside every timed
 /// region: without it the timer measures launch enqueue only and the
-/// actual work lands after the clock stops (the PR #1752 review bug).
+/// actual work lands after the clock stops.
 fn synchronize<R: Runtime>(client: &ComputeClient<R>) {
     cubecl::future::block_on(client.sync())
         .unwrap_or_else(|error| panic!("device sync failed: {error}"));
@@ -179,7 +179,7 @@ fn run_backend<R: Runtime>(
     let rebuilt_handle = client.empty(count * core::mem::size_of::<f32>());
     // Actual live allocation peak while the kernels run: every buffer the
     // harness holds at once — inputs (tile + calibration) and both
-    // outputs. Reported rather than derived, per the review.
+    // outputs. Reported rather than derived.
     let peak_temporary_bytes =
         values_handle.size() + calib_handle.size() + symbols_handle.size() + rebuilt_handle.size();
     if calibration.scale_bits == 0.0f32.to_bits() {

@@ -1,0 +1,63 @@
+From c578b5c62c6b65887432389f9e926bebdf098a8c Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Fri, 4 Dec 2026 16:39:16 +1100
+Subject: [PATCH] test: cover partial decode-convolution channel groups
+
+Main's "ggml-metal: convolve a decode's rows in full threadgroups"
+already dispatches one row per thread in threadgroups of up to 256
+rows. This keeps that kernel and dispatch and adds only the extra
+test-backend-ops coverage: channel counts that leave the last
+threadgroup partly filled, scalar and float4 kernel widths, several
+sequences, and the fused bias/SiLU paths, all against the CPU
+reference.
+---
+ tests/test-backend-ops.cpp             |  3 +++
+ tests/test-backend-ssm-conv-channels.h | 18 ++++++++++++++++++
+ 2 files changed, 21 insertions(+)
+ create mode 100644 tests/test-backend-ssm-conv-channels.h
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 37e6100ab3fbad609a945c6b6623ebea63012752..78732d5d7ab014836cdace38b3f0aef2cead91e3 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5720,6 +5720,8 @@ struct test_ssm_conv_concat_fusion : public test_case {
+     }
+ };
+ 
++#include "test-backend-ssm-conv-channels.h"
++
+ // GGML_OP_SSM_SCAN
+ struct test_ssm_scan : public test_case {
+     const ggml_type type;
+@@ -12278,6 +12280,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         return make_portable_routed_cases();
+     }
+     std::vector<std::unique_ptr<test_case>> test_cases;
++    append_ssm_conv_channel_cases(test_cases);
+     std::default_random_engine rng(0);
+ 
+     // unary ops
+diff --git a/tests/test-backend-ssm-conv-channels.h b/tests/test-backend-ssm-conv-channels.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f4f90d565e52d73e5d53fa5d5e2267441da28e1
+--- /dev/null
++++ b/tests/test-backend-ssm-conv-channels.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++// Included after the SSM convolution test classes in test-backend-ops.cpp.
++// Exercise partial channel groups, scalar/float4 kernel widths, sequences,
++// and the fused/non-fused SiLU paths against the CPU reference.
++static void append_ssm_conv_channel_cases(std::vector<std::unique_ptr<test_case>> & cases) {
++    for (int64_t channels : { 1, 7, 31, 32, 33, 127, 129, 8192, 12288 }) {
++        for (int64_t width : { 3, 4, 5, 8 }) {
++            for (int64_t sequences : { 1, 3 }) {
++                const std::array<int64_t, 4> input = { width, channels, sequences, 1 };
++                const std::array<int64_t, 4> kernel = { width, channels, 1, 1 };
++                cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, input, kernel));
++                cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, input, kernel, false));
++                cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, input, kernel, true));
++            }
++        }
++    }
++}

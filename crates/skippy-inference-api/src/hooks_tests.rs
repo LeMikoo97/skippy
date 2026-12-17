@@ -566,7 +566,7 @@ async fn dropping_the_backend_future_still_fires_exactly_one_terminal_event() {
 /// A policy whose terminal hook hangs forever on a `Success` outcome
 /// (after signalling `started`), but records `Cancelled` immediately.
 /// This lets a test park the exchange future *inside* `TerminalGuard::fire`'s
-/// await — the window Finding A's fix targets — rather than only before
+/// await — the window the fired-after-await fix targets — rather than only before
 /// `fire` is ever called.
 #[derive(Default)]
 struct HangOnTerminalPolicy {
@@ -598,8 +598,8 @@ impl InferenceHookPolicy for HangOnTerminalPolicy {
     }
 }
 
-/// Reproduces Finding A: `TerminalGuard::fire` used to set `fired = true`
-/// *before* awaiting the terminal hook. If the exchange future is
+/// Reproduces the fired-before-await bug: `TerminalGuard::fire` must not set
+/// `fired = true` *before* awaiting the terminal hook. If the exchange future is
 /// dropped while that await is still pending (client disconnects right
 /// as the backend returns), the in-flight `fire` call is interrupted
 /// *and* `fired` was already `true`, so `Drop` no-ops too — the exchange
@@ -625,7 +625,7 @@ async fn cancelling_during_the_terminal_hook_await_still_fires_exactly_one_termi
     // Wait until the backend has returned and `fire()` has started
     // awaiting the terminal hook (which then hangs), then cancel the
     // exchange the way an outer timeout or client disconnect would —
-    // this is the mid-`fire`-await drop Finding A is about.
+    // this is the mid-`fire`-await drop.
     policy.started.notified().await;
     handle.abort();
     let _ = handle.await;
@@ -648,7 +648,7 @@ async fn cancelling_during_the_terminal_hook_await_still_fires_exactly_one_termi
 
 /// A policy whose `on_effective_chat_completion` hangs forever (after
 /// signalling `started`). This lets a test park the exchange future
-/// *inside* that pre-backend await — the window Gap B's fix targets —
+/// *inside* that pre-backend await — the window the early-arming fix targets —
 /// rather than only during the backend call itself.
 #[derive(Default)]
 struct HangOnEffectivePolicy {
@@ -682,11 +682,11 @@ impl InferenceHookPolicy for HangOnEffectivePolicy {
     }
 }
 
-/// Reproduces Gap B: the guard used to be armed right before the
-/// backend call, *after* `before_chat_completion` and
-/// `on_effective_chat_completion` had already run. A future dropped
-/// during either of those pre-backend awaits got no terminal event at
-/// all. Arming the guard immediately after the exchange id is minted
+/// Reproduces the late-arming window: arming the guard only right before
+/// the backend call, *after* `before_chat_completion` and
+/// `on_effective_chat_completion` have already run, leaves a future
+/// dropped during either of those pre-backend awaits with no terminal
+/// event at all. Arming the guard immediately after the exchange id is minted
 /// closes that window.
 #[tokio::test]
 async fn dropping_the_future_during_on_effective_chat_completion_still_fires_exactly_one_terminal_event()
@@ -769,10 +769,10 @@ impl InferenceHookPolicy for DenyingHangOnTerminalPolicy {
     }
 }
 
-/// Reproduces Gap A: the denial path used to call
-/// `on_chat_completion_terminal` directly, bypassing `TerminalGuard`
-/// entirely. If that direct call's await was cancelled mid-flight, the
-/// denied exchange got zero terminal events. Routing the denial through
+/// Reproduces the denial-bypass bug: a denial path that calls
+/// `on_chat_completion_terminal` directly bypasses `TerminalGuard`
+/// entirely. If that direct call's await is cancelled mid-flight, the
+/// denied exchange gets zero terminal events. Routing the denial through
 /// `guard.fire` gives it the same exactly-once + `Drop`-fallback
 /// guarantee as the admitted path.
 #[tokio::test]

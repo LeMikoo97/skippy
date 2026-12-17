@@ -190,7 +190,7 @@ impl InferenceOptions {
 }
 
 mod lifecycle;
-pub use lifecycle::{LoadedModelBackend, ModelLoadRequest};
+pub use lifecycle::{LoadedModelBackend, ModelLoadRequest, ServedModel};
 mod model_open;
 pub use model_open::{
     ModelLoadOutcome, ModelOpenContradiction, ModelOpenEmitter, ModelOpenEvent, ModelOpenEventKind,
@@ -237,6 +237,8 @@ impl ServingTelemetryOptions {
     }
 }
 
+mod decision_model;
+pub use decision_model::{check_decision_context_tokens, default_decision_context_tokens};
 mod local;
 pub use local::{
     LocalDiskCacheOptions, LocalOpenAiOptions, serve_local_openai_with_default_draft,

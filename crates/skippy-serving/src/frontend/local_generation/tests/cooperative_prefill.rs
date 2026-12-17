@@ -90,6 +90,70 @@ fn prefill_only_resident_recurrent_request_retains_shared_grid_checkpoint() -> R
 
 #[test]
 #[ignore = "requires SKIPPY_RECURRENT_CACHE_TEST_MODEL and _LAYERS; run explicitly with --ignored"]
+fn recurrent_decode_evicts_idle_prefixes_rather_than_run_the_pool_dry() -> Result<()> {
+    let (backend, speculative) = recurrent_test_backend_with_lanes(
+        "recurrent-decode-headroom",
+        "recurrent-decode-headroom",
+        1024,
+        64,
+        64,
+        1024,
+        1,
+    )?;
+    let kv = backend.kv.as_ref().unwrap();
+    assert!(kv.records_resident_prefixes() && kv.scheduling_policy().cooperative());
+    let sampling = SamplingConfig {
+        enabled: false,
+        ignore_eos: true,
+        ..Default::default()
+    };
+    let generate = |prompt: &[i32], label: &str| {
+        let ids = InferenceGenerationIds::new_with_trust(
+            InferenceCacheHints::default(),
+            Some(label),
+            true,
+            None,
+        );
+        let mut emitted = 0;
+        backend
+            .generate_local_tokens(
+                LocalGeneration {
+                    prompt_token_ids: prompt,
+                    recurrent_cache_prefix_token_ids: None,
+                    shared_system_prefix_tokens: None,
+                    max_tokens: 64,
+                    sampling: &sampling,
+                    chat_sampling_metadata: None,
+                    speculative: &speculative,
+                    native_mtp_enabled: false,
+                    hook_request: None,
+                    hook_runtime: None,
+                    cancellation: None,
+                    ids: &ids,
+                },
+                |_| {
+                    emitted += 1;
+                    Ok(TokenControl::Continue)
+                },
+            )
+            .map(|_| emitted)
+    };
+    // The first request's checkpoints keep its 704 cells after it ends. The
+    // second shares nothing with it, and its 288-token prompt fits beside
+    // them in the 1024-cell pool, so admission evicts nothing; its 64 decoded
+    // tokens fit only once those idle cells go.
+    assert_eq!(generate(&[1, 2, 3, 4, 5, 6, 7, 8].repeat(80), "first")?, 64);
+    kv.wait_for_exact_state_captures_idle(Duration::from_secs(30))
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        generate(&[21, 22, 23, 24, 25, 26, 27, 28].repeat(36), "second")?,
+        64
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SKIPPY_RECURRENT_CACHE_TEST_MODEL and _LAYERS; run explicitly with --ignored"]
 fn resident_checkpoint_prefill_yields_to_decode_and_cancels_without_losing_checkpoint() -> Result<()>
 {
     let (backend, speculative) = recurrent_test_backend_with_lanes(

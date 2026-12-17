@@ -14,6 +14,7 @@ pub mod kv_integration;
 pub mod kv_proto;
 mod listener;
 pub mod readiness;
+pub mod receipts;
 pub mod runtime_state;
 
 #[cfg(test)]
@@ -51,22 +52,22 @@ pub use embedded::{
     EmbeddedRuntimeOptions, EmbeddedRuntimeStatus, EmbeddedServerHandle, EmbeddedServerStatus,
     EmbeddedState, SkippyRuntimeHandle, start_binary_stage, start_embedded_openai,
     start_openai_backend, start_openai_backend_with_lifecycle_observer,
-    start_openai_backend_with_tokenizer,
+    start_openai_backend_with_routes, start_openai_backend_with_tokenizer,
     start_openai_backend_with_tokenizer_and_lifecycle_observer,
 };
 pub use frontend::{
     CONTEXT_BUDGET_MAX_TOKENS, DECODE_BATCH_HEADROOM_TOKENS, DEFAULT_EMBEDDED_MAX_TOKENS,
     DEFAULT_GENERATION_ADMISSION_TIMEOUT_SECS, DFLASH_STRATEGY, DFlashDraftAttachFailed,
-    DFlashProposalConfig, EmbeddedOpenAiArgs, EmbeddedOpenAiBackend, EmbeddedOpenAiRequestDefaults,
-    EmbeddedReasoningBudget, EmbeddedReasoningEnabled, EmbeddedReasoningFormat,
-    InferenceGuardrailsConfig, InferenceGuardrailsStatus, InferenceGuardrailsTarget,
-    LayaSystemOneBackend, LinearProposal, LinearProposalDiscardReason, LinearProposalDisposition,
-    LinearProposalIngress, LinearProposalQuery, LinearProposalReceipt, LinearProposalSourceOutcome,
-    LinearProposalSourceResponse, LinearProposalSourceTelemetry, NativeMtpProposalConfig,
-    NgramExtensionConfig, NgramProposalConfig, NgramProposerKind, OpaqueProposalDecisionId,
-    PreviousRequestDefaults, SpeculativeDecodeConfig, SpeechRecognitionBackend, SpeechTranscriber,
-    VerifyWindowConfig, capture_live_request_defaults, embedded_openai_backend,
-    replace_live_request_defaults, restore_live_request_defaults,
+    DFlashProposalConfig, DecisionModelBackend, EmbeddedOpenAiArgs, EmbeddedOpenAiBackend,
+    EmbeddedOpenAiRequestDefaults, EmbeddedReasoningBudget, EmbeddedReasoningEnabled,
+    EmbeddedReasoningFormat, InferenceGuardrailsConfig, InferenceGuardrailsStatus,
+    InferenceGuardrailsTarget, LayaSystemOneBackend, LinearProposal, LinearProposalDiscardReason,
+    LinearProposalDisposition, LinearProposalIngress, LinearProposalQuery, LinearProposalReceipt,
+    LinearProposalSourceOutcome, LinearProposalSourceResponse, LinearProposalSourceTelemetry,
+    NativeMtpProposalConfig, NgramExtensionConfig, NgramProposalConfig, NgramProposerKind,
+    OpaqueProposalDecisionId, PreviousRequestDefaults, SpeculativeDecodeConfig,
+    SpeechRecognitionBackend, SpeechTranscriber, VerifyWindowConfig, capture_live_request_defaults,
+    embedded_openai_backend, replace_live_request_defaults, restore_live_request_defaults,
 };
 #[cfg(feature = "test-support")]
 pub use frontend::{RegisteredRequestDefaultsProbe, register_request_defaults_probe};

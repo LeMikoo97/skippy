@@ -30,13 +30,29 @@ impl Client {
             if headers.len() != count as usize + 1 {
                 bail!("LFS multipart part roster mismatch");
             }
+            // The Hub zero-pads part numbers ("00001"), so keys are matched by
+            // numeric value, as huggingface_hub does.
+            let mut numbered = std::collections::BTreeMap::new();
+            for (key, value) in headers {
+                if key == "chunk_size" {
+                    continue;
+                }
+                let n = key
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|_| key.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| anyhow!("LFS numbered part URL absent"))?;
+                if numbered.insert(n, value).is_some() {
+                    bail!("LFS multipart part roster mismatch");
+                }
+            }
             let mut urls = Vec::new();
             for n in 1..=count {
                 urls.push(
                     self.address(
-                        headers
-                            .get(&n.to_string())
-                            .and_then(serde_json::Value::as_str)
+                        numbered
+                            .get(&n)
+                            .and_then(|value| value.as_str())
                             .ok_or_else(|| anyhow!("LFS numbered part URL absent"))?,
                     )?,
                 );

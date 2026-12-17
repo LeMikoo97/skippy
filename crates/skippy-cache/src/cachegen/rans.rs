@@ -189,10 +189,10 @@ mod rans_golden_fixture_tests {
         std::fs::write(path, &meta).expect("write fixture meta+stream");
     }
 
-    /// The independent-correctness gate (scama blocker 4): the committed
+    /// The independent-correctness gate: the committed
     /// 129-byte stream was produced by canonical upstream `ryg_rans`
     /// (`rans_byte.h`, upstream commit `c9d162d996fd600315af9ae8eb89d832
-    /// 576cb32d`, independently reproduced in C by scama; stream-only
+    /// 576cb32d`, independently reproduced in C; stream-only
     /// SHA-256 `7887612d9c251e19cfa54558718d3388dd7a5b5dfd7f8d0f419681ea
     /// ddc62a32`), and the decoder must reproduce the declared symbol
     /// sequence from it.
@@ -222,9 +222,9 @@ mod rans_golden_fixture_tests {
         assert_eq!(decoded, expected, "decoder diverged from the golden stream");
     }
 
-    /// The encoder half of the golden gate (scama re-review blocker 2):
+    /// The encoder half of the golden gate:
     /// the frozen 129-byte fixture came from canonical upstream
-    /// `ryg_rans` (`c9d162d9`, independently reproduced in C by scama;
+    /// `ryg_rans` (`c9d162d9`, independently reproduced in C;
     /// stream-only SHA-256 `7887612d…ddc62a32`), so this test pins the
     /// Rust encoder's byte output against those bytes. Unlike the
     /// `--ignored` generator — which runs the same encoder under test

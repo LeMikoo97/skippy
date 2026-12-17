@@ -1,6 +1,6 @@
 use crate::native_timing::native_call;
 use std::ffi::CString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
@@ -15,6 +15,23 @@ use crate::path_cstring::path_to_cstring;
 use crate::runtime_events;
 use crate::session::StageSession;
 use crate::vocabulary::{ensure_in_vocabulary, vocabulary_size};
+mod receipt_attention;
+mod receipt_glue;
+mod receipts;
+
+pub use receipt_attention::{
+    ReceiptAttention, ReceiptAttentionOp, ReceiptAttentionWindow, ReceiptStoredRows,
+};
+pub use receipt_glue::{
+    ReceiptGlueInput, ReceiptGlueRequestRef, ReceiptGlueResult, ReceiptGlueTensor,
+    ReceiptGlueValues, StoredRowError, receipt_stored_row_error,
+};
+pub use receipts::{
+    ReceiptAnchorRef, ReceiptFlusher, ReceiptMemoryEvent, ReceiptRecorderSink, ReceiptReplayScope,
+    ReceiptReplayStepRef, ReceiptReplayer, ReceiptTensorView, ReceiptUbatchView, RecordedUbatch,
+    StageIdle, receipt_runtime_source,
+};
+
 use crate::{
     ActivationBoundaryDesc, ChatReasoningFormat, ChatTemplateJsonOptions, ChatTemplateJsonResult,
     ChatTemplateMessage, ChatTemplateOptions, LoadedModelCapability, ModelOpenEventQueue,
@@ -104,6 +121,7 @@ pub struct SystemOneReadSlot {
 
 struct StageModelInner {
     raw: *mut RawModel,
+    source_gguf: Option<PathBuf>,
     terminal_stage: bool,
     complete_terminal_stage: bool,
     capability: Option<LoadedModelCapability>,
@@ -112,6 +130,7 @@ struct StageModelInner {
     dflash: Option<SharedDFlashDraft>,
     /// Target-layer capture for a split DFlash draft on a later stage.
     dflash_capture: Option<SharedDFlashCapture>,
+    receipt_recorder: receipts::InstalledRecorder,
 }
 
 /// A read-only model handle for vocabulary operations that do not touch a
@@ -173,11 +192,14 @@ impl StageModel {
         Self {
             inner: Arc::new(StageModelInner {
                 raw: std::ptr::null_mut(),
+                source_gguf: None,
                 terminal_stage: true,
-                complete_terminal_stage: true,
+                // A dummy has no native model, so it can never share a forward.
+                complete_terminal_stage: false,
                 capability: None,
                 dflash: None,
                 dflash_capture: None,
+                receipt_recorder: Default::default(),
             }),
             media: None,
         }
@@ -196,6 +218,28 @@ impl StageModel {
     pub fn kv_pool_cells(&self) -> Option<u32> {
         self.has_native_model()
             .then(|| unsafe { skippy_ffi::skippy_model_kv_pool_cells(self.inner.raw) })
+    }
+
+    /// Keeps freed recurrent checkpoint buffers for later saves, up to
+    /// `max_bytes`, and allocates all of them now. Returns the bytes
+    /// then held for reuse: none for the dummy model or without recurrent memory.
+    pub fn reserve_resident_checkpoints(&self, max_bytes: u64) -> Result<u64> {
+        if !self.has_native_model() {
+            return Ok(0);
+        }
+        let mut reserved = 0;
+        let mut error = ptr::null_mut();
+        // SAFETY: The model is live and both output pointers are valid for this call.
+        let status = unsafe {
+            native_call!(skippy_model_reserve_resident_checkpoints(
+                self.inner.raw,
+                max_bytes,
+                &mut reserved,
+                &mut error,
+            ))
+        };
+        ensure_ok(status, error)?;
+        Ok(reserved)
     }
 
     pub fn output_activation_boundary(&self) -> Option<ActivationBoundaryDesc> {
@@ -224,6 +268,26 @@ impl StageModel {
         raw.try_into()
     }
 
+    /// The model's `<arch>.block_count`, the layer count llama.cpp counts
+    /// `n_gpu_layers` against, also on a stage that loads only some of the
+    /// layers. `None` when the model does not name one.
+    pub fn block_count(&self) -> Option<u32> {
+        if self.inner.raw.is_null() {
+            return None;
+        }
+        let model: *const skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
+        if model.is_null() {
+            return None;
+        }
+        let architecture =
+            unsafe { skippy_ffi::llama_model_meta_val_str(model, "general.architecture") }?;
+        let key = format!("{architecture}.block_count");
+        unsafe { skippy_ffi::llama_model_meta_val_str(model, &key) }?
+            .parse()
+            .ok()
+    }
+
     /// A loaded causal graph can read next-token scores without sampling.
     /// This is independent of whether this worker owns the terminal head.
     pub fn supports_causal_readout(&self) -> bool {
@@ -231,12 +295,17 @@ impl StageModel {
     }
 
     /// Independent speculative windows can share a complete causal target.
+    /// Checked before the native probe: a dummy has no model to probe, and
+    /// a dynamic runtime may not be loaded yet.
     pub fn supports_shared_verification(&self) -> bool {
-        self.inner.complete_terminal_stage && self.supports_causal_readout()
+        !self.inner.raw.is_null()
+            && self.inner.complete_terminal_stage
+            && self.supports_causal_readout()
     }
 
     fn from_opened_raw(
         raw: *mut RawModel,
+        source_gguf: Option<PathBuf>,
         config: &RuntimeConfig,
         null_handle_message: &'static str,
     ) -> Result<Self> {
@@ -249,11 +318,13 @@ impl StageModel {
         let mut model = Self {
             inner: Arc::new(StageModelInner {
                 raw,
+                source_gguf,
                 terminal_stage: config.is_terminal_stage(),
                 complete_terminal_stage: config.layer_start == 0 && config.is_terminal_stage(),
                 capability,
                 dflash: None,
                 dflash_capture: None,
+                receipt_recorder: Default::default(),
             }),
             media: None,
         };
@@ -265,6 +336,10 @@ impl StageModel {
         Ok(model)
     }
 
+    pub(crate) fn source_gguf(&self) -> Option<&Path> {
+        self.inner.source_gguf.as_deref()
+    }
+
     fn open_path_with_optional_event_queue(
         path: impl AsRef<Path>,
         config: &RuntimeConfig,
@@ -272,6 +347,7 @@ impl StageModel {
     ) -> Result<Self> {
         let path = path.as_ref();
         skippy_model_ref::validate_gguf_model_path(path).map_err(anyhow::Error::msg)?;
+        let source_gguf = std::path::absolute(path)?;
         let use_events = event_queue.is_some() && runtime_events::model_open_events_supported();
         let begin_label = if use_events {
             "skippy_model_open_with_events begin"
@@ -294,7 +370,7 @@ impl StageModel {
             config.native_log_summary()
         ));
         clear_last_native_error();
-        let path = path_to_cstring(path, "model path")?;
+        let path = path_to_cstring(&source_gguf, "model path")?;
         let raw_config = config.as_raw()?;
         #[cfg(not(test))]
         let (raw, status, error) = runtime_events::run_model_open(
@@ -349,7 +425,7 @@ impl StageModel {
             }
         }
         open_result?;
-        Self::from_opened_raw(raw, config, null_handle_message)
+        Self::from_opened_raw(raw, Some(source_gguf), config, null_handle_message)
     }
 
     fn open_parts_with_optional_event_queue(
@@ -456,7 +532,7 @@ impl StageModel {
             }
         }
         open_result?;
-        Self::from_opened_raw(raw, config, null_handle_message)
+        Self::from_opened_raw(raw, None, config, null_handle_message)
     }
 
     pub fn open(path: impl AsRef<Path>, config: &RuntimeConfig) -> Result<Self> {
@@ -1277,6 +1353,21 @@ fn optional_c_string_ptr(value: &Option<CString>) -> *const std::ffi::c_char {
 impl Drop for StageModel {
     fn drop(&mut self) {
         self.media.take();
+    }
+}
+
+#[cfg(test)]
+mod dummy_model_tests {
+    use super::StageModel;
+
+    #[test]
+    fn a_dummy_model_never_shares_verification_and_never_probes_native_code() {
+        // Without the null-model check this calls the native probe, which
+        // panics in the dynamic dispatcher before a runtime is loaded.
+        let dummy = StageModel::new_dummy();
+        assert!(!dummy.inner.complete_terminal_stage);
+        assert!(dummy.inner.terminal_stage);
+        assert!(!dummy.supports_shared_verification());
     }
 }
 

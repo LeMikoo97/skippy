@@ -1,4 +1,4 @@
-From d021a36af020115a304595133b70d60c435725eb Mon Sep 17 00:00:00 2001
+From 7d204d6b5c149f9ea3eeb799d07e243e5dbeed06 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] inkling: preserve media-aware template routing
@@ -9,10 +9,10 @@ Subject: [PATCH] inkling: preserve media-aware template routing
  2 files changed, 5 insertions(+), 2 deletions(-)
 
 diff --git a/common/chat.cpp b/common/chat.cpp
-index ddc7f4ff9..9a98c9492 100644
+index e888a807f2d188390f1dec61440ee03b623d979e..10147d61d7dbc7374d8a099eb27762b1e22c1072 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
-@@ -1424,10 +1424,12 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const
+@@ -1488,10 +1488,12 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const
          return common_chat_params_init_cohere2moe;
      }
  
@@ -28,10 +28,10 @@ index ddc7f4ff9..9a98c9492 100644
          return common_chat_params_init_inkling;
      }
 diff --git a/common/parsers/inkling.cpp b/common/parsers/inkling.cpp
-index 2df36c466..388321454 100644
+index 8009b793c70d1ec3716d1a62ef8e1800397f79db..19a2438e49291cc271743cb8abc6c627f7479761 100644
 --- a/common/parsers/inkling.cpp
 +++ b/common/parsers/inkling.cpp
-@@ -183,6 +183,7 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template &
+@@ -181,6 +181,7 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template &
  
      data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
      data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
@@ -39,6 +39,3 @@ index 2df36c466..388321454 100644
      data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
      data.supports_thinking  = true;
      data.thinking_start_tag = THINK;
--- 
-2.56.0
-

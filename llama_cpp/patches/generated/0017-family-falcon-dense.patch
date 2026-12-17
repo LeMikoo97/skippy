@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/falcon.cpp b/src/models/falcon.cpp
-index 6269e633c150b70380b1f5daffa2f136d4492f85..2b4eef18ec9d637aef3a9651f6621a084be636f2 100644
+index 82ad1f420d7fb3a4e3c8a127f87cbd839fb5d460..2214519485eb2833fc280ab82eea381205b41954 100644
 --- a/src/models/falcon.cpp
 +++ b/src/models/falcon.cpp
 @@ -66,6 +66,8 @@ llama_model_falcon::graph::graph(const llm_graph_params & params) : llm_graph_co

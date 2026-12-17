@@ -22,6 +22,24 @@ def github(path):
                               capture_stdout=True))
 
 
+def admit_pr_author(pr):
+    author = pr["user"]["login"]
+    if pr["user"].get("type") == "Bot":
+        match = re.fullmatch(r"([A-Za-z0-9-]+)\[bot\]", author)
+        expected = os.environ.get("SKIPPY_UPGRADE_APP_BOT_ID", "")
+        if (not match or not re.fullmatch(r"[1-9][0-9]*", expected)
+                or str(pr["user"].get("id")) != expected
+                or pr["base"]["ref"] != "main"
+                or not re.fullmatch(r"automation/llama-[a-f0-9]{12}", pr["head"]["ref"])):
+            raise ValueError("PR bot is not the configured upgrade publisher App")
+        return
+    if not re.fullmatch(r"[A-Za-z0-9-]+", author):
+        raise ValueError("invalid PR identity")
+    permission = github(f"repos/{REPO}/collaborators/{author}/permission")["permission"]
+    if permission not in {"admin", "write", "maintain"}:
+        raise ValueError("PR author is not a trusted collaborator")
+
+
 def admit_pr(sha):
     approved_fork = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_run"
                      and os.environ.get("GITHUB_WORKFLOW_REF") ==
@@ -40,12 +58,13 @@ def admit_pr(sha):
     if fork and not approved_fork:
         raise ValueError("fork PR requires the protected approved-fork controller")
     number, author = current["number"], current["user"]["login"]
-    if type(number) is not int or number <= 0 or not re.fullmatch(r"[A-Za-z0-9-]+", author):
+    if type(number) is not int or number <= 0:
         raise ValueError("invalid PR identity")
-    if not fork:
-        permission = github(f"repos/{REPO}/collaborators/{author}/permission")["permission"]
-        if permission not in {"admin", "write", "maintain"}:
-            raise ValueError("PR author is not a trusted collaborator")
+    if fork:
+        if not re.fullmatch(r"[A-Za-z0-9-]+", author):
+            raise ValueError("invalid PR identity")
+    else:
+        admit_pr_author(current)
     latest = github(f"repos/{REPO}/pulls/{number}")
     if latest.get("state") != "open" or latest["head"]["sha"] != sha:
         raise ValueError("PR head changed during inference admission")

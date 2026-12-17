@@ -15,6 +15,7 @@ from lib.ci_artifacts import read_json
 from lib.upgrade_source import git
 from lib.upgrade_repair import repair
 from lib.upgrade_preimages import seed_patch_preimages
+from lib.upgrade_replay import normalize_core, verify_replay
 
 ROOT = Path(__file__).resolve().parents[2]
 SHA = "a" * 40
@@ -49,6 +50,37 @@ class Repair(unittest.TestCase):
             }):
                 repair(checkout, sandbox / "diagnostics")
             self.assertEqual((checkout / "llama_cpp/patches/0001-fix.patch").read_text(), "repair fixture")
+
+    def test_jy_goose_sends_high_effort_on_the_granted_glm_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "candidate"
+            checkout.mkdir()
+            self.checkout(checkout)
+            # JY names Goose provider files after the selected provider.
+            profile = root / "config/custom_providers/custom_zai.json"
+            profile.parent.mkdir(parents=True)
+            flash = {"name": "glm-5.3-flash"}
+            profile.write_text(json.dumps({"name": "custom_zai", "engine": "anthropic", "models": [flash]}))
+
+            def agent(*_args, **_kwargs):
+                self.assertEqual(read_json(profile)["models"], [
+                    flash, {"name": "glm-5.3", "request_params": {"output_config": {"effort": "high"}}},
+                ])
+                (checkout / "llama_cpp/patches").mkdir()
+                (checkout / "llama_cpp/patches/0001-fix.patch").write_text("repair fixture")
+
+            with patch.dict(os.environ, {
+                "GOOSE_PATH_ROOT": str(root), "GOOSE_PROVIDER": "custom_zai",
+                "GOOSE_MODEL": "glm-5.3", "GOOSE_THINKING_EFFORT": "high",
+                "SKIPPY_UPGRADE_REPAIR_COMMAND": '["goose","run","--text"]',
+            }), patch("lib.upgrade_repair.command", side_effect=agent) as launch:
+                with self.assertRaisesRegex(ValueError, "grant must include glm-5.3"):
+                    repair(checkout, root)
+                launch.assert_not_called()
+                profile.write_text(json.dumps({**read_json(profile), "models": [flash, {"name": "glm-5.3"}]}))
+                repair(checkout, root)
+                launch.assert_called_once()
 
     def test_packaged_recipe_has_source_identity_without_an_architecture_roster(self):
         from lib.native_recipe import write_native_recipe
@@ -235,6 +267,31 @@ class PatchPreimages(unittest.TestCase):
             expected = second.copy()
             expected[23] = updated[23]
             self.assertEqual((native / "native.cpp").read_text(), "".join(expected))
+            # Recreate the real deterministic preparation, then prove the
+            # cache-dependent queue fails in an independent upstream-only repo.
+            from lib.ci_process import command
+            command(["just", "--justfile", str(checkout / "Justfile"), "llama-prepare"], overrides={
+                "LLAMA_UPSTREAM_URL": str(upstream), "LLAMA_WORKDIR": str(native),
+                "LLAMA_PIN_FILE": str(pin), "LLAMA_PATCH_DIR": str(patches),
+            })
+            prepared = git(native, "rev-parse", "HEAD")
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify_replay(checkout, native)
+            cold = checkout / "target/llama-regeneration/cold-replay"
+            self.assertNotEqual(subprocess.run(
+                ["git", "-C", str(cold), "cat-file", "-e", preimage], capture_output=True).returncode, 0)
+            normalize_core(checkout, native)
+            verify_replay(checkout, native)
+            self.assertEqual(git(cold, "rev-parse", "HEAD"), prepared)
+            self.assertEqual((cold / "native.cpp").read_text(), "".join(expected))
+            # A stale success report cannot survive a later mismatched history.
+            git(native, "-c", "user.name=Fixture", "-c", "user.email=fixture@skippy.local",
+                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "unexpected extra native commit")
+            with self.assertRaisesRegex(ValueError, "ordered patch queue"):
+                normalize_core(checkout, native)
+            with self.assertRaisesRegex(ValueError, "source identity"):
+                verify_replay(checkout, native)
+            self.assertFalse((cold.parent / "cold-replay.json").exists())
 
     def test_unchanged_pin_needs_no_seed_or_native_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:

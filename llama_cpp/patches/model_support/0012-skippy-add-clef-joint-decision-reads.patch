@@ -1,4 +1,4 @@
-From fce83b8a8861a7296189efd3eabdc8466d10e374 Mon Sep 17 00:00:00 2001
+From 9674df70ea5b4cf4264c4b608f42df18e7b39f89 Mon Sep 17 00:00:00 2001
 From: Michael Neale <14976+michaelneale@users.noreply.github.com>
 Date: Thu, 29 Oct 2026 17:27:44 +1100
 Subject: [PATCH] skippy: add clef joint decision reads
@@ -18,7 +18,7 @@ in one micro-batch, as the upstream server does for clef.
  create mode 100644 src/skippy/clef.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index 37a15eea3..15d9af032 100644
+index 37a15eea339f3dc3297ea99be6eef0d8c3ff4141..15d9af0320da4f7a647332ba7963c3dae991cccf 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -29,6 +29,7 @@
@@ -31,7 +31,7 @@ index 37a15eea3..15d9af032 100644
  #endif // SKIPPY_H
 diff --git a/include/skippy/clef.h b/include/skippy/clef.h
 new file mode 100644
-index 000000000..cf13822ed
+index 0000000000000000000000000000000000000000..cf13822edddfcc88ab93a7fc7bae17b83874d857
 --- /dev/null
 +++ b/include/skippy/clef.h
 @@ -0,0 +1,144 @@
@@ -180,7 +180,7 @@ index 000000000..cf13822ed
 +
 +#endif // SKIPPY_CLEF_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index d014c10da..63a16bd85 100644
+index d014c10da1e5fe6fd0cbd957a4ee61bbe3c2b884..63a16bd85b67620114d5a76537140610b1f73ebf 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -202,7 +202,7 @@ index d014c10da..63a16bd85 100644
  enum skippy_status {
      SKIPPY_STATUS_OK                      = 0,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 3ced63bdd..e76959a26 100644
+index 41fc936e93d78accb11bc0dc1a9447e3892d2852..4f568de0fac3147fea085e7132fba962463a8a61 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -103,6 +103,8 @@ add_library(llama
@@ -240,7 +240,7 @@ index 3ced63bdd..e76959a26 100644
  target_include_directories(llama PUBLIC ../include)
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index ec369088b..c772a3766 100644
+index ec369088b9395c5105d5356fd7b39a420c221bea..c772a376619df8ac204f51dd61eb59cc2169fa6d 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -50,6 +50,7 @@ uint64_t skippy_abi_features(void) {
@@ -253,7 +253,7 @@ index ec369088b..c772a3766 100644
  #endif
 diff --git a/src/skippy/clef.cpp b/src/skippy/clef.cpp
 new file mode 100644
-index 000000000..6ccd39221
+index 0000000000000000000000000000000000000000..6ccd39221b8fc6c211c26a4090bf5b0a63a0d603
 --- /dev/null
 +++ b/src/skippy/clef.cpp
 @@ -0,0 +1,517 @@
@@ -774,6 +774,3 @@ index 000000000..6ccd39221
 +        return skippy_success(out_error);
 +    });
 +}
--- 
-2.56.1
-

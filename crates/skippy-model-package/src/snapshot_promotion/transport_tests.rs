@@ -31,7 +31,7 @@ fn publication_fixture(receipt: Vec<u8>, lfs_hash: &str) -> (Server, PromotionPl
     let info = serde_json::json!({"id":"fixture/model","sha":"d".repeat(40)});
     let paths = serde_json::json!([
         {"type":"file","oid":"e".repeat(40),"path":"shared/weights.gguf","size":999,
-            "lfs":{"size":999,"sha256":lfs_hash,"pointerSize":120}},
+            "lfs":{"size":999,"oid":lfs_hash,"pointerSize":120}},
         {"type":"file","oid":"f".repeat(40),"path":"model-package.json","size":manifest.len()}
     ]);
     let mut responses = vec![

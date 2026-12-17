@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/minimax-m2.cpp b/src/models/minimax-m2.cpp
-index 5b8258255f095dbb19bec0f378e329b395fb27e7..83f2ad2f562c0abfcbc60c70bb69677b683c78db 100644
+index cced2eb51f405932a4467ca3c8d6b47c2501059f..5e1da1756829c09bb68704e9d0ba158f341493f3 100644
 --- a/src/models/minimax-m2.cpp
 +++ b/src/models/minimax-m2.cpp
 @@ -60,6 +60,8 @@ llama_model_minimax_m2::graph::graph(const llm_graph_params & params) : llm_grap

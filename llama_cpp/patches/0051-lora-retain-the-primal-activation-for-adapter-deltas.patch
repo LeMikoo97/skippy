@@ -1,4 +1,4 @@
-From 156b88036661dbac801155950d2b1bfacb675297 Mon Sep 17 00:00:00 2001
+From c0930d2cd7dda529a6637551ee13f4f67b44e0e6 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] lora: retain the primal activation for adapter deltas
@@ -8,20 +8,17 @@ Subject: [PATCH] lora: retain the primal activation for adapter deltas
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 6641a9ace..de693bf4b 100644
+index 4b4f73e2f9c6962a98f3e52aa6a5556a468efb03..4d55697185aae35ea4cb0183deb23b913b94f43f 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2297,8 +2297,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+@@ -2357,8 +2357,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
      }
  
      // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
 -    cur = build_hadamard_input(w, cur);
--    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
+-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur, w_s, get_input_scale(w));
 +    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-+    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
++    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, w_s, get_input_scale(w));
  
      if (w->type == GGML_TYPE_NVFP4) {
          ggml_prec_set_acc(res, GGML_PREC_BF16);
--- 
-2.56.0
-

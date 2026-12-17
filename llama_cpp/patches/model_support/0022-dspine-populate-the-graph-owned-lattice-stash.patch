@@ -1,4 +1,4 @@
-From 9d0a0b257c4867e09e86e4282fbbd3bb6e5c28df Mon Sep 17 00:00:00 2001
+From 007146d28673959df693e31020f1ff79fa4377ff Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] dspine: populate the graph-owned lattice stash
@@ -8,10 +8,10 @@ Subject: [PATCH] dspine: populate the graph-owned lattice stash
  1 file changed, 2 deletions(-)
 
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index ab1cc749d..961a6e7ab 100644
+index 15f1d5f129a61417e01562864d75bc2ceb72890b..360a6269d8739b69e2f8c44734814be8154d8eb2 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
-@@ -631,8 +631,6 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * tok_emb
+@@ -709,8 +709,6 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * tok_emb
      }
      cb(inpL, "inp_noise_embd", -1);
  
@@ -20,6 +20,3 @@ index ab1cc749d..961a6e7ab 100644
      for (int il = 0; il < n_layer; ++il) {
          const auto & layer = model.layers[il];
  
--- 
-2.56.0
-

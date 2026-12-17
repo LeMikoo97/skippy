@@ -1,4 +1,4 @@
-From 4fccabddb4a3c9c2330b1af650ca89c26151b76f Mon Sep 17 00:00:00 2001
+From 6ae3a2ab4464a3f9478fb17607c3aa79919ea98e Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 12:17:27 +1100
 Subject: [PATCH] llama, ggml-metal: start every row-list run on an attention
@@ -33,10 +33,10 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 tests/test-skippy-kv-rows-aligned.cpp
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 1e09a7e32..52c76d7c2 100644
+index 9d177288dc3f3657bfbe8b7193e1f7325628b1fc..f1886e9722541e33363a38a810ac7d56d1fd9f39 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-@@ -3605,19 +3605,29 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+@@ -3685,19 +3685,29 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
      GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0);
      GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_VEC_NCPSG == 0);
  
@@ -73,10 +73,10 @@ index 1e09a7e32..52c76d7c2 100644
                  }
              }
 diff --git a/ggml/src/ggml-metal/kernels/fa_vec_common.metal b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
-index 37ee468ec..dfc35bae4 100644
+index adfe8d816940266332789bdd9e25aa11f8d780bf..f61b0b919a879b5f1a49d6e77fef3e742e65f131 100644
 --- a/ggml/src/ggml-metal/kernels/fa_vec_common.metal
 +++ b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
-@@ -241,8 +241,12 @@ kernel void kernel_flash_attn_ext_vec(
+@@ -246,8 +246,12 @@ kernel void kernel_flash_attn_ext_vec(
              int rows_base = -1;
              if (FC_flash_attn_ext_vec_has_rows) {
                  if (FC_flash_attn_ext_vec_rows_dense) {
@@ -91,7 +91,7 @@ index 37ee468ec..dfc35bae4 100644
                      const int first = rows_list[ic];
                      const int last  = rows_list[ic + C - 1];
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 243abe424..ee7840800 100644
+index fea9e839c997fe2af3ec8de6b98851ed0d59a93b..38215348adae1acaf466db01fd0ef68e35a237ca 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -2696,6 +2696,22 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
@@ -117,7 +117,7 @@ index 243abe424..ee7840800 100644
      for (uint32_t s = 0; s < n_slices; ++s) {
          // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
          uint32_t n = 0;
-@@ -3307,7 +3323,12 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -3303,7 +3319,12 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
          const auto & cells = v_cells[0];
          int32_t * data = (int32_t *) attn_mask.rows->data;
  
@@ -132,7 +132,7 @@ index 243abe424..ee7840800 100644
      }
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index da7d6e961..4bd818c34 100644
+index a6da0bf9b2064f5a1d27ec3344b3fcb64a1793d4..631adf9d4b826ed1f0131d10b913bccca72e43ba 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -278,6 +278,9 @@ public:
@@ -146,7 +146,7 @@ index da7d6e961..4bd818c34 100644
      std::vector<uint32_t> find_chunked_cells(
              const llama_ubatch & ubatch, const llama_kv_cells & cells, uint32_t head_cur) const;
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
-index 6b15791a4..8775a4e6b 100644
+index 6b15791a4b42a7ac740be481a328382fe8295d4c..8775a4e6bb52842f4e2e8efd4c8728ae01697002 100644
 --- a/src/llama-kv-cells.h
 +++ b/src/llama-kv-cells.h
 @@ -511,6 +511,101 @@ public:
@@ -252,7 +252,7 @@ index 6b15791a4..8775a4e6b 100644
      // return -1 if the sequence is not present
      llama_pos seq_pos_min(llama_seq_id seq_id) const {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c3032fb78..bf1e23046 100644
+index 71349552962c849a6d496de7d6ddbc1cf3ab5a56..26fe9aa16111bcb8d91f7bf0428fbd8a19650a24 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -193,6 +193,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
@@ -264,7 +264,7 @@ index c3032fb78..bf1e23046 100644
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
 diff --git a/tests/test-flash-attn-rows-perf.cpp b/tests/test-flash-attn-rows-perf.cpp
-index dbffc27e4..fd3179a06 100644
+index dbffc27e441d894f78b036194c52cf53b08cb8d1..fd3179a06e78cc0b9fd9aeac4a08800f4777cb50 100644
 --- a/tests/test-flash-attn-rows-perf.cpp
 +++ b/tests/test-flash-attn-rows-perf.cpp
 @@ -37,7 +37,7 @@ constexpr int64_t kv_heads = 4;
@@ -318,7 +318,7 @@ index dbffc27e4..fd3179a06 100644
                      }
 diff --git a/tests/test-skippy-kv-rows-aligned.cpp b/tests/test-skippy-kv-rows-aligned.cpp
 new file mode 100644
-index 000000000..5cc440ab3
+index 0000000000000000000000000000000000000000..5cc440ab3bd5988faa6e460d224c3b621ea8ed81
 --- /dev/null
 +++ b/tests/test-skippy-kv-rows-aligned.cpp
 @@ -0,0 +1,106 @@
@@ -428,6 +428,3 @@ index 000000000..5cc440ab3
 +    std::printf("%s\n", failures ? "FAILED" : "aligned row lists: all checks passed");
 +    return failures != 0;
 +}
--- 
-2.56.1
-

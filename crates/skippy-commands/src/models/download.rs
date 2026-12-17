@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use hf_hub::progress::{DownloadEvent, ProgressEvent, ProgressHandler};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -153,17 +154,50 @@ async fn download_primary_model(
     } else {
         model_ref.to_string()
     };
-    let artifact =
+    let mut artifact =
         skippy_model_artifact::resolve_model_artifact_ref(&resolved_ref, &repository).await?;
-    let cached_before = cache
+    // Ask the Hub for each file's size and blob id, so the space check
+    // counts only what the download will still write: a blob another
+    // revision already cached costs nothing, a resumable partial only its
+    // rest. If the lookup fails the check cannot tell what is cached, so the
+    // download goes ahead unchecked rather than be refused for space it may
+    // not need.
+    let to_fetch = repository
+        .files_to_fetch(
+            &artifact.source_repo,
+            &artifact.source_revision,
+            artifact
+                .files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect(),
+        )
+        .await
+        .ok();
+    if let Some(to_fetch) = &to_fetch {
+        for file in &mut artifact.files {
+            if file.size_bytes.is_none() {
+                file.size_bytes = to_fetch.get(&file.path).map(|fetch| fetch.size);
+            }
+        }
+    }
+    let snapshot = cache
         .join(format!(
             "models--{}",
             artifact.source_repo.replace('/', "--")
         ))
         .join("snapshots")
-        .join(&artifact.source_revision)
-        .join(&artifact.primary_file)
-        .exists();
+        .join(&artifact.source_revision);
+    let cached_before = snapshot.join(&artifact.primary_file).exists();
+    if let Some(to_fetch) = &to_fetch {
+        let missing = missing_bytes(&snapshot, &artifact.files, to_fetch);
+        if missing > 0 {
+            let free = fs2::available_space(cache).with_context(|| {
+                format!("failed to read the free space for {}", cache.display())
+            })?;
+            ensure_room(&resolved_ref, missing, free, cache)?;
+        }
+    }
     let tracker = Arc::new(Mutex::new(
         super::transfer::DownloadTransferTracker::default(),
     ));
@@ -242,6 +276,41 @@ async fn download_primary_model(
     })
 }
 
+/// Bytes the download will still write: what the Hub client reports for
+/// each file, or, for a file the Hub did not describe, its listed size unless
+/// the snapshot already has it (a file with no size counts as zero).
+fn missing_bytes(
+    snapshot: &Path,
+    files: &[skippy_model_artifact::ModelArtifactFile],
+    to_fetch: &HashMap<String, skippy_model_hf::FileToFetch>,
+) -> u64 {
+    files
+        .iter()
+        .map(|file| match to_fetch.get(&file.path) {
+            Some(fetch) => fetch.to_fetch,
+            None if snapshot.join(&file.path).exists() => 0,
+            None => file.size_bytes.unwrap_or(0),
+        })
+        .sum()
+}
+
+/// Refuses a download the cache's disk cannot hold, before any file request,
+/// so a large model cannot fill the disk and fail halfway.
+fn ensure_room(model_ref: &str, missing: u64, free: u64, cache: &Path) -> Result<()> {
+    ensure!(
+        missing <= free,
+        "not enough disk space to download {model_ref}: it needs {} and the disk holding {} has {} free",
+        gigabytes(missing),
+        cache.display(),
+        gigabytes(free)
+    );
+    Ok(())
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
 fn validate_digest(digest: Option<&str>) -> Result<()> {
     if let Some(digest) = digest {
         ensure!(
@@ -285,6 +354,40 @@ fn verify_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_bytes_counts_what_the_client_still_writes() {
+        let snapshot = tempfile::tempdir().unwrap();
+        std::fs::write(snapshot.path().join("cached.gguf"), b"x").unwrap();
+        let file = |path: &str, size| skippy_model_artifact::ModelArtifactFile {
+            path: path.into(),
+            size_bytes: size,
+            sha256: None,
+        };
+        let files = [
+            file("resumed.gguf", Some(40)),
+            file("reused-blob.gguf", Some(20)),
+            file("cached.gguf", Some(7)),
+            file("undescribed.gguf", Some(5)),
+            file("unsized.gguf", None),
+        ];
+        let fetch = |size, to_fetch| skippy_model_hf::FileToFetch { size, to_fetch };
+        let to_fetch = HashMap::from([
+            ("resumed.gguf".to_string(), fetch(40, 5)),
+            ("reused-blob.gguf".to_string(), fetch(20, 0)),
+        ]);
+        assert_eq!(missing_bytes(snapshot.path(), &files, &to_fetch), 5 + 5);
+    }
+
+    #[test]
+    fn a_download_larger_than_the_free_space_is_refused() {
+        let cache = Path::new("cache");
+        assert!(ensure_room("org/repo/model.gguf", 5, 5, cache).is_ok());
+        let error =
+            ensure_room("org/repo/model.gguf", 60_400_000_000, 59_900_000_000, cache).unwrap_err();
+        assert!(error.to_string().contains("needs 60.4 GB"), "{error}");
+        assert!(error.to_string().contains("has 59.9 GB free"), "{error}");
+    }
 
     #[test]
     fn cached_file_is_rehashed_and_rejects_corruption() {

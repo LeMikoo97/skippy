@@ -25,19 +25,25 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)] // used by intra-doc links
 use super::HFRepository;
 use crate::constants;
+#[cfg(not(target_family = "wasm"))]
 #[path = "commit_admission.rs"]
 mod commit_admission;
-use crate::error::HFResult;
+use crate::error::{HFError, HFResult};
+#[cfg(not(target_family = "wasm"))]
 pub(super) use commit_admission::{admit_commit, admit_etag};
 
 /// LFS metadata attached to a repository file, when the file is stored in Git LFS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BlobLfsInfo {
     /// Original file size in bytes, when reported by the Hub.
     pub size: Option<u64>,
-    /// SHA-256 object id of the LFS payload.
+    /// SHA-256 object id of the LFS payload. The Hub names this `oid` on `tree` and
+    /// `paths-info` responses.
+    #[serde(alias = "oid")]
     pub sha256: Option<String>,
     /// Size in bytes of the LFS pointer file stored in git.
+    #[serde(rename = "pointer_size", alias = "pointerSize")]
     pub pointer_size: Option<u64>,
 }
 
@@ -85,7 +91,7 @@ pub struct FileMetadataInfo {
     /// Xet content hash if the file is stored in Xet (from the `X-Xet-Hash` header).
     pub xet_hash: Option<String>,
     /// File size in bytes. Falls back to `0` if neither `X-Linked-Size` nor `Content-Length`
-    /// is present on the response.
+    /// is present on the response; for Xet files a missing size is an error instead.
     pub file_size: u64,
     /// Final URL the HEAD request resolved to after redirects (Hub URL or CDN). `None` when no
     /// redirect was followed and the request URL itself was not preserved.
@@ -149,7 +155,8 @@ pub struct CommitInfo {
     #[serde(default)]
     pub commit_oid: Option<String>,
     /// Pull-request URL, when `create_pr` was enabled and a PR was opened.
-    #[serde(default)]
+    // the Hub response uses `pullRequestUrl`, matching https://github.com/huggingface/huggingface_hub/blob/ca9284561d5b7049496797992cf01d0bb139ce52/src/huggingface_hub/hf_api.py#L5139.
+    #[serde(default, alias = "pullRequestUrl")]
     pub pr_url: Option<String>,
     /// Pull-request number, when `create_pr` was enabled and a PR was opened.
     #[serde(default)]
@@ -357,28 +364,42 @@ pub(super) fn extract_commit_hash(response: &reqwest::Response) -> Option<String
 
 pub(crate) fn extract_file_size(response: &reqwest::Response) -> Option<u64> {
     let headers = response.headers();
-    // `X-Linked-Size` is the authoritative size of the resolved file and is
-    // safe to trust on any response, including redirects from the `resolve`
-    // endpoint. `Content-Length`, however, describes the body of *this*
-    // response — on a 3xx redirect that is the length of the redirect payload,
-    // not the file. Falling back to it there yields a bogus size (e.g. 341 for
-    // a redirect whose target file is 818 bytes), which later trips the
-    // post-download `bytes_read != total_bytes` check. Only fall back to
-    // `Content-Length` for non-redirect responses.
-    if let Some(linked) = headers
-        .get(constants::HEADER_X_LINKED_SIZE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok())
-    {
-        return Some(linked);
+    if let Some(linked_size) = headers.get(constants::HEADER_X_LINKED_SIZE) {
+        let size = linked_size
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse().ok());
+        if size.is_some() || headers.contains_key(constants::HEADER_X_XET_HASH) {
+            return size;
+        }
     }
+
+    // A redirect's Content-Length describes its body, not the target file.
     if response.status().is_redirection() {
         return None;
     }
+
     headers
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
+}
+
+/// File size for a file that will be downloaded through Xet.
+///
+/// Xet downloads need the size up front. Redirects require a valid `X-Linked-Size`.
+/// A direct response can use `Content-Length` when `X-Linked-Size` is absent.
+/// A present but invalid linked size is malformed and blocks that fallback.
+pub(crate) fn extract_xet_file_size(response: &reqwest::Response, filename: &str) -> HFResult<u64> {
+    extract_file_size(response)
+        .ok_or_else(|| missing_xet_file_size_error(filename, response.url().to_string()))
+}
+
+pub(crate) fn missing_xet_file_size_error(filename: &str, url: impl Into<String>) -> HFError {
+    HFError::malformed_response_at(
+        format!("missing or invalid X-Linked-Size header for xet file {filename}"),
+        url,
+    )
 }
 
 pub(crate) fn extract_xet_hash(response: &reqwest::Response) -> Option<String> {
@@ -401,7 +422,11 @@ pub(super) fn matches_any_glob(patterns: &[String], path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlobSecurityInfo, CommitInfo, FileMetadataInfo, RepoTreeEntry, extract_file_size};
+    use super::{
+        BlobSecurityInfo, CommitInfo, FileMetadataInfo, RepoTreeEntry, extract_file_size,
+        extract_xet_file_size,
+    };
+    use crate::error::HFError;
 
     fn response_with(status: u16, headers: &[(&str, &str)]) -> reqwest::Response {
         let mut builder = http::Response::builder().status(status);
@@ -436,6 +461,56 @@ mod tests {
     fn extract_file_size_trusts_linked_size_on_redirect() {
         let resp = response_with(307, &[("x-linked-size", "818"), ("content-length", "341")]);
         assert_eq!(extract_file_size(&resp), Some(818));
+    }
+
+    #[test]
+    fn non_xet_file_size_falls_back_when_linked_size_is_invalid() {
+        let resp = response_with(
+            200,
+            &[("x-linked-size", "invalid"), ("content-length", "341")],
+        );
+        assert_eq!(extract_file_size(&resp), Some(341));
+    }
+
+    #[test]
+    fn extract_xet_file_size_rejects_redirect_without_linked_size() {
+        let resp = response_with(302, &[("x-xet-hash", "abc"), ("content-length", "341")]);
+        let result = extract_xet_file_size(&resp, "model.bin");
+        assert!(
+            matches!(&result, Err(HFError::MalformedResponse { what, .. }) if what.contains("X-Linked-Size") && what.contains("model.bin")),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn extract_xet_file_size_rejects_invalid_linked_size() {
+        let resp = response_with(
+            200,
+            &[
+                ("x-xet-hash", "abc"),
+                ("x-linked-size", "invalid"),
+                ("content-length", "341"),
+            ],
+        );
+        let result = extract_xet_file_size(&resp, "model.bin");
+        assert!(
+            matches!(result, Err(HFError::MalformedResponse { .. })),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn extract_xet_file_size_uses_linked_size_on_redirect() {
+        let resp = response_with(302, &[("x-xet-hash", "abc"), ("x-linked-size", "818")]);
+        let result = extract_xet_file_size(&resp, "model.bin");
+        assert!(matches!(result, Ok(818)), "unexpected result: {result:?}");
+    }
+
+    #[test]
+    fn extract_xet_file_size_uses_content_length_on_success() {
+        let resp = response_with(200, &[("x-xet-hash", "abc"), ("content-length", "818")]);
+        let result = extract_xet_file_size(&resp, "model.bin");
+        assert!(matches!(result, Ok(818)), "unexpected result: {result:?}");
     }
 
     #[test]
@@ -543,6 +618,20 @@ mod tests {
     }
 
     #[test]
+    fn test_commit_info_with_create_pr_response() {
+        let json = r#"{
+            "commitUrl":"https://huggingface.co/owner/repo/commit/abc123",
+            "commitOid":"abc123",
+            "pullRequestUrl":"https://huggingface.co/owner/repo/discussions/7"
+        }"#;
+        let info: CommitInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            info.pr_url.as_deref(),
+            Some("https://huggingface.co/owner/repo/discussions/7")
+        );
+    }
+
+    #[test]
     fn test_commit_info_no_pr() {
         let json =
             r#"{"commitUrl":"https://huggingface.co/owner/repo/commit/abc","commitOid":"abc"}"#;
@@ -553,6 +642,32 @@ mod tests {
         );
         assert!(info.pr_url.is_none());
         assert!(info.pr_num.is_none());
+    }
+
+    /// The Hub spells the LFS object id `oid` and the pointer size `pointerSize`, so a
+    /// plain snake_case derive silently left both fields `None`.
+    #[test]
+    fn blob_lfs_info_reads_the_hub_field_names() {
+        let entry: RepoTreeEntry = serde_json::from_str(
+            r#"{"type":"file","oid":"blobsha","size":42,
+                "lfs":{"oid":"realsha","size":42,"pointerSize":134},"path":"model.bin"}"#,
+        )
+        .unwrap();
+        let RepoTreeEntry::File { lfs, .. } = entry else {
+            panic!("expected a file entry");
+        };
+        let lfs = lfs.expect("lfs metadata");
+        assert_eq!(lfs.sha256.as_deref(), Some("realsha"));
+        assert_eq!(lfs.pointer_size, Some(134));
+        assert_eq!(lfs.size, Some(42));
+    }
+
+    #[test]
+    fn blob_lfs_info_round_trips_the_legacy_pointer_size() {
+        let json = serde_json::json!({"sha256": "realsha", "size": 42, "pointer_size": 134});
+        let info: super::BlobLfsInfo = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(info.pointer_size, Some(134));
+        assert_eq!(serde_json::to_value(info).unwrap(), json);
     }
 
     #[test]

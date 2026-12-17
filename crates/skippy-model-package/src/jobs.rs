@@ -31,6 +31,11 @@ pub struct HfJobsClient {
     limits: TransportLimits,
 }
 
+/// Layer-package jobs run on the Ubuntu release that `ci/Dockerfile` pins, so
+/// `split-model-job.sh` installs the same toolchain CI builds with.
+pub const LAYER_JOB_IMAGE: &str =
+    "ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db";
+
 #[derive(Clone, Serialize)]
 pub struct JobSpec {
     #[serde(rename = "dockerImage")]

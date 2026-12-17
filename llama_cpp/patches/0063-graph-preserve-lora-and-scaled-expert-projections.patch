@@ -1,0 +1,356 @@
+From 19b9e086a5ba804892a5611206c327ebe2f30622 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 30 Nov 2026 10:05:49 +1100
+Subject: [PATCH] skippy: preserve LoRA and expert-scale layouts across b12843
+ graphs
+
+---
+ src/CMakeLists.txt                 |   3 +
+ src/llama-graph.cpp                |  46 ++++--
+ src/models/bailingmoe3.cpp         |   4 +-
+ src/skippy/tests/expert_scales.cpp | 219 +++++++++++++++++++++++++++++
+ 4 files changed, 257 insertions(+), 15 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1985b193a40d2ab166dd58cf983c70a7ded75fe8..3ef703016283a8a3d0806019c4e9584a590ec380 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -390,6 +390,9 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     target_link_libraries(skippy-expert-scales PRIVATE llama)
+     add_test(NAME skippy_expert_scales COMMAND skippy-expert-scales)
+     add_test(NAME skippy_moe_scale_routing COMMAND skippy-expert-scales --routing)
++    add_test(NAME skippy_expert_channel_scales COMMAND skippy-expert-scales --channel-layouts)
++    add_test(NAME skippy_expert_nvfp4_graph COMMAND skippy-expert-scales --nvfp4)
++    add_test(NAME skippy_lora_contiguous_projection COMMAND skippy-expert-scales --lora-layout)
+ 
+     add_executable(skippy-graph-build-inputs
+         skippy/tests/graph_build_inputs.cpp)
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 4bb2489eb84cfddc7f78bba201fee272f31a3b74..49229263a58c6fe971a451e4fca257a3fa77ebd4 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2483,31 +2483,51 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+           ggml_tensor * w_s,
+           ggml_tensor * slots,
+                  bool   cached) const {
++    ggml_tensor * registered_scale = get_weight_scale(w);
++    const bool override_scale = w_s && w_s != registered_scale;
+     if (!w_s) {
+-        w_s = model.w_scales.get(w);
++        w_s = registered_scale;
+     }
+ 
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+     // the experts in the MoE cache are selected by their slots
+-    ggml_tensor * res = slots == nullptr ?
+-        ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
+-        ggml_mul_mat_id(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots);
++    const bool intrinsic_scale = ggml_needs_scale(w->type);
++    ggml_tensor * res;
++    if (intrinsic_scale) {
++        // Cache scale banks follow cache slots. A caller-owned override is not
++        // represented by those banks: use its original experts and IDs instead.
++        const bool use_cache = slots && cached && !override_scale;
++        ggml_tensor * product_ids = slots && (!cached || use_cache) ? slots : ids;
++        ggml_tensor * input_scale = get_input_scale(w);
++        res = ggml_mul_mat_id_ext(ctx0, use_cache ? moe_cache->get_experts(w) : w, cur_mm, product_ids,
++                use_cache ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s,
++                use_cache && input_scale ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT) : input_scale);
++    } else {
++        res = slots == nullptr ? ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
++            ggml_mul_mat_id(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots);
++    }
+ 
+     if (w->type == GGML_TYPE_NVFP4) {
+         ggml_prec_set_acc(res, GGML_PREC_BF16);
+     }
+ 
+     // after the NVFP4 default, so that the policy can request a higher precision
+-    prec_policy.apply(res);
+-
+-    if (w_s) {
+-        const int64_t n_expert = w_s->ne[0];
+-        const int64_t n_tokens = cur->ne[2];
+-        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
+-        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+-        s = ggml_get_rows(ctx0, s, ids);
+-        res = ggml_mul(ctx0, res, s);
++    prec_policy.apply(res, w);
++
++    if (w_s && !intrinsic_scale) {
++        ggml_tensor * selected_scale = w_s;
++        if (!ggml_is_scalar(w_s)) {
++            const bool per_expert = ggml_is_vector(w_s) && w_s->ne[0] == w->ne[2];
++            GGML_ASSERT(w_s->ne[2] == 1 && w_s->ne[3] == 1);
++            GGML_ASSERT(per_expert ? w_s->ne[0] == w->ne[2] :
++                    w_s->ne[0] == w->ne[1] && w_s->ne[1] == w->ne[2]);
++            const int64_t channels = per_expert ? 1 : w_s->ne[0];
++            selected_scale = ggml_reshape_3d(ctx0, w_s, channels, w->ne[2], 1);
++            selected_scale = ggml_repeat_4d(ctx0, selected_scale, channels, w->ne[2], cur->ne[2], 1);
++            selected_scale = ggml_get_rows(ctx0, selected_scale, ids);
++        }
++        res = ggml_mul(ctx0, res, selected_scale);
+     }
+     for (const auto & lora : *loras) {
+         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
+index 06295e71b6fad4e07c6599e1205a3dedbcc4004a..e1c9c3c146e9332652e82e2310a4b08c7f9b9121 100644
+--- a/src/models/bailingmoe3.cpp
++++ b/src/models/bailingmoe3.cpp
+@@ -324,7 +324,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+             cur = ggml_reshape_3d(ctx0, cur, v_head_dim, n_head, n_tokens);
+             cur = ggml_mul(ctx0, cur, attn_gate);
+             cur = ggml_cont_2d(ctx0, cur, v_head_dim * n_head, n_tokens);
+-            cur = ggml_mul_mat(ctx0, layer.wo, cur);
++            cur = build_lora_mm(layer.wo, cur);
+             cb(cur, "mla_out", il);
+         }
+ 
+@@ -478,7 +478,7 @@ llama_model_bailingmoe3::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cur = ggml_reshape_3d(ctx0, cur, v_head_dim, n_head, n_tokens);
+     cur = ggml_mul(ctx0, cur, attn_gate);
+     cur = ggml_cont_2d(ctx0, cur, v_head_dim * n_head, n_tokens);
+-    cur = ggml_mul_mat(ctx0, layer.wo, cur);
++    cur = build_lora_mm(layer.wo, cur);
+ 
+     ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+     cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+diff --git a/src/skippy/tests/expert_scales.cpp b/src/skippy/tests/expert_scales.cpp
+index c268725c802f8940a755c4036b041cc763db96cf..71d2f11748b6e1cdb51315f1950c95c861fb5553 100644
+--- a/src/skippy/tests/expert_scales.cpp
++++ b/src/skippy/tests/expert_scales.cpp
+@@ -10,6 +10,8 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <memory>
++#include <numeric>
++#include <vector>
+ 
+ static bool check_expert_scales(bool use_slots) {
+     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+@@ -175,7 +177,224 @@ static bool check_moe_routing(bool explicit_scales, bool random_routing) {
+     return true;
+ }
+ 
++static bool check_channel_scales(bool scalar, bool use_slots, bool single_expert) {
++    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
++    model->hparams.n_layer_all = 1;
++    model->hparams.n_embd = 2;
++    model->hparams.n_head_arr[0] = 1;
++    model->hparams.n_head_kv_arr[0] = 1;
++    const int64_t experts = single_expert ? 1 : 3;
++    model->hparams.n_expert = experts;
++    model->hparams.n_expert_used_arr[0] = 1;
++    llm_graph_result result(256);
++    llama_adapter_loras loras;
++    llm_graph_params params{};
++    params.model = model.get();
++    params.res = &result;
++    params.loras = &loras;
++    params.ubatch.n_tokens = 2;
++    params.w_scales = &model->w_scales;
++    llm_graph_context graph(params);
++    auto * ctx = result.get_ctx();
++    auto * weight = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 2, experts);
++    auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 1, 2);
++    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 2);
++    auto * slots = use_slots ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 2) : nullptr;
++    auto * registered = scalar ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) :
++                                ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, experts);
++    auto * explicit_scale = scalar ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) :
++                                    ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, experts);
++    model->w_scales.scale.emplace(weight, registered);
++    auto * fallback = graph.build_lora_mm_id(weight, input, ids, nullptr, slots, false);
++    auto * overridden = graph.build_lora_mm_id(weight, input, ids, explicit_scale, slots, false);
++    for (auto * output : {fallback, overridden}) ggml_build_forward_expand(result.get_gf(), output);
++    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_cpu_init(), ggml_backend_free);
++    if (!backend) return false;
++    ggml_backend_cpu_set_n_threads(backend.get(), 1);
++    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
++            ggml_backend_alloc_ctx_tensors(ctx, backend.get()), ggml_backend_buffer_free);
++    if (!buffer) return false;
++    const std::array<float, 12> weights = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
++    const std::array<float, 4> inputs = {1, 2, 3, 4};
++    const std::array<int32_t, 2> selected = {single_expert ? 0 : 2, 0};
++    const std::array<int32_t, 2> slot_indices = {0, single_expert ? 0 : 2};
++    const std::array<float, 6> scales = {2, 17, 3, 19, 5, 23};
++    const std::array<float, 6> overrides = {7, 29, 11, 31, 13, 37};
++    ggml_backend_tensor_set(weight, weights.data(), 0, ggml_nbytes(weight));
++    ggml_backend_tensor_set(input, inputs.data(), 0, sizeof(inputs));
++    ggml_backend_tensor_set(ids, selected.data(), 0, sizeof(selected));
++    if (slots) ggml_backend_tensor_set(slots, slot_indices.data(), 0, sizeof(slot_indices));
++    ggml_backend_tensor_set(registered, scales.data(), 0, ggml_nbytes(registered));
++    ggml_backend_tensor_set(explicit_scale, overrides.data(), 0, ggml_nbytes(explicit_scale));
++    if (ggml_backend_graph_compute(backend.get(), result.get_gf()) != GGML_STATUS_SUCCESS) return false;
++    const std::array<float, 4> raw = single_expert ? std::array<float, 4>{5, 11, 11, 25} : use_slots ? std::array<float, 4>{5, 11, 67, 81} :
++                                              std::array<float, 4>{29, 35, 11, 25};
++    const std::array<ggml_tensor *, 2> outputs = {fallback, overridden};
++    for (size_t mode = 0; mode < outputs.size(); ++mode) {
++        std::array<float, 4> actual{};
++        ggml_backend_tensor_get(outputs[mode], actual.data(), 0, sizeof(actual));
++        for (size_t i = 0; i < actual.size(); ++i) {
++            const size_t scale_index = scalar ? 0 : 2 * selected[i / 2] + i % 2;
++            const float expected = raw[i] * (mode == 0 ? scales[scale_index] : overrides[scale_index]);
++            if (!std::isfinite(actual[i]) || std::fabs(actual[i] - expected) > 1e-5f) {
++                std::fprintf(stderr, "channel scale scalar=%d slots=%d override=%zu value=%zu: got %g, expected %g\n",
++                        scalar, use_slots, mode, i, actual[i], expected);
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++static bool check_nvfp4_graph(bool use_slots, bool explicit_scale, bool cached = false) {
++    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
++    model->hparams.n_layer_all = 1;
++    model->hparams.n_embd = 64;
++    model->hparams.n_head_arr[0] = 1;
++    model->hparams.n_head_kv_arr[0] = 1;
++    llm_graph_result result(128);
++    llama_adapter_loras loras;
++    llm_graph_params params{};
++    params.model = model.get();
++    params.res = &result;
++    params.loras = &loras;
++    params.ubatch.n_tokens = 2;
++    params.w_scales = &model->w_scales;
++    llm_graph_context graph(params);
++    auto * ctx = result.get_ctx();
++    auto * weight = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, 64, 2, 3);
++    auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 2);
++    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 2);
++    auto * slots = use_slots ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 2) : nullptr;
++    auto * registered = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 3);
++    auto * override = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 3);
++    auto * input_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
++    model->w_scales.scale.emplace(weight, registered);
++    model->w_scales.input_scale.emplace(weight, input_scale);
++    auto * output = graph.build_lora_mm_id(weight, input, ids, explicit_scale ? override : nullptr, slots, cached);
++    // Both scales belong to the primitive; an additional post-multiply would apply the weight scale twice.
++    if (output->op != GGML_OP_MUL_MAT_ID || output->src[0] != weight ||
++            output->src[2] != (slots && !cached ? slots : ids) ||
++            output->src[3] != (explicit_scale ? override : registered) ||
++            output->src[4] != input_scale) return false;
++    ggml_build_forward_expand(result.get_gf(), output);
++    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_cpu_init(), ggml_backend_free);
++    if (!backend || !ggml_backend_supports_op(backend.get(), output)) return false;
++    ggml_backend_cpu_set_n_threads(backend.get(), 1);
++    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
++            ggml_backend_alloc_ctx_tensors(ctx, backend.get()), ggml_backend_buffer_free);
++    if (!buffer) return false;
++    std::array<float, 384> original{};
++    original.fill(1.0f);
++    std::vector<unsigned char> packed(ggml_nbytes(weight));
++    if (ggml_quantize_chunk(GGML_TYPE_NVFP4, original.data(), packed.data(), 0, 6, 64, nullptr) != packed.size()) {
++        return false;
++    }
++    std::array<float, 64> decoded{};
++    ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(packed.data(), decoded.data(), decoded.size());
++    const float dot = std::accumulate(decoded.begin(), decoded.end(), 0.0f);
++    std::array<float, 128> inputs{};
++    inputs.fill(1.0f);
++    const std::array<int32_t, 2> selected = {2, 0};
++    const std::array<int32_t, 2> other_slots = {0, 2};
++    const std::array<float, 6> scales = {2, 3, 5, 7, 11, 13};
++    const std::array<float, 6> overrides = {17, 19, 23, 29, 31, 37};
++    const std::array<float, 3> input_scales = {2, 3, 5};
++    ggml_backend_tensor_set(weight, packed.data(), 0, packed.size());
++    ggml_backend_tensor_set(input, inputs.data(), 0, sizeof(inputs));
++    ggml_backend_tensor_set(ids, selected.data(), 0, sizeof(selected));
++    if (slots) ggml_backend_tensor_set(slots, cached ? other_slots.data() : selected.data(), 0, sizeof(selected));
++    ggml_backend_tensor_set(registered, scales.data(), 0, sizeof(scales));
++    ggml_backend_tensor_set(override, overrides.data(), 0, sizeof(overrides));
++    ggml_backend_tensor_set(input_scale, input_scales.data(), 0, sizeof(input_scales));
++    if (ggml_backend_graph_compute(backend.get(), result.get_gf()) != GGML_STATUS_SUCCESS) return false;
++    std::array<float, 4> actual{};
++    ggml_backend_tensor_get(output, actual.data(), 0, sizeof(actual));
++    for (size_t i = 0; i < actual.size(); ++i) {
++        const size_t scale_index = 2 * selected[i / 2] + i % 2;
++        const float expected = dot * (explicit_scale ? overrides[scale_index] : scales[scale_index]);
++        // CPU's activation Q8 conversion is approximate; missing/double scales are far outside this tolerance.
++        if (!std::isfinite(actual[i]) || std::fabs(actual[i] - expected) > 0.002f * std::fabs(expected)) {
++            std::fprintf(stderr, "NVFP4 slots=%d override=%d cached=%d value=%zu: got %g, expected %g\n",
++                    use_slots, explicit_scale, cached, i, actual[i], expected);
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool check_contiguous_lora_projection() {
++    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
++    model->hparams.n_layer_all = 1;
++    model->hparams.n_embd = 2;
++    model->hparams.n_head_arr[0] = 1;
++    model->hparams.n_head_kv_arr[0] = 1;
++    llm_graph_result result(128);
++    llama_adapter_loras loras;
++    llm_graph_params params{};
++    params.model = model.get();
++    params.res = &result;
++    params.loras = &loras;
++    params.ubatch.n_tokens = 2;
++    params.w_scales = &model->w_scales;
++    llm_graph_context graph(params);
++    auto * ctx = result.get_ctx();
++    auto * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 1);
++    ggml_set_name(weight, "blk.0.attn_output.weight");
++    auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2);
++    auto * contiguous = ggml_cont_2d(ctx, ggml_transpose(ctx, input), 2, 2);
++    auto * base = graph.build_lora_mm(weight, contiguous);
++    auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 1);
++    auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1);
++    llama_adapter_lora adapter(model.get());
++    adapter.alpha = 0.0f;
++    adapter.ab_map.emplace(weight->name, llama_adapter_lora_weight(a, b));
++    loras.emplace(&adapter, 0.5f);
++    auto * adapted = graph.build_lora_mm(weight, contiguous);
++    for (auto * output : {base, adapted}) ggml_build_forward_expand(result.get_gf(), output);
++    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_cpu_init(), ggml_backend_free);
++    if (!backend) return false;
++    ggml_backend_cpu_set_n_threads(backend.get(), 1);
++    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
++            ggml_backend_alloc_ctx_tensors(ctx, backend.get()), ggml_backend_buffer_free);
++    if (!buffer) return false;
++    const std::array<float, 2> weights = {1, 2};
++    const std::array<float, 4> inputs = {1, 2, 3, 4};
++    const std::array<float, 2> lora_a = {2, 3};
++    const float lora_b = 5;
++    ggml_backend_tensor_set(weight, weights.data(), 0, sizeof(weights));
++    ggml_backend_tensor_set(input, inputs.data(), 0, sizeof(inputs));
++    ggml_backend_tensor_set(a, lora_a.data(), 0, sizeof(lora_a));
++    ggml_backend_tensor_set(b, &lora_b, 0, sizeof(lora_b));
++    if (ggml_backend_graph_compute(backend.get(), result.get_gf()) != GGML_STATUS_SUCCESS) return false;
++    const std::array<ggml_tensor *, 2> outputs = {base, adapted};
++    const std::array<std::array<float, 2>, 2> expected = {{{7, 10}, {34.5f, 50}}};
++    for (size_t mode = 0; mode < outputs.size(); ++mode) {
++        std::array<float, 2> actual{};
++        ggml_backend_tensor_get(outputs[mode], actual.data(), 0, sizeof(actual));
++        for (size_t i = 0; i < actual.size(); ++i) {
++            if (!std::isfinite(actual[i]) || std::fabs(actual[i] - expected[mode][i]) > 1e-5f) return false;
++        }
++    }
++    return true;
++}
++
+ int main(int argc, char ** argv) {
++    if (argc == 2 && std::strcmp(argv[1], "--lora-layout") == 0) return check_contiguous_lora_projection() ? 0 : 1;
++    if (argc == 2 && std::strcmp(argv[1], "--channel-layouts") == 0) {
++        for (bool scalar : {false, true}) for (bool slots : {false, true}) for (bool single : {false, true}) {
++            if (!check_channel_scales(scalar, slots, single)) return 1;
++        }
++        return 0;
++    }
++    if (argc == 2 && std::strcmp(argv[1], "--nvfp4") == 0) {
++        for (bool slots : {false, true}) for (bool explicit_scale : {false, true}) {
++            if (!check_nvfp4_graph(slots, explicit_scale)) return 1;
++        }
++        // An override cannot reuse cache scale banks with different values.
++        if (!check_nvfp4_graph(true, true, true)) return 1;
++        return 0;
++    }
+     if (argc == 2 && std::strcmp(argv[1], "--routing") == 0) {
+         bool passed = true;
+         for (bool random : {false, true}) {

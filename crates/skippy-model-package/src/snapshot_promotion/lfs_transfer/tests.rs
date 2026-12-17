@@ -129,7 +129,7 @@ fn lfs_multipart_streams_ordered_ranges_and_requires_etags_before_completion() {
         vec![
             batch(
                 &object,
-                serde_json::json!({"upload":{"href":format!("{url}/complete"),"header":{"chunk_size":"10","1":format!("{url}/one"),"2":format!("{url}/two")}}}),
+                serde_json::json!({"upload":{"href":format!("{url}/complete"),"header":{"chunk_size":"10","00001":format!("{url}/one"),"00002":format!("{url}/two")}}}),
             ),
             first,
             second,

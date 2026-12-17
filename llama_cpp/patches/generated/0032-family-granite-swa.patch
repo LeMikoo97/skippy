@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/granite-swa.cpp b/src/models/granite-swa.cpp
-index 21a7ad4014ec888acca61e37dea2fca6f11036a8..f1275474c592d3a3f56b1f4a1de38d988175510d 100644
+index cafc5957f6f9adef71cdb4e70245a39e987be4d2..189d6c07296d45e4d10175e29ed4f7e3b66c0578 100644
 --- a/src/models/granite-swa.cpp
 +++ b/src/models/granite-swa.cpp
 @@ -158,6 +158,8 @@ llama_model_granite_swa::graph::graph(const llm_graph_params & params) : llm_gra

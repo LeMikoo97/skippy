@@ -881,7 +881,7 @@ fn repo_queued_recently(repo_info: &ModelInfo, retry_queued_after: Duration) -> 
 
 /// Check the candidate's target repo for a fresh queue marker before any
 /// cataloged/published/failure state, so `QueueStatus::Queued` can never be
-/// shadowed by them (the double-submit bug in the `--republish` review).
+/// shadowed by them (the `--republish` double-submit bug).
 async fn recently_queued_target_repo(
     client: &HFClient,
     candidate: &Candidate,
@@ -937,14 +937,11 @@ fn model_pipeline_tag(info: &ModelInfo) -> Option<String> {
                 .as_ref()
                 .and_then(|transformers| transformers.pipeline_tag.as_deref())
         })
-        .map(str::to_string)
-        .or_else(|| card_string_value(info.card_data.as_ref(), "pipeline_tag"))
-}
-
-fn card_string_value(card_data: Option<&Value>, key: &str) -> Option<String> {
-    card_data?
-        .get(key)
-        .and_then(Value::as_str)
+        .or_else(|| {
+            info.card_data
+                .as_ref()
+                .and_then(|card| card.pipeline_tag.as_deref())
+        })
         .map(str::to_string)
 }
 
@@ -1194,7 +1191,7 @@ fn job_spec_with_token(
     secrets.insert("HF_TOKEN".into(), hf_token.to_string());
 
     Ok(JobSpec {
-        docker_image: "ubuntu:22.04".into(),
+        docker_image: skippy_model_package::jobs::LAYER_JOB_IMAGE.into(),
         command: vec!["bash".into(), "/bucket/split-model-job.sh".into()],
         arguments: vec![],
         environment,
@@ -1479,7 +1476,7 @@ mod tests {
 
     #[test]
     fn republish_cannot_resubmit_an_in_flight_job() {
-        // Regression (PR #1718 review): run 1 `--republish --confirm` writes
+        // Regression: run 1 `--republish --confirm` writes
         // automation/queue.json and submits the job; run 2 must skip it, not
         // submit (and pay for) the same job again.
         let status = QueueStatus::Queued {

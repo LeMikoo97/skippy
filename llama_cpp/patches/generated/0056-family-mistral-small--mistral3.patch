@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/mistral3.cpp b/src/models/mistral3.cpp
-index e1e6981bb0db56c155677437bd407b32035aa22e..188458737871ed2f310511a056b786b930d7683c 100644
+index 83ac7581fdf59c1f0a6a40d78180240246383e6a..8198f28f8773f6d1677092e4f5b1f4f203d0afdf 100644
 --- a/src/models/mistral3.cpp
 +++ b/src/models/mistral3.cpp
-@@ -165,6 +165,8 @@ llama_model_mistral3::graph::graph(const llm_graph_params & params) : llm_graph_
+@@ -163,6 +163,8 @@ llama_model_mistral3::graph::graph(const llm_graph_params & params) : llm_graph_
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index e1e6981bb0db56c155677437bd407b32035aa22e..188458737871ed2f310511a056b786b9
          ggml_tensor * inpSA = inpL;
  
          // norm
-@@ -259,6 +261,7 @@ llama_model_mistral3::graph::graph(const llm_graph_params & params) : llm_graph_
+@@ -257,6 +259,7 @@ llama_model_mistral3::graph::graph(const llm_graph_params & params) : llm_graph_
  
          // input for next layer
          inpL = cur;

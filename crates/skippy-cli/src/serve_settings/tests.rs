@@ -899,6 +899,131 @@ fn checkpoint_ram_budget_does_not_require_disk() {
     );
 }
 
+fn check_prefill_chunking(
+    flags: &[&str],
+    split: bool,
+    admission_override: Option<skippy_protocol::StagePrefillAdmission>,
+) -> Result<()> {
+    let mut argv = vec!["skippy", "serve", "--model", "missing.gguf"];
+    argv.extend_from_slice(flags);
+    let Command::Serve(args) = parse_test(&argv).unwrap().command else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    if split {
+        stage.downstream = Some(skippy_protocol::PeerConfig {
+            stage_id: "stage-1".into(),
+            stage_index: 1,
+            endpoint: "127.0.0.1:19001".into(),
+            persistent_lane_marker: false,
+        });
+    }
+    args.public.settings.apply_stage(&mut stage).unwrap();
+    args.public
+        .settings
+        .validate_prefill_chunking_with(&stage, admission_override)
+}
+
+#[test]
+fn chunk_settings_the_selected_prefill_path_ignores_are_rejected() {
+    for (flags, split, message) in [
+        (
+            &["--prefill-chunk-size", "512"][..],
+            false,
+            "only on stage 0 of a split model",
+        ),
+        (
+            &["--prefill-chunk-policy", "adaptive-ramp"][..],
+            false,
+            "only on stage 0 of a split model",
+        ),
+        (
+            &["--batch-prefill-chunk", "adaptive"][..],
+            true,
+            "applies only to a single-stage server",
+        ),
+        (
+            &[
+                "--batch-prefill-chunk",
+                "adaptive",
+                "--batch-prefill-shared-tokens",
+                "512",
+            ][..],
+            true,
+            "applies only to a single-stage server",
+        ),
+        (
+            &[
+                "--batch-prefill-chunk",
+                "adaptive",
+                "--prefill-admission",
+                "serialized",
+            ][..],
+            false,
+            "requires cooperative prefill admission",
+        ),
+        (
+            &["--batch-prefill-chunk", "adaptive", "--prefix-cache", "off"][..],
+            false,
+            "requires cooperative prefill admission",
+        ),
+    ] {
+        let error = check_prefill_chunking(flags, split, None).unwrap_err();
+        assert!(error.to_string().contains(message), "{flags:?}: {error}");
+    }
+}
+
+#[test]
+fn chunk_settings_the_selected_prefill_path_reads_are_accepted() {
+    for (flags, split) in [
+        (&[][..], false),
+        (&[][..], true),
+        (
+            &[
+                "--batch-prefill-chunk",
+                "adaptive",
+                "--batch-prefill-shared-tokens",
+                "512",
+            ][..],
+            false,
+        ),
+        (
+            &[
+                "--prefill-chunk-policy",
+                "fixed",
+                "--prefill-chunk-size",
+                "4096",
+            ][..],
+            true,
+        ),
+    ] {
+        check_prefill_chunking(flags, split, None).unwrap();
+    }
+}
+
+#[test]
+fn the_admission_override_stays_an_escape_hatch_for_batch_prefill_chunking() {
+    use skippy_protocol::StagePrefillAdmission::{Cooperative, Serialized};
+    let adaptive = ["--batch-prefill-chunk", "adaptive"];
+    let serialized_plan = [
+        "--batch-prefill-chunk",
+        "adaptive",
+        "--prefill-admission",
+        "serialized",
+    ];
+    check_prefill_chunking(&serialized_plan, false, Some(Cooperative)).unwrap();
+    check_prefill_chunking(&adaptive, false, Some(Serialized)).unwrap();
+    assert!(check_prefill_chunking(&serialized_plan, false, Some(Serialized)).is_err());
+    assert!(
+        check_prefill_chunking(
+            &["--batch-prefill-chunk", "adaptive", "--prefix-cache", "off"],
+            false,
+            Some(Cooperative),
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn request_default_catalog_covers_all_operator_fields() {
     let fields =
@@ -1023,7 +1148,21 @@ fn batch_settings_reach_the_stage_config() {
         "--model",
         "missing.gguf",
         "--batch-policy",
-        "arrival_order",
+        "prompt_order",
+        "--batch-prefill-prompts",
+        "2",
+        "--batch-prefill-wait",
+        "active",
+        "--batch-mixing",
+        "separate",
+        "--batch-wait-sessions",
+        "direct",
+        "--batch-prefill-chunk",
+        "adaptive",
+        "--batch-prefill-shared-tokens",
+        "1024",
+        "--batch-checkpoint-align",
+        "microbatch",
         "--batch-decode-window-us",
         "500",
         "--batch-prefill-window-per-token-us",
@@ -1041,7 +1180,33 @@ fn batch_settings_reach_the_stage_config() {
     args.public.settings.apply_stage(&mut stage).unwrap();
     assert_eq!(
         stage.batch.policy,
-        Some(skippy_protocol::BatchPolicyKind::ArrivalOrder)
+        Some(skippy_protocol::BatchPolicyKind::PromptOrder)
+    );
+    assert_eq!(
+        stage.batch.prefill_prompts,
+        std::num::NonZeroU32::new(2).map(skippy_protocol::PrefillPrompts::AtMost)
+    );
+    assert_eq!(
+        stage.batch.prefill_wait,
+        Some(skippy_protocol::PrefillWait::Active)
+    );
+    assert_eq!(
+        stage.batch.mixing,
+        Some(skippy_protocol::BatchMixing::Separate)
+    );
+    assert_eq!(
+        stage.batch.wait_sessions,
+        Some(skippy_protocol::WaitSessions::Direct)
+    );
+    assert_eq!(
+        stage.batch.prefill_chunk,
+        Some(skippy_protocol::PrefillChunk::Adaptive {
+            shared_tokens: std::num::NonZeroU32::new(1024)
+        })
+    );
+    assert_eq!(
+        stage.batch.checkpoint_align,
+        Some(skippy_protocol::CheckpointAlign::Microbatch)
     );
     assert_eq!(stage.batch.decode_window_us, Some(500));
     assert_eq!(stage.batch.prefill_window_per_token_us, Some(40));
@@ -1049,6 +1214,32 @@ fn batch_settings_reach_the_stage_config() {
         stage.sample_threads,
         skippy_protocol::SampleThreads::from(Some(6))
     );
+}
+
+#[test]
+fn shared_prefill_tokens_need_an_adaptive_chunk() {
+    for flags in [
+        &["--batch-prefill-shared-tokens", "512"][..],
+        &[
+            "--batch-prefill-chunk",
+            "microbatch",
+            "--batch-prefill-shared-tokens",
+            "512",
+        ][..],
+    ] {
+        let mut argv = vec!["skippy", "serve", "--model", "missing.gguf"];
+        argv.extend_from_slice(flags);
+        let Command::Serve(args) = parse_test(&argv).unwrap().command else {
+            panic!()
+        };
+        let mut stage: StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        let error = args.public.settings.apply_stage(&mut stage).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("applies only to an adaptive prefill_chunk"),
+            "{flags:?}: {error:#}"
+        );
+    }
 }
 
 #[test]
@@ -1093,4 +1284,73 @@ fn documented_example_is_a_valid_complete_settings_file() {
             spec.name
         );
     }
+}
+
+#[test]
+fn receipts_flags_are_binary_stage_settings() {
+    assert_eq!(section("receipts-listen"), "distributed");
+    assert_eq!(section("receipts"), "distributed");
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--receipts-listen",
+        "127.0.0.1:9501",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    assert!(
+        args.public
+            .settings
+            .validate_mode(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("--receipts-listen requires --stage-transport binary")
+    );
+    // the bare flag is the same setting without an API
+    let Command::Serve(args) =
+        parse_test(&["skippy", "serve", "--model", "missing.gguf", "--receipts"])
+            .unwrap()
+            .command
+    else {
+        panic!()
+    };
+    assert!(
+        args.public
+            .settings
+            .validate_mode(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("--receipts requires --stage-transport binary")
+    );
+    assert!(
+        parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--receipts-allow-remote",
+        ])
+        .is_err()
+    );
+    // explicit --receipts=false stays allowed in local mode
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--receipts=false",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    assert!(args.public.settings.validate_mode(&args).is_ok());
+    // relative receipts_signing_key in a settings file resolves against its dir
+    assert!(is_path("receipts-signing-key"));
 }

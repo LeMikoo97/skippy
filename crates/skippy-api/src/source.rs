@@ -547,7 +547,7 @@ mod tests {
         assert_ne!(computed.sha256, cached.sha256);
     }
 
-    /// Regression test for the review concern on the sidecar cache: a GGUF
+    /// Regression test for the sidecar cache: a GGUF
     /// replaced with different same-size content while tooling restores its
     /// mtime must not reuse the stale hash. The inode ctime moves on any
     /// rewrite and cannot be restored from userspace, so the cache misses.

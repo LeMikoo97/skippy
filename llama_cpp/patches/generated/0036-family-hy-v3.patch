@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/hy-v3.cpp b/src/models/hy-v3.cpp
-index f53d94827ee753e8965304941440b50995fe0b41..c4aac4a910ffe5c38323d7824332002619bc46fa 100644
+index 4825677460ca0cb67fec4c54658d4cc5d813485f..2ffa2f792bdec98e7e3778e817854ec0a28c3848 100644
 --- a/src/models/hy-v3.cpp
 +++ b/src/models/hy-v3.cpp
 @@ -112,6 +112,8 @@ llama_model_hy_v3::graph::graph(const llm_graph_params & params) : llm_graph_con

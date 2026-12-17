@@ -1,0 +1,362 @@
+From 9c2ef8819a025c4e1a87eebd473805dcf2c7ac77 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Mon, 30 Nov 2026 15:27:56 +1100
+Subject: [PATCH] llama: read a steady decode's recurrent states where they sit
+
+Every ubatch gathered the ssm state of each of its sequences into a
+scratch tensor before the delta net read it, although a steady decode
+finds each state already in the cell it writes back to. For qwen35 at 16
+sequences that is 2 MiB per sequence per layer, read and written once
+more per step: 6.7 ms of a 36 ms step on a GB10.
+
+build_rs_in_place returns a view of the cells when the ubatch's states
+already sit there, and gathers as build_rs does otherwise. qwen35,
+qwen35moe and qwen3next read their ssm states this way: the delta net
+reads each state before it writes it back, also when CUDA and Metal
+fuse the write.
+
+On main's pin llama.cpp decides this itself
+(llama_memory_recurrent_context::get_rs_in_place: own cells, n ==
+n_seqs, no zeroed state, no kept rollback snapshots; replay is fine) and
+its plain build_rs then gathers no rows. Skippy's state-kind build_rs,
+which every Skippy graph uses, always gathers, since a cache move would
+be an unregistered write, so the steady decode still paid for the copy.
+build_rs_in_place uses upstream's answer and adds no write at all; graph
+reuse already compares it. The old patch's other cases are not ported:
+reading in place while extra states are copied beside the ubatch's
+(they gather as before) and with kept rollback snapshots.
+
+skippy-rs-in-place checks that a steady decode gathers no ssm state,
+that a fork fed its parent's tokens matches its parent, and that a
+joining sequence fed an earlier sequence's tokens matches it, with and
+without a rollback.
+---
+ src/CMakeLists.txt               |  13 ++
+ src/llama-graph.cpp              |  17 +++
+ src/llama-graph.h                |  10 ++
+ src/models/qwen35.cpp            |   2 +-
+ src/models/qwen35moe.cpp         |   2 +-
+ src/models/qwen3next.cpp         |   2 +-
+ src/skippy/tests/rs_in_place.cpp | 201 +++++++++++++++++++++++++++++++
+ 7 files changed, 244 insertions(+), 3 deletions(-)
+ create mode 100644 src/skippy/tests/rs_in_place.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 3306314c5394a9ffc21196e58573afd0ffd085d9..e4eb7e03d622a2185cd81ee8770a4e7229c9dcd0 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -491,6 +491,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+             FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RESIDENT_CELLS=2;SKIPPY_RS_SEQ=")
+     endforeach()
+ 
++    add_executable(skippy-rs-in-place skippy/tests/rs_in_place.cpp)
++    target_include_directories(skippy-rs-in-place PRIVATE .)
++    target_compile_features(skippy-rs-in-place PRIVATE cxx_std_17)
++    target_link_libraries(skippy-rs-in-place PRIVATE llama)
++    add_dependencies(skippy-noalloc-graph-planning skippy-rs-in-place)
++    # A steady decode reads the ssm states in place; forks and joining sequences still match what they copy.
++    foreach(mode none rollback)
++        add_test(NAME skippy_rs_in_place_qwen35_${mode}
++            COMMAND skippy-rs-in-place "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf" ${mode})
++        set_tests_properties(skippy_rs_in_place_qwen35_${mode} PROPERTIES
++            FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RS_SEQ=")
++    endforeach()
++
+     add_executable(skippy-sampling-history
+         skippy/tests/sampling_history.cpp
+         skippy/tests/resident_checkpoint_gpu.cpp
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 7a3df2f809343dae06d5f64764c6ba6afe004bcc..2e62d075c42f900ac7317360251c45f3aef7d9e8 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5316,6 +5316,23 @@ ggml_tensor * llm_graph_context::build_rs(
+             get_state_rows, in_place, from_cache, &kind, il);
+ }
+ 
++ggml_tensor * llm_graph_context::build_rs_in_place(
++        llm_graph_input_rs * inp,
++        ggml_tensor * s,
++            int32_t   state_size,
++            int32_t   n_seqs,
++        skippy_state_kind kind, int il) const {
++    if (!inp->rs_in_place) {
++        return build_rs(inp, s, state_size, n_seqs, kind, il);
++    }
++
++    // get_rs_in_place: [head, head + n_seqs) holds the ubatch's states, none is zeroed and no extra state is copied
++    state_read(kind, s, il);
++    ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
++
++    return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], inp->mctx->get_head()*states->nb[1]);
++}
++
+ ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
+     llm_graph_input_rs * inp,
+     const llama_ubatch & ubatch,
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index b3c6a20cc0c6a1d4932a138d153d177ed96344ca..6e12da7921b583544e3304596071bd4621a43cf0 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1861,6 +1861,16 @@ struct llm_graph_context {
+             const llm_graph_get_rows_fn & get_state_rows = nullptr,
+                    bool   gathered = false) const;
+ 
++    // as build_rs, but when the ubatch's states already sit in their cells (rs_in_place) the result is a view of
++    // those cells, with no gather and no cache write. The caller writes each state back to the cell it was read
++    // from, and only after reading it.
++    ggml_tensor * build_rs_in_place(
++            llm_graph_input_rs * inp,
++            ggml_tensor * s,
++                int32_t   state_size,
++                int32_t   n_seqs,
++            skippy_state_kind kind, int il) const;
++
+     ggml_tensor * build_rwkv_token_shift_load(
+         llm_graph_input_rs * inp,
+         const llama_ubatch & ubatch,
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 3887776bc524244e7119e9f8a746a488ad9fcb2d..f9b2365f1fc91609d1d4b9be1c919b68ef770356 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -410,7 +410,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+         conv_inputs.push_back(build_conv_state(inp, conv_states_all, conv_states, build_qkv_group(qkv_mixed, g, il), conv_kernel_size, conv_channels, g, il));
+     }
+ 
+-    ggml_tensor * ssm_states = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
++    ggml_tensor * ssm_states = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
+ 
+     const llm_delta_net_pending pending = build_recurrent_pending(inp, il);
+ 
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index a19cc9748ef29091d1ddd80ec5985fc83af373d0..e2ea08ef094bce33803de659bcc4b14628aaefeb 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -376,7 +376,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+         conv_inputs.push_back(build_conv_state(inp, conv_states_all, conv_states, qkv_g, conv_kernel_size, conv_channels, g, il));
+     }
+ 
+-    ggml_tensor * ssm_states = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
++    ggml_tensor * ssm_states = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
+ 
+     const llm_delta_net_pending pending = build_recurrent_pending(inp, il);
+ 
+diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
+index 8ddd339b383d2271a48d15b779a636bc2dfaebd8..58a4801a4f0c8af28f50acf56dac85b6b3a59273 100644
+--- a/src/models/qwen3next.cpp
++++ b/src/models/qwen3next.cpp
+@@ -451,7 +451,7 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
+ 
+     ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+ 
+-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, skippy_state_kind::recurrent_ssm, il);
++    ggml_tensor * state = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, skippy_state_kind::recurrent_ssm, il);
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+diff --git a/src/skippy/tests/rs_in_place.cpp b/src/skippy/tests/rs_in_place.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ad0ea686c03e308aecfe1c7a9b49d56e8b43207
+--- /dev/null
++++ b/src/skippy/tests/rs_in_place.cpp
+@@ -0,0 +1,201 @@
++// A steady decode of a recurrent model reads its ssm states where they sit instead of gathering them, and a
++// fork or a joining sequence makes the graph gather them again. A fork fed its parent's tokens matches its
++// parent, and a joining sequence fed an earlier sequence's tokens matches what that sequence produced.
++#include "skippy.h"
++#include "log_gate.h"
++static const skippy::log_gate::installer skippy_log_gate_installer{};
++#include "../runtime_types.h"
++#include "../state_effects.h"
++#include "../state_memory.h"
++#include "llama-context.h"
++#include "llama-graph.h"
++#include "llama-memory-recurrent.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <iterator>
++#include <numeric>
++#include <vector>
++
++#define CHECK(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "CHECK failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::exit(1); } } while (0)
++
++namespace {
++
++constexpr llama_pos PROMPT = 12;
++constexpr llama_pos STEPS  = 4;
++constexpr int32_t   LANES  = 4;
++
++// two rows of one batch go through the same kernels; batches of different sizes may round differently
++constexpr float SAME      = 1e-5f;
++constexpr float TOLERANCE = 1e-4f;
++
++template<class Call> void ok(Call call) {
++    skippy_error * error = nullptr;
++    const auto status = call(&error);
++    if (status != SKIPPY_STATUS_OK) {
++        std::fprintf(stderr, "native status=%d: %s\n", status, error ? error->message : "no detail");
++        std::exit(1);
++    }
++    skippy_error_free(error);
++}
++
++struct Model {
++    skippy_model * value = nullptr;
++    Model(const char * path, uint32_t rollback_tokens, const char * device) {
++        auto config = skippy_runtime_config_default();
++        config.selected_backend_device = device;
++        config.n_gpu_layers = std::strcmp(device, "CPU") == 0 ? 0 : 999;
++        config.ctx_size = 256;
++        config.n_batch = 64;
++        config.n_ubatch = 64;
++        config.lane_count = LANES;
++        config.kv_unified = SKIPPY_TRISTATE_TRUE;
++        config.recurrent_rollback_tokens = rollback_tokens;
++        ok([&](auto error) { return skippy_model_open(path, &config, &value, error); });
++    }
++    Model(const Model &) = delete;
++    ~Model() { ok([&](auto error) { return skippy_model_free(value, error); }); }
++};
++
++llama_token token(llama_seq_id stream, llama_pos pos) {
++    return (stream * 31 + pos * 7 + 3) % 50 + 1;
++}
++
++// one token of `stream` at pos, decoded into seq
++struct Row {
++    llama_seq_id seq;
++    llama_seq_id stream;
++    llama_pos    pos;
++    bool         logits;
++};
++
++std::vector<llama_pos> range(llama_pos begin, llama_pos end) {
++    std::vector<llama_pos> values(end - begin);
++    std::iota(values.begin(), values.end(), begin);
++    return values;
++}
++
++// decodes the rows as one batch and returns the logits of the rows that ask for them
++std::vector<std::vector<float>> decode(llama_context * ctx, const std::vector<Row> & rows) {
++    llama_batch batch = llama_batch_init((int32_t) rows.size(), 0, 1);
++    std::for_each(rows.begin(), rows.end(), [&](const Row & row) {
++        const int32_t i = batch.n_tokens++;
++        batch.token[i]     = token(row.stream, row.pos);
++        batch.pos[i]       = row.pos;
++        batch.n_seq_id[i]  = 1;
++        batch.seq_id[i][0] = row.seq;
++        batch.logits[i]    = row.logits;
++    });
++    CHECK(llama_decode(ctx, batch) == 0);
++    llama_batch_free(batch);
++
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
++    std::vector<std::vector<float>> logits;
++    const auto indices = range(0, (llama_pos) rows.size());
++    std::for_each(indices.begin(), indices.end(), [&](llama_pos i) {
++        if (rows[i].logits) {
++            const float * values = llama_get_logits_ith(ctx, i);
++            CHECK(values != nullptr);
++            logits.emplace_back(values, values + n_vocab);
++        }
++    });
++    return logits;
++}
++
++void prompt(llama_context * ctx, llama_seq_id seq, llama_seq_id stream) {
++    const auto positions = range(0, PROMPT);
++    std::vector<Row> rows;
++    std::transform(positions.begin(), positions.end(), std::back_inserter(rows),
++            [&](llama_pos pos) { return Row{seq, stream, pos, pos + 1 == PROMPT}; });
++    decode(ctx, rows);
++}
++
++// the gathers of ssm state rows in the graph of the last decode
++size_t ssm_gathers(llama_context * ctx, const llama_memory_recurrent & memory) {
++    const llm_graph_result * res = ctx->get_gf_res_prev_active();
++    CHECK(res != nullptr);
++    ggml_cgraph * gf = res->get_gf();
++
++    const auto nodes = range(0, ggml_graph_n_nodes(gf));
++    return std::count_if(nodes.begin(), nodes.end(), [&](llama_pos i) {
++        const ggml_tensor * node = ggml_graph_node(gf, i);
++        return node->op == GGML_OP_GET_ROWS && node->ne[1] > 0 &&
++               std::find(memory.s_l.begin(), memory.s_l.end(), skippy_state_canonical_storage(node->src[0])) != memory.s_l.end();
++    });
++}
++
++// the largest difference of a to b, relative to the largest magnitude of b
++float difference(const std::vector<float> & a, const std::vector<float> & b) {
++    CHECK(a.size() == b.size());
++    const float scale = std::accumulate(b.begin(), b.end(), 1.0f, [](float m, float v) { return std::max(m, std::fabs(v)); });
++    return std::inner_product(a.begin(), a.end(), b.begin(), 0.0f,
++            [](float x, float y) { return std::max(x, y); },
++            [&](float x, float y) { return std::fabs(x - y) / scale; });
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    CHECK(argc == 3 || argc == 4);
++    const bool rollback = std::strcmp(argv[2], "rollback") == 0;
++    CHECK(rollback || std::strcmp(argv[2], "none") == 0);
++    const char * device = argc == 4 ? argv[3] : "CPU";
++
++    Model model(argv[1], rollback ? 2 : 0, device);
++    llama_context * ctx = model.value->ctx;
++    auto * memory = skippy_memory_recurrent_adapter(ctx->get_memory());
++    CHECK(memory != nullptr);
++    CHECK(std::any_of(memory->s_l.begin(), memory->s_l.end(), [](const ggml_tensor * t) { return t != nullptr; }));
++
++    // a step from the third on decodes the same sequences as the one before, so it gathers no ssm state
++    const auto steady = [&](llama_pos step) { CHECK(step < 2 || ssm_gathers(ctx, *memory) == 0); };
++
++    prompt(ctx, 0, 0);
++    prompt(ctx, 1, 1);
++
++    // seqs 0 and 1 decode together; what seq 1 produces is kept for the joining seq 3
++    std::vector<std::vector<float>> seq1;
++    const auto first = range(0, STEPS);
++    std::for_each(first.begin(), first.end(), [&](llama_pos step) {
++        const llama_pos pos = PROMPT + step;
++        seq1.push_back(decode(ctx, {{0, 0, pos, false}, {1, 1, pos, true}}).front());
++        steady(step);
++    });
++
++    // seq 2 forks seq 0 and is fed seq 0's tokens, so the two agree at every step
++    llama_memory_seq_cp(llama_get_memory(ctx), 0, 2, -1, -1);
++
++    float fork = 0.0f;
++    size_t fork_gathers = 0;
++    std::for_each(first.begin(), first.end(), [&](llama_pos step) {
++        const llama_pos pos = PROMPT + STEPS + step;
++        const auto logits = decode(ctx, {{0, 0, pos, true}, {1, 1, pos, false}, {2, 0, pos, true}});
++        fork = std::max(fork, difference(logits[1], logits[0]));
++        fork_gathers += step == 0 ? ssm_gathers(ctx, *memory) : 0;
++        steady(step);
++    });
++
++    // seq 3 joins with seq 1's prompt and tokens, so it reproduces seq 1's first steps
++    prompt(ctx, 3, 1);
++
++    float join = 0.0f;
++    size_t join_gathers = 0;
++    std::for_each(first.begin(), first.end(), [&](llama_pos step) {
++        const llama_pos pos = PROMPT + 2*STEPS + step;
++        const auto logits = decode(ctx, {{0, 0, pos, false}, {1, 1, pos, false}, {2, 0, pos, false}, {3, 1, PROMPT + step, true}});
++        join = std::max(join, difference(logits[0], seq1[step]));
++        join_gathers += step == 0 ? ssm_gathers(ctx, *memory) : 0;
++        steady(step);
++    });
++
++    std::fprintf(stderr, "RS_IN_PLACE mode=%s device=%s fork_diff=%g join_diff=%g fork_gathers=%zu join_gathers=%zu\n",
++            argv[2], device, fork, join, fork_gathers, join_gathers);
++    CHECK(fork <= SAME);
++    CHECK(join <= TOLERANCE);
++    return 0;
++}

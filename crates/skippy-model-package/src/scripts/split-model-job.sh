@@ -88,7 +88,7 @@ BUILD_TMP_DIR="${BUILD_TMP_DIR:-${LOCAL_WORK_DIR}/tmp}"
 TMPDIR="$BUILD_TMP_DIR"
 TEMP="$BUILD_TMP_DIR"
 TMP="$BUILD_TMP_DIR"
-export JOB_WORK_DIR PACKAGE_DIR HF_HOME HF_HUB_CACHE HF_XET_CACHE HF_HUB_DISABLE_XET
+export JOB_WORK_DIR JOB_TMP_DIR PACKAGE_DIR HF_HOME HF_HUB_CACHE HF_XET_CACHE HF_HUB_DISABLE_XET
 export TMPDIR TEMP TMP CARGO_HOME RUSTUP_HOME CARGO_TARGET_DIR XDG_CACHE_HOME
 
 cleanup_job_work_dir() {
@@ -156,11 +156,21 @@ estimate_bucket_workspace_bytes() { "$LAYER_JOB" workspace-estimate --bytes "$1"
 
 # ─── Build tools ──────────────────────────────────────────────────────────
 echo "=== [1/9] Installing build dependencies ==="
-apt-get update -qq && apt-get install -y -qq \
-    cmake git curl build-essential pkg-config libssl-dev sudo \
-    > /dev/null 2>&1
+# Mirrors ci/Dockerfile: the Justfile and native runtime packaging need
+# python3, clang, lld and patchelf, which a bare Ubuntu image lacks. That CI
+# image is private, so the job installs the same toolchain itself.
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+    build-essential ca-certificates clang-22 cmake curl git libc++-22-dev \
+    libc++abi-22-dev libclang-22-dev libclang-cpp22-dev libclang-rt-22-dev \
+    libcurl4-openssl-dev libedit-dev libomp-22-dev libssl-dev libzstd-dev \
+    lld-22 llvm-22-dev mold ninja-build patchelf pkg-config jq python3 sudo \
+    xz-utils zlib1g-dev zstd > /dev/null
 apt-get clean
 rm -rf /var/lib/apt/lists/*
+export PATH="/usr/lib/llvm-22/bin:${PATH}"
+export CC=/usr/lib/llvm-22/bin/clang CXX=/usr/lib/llvm-22/bin/clang++
+export LIBCLANG_PATH=/usr/lib/llvm-22/lib SKIPPY_REWRITER_LLVM_PREFIX=/usr/lib/llvm-22
 
 echo "=== [2/9] Installing Rust ==="
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y > /dev/null 2>&1
@@ -276,13 +286,18 @@ receipt_root="$(mktemp -d "${JOB_TMP_DIR}/layer-upload.XXXXXXXX")"
 credential="${receipt_root}/credential"
 (umask 077; printf '%s' "${HF_TOKEN}" > "$credential")
 trap 'rm -f "$credential"' EXIT
-"${LAYER_JOB}" upload --confirm \
+# The receipt holds the only record of why an upload failed, and the work dir
+# is deleted on exit, so print it to the job log.
+if ! "${LAYER_JOB}" upload --confirm \
     --repo "${TARGET_REPO}" --revision "${TARGET_UPLOAD_REVISION}" \
     --artifact "${SKIPPY_PACKAGE_ARTIFACT_PATH}" \
     --relative-path "${SKIPPY_PACKAGE_ARTIFACT_RELATIVE_PATH}" \
     --credential-file "$credential" --output-directory "${receipt_root}/result" \
     --maximum-attempts "${ARTIFACT_UPLOAD_ATTEMPTS:-8}" \
-    --timeout-seconds "${ARTIFACT_UPLOAD_TIMEOUT_SECONDS:-3600}" --unlink-after-success
+    --timeout-seconds "${ARTIFACT_UPLOAD_TIMEOUT_SECONDS:-3600}" --unlink-after-success; then
+    cat "${receipt_root}"/result/*.json >&2 || true
+    exit 1
+fi
 BASH
 chmod +x "$ARTIFACT_UPLOAD_HOOK"
 
@@ -448,6 +463,7 @@ publish_layer_file() {
         --artifact "$file" --relative-path "$relative" --credential-file "$credential" \
         --output-directory "${receipt_root}/result" --maximum-attempts 8 --timeout-seconds 3600; then
         rm -f "$credential"
+        cat "${receipt_root}"/result/*.json >&2 || true
         return 1
     fi
     rm -f "$credential"

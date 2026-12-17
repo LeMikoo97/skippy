@@ -1,0 +1,136 @@
+From f7789e4f79507aaf67d7cf505d99a8984eb23f5a Mon Sep 17 00:00:00 2001
+From: Mesh-LLM CI <ci@mesh-llm.local>
+Date: Sat, 14 Nov 2026 16:40:17 +1100
+Subject: [PATCH] fix(skippy): reorder sampling outputs by buffer lifetime
+
+---
+ src/CMakeLists.txt                          |  2 +
+ src/llama-context.cpp                       |  4 +-
+ src/llama-context.h                         |  3 +
+ src/skippy/tests/output_reorder_fixture.cpp | 61 +++++++++++++++++++++
+ src/skippy/tests/sampling_history.cpp       |  1 +
+ 5 files changed, 70 insertions(+), 1 deletion(-)
+ create mode 100644 src/skippy/tests/output_reorder_fixture.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5d5d8a749cc8f3155e95c9a666d3be4215f3ee83..e23f8c09fc05ee8a41def0907f63b4870e41f08d 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -516,6 +516,8 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     add_test(NAME skippy_resident_checkpoint_gpu_long COMMAND skippy-sampling-history resident-gpu-long)
+     add_test(NAME skippy_checkpoint_pool COMMAND skippy-sampling-history checkpoint-pool)
+     set_tests_properties(skippy_resident_checkpoint_gpu_long PROPERTIES SKIP_RETURN_CODE 77)
++    target_compile_definitions(skippy-sampling-history PRIVATE LLAMA_STAGE_BUILD_TESTS)
++    target_sources(llama PRIVATE skippy/tests/output_reorder_fixture.cpp)
+     function(add_skippy_sampling_history_tests family fixture state)
+         foreach(mode grammar penalty resident argmax)
+             add_test(NAME skippy_sampling_history_${family}_${mode}
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 6f820599c94c7dd0944bb762221bef7606bfae9e..86d85cfab6e2a3851b47b58a2f26c2bad367984b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3081,7 +3081,9 @@ void llama_context::output_reorder() {
+             }
+         }
+ 
+-        if (!sampling.samplers.empty()) {
++        // Samplers may attach or detach after this forward. Permute the
++        // buffers it produced, independently of the current sampler map.
++        if (sampling.sampled.has_data()) {
+             assert(sampling.logits.size > 0);
+             assert(sampling.probs.size > 0);
+             assert(sampling.candidates.size > 0);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e09428d41be74052aadb0b914977b376c7b3e6be..3f7b1a0faf6952fa2a49822756f16cc795dd424e 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -123,6 +123,9 @@ struct llama_context {
+     const llama_cparams & get_cparams() const;
+     const skippy_graph_build_inputs & get_graph_build_inputs() const;
+     uint64_t get_sched_reserve_count() const;
++#ifdef LLAMA_STAGE_BUILD_TESTS
++    bool output_reorder_sampler_lifecycle_for_test();
++#endif
+ 
+     ggml_backend_sched_t get_sched() const;
+ 
+diff --git a/src/skippy/tests/output_reorder_fixture.cpp b/src/skippy/tests/output_reorder_fixture.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4dd53a83ddc069a147003b4ba7d1f53a547fda57
+--- /dev/null
++++ b/src/skippy/tests/output_reorder_fixture.cpp
+@@ -0,0 +1,61 @@
++#include "llama-context.h"
++#include "llama-model.h"
++
++#include <utility>
++#include <vector>
++
++bool llama_context::output_reorder_sampler_lifecycle_for_test() {
++    synchronize();
++    auto previous_sampling = std::move(sampling);
++    auto previous_swaps = std::move(output_swaps);
++    auto previous_idxs = std::move(embd_batch_idxs);
++    const auto previous_logits = logits;
++    const auto previous_embd = embd;
++    const auto previous_nextn = embd_nextn;
++    logits = {nullptr, 0};
++    embd = {nullptr, 0};
++    embd_nextn = {nullptr, 0};
++    sampling = {};
++    output_swaps.clear();
++    embd_batch_idxs.clear();
++
++    // A sampler attached after a raw-output forward has no sampling views.
++    // Its presence must not make an already pending row permutation read null.
++    auto * sampler = llama_sampler_init_greedy();
++    sampling.samplers.emplace(0, sampler);
++    output_swaps.push_back({0, 1});
++    output_reorder();
++    bool valid = output_swaps.empty();
++    sampling.samplers.clear();
++    llama_sampler_free(sampler);
++
++    // Conversely, detaching the last sampler must not suppress permutation of
++    // the sampling views that the completed forward actually produced.
++    const size_t width = model.vocab.n_tokens();
++    std::vector<float> scores(2 * width, 0.0f), probs(2 * width, 0.0f);
++    std::vector<llama_token> candidates(2 * width, 0), sampled = {1, 2};
++    scores[0] = 3.0f; scores[width] = 4.0f;
++    probs[0] = 0.25f; probs[width] = 0.75f;
++    candidates[0] = 1; candidates[width] = 2;
++    sampling.logits = {scores.data(), scores.size()};
++    sampling.probs = {probs.data(), probs.size()};
++    sampling.candidates = {candidates.data(), candidates.size()};
++    sampling.sampled = {sampled.data(), sampled.size()};
++    sampling.logits_count = {1, 2};
++    sampling.probs_count = {3, 4};
++    sampling.candidates_count = {5, 6};
++    output_swaps.push_back({0, 1});
++    output_reorder();
++    valid = valid && sampled[0] == 2 && sampled[1] == 1 &&
++            scores[0] == 4.0f && probs[0] == 0.75f && candidates[0] == 2 &&
++            sampling.logits_count[0] == 2 && sampling.probs_count[0] == 4 &&
++            sampling.candidates_count[0] == 6;
++
++    sampling = std::move(previous_sampling);
++    output_swaps = std::move(previous_swaps);
++    embd_batch_idxs = std::move(previous_idxs);
++    logits = previous_logits;
++    embd = previous_embd;
++    embd_nextn = previous_nextn;
++    return valid;
++}
+\ No newline at end of file
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index afbebb969cf37ed4d8d26f9485ba3f3301811d6a..3a1700f6d4f195b4309238a362c0b6891399c0f6 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -1144,6 +1144,7 @@ int main(int argc, char ** argv) {
+     skippy_error * error = nullptr;
+     const auto status = skippy_model_open(argv[1], &config, &model, &error);
+     ok(status, error);
++    CHECK(model->ctx->output_reorder_sampler_lifecycle_for_test());
+     if (automatic) {
+         const auto capabilities = skippy_model_memory_cache_capabilities(model);
+         CHECK(capabilities & SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION);

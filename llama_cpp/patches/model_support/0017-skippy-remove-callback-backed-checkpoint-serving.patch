@@ -1,4 +1,4 @@
-From cf08bad7625351870efe26d416f8e194eea94539 Mon Sep 17 00:00:00 2001
+From 51faa21157da606d0b098667d6b62aba0c80a744 Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Fri, 20 Nov 2026 16:34:51 +1100
 Subject: [PATCH] skippy: remove callback-backed checkpoint serving
@@ -18,7 +18,7 @@ Subject: [PATCH] skippy: remove callback-backed checkpoint serving
  delete mode 100644 src/skippy/model_source.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index 15d9af032..27f96181e 100644
+index 15d9af0320da4f7a647332ba7963c3dae991cccf..27f96181ea737b795d78d12cebd4a0dbaa48f62a 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -15,7 +15,6 @@
@@ -30,7 +30,7 @@ index 15d9af032..27f96181e 100644
  #include "skippy/activation.h"
  #include "skippy/sampling.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 63a16bd85..e06e491d5 100644
+index 63a16bd85b67620114d5a76537140610b1f73ebf..e06e491d546c2d8497d49092cdee347f1d9cbd39 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -53,7 +53,7 @@ index 63a16bd85..e06e491d5 100644
  // Feature bit 31 is declared as a `uint64_t` constant, not an `enum
 diff --git a/include/skippy/model_source.h b/include/skippy/model_source.h
 deleted file mode 100644
-index 5d77f4804..000000000
+index 5d77f4804b3a34f9ccb7057d82846060c587ef37..0000000000000000000000000000000000000000
 --- a/include/skippy/model_source.h
 +++ /dev/null
 @@ -1,84 +0,0 @@
@@ -142,7 +142,7 @@ index 5d77f4804..000000000
 -
 -#endif // SKIPPY_MODEL_SOURCE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 316c866f6..3d11e2444 100644
+index 6d41c77f9a7ac91e1794f0d08d5b5a150400a1a3..74622f4ea1d92b687ef84ee8b954ae9e24eb069d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -56,7 +56,6 @@ add_library(llama
@@ -154,7 +154,7 @@ index 316c866f6..3d11e2444 100644
              skippy/verification.cpp
              skippy/verify_window.cpp
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index b8dc0cfa7..7cd451d85 100644
+index 72d9fc0b2922d20d1b0777c5fb69d3b8d4e3b54d..fc1b0e7a597564d4280a8dc3d7bb268e1fba93b6 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -27,13 +27,6 @@ struct llama_model_loader_stage_selection {
@@ -172,7 +172,7 @@ index b8dc0cfa7..7cd451d85 100644
          const char * path_model,
          struct llama_model_params params,
 diff --git a/src/llama.cpp b/src/llama.cpp
-index bad9730ba..8fee4d61b 100644
+index bad9730ba0830c202cce3eb77225131aa8db4812..8fee4d61bdaf2157eec97eb0397cf77de849656d 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -470,21 +470,6 @@ struct llama_model * llama_model_init_from_user(
@@ -198,7 +198,7 @@ index bad9730ba..8fee4d61b 100644
          const char * path_model,
          struct llama_model_params params) {
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index c772a3766..8ac906c9e 100644
+index c772a376619df8ac204f51dd61eb59cc2169fa6d..8ac906c9ed4739bd32d8e6bf0ecce4ad771739cc 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -38,7 +38,6 @@ uint64_t skippy_abi_features(void) {
@@ -210,7 +210,7 @@ index c772a3766..8ac906c9e 100644
             SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 |
             SKIPPY_FEATURE_KV_EVENTS |
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 5f100aa46..61100a17e 100644
+index 28fe55e76adbfc0fa33cfd9cb591bb44be563143..0e3b77c2bf52647ac21d2775e5df6c4fe33f7cd5 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -35,12 +35,14 @@
@@ -228,7 +228,7 @@ index 5f100aa46..61100a17e 100644
  #include <thread>
  #include <unordered_set>
  #include <utility>
-@@ -961,6 +963,23 @@ enum skippy_status skippy_finish_model_open(
+@@ -982,6 +984,23 @@ enum skippy_status skippy_finish_model_open(
      return skippy_success(out_error);
  }
  
@@ -252,7 +252,7 @@ index 5f100aa46..61100a17e 100644
  enum skippy_status skippy_model_open_impl(
          const char * path,
          const struct skippy_runtime_config * config,
-@@ -983,6 +1002,11 @@ enum skippy_status skippy_model_open_impl(
+@@ -1004,6 +1023,11 @@ enum skippy_status skippy_model_open_impl(
      }
  
      *out_model = nullptr;
@@ -264,7 +264,7 @@ index 5f100aa46..61100a17e 100644
      if (const char * message = skippy_validate_stage_plan_config(config)) {
          event_scope.emit_failure(SKIPPY_STATUS_INVALID_ARGUMENT, message);
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
-@@ -1069,6 +1093,7 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1090,6 +1114,7 @@ enum skippy_status skippy_model_open_from_parts_impl(
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
          return SKIPPY_STATUS_INVALID_ARGUMENT;
      }
@@ -272,7 +272,7 @@ index 5f100aa46..61100a17e 100644
      for (size_t i = 0; i < path_count; ++i) {
          if (paths[i] == nullptr) {
              const char * message = "package part path is null";
-@@ -1076,9 +1101,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1097,9 +1122,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
              skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
              return SKIPPY_STATUS_INVALID_ARGUMENT;
          }
@@ -289,7 +289,7 @@ index 5f100aa46..61100a17e 100644
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
 diff --git a/src/skippy/model_source.cpp b/src/skippy/model_source.cpp
 deleted file mode 100644
-index 2b91f2b71..000000000
+index 2b91f2b71bb228cec598aab02dc0585c128b8bad..0000000000000000000000000000000000000000
 --- a/src/skippy/model_source.cpp
 +++ /dev/null
 @@ -1,465 +0,0 @@
@@ -758,6 +758,3 @@ index 2b91f2b71..000000000
 -        return SKIPPY_STATUS_RUNTIME_ERROR;
 -    }
 -}
--- 
-2.56.1
-

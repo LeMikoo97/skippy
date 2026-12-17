@@ -20,9 +20,10 @@ use skippy_runtime::{
 use crate::frontend::{InferenceBackendMode, StageOpenAiBackend};
 
 mod causal;
-mod laya;
+mod decision_model;
 
-pub use laya::LayaSystemOneBackend;
+pub use decision_model::DecisionModelBackend;
+pub use decision_model::DecisionModelBackend as LayaSystemOneBackend;
 
 /// Jev's bounds on options per question.
 const MAX_CHOICES: usize = 26;

@@ -1,6 +1,6 @@
 //! Optional, dependency-safe observation boundary for
-//! [`super::KvStageIntegration`]'s resident-prefix cache decisions (plan
-//! task 12, §8.11). Mirrors the `GenerationReceiptSink`/
+//! [`super::KvStageIntegration`]'s resident-prefix cache decisions.
+//! Mirrors the `GenerationReceiptSink`/
 //! `GenerationLifecycleIngress` shape in `frontend::generation_receipt`:
 //! this crate defines the contract, a host runtime-event system implements
 //! it, and `KvStageIntegration` never depends on host-runtime types.

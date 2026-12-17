@@ -6,6 +6,10 @@ Built on llama.cpp, Skippy adds production-focused model and runtime management,
 
 Skippy supports CPU inference and GPU acceleration through Metal, CUDA, ROCm, and Vulkan. Run it on a single machine or divide one verified model across an ordered set of workers. A single CLI and configuration model takes you from local inference to multi-machine serving.
 
+## CI, testing and performance
+
+Skippy needs to perform well across a wide range of hardware: Windows, DGX Spark, AMD AI PCs, macOS with Metal, plain CPUs, and more. GitHub-hosted runners can't provide the baselines needed to detect subtle performance changes across platforms this varied, so CI also runs on dedicated lab hardware. As a result, a maintainer must approve pull requests before they run on that hardware. In return, we can keep supporting this variety of hardware while continuously improving performance.
+
 ## Build and run
 
 Run repository commands from the workspace root:

@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/lfm2.cpp b/src/models/lfm2.cpp
-index 86b948cf3de9ac7a5b54f50c20377fa6011eedb4..b76f4e35026dc2ee9760298e7c260118ea40d447 100644
+index 3e6e8c1a07e88f165a66bb556bed6d5fcb21f2fb..6f45553cee7e84920b55a210c81b59ba46821df5 100644
 --- a/src/models/lfm2.cpp
 +++ b/src/models/lfm2.cpp
 @@ -208,6 +208,8 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :

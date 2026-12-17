@@ -13,6 +13,7 @@ from pathlib import Path
 from lib.ci_artifacts import digest, read_json, source
 from lib.ci_process import cancel_on_signal, command
 from lib.upgrade_resolution import REPO, open_upgrade
+from lib.upgrade_continuation import continuation
 from lib.upgrade_source import PIN, WORKFLOW, check_changes, git, validate_sha
 
 
@@ -86,15 +87,38 @@ def description(candidate):
     )
 
 
-def publish(candidate):
+def publish(candidate, previous=None):
     sha, upstream = candidate["candidate_sha"], candidate["upstream_sha"]
-    current = open_upgrade(upstream)
-    if current:
-        print(current)
+    current = open_upgrade()
+    already_pushed = False
+    if previous:
+        identity = ("number", "branch", "url")
+        if current is None or any(current[key] != previous[key] for key in identity):
+            raise ValueError("continuing PR changed or closed during validation; retain candidate and resolve again")
+        already_pushed = (current["head"], current["upstream_sha"]) == (sha, upstream)
+        if not already_pushed and any(current[key] != previous[key] for key in ("head", "upstream_sha")):
+            raise ValueError("continuing PR changed or closed during validation; retain candidate and resolve again")
+    elif current:
+        if (current["head"], current["upstream_sha"]) != (sha, upstream):
+            raise ValueError("an upgrade PR appeared during validation; resolve again to preserve its repairs")
+        print(current["url"])
         return
     body_text = description(candidate)
-    branch = "automation/llama-" + sha[:12]
-    authenticated("git", "push", f"https://github.com/{REPO}.git", f"{sha}:refs/heads/{branch}")
+    branch = previous["branch"] if previous else "automation/llama-" + sha[:12]
+    lease = [f"--force-with-lease=refs/heads/{branch}:{previous['head']}"] if previous else []
+    if not already_pushed:
+        authenticated("git", "push", *lease, f"https://github.com/{REPO}.git", f"{sha}:refs/heads/{branch}")
+    if previous:
+        body_text = body_text.replace("## Diagnostics\n\n", "## Diagnostics\n\n"
+                                     f"Continues repairs from `{previous['head']}` on this PR. "
+                                     "The linked preparation recovery artifact retains the previous commits.\n\n", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            body = Path(tmp) / "body.md"
+            body.write_text(body_text, encoding="utf-8")
+            authenticated("gh", "pr", "edit", str(previous["number"]), "--repo", REPO,
+                          "--title", f"Upgrade llama.cpp to {upstream[:12]}", "--body-file", str(body))
+        print(previous["url"])
+        return
     existing = json.loads(authenticated("gh", "pr", "list", "--repo", REPO, "--head", branch,
                                         "--state", "open", "--json", "headRefOid,baseRefName,url"))
     if existing:
@@ -117,18 +141,19 @@ def validated_candidate(root, bundle, expected):
     return candidate
 
 
-def main(bundle, expected):
+def main(bundle, expected, previous=None):
     require_publisher()
-    publish(validated_candidate(Path.cwd(), bundle, expected))
+    publish(validated_candidate(Path.cwd(), bundle, expected), previous)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--validated-sha", required=True)
+    parser.add_argument("--continuation", default="")
     args = parser.parse_args()
     try:
         with cancel_on_signal():
-            main(args.candidate, args.validated_sha)
+            main(args.candidate, args.validated_sha, continuation(args.continuation))
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         sys.exit(str(error))

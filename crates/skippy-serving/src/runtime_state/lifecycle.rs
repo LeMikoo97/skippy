@@ -1,6 +1,5 @@
 //! Optional, dependency-safe observation boundary for real session
-//! lifecycle transitions [`super::RuntimeState`] already decides (plan
-//! task 12, §8.7). Mirrors `kv_integration::lifecycle`'s shape exactly:
+//! lifecycle transitions [`super::RuntimeState`] already decides. Mirrors `kv_integration::lifecycle`'s shape exactly:
 //! this crate defines the contract, a host runtime-event system
 //! implements it, and `RuntimeState` never depends on host-runtime types.
 //!

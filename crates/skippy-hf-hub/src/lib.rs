@@ -41,16 +41,8 @@
 //!
 //! ## Creating a client
 //!
-//! [`HFClient::new()`] resolves configuration from the environment:
-//!
-//! | Variable | Purpose |
-//! |---|---|
-//! | `HF_TOKEN` | Authentication token (preferred source) |
-//! | `HF_TOKEN_PATH` | Path to a file containing the token |
-//! | `HF_ENDPOINT` | Override the Hub base URL |
-//! | `HF_HOME` | Root for Hugging Face state (defaults to `~/.cache/huggingface`) |
-//! | `HF_HUB_CACHE` | Cache directory for downloaded files |
-//! | `HF_HUB_DISABLE_IMPLICIT_TOKEN` | Ignore the ambient `HF_TOKEN`/token file |
+//! [`HFClient::new()`] reads the Hugging Face environment for the endpoint, token, and cache
+//! directory. Explicit builder settings take precedence.
 //!
 //! For explicit configuration use [`HFClient::builder()`]:
 //!
@@ -213,6 +205,8 @@ pub(crate) mod constants;
 mod error;
 mod pagination;
 mod retry;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod test_support;
 
 #[cfg(all(feature = "blocking", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
@@ -235,11 +229,12 @@ pub use blocking::{HFBucketSync, HFClientSync, HFRepositorySync};
 #[doc(inline)]
 pub use buckets::HFBucket;
 pub use client::{HFClient, HFClientBuilder, split_id};
-#[doc(hidden)]
-pub use constants::{hf_home, resolve_cache_dir};
 pub use error::{HFError, HFResult, XetOperation};
 #[doc(inline)]
 pub use repository::{
     HFRepository, RepoType, RepoTypeAny, RepoTypeDataset, RepoTypeKernel, RepoTypeModel,
     RepoTypeSpace,
 };
+
+/// Version of the `hf-hub` crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

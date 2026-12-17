@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/grovemoe.cpp b/src/models/grovemoe.cpp
-index c86ddbbf5b3f9c176e95f6fc3838de5205b1feb0..65f15736c15101164e2b286476c89d3cc796ae92 100644
+index e55a8ad993a026b24c619c9e4abcc9d5b0ff5d45..4444d42443bacf9298ec65f782c83e57757cc7b5 100644
 --- a/src/models/grovemoe.cpp
 +++ b/src/models/grovemoe.cpp
 @@ -85,6 +85,8 @@ llama_model_grovemoe::graph::graph(const llm_graph_params & params) :

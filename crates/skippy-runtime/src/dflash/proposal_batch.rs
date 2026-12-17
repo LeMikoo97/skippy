@@ -20,6 +20,25 @@ fn independent(requests: &mut [DFlashBatchRequest<'_>]) -> Result<Vec<Option<DFl
         .collect()
 }
 
+/// Counts one block draft for every lane. Lanes whose block went into the
+/// forward count as shared only when it carried more than one block and
+/// returned their proposals: a failed submission shared nothing, and serving
+/// reads these counters to report a shared draft.
+fn count_block_drafts<T>(
+    stats: &mut [&mut DFlashDraftStats],
+    submitted: &[usize],
+    proposed: &Result<T>,
+) {
+    for lane in stats.iter_mut() {
+        lane.proposals += 1;
+    }
+    if submitted.len() > 1 && proposed.is_ok() {
+        for &index in submitted {
+            stats[index].shared_proposals += 1;
+        }
+    }
+}
+
 impl StageSession {
     /// Runs compatible noise blocks in one draft forward. Unattached drafts,
     /// different draft models, unsupported heads and excess native capacity
@@ -83,7 +102,6 @@ impl StageSession {
             return independent(requests);
         }
         let proposed = draft.propose_blocks(&blocks);
-        let shared = blocks.len() > 1;
         if proposed.is_err() {
             for block in &blocks {
                 draft.clear(block.seq_id);
@@ -99,25 +117,21 @@ impl StageSession {
             });
             requests.len()
         ];
-        for request in requests.iter_mut() {
-            let link = request
-                .session
-                .dflash
-                .as_mut()
-                .expect("checked attached draft");
-            link.stats.proposals += 1;
-        }
-        if shared {
-            for &index in &order {
-                requests[index]
-                    .session
-                    .dflash
-                    .as_mut()
-                    .expect("checked attached draft")
-                    .stats
-                    .shared_proposals += 1;
-            }
-        }
+        count_block_drafts(
+            &mut requests
+                .iter_mut()
+                .map(|request| {
+                    &mut request
+                        .session
+                        .dflash
+                        .as_mut()
+                        .expect("checked attached draft")
+                        .stats
+                })
+                .collect::<Vec<_>>(),
+            &order,
+            &proposed,
+        );
         match proposed {
             Ok(tokens) => {
                 for (index, tokens) in order.into_iter().zip(tokens) {
@@ -166,6 +180,28 @@ mod tests {
             dflash: None,
             dflash_split: None,
         }
+    }
+
+    fn counted(submitted: &[usize], proposed: &Result<()>) -> Vec<(u64, u64)> {
+        let mut lanes = [DFlashDraftStats::default(); 3];
+        let mut stats: Vec<_> = lanes.iter_mut().collect();
+        count_block_drafts(&mut stats, submitted, proposed);
+        lanes
+            .iter()
+            .map(|lane| (lane.proposals, lane.shared_proposals))
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_shared_forward_counts_drafts_but_shares_nothing() {
+        let failed = Err(anyhow!("draft decode failed"));
+        assert_eq!(counted(&[0, 2], &failed), [(1, 0), (1, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn only_lanes_in_a_successful_multi_block_forward_count_as_shared() {
+        assert_eq!(counted(&[0, 2], &Ok(())), [(1, 1), (1, 0), (1, 1)]);
+        assert_eq!(counted(&[1], &Ok(())), [(1, 0), (1, 0), (1, 0)]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/rwkv6.cpp b/src/models/rwkv6.cpp
-index c6df75ae59808b010a460904fdef0a98d5176e86..4993798dbdda9f7718b22665c2e59579b4443ad8 100644
+index ea92a377df830755c3c50c414fa792089bbcae1e..d21f363673b5e8b60d2e2a1f65eb854aa63f08bc 100644
 --- a/src/models/rwkv6.cpp
 +++ b/src/models/rwkv6.cpp
 @@ -110,6 +110,8 @@ llama_model_rwkv6::graph::graph(const llm_graph_params & params) :
@@ -21,7 +21,7 @@ index c6df75ae59808b010a460904fdef0a98d5176e86..4993798dbdda9f7718b22665c2e59579
          const llama_layer * layer = &model.layers[il];
          inpL                      = ggml_reshape_3d(ctx0, inpL, n_embd, n_seq_tokens, n_seqs);
  
-@@ -169,6 +171,7 @@ llama_model_rwkv6::graph::graph(const llm_graph_params & params) :
+@@ -171,6 +173,7 @@ llama_model_rwkv6::graph::graph(const llm_graph_params & params) :
  
          // input for next layer
          inpL = cur;
@@ -30,7 +30,7 @@ index c6df75ae59808b010a460904fdef0a98d5176e86..4993798dbdda9f7718b22665c2e59579
      cur = inpL;
      cur = build_norm(cur, model.output_norm, model.output_norm_b, LLM_NORM, -1);
 diff --git a/src/models/rwkv6qwen2.cpp b/src/models/rwkv6qwen2.cpp
-index e81c0132f8cfb56ed50917cf1c9aa6c8e9c17e3e..2403ab3cae1eabdcc8311eee7e28181a799e8371 100644
+index 9139eda56ab1bc7a77ce1e6f8b99e5656c02b332..e230398505b34d6ed506e503b951d3b09c9e8329 100644
 --- a/src/models/rwkv6qwen2.cpp
 +++ b/src/models/rwkv6qwen2.cpp
 @@ -98,6 +98,8 @@ llama_model_rwkv6qwen2::graph::graph(const llm_graph_params & params) : llm_buil

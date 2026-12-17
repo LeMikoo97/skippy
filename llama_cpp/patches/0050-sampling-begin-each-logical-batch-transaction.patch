@@ -1,4 +1,4 @@
-From 7e6b8d2fb249d309fa031924dbe58379e53897aa Mon Sep 17 00:00:00 2001
+From d1d1be7b94cf8d62c7b73bb79f6c1badc36212a2 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] sampling: begin each logical batch transaction
@@ -11,10 +11,10 @@ Subject: [PATCH] sampling: begin each logical batch transaction
  create mode 100644 src/skippy/tests/backend_transaction_regression.h
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 6bcb9a71c..c301d67a8 100644
+index 87cf979cf606f6e0fe2eb85efa7bdf52ddf41c14..706b35ce07d944745076181e4ceee66ddb186b63 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2502,6 +2502,12 @@ int llama_context::decode(
+@@ -2505,6 +2505,12 @@ int llama_context::decode(
      };
      output_trace.end();
  
@@ -28,7 +28,7 @@ index 6bcb9a71c..c301d67a8 100644
      int64_t n_tokens_prev  = 0;
  
 diff --git a/src/skippy/tests/backend_sample_capacity.cpp b/src/skippy/tests/backend_sample_capacity.cpp
-index b234872a7..f0341b7b0 100644
+index b234872a70e8e97d211ecd317fbb3c317d77a1f9..f0341b7b02fd8db2ed61102dbb66f67b89002bc5 100644
 --- a/src/skippy/tests/backend_sample_capacity.cpp
 +++ b/src/skippy/tests/backend_sample_capacity.cpp
 @@ -211,6 +211,8 @@ void readout_detaches_only_its_lane(skippy_session * a, skippy_session * b) {
@@ -50,7 +50,7 @@ index b234872a7..f0341b7b0 100644
      auto * a = create(model);
 diff --git a/src/skippy/tests/backend_transaction_regression.h b/src/skippy/tests/backend_transaction_regression.h
 new file mode 100644
-index 000000000..7f4e8fce7
+index 0000000000000000000000000000000000000000..7f4e8fce706e026d78d8965726a487055c7d8180
 --- /dev/null
 +++ b/src/skippy/tests/backend_transaction_regression.h
 @@ -0,0 +1,61 @@
@@ -115,6 +115,3 @@ index 000000000..7f4e8fce7
 +                llama_sampler_sample(b_sampler.get(), b.get(), 0));
 +    }
 +}
--- 
-2.56.0
-

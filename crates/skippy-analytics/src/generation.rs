@@ -6,13 +6,14 @@
 //! makes this crate that observer. Only counts and timings cross that
 //! boundary; prompt text, generated text and token IDs never do.
 //!
-//! Events are rate limited per process. An event that goes out after others
-//! were dropped carries `weight`, the number of generations it stands for, so
-//! totals stay right when summed by weight.
+//! Events are rate limited per process. An event's `weight` can include skipped
+//! generations with the same reported model identity and serving mode. Counts
+//! can miss skips that are never followed by a sample for their group.
 //!
 //! The model is described by [`crate::models`]: a catalog name when the
 //! loader registered one, otherwise `redacted` plus architecture and size.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,10 +44,10 @@ impl GenerationStatsObserver for AnalyticsObserver {
         if !crate::is_reporting() {
             return;
         }
-        let Some(weight) = LIMITER.admit(Instant::now()) else {
+        let model = models::lookup(&stats.model_id);
+        let Some(weight) = LIMITER.admit(Instant::now(), &model, stats.split) else {
             return;
         };
-        let model = models::lookup(&stats.model_id);
         let mut properties = request_properties(stats, &model, weight);
         if let Some(hardware) = crate::serving_hardware() {
             properties = hardware.apply(properties, request_backend(&model, loaded_backend));
@@ -240,11 +241,14 @@ struct RateLimiter {
 struct LimiterState {
     window_start: Option<Instant>,
     sent: u32,
-    skipped: u64,
+    skipped: BTreeMap<(ModelIdentity, bool), u64>,
 }
 
 impl RateLimiter {
     const WINDOW: Duration = Duration::from_secs(60);
+    // Undelivered counts are best effort and must have bounded storage even
+    // if new models keep replacing earlier ones that never generate again.
+    const MAX_SKIPPED_GROUPS: usize = 128;
 
     const fn new(per_window: u32) -> Self {
         Self {
@@ -252,14 +256,14 @@ impl RateLimiter {
             state: Mutex::new(LimiterState {
                 window_start: None,
                 sent: 0,
-                skipped: 0,
+                skipped: BTreeMap::new(),
             }),
         }
     }
 
     /// `Some(weight)` when this request may be reported, where `weight` is
-    /// itself plus every request dropped since the last one that was.
-    fn admit(&self, now: Instant) -> Option<u64> {
+    /// itself plus remembered drops for the same reporting group.
+    fn admit(&self, now: Instant, model: &ModelIdentity, split: bool) -> Option<u64> {
         let mut state = self.state.lock().ok()?;
         let expired = state
             .window_start
@@ -268,14 +272,28 @@ impl RateLimiter {
             state.window_start = Some(now);
             state.sent = 0;
         }
+        let group = (model.clone(), split);
         if state.sent >= self.per_window {
-            state.skipped += 1;
+            let has_room = state.skipped.len() < Self::MAX_SKIPPED_GROUPS;
+            match state.skipped.entry(group) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    *entry.get_mut() = entry.get().saturating_add(1);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) if has_room => {
+                    entry.insert(1);
+                }
+                std::collections::btree_map::Entry::Vacant(_) => {}
+            }
             return None;
         }
         state.sent += 1;
-        let weight = state.skipped + 1;
-        state.skipped = 0;
-        Some(weight)
+        Some(
+            state
+                .skipped
+                .remove(&group)
+                .unwrap_or_default()
+                .saturating_add(1),
+        )
     }
 }
 

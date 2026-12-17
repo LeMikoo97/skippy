@@ -134,9 +134,9 @@ mod tests {
 
     #[test]
     fn marker_is_independent_of_the_install_identifier() {
-        // The bug this guards: creating the install id used to consume the
-        // first-run signal, so a first run under DO_NOT_TRACK meant the
-        // notice was never shown on any later run.
+        // The bug this guards: creating the install id must not consume the
+        // first-run signal, or a first run under DO_NOT_TRACK means the
+        // notice is never shown on any later run.
         let dir = TempDir::new().expect("tempdir");
         crate::load_or_create(dir.path()).expect("create id");
         assert!(

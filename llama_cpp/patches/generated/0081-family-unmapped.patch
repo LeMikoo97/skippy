@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/arctic.cpp b/src/models/arctic.cpp
-index a72f2043b61bc174f585545f089a2e37d300bcf1..9961d4cd89dc154ae3479d71c404a6ee63411cf0 100644
+index f69ac4f18b3034724b01cc24601d9dab37e733d0..28bb0158a26471f03f70a245a24629705e3a6caf 100644
 --- a/src/models/arctic.cpp
 +++ b/src/models/arctic.cpp
 @@ -72,6 +72,8 @@ llama_model_arctic::graph::graph(const llm_graph_params & params) : llm_graph_co
@@ -30,7 +30,7 @@ index a72f2043b61bc174f585545f089a2e37d300bcf1..9961d4cd89dc154ae3479d71c404a6ee
  
      cur = inpL;
 diff --git a/src/models/baichuan.cpp b/src/models/baichuan.cpp
-index 3bccc0bffdc9059783a4702aad4288585d3647de..b098fd326e9ccd67e8dc781a899c856243e23438 100644
+index 8cb5e46c76a00bf09d2b076ffb9bdb90c9fb7493..a726be73c4aedab951a665ceaa3b6d9f0d1332e4 100644
 --- a/src/models/baichuan.cpp
 +++ b/src/models/baichuan.cpp
 @@ -67,6 +67,8 @@ llama_model_baichuan::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -51,7 +51,7 @@ index 3bccc0bffdc9059783a4702aad4288585d3647de..b098fd326e9ccd67e8dc781a899c8562
  
      cur = inpL;
 diff --git a/src/models/bailingmoe.cpp b/src/models/bailingmoe.cpp
-index 890dcaa7b30c963d1ed6c5d1f62104b8d6072fa6..3205d2c6cac03dcf00c1a5b07be996f1bc4a7185 100644
+index dfa3add92da130540fe70dd707479f69c0ed5666..b5351b0f6caee6292d9e7219bed43d749159fcca 100644
 --- a/src/models/bailingmoe.cpp
 +++ b/src/models/bailingmoe.cpp
 @@ -73,6 +73,8 @@ llama_model_bailingmoe::graph::graph(const llm_graph_params & params) : llm_grap
@@ -72,7 +72,7 @@ index 890dcaa7b30c963d1ed6c5d1f62104b8d6072fa6..3205d2c6cac03dcf00c1a5b07be996f1
  
      cur = inpL;
 diff --git a/src/models/beam.cpp b/src/models/beam.cpp
-index 8654e0c95a4feef28fd02fcd137944011803da9f..0dc0177a70357e1b112bdab1902ba66cf8ecaafc 100644
+index f54166ae2765e0a5fd78601d892e1205e0f82860..30569a4ea3c23e84150640dc43a5e2146a49a28f 100644
 --- a/src/models/beam.cpp
 +++ b/src/models/beam.cpp
 @@ -136,6 +136,8 @@ llama_model_beam::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -93,7 +93,7 @@ index 8654e0c95a4feef28fd02fcd137944011803da9f..0dc0177a70357e1b112bdab1902ba66c
  
      cur = inpL;
 diff --git a/src/models/bert.cpp b/src/models/bert.cpp
-index b98faffc90fd38b2fb4df3b7f226a4dda3205cdb..741aeb0577b82ded54505fcb52a317386b8cb680 100644
+index b4978636eef76de47331d03e84853c2e3c0d08bc..88d670d416533e2df75b9316bff0509535fc6d12 100644
 --- a/src/models/bert.cpp
 +++ b/src/models/bert.cpp
 @@ -106,6 +106,8 @@ llama_model_bert::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -114,10 +114,10 @@ index b98faffc90fd38b2fb4df3b7f226a4dda3205cdb..741aeb0577b82ded54505fcb52a31738
  
      cur = inpL;
 diff --git a/src/models/bitnet.cpp b/src/models/bitnet.cpp
-index 269028f5ffb74000917014fb41a886653fc11ee3..d3879f2cbd401cb437a7e764effe9a411fb39db8 100644
+index 981c2ee474ea4db65d4bc3ac721bc2d9c4a21615..a313ff511973ac027ba91ee2407a5a8f5faf0f88 100644
 --- a/src/models/bitnet.cpp
 +++ b/src/models/bitnet.cpp
-@@ -67,6 +67,8 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
+@@ -60,6 +60,8 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -126,7 +126,7 @@ index 269028f5ffb74000917014fb41a886653fc11ee3..d3879f2cbd401cb437a7e764effe9a41
          ggml_tensor * inpSA = inpL;
  
          cur = build_norm(inpL,
-@@ -140,6 +142,7 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
+@@ -133,6 +135,7 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
  
          // input for next layer
          inpL = cur;
@@ -135,7 +135,7 @@ index 269028f5ffb74000917014fb41a886653fc11ee3..d3879f2cbd401cb437a7e764effe9a41
  
      cur = inpL;
 diff --git a/src/models/clef.cpp b/src/models/clef.cpp
-index c41c93cb138c83cb5b3e941885fa0bf9cc812ac0..9c4aa05b373ec1d1d5037d1f513eacd7b70d5869 100644
+index 0add0655b8d1aeb12e4273c33185c7d43860a6e1..9d2ac0f1733deddb7a9e6e4ea0d1c20e40dd2c8f 100644
 --- a/src/models/clef.cpp
 +++ b/src/models/clef.cpp
 @@ -278,6 +278,8 @@ llama_model_clef::graph::graph(const llm_graph_params & params) :
@@ -156,7 +156,7 @@ index c41c93cb138c83cb5b3e941885fa0bf9cc812ac0..9c4aa05b373ec1d1d5037d1f513eacd7
  
      cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 diff --git a/src/models/clover-moe.cpp b/src/models/clover-moe.cpp
-index 83799726145c89d38f1de233fb5938cfb840a3b6..c1da628709dc0834995c0add614694f4fd324d34 100644
+index 318f9c24569cf8845d83f5fbb3375852458b1d80..cfebf1c1f8d5dc8c1114d9d4bfd827c222e86ab3 100644
 --- a/src/models/clover-moe.cpp
 +++ b/src/models/clover-moe.cpp
 @@ -135,6 +135,8 @@ llama_model_clover_moe::graph::graph(const llm_graph_params & params) :
@@ -177,7 +177,7 @@ index 83799726145c89d38f1de233fb5938cfb840a3b6..c1da628709dc0834995c0add614694f4
      cur = inpL;
  
 diff --git a/src/models/codeshell.cpp b/src/models/codeshell.cpp
-index e316602f5a21e71bace02682f3e93925a26d525f..9d13a8561d76a2e86795cd571a2164ec59fde79e 100644
+index b37af8c1271c4d31de091e6ec7a42d700bf64690..c069b02889f8cbc20416c44ed714fa4c7a691e2b 100644
 --- a/src/models/codeshell.cpp
 +++ b/src/models/codeshell.cpp
 @@ -69,6 +69,8 @@ llama_model_codeshell::graph::graph(const llm_graph_params & params) : llm_graph
@@ -198,7 +198,7 @@ index e316602f5a21e71bace02682f3e93925a26d525f..9d13a8561d76a2e86795cd571a2164ec
  
      cur = build_norm(inpL,
 diff --git a/src/models/cogvlm.cpp b/src/models/cogvlm.cpp
-index 657b7d89d1c8b95d1bfff98367ff38e20d79ce04..c19c88579c2746d77c75a8db97219289dbc794d7 100644
+index 36c8d1093c4ffe5ce7f8bc4a6d3510b55df7c709..0474d35405daa7b2e31ce9516999083b56478800 100644
 --- a/src/models/cogvlm.cpp
 +++ b/src/models/cogvlm.cpp
 @@ -94,6 +94,8 @@ llama_model_cogvlm::graph::graph(const llm_graph_params & params) :
@@ -208,9 +208,9 @@ index 657b7d89d1c8b95d1bfff98367ff38e20d79ce04..c19c88579c2746d77c75a8db97219289
 +        begin_block(inpL, il);
 +
          // get either the text or image weight tensors
-         ggml_tensor *wqkv, *wo, *wo_s;
+         ggml_tensor *wqkv, *wo;
          ggml_tensor *ffn_gate, *ffn_down, *ffn_up;
-@@ -160,6 +162,7 @@ llama_model_cogvlm::graph::graph(const llm_graph_params & params) :
+@@ -158,6 +160,7 @@ llama_model_cogvlm::graph::graph(const llm_graph_params & params) :
  
          // input for next layer
          inpL = cur;
@@ -219,7 +219,7 @@ index 657b7d89d1c8b95d1bfff98367ff38e20d79ce04..c19c88579c2746d77c75a8db97219289
  
      cur = inpL;
 diff --git a/src/models/cohere2moe.cpp b/src/models/cohere2moe.cpp
-index c4d778e5050d7309cdbc0d02a5eb1b02b62df11a..43f96b34975fa2362441a5dc0bd5fde6d1e8f7cc 100644
+index 70a1418cbc9692256e4faaa21d5def7fae100b36..6c1c9fcef51ef9a818fa106c8fd145029ce8b330 100644
 --- a/src/models/cohere2moe.cpp
 +++ b/src/models/cohere2moe.cpp
 @@ -172,6 +172,8 @@ llama_model_cohere2moe::graph::graph(const llm_graph_params & params) : llm_grap
@@ -240,7 +240,7 @@ index c4d778e5050d7309cdbc0d02a5eb1b02b62df11a..43f96b34975fa2362441a5dc0bd5fde6
  
      cur = inpL;
 diff --git a/src/models/command-r.cpp b/src/models/command-r.cpp
-index bea97e6d81d8f35ece0dbda838a99726c559f869..8271b17a50e3be30fe8edd3ed8fd2ee20b3e738f 100644
+index 056cb04f87829eaab4c39f7cbbb7c0a7d57e53e8..d35a507b6bd50fc5ffdc1f5a01b50c56d6bcac2b 100644
 --- a/src/models/command-r.cpp
 +++ b/src/models/command-r.cpp
 @@ -64,6 +64,8 @@ llama_model_command_r::graph::graph(const llm_graph_params & params) :
@@ -261,7 +261,7 @@ index bea97e6d81d8f35ece0dbda838a99726c559f869..8271b17a50e3be30fe8edd3ed8fd2ee2
      cur = inpL;
  
 diff --git a/src/models/dbrx.cpp b/src/models/dbrx.cpp
-index 343040e0bd339db09dfad1477daf6314868f7eb8..ea1c54431851e527966bd7ee66f0649fbc33a177 100644
+index 10910c22951548548600cd89641a8aa67dc72448..97ca597f06b9acfab1c978dd0b8a25c5e31608a8 100644
 --- a/src/models/dbrx.cpp
 +++ b/src/models/dbrx.cpp
 @@ -63,6 +63,8 @@ llama_model_dbrx::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -282,7 +282,7 @@ index 343040e0bd339db09dfad1477daf6314868f7eb8..ea1c54431851e527966bd7ee66f0649f
  
      cur = inpL;
 diff --git a/src/models/deci.cpp b/src/models/deci.cpp
-index 114b12640796560fbb0d0d7e5bc9dfea693c7b9d..673ad70f6c6cdd7858b3a4e5bbf330746108f458 100644
+index f1e593c6984ff70d361b06a8dea616005539f8ef..00fc287d039afab9c46d1cdaeaf85285ef536827 100644
 --- a/src/models/deci.cpp
 +++ b/src/models/deci.cpp
 @@ -99,6 +99,8 @@ llama_model_deci::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -311,7 +311,7 @@ index 114b12640796560fbb0d0d7e5bc9dfea693c7b9d..673ad70f6c6cdd7858b3a4e5bbf33074
      cur = inpL;
  
 diff --git a/src/models/deepseek.cpp b/src/models/deepseek.cpp
-index c6a6d6a97521fa8cfee3c8073e7ccfd9ff594108..a88cb1dd2e3636258be19c27b6102b505888521e 100644
+index 8b7865f244b3409edc64a27d78200fa985deedae..305f684f661e074f06f92f329a56bc026bb45cd1 100644
 --- a/src/models/deepseek.cpp
 +++ b/src/models/deepseek.cpp
 @@ -94,6 +94,8 @@ llama_model_deepseek::graph::graph(const llm_graph_params & params) :
@@ -332,7 +332,7 @@ index c6a6d6a97521fa8cfee3c8073e7ccfd9ff594108..a88cb1dd2e3636258be19c27b6102b50
      cur = inpL;
  
 diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
-index e481cbd1de106d32a06a8c7075163beb29cb9bdd..9cf6bf4cd8cd966172a48fb4c117655670c17f3c 100644
+index 9cc21d429a9fdb80ccf6da11c53d91010264e0af..c6585e7d3a4a840564fc17b91d8053c582157771 100644
 --- a/src/models/deepseek41.cpp
 +++ b/src/models/deepseek41.cpp
 @@ -832,6 +832,8 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
@@ -353,7 +353,7 @@ index e481cbd1de106d32a06a8c7075163beb29cb9bdd..9cf6bf4cd8cd966172a48fb4c1176556
  
      // no hc_head: collapse with the last FFN's pre-mix
 diff --git a/src/models/diffusion-gemma.cpp b/src/models/diffusion-gemma.cpp
-index d34473c69df83f0b75647ebc1f645c7d01ff5c55..548107464c622e27dac4227cf64c43fb03c51c4e 100644
+index 02ba1e47c87f17296dccbe61a16770827e30376b..40dca0d59b37c3b81accaaa0606792ea0f2faf21 100644
 --- a/src/models/diffusion-gemma.cpp
 +++ b/src/models/diffusion-gemma.cpp
 @@ -493,6 +493,8 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
@@ -374,7 +374,7 @@ index d34473c69df83f0b75647ebc1f645c7d01ff5c55..548107464c622e27dac4227cf64c43fb
  
      cur = inpL;
 diff --git a/src/models/domyn-edge.cpp b/src/models/domyn-edge.cpp
-index 6452894d34bee29fb55141fbbacb30d4df5dec72..9def4649b32cbc41fa82425510e9a7b3e7b46554 100644
+index 27282045d198a69a0fdf85c45e2bc2ae323c6b34..bbe43c49e0b7d799bea00469867cc4e147e1c7d2 100644
 --- a/src/models/domyn-edge.cpp
 +++ b/src/models/domyn-edge.cpp
 @@ -83,6 +83,8 @@ llama_model_domyn_edge::graph::graph(const llm_graph_params & params)
@@ -395,7 +395,7 @@ index 6452894d34bee29fb55141fbbacb30d4df5dec72..9def4649b32cbc41fa82425510e9a7b3
  
      cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
 diff --git a/src/models/dots3note.cpp b/src/models/dots3note.cpp
-index 2a2d5500b992c751a567a386aff0bc4d1bf05d4b..90a48634daf14cce19491457afe1d1ea48d2babc 100644
+index 206557b12205b3c9034204e12b1894ee3a048adc..28bd48af112582da674646238ed9ab16dc5015ba 100644
 --- a/src/models/dots3note.cpp
 +++ b/src/models/dots3note.cpp
 @@ -182,6 +182,8 @@ llama_model_dots3note::graph::graph(const llm_graph_params & params) :
@@ -416,7 +416,7 @@ index 2a2d5500b992c751a567a386aff0bc4d1bf05d4b..90a48634daf14cce19491457afe1d1ea
  
      cur = inpL;
 diff --git a/src/models/dream.cpp b/src/models/dream.cpp
-index 76c0b03c86a5f64bfbeadba4515822f6a62cc138..3223350ef48c4a7310a9363399ee9d32e297ad88 100644
+index 9b0a0fbe431cce712c6b5e4c21d5623908688003..a6e3946b71e969df096005deddba144d825403af 100644
 --- a/src/models/dream.cpp
 +++ b/src/models/dream.cpp
 @@ -70,6 +70,8 @@ llama_model_dream::graph::graph(const llm_graph_params & params) :
@@ -437,7 +437,7 @@ index 76c0b03c86a5f64bfbeadba4515822f6a62cc138..3223350ef48c4a7310a9363399ee9d32
      cur = inpL;
  
 diff --git a/src/models/eurobert.cpp b/src/models/eurobert.cpp
-index 7a42f0dbf2e1442ed69611f365ece39ab472a75c..dc8ac42bdb5e78d24ba8121a18a0b4d58a8164c2 100644
+index 891d262f024b69f9ce257403eec9279baa26422f..fab5e5789e39b5ad6392cfe0ba5c3386de76b629 100644
 --- a/src/models/eurobert.cpp
 +++ b/src/models/eurobert.cpp
 @@ -52,6 +52,8 @@ llama_model_eurobert::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -458,7 +458,7 @@ index 7a42f0dbf2e1442ed69611f365ece39ab472a75c..dc8ac42bdb5e78d24ba8121a18a0b4d5
      cur = inpL;
  
 diff --git a/src/models/exaone-moe.cpp b/src/models/exaone-moe.cpp
-index 15bbd5a3f6e8eaca2ae4281ffb3a184ce2904dcc..10028c01a0b2283b34fd7a8d3b0e96cdc68fde8f 100644
+index c85ca8ce673e8e9dce8862327ed3efe165dad176..08350e822dcd0cf6ac6a4b4a990a091b3b2f0c1a 100644
 --- a/src/models/exaone-moe.cpp
 +++ b/src/models/exaone-moe.cpp
 @@ -136,6 +136,8 @@ llama_model_exaone_moe::graph::graph(const llm_graph_params & params) :
@@ -479,7 +479,7 @@ index 15bbd5a3f6e8eaca2ae4281ffb3a184ce2904dcc..10028c01a0b2283b34fd7a8d3b0e96cd
      cur = inpL;
  
 diff --git a/src/models/exaone.cpp b/src/models/exaone.cpp
-index 780f34f04571fea8bebf676fbe0eac6cfd730f1e..e2dc66638aeca115b2f369a36396fd07e300608a 100644
+index 9f30e342188af492250b446b20f967a9179801df..ee5c2f2e4e41fee6642fb8d4f1d462ab6e41469a 100644
 --- a/src/models/exaone.cpp
 +++ b/src/models/exaone.cpp
 @@ -63,6 +63,8 @@ llama_model_exaone::graph::graph(const llm_graph_params & params) :
@@ -500,7 +500,7 @@ index 780f34f04571fea8bebf676fbe0eac6cfd730f1e..e2dc66638aeca115b2f369a36396fd07
      cur = inpL;
  
 diff --git a/src/models/flint.cpp b/src/models/flint.cpp
-index 173278b6f34c4cba355ab47d0b8b8c3cec07eddd..9c5e59af5e1e733f4b606bc833dc4a0c3f584b94 100644
+index 8f78ea2b816a57aaa4910c39011ba0e409ca391c..0d2278ae33a401417348c851b375953eae39835a 100644
 --- a/src/models/flint.cpp
 +++ b/src/models/flint.cpp
 @@ -104,6 +104,8 @@ llama_model_flint::graph::graph(const llm_graph_params & params) :
@@ -521,7 +521,7 @@ index 173278b6f34c4cba355ab47d0b8b8c3cec07eddd..9c5e59af5e1e733f4b606bc833dc4a0c
      cur = inpL;
  
 diff --git a/src/models/gemma-embedding.cpp b/src/models/gemma-embedding.cpp
-index aa43910be0c0de9e2f5da078ac3f5c39cc4f7fb5..2de935723b7ae75d1e424bdb68cf8cf07c061703 100644
+index a07a73c9e98a52f7e16e4cbfcd6a717a8cf3a560..bf2af2d56cd0bc99b1ec2492102440535357fe9b 100644
 --- a/src/models/gemma-embedding.cpp
 +++ b/src/models/gemma-embedding.cpp
 @@ -89,6 +89,8 @@ llama_model_gemma_embedding::graph::graph(const llm_graph_params & params) :
@@ -542,7 +542,7 @@ index aa43910be0c0de9e2f5da078ac3f5c39cc4f7fb5..2de935723b7ae75d1e424bdb68cf8cf0
  
      cur = inpL;
 diff --git a/src/models/gemma-embedding2.cpp b/src/models/gemma-embedding2.cpp
-index 920827dc58d857cfd77b213820358850dab364aa..84110ebdb1b54232b11ea1ccdfded2e257709691 100644
+index 3dcc4d9c992fab4bfa47568e362036d474114993..b2fc17c805719d61f89450080e284432944ec908 100644
 --- a/src/models/gemma-embedding2.cpp
 +++ b/src/models/gemma-embedding2.cpp
 @@ -96,6 +96,8 @@ llama_model_gemma_embedding2::graph::graph(const llm_graph_params & params) :
@@ -563,10 +563,10 @@ index 920827dc58d857cfd77b213820358850dab364aa..84110ebdb1b54232b11ea1ccdfded2e2
  
      cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 diff --git a/src/models/glm5-next.cpp b/src/models/glm5-next.cpp
-index 6b1e1f62813e2e562b0a0a13b8d6861f4d2bdcde..84aa75671cac5b399c98b7652ce35b900a1c6a81 100644
+index c2b4081518fe8102223e04afff80ae82d6c5adeb..a5984e6376af15340fb0e4c929e67c693d204f21 100644
 --- a/src/models/glm5-next.cpp
 +++ b/src/models/glm5-next.cpp
-@@ -699,6 +699,8 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
+@@ -712,6 +712,8 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
      ggml_tensor * prev_sel = nullptr;
  
      for (int il = 0; il < n_layer; ++il) {
@@ -575,7 +575,7 @@ index 6b1e1f62813e2e562b0a0a13b8d6861f4d2bdcde..84aa75671cac5b399c98b7652ce35b90
          // Speculative drafters (DFlash, EAGLE3) read the stream-mean residual entering each layer.
          if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
              res->t_layer_inp[il] = build_hc_mean(inpL);
-@@ -772,6 +774,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
+@@ -785,6 +787,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
          inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
          inpL = build_cvec(inpL, il);
          cb(inpL, "l_out", il);
@@ -584,7 +584,7 @@ index 6b1e1f62813e2e562b0a0a13b8d6861f4d2bdcde..84aa75671cac5b399c98b7652ce35b90
  
      if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
 diff --git a/src/models/gpt2.cpp b/src/models/gpt2.cpp
-index 711a148a28bd1aa2c1dccf2e3b21803aac4a4185..1b8d70b304628707d8d71efbd83fda0e6e787792 100644
+index b34d3688e1c4e43a202d80157c1e7019b12cfed1..349c9bc2346e6dfb3253cb9e0e5631261941e78b 100644
 --- a/src/models/gpt2.cpp
 +++ b/src/models/gpt2.cpp
 @@ -81,6 +81,8 @@ llama_model_gpt2::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -605,10 +605,10 @@ index 711a148a28bd1aa2c1dccf2e3b21803aac4a4185..1b8d70b304628707d8d71efbd83fda0e
  
      cur = build_norm(inpL,
 diff --git a/src/models/grok.cpp b/src/models/grok.cpp
-index 42486e60beadb7cc4158a963e8caf86283434a26..c40d10de182367c20e7bc4616e8f021576a86d95 100644
+index e2598e65cf8815f86155d6fbd99af9d2c5dff9dd..b7847ff67b100dacfbcdba94d18387dffd7f28c9 100644
 --- a/src/models/grok.cpp
 +++ b/src/models/grok.cpp
-@@ -102,6 +102,8 @@ llama_model_grok::graph::graph(const llm_graph_params & params) : llm_graph_cont
+@@ -99,6 +99,8 @@ llama_model_grok::graph::graph(const llm_graph_params & params) : llm_graph_cont
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -617,7 +617,7 @@ index 42486e60beadb7cc4158a963e8caf86283434a26..c40d10de182367c20e7bc4616e8f0215
          ggml_tensor * inpSA = inpL;
  
          // norm
-@@ -186,6 +188,7 @@ llama_model_grok::graph::graph(const llm_graph_params & params) : llm_graph_cont
+@@ -183,6 +185,7 @@ llama_model_grok::graph::graph(const llm_graph_params & params) : llm_graph_cont
  
          // input for next layer
          inpL = cur;
@@ -626,7 +626,7 @@ index 42486e60beadb7cc4158a963e8caf86283434a26..c40d10de182367c20e7bc4616e8f0215
      cur = inpL;
  
 diff --git a/src/models/hunyuan-moe.cpp b/src/models/hunyuan-moe.cpp
-index 00659c88eb53c377a1d30e9bdba4e2670ce0cb65..dd2f5ab2f7bb996a77aee08b3659e6abcc650bc2 100644
+index 0bcf008104a34c47b98ff61b6e85aba93d2aa90b..7048fc7137aa548a6e67a28a4f62e997be226578 100644
 --- a/src/models/hunyuan-moe.cpp
 +++ b/src/models/hunyuan-moe.cpp
 @@ -82,6 +82,8 @@ llama_model_hunyuan_moe::graph::graph(const llm_graph_params & params) : llm_gra
@@ -646,8 +646,29 @@ index 00659c88eb53c377a1d30e9bdba4e2670ce0cb65..dd2f5ab2f7bb996a77aee08b3659e6ab
      }
      cur = inpL;
  
+diff --git a/src/models/hy-v4-flash.cpp b/src/models/hy-v4-flash.cpp
+index 063b7aea41dc477fc5e3120bfc683d80f19441a8..825166a7339fd80645bdcb770065cec9a34f570f 100644
+--- a/src/models/hy-v4-flash.cpp
++++ b/src/models/hy-v4-flash.cpp
+@@ -1011,6 +1011,8 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
+     cb(inpL, "hc_init", -1);
+ 
+     for (int il = 0; il < n_layer; ++il) {
++        begin_block(inpL, il);
++
+         const auto & layer = model.layers[il];
+ 
+         // Engram writes into the streams before the attention pre-mix reads them
+@@ -1050,6 +1052,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
+ 
+         inpL = build_hc_post(cur, residual, ffn_hc.post, il);
+         cb(inpL, "l_out", il);
++        end_block(inpL, il);
+     }
+ 
+     // prune the output rows after all streams, or after the nextn state when it needs every row
 diff --git a/src/models/hy-v4.cpp b/src/models/hy-v4.cpp
-index de7d87cd03ee978fd70c20f5eb1b2d086158282b..a9e294d655e8f0d0659f7ea78b65f57b40063324 100644
+index 88465f70fef6b6aed710427c275ccc662bfab839..6e3aebbe7da44e74a478d2874704199f746ab6d9 100644
 --- a/src/models/hy-v4.cpp
 +++ b/src/models/hy-v4.cpp
 @@ -501,6 +501,8 @@ llama_model_hy_v4::graph::graph(const llm_graph_params & params) :
@@ -668,25 +689,27 @@ index de7d87cd03ee978fd70c20f5eb1b2d086158282b..a9e294d655e8f0d0659f7ea78b65f57b
  
      // prune to the requested output rows once, after all HC streams are done
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index 618e3686162d2f251bd9659c51adb8d01be423a6..1dccace083fe44709e96d7c581ed1aaed57e2d0a 100644
+index 5560c182021a9ba1e7beb22112ef9acb7e5b5671..927efc15ef42ee274ae283a4e268f14ba7752e09 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -448,7 +448,10 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
+@@ -469,9 +469,12 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
  
      std::vector<ggml_tensor *> blocks;
      for (int il = 0; il < n_layer; ++il) {
 +        begin_block(cur, il);
 +
+         // DSpark target features: the partial block at the layer input
+         res->t_layer_inp[il] = cur;
          cur = build_layer(il, il, cur, blocks);
 +        end_block(cur, il);
      }
  
      build_output(cur, blocks);
 diff --git a/src/models/k2-horizon.cpp b/src/models/k2-horizon.cpp
-index 534efa523a0c316475b05ea8d81a5a2aea099c63..758f8f6045318f7d19d8832b9be73401084ebceb 100644
+index 5654d5759b39a13b6133469901f8c30939b8e7a3..dfa1583574ef2108bd2837c0c39c13f7f2d624f4 100644
 --- a/src/models/k2-horizon.cpp
 +++ b/src/models/k2-horizon.cpp
-@@ -229,6 +229,8 @@ llama_model_k2_horizon::graph::graph(const llm_graph_params & params) : llm_grap
+@@ -227,6 +227,8 @@ llama_model_k2_horizon::graph::graph(const llm_graph_params & params) : llm_grap
      const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
  
      for (int il = 0; il < n_layer; ++il) {
@@ -695,7 +718,7 @@ index 534efa523a0c316475b05ea8d81a5a2aea099c63..758f8f6045318f7d19d8832b9be73401
          const auto & layer = model.layers[il];
  
          res->t_layer_inp[il] = inpL;
-@@ -343,6 +345,7 @@ llama_model_k2_horizon::graph::graph(const llm_graph_params & params) : llm_grap
+@@ -341,6 +343,7 @@ llama_model_k2_horizon::graph::graph(const llm_graph_params & params) : llm_grap
  
          // input for next layer
          inpL = cur;
@@ -704,7 +727,7 @@ index 534efa523a0c316475b05ea8d81a5a2aea099c63..758f8f6045318f7d19d8832b9be73401
  
      cur = k2_horizon_group_rms_norm(ctx0, inpL, model.output_norm, hparams.n_norm_groups, hparams.f_norm_rms_eps);
 diff --git a/src/models/kimi-k31.cpp b/src/models/kimi-k31.cpp
-index 6c2fb474fa27d9ae3b45ef1aea45d8a14af63b4b..e2b312eb43c08853b4672abdd22f57aea8a8f8ff 100644
+index 5cda968252d133b3e1c12e7afaa836c1d717b748..7d5693c2743593cdc8d410ebaa8db00d1afecaa6 100644
 --- a/src/models/kimi-k31.cpp
 +++ b/src/models/kimi-k31.cpp
 @@ -308,6 +308,8 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
@@ -725,7 +748,7 @@ index 6c2fb474fa27d9ae3b45ef1aea45d8a14af63b4b..e2b312eb43c08853b4672abdd22f57ae
  
      cur = inpL;
 diff --git a/src/models/kokoro.cpp b/src/models/kokoro.cpp
-index c236134af87c1912a233bdf1d39070356abc43b2..d6f2c3a1064ea44651e56f4310f4a3c1fa79dd88 100644
+index 77f230a83b62fad2a43a81131fc46308364512ca..2a4bbfd84bfbd8225f3d0938d8f22c7ffabbe26b 100644
 --- a/src/models/kokoro.cpp
 +++ b/src/models/kokoro.cpp
 @@ -93,6 +93,8 @@ llama_model_kokoro::graph::graph(const llm_graph_params & params) : llm_graph_co
@@ -746,7 +769,7 @@ index c236134af87c1912a233bdf1d39070356abc43b2..d6f2c3a1064ea44651e56f4310f4a3c1
  
      cur = inpL;
 diff --git a/src/models/kolibri1.cpp b/src/models/kolibri1.cpp
-index 64182d186061bea2f2b791d3ebdddcc54f184f04..9873481a1750f47c28dc6cc38dc80d074b1aa07f 100644
+index ebaf039bc0400429206908558cb7863c1f772e03..c08090385155af87caa1afcbe0ace50d8144e284 100644
 --- a/src/models/kolibri1.cpp
 +++ b/src/models/kolibri1.cpp
 @@ -81,6 +81,8 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
@@ -767,7 +790,7 @@ index 64182d186061bea2f2b791d3ebdddcc54f184f04..9873481a1750f47c28dc6cc38dc80d07
  
      cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
 diff --git a/src/models/lfm3.cpp b/src/models/lfm3.cpp
-index a820d9b97e1e9ce68cc56cb5a2c9ebd09c64927a..f12a8dc7877bd72372740b32e9029522318d1388 100644
+index 273e1609494f8136cb222f6def66e668cd1b5207..7d765740962ebd2edae3a63e0cd429f8d3f4faea 100644
 --- a/src/models/lfm3.cpp
 +++ b/src/models/lfm3.cpp
 @@ -149,6 +149,8 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
@@ -788,7 +811,7 @@ index a820d9b97e1e9ce68cc56cb5a2c9ebd09c64927a..f12a8dc7877bd72372740b32e9029522
  
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 diff --git a/src/models/limite.cpp b/src/models/limite.cpp
-index 887bfef63091eb0679303152998c8ced2751f32e..693380b177d176300cfadd5171c48026f10bb700 100644
+index 38107cf525a7faa33a9cb7ebe0ed3c9336f8aede..be1703238f652496672ef3e66152a02ec5f70bf4 100644
 --- a/src/models/limite.cpp
 +++ b/src/models/limite.cpp
 @@ -118,6 +118,8 @@ llama_model_limite::graph::graph(const llm_graph_params & params) : llm_graph_co
@@ -809,7 +832,7 @@ index 887bfef63091eb0679303152998c8ced2751f32e..693380b177d176300cfadd5171c48026
  
      cur = build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS, -1);
 diff --git a/src/models/llada-moe.cpp b/src/models/llada-moe.cpp
-index 0086d52afd8a92a4b8dc3c5307fb4b96ca91d8cc..1b78b4ea330dc787781781744942df4ccc5f1f03 100644
+index cc4e9b972c7634ad2893a6039e0639a5a78177b1..25d3508b16a108a113bfc4f75f71e8faa56aaf2b 100644
 --- a/src/models/llada-moe.cpp
 +++ b/src/models/llada-moe.cpp
 @@ -70,6 +70,8 @@ llama_model_llada_moe::graph::graph(const llm_graph_params & params) : llm_graph
@@ -830,7 +853,7 @@ index 0086d52afd8a92a4b8dc3c5307fb4b96ca91d8cc..1b78b4ea330dc787781781744942df4c
      cur = inpL;
  
 diff --git a/src/models/llada.cpp b/src/models/llada.cpp
-index 8777cff642ccf837177912ff1c0e8a48ab3eab12..c323a5feab230a29341cd3cf747d2cd8ec124e7a 100644
+index ef540aaef3fbb75527b15ff24cb4417857df4844..8fdb4311f6374975cd02a091b08e8f80b4ac8ca3 100644
 --- a/src/models/llada.cpp
 +++ b/src/models/llada.cpp
 @@ -92,6 +92,8 @@ llama_model_llada::graph::graph(const llm_graph_params & params) : llm_graph_con
@@ -851,7 +874,7 @@ index 8777cff642ccf837177912ff1c0e8a48ab3eab12..c323a5feab230a29341cd3cf747d2cd8
      cur = inpL;
  
 diff --git a/src/models/maion-coder.cpp b/src/models/maion-coder.cpp
-index 5c1e376c5d8c8fc593a0cf6675800d13a5c344aa..c42646cfe2fe680277206fa4a78cf08e664ead4a 100644
+index 19860070182c459aec6176130a72e97748af1a9a..69dc68d6f36e57ad638f843d6efaa9768ab5ead9 100644
 --- a/src/models/maion-coder.cpp
 +++ b/src/models/maion-coder.cpp
 @@ -82,6 +82,8 @@ llama_model_maion_coder::graph::graph(const llm_graph_params & params) : llm_gra
@@ -872,7 +895,7 @@ index 5c1e376c5d8c8fc593a0cf6675800d13a5c344aa..c42646cfe2fe680277206fa4a78cf08e
  
      ggml_tensor * cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
 diff --git a/src/models/maple.cpp b/src/models/maple.cpp
-index eb0b3b4ac823d1296a72f0005c882a0e4da45528..51fe55a82be64152556c69ce4084bd2d8f92dd46 100644
+index 202bb9d5443cce7b9cd7218b17256bcb36255531..0e9d775d00df69c0a9d2c6c4132d947913737c31 100644
 --- a/src/models/maple.cpp
 +++ b/src/models/maple.cpp
 @@ -75,6 +75,8 @@ llama_model_maple::graph::graph(const llm_graph_params & params) :
@@ -893,7 +916,7 @@ index eb0b3b4ac823d1296a72f0005c882a0e4da45528..51fe55a82be64152556c69ce4084bd2d
  
      ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 diff --git a/src/models/minimax-01.cpp b/src/models/minimax-01.cpp
-index 2ca70e8efe2862deb5e76b2b6cdf037dae4f5272..6efe6299b14998e00f6cd326ef2cf4d769d076d2 100644
+index eed269ac59a73ae28a54b374069a17da3d4aaccb..1e94e892c17b1e0d176662280d136d46e358c134 100644
 --- a/src/models/minimax-01.cpp
 +++ b/src/models/minimax-01.cpp
 @@ -239,6 +239,8 @@ llama_model_minimax_01::graph::graph(const llm_graph_params & params) : llm_grap
@@ -914,7 +937,7 @@ index 2ca70e8efe2862deb5e76b2b6cdf037dae4f5272..6efe6299b14998e00f6cd326ef2cf4d7
  
      cur = inpL;
 diff --git a/src/models/mistral-large4.cpp b/src/models/mistral-large4.cpp
-index aab49df9d8a4e7d50c1448389121e28cf3fa17ad..2c9e367c6790661db692bc83013970e44624d407 100644
+index 952313804d55ef0422b72986ea57298d4ed053a7..4a2a79343766213945d0ed8831fafe03b1c5121e 100644
 --- a/src/models/mistral-large4.cpp
 +++ b/src/models/mistral-large4.cpp
 @@ -216,6 +216,8 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
@@ -935,7 +958,7 @@ index aab49df9d8a4e7d50c1448389121e28cf3fa17ad..2c9e367c6790661db692bc83013970e4
  
      if (extract_last) {
 diff --git a/src/models/modern-bert.cpp b/src/models/modern-bert.cpp
-index 17c9c5ab6b91fd898eea89e32dd25cecb8eafb15..4ed2caea19424d9acc8ff82f939b81fc1e280620 100644
+index 9b3aa03748341b1dce5904a13f8ba3691d652c1d..b89b26a914f21660871261990c0cbd206bf301c9 100644
 --- a/src/models/modern-bert.cpp
 +++ b/src/models/modern-bert.cpp
 @@ -160,6 +160,8 @@ llama_model_modern_bert::graph::graph(const llm_graph_params & params) : llm_gra
@@ -956,7 +979,7 @@ index 17c9c5ab6b91fd898eea89e32dd25cecb8eafb15..4ed2caea19424d9acc8ff82f939b81fc
  
      cur = inpL;
 diff --git a/src/models/moshi.cpp b/src/models/moshi.cpp
-index 5cb63cd7e855b8dc5c758435f9ff360f2d58a908..883931f0382c5af33cb3240b9b597c2a97b079c5 100644
+index 724dafa719fd5abff5c66c1e915d44937c9c2bfd..25ee264f557850793f643f41d7f745a9d33c1f76 100644
 --- a/src/models/moshi.cpp
 +++ b/src/models/moshi.cpp
 @@ -67,6 +67,8 @@ llama_model_moshi::graph::graph(const llm_graph_params & params) : llm_graph_con
@@ -977,7 +1000,7 @@ index 5cb63cd7e855b8dc5c758435f9ff360f2d58a908..883931f0382c5af33cb3240b9b597c2a
  
      cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
 diff --git a/src/models/muse-spark.cpp b/src/models/muse-spark.cpp
-index 10de4676e12fa439603206c023a41324840bfa3c..1e516abccf84dc808473372c482b639cc6e19a60 100644
+index 6f84424815d06c15a7424f42c17ec79c65d95bdd..51b2272ab5d7e87a488281996a3767fa8819041d 100644
 --- a/src/models/muse-spark.cpp
 +++ b/src/models/muse-spark.cpp
 @@ -95,6 +95,8 @@ llama_model_muse_spark::graph::graph(const llm_graph_params & params)
@@ -998,7 +1021,7 @@ index 10de4676e12fa439603206c023a41324840bfa3c..1e516abccf84dc808473372c482b639c
  
      cur = inpL;
 diff --git a/src/models/nanbeige.cpp b/src/models/nanbeige.cpp
-index 2f3e0ff1c3e70e6157a0a780af3c982580264378..1e184e8bfc203610bef38c5b5e865dff02d7594c 100644
+index 0c70e32ad76ea25ecd08d781d0b821028f941e8a..603e3e9352351ce70daed8e1872bf0d823b68d68 100644
 --- a/src/models/nanbeige.cpp
 +++ b/src/models/nanbeige.cpp
 @@ -103,6 +103,8 @@ llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
@@ -1019,7 +1042,7 @@ index 2f3e0ff1c3e70e6157a0a780af3c982580264378..1e184e8bfc203610bef38c5b5e865dff
  
      cur = inpL;
 diff --git a/src/models/neo-bert.cpp b/src/models/neo-bert.cpp
-index 58a012a689508f504ff5facee14cf1a73f10cfbd..47e57c2793d877260b8203eb8fbf69f7e1c05727 100644
+index 3b9a0f85d9709bb0b47ab7c8acdb67ee4098a34e..7321d4e5145d399ac455e4f105972821887dc00d 100644
 --- a/src/models/neo-bert.cpp
 +++ b/src/models/neo-bert.cpp
 @@ -58,6 +58,8 @@ llama_model_neo_bert::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -1040,7 +1063,7 @@ index 58a012a689508f504ff5facee14cf1a73f10cfbd..47e57c2793d877260b8203eb8fbf69f7
      cur = inpL;
  
 diff --git a/src/models/olmo.cpp b/src/models/olmo.cpp
-index 2afead631bace4538c105d77be09dd4d97a0663d..62c677f7f6a3e7a6f715ae9efdce5ad6d52416fb 100644
+index 844b6dfe48924ef377be95e68c52cfeac8f62a67..ae1113116c1aa83a68ef93d3945625bb584153c3 100644
 --- a/src/models/olmo.cpp
 +++ b/src/models/olmo.cpp
 @@ -59,6 +59,8 @@ llama_model_olmo::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -1061,7 +1084,7 @@ index 2afead631bace4538c105d77be09dd4d97a0663d..62c677f7f6a3e7a6f715ae9efdce5ad6
      cur = inpL;
  
 diff --git a/src/models/olmoe.cpp b/src/models/olmoe.cpp
-index 9ebdd9c94aebd30c24a9bcb1efbbca1231529bc3..93e4e2721911d642f006fba16aeaa915b591e0f3 100644
+index 3f3952ac1db10a95c36df5093c64e5513bd0c357..0e04f78b2964a3c6b79fe430a1cdbada7c0bf29e 100644
 --- a/src/models/olmoe.cpp
 +++ b/src/models/olmoe.cpp
 @@ -69,6 +69,8 @@ llama_model_olmoe::graph::graph(const llm_graph_params & params) : llm_graph_con
@@ -1082,7 +1105,7 @@ index 9ebdd9c94aebd30c24a9bcb1efbbca1231529bc3..93e4e2721911d642f006fba16aeaa915
      cur = inpL;
  
 diff --git a/src/models/openelm.cpp b/src/models/openelm.cpp
-index 3328bd54c6831d4af1caa2584d3fe51d19291aa5..a0612781d314322aefa1ea361353bef1b80e3e86 100644
+index 6db688a0ef1aa2eb18ac3bc474b23f07ab8dd848..2b3b357f906611a1dae7ad8105485931834514d9 100644
 --- a/src/models/openelm.cpp
 +++ b/src/models/openelm.cpp
 @@ -64,6 +64,8 @@ llama_model_openelm::graph::graph(const llm_graph_params & params) : llm_graph_c
@@ -1103,7 +1126,7 @@ index 3328bd54c6831d4af1caa2584d3fe51d19291aa5..a0612781d314322aefa1ea361353bef1
      cur = inpL;
  
 diff --git a/src/models/orion.cpp b/src/models/orion.cpp
-index 4fe921189571d9522a6ad4d2e2ad03e84247f63f..f71cf96c0f6306594a6fbe308a44e9db1b9d28c9 100644
+index e1dbe6bdae847e2528d0a449fa8d95527a22e092..3773604325302d00683ea425389b11c641d7d7fa 100644
 --- a/src/models/orion.cpp
 +++ b/src/models/orion.cpp
 @@ -59,6 +59,8 @@ llama_model_orion::graph::graph(const llm_graph_params & params) : llm_graph_con
@@ -1124,7 +1147,7 @@ index 4fe921189571d9522a6ad4d2e2ad03e84247f63f..f71cf96c0f6306594a6fbe308a44e9db
      cur = inpL;
  
 diff --git a/src/models/paddleocr.cpp b/src/models/paddleocr.cpp
-index 4dbd9e21554208e649a28c7cd316c95857353104..cafb617cbf4c09d99b6a7829806d1f8ec08c24e9 100644
+index 684c2d480871d3663180ec6cb236e52a63e00686..0bdbe6b8ae52816a856766f5ce33153b6e11841f 100644
 --- a/src/models/paddleocr.cpp
 +++ b/src/models/paddleocr.cpp
 @@ -27,6 +27,8 @@ llama_model_paddleocr::graph::graph(const llm_graph_params & params) :
@@ -1145,7 +1168,7 @@ index 4dbd9e21554208e649a28c7cd316c95857353104..cafb617cbf4c09d99b6a7829806d1f8e
      cur = inpL;
  
 diff --git a/src/models/pangu-embed.cpp b/src/models/pangu-embed.cpp
-index 336c71a41a8b6bf523d82b5a88d59e003e177867..d722065783977c2b13e6755a065dbe161afa31ec 100644
+index 92cc43fbffe2489fc963fb7ebd8c9155ad444273..f3e698d04f9b7097c36531379de6fbb9e0ea6c59 100644
 --- a/src/models/pangu-embed.cpp
 +++ b/src/models/pangu-embed.cpp
 @@ -82,6 +82,8 @@ llama_model_pangu_embed::graph::graph(const llm_graph_params & params) : llm_gra
@@ -1166,7 +1189,7 @@ index 336c71a41a8b6bf523d82b5a88d59e003e177867..d722065783977c2b13e6755a065dbe16
  
      cur = inpL;
 diff --git a/src/models/plamo.cpp b/src/models/plamo.cpp
-index 10348f291e005490f40bf717ce32e9049d6ea7e4..374542bf9483a05491cd81a34898db8acbda2973 100644
+index cc695ea1078e238a31de5e0efc2451828e771ff6..dca51bd356bba0eaf0a079021a219a7a5639e87c 100644
 --- a/src/models/plamo.cpp
 +++ b/src/models/plamo.cpp
 @@ -55,6 +55,8 @@ llama_model_plamo::graph::graph(const llm_graph_params & params) : llm_graph_con
@@ -1187,7 +1210,7 @@ index 10348f291e005490f40bf717ce32e9049d6ea7e4..374542bf9483a05491cd81a34898db8a
      cur = inpL;
  
 diff --git a/src/models/plamo2.cpp b/src/models/plamo2.cpp
-index f019bd0b6955e18d350c09b9a667e41859bf7241..1385dc7ced57ea627f5d7e621e405cb15cfe2a9d 100644
+index c04d0fab3add18144706868780a52c9cd8a8e2e4..bd0f2ef89d94b63bf7fb0f2cebb7dce141983cf7 100644
 --- a/src/models/plamo2.cpp
 +++ b/src/models/plamo2.cpp
 @@ -123,6 +123,8 @@ llama_model_plamo2::graph::graph(const llm_graph_params & params) :
@@ -1208,7 +1231,7 @@ index f019bd0b6955e18d350c09b9a667e41859bf7241..1385dc7ced57ea627f5d7e621e405cb1
  
      cur = inpL;
 diff --git a/src/models/plamo3.cpp b/src/models/plamo3.cpp
-index d6de1a3564467966d3eab3d812786498dc90a507..af53882958c5da2f5cc0b860873adbeb863c5d0a 100644
+index 5efb13dea71b106d38ace6a99d99a61c083857b6..00146c192b44deb712a89dc4666866d5b4434bf0 100644
 --- a/src/models/plamo3.cpp
 +++ b/src/models/plamo3.cpp
 @@ -87,6 +87,8 @@ llama_model_plamo3::graph<iswa>::graph(const llm_graph_params & params) :
@@ -1229,7 +1252,7 @@ index d6de1a3564467966d3eab3d812786498dc90a507..af53882958c5da2f5cc0b860873adbeb
  
      cur = inpL;
 diff --git a/src/models/plm.cpp b/src/models/plm.cpp
-index b0069e49b954adeab32fc0b26f16dd8167be4938..f037bfe1cdb0a76b7b02f295e7f4bfd0b6fb1fdf 100644
+index 40a487d85e9161cf8fb2ca356ac8e4763200af0d..a50eb147e035997be2b7c317bb670833149fc0d0 100644
 --- a/src/models/plm.cpp
 +++ b/src/models/plm.cpp
 @@ -67,6 +67,8 @@ llama_model_plm::graph::graph(const llm_graph_params & params) : llm_graph_conte
@@ -1250,7 +1273,7 @@ index b0069e49b954adeab32fc0b26f16dd8167be4938..f037bfe1cdb0a76b7b02f295e7f4bfd0
      cur = inpL;
  
 diff --git a/src/models/pockettts.cpp b/src/models/pockettts.cpp
-index a7dcb5366a129e6e914a600ceb44abd0d17a9fa3..987c7baf128699dadff30d5000fa3d89a6f7055f 100644
+index 9b7a1669fef29b2198651546f53d7936353e462f..6e020075eed544aefff8b64cc4b1044355f3da7e 100644
 --- a/src/models/pockettts.cpp
 +++ b/src/models/pockettts.cpp
 @@ -63,6 +63,8 @@ llama_model_pockettts::graph::graph(const llm_graph_params & params) : llm_graph
@@ -1271,7 +1294,7 @@ index a7dcb5366a129e6e914a600ceb44abd0d17a9fa3..987c7baf128699dadff30d5000fa3d89
  
      cur = build_norm(inpL,
 diff --git a/src/models/qwen.cpp b/src/models/qwen.cpp
-index 4e0b1986da88a67b1820ce968e42dccbe8c8c6bd..292adb2aa1c0e1a7be5a3eb847873fbd01a98533 100644
+index 0e6325bb9aea380567731b1040f55263998330c3..6a92d1e28b0dceaeceda606d61fe62128b5f71e4 100644
 --- a/src/models/qwen.cpp
 +++ b/src/models/qwen.cpp
 @@ -58,6 +58,8 @@ llama_model_qwen::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -1291,8 +1314,29 @@ index 4e0b1986da88a67b1820ce968e42dccbe8c8c6bd..292adb2aa1c0e1a7be5a3eb847873fbd
      }
      cur = inpL;
  
+diff --git a/src/models/raon1-mini.cpp b/src/models/raon1-mini.cpp
+index 70fbfa35126b0efeaf83cc8cdf62f713d2571915..8bd92cf482bdba3ffb2d41bec76017e287e99cc9 100644
+--- a/src/models/raon1-mini.cpp
++++ b/src/models/raon1-mini.cpp
+@@ -425,6 +425,8 @@ llama_model_raon1_mini::graph::graph(const llm_graph_params & params) : llm_buil
+     GGML_ASSERT(ubatch.n_tokens == ubatch.n_seq_tokens*ubatch.n_seqs);
+ 
+     for (int il = 0; il < n_layer; ++il) {
++        begin_block(inp, il);
++
+         const auto & layer = model.layers[il];
+         ggml_tensor * post;
+         ggml_tensor * comb;
+@@ -465,6 +467,7 @@ llama_model_raon1_mini::graph::graph(const llm_graph_params & params) : llm_buil
+         inp = build_hc_post(inp, cur, post, comb, il);
+         inp = build_cvec(inp, il);
+         cb(inp, "l_out", il);
++        end_block(inp, il);
+     }
+     ggml_tensor * cur = nullptr;
+     for (int64_t i = 0; i < hc; ++i) {
 diff --git a/src/models/refact.cpp b/src/models/refact.cpp
-index 51bb0bad6227bbfc37619bb06e2b43cee915e25b..ec4b6063ea2a131411b0628cf1c04a28f3fa2104 100644
+index de379f7d70f97f6ad40b7b4a3ed91f4d456c81d2..ed4c48650a03f68f71c1dd45c1d0b06c685a5b5d 100644
 --- a/src/models/refact.cpp
 +++ b/src/models/refact.cpp
 @@ -91,6 +91,8 @@ llama_model_refact::graph::graph(const llm_graph_params & params) : llm_graph_co
@@ -1313,7 +1357,7 @@ index 51bb0bad6227bbfc37619bb06e2b43cee915e25b..ec4b6063ea2a131411b0628cf1c04a28
      cur = inpL;
  
 diff --git a/src/models/ricursive.cpp b/src/models/ricursive.cpp
-index 306cdd4dc6c42065868c7a19b3bb0a0ab39450e0..68740b0b7a08f44624497382006f0d575a67f9c6 100644
+index 07ef4420e37c6256942137681129f9891e57dad6..276898857e46524858b9df67f3e07d85835ec959 100644
 --- a/src/models/ricursive.cpp
 +++ b/src/models/ricursive.cpp
 @@ -130,6 +130,8 @@ llama_model_ricursive::graph::graph(const llm_graph_params & params) : llm_graph
@@ -1334,7 +1378,7 @@ index 306cdd4dc6c42065868c7a19b3bb0a0ab39450e0..68740b0b7a08f44624497382006f0d57
  
      cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
 diff --git a/src/models/rnd1.cpp b/src/models/rnd1.cpp
-index 8ea8d23649a0824348551d235de59a1c0a5e4947..dd52092f860585e9fcc6cab90bed3593c1fba04e 100644
+index cf16a5071e3f988ac8b7d16624ab3538d14440cd..f4a79fa9383c7a5edba402ce1554d98faa641fd9 100644
 --- a/src/models/rnd1.cpp
 +++ b/src/models/rnd1.cpp
 @@ -82,6 +82,8 @@ llama_model_rnd1::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -1355,7 +1399,7 @@ index 8ea8d23649a0824348551d235de59a1c0a5e4947..dd52092f860585e9fcc6cab90bed3593
      cur = inpL;
  
 diff --git a/src/models/seed-oss.cpp b/src/models/seed-oss.cpp
-index c7940dc806b4ce0fa74303dac62553cba88bc622..03744e09f8e0d853b29ff177485980a78a024525 100644
+index 85cdbbf069356902147980ba5de8b6ef4e4569a2..10a8a90fab149da67810b7cd5362e510c1e03497 100644
 --- a/src/models/seed-oss.cpp
 +++ b/src/models/seed-oss.cpp
 @@ -67,6 +67,8 @@ llama_model_seed_oss::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -1376,7 +1420,7 @@ index c7940dc806b4ce0fa74303dac62553cba88bc622..03744e09f8e0d853b29ff177485980a7
      cur = inpL;
  
 diff --git a/src/models/sensenova-u1.cpp b/src/models/sensenova-u1.cpp
-index 7c8025703f18f8fdfa971244803e06f9fac9d7de..8904aed0ba35b2d71b9f9c9e017e7fff3aa74956 100644
+index cdd974d72b00a13f0ab79414d16d57fe8472a469..169c82584bb8c419081ff079361a242ebfc7d58f 100644
 --- a/src/models/sensenova-u1.cpp
 +++ b/src/models/sensenova-u1.cpp
 @@ -125,6 +125,8 @@ llama_model_sensenova_u1::graph::graph(const llm_graph_params & params) : llm_gr
@@ -1397,7 +1441,7 @@ index 7c8025703f18f8fdfa971244803e06f9fac9d7de..8904aed0ba35b2d71b9f9c9e017e7fff
      cur = inpL;
  
 diff --git a/src/models/smallthinker.cpp b/src/models/smallthinker.cpp
-index 2c183e33c629220ed867c208e07bc6173134b959..d638affcb65c34a1e95a72b26946352b052828ad 100644
+index 76f61f02147ec580ad8b8bc34c70036e57ab4617..4a2084d53b3098ce6423258b5a457e1a6fcfca9e 100644
 --- a/src/models/smallthinker.cpp
 +++ b/src/models/smallthinker.cpp
 @@ -101,6 +101,8 @@ llama_model_smallthinker::graph<iswa>::graph(const llm_graph_params & params) :
@@ -1418,7 +1462,7 @@ index 2c183e33c629220ed867c208e07bc6173134b959..d638affcb65c34a1e95a72b26946352b
      cur = inpL;
  
 diff --git a/src/models/starcoder.cpp b/src/models/starcoder.cpp
-index 7d73aa01bcbe225744eb0debaed2ea31f335a303..503f785d02fd6e8249ac15298e93dc19bd0587b3 100644
+index 700ab0ce13d8f165373ca96054468f00a54985bc..43d14b30151446e78561a028be04dc42c4c9f679 100644
 --- a/src/models/starcoder.cpp
 +++ b/src/models/starcoder.cpp
 @@ -81,6 +81,8 @@ llama_model_starcoder::graph::graph(const llm_graph_params & params) : llm_graph
@@ -1439,7 +1483,7 @@ index 7d73aa01bcbe225744eb0debaed2ea31f335a303..503f785d02fd6e8249ac15298e93dc19
      cur = build_norm(inpL,
              model.output_norm,
 diff --git a/src/models/t5.cpp b/src/models/t5.cpp
-index 8a0aac1c8004eb81e4504ec4b965aa6e12b742f9..9b789a57a8071ba217405978525f7b2342c2c7ca 100644
+index 86b14a1d9b60b93bd1a288ab1498c8eb1017fc1f..c07d8b4b92ff536a2312385226b40cb4ccf4dc2f 100644
 --- a/src/models/t5.cpp
 +++ b/src/models/t5.cpp
 @@ -131,6 +131,8 @@ llama_model_t5::graph<false>::graph(const llm_graph_params & params) : llm_graph
@@ -1477,7 +1521,7 @@ index 8a0aac1c8004eb81e4504ec4b965aa6e12b742f9..9b789a57a8071ba217405978525f7b23
      cur = inpL;
      cb(cur, "result_embd", -1);
 diff --git a/src/models/talkie.cpp b/src/models/talkie.cpp
-index 5bf18f0665e3987514746467b1158c1a9d1f2498..a643066c7f97ce9cf4b40d5506b820e1c80edce2 100644
+index afb6e67725a805cc2a0bd9f14a7ede1fcb03bd0b..ce11a44b501cffa85b6d7a5131b82a2984111dae 100644
 --- a/src/models/talkie.cpp
 +++ b/src/models/talkie.cpp
 @@ -62,6 +62,8 @@ llama_model_talkie::graph::graph(const llm_graph_params & params) : llm_graph_co
@@ -1498,7 +1542,7 @@ index 5bf18f0665e3987514746467b1158c1a9d1f2498..a643066c7f97ce9cf4b40d5506b820e1
  
      cur = inpL;
 diff --git a/src/models/tiny-voca.cpp b/src/models/tiny-voca.cpp
-index c7541f5e92785466926ef33ca065cec40bd8460b..f61d9cc29765bf2ff53ba0e5fab6652137c80cf4 100644
+index b4969f3c641f6a264228020c078d2f3107dbdc5e..8d2214c1ab11b7fb8ceaa21f1d5332c3b5187b44 100644
 --- a/src/models/tiny-voca.cpp
 +++ b/src/models/tiny-voca.cpp
 @@ -104,6 +104,8 @@ llama_model_tiny_voca::graph::graph(const llm_graph_params & params) : llm_graph
@@ -1519,10 +1563,10 @@ index c7541f5e92785466926ef33ca065cec40bd8460b..f61d9cc29765bf2ff53ba0e5fab66521
  
      cur = build_norm(inpL, model.output_norm, model.output_norm_b, LLM_NORM, -1);
 diff --git a/src/models/xing4-0.cpp b/src/models/xing4-0.cpp
-index f405fcc9c9c5dd3d6803121d8730742c05d88194..2ead2e64771cb675462e406663c74fdb6d6eabed 100644
+index e19c3527249e6f17cbf15b990265b782d34685e6..0f5c159d0ee0eb9e2b03a20136ccf4315080d14a 100644
 --- a/src/models/xing4-0.cpp
 +++ b/src/models/xing4-0.cpp
-@@ -626,6 +626,8 @@ llama_model_xing4_0::graph::graph(const llama_model & model, const llm_graph_par
+@@ -622,6 +622,8 @@ llama_model_xing4_0::graph::graph(const llama_model & model, const llm_graph_par
      cb(inpL, "hc_init", -1);
  
      for (int il = 0; il < n_layer; ++il) {
@@ -1531,7 +1575,7 @@ index f405fcc9c9c5dd3d6803121d8730742c05d88194..2ead2e64771cb675462e406663c74fdb
          const auto & layer = model.layers[il];
  
          ggml_tensor * residual = inpL;
-@@ -794,6 +796,7 @@ llama_model_xing4_0::graph::graph(const llama_model & model, const llm_graph_par
+@@ -790,6 +792,7 @@ llama_model_xing4_0::graph::graph(const llama_model & model, const llm_graph_par
          inpL = build_hc_post(cur, residual, post, comb, il);
          inpL = build_cvec(inpL, il);
          cb(inpL, "l_out", il);
@@ -1540,7 +1584,7 @@ index f405fcc9c9c5dd3d6803121d8730742c05d88194..2ead2e64771cb675462e406663c74fdb
      cur = inpL;
  
 diff --git a/src/models/xverse.cpp b/src/models/xverse.cpp
-index e0710bd9cecd32525d667d528579e9426efe0028..08d0bc8c7aa9904285f821227253b7f6466c1403 100644
+index 7d83a55da27ab1eb7985f674d46c085c111058e1..b4e7971ef98f0bec80d2858893126b67ce119a35 100644
 --- a/src/models/xverse.cpp
 +++ b/src/models/xverse.cpp
 @@ -57,6 +57,8 @@ llama_model_xverse::graph::graph(const llm_graph_params & params) : llm_graph_co
@@ -1561,7 +1605,7 @@ index e0710bd9cecd32525d667d528579e9426efe0028..08d0bc8c7aa9904285f821227253b7f6
      cur = inpL;
  
 diff --git a/src/models/zaya1.cpp b/src/models/zaya1.cpp
-index 013658c7344868ff8b6a1057d9757a4a88dd0617..d0f6533a0864e144be452b92859cf7f9595c3329 100644
+index dd9082d0edf81b1b82e768a4fac1fd6d6d2309f9..ab4bef9c8b4fffc194369b01e2d3f287d204ffc6 100644
 --- a/src/models/zaya1.cpp
 +++ b/src/models/zaya1.cpp
 @@ -296,6 +296,8 @@ llama_model_zaya1::graph::graph(const llama_model & model, const llm_graph_param
@@ -1582,7 +1626,7 @@ index 013658c7344868ff8b6a1057d9757a4a88dd0617..d0f6533a0864e144be452b92859cf7f9
  
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 diff --git a/src/models/zonos3.cpp b/src/models/zonos3.cpp
-index 6877e172583068ee6c7a8ff7788300514ef3cd25..23437d1e534c450e5e6ac9754f62fe627c5027c4 100644
+index 4cc0f19ccb704156e199c34d33c2e34d047cf2ed..a5b72704d298a8fd9aff42d0ad86d5d4ccd11c5f 100644
 --- a/src/models/zonos3.cpp
 +++ b/src/models/zonos3.cpp
 @@ -118,6 +118,8 @@ llama_model_zonos3::graph::graph(const llm_graph_params & params) :

@@ -1,4 +1,4 @@
-From 009f5c7b3f032eda5ae6d778298dca13de288506 Mon Sep 17 00:00:00 2001
+From 7c5c8a419219716fc1c0e1244380474d462c0f8f Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 19:12:33 +1100
 Subject: [PATCH] skippy: trace K/V row-list runs
@@ -26,7 +26,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 src/skippy/kv_rows_trace.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index e17e72c31..c6675d944 100644
+index e17e72c3154184acc50b205442799487d1c2f6aa..c6675d944001872c468294ca87bddb4f3b1d7a5b 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -65,6 +65,7 @@ add_library(llama
@@ -38,7 +38,7 @@ index e17e72c31..c6675d944 100644
              skippy/graph_dependencies.cpp
              skippy/graph_identity.cpp
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index f66544a4a..e5580ce9a 100644
+index da0994238f7aae8591bd9ad1e6098dbeb8a585d1..389b920d860cbfa3717a974ef0730650be001c92 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,4 +1,5 @@
@@ -47,7 +47,7 @@ index f66544a4a..e5580ce9a 100644
  #include "skippy/trace_scope.h"
  
  #include "llama-impl.h"
-@@ -3223,6 +3224,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -3219,6 +3220,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
          int32_t * data = (int32_t *) attn_mask.rows->data;
  
          cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
@@ -57,7 +57,7 @@ index f66544a4a..e5580ce9a 100644
      // the mask is left unallocated when the graph only stores K/V without attending
 diff --git a/src/skippy/kv_rows_trace.cpp b/src/skippy/kv_rows_trace.cpp
 new file mode 100644
-index 000000000..e5f06b614
+index 0000000000000000000000000000000000000000..e5f06b61424c05d1d396932737f36ff1f2dc8df8
 --- /dev/null
 +++ b/src/skippy/kv_rows_trace.cpp
 @@ -0,0 +1,41 @@
@@ -104,7 +104,7 @@ index 000000000..e5f06b614
 +}
 diff --git a/src/skippy/kv_rows_trace.h b/src/skippy/kv_rows_trace.h
 new file mode 100644
-index 000000000..537a4f4cd
+index 0000000000000000000000000000000000000000..537a4f4cd2a742b0268801eb0572c42cbfd73095
 --- /dev/null
 +++ b/src/skippy/kv_rows_trace.h
 @@ -0,0 +1,7 @@
@@ -116,7 +116,7 @@ index 000000000..537a4f4cd
 +// `n_slices` lists of `n_per_slice` cell indices each, -1 where padded.
 +void skippy_trace_kv_rows(const int32_t * data, int64_t n_per_slice, int64_t n_slices);
 diff --git a/src/skippy/trace_scope.h b/src/skippy/trace_scope.h
-index b64d9da37..6e6641571 100644
+index b64d9da37e7f08800fee12329d90e6835b7e7d43..6e6641571bd6d7baa47e824b058b31ac75c1ad3c 100644
 --- a/src/skippy/trace_scope.h
 +++ b/src/skippy/trace_scope.h
 @@ -44,6 +44,9 @@ class scope {
@@ -130,7 +130,7 @@ index b64d9da37..6e6641571 100644
  // on another thread's behalf joins that thread's trace.
  class adopt {
 diff --git a/src/skippy/tracing.cpp b/src/skippy/tracing.cpp
-index 9aa48e08c..29e9047b1 100644
+index 9aa48e08c0710174796a9bf7c1303810361a833d..29e9047b1efd97cd7087aa8953c5a50aff7661bf 100644
 --- a/src/skippy/tracing.cpp
 +++ b/src/skippy/tracing.cpp
 @@ -199,6 +199,10 @@ uint64_t current_parent() noexcept {
@@ -144,6 +144,3 @@ index 9aa48e08c..29e9047b1 100644
  adopt::adopt(uint64_t parent) noexcept : previous_(t_current) {
      if (parent != 0) {
          t_current = parent;
--- 
-2.56.1
-

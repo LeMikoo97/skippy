@@ -1,4 +1,4 @@
-From 2b67c6bc93fdd5b8f3927281f92f6f09ddb1d05d Mon Sep 17 00:00:00 2001
+From 8893f7b6f1b4066c3103aa05c78a7357cec53561 Mon Sep 17 00:00:00 2001
 From: AjHomelab <31621065+Ajay9o9@users.noreply.github.com>
 Date: Mon, 9 Nov 2026 07:03:22 +1100
 Subject: [PATCH] dflash : add DSpine draft model support
@@ -20,23 +20,23 @@ Review hardening on top of the import:
 - the docs section records the local-download conversion flow and the
   --spec-draft-n-ubatch >= block size requirement.
 ---
- conversion/qwen.py             |  80 +++++++++++++
- docs/speculative.md            |  39 +++++++
+ conversion/qwen.py             |  80 ++++++++++++
+ docs/speculative.md            |  39 ++++++
  gguf-py/gguf/constants.py      |  18 +++
  gguf-py/gguf/tensor_mapping.py |  24 ++++
  src/llama-arch.cpp             |  12 ++
  src/llama-arch.h               |   6 +
- src/llama-model.h              |  10 ++
+ src/llama-model.h              |   9 ++
  src/llama-quant.cpp            |   5 +
- src/models/dflash.cpp          | 206 +++++++++++++++++++++++++++++++++
+ src/models/dflash.cpp          | 214 ++++++++++++++++++++++++++++++++-
  src/models/models.h            |  10 ++
- 10 files changed, 410 insertions(+)
+ 10 files changed, 416 insertions(+), 1 deletion(-)
 
 diff --git a/conversion/qwen.py b/conversion/qwen.py
-index 0bdbdf143..6480fb4e0 100644
+index 6b6416f995cfdaf064ddd9386aaed4f302c76afc..6e3e0f9c980ae3feb62e83b042a59b40535398ad 100644
 --- a/conversion/qwen.py
 +++ b/conversion/qwen.py
-@@ -1055,6 +1055,9 @@ class DFlashModel(Qwen3Model):
+@@ -1101,6 +1101,9 @@ class DFlashModel(Qwen3Model):
          causal = self.hparams.get("is_causal")
          if causal is None:
              causal = dflash_config.get("causal")
@@ -46,7 +46,7 @@ index 0bdbdf143..6480fb4e0 100644
          if causal is not None:
              self.gguf_writer.add_causal_attention(bool(causal))
  
-@@ -1064,6 +1067,45 @@ class DFlashModel(Qwen3Model):
+@@ -1110,6 +1113,45 @@ class DFlashModel(Qwen3Model):
              head_dim = self.hparams.get("head_dim") or self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
              self.gguf_writer.add_rope_dimension_sections([head_dim // 2, 0, 0, 0])
  
@@ -92,8 +92,8 @@ index 0bdbdf143..6480fb4e0 100644
      def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
          yield from super().generate_extra_tensors()
  
-@@ -1161,6 +1203,44 @@ class DFlashModel(Qwen3Model):
-         ):
+@@ -1213,6 +1255,44 @@ class DFlashModel(Qwen3Model):
+             data_torch = data_torch[:self.hparams["vocab_size"]]
              name += ".weight"
  
 +        if self._is_dspine():
@@ -138,10 +138,10 @@ index 0bdbdf143..6480fb4e0 100644
  
  
 diff --git a/docs/speculative.md b/docs/speculative.md
-index 48e9d757e..8dc627f32 100644
+index 3cd77046dca299283628cd8b53b8451a5aff69d9..1664e0a481824ab980a80e354a097cbbd10bb2f8 100644
 --- a/docs/speculative.md
 +++ b/docs/speculative.md
-@@ -162,6 +162,45 @@ llama-server -m target.gguf -md LiliCorr.gguf --spec-type draft-lilicorr -fa on
+@@ -176,6 +176,45 @@ llama-server -m target.gguf -md LiliCorr.gguf --spec-type draft-lilicorr -fa on
  See:
  
  - #30506
@@ -188,13 +188,13 @@ index 48e9d757e..8dc627f32 100644
  ### n-gram Cache (`ngram-cache`)
  
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index e4d367e5c..b98b50136 100644
+index 1a77055820cf82dddce78a88ec53b67dc51046d2..dd381cfe52ca25c860d13a4962e716abbee1efc9 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
-@@ -1547,6 +1547,12 @@ class MODEL_TENSOR(IntEnum):
-     DFLASH_SELECTOR_PREV   = auto()
-     DFLASH_SELECTOR_NEXT   = auto()
-     DFLASH_SELECTOR_HIDDEN = auto()
+@@ -1565,6 +1565,12 @@ class MODEL_TENSOR(IntEnum):
+     DFLASH_ATTN_K_CTX      = auto()  # per-layer context K projection
+     DFLASH_ATTN_V_CTX      = auto()  # per-layer context V projection
+     DFLASH_ATTN_K_CTX_NORM = auto()
 +    DSPINE_CODEBOOK        = auto()
 +    DSPINE_GATE            = auto()
 +    DSPINE_PRED_GATE       = auto()
@@ -204,10 +204,10 @@ index e4d367e5c..b98b50136 100644
      LILICORR_TOKEN_PROJ           = auto()
      LILICORR_PASS_HIDDEN_PROJ     = auto()
      LILICORR_SLOT_EMBD            = auto()
-@@ -2602,6 +2608,12 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
-     MODEL_TENSOR.DFLASH_SELECTOR_PREV:      "selector_predecessor",
-     MODEL_TENSOR.DFLASH_SELECTOR_NEXT:      "selector_successor",
-     MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN:    "selector_hidden",
+@@ -2635,6 +2641,12 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
+     MODEL_TENSOR.DFLASH_ATTN_K_CTX:         "blk.{bid}.attn_k_ctx",
+     MODEL_TENSOR.DFLASH_ATTN_V_CTX:         "blk.{bid}.attn_v_ctx",
+     MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM:    "blk.{bid}.attn_k_ctx_norm",
 +    MODEL_TENSOR.DSPINE_CODEBOOK:           "dspine_codebook",
 +    MODEL_TENSOR.DSPINE_GATE:               "dspine_gate",
 +    MODEL_TENSOR.DSPINE_PRED_GATE:          "dspine_pred_gate",
@@ -217,10 +217,10 @@ index e4d367e5c..b98b50136 100644
      MODEL_TENSOR.LILICORR_TOKEN_PROJ:                   "lilicorr.token_proj",
      MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ:             "lilicorr.pass_hidden_proj",
      MODEL_TENSOR.LILICORR_SLOT_EMBD:                    "lilicorr.slot_embedding",
-@@ -6534,6 +6546,12 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
-         MODEL_TENSOR.DFLASH_SELECTOR_PREV,
-         MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
-         MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+@@ -6636,6 +6648,12 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.DFLASH_ATTN_K_CTX,
+         MODEL_TENSOR.DFLASH_ATTN_V_CTX,
+         MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM,
 +        MODEL_TENSOR.DSPINE_CODEBOOK,
 +        MODEL_TENSOR.DSPINE_GATE,
 +        MODEL_TENSOR.DSPINE_PRED_GATE,
@@ -231,10 +231,10 @@ index e4d367e5c..b98b50136 100644
          MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ,
          MODEL_TENSOR.LILICORR_SLOT_EMBD,
 diff --git a/gguf-py/gguf/tensor_mapping.py b/gguf-py/gguf/tensor_mapping.py
-index c0bbfde22..03c474c35 100644
+index a8e7367c396be01dc6b439c50d9d40cf3263a1bd..bcfa6875ca98ebb567bd6eaacd52ceaeb8a77f23 100644
 --- a/gguf-py/gguf/tensor_mapping.py
 +++ b/gguf-py/gguf/tensor_mapping.py
-@@ -1887,6 +1887,30 @@ class TensorNameMap:
+@@ -1900,6 +1900,30 @@ class TensorNameMap:
          MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN: (
              "model.candidate_selector.hidden_projection",
          ),
@@ -266,13 +266,13 @@ index c0bbfde22..03c474c35 100644
              "model.lilicorr.layers.{bid}.attn.in_proj",
          ),
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index eff5e0e1b..d35483b10 100644
+index da3b432f7c3579e4d34fe6c25ab4dd8f538dfad2..40bdcbcb18ea42a32fee4cdd4abd531e9641ccfe 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -978,6 +978,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
-     { LLM_TENSOR_DFLASH_SELECTOR_PREV,                   "selector_predecessor" },
-     { LLM_TENSOR_DFLASH_SELECTOR_NEXT,                   "selector_successor" },
-     { LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,                 "selector_hidden" },
+@@ -996,6 +996,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_DFLASH_ATTN_K_CTX,                      "blk.%d.attn_k_ctx" },
+     { LLM_TENSOR_DFLASH_ATTN_V_CTX,                      "blk.%d.attn_v_ctx" },
+     { LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM,                 "blk.%d.attn_k_ctx_norm" },
 +    { LLM_TENSOR_DSPINE_CODEBOOK,                        "dspine_codebook" },
 +    { LLM_TENSOR_DSPINE_GATE,                            "dspine_gate" },
 +    { LLM_TENSOR_DSPINE_PRED_GATE,                       "dspine_pred_gate" },
@@ -282,10 +282,10 @@ index eff5e0e1b..d35483b10 100644
      { LLM_TENSOR_LILICORR_TOKEN_PROJ,                    "lilicorr.token_proj" },
      { LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ,              "lilicorr.pass_hidden_proj" },
      { LLM_TENSOR_LILICORR_SLOT_EMBD,                     "lilicorr.slot_embedding" },
-@@ -1433,6 +1439,12 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
-     {LLM_TENSOR_DFLASH_SELECTOR_PREV,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
-     {LLM_TENSOR_DFLASH_SELECTOR_NEXT,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
-     {LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+@@ -1464,6 +1470,12 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_DFLASH_ATTN_K_CTX,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DFLASH_ATTN_V_CTX,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
 +    {LLM_TENSOR_DSPINE_CODEBOOK,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
 +    {LLM_TENSOR_DSPINE_GATE,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
 +    {LLM_TENSOR_DSPINE_PRED_GATE,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -296,13 +296,13 @@ index eff5e0e1b..d35483b10 100644
      {LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ,  {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_LILICORR_SLOT_EMBD,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_ADD}},
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 0d9c534d6..5c4586254 100644
+index a4de98e8f20e70473ace7e21605d993d2b66ba75..f51d7c0b5b7ffcba6314e9b6653eea27b430fc0d 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -982,6 +982,12 @@ enum llm_tensor {
-     LLM_TENSOR_DFLASH_SELECTOR_PREV,
-     LLM_TENSOR_DFLASH_SELECTOR_NEXT,
-     LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,
+@@ -998,6 +998,12 @@ enum llm_tensor {
+     LLM_TENSOR_DFLASH_ATTN_K_CTX,
+     LLM_TENSOR_DFLASH_ATTN_V_CTX,
+     LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM,
 +    LLM_TENSOR_DSPINE_CODEBOOK,
 +    LLM_TENSOR_DSPINE_GATE,
 +    LLM_TENSOR_DSPINE_PRED_GATE,
@@ -313,20 +313,19 @@ index 0d9c534d6..5c4586254 100644
      LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ,
      LLM_TENSOR_LILICORR_SLOT_EMBD,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 7a4fe931a..fc8e9e5f0 100644
+index 0c082ad2e1d4bca443825ef0134d90a2db12fa40..a92c7dad3200fddcfb6fcfdc2ce1663c9af2e8c3 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -424,6 +424,9 @@ struct llama_layer {
-     struct ggml_tensor * dflash_ffn_conv_base  = nullptr;
-     struct ggml_tensor * dflash_ffn_conv_proj  = nullptr;
- 
+@@ -422,6 +422,8 @@ struct llama_layer {
+     struct ggml_tensor * dflash_wk_ctx          = nullptr;
+     struct ggml_tensor * dflash_wv_ctx          = nullptr;
+     struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
 +    struct ggml_tensor * dspine_read  = nullptr;
 +    struct ggml_tensor * dspine_write = nullptr;
-+
+ 
      struct ggml_tensor * lilicorr_attn_norm       = nullptr;
      struct ggml_tensor * lilicorr_mlp_norm        = nullptr;
-     struct ggml_tensor * lilicorr_attn_in_proj    = nullptr;
-@@ -964,6 +967,13 @@ struct llama_model {
+@@ -960,6 +962,13 @@ struct llama_model {
      struct ggml_tensor * dflash_selector_next   = nullptr;
      struct ggml_tensor * dflash_selector_hidden = nullptr;
  
@@ -339,12 +338,12 @@ index 7a4fe931a..fc8e9e5f0 100644
 +
      struct ggml_tensor * lilicorr_token_proj          = nullptr;
      struct ggml_tensor * lilicorr_token_proj_b        = nullptr;
-     struct ggml_tensor * lilicorr_token_proj_s        = nullptr;
+     struct ggml_tensor * lilicorr_pass_hidden_proj    = nullptr;
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 71ab394e2..34c17f47d 100644
+index 69a453e15d250a7dd92551d7fcff0e1a8bd61090..7d24bcf24adff17cf453b291d469f6d6770c7838 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
-@@ -396,6 +396,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+@@ -386,6 +386,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
          quantize &= name.find("hc_")            == std::string::npos;
      }
  
@@ -357,12 +356,27 @@ index 71ab394e2..34c17f47d 100644
      if (arch == LLM_ARCH_KIMI_K31) {
          quantize &= name.find("indexer.attn_q_b") == std::string::npos;
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 84fe61469..76f3bfb8c 100644
+index 5cb6987190eecb29452791281771fb7586f573a9..4bbe706da6c24271e49b03fcd7d034b551c21dd7 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
-@@ -205,6 +205,31 @@ void llama_model_dflash::load_tensors_layers_base() {
-         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
-         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
+@@ -138,7 +138,13 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
+ 
+     // optional: norm of the anchor embedding
+     tok_norm        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
+-\1
++
++    // Laguna drafters RMS-norm each captured target feature before fc; the
++    // per-feature weights are stacked to [n_embd, n_target_layers].
++    if (decoder_laguna) {
++        aux_norm = create_tensor(tn(LLM_TENSOR_ENC_AUX_NORM, "weight"), { n_embd, (int64_t) target_layer_ids.size() }, 0);
++    }
++
+     // optional: reduced-vocab drafts ship their own lm head, full-vocab drafts can share the target's via ctx_other
+     // a draft with its own embeddings + head references no target tensors and can run on devices the target does not use (e.g. -devd with a tensor-split target)
+     output   = create_tensor(tn(LLM_TENSOR_OUTPUT,     "weight"), { n_embd, n_vocab_draft }, TENSOR_NOT_REQUIRED);
+@@ -217,6 +223,31 @@ void llama_model_dflash::load_tensors_layers_base() {
+             layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_embd_head_k }, 0);
+         }
      }
 +
 +    // DSpine: code bridge after every layer, its last write is refined over the top-k lattice
@@ -392,8 +406,8 @@ index 84fe61469..76f3bfb8c 100644
  }
  
  // Laguna drafters RMS-norm each captured target feature before fc: view the
-@@ -318,6 +343,175 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_dflash::get_lm_head(const ll
-     return { model_other->output, model_other->output_s };
+@@ -330,6 +361,175 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
+     return model_other->output;
  }
  
 +// anchor (token 0) of every block
@@ -568,7 +582,7 @@ index 84fe61469..76f3bfb8c 100644
  // DFlash decoder, dual-mode by batch type:
  //   * embd batch  -> fused target features: project + inject K/V into the cache.
  //   * token batch -> noise-block diffusion: attend over [committed, MASK...] to generate draft tokens
-@@ -445,6 +639,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+@@ -517,6 +717,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
      }
      cb(inpL, "inp_noise_embd", -1);
  
@@ -577,7 +591,7 @@ index 84fe61469..76f3bfb8c 100644
      for (int il = 0; il < n_layer; ++il) {
          const auto & layer = model.layers[il];
  
-@@ -558,6 +754,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+@@ -630,6 +832,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
          if (layer.out_scale) {
              cur = ggml_mul(ctx0, cur, layer.out_scale);
          }
@@ -588,7 +602,7 @@ index 84fe61469..76f3bfb8c 100644
          cb(cur, "l_out", il);
  
          inpL = cur;
-@@ -620,6 +820,12 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params)
+@@ -697,6 +903,12 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params)
      ggml_tensor * cur        = build_layers(inp_tokens);
  
      build_logits(cur);
@@ -602,10 +616,10 @@ index 84fe61469..76f3bfb8c 100644
  
  std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
 diff --git a/src/models/models.h b/src/models/models.h
-index c4e284a0e..83cc10a51 100644
+index 348dda5125bb6f26c34b97ce10d7f59ac684dcb4..fa83389204a2df78d40d73cada468ab4cbb3e4ed 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -1653,6 +1653,13 @@ struct llama_model_eagle3 : public llama_model_base {
+@@ -1801,6 +1801,13 @@ struct llama_model_eagle3 : public llama_model_base {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
@@ -619,7 +633,7 @@ index c4e284a0e..83cc10a51 100644
  struct llama_model_dflash : public llama_model_base {
      llama_model_dflash(const struct llama_model_params & params) : llama_model_base(params) {}
      void load_arch_hparams(llama_model_loader & ml) override;
-@@ -1713,6 +1720,9 @@ struct llama_model_dflash : public llama_model_base {
+@@ -1861,6 +1868,9 @@ struct llama_model_dflash : public llama_model_base {
          llm_graph_input_attn_kv      * inp_attn      = nullptr;
          llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr;
  
@@ -629,6 +643,3 @@ index c4e284a0e..83cc10a51 100644
          graph_base(const llm_graph_params & params);
  
          ggml_tensor * build_inject();
--- 
-2.56.1
-

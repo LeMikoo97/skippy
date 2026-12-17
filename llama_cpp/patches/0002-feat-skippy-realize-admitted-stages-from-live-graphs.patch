@@ -1,9 +1,8 @@
-From 6a65636ceb08a45201339020d2133b19e99dde49 Mon Sep 17 00:00:00 2001
+From 68e6dc5352663efd02a17830c3344b3c7d7c3f3d Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
 
-Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cdc64c836b@buzz.gdk.so>
 ---
  common/common.cpp                       |  109 ---
  common/common.h                         |   20 +-
@@ -24,7 +23,7 @@ Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cd
  src/llama-memory-hybrid-idx.cpp         |   10 +
  src/llama-memory-hybrid-idx.h           |    4 +
  src/skippy/abi.cpp                      |   59 ++
- src/skippy/activation.cpp               | 1028 +++++++++++++++++++
+ src/skippy/activation.cpp               | 1028 ++++++++++++++++++++
  src/skippy/activation_internal.h        |   88 ++
  src/skippy/activation_layout.cpp        |  164 ++++
  src/skippy/block_boundaries.cpp         |   64 ++
@@ -38,7 +37,7 @@ Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cd
  src/skippy/events_internal.h            |   35 +
  src/skippy/executable_graph.cpp         |  335 +++++++
  src/skippy/executable_graph.h           |   37 +
- src/skippy/execution-batch.cpp          |  515 ++++++++++
+ src/skippy/execution-batch.cpp          |  499 ++++++++++
  src/skippy/execution-single.cpp         |  642 ++++++++++++
  src/skippy/execution_internal.h         |   20 +
  src/skippy/glm_dsa.cpp                  |  857 ++++++++++++++++
@@ -51,7 +50,7 @@ Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cd
  src/skippy/model_lifecycle.cpp          |  155 +++
  src/skippy/model_load_config.cpp        |  213 ++++
  src/skippy/model_load_config_internal.h |   35 +
- src/skippy/model_loading.cpp            | 1189 ++++++++++++++++++++++
+ src/skippy/model_loading.cpp            | 1189 +++++++++++++++++++++++
  src/skippy/model_loading_internal.h     |   38 +
  src/skippy/model_package.cpp            |  782 +++++++++++++++
  src/skippy/model_source.cpp             |  463 +++++++++
@@ -74,7 +73,7 @@ Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cd
  src/skippy/stage_realization.h          |   21 +
  src/skippy/stage_slice_plan.cpp         |  907 +++++++++++++++++
  src/skippy/stage_slice_plan.h           |  136 +++
- src/skippy/state.cpp                    | 1195 +++++++++++++++++++++++
+ src/skippy/state.cpp                    | 1189 +++++++++++++++++++++++
  src/skippy/state_effects.cpp            |  450 +++++++++
  src/skippy/state_effects.h              |   74 ++
  src/skippy/state_memory.cpp             |  116 +++
@@ -84,7 +83,7 @@ Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cd
  src/skippy/workloads.cpp                |  373 +++++++
  src/skippy/workloads_internal.h         |    8 +
  tests/test-batch-alloc.cpp              |   21 +
- 79 files changed, 16518 insertions(+), 407 deletions(-)
+ 79 files changed, 16496 insertions(+), 407 deletions(-)
  create mode 100644 common/log-terminal.cpp
  create mode 100644 common/regex-escape.cpp
  create mode 100644 common/sampling-config.cpp
@@ -153,7 +152,7 @@ Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cd
  create mode 100644 src/skippy/workloads_internal.h
 
 diff --git a/common/common.cpp b/common/common.cpp
-index b009d460d..2cf5cc7fc 100644
+index b009d460d697246bb5c5e74125f4f3507e60fdc9..2cf5cc7fc398b31c4a4c2af474e6040b840133bb 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -67,14 +67,6 @@
@@ -294,7 +293,7 @@ index b009d460d..2cf5cc7fc 100644
      const llama_model * model = llama_get_model(ctx);
      const llama_vocab * vocab = llama_model_get_vocab(model);
 diff --git a/common/common.h b/common/common.h
-index a8e89ed2d..9e856f143 100644
+index 22724e81743642a35a35e7ff82ba46d7fac9cecc..4981afa922f87d9f344e44b17c2ece103472cbc4 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -43,7 +43,7 @@
@@ -315,7 +314,7 @@ index a8e89ed2d..9e856f143 100644
  };
  
  struct common_params_model {
-@@ -841,7 +841,7 @@ std::string string_repeat(const std::string & str, size_t n);
+@@ -842,7 +842,7 @@ std::string string_repeat(const std::string & str, size_t n);
  
  void string_replace_all(std::string & s, const std::string & search, const std::string & replace);
  
@@ -324,7 +323,7 @@ index a8e89ed2d..9e856f143 100644
  
  template<class T>
  static std::vector<T> string_split(const std::string & str, char delim) {
-@@ -969,11 +969,11 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
+@@ -970,11 +970,11 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
  //
  
  // Auto-detect if colors can be enabled based on terminal and environment
@@ -339,7 +338,7 @@ index a8e89ed2d..9e856f143 100644
  
  //
  // Model utils
-@@ -1205,13 +1205,13 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
+@@ -1206,13 +1206,13 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
  
  // tokenizes a string into a vector of tokens
  // should work similar to Python's `tokenizer.encode`
@@ -355,7 +354,7 @@ index a8e89ed2d..9e856f143 100644
      const struct llama_vocab * vocab,
             const std::string & text,
                          bool   add_special,
-@@ -1219,12 +1219,12 @@ std::vector<llama_token> common_tokenize(
+@@ -1220,12 +1220,12 @@ std::vector<llama_token> common_tokenize(
  
  // tokenizes a token into a piece, optionally renders special/control tokens
  // should work similar to Python's `tokenizer.id_to_piece`
@@ -371,7 +370,7 @@ index a8e89ed2d..9e856f143 100644
                         llama_token   token,
                         bool          special = true);
 diff --git a/common/json.cpp b/common/json.cpp
-index 37713cef2..694d85bad 100644
+index 37713cef29e78833fd09cfff607cc83b3eb871c6..694d85badbcfee2675cde403e929116da813c857 100644
 --- a/common/json.cpp
 +++ b/common/json.cpp
 @@ -92,7 +92,7 @@ static std::shared_ptr<common_json> set_json(const std::set<T> & vals) {
@@ -427,7 +426,7 @@ index 37713cef2..694d85bad 100644
  COMMON_JSON_GET(bool)
  COMMON_JSON_GET(int)
 diff --git a/common/json.h b/common/json.h
-index 95b6d6f21..da3b599dc 100644
+index 95b6d6f212e533fc83072b0c8f40120b36c33eef..da3b599dcd412a2ce63dbe94f64f5b88f851b3dc 100644
 --- a/common/json.h
 +++ b/common/json.h
 @@ -1,5 +1,7 @@
@@ -498,7 +497,7 @@ index 95b6d6f21..da3b599dc 100644
  
 diff --git a/common/log-terminal.cpp b/common/log-terminal.cpp
 new file mode 100644
-index 000000000..a486de11c
+index 0000000000000000000000000000000000000000..a486de11c717de44e9ad9954a49493509304335f
 --- /dev/null
 +++ b/common/log-terminal.cpp
 @@ -0,0 +1,52 @@
@@ -555,7 +554,7 @@ index 000000000..a486de11c
 +}
 +
 diff --git a/common/log.h b/common/log.h
-index 93ea58e76..6bc5c5914 100644
+index 93ea58e76158add30c7050032d641261317af800..6bc5c5914a3dcb4c3f02a2478b175a5eaf78adf5 100644
 --- a/common/log.h
 +++ b/common/log.h
 @@ -1,5 +1,6 @@
@@ -649,7 +648,7 @@ index 93ea58e76..6bc5c5914 100644
  #define LOG_JSON(type, data) \
 diff --git a/common/regex-escape.cpp b/common/regex-escape.cpp
 new file mode 100644
-index 000000000..12c3888f6
+index 0000000000000000000000000000000000000000..12c3888f6d0d0c37cf5d968dd6013d2d2e5b53fb
 --- /dev/null
 +++ b/common/regex-escape.cpp
 @@ -0,0 +1,8 @@
@@ -663,7 +662,7 @@ index 000000000..12c3888f6
 +
 diff --git a/common/sampling-config.cpp b/common/sampling-config.cpp
 new file mode 100644
-index 000000000..bf3c4c8e6
+index 0000000000000000000000000000000000000000..bf3c4c8e672a9159e2e7cf80cd5962deb28c60f5
 --- /dev/null
 +++ b/common/sampling-config.cpp
 @@ -0,0 +1,169 @@
@@ -838,7 +837,7 @@ index 000000000..bf3c4c8e6
 +}
 diff --git a/common/sampling-report.cpp b/common/sampling-report.cpp
 new file mode 100644
-index 000000000..d40a39f71
+index 0000000000000000000000000000000000000000..d40a39f71d0de99da8634cbfb5ffa1a53f4e5175
 --- /dev/null
 +++ b/common/sampling-report.cpp
 @@ -0,0 +1,51 @@
@@ -895,7 +894,7 @@ index 000000000..d40a39f71
 +
 diff --git a/common/sampling-timing.cpp b/common/sampling-timing.cpp
 new file mode 100644
-index 000000000..3936d82f6
+index 0000000000000000000000000000000000000000..3936d82f6dca515c41f13f26d16f557bc5b2523f
 --- /dev/null
 +++ b/common/sampling-timing.cpp
 @@ -0,0 +1,10 @@
@@ -910,7 +909,7 @@ index 000000000..3936d82f6
 +}
 +
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd984..8ac63d672 100644
+index 078bfd984f424573199841633a7fb419ea5d5591..8ac63d67264137d2cf0eaf5c344cc123d49ae3ed 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -1,7 +1,6 @@
@@ -1256,7 +1255,7 @@ index 078bfd984..8ac63d672 100644
 -    }
 -}
 diff --git a/common/sampling.h b/common/sampling.h
-index f19bd27c4..97b4c278a 100644
+index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..97b4c278a2c7c7e4e79b157c92c3dc2004df92a5 100644
 --- a/common/sampling.h
 +++ b/common/sampling.h
 @@ -37,23 +37,25 @@ struct common_sampler;
@@ -1368,7 +1367,7 @@ index f19bd27c4..97b4c278a 100644
  struct common_sampler_deleter {
 diff --git a/common/tokenization.cpp b/common/tokenization.cpp
 new file mode 100644
-index 000000000..7f5064cb5
+index 0000000000000000000000000000000000000000..7f5064cb5bcf8af357769443f4b11e1b33ccc917
 --- /dev/null
 +++ b/common/tokenization.cpp
 @@ -0,0 +1,58 @@
@@ -1431,7 +1430,7 @@ index 000000000..7f5064cb5
 +}
 +
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index ca3e308f4..103b2ed6f 100644
+index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c886601044bcd5 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -28,7 +28,8 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
@@ -1471,7 +1470,7 @@ index ca3e308f4..103b2ed6f 100644
                      }
                  }
              }
-@@ -1539,7 +1540,7 @@ bool llama_batch_ext_set_decision_group(llama_batch_ext * batch, int32_t idx, in
+@@ -1543,7 +1544,7 @@ bool llama_batch_ext_set_decision_group(llama_batch_ext * batch, int32_t idx, in
  
  // llama_batch_compat
  
@@ -1480,7 +1479,7 @@ index ca3e308f4..103b2ed6f 100644
      llama_batch_ext * batch_ext = &dst;
  
      if (n_embd_row == 0) {
-@@ -1572,7 +1573,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
+@@ -1576,7 +1577,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
  
          // position(s)
          if (batch_inp.pos) {
@@ -1489,7 +1488,7 @@ index ca3e308f4..103b2ed6f 100644
                  // token batch: one position per token
                  t.pos[0] = batch_inp.pos[i];
              } else {
-@@ -1615,9 +1616,9 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
+@@ -1619,9 +1620,9 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
      }
  }
  
@@ -1502,7 +1501,7 @@ index ca3e308f4..103b2ed6f 100644
  
  llama_batch_compat::~llama_batch_compat() {
 diff --git a/src/llama-batch.h b/src/llama-batch.h
-index e6f4be6a2..9b4c5a7dc 100644
+index e6f4be6a28a02287f47367342a2457d67e11f5ed..9b4c5a7dc59d5b7ebb60c6f2978224cb5e867524 100644
 --- a/src/llama-batch.h
 +++ b/src/llama-batch.h
 @@ -170,7 +170,8 @@ public:
@@ -1529,10 +1528,10 @@ index e6f4be6a2..9b4c5a7dc 100644
 +    static void init(llama_batch_ext & batch_ext, const llama_batch & batch_inp, size_t n_embd_row = 0, bool activation_positions = false);
  };
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 07a0dbafc..11e837caf 100644
+index 35308bf3eb300660f35e40bbd1fc797c7417159e..545347cd7a5775ed6e81badc30e0c47a43279228 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2205,7 +2205,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2214,7 +2214,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
      }
  
@@ -1544,10 +1543,10 @@ index 07a0dbafc..11e837caf 100644
          return -1;
      }
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 0199c734e..68f8f4de8 100644
+index 3866d5980f37caf7cd07eeba6ff755e9a2b23580..a7f6f9d848bb43e04110777ab57ccb44a0449b1a 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
-@@ -194,6 +194,16 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
+@@ -195,6 +195,16 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
      return get_mem_attn()->seq_rm(seq_id, p0, p1);
  }
  
@@ -1565,10 +1564,10 @@ index 0199c734e..68f8f4de8 100644
      // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
      GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index 85a2a91ec..b5f4413cb 100644
+index ebd082ab5685215db13b334aef318e03b921e9d2..d32ea0c7b1f32442d214396d7a16bf0eac08d956 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
-@@ -65,6 +65,10 @@ public:
+@@ -66,6 +66,10 @@ public:
      void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
      void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
  
@@ -1581,7 +1580,7 @@ index 85a2a91ec..b5f4413cb 100644
      // state write/load
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
 new file mode 100644
-index 000000000..ceed6e5d3
+index 0000000000000000000000000000000000000000..ceed6e5d36ca9521bbba0d32a176defb2a425b3b
 --- /dev/null
 +++ b/src/skippy/abi.cpp
 @@ -0,0 +1,59 @@
@@ -1646,7 +1645,7 @@ index 000000000..ceed6e5d3
 +}
 diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
 new file mode 100644
-index 000000000..d1c094548
+index 0000000000000000000000000000000000000000..d1c094548c7c3e0273366d2fb067c037d1878255
 --- /dev/null
 +++ b/src/skippy/activation.cpp
 @@ -0,0 +1,1028 @@
@@ -2680,7 +2679,7 @@ index 000000000..d1c094548
 +}
 diff --git a/src/skippy/activation_internal.h b/src/skippy/activation_internal.h
 new file mode 100644
-index 000000000..29674ebda
+index 0000000000000000000000000000000000000000..29674ebda7c23f0c136cc3b5b58a4ea1d5caf4f9
 --- /dev/null
 +++ b/src/skippy/activation_internal.h
 @@ -0,0 +1,88 @@
@@ -2774,7 +2773,7 @@ index 000000000..29674ebda
 +        skippy_error ** out_error);
 diff --git a/src/skippy/activation_layout.cpp b/src/skippy/activation_layout.cpp
 new file mode 100644
-index 000000000..0cb2181df
+index 0000000000000000000000000000000000000000..0cb2181dfe5dfc953355ea4e10e86217e5f9dabd
 --- /dev/null
 +++ b/src/skippy/activation_layout.cpp
 @@ -0,0 +1,164 @@
@@ -2944,7 +2943,7 @@ index 000000000..0cb2181df
 +} // extern "C"
 diff --git a/src/skippy/block_boundaries.cpp b/src/skippy/block_boundaries.cpp
 new file mode 100644
-index 000000000..e72a49b0c
+index 0000000000000000000000000000000000000000..e72a49b0cd23a755a8967f25f47e1e077bc41313
 --- /dev/null
 +++ b/src/skippy/block_boundaries.cpp
 @@ -0,0 +1,64 @@
@@ -3014,7 +3013,7 @@ index 000000000..e72a49b0c
 +}
 diff --git a/src/skippy/block_boundaries.h b/src/skippy/block_boundaries.h
 new file mode 100644
-index 000000000..7c9aae114
+index 0000000000000000000000000000000000000000..7c9aae1144fdf8134efefaaf83d4073636a7185d
 --- /dev/null
 +++ b/src/skippy/block_boundaries.h
 @@ -0,0 +1,42 @@
@@ -3062,7 +3061,7 @@ index 000000000..7c9aae114
 +        std::string & error);
 diff --git a/src/skippy/chat_sampling.cpp b/src/skippy/chat_sampling.cpp
 new file mode 100644
-index 000000000..3c9fc758b
+index 0000000000000000000000000000000000000000..3c9fc758bdae343a7ae9581a32bb95b436d5de28
 --- /dev/null
 +++ b/src/skippy/chat_sampling.cpp
 @@ -0,0 +1,75 @@
@@ -3143,7 +3142,7 @@ index 000000000..3c9fc758b
 +}
 diff --git a/src/skippy/chat_sampling.h b/src/skippy/chat_sampling.h
 new file mode 100644
-index 000000000..1c01b2bd0
+index 0000000000000000000000000000000000000000..1c01b2bd032dbc912c26450f13462f0e65bd98ec
 --- /dev/null
 +++ b/src/skippy/chat_sampling.h
 @@ -0,0 +1,7 @@
@@ -3156,7 +3155,7 @@ index 000000000..1c01b2bd0
 +llama_token skippy_chat_sample_token(skippy_session * session, int32_t logits_index);
 diff --git a/src/skippy/devices.cpp b/src/skippy/devices.cpp
 new file mode 100644
-index 000000000..2068a9b1c
+index 0000000000000000000000000000000000000000..2068a9b1cd2030203a8bac51f964b299652e35a0
 --- /dev/null
 +++ b/src/skippy/devices.cpp
 @@ -0,0 +1,106 @@
@@ -3268,7 +3267,7 @@ index 000000000..2068a9b1c
 +
 diff --git a/src/skippy/environment.h b/src/skippy/environment.h
 new file mode 100644
-index 000000000..a9f574b2f
+index 0000000000000000000000000000000000000000..a9f574b2f271d21caf60e533fa5876ffd4832d60
 --- /dev/null
 +++ b/src/skippy/environment.h
 @@ -0,0 +1,48 @@
@@ -3322,7 +3321,7 @@ index 000000000..a9f574b2f
 +}
 diff --git a/src/skippy/errors.h b/src/skippy/errors.h
 new file mode 100644
-index 000000000..08a147aae
+index 0000000000000000000000000000000000000000..08a147aae8f8aabc99115fd9397eff9652e8c7a7
 --- /dev/null
 +++ b/src/skippy/errors.h
 @@ -0,0 +1,66 @@
@@ -3394,7 +3393,7 @@ index 000000000..08a147aae
 +
 diff --git a/src/skippy/events.cpp b/src/skippy/events.cpp
 new file mode 100644
-index 000000000..a7bbe6028
+index 0000000000000000000000000000000000000000..a7bbe60281bbdfe33a952a760168a0be98706fec
 --- /dev/null
 +++ b/src/skippy/events.cpp
 @@ -0,0 +1,243 @@
@@ -3643,7 +3642,7 @@ index 000000000..a7bbe6028
 +}
 diff --git a/src/skippy/events_internal.h b/src/skippy/events_internal.h
 new file mode 100644
-index 000000000..040f89e1e
+index 0000000000000000000000000000000000000000..040f89e1e16abb1d9255e0391568f68132fc65a1
 --- /dev/null
 +++ b/src/skippy/events_internal.h
 @@ -0,0 +1,35 @@
@@ -3684,7 +3683,7 @@ index 000000000..040f89e1e
 +#endif // SKIPPY_EVENTS_INTERNAL_H
 diff --git a/src/skippy/executable_graph.cpp b/src/skippy/executable_graph.cpp
 new file mode 100644
-index 000000000..fb993cbd9
+index 0000000000000000000000000000000000000000..fb993cbd92de310b9113acc79a103652ae32eb53
 --- /dev/null
 +++ b/src/skippy/executable_graph.cpp
 @@ -0,0 +1,335 @@
@@ -4025,7 +4024,7 @@ index 000000000..fb993cbd9
 +}
 diff --git a/src/skippy/executable_graph.h b/src/skippy/executable_graph.h
 new file mode 100644
-index 000000000..aa02187d1
+index 0000000000000000000000000000000000000000..aa02187d17802923dcf4092e5a772a8de20f79b3
 --- /dev/null
 +++ b/src/skippy/executable_graph.h
 @@ -0,0 +1,37 @@
@@ -4068,10 +4067,10 @@ index 000000000..aa02187d1
 +        std::string & error);
 diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
 new file mode 100644
-index 000000000..31a65905b
+index 0000000000000000000000000000000000000000..2b9593e0cfc957c583a5c4c9d2679f8ab4c70d9a
 --- /dev/null
 +++ b/src/skippy/execution-batch.cpp
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,499 @@
 +#include "skippy.h"
 +#include "skippy/activation_internal.h"
 +#include "skippy/errors.h"
@@ -4486,25 +4485,9 @@ index 000000000..31a65905b
 +        return SKIPPY_STATUS_RUNTIME_ERROR;
 +    }
 +    skippy_mark_context_work_pending(first->stage_model);
++    skippy_synchronize_context_if_pending(first->stage_model);
 +
 +    size_t sampled_index = 0;
-+    // Synchronize only when this iteration consumes GPU results: a sampled
-+    // last token or a batched activation export. Prefill
-+    // chunks without any of those return with the context still pending, so
-+    // the scheduler prepares and the backend encodes the next chunk while
-+    // the GPU still executes this one; command-queue order sequences the
-+    // chunks' KV writes and reads. The Rust sizing protocol always passes a
-+    // non-null descriptor array, so gate on the sessions that actually emit
-+    // activation frames rather than on the array pointer.
-+    const bool consumes_gpu_results = std::any_of(
-+            requests, requests + request_count,
-+            [](const skippy_iteration_request & request) {
-+                return request.sample_last ||
-+                        skippy_emits_activation_frame(request.session);
-+            });
-+    if (consumes_gpu_results) {
-+        skippy_synchronize_context_if_pending(first->stage_model);
-+    }
 +    for (size_t request_index = 0; request_index < request_count; ++request_index) {
 +        const auto & request = requests[request_index];
 +        status = skippy_copy_batched_exports(
@@ -4589,7 +4572,7 @@ index 000000000..31a65905b
 +} // extern "C"
 diff --git a/src/skippy/execution-single.cpp b/src/skippy/execution-single.cpp
 new file mode 100644
-index 000000000..4ce3d4ba9
+index 0000000000000000000000000000000000000000..4ce3d4ba92e3a572bc8bc229d41f84eef8c36b61
 --- /dev/null
 +++ b/src/skippy/execution-single.cpp
 @@ -0,0 +1,642 @@
@@ -5237,7 +5220,7 @@ index 000000000..4ce3d4ba9
 +} // extern "C"
 diff --git a/src/skippy/execution_internal.h b/src/skippy/execution_internal.h
 new file mode 100644
-index 000000000..1d59e00d3
+index 0000000000000000000000000000000000000000..1d59e00d3cef298ef44554ab9e59f29b75f278df
 --- /dev/null
 +++ b/src/skippy/execution_internal.h
 @@ -0,0 +1,20 @@
@@ -5263,7 +5246,7 @@ index 000000000..1d59e00d3
 +        const skippy_graph_build_inputs * graph_build_inputs = nullptr);
 diff --git a/src/skippy/glm_dsa.cpp b/src/skippy/glm_dsa.cpp
 new file mode 100644
-index 000000000..7ce838ee1
+index 0000000000000000000000000000000000000000..7ce838ee1df0f665bbe931f2de29976f7cd2fb7b
 --- /dev/null
 +++ b/src/skippy/glm_dsa.cpp
 @@ -0,0 +1,857 @@
@@ -6126,7 +6109,7 @@ index 000000000..7ce838ee1
 +
 diff --git a/src/skippy/glm_dsa.h b/src/skippy/glm_dsa.h
 new file mode 100644
-index 000000000..7d7f5cc0d
+index 0000000000000000000000000000000000000000..7d7f5cc0dde837aacc03805fb9e3fb9402a032ff
 --- /dev/null
 +++ b/src/skippy/glm_dsa.h
 @@ -0,0 +1,14 @@
@@ -6146,7 +6129,7 @@ index 000000000..7d7f5cc0d
 +void skippy_glm_dsa_op_timing_end(skippy_session * session);
 diff --git a/src/skippy/graph_build_inputs.h b/src/skippy/graph_build_inputs.h
 new file mode 100644
-index 000000000..c08f2d510
+index 0000000000000000000000000000000000000000..c08f2d510d27cd1ee0ec0bc022c1a34df305692c
 --- /dev/null
 +++ b/src/skippy/graph_build_inputs.h
 @@ -0,0 +1,109 @@
@@ -6261,7 +6244,7 @@ index 000000000..c08f2d510
 +}
 diff --git a/src/skippy/graph_dependencies.cpp b/src/skippy/graph_dependencies.cpp
 new file mode 100644
-index 000000000..c0e3cd7b9
+index 0000000000000000000000000000000000000000..c0e3cd7b97cad3ade858712fc1bc21c4aa36fe8f
 --- /dev/null
 +++ b/src/skippy/graph_dependencies.cpp
 @@ -0,0 +1,57 @@
@@ -6324,7 +6307,7 @@ index 000000000..c0e3cd7b9
 +}
 diff --git a/src/skippy/graph_dependencies.h b/src/skippy/graph_dependencies.h
 new file mode 100644
-index 000000000..d34f53fe4
+index 0000000000000000000000000000000000000000..d34f53fe428318b7a6df4cdd05e4a6b19d59bc43
 --- /dev/null
 +++ b/src/skippy/graph_dependencies.h
 @@ -0,0 +1,11 @@
@@ -6341,7 +6324,7 @@ index 000000000..d34f53fe4
 +        const llama_model * model);
 diff --git a/src/skippy/graph_identity.cpp b/src/skippy/graph_identity.cpp
 new file mode 100644
-index 000000000..ab2dd50e9
+index 0000000000000000000000000000000000000000..ab2dd50e950a41f34a6f95e2f357e7aa4b882011
 --- /dev/null
 +++ b/src/skippy/graph_identity.cpp
 @@ -0,0 +1,1092 @@
@@ -7439,7 +7422,7 @@ index 000000000..ab2dd50e9
 +}
 diff --git a/src/skippy/graph_identity.h b/src/skippy/graph_identity.h
 new file mode 100644
-index 000000000..843c7ba7f
+index 0000000000000000000000000000000000000000..843c7ba7fddea5fdadaded990108c96a92b607e6
 --- /dev/null
 +++ b/src/skippy/graph_identity.h
 @@ -0,0 +1,71 @@
@@ -7516,7 +7499,7 @@ index 000000000..843c7ba7f
 +        std::string & error);
 diff --git a/src/skippy/model_lifecycle.cpp b/src/skippy/model_lifecycle.cpp
 new file mode 100644
-index 000000000..caa9fcd6d
+index 0000000000000000000000000000000000000000..caa9fcd6de0d0dabfe636feba45bbdd1808bf87f
 --- /dev/null
 +++ b/src/skippy/model_lifecycle.cpp
 @@ -0,0 +1,155 @@
@@ -7677,7 +7660,7 @@ index 000000000..caa9fcd6d
 +} // extern "C"
 diff --git a/src/skippy/model_load_config.cpp b/src/skippy/model_load_config.cpp
 new file mode 100644
-index 000000000..2e8d3c4ed
+index 0000000000000000000000000000000000000000..2e8d3c4ed6d312e4ce618d04eddf18dae7782c5b
 --- /dev/null
 +++ b/src/skippy/model_load_config.cpp
 @@ -0,0 +1,213 @@
@@ -7896,7 +7879,7 @@ index 000000000..2e8d3c4ed
 +}
 diff --git a/src/skippy/model_load_config_internal.h b/src/skippy/model_load_config_internal.h
 new file mode 100644
-index 000000000..554d2bdd3
+index 0000000000000000000000000000000000000000..554d2bdd3be1a734c30fdd53ae7ef05658fb45e4
 --- /dev/null
 +++ b/src/skippy/model_load_config_internal.h
 @@ -0,0 +1,35 @@
@@ -7937,7 +7920,7 @@ index 000000000..554d2bdd3
 +skippy_context_capabilities skippy_context_capabilities_of(const llama_model * model);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
 new file mode 100644
-index 000000000..60a27669f
+index 0000000000000000000000000000000000000000..60a27669fb6a2ef80651e41bc79de1da494a43a8
 --- /dev/null
 +++ b/src/skippy/model_loading.cpp
 @@ -0,0 +1,1189 @@
@@ -9132,7 +9115,7 @@ index 000000000..60a27669f
 +} // extern "C"
 diff --git a/src/skippy/model_loading_internal.h b/src/skippy/model_loading_internal.h
 new file mode 100644
-index 000000000..97e966e4e
+index 0000000000000000000000000000000000000000..97e966e4e9e5282b3acc0bb25800ff0588dc97ed
 --- /dev/null
 +++ b/src/skippy/model_loading_internal.h
 @@ -0,0 +1,38 @@
@@ -9176,7 +9159,7 @@ index 000000000..97e966e4e
 +} // extern "C"
 diff --git a/src/skippy/model_package.cpp b/src/skippy/model_package.cpp
 new file mode 100644
-index 000000000..75cf28fbd
+index 0000000000000000000000000000000000000000..75cf28fbd29f7bc1b5a2eccaf28b2bf3ac259f16
 --- /dev/null
 +++ b/src/skippy/model_package.cpp
 @@ -0,0 +1,782 @@
@@ -9964,7 +9947,7 @@ index 000000000..75cf28fbd
 +}
 diff --git a/src/skippy/model_source.cpp b/src/skippy/model_source.cpp
 new file mode 100644
-index 000000000..02ad771ad
+index 0000000000000000000000000000000000000000..02ad771ade0bac7dddfc4d31eff27247fbadd207
 --- /dev/null
 +++ b/src/skippy/model_source.cpp
 @@ -0,0 +1,463 @@
@@ -10433,7 +10416,7 @@ index 000000000..02ad771ad
 +}
 diff --git a/src/skippy/package_tensor_binding.cpp b/src/skippy/package_tensor_binding.cpp
 new file mode 100644
-index 000000000..5fb51f899
+index 0000000000000000000000000000000000000000..5fb51f89997a22d9448e2a948d7d12efed2447db
 --- /dev/null
 +++ b/src/skippy/package_tensor_binding.cpp
 @@ -0,0 +1,120 @@
@@ -10559,7 +10542,7 @@ index 000000000..5fb51f899
 +}
 diff --git a/src/skippy/package_tensor_binding.h b/src/skippy/package_tensor_binding.h
 new file mode 100644
-index 000000000..751048af8
+index 0000000000000000000000000000000000000000..751048af8a7a747872fc7c8b8d92833f30966aa2
 --- /dev/null
 +++ b/src/skippy/package_tensor_binding.h
 @@ -0,0 +1,27 @@
@@ -10592,7 +10575,7 @@ index 000000000..751048af8
 +        std::string & error);
 diff --git a/src/skippy/rerank_template.h b/src/skippy/rerank_template.h
 new file mode 100644
-index 000000000..f0c3b2ea7
+index 0000000000000000000000000000000000000000..f0c3b2ea791b08f467d359e7e5cd674f7fba25c1
 --- /dev/null
 +++ b/src/skippy/rerank_template.h
 @@ -0,0 +1,36 @@
@@ -10634,7 +10617,7 @@ index 000000000..f0c3b2ea7
 +}
 diff --git a/src/skippy/runtime_support.h b/src/skippy/runtime_support.h
 new file mode 100644
-index 000000000..d7e991307
+index 0000000000000000000000000000000000000000..d7e99130754c2447fac040b6af979b687b59241b
 --- /dev/null
 +++ b/src/skippy/runtime_support.h
 @@ -0,0 +1,47 @@
@@ -10687,7 +10670,7 @@ index 000000000..d7e991307
 +        skippy_error ** out_error);
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
 new file mode 100644
-index 000000000..f19a25b76
+index 0000000000000000000000000000000000000000..f19a25b76a54088ef1cf49c27ac75a22f88514cd
 --- /dev/null
 +++ b/src/skippy/runtime_types.h
 @@ -0,0 +1,183 @@
@@ -10876,7 +10859,7 @@ index 000000000..f19a25b76
 +};
 diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
 new file mode 100644
-index 000000000..6fd1240e3
+index 0000000000000000000000000000000000000000..6fd1240e375eb08280bdc303ff6ce90a1e8ccf67
 --- /dev/null
 +++ b/src/skippy/sampling.cpp
 @@ -0,0 +1,602 @@
@@ -11484,7 +11467,7 @@ index 000000000..6fd1240e3
 +}
 diff --git a/src/skippy/sampling_config.cpp b/src/skippy/sampling_config.cpp
 new file mode 100644
-index 000000000..6be5559e2
+index 0000000000000000000000000000000000000000..6be5559e23d9db28d07485eeefefd8d2af5891e4
 --- /dev/null
 +++ b/src/skippy/sampling_config.cpp
 @@ -0,0 +1,178 @@
@@ -11668,7 +11651,7 @@ index 000000000..6be5559e2
 +}
 diff --git a/src/skippy/sampling_internal.h b/src/skippy/sampling_internal.h
 new file mode 100644
-index 000000000..7bbf16016
+index 0000000000000000000000000000000000000000..7bbf160164aa3c25d33ab90dcad39d63f5250847
 --- /dev/null
 +++ b/src/skippy/sampling_internal.h
 @@ -0,0 +1,67 @@
@@ -11741,7 +11724,7 @@ index 000000000..7bbf16016
 +llama_token skippy_sample_token(skippy_session * session, const skippy_sampling_config * sampling);
 diff --git a/src/skippy/sampling_vocab.cpp b/src/skippy/sampling_vocab.cpp
 new file mode 100644
-index 000000000..baf83db44
+index 0000000000000000000000000000000000000000..baf83db4466ee03c9d58cb4e966f4643f9584b6e
 --- /dev/null
 +++ b/src/skippy/sampling_vocab.cpp
 @@ -0,0 +1,74 @@
@@ -11821,7 +11804,7 @@ index 000000000..baf83db44
 +}
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
 new file mode 100644
-index 000000000..f1de95cc5
+index 0000000000000000000000000000000000000000..f1de95cc5290334672181cdda2ce7c7796e772c5
 --- /dev/null
 +++ b/src/skippy/session.cpp
 @@ -0,0 +1,521 @@
@@ -12348,7 +12331,7 @@ index 000000000..f1de95cc5
 +} // extern "C"
 diff --git a/src/skippy/speculative_decoding.cpp b/src/skippy/speculative_decoding.cpp
 new file mode 100644
-index 000000000..3d15111fb
+index 0000000000000000000000000000000000000000..3d15111fb304c38341aade0a9e44e09962f55c87
 --- /dev/null
 +++ b/src/skippy/speculative_decoding.cpp
 @@ -0,0 +1,568 @@
@@ -12922,7 +12905,7 @@ index 000000000..3d15111fb
 +}
 diff --git a/src/skippy/speculative_internal.h b/src/skippy/speculative_internal.h
 new file mode 100644
-index 000000000..d8276944d
+index 0000000000000000000000000000000000000000..d8276944dea03fc64c202fa184213d47a73cfcf3
 --- /dev/null
 +++ b/src/skippy/speculative_internal.h
 @@ -0,0 +1,32 @@
@@ -12960,7 +12943,7 @@ index 000000000..d8276944d
 +        skippy_error ** out_error);
 diff --git a/src/skippy/stage_execution_contract.cpp b/src/skippy/stage_execution_contract.cpp
 new file mode 100644
-index 000000000..719e04462
+index 0000000000000000000000000000000000000000..719e044627deb9e605ffbc64a9b3724dfc15b145
 --- /dev/null
 +++ b/src/skippy/stage_execution_contract.cpp
 @@ -0,0 +1,78 @@
@@ -13044,7 +13027,7 @@ index 000000000..719e04462
 +}
 diff --git a/src/skippy/stage_execution_contract.h b/src/skippy/stage_execution_contract.h
 new file mode 100644
-index 000000000..bcb56cdd7
+index 0000000000000000000000000000000000000000..bcb56cdd764f0a37d566bb9fac792f1c296eab98
 --- /dev/null
 +++ b/src/skippy/stage_execution_contract.h
 @@ -0,0 +1,15 @@
@@ -13065,7 +13048,7 @@ index 000000000..bcb56cdd7
 +                                            bool                              embedding_input = false);
 diff --git a/src/skippy/stage_plan.cpp b/src/skippy/stage_plan.cpp
 new file mode 100644
-index 000000000..380e1eaad
+index 0000000000000000000000000000000000000000..380e1eaad93d222fd8f9ab318a5c34c3ae26059e
 --- /dev/null
 +++ b/src/skippy/stage_plan.cpp
 @@ -0,0 +1,709 @@
@@ -13780,7 +13763,7 @@ index 000000000..380e1eaad
 +}
 diff --git a/src/skippy/stage_realization.cpp b/src/skippy/stage_realization.cpp
 new file mode 100644
-index 000000000..4a91e986b
+index 0000000000000000000000000000000000000000..4a91e986b7383b52c10e198babb502074e65dcb5
 --- /dev/null
 +++ b/src/skippy/stage_realization.cpp
 @@ -0,0 +1,362 @@
@@ -14148,7 +14131,7 @@ index 000000000..4a91e986b
 +}
 diff --git a/src/skippy/stage_realization.h b/src/skippy/stage_realization.h
 new file mode 100644
-index 000000000..6ef94f46d
+index 0000000000000000000000000000000000000000..6ef94f46dc46ea41ed76cf6166f51dda52683583
 --- /dev/null
 +++ b/src/skippy/stage_realization.h
 @@ -0,0 +1,21 @@
@@ -14175,7 +14158,7 @@ index 000000000..6ef94f46d
 +        llm_graph_result & result);
 diff --git a/src/skippy/stage_slice_plan.cpp b/src/skippy/stage_slice_plan.cpp
 new file mode 100644
-index 000000000..7444a760e
+index 0000000000000000000000000000000000000000..7444a760e8b417519c03772e3f29483d5a253a3a
 --- /dev/null
 +++ b/src/skippy/stage_slice_plan.cpp
 @@ -0,0 +1,907 @@
@@ -15088,7 +15071,7 @@ index 000000000..7444a760e
 +}
 diff --git a/src/skippy/stage_slice_plan.h b/src/skippy/stage_slice_plan.h
 new file mode 100644
-index 000000000..1cb24c7cb
+index 0000000000000000000000000000000000000000..1cb24c7cb74226c999296f4d42ab761d8e2882eb
 --- /dev/null
 +++ b/src/skippy/stage_slice_plan.h
 @@ -0,0 +1,136 @@
@@ -15230,10 +15213,10 @@ index 000000000..1cb24c7cb
 +        std::string & error);
 diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
 new file mode 100644
-index 000000000..d4a5c9673
+index 0000000000000000000000000000000000000000..f035ea13fdcfd88fb0681918f3acf389199bc81b
 --- /dev/null
 +++ b/src/skippy/state.cpp
-@@ -0,0 +1,1195 @@
+@@ -0,0 +1,1189 @@
 +#include "skippy/state.h"
 +#include "skippy/state_memory.h"
 +#include "skippy/errors.h"
@@ -15839,9 +15822,6 @@ index 000000000..d4a5c9673
 +        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "session, descriptor, and payload are required");
 +        return SKIPPY_STATUS_INVALID_ARGUMENT;
 +    }
-+    // Imports can write host-visible KV buffers before any backend submission.
-+    session->ctx->synchronize();
-+    skippy_mark_context_synchronized(session->stage_model);
 +    std::string error;
 +    bool ok = false;
 +    bool invalid_argument = false;
@@ -15905,9 +15885,6 @@ index 000000000..d4a5c9673
 +        return SKIPPY_STATUS_INVALID_ARGUMENT;
 +    }
 +
-+    // Fence before either cache mutation or composite-import rollback.
-+    session->ctx->synchronize();
-+    skippy_mark_context_synchronized(session->stage_model);
 +    std::string error;
 +    bool        ok               = false;
 +    bool        unsupported      = false;
@@ -16431,7 +16408,7 @@ index 000000000..d4a5c9673
 +} // extern "C"
 diff --git a/src/skippy/state_effects.cpp b/src/skippy/state_effects.cpp
 new file mode 100644
-index 000000000..b33ed2d5d
+index 0000000000000000000000000000000000000000..b33ed2d5d881faa7aaff49767c907944c83069c8
 --- /dev/null
 +++ b/src/skippy/state_effects.cpp
 @@ -0,0 +1,450 @@
@@ -16887,7 +16864,7 @@ index 000000000..b33ed2d5d
 +}
 diff --git a/src/skippy/state_effects.h b/src/skippy/state_effects.h
 new file mode 100644
-index 000000000..5bb6b779b
+index 0000000000000000000000000000000000000000..5bb6b779b6c03a49447ec9dc5d1bb52128edf1d8
 --- /dev/null
 +++ b/src/skippy/state_effects.h
 @@ -0,0 +1,74 @@
@@ -16967,7 +16944,7 @@ index 000000000..5bb6b779b
 +        std::string & error);
 diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
 new file mode 100644
-index 000000000..e271852ff
+index 0000000000000000000000000000000000000000..e271852ff0286fde08f61bdc18565c19b063d5a2
 --- /dev/null
 +++ b/src/skippy/state_memory.cpp
 @@ -0,0 +1,116 @@
@@ -17089,7 +17066,7 @@ index 000000000..e271852ff
 +}
 diff --git a/src/skippy/state_memory.h b/src/skippy/state_memory.h
 new file mode 100644
-index 000000000..4875cf398
+index 0000000000000000000000000000000000000000..4875cf39855d72989869e0f492de01cdf5a320d3
 --- /dev/null
 +++ b/src/skippy/state_memory.h
 @@ -0,0 +1,16 @@
@@ -17111,7 +17088,7 @@ index 000000000..4875cf398
 +uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result);
 diff --git a/src/skippy/tokenization.cpp b/src/skippy/tokenization.cpp
 new file mode 100644
-index 000000000..54753a161
+index 0000000000000000000000000000000000000000..54753a1610a8a75da19b69f3264af1db218b88b9
 --- /dev/null
 +++ b/src/skippy/tokenization.cpp
 @@ -0,0 +1,179 @@
@@ -17296,7 +17273,7 @@ index 000000000..54753a161
 +} // extern "C"
 diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
 new file mode 100644
-index 000000000..0812485d7
+index 0000000000000000000000000000000000000000..0812485d71dfedc65a8760fe682ab8b89c3771a0
 --- /dev/null
 +++ b/src/skippy/verification.cpp
 @@ -0,0 +1,256 @@
@@ -17558,7 +17535,7 @@ index 000000000..0812485d7
 +} // extern "C"
 diff --git a/src/skippy/workloads.cpp b/src/skippy/workloads.cpp
 new file mode 100644
-index 000000000..d3de66cbe
+index 0000000000000000000000000000000000000000..d3de66cbe98390974482208af891fa3567967f51
 --- /dev/null
 +++ b/src/skippy/workloads.cpp
 @@ -0,0 +1,373 @@
@@ -17937,7 +17914,7 @@ index 000000000..d3de66cbe
 +}  // extern "C"
 diff --git a/src/skippy/workloads_internal.h b/src/skippy/workloads_internal.h
 new file mode 100644
-index 000000000..cc9279e7e
+index 0000000000000000000000000000000000000000..cc9279e7ed491543959603a3f69f69cf1401b2f2
 --- /dev/null
 +++ b/src/skippy/workloads_internal.h
 @@ -0,0 +1,8 @@
@@ -17950,7 +17927,7 @@ index 000000000..cc9279e7e
 +// attached from an earlier chat request.
 +void skippy_prepare_non_chat_workload(skippy_session * session);
 diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
-index 42c4c5249..5bf099d6c 100644
+index 49e2b075521a3655be94f386189d178ca2e1abe4..93f8e4ef5ee64bec5fe9aff304cff8a9a56896bc 100644
 --- a/tests/test-batch-alloc.cpp
 +++ b/tests/test-batch-alloc.cpp
 @@ -926,6 +926,27 @@ static void test_mrope(testing & t) {
@@ -17981,6 +17958,3 @@ index 42c4c5249..5bf099d6c 100644
      t.test("token_batch_explicit_fields", [&](testing & t) {
          llama_token  token[3]    = { 5, 6, 7 };
          llama_pos    pos[3]      = { 3, 4, 5 };
--- 
-2.56.1
-

@@ -12,21 +12,16 @@ impl StageOpenAiBackend {
         F: FnOnce(GenerationRequest) -> Fut,
         Fut: std::future::Future<Output = InferenceResult<GenerationResponse>>,
     {
-        self.chat_completion_with_prepared_hooks_for_exchange(
-            request,
-            None,
-            move |request, admission| async move {
-                admission.admit(&request).await?;
-                dispatch(request).await
-            },
-        )
+        self.chat_completion_with_prepared_hooks(request, move |request, admission| async move {
+            admission.admit(&request).await?;
+            dispatch(request).await
+        })
         .await
     }
 
-    pub(super) async fn chat_completion_with_prepared_hooks_for_exchange<F, Fut>(
+    pub(super) async fn chat_completion_with_prepared_hooks<F, Fut>(
         &self,
         mut request: GenerationRequest,
-        observation_id: Option<String>,
         dispatch: F,
     ) -> InferenceResult<GenerationResponse>
     where
@@ -36,7 +31,7 @@ impl StageOpenAiBackend {
         let hooks = self.hook_policy.clone().filter(|hooks| {
             chat_skippy_hooks_enabled(&request) || hooks.requires_exchange_lifecycle()
         });
-        let exchange_id = observation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let exchange_id = skippy_inference_api::http_exchange::dispatch_exchange_id();
         let mut guard = hooks
             .as_ref()
             .map(|hooks| TerminalGuard::new(hooks.clone(), request.clone(), exchange_id.clone()));
@@ -166,7 +161,7 @@ impl StageOpenAiBackend {
         let hooks = self.hook_policy.clone().filter(|hooks| {
             chat_skippy_hooks_enabled(&request) || hooks.requires_exchange_lifecycle()
         });
-        let exchange_id = uuid::Uuid::new_v4().to_string();
+        let exchange_id = skippy_inference_api::http_exchange::dispatch_exchange_id();
         let mut guard = hooks
             .as_ref()
             .map(|hooks| TerminalGuard::new(hooks.clone(), request.clone(), exchange_id.clone()));

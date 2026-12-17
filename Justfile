@@ -8,6 +8,7 @@ export MACOSX_DEPLOYMENT_TARGET := if macos_target == "" { trim(read(justfile_di
 default: build
 
 import "ci/automation.just"
+import "ci/inference.just"
 
 docs-install:
     @npm ci --prefix docs-site
@@ -57,8 +58,14 @@ skippy: build
 skippy-cli-build:
     @cargo build --locked -p skippy-cli --features dynamic-native-runtime
 
-skippy-cli-release-build:
-    @cargo build --release --locked -p skippy-cli --features dynamic-native-runtime
+skippy-cli-release-build target="":
+    @cargo build --release --locked -p skippy-cli --features dynamic-native-runtime {{ if target == "" { "" } else { "--target " + quote(target) } }}
+
+[positional-arguments]
+dflash-ane-convert draft target out embeddings *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec cargo run --locked -p skippy-ane --bin skippy-ane-convert -- --draft "$1" --target "$2" --out "$3" --embeddings-out "$4" "${@:5}"
 
 [unix]
 release-runtime-build backend="" target="":
@@ -73,12 +80,12 @@ release-runtime-build backend="" target="":
     scripts/package-native-runtime.sh "${args[@]}"
 
 [windows]
-release-runtime-build backend="cpu" target="x86_64-pc-windows-msvc":
+release-runtime-build backend="cpu" target="":
     @powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows.ps1 -Backend "{{ backend }}" -Target "{{ target }}" -BuildProfile release -RuntimeOnly
 
 release-build backend="" target="":
     @just release-runtime-build "{{ backend }}" "{{ target }}"
-    @just skippy-cli-release-build
+    @just skippy-cli-release-build "{{ target }}"
 
 package-builder-release-build backend="cpu":
     @just release-runtime-build "{{ backend }}"
@@ -185,32 +192,13 @@ llama-check: skippy-ffi-bindgen-check
 ci-plan:
     @bash scripts/ci-plan.sh
 
-[positional-arguments]
-inference-plan profile source output="target/ci-evidence/inference-plan.json":
-    @"{{ automation_python }}" scripts/inference-plan.py plan "$@"
-
 process-supervision-test:
     @cargo test --locked -p skippy-subprocess
 
-[positional-arguments]
-inference-dispatch profile source output="target/ci-evidence/inference" *configuration:
-    @"{{ automation_python }}" scripts/inference-dispatch.py dispatch "$@"
-
-[positional-arguments]
-inference-execute profile model mode:
-    @"{{ automation_python }}" scripts/inference-execute.py "$@"
-
-[positional-arguments]
-inference-cancel ledger="target/ci-evidence/inference/jobs.json":
-    @"{{ automation_python }}" scripts/inference-dispatch.py cancel "$@"
-
-inference-build:
-    @"{{ automation_python }}" scripts/inference-build.py
-
-inference-build-uncached:
-    @command -v hf uv nvidia-smi
-    @SCCACHE_BASEDIRS="$PWD" LLAMA_STAGE_BACKEND=cuda LLAMA_STAGE_CUDA_ARCHITECTURES=121 LLAMA_STAGE_LINK_MODE=static just llama-build
-    @LLAMA_STAGE_BACKEND=cuda LLAMA_STAGE_CUDA_ARCHITECTURES=121 LLAMA_STAGE_LINK_MODE=static cargo build --locked -p skippy-cli -p skippy-correctness
+# Memory-tier and prefill-compute benchmark (tools/tierbench) for one backend.
+[unix]
+tierbench backend="" cuda_arch="" rocm_arch="":
+    @scripts/build-tierbench.sh --backend "{{ backend }}" --cuda-arch "{{ cuda_arch }}" --rocm-arch "{{ rocm_arch }}"
 
 # Linux diagnostic: retain all MiMo2 graph assertions and report peak memory.
 native-contract-build: llama-prepare

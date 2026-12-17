@@ -1,4 +1,4 @@
-From ef1ef32e13c94c27050b586ab40a9dd2180d5a82 Mon Sep 17 00:00:00 2001
+From 77a959357abc2486fac607529ba8a1ca115c075e Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Fri, 20 Nov 2026 08:08:56 +1100
 Subject: [PATCH] ggml-metal: classify empty command buffers as other work
@@ -9,7 +9,7 @@ Subject: [PATCH] ggml-metal: classify empty command buffers as other work
  2 files changed, 11 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-timing.cpp b/ggml/src/ggml-metal/ggml-metal-timing.cpp
-index 8bf274932..477058b20 100644
+index 8bf274932ded2425d57ff2ffc503a52f11d50d1f..477058b20450bb922f72d502181a5bfecfd2d373 100644
 --- a/ggml/src/ggml-metal/ggml-metal-timing.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-timing.cpp
 @@ -314,11 +314,17 @@ void ggml_metal_timing_account(
@@ -32,7 +32,7 @@ index 8bf274932..477058b20 100644
      ggml_tensor ** first = gf->nodes + start;
      ggml_tensor ** last  = gf->nodes + std::min(end, gf->n_nodes);
 diff --git a/tests/test-skippy-tracing-metal.cpp b/tests/test-skippy-tracing-metal.cpp
-index 365052e0e..dc9cacbcc 100644
+index 365052e0ed4accc3789f38664163f2c90798d943..dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c 100644
 --- a/tests/test-skippy-tracing-metal.cpp
 +++ b/tests/test-skippy-tracing-metal.cpp
 @@ -122,9 +122,12 @@ int main() {
@@ -49,6 +49,3 @@ index 365052e0e..dc9cacbcc 100644
          other_nodes += t.other_nodes;
          CHECK(std::strcmp(t.op_class, "other") == 0);
          CHECK(t.attention_nodes == 0 && t.matmul_nodes == 0 && t.recurrent_nodes == 0 && t.kv_write_nodes == 0);
--- 
-2.56.1
-

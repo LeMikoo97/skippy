@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
-index e3f478fe3480cda14096e55c8ee9c56d63e64ccc..a8bbfaa30d517ed0f492c2338663d6b3fa194a5f 100644
+index 128776b6b570499060cc63502728c62f6097c08e..8bde1099b4403646d6b8634069c408550cd77589 100644
 --- a/src/models/muse-glimmer.cpp
 +++ b/src/models/muse-glimmer.cpp
 @@ -77,6 +77,8 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)

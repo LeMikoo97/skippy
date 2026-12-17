@@ -99,6 +99,33 @@ case "$LLAMA_LINK_MODE" in
     ;;
 esac
 
+# Rust target triple of the runtime when the build does not simply follow the
+# machine's own compiler. Only Windows ARM64 is handled: clang compiles it for
+# the MSVC ABI, natively or across from x64, inside an MSVC environment that
+# targets ARM64 (vcvarsall amd64_arm64 or arm64).
+LLAMA_STAGE_TARGET="${LLAMA_STAGE_TARGET:-}"
+case "$LLAMA_STAGE_TARGET" in
+  "") ;;
+  aarch64-pc-windows-msvc)
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*) ;;
+      *)
+        echo "LLAMA_STAGE_TARGET=$LLAMA_STAGE_TARGET builds only on Windows" >&2
+        exit 1
+        ;;
+    esac
+    if [[ "$LLAMA_BACKEND" != "cpu" ]]; then
+      echo "LLAMA_STAGE_TARGET=$LLAMA_STAGE_TARGET supports the cpu backend only, not $LLAMA_BACKEND" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "unsupported LLAMA_STAGE_TARGET: $LLAMA_STAGE_TARGET" >&2
+    echo "expected aarch64-pc-windows-msvc or empty" >&2
+    exit 1
+    ;;
+esac
+
 sanitize_build_component() {
   printf '%s' "$1" | tr ';, /:' '_____' | tr -cd 'A-Za-z0-9_.-'
 }
@@ -118,6 +145,9 @@ default_build_dir_for_backend() {
       suffix="rocm-$(sanitize_build_component "$amdgpu_targets")"
       ;;
   esac
+  if [[ -n "$LLAMA_STAGE_TARGET" ]]; then
+    suffix="$suffix-$(sanitize_build_component "$LLAMA_STAGE_TARGET")"
+  fi
   # Key the build directory by the patched llama sha. The directory is otherwise
   # keyed only by link mode and backend, so two different pins built on one machine
   # share it -- and package-native-runtime.sh globs every *.dylib under it, shipping
@@ -322,7 +352,11 @@ fi
 # embedded source/build paths so the archived link closure does not retain a
 # producer-local workspace path.
 if [[ "$LLAMA_LINK_MODE" == "static" ]]; then
-  PREFIX_MAP_FLAGS="-ffile-prefix-map=$ROOT=/skippy -fdebug-prefix-map=$ROOT=/skippy -fmacro-prefix-map=$ROOT=/skippy"
+  # CMake splits CMAKE_<LANG>_FLAGS on spaces without shell quoting, so a
+  # workspace under a path such as "Library/Application Support" would hand
+  # clang the map's path as several arguments and fail the compiler test.
+  # Each flag carries its own quotes inside the CMake variable instead.
+  PREFIX_MAP_FLAGS="\"-ffile-prefix-map=$ROOT=/skippy\" \"-fdebug-prefix-map=$ROOT=/skippy\" \"-fmacro-prefix-map=$ROOT=/skippy\""
   case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
       # Setting CMAKE_<LANG>_FLAGS replaces CMake's platform defaults, which
@@ -360,9 +394,33 @@ fi
 # nothing on make-based toolchains.
 CMAKE_ARGS=(-G "$SELECTED_CMAKE_GENERATOR" "${CMAKE_ARGS[@]}")
 
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) CMAKE_ARGS+=(-DCMAKE_OBJECT_PATH_MAX=180) ;;
-esac
+if [[ "$LLAMA_STAGE_TARGET" == aarch64-pc-windows-msvc ]]; then
+  # ggml's CPU backend refuses MSVC on ARM unless GGML_NATIVE=ON, so clang
+  # compiles for the MSVC ABI and the DLLs import the same host runtime as the
+  # x64 build. armv8.2-a is the floor of Windows on ARM laptops. OpenMP is off,
+  # so ggml uses its own thread pool and no OpenMP runtime ships with the DLLs.
+  if ! command -v clang >/dev/null 2>&1; then
+    echo "clang is required for $LLAMA_STAGE_TARGET: add the Visual Studio component Microsoft.VisualStudio.Component.VC.Llvm.Clang to PATH" >&2
+    exit 1
+  fi
+  if [[ "${VSCMD_ARG_TGT_ARCH:-}" != arm64 ]]; then
+    echo "$LLAMA_STAGE_TARGET needs an MSVC environment that targets ARM64 (vcvarsall amd64_arm64 or arm64); VSCMD_ARG_TGT_ARCH is '${VSCMD_ARG_TGT_ARCH:-}'" >&2
+    exit 1
+  fi
+  CMAKE_ARGS+=(
+    -DCMAKE_SYSTEM_NAME=Windows
+    -DCMAKE_SYSTEM_PROCESSOR=ARM64
+    -DCMAKE_C_COMPILER=clang
+    -DCMAKE_CXX_COMPILER=clang++
+    -DCMAKE_C_COMPILER_TARGET=arm64-pc-windows-msvc
+    -DCMAKE_CXX_COMPILER_TARGET=arm64-pc-windows-msvc
+    -DCMAKE_ASM_COMPILER_TARGET=arm64-pc-windows-msvc
+    -DCMAKE_CXX_FLAGS_INIT=-DPATH_MAX=4096
+    -DGGML_NATIVE=OFF
+    -DGGML_OPENMP=OFF
+    -DGGML_CPU_ARM_ARCH=armv8.2-a
+  )
+fi
 
 case "$LLAMA_BACKEND" in
   cuda)
@@ -583,6 +641,18 @@ if [[ "$LLAMA_STAGE_FULL_REPLAY" == "ON" ]]; then
     test-skippy-tracing
     test-skippy-verify-checkpoint-retirement
   )
+  # tests/CMakeLists.txt skips these two targets on Windows shared builds
+  # because they link internal llama symbols directly.
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      if [[ "$LLAMA_LINK_MODE" != "dynamic" ]]; then
+        BUILD_TARGETS+=(test-skippy-receipt-classify test-skippy-receipt-draw)
+      fi
+      ;;
+    *)
+      BUILD_TARGETS+=(test-skippy-receipt-classify test-skippy-receipt-draw)
+      ;;
+  esac
   if [[ "$LLAMA_BACKEND" == "metal" ]]; then
     # test-backend-ops runs as the ctest skippy_backend_ops_kv_rows
     BUILD_TARGETS+=(test-skippy-cachegen-metal test-skippy-tracing-metal test-backend-ops)

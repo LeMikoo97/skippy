@@ -1,4 +1,4 @@
-From 0072bad6a4a88a6afbaa5c44e97f46936290b107 Mon Sep 17 00:00:00 2001
+From 312d12aebbb0d73645ca3c87234e204237b5bdb6 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 11:11:17 +1100
 Subject: [PATCH] skippy: preserve loader, sampling and position contracts
@@ -18,7 +18,7 @@ Subject: [PATCH] skippy: preserve loader, sampling and position contracts
  11 files changed, 182 insertions(+), 13 deletions(-)
 
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index fc5dcd389..6f8a93484 100644
+index fc5dcd3894938bfe35a9957d8295b95ba93a4910..6f8a934844112295a656a7bd33f7326d2ae1cc2e 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
 @@ -36,6 +36,8 @@ LLAMA_API uint32_t skippy_model_kv_pool_cells(const struct skippy_model * model)
@@ -31,10 +31,10 @@ index fc5dcd389..6f8a93484 100644
  
  enum skippy_kv_page_codec {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e2683df92..5ca3645bf 100644
+index 706b35ce07d944745076181e4ceee66ddb186b63..5d106837bf2cd451fa5f2339ebb7dcf128577a8d 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2421,11 +2421,6 @@ int llama_context::decode(
+@@ -2427,11 +2427,6 @@ int llama_context::decode(
  
      GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
  
@@ -46,7 +46,7 @@ index e2683df92..5ca3645bf 100644
      // TODO: this clear of the buffer can easily be forgotten - need something better
      // sync first so any in-flight async copies into embd_seq complete before it is freed
      if (!embd_seq.empty()) {
-@@ -2435,6 +2430,12 @@ int llama_context::decode(
+@@ -2441,6 +2436,12 @@ int llama_context::decode(
      output_swaps.clear();
      embd_batch_idxs.clear();
  
@@ -58,8 +58,8 @@ index e2683df92..5ca3645bf 100644
 +
      sched_reserve(graph_build_inputs);
  
-     if (t_compute_start_us == 0) {
-@@ -5066,7 +5067,7 @@ llama_context * llama_init_from_model_with_graph_inputs(
+     bool did_optimize = false;
+@@ -5076,7 +5077,7 @@ llama_context * llama_init_from_model_with_graph_inputs(
      }
  
      if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
@@ -69,7 +69,7 @@ index e2683df92..5ca3645bf 100644
          return nullptr;
      }
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 692a3bc8f..849362823 100644
+index e86784f5ac618bfc895c919118bf01ad412d2dd2..c030afcfe3822f9baf928f957f71cb88f20e7df2 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -2000,6 +2000,18 @@ bool llama_kv_cache::stage_export_kv_page(
@@ -113,10 +113,10 @@ index 692a3bc8f..849362823 100644
              desc.layer_end <= desc.layer_start ||
              static_cast<uint32_t>(desc.layer_end) > hparams.n_layer_all ||
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 0e1fe9f27..9db5329d9 100644
+index 783705c0e3533c7284d60c806ddd0f942be37e2d..4da8cde42878f662f3472a84d9cfac374396a7f4 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -1701,7 +1701,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1788,7 +1788,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
      // unmap weights that a later context still has to upload.
      size_data = 0;
      if (!ctx_map.empty()) {
@@ -129,7 +129,7 @@ index 0e1fe9f27..9db5329d9 100644
                      tensor != nullptr;
                      tensor = ggml_get_next_tensor(ctx.get(), tensor)) {
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 5f100aa46..364ae850e 100644
+index 5f100aa461bc9b0f2dfd47e84d681b016c052551..364ae850e8455830c3d9b12b5be119239d86b5ea 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -534,7 +534,7 @@ static bool skippy_should_create_native_mtp_sidecar(
@@ -142,7 +142,7 @@ index 5f100aa46..364ae850e 100644
      }
  
 diff --git a/src/skippy/sampling_config.cpp b/src/skippy/sampling_config.cpp
-index 6be5559e2..32b36bdcd 100644
+index 6be5559e23d9db28d07485eeefefd8d2af5891e4..32b36bdcd413a58b384e5e5dd483569b815452cc 100644
 --- a/src/skippy/sampling_config.cpp
 +++ b/src/skippy/sampling_config.cpp
 @@ -102,6 +102,11 @@ static common_params_sampling sampling_params(const skippy_sampling_config * con
@@ -158,7 +158,7 @@ index 6be5559e2..32b36bdcd 100644
          params.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, grammar};
      }
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index db4a27bd2..9d465e25f 100644
+index db4a27bd227e6b84c29ae9b5628ab3dcc356f391..9d465e25f0336754cd56a19bd3cc21a6eb116072 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -8,6 +8,7 @@
@@ -205,7 +205,7 @@ index db4a27bd2..9d465e25f 100644
              if (grammar) {
                  for (const bool lazy : {false, true}) {
 diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
-index 5bf099d6c..e51474720 100644
+index 93f8e4ef5ee64bec5fe9aff304cff8a9a56896bc..2636db5aed57d43b7d856b13a1809ce206d11810 100644
 --- a/tests/test-batch-alloc.cpp
 +++ b/tests/test-batch-alloc.cpp
 @@ -926,6 +926,36 @@ static void test_mrope(testing & t) {
@@ -246,7 +246,7 @@ index 5bf099d6c..e51474720 100644
          mock_memory mem;
          mem.ranges[0] = {0, 24};
 diff --git a/tests/test-graph-contract-fixture.h b/tests/test-graph-contract-fixture.h
-index 3a520bdda..252811ec1 100644
+index 3a520bddaab136148b7734df7cf12f9826322b39..252811ec1bea4a60d618eb7c32fa2a03138ae225 100644
 --- a/tests/test-graph-contract-fixture.h
 +++ b/tests/test-graph-contract-fixture.h
 @@ -41,6 +41,10 @@ static int save_graph_contract_fixture(llm_arch arch, const std::string & out, u
@@ -297,7 +297,7 @@ index 3a520bdda..252811ec1 100644
      }
      if (arch == LLM_ARCH_MIMO2 && mtp_layers) {
 diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
-index f0d28e15c..3dcc05c64 100644
+index f0d28e15c1f714cc9e772a8a53de24071ce49be6..3dcc05c647edd80e43483290ce45f8ab41798bc8 100644
 --- a/tests/test-skippy-cachegen-import.cpp
 +++ b/tests/test-skippy-cachegen-import.cpp
 @@ -143,8 +143,9 @@ std::unique_ptr<llama_kv_cache> make_cache(const llama_model & model, const llam
@@ -383,7 +383,7 @@ index f0d28e15c..3dcc05c64 100644
      std::unique_ptr<llama_kv_cache> mla_kv = make_cache(*model, mla_hparams);
      if (!populate(*mla_kv, page_token_count)) {
 diff --git a/tests/test-skippy-model-loader-accounting.cpp b/tests/test-skippy-model-loader-accounting.cpp
-index 22b92c0a8..4145b5b0b 100644
+index 22b92c0a8513c9ea5c1983d942aba98dcd0acee0..4145b5b0bb8bbd9efed37b876f5d110bf9ba9687 100644
 --- a/tests/test-skippy-model-loader-accounting.cpp
 +++ b/tests/test-skippy-model-loader-accounting.cpp
 @@ -1,5 +1,7 @@
@@ -437,6 +437,3 @@ index 22b92c0a8..4145b5b0b 100644
              !check_contextless_fallback(argv[1]) ||
              !check_exact_resident_selection(argv[1]) ||
              !check_multilane_context_capacity(argv[1])) {
--- 
-2.56.0
-

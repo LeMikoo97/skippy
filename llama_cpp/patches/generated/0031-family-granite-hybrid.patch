@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/granite-hybrid.cpp b/src/models/granite-hybrid.cpp
-index d638663afd44d774b19a2d3349eca71a652d0d21..f61e2cf83a77f2b64acab0870d9b9bbe89874298 100644
+index 8c2ce7da82854a4ed93c8c059eefcd0b744c5ea2..3f0371b75bfc700ee4d095325825fa7f60ff4ab1 100644
 --- a/src/models/granite-hybrid.cpp
 +++ b/src/models/granite-hybrid.cpp
 @@ -153,6 +153,8 @@ llama_model_granite_hybrid::graph::graph(const llm_graph_params & params) :

@@ -1,4 +1,4 @@
-From 6fb9f66aa576166f5908d86a463c4e7602b0ec7d Mon Sep 17 00:00:00 2001
+From 53a6c958328a2500d213f0df2d57ffe57f90ed9b Mon Sep 17 00:00:00 2001
 From: James Dumay <jameswdumay@gmail.com>
 Date: Mon, 21 Sep 2026 05:48:09 +1000
 Subject: [PATCH] fix(kimi-k3): name residual checkpoint activation ports
@@ -8,7 +8,7 @@ Subject: [PATCH] fix(kimi-k3): name residual checkpoint activation ports
  1 file changed, 1 insertion(+)
 
 diff --git a/src/models/kimi-k3.cpp b/src/models/kimi-k3.cpp
-index 57b950e39..3a6ddaf0e 100644
+index be64d662a776293d9e55e4690e21fc983a28ac65..e4cb022c0f2ad35f879c14f137c70b517dddfd82 100644
 --- a/src/models/kimi-k3.cpp
 +++ b/src/models/kimi-k3.cpp
 @@ -286,6 +286,7 @@ llama_model_kimi_k3::graph::graph(const llm_graph_params & params) :
@@ -19,6 +19,3 @@ index 57b950e39..3a6ddaf0e 100644
              banked = true;
          }
  
--- 
-2.56.1
-

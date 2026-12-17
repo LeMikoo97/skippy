@@ -1,0 +1,96 @@
+From 6cc36b4ed34ce848abaa6b2d9aa7f41416ea7ee8 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Mon, 30 Nov 2026 21:54:40 +1100
+Subject: [PATCH] ggml-metal: convolve a decode's rows in full threadgroups
+
+A decode's ssm_conv dispatched a threadgroup of one thread for every
+row, token and sequence: 131072 threadgroups per layer for qwen35 at 16
+sequences, each doing one four-tap dot product. Leaving the conv path
+(gather, concat, store and conv) out of qwen35's decode graph took 5.1
+ms off a 22.8 ms step at 16 sequences on an M3 Ultra, where the same
+experiment on a GB10, whose kernel already runs 128 rows to a block,
+gained 0.8 ms.
+
+Rows now go 256 to a threadgroup, one to a thread, so neighbouring
+threads also read neighbouring rows.
+
+test-backend-ops covers a decode whose rows do not fill the last
+threadgroup, and times qwen35's 16-sequence decode.
+---
+ ggml/src/ggml-metal/ggml-metal-ops.cpp |  4 +++-
+ ggml/src/ggml-metal/kernels/ssm.metal  | 12 ++++++++++--
+ tests/test-backend-ops.cpp             |  3 +++
+ 3 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 90b1f09bf2fcd701c9d61e80262ee923436dd529..1c9a257e4e3a6d23f6f3558ac2f92e23f9000e53 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -1924,7 +1924,9 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+         ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
+ 
+-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne1, ne02, 1, 1, 1);
++        const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), std::min(256, ne01));
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nth - 1)/nth, ne1, ne02, nth, 1, 1);
+     }
+ 
+     if (n_fuse > 1 && ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index b21c53b74c7b008f32f0f472ab710b66dee23002..ab277e77e7f821fa98d097a9def1128d9274cffc 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -12,10 +12,14 @@ kernel void kernel_ssm_conv_f32_f32(
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    const int64_t ir = (int64_t) tgpig.x*ntg.x + tpitg.x;
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
+ 
++    if (ir >= args.ne01) {
++        return;
++    }
++
+     const int64_t nc  = FC_ssm_conv_nc;
+   //const int64_t ncs = args.ne00;
+   //const int64_t nr  = args.ne01;
+@@ -43,10 +47,14 @@ kernel void kernel_ssm_conv_f32_f32_4(
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    const int64_t ir = (int64_t) tgpig.x*ntg.x + tpitg.x;
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
+ 
++    if (ir >= args.ne01) {
++        return;
++    }
++
+     const int64_t nc  = FC_ssm_conv_nc;
+   //const int64_t ncs = args.ne00;
+   //const int64_t nr  = args.ne01;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 95edd6a43e05ea71bcba32f93b5ea49a1eac5de1..5156e350f17812868e1e5ca482e0685a47f33b5a 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13503,6 +13503,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
+         }
+     }
++    // a decode whose rows do not fill the last threadgroup
++    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4, 1000, 3, 1}, {4, 1000, 1, 1}));
+ 
+     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
+     // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
+@@ -16273,6 +16275,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1})); // prefill
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {937, 8192, 1, 1}, {4, 8192, 1, 1})); // prefill
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1})); // generate
++    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   8192, 16, 1}, {4, 8192, 1, 1})); // generate, 16 sequences
+     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1}, true));  // prefill
+     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}, true));  // generate
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 512, 1)); // Nemotron-3-Puzzle prefill

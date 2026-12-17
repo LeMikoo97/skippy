@@ -10,6 +10,7 @@ mod generation_commit_batcher;
 mod generation_flow;
 mod generation_receipt;
 mod guardrails;
+mod inference_receipts;
 pub(crate) mod iteration_scheduler;
 mod linear_proposal;
 mod local_generation;
@@ -82,7 +83,7 @@ pub use self::speculative::{
     VerifyWindowConfig,
 };
 pub use self::speech_recognition::{SpeechRecognitionBackend, SpeechTranscriber};
-pub use self::system_one::LayaSystemOneBackend;
+pub use self::system_one::{DecisionModelBackend, LayaSystemOneBackend};
 
 #[cfg(test)]
 mod tests;

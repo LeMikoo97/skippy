@@ -1,5 +1,5 @@
-//! Real red/green coverage for `kv_integration::lifecycle`'s new observer
-//! seam (plan task 12, §8.11): proves `probe_resident_prefix`,
+//! Real red/green coverage for `kv_integration::lifecycle`'s observer
+//! seam: proves `probe_resident_prefix`,
 //! `restore_resident_prefix`, and `evict_resident_prefix_for_tokens` --
 //! genuine production call sites, not test-only fixtures -- actually
 //! notify an attached observer, and that the default (no observer) path is

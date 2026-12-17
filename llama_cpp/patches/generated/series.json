@@ -1,5 +1,5 @@
 {
-  "full_patch_sha256": "0bff8f0f1c8c0aa0497ff8edd91d1ab710cdaf399d53c3138f93a0be4e0ad24b",
+  "full_patch_sha256": "8f5d4f3f1ced7892c747e30ab0dec05324d6e9a8ee552e2db565a1ddc6ab591c",
   "generator_version": "0.5.0",
   "schema_version": 1,
   "shards": [
@@ -8,7 +8,7 @@
         "afmoe"
       ],
       "file": "0001-family-afmoe.patch",
-      "sha256": "938f2b02f0f7f3f0542e06bc82a6b1329dc09c078af2f6bb6c748000fc359bcb",
+      "sha256": "2bacbe9a2e7b8b5880036daf16b388f262be7c17d29bd314f56f8f963efab921",
       "sources": [
         "src/models/afmoe.cpp"
       ]
@@ -18,7 +18,7 @@
         "apertus"
       ],
       "file": "0002-family-apertus.patch",
-      "sha256": "ee8d335e2c22ef3da92a502a3be2978b39bc4a235675af1c32a7d8e2fd882b2d",
+      "sha256": "b637ebadbb30710cffd42204f2eaf79198d3e971b1a050751f98f316f24901ee",
       "sources": [
         "src/models/apertus.cpp"
       ]
@@ -28,7 +28,7 @@
         "arcee"
       ],
       "file": "0003-family-arcee.patch",
-      "sha256": "b5aa70fbcf05930add3f184883ee6a90f7f5d5a76531cf37fec239784ffe6a73",
+      "sha256": "b7a1c6d4404b54fb4b2acc5cf95a2c4f293d4e3c7e99ce2b898bf95c7cd0a672",
       "sources": [
         "src/models/arcee.cpp"
       ]
@@ -39,7 +39,7 @@
         "rwkv7"
       ],
       "file": "0004-family-arwkv7--rwkv7.patch",
-      "sha256": "610d1236cac421095d33c028033526d93c5a55adaaa77cc5563b3dc345bc4b93",
+      "sha256": "a6b3a52708e234eac6e87d771f235bf45baaee54ad3335922d6d77b432f5bdae",
       "sources": [
         "src/models/arwkv7.cpp"
       ]
@@ -49,7 +49,7 @@
         "bailingmoe2"
       ],
       "file": "0005-family-bailingmoe2.patch",
-      "sha256": "2ae8e7691da594ec78d8f9e58623732f9c9e5a3e110e3f5e0a23ddab227e2ef4",
+      "sha256": "bf326c0407c81722e6d6bac61033199afe4c4fd465b3e919ce4e5dfdd5e07549",
       "sources": [
         "src/models/bailingmoe2.cpp"
       ]
@@ -59,7 +59,7 @@
         "bailingmoe3"
       ],
       "file": "0006-family-bailingmoe3.patch",
-      "sha256": "b21e5b14fb7e4fef7defd514b94472a0323b17179d4e02f243f693eab945cbaa",
+      "sha256": "4e442f8f709f06ea6a788d28a8cde61a4d98e1a8a2259b3aaf58bf1cd89e5407",
       "sources": [
         "src/models/bailingmoe3.cpp"
       ]
@@ -69,7 +69,7 @@
         "bloom"
       ],
       "file": "0007-family-bloom.patch",
-      "sha256": "790196afbc2e5db5fc13248a4eacafbb2ecefefb8753d45c96eb25455fdbe5d3",
+      "sha256": "a3c568108ba058b7e792856432b48e3a9e937f48afad8a5bfb85cf9237620ece",
       "sources": [
         "src/models/bloom.cpp"
       ]
@@ -79,7 +79,7 @@
         "chameleon"
       ],
       "file": "0008-family-chameleon.patch",
-      "sha256": "da36515600ec09d2aae3a217e8128d97d1f77940e1ac011f01c3dde9827a4d2e",
+      "sha256": "38397a1716c1e03b34108d92bbbb14ddcaa2fd2b21c9133803c0034588622177",
       "sources": [
         "src/models/chameleon.cpp"
       ]
@@ -89,7 +89,7 @@
         "cohere2"
       ],
       "file": "0009-family-cohere2.patch",
-      "sha256": "08a6e721c26f58bd49e1c3d14f715fa1a8316a2ef84bc3817a4948c9c69e922e",
+      "sha256": "07b5747c177b09b4422463232a61d3e3d5946fc7a653deed1ba42538c24d6697",
       "sources": [
         "src/models/cohere2.cpp"
       ]
@@ -101,7 +101,7 @@
         "mistral4"
       ],
       "file": "0010-family-deepseek2--glm47-flash--mistral4.patch",
-      "sha256": "d95aa84e7bc7386869efb40cf864a0f17dafbb1c7118f587f29c22fe0bef89c8",
+      "sha256": "983fff9076385f737d9caa2117edd37440fdd9844770023befdaf954da9da7fd",
       "sources": [
         "src/models/deepseek2.cpp"
       ]
@@ -111,7 +111,7 @@
         "deepseek32"
       ],
       "file": "0011-family-deepseek32.patch",
-      "sha256": "1b3503117e828ce7205512b6c1cb67e3714a533ac71e106fefd9ca00277ae5ac",
+      "sha256": "15d1aad3041c602098fda5ae26bc62b19872d9c26df2686283a4bf9fe2cbc893",
       "sources": [
         "src/models/deepseek32.cpp"
       ]
@@ -121,7 +121,7 @@
         "deepseek4"
       ],
       "file": "0012-family-deepseek4.patch",
-      "sha256": "ac291099b81da530e325cda11a38a4d6264a7c46ae042a85081212a73df7cef0",
+      "sha256": "365cdae66813fe979ae04fffcdd5a82a70f2b7adaae53b0accc750085be8aa96",
       "sources": [
         "src/models/deepseek4.cpp",
         "src/models/dflash.cpp"
@@ -132,7 +132,7 @@
         "dots1"
       ],
       "file": "0013-family-dots1.patch",
-      "sha256": "379d8ad78429b74364949341b16de2ea24ac498c7c95335b17abd0c2f1b15503",
+      "sha256": "91d34251250ec5f9eb106c92cceeb18a2a3a4f33927872af1d86121246d1ca62",
       "sources": [
         "src/models/dots1.cpp"
       ]
@@ -142,7 +142,7 @@
         "ernie4-5"
       ],
       "file": "0014-family-ernie4-5.patch",
-      "sha256": "b451f17268b5f41a7720cc08fc01fd682477a6817952b7658823cc691d2c7bfa",
+      "sha256": "c1cd80e5a55d0709827b850cd8ed930495798d80865a1add48657603a3765eb8",
       "sources": [
         "src/models/ernie4-5.cpp"
       ]
@@ -152,7 +152,7 @@
         "ernie4-5-moe"
       ],
       "file": "0015-family-ernie4-5-moe.patch",
-      "sha256": "e1d8741e2d7f9ff83ca88900601fb96bd8c2907ed237aaf7e8b0354b382300b2",
+      "sha256": "93d3b00597247db487de3e39dcba68af84404b80e57877f44f15e6991f2ec4b0",
       "sources": [
         "src/models/ernie4-5-moe.cpp"
       ]
@@ -162,7 +162,7 @@
         "exaone4"
       ],
       "file": "0016-family-exaone4.patch",
-      "sha256": "8907d8552f3f7933953f8ad1e3dfc987c90afba4b8dd9dfd34fcdcaf9dba8191",
+      "sha256": "526e5f1a1f760de3d98ee3b780e15e2c03115856c0f4a4b3e13ffa4b5f3a7ec6",
       "sources": [
         "src/models/exaone4.cpp"
       ]
@@ -172,7 +172,7 @@
         "falcon-dense"
       ],
       "file": "0017-family-falcon-dense.patch",
-      "sha256": "f7806763f94c44368374cc3ebc939181d97c4465adb70ac84c2b6a48ff061870",
+      "sha256": "a8def9655557a56d383687d89aaabf7c97c57e961c9d02d8c56d1b52ef350f19",
       "sources": [
         "src/models/falcon.cpp"
       ]
@@ -182,7 +182,7 @@
         "falcon-h1"
       ],
       "file": "0018-family-falcon-h1.patch",
-      "sha256": "016e56398285118ef7c957f6a74d8e64f5af8aa27334a2658bb20daf625c53e6",
+      "sha256": "bcf00a2b77da284d867870271254eb932892007d626548369321eed99aced2e0",
       "sources": [
         "src/models/falcon-h1.cpp"
       ]
@@ -192,7 +192,7 @@
         "gemma"
       ],
       "file": "0019-family-gemma.patch",
-      "sha256": "d53592cd99ab036d786d8fb9ad0cb3525d34c8a6ecc1b50cb0d92a11d6da2867",
+      "sha256": "01c132e5ff88641c8a0dc02194494dbb6108eecbac7e941db0aaf38e4d18da57",
       "sources": [
         "src/models/gemma.cpp"
       ]
@@ -202,7 +202,7 @@
         "gemma2"
       ],
       "file": "0020-family-gemma2.patch",
-      "sha256": "cdbeaa4565ca77559d346eeeb5be3335ff1b464d830f65f2fd35c07173ab1470",
+      "sha256": "8cd4df925b2d1e5a2a210e108451e32217cc9a0023e9ccee7b7ab0027f28fa31",
       "sources": [
         "src/models/gemma2.cpp"
       ]
@@ -212,7 +212,7 @@
         "gemma3"
       ],
       "file": "0021-family-gemma3.patch",
-      "sha256": "572ed97e4b941bf3691e802a58c76b26d637f0984d9ea11302ae5b23e2bb81a2",
+      "sha256": "19a7df9434610f605319748523361919bc1c3b2939434782c721754aa38911c0",
       "sources": [
         "src/models/gemma3.cpp"
       ]
@@ -222,7 +222,7 @@
         "gemma3n"
       ],
       "file": "0022-family-gemma3n.patch",
-      "sha256": "c7cb95d328f023110b3107c09ec621074c00be72f66e10c090210a40e841e64a",
+      "sha256": "77ea6d5fe2cdc67690ec3dd562f73f4e1b4fb09ce9600b4f23b02cd08b469a6c",
       "sources": [
         "src/models/gemma3n.cpp"
       ]
@@ -232,7 +232,7 @@
         "gemma4"
       ],
       "file": "0023-family-gemma4.patch",
-      "sha256": "aa415a89669b6915fd41a900811115e7e1102ddf89d2f0f526913115a12610af",
+      "sha256": "58707788c1fbbb9d27cf40038a915581e5bc85ce9007b1dbee8e21def987b5c7",
       "sources": [
         "src/models/gemma4.cpp"
       ]
@@ -242,7 +242,7 @@
         "glm-dsa"
       ],
       "file": "0024-family-glm-dsa.patch",
-      "sha256": "b3ba3281bb0b9a08d2f7b88455e8105ae74b86a9c9a0cf44d5836ffbd72e15bc",
+      "sha256": "2dd40489d56862a8168f097c81b2fe2a2e0debb715dfd62cddd3ec2fda80d9d0",
       "sources": [
         "src/models/glm-dsa.cpp"
       ]
@@ -253,7 +253,7 @@
         "glm4-expansion"
       ],
       "file": "0025-family-glm4--glm4-expansion.patch",
-      "sha256": "4638c3db29c1574c253a91a9072a68d345859cfa4b65216e095f46d037ad1684",
+      "sha256": "5b762c4d3af2c68c3dd5c8823c8f7d6302d8d98b6d3c202a74df0a460502b52d",
       "sources": [
         "src/models/glm4.cpp"
       ]
@@ -263,7 +263,7 @@
         "glm4-expansion"
       ],
       "file": "0026-family-glm4-expansion.patch",
-      "sha256": "2e0eaf58c5deb2d31f7b7b9bdcd2542fa89097eea421d02c3d50c44b53aac07b",
+      "sha256": "f100d440d35927177e47475b87943ac801c890a4d3a09f3f077a32d76ff17e3d",
       "sources": [
         "src/models/chatglm.cpp"
       ]
@@ -273,7 +273,7 @@
         "glm45-air"
       ],
       "file": "0027-family-glm45-air.patch",
-      "sha256": "02282eea2a611b47fda7026d5befcf799f831b633394b8d3c135eea05989bd24",
+      "sha256": "440682f9ad72bc7dad0f9e130e5d9d0fdc8632a13fa08f1a32ed17779214ef96",
       "sources": [
         "src/models/glm4-moe.cpp"
       ]
@@ -283,7 +283,7 @@
         "gpt-oss"
       ],
       "file": "0028-family-gpt-oss.patch",
-      "sha256": "5c2770c6a283f6026b1e18aac6dbcfa2cd9d02adde8600b27f5b8bca895ecaef",
+      "sha256": "a4eee16bc8d0f46449f953389ca73c240a1f3527b4c8a706e7790cbec4e9221e",
       "sources": [
         "src/models/openai-moe.cpp"
       ]
@@ -293,7 +293,7 @@
         "gptneox"
       ],
       "file": "0029-family-gptneox.patch",
-      "sha256": "26e8440cc64c23ff5ab7f6621b6804d17cec2bb1ba089b6bc3fb11d010f65759",
+      "sha256": "383747ecb395bc8824cb288d4861775377f0abb4b78c7c095c7285e6c042c847",
       "sources": [
         "src/models/gptneox.cpp"
       ]
@@ -305,7 +305,7 @@
         "minicpm"
       ],
       "file": "0030-family-granite-dense--granite-moe--minicpm.patch",
-      "sha256": "3f1b4d4077216a61218f31905ef96542b2d5f91b530960d84c51fe6ef1ee1afc",
+      "sha256": "56b8bc1c990b379c03dcc3ca948db897e3dac6108dc9cb8c2000e62c0d4b5c38",
       "sources": [
         "src/models/granite.cpp"
       ]
@@ -315,7 +315,7 @@
         "granite-hybrid"
       ],
       "file": "0031-family-granite-hybrid.patch",
-      "sha256": "2f33aa8b70ec9aaa8128ef27fe39310fd68641ad6a330f35018ee804048977a4",
+      "sha256": "45b6a165f26ca8aa0f5a646f7aa20ee910317bf14293584adba8a85ca5e336ca",
       "sources": [
         "src/models/granite-hybrid.cpp"
       ]
@@ -325,7 +325,7 @@
         "granite-swa"
       ],
       "file": "0032-family-granite-swa.patch",
-      "sha256": "d5a4757c7240907c04dead201c4809926b58dd163b9481478f547c5f26304c56",
+      "sha256": "5223ff27efca0cb77cb079d7b4f4b9566ee38c0a849fe2a9f450ab9133ee12bc",
       "sources": [
         "src/models/granite-swa.cpp"
       ]
@@ -335,7 +335,7 @@
         "granite-switch"
       ],
       "file": "0033-family-granite-switch.patch",
-      "sha256": "85e3193e9b0c2a9456c2b34811582af51a701c9ddcb2509df1b02f2af90c491d",
+      "sha256": "e7fb15b7a09430e08f0ac43622cf41ad6695ddf5c22b2c8b6f6ded137d68b734",
       "sources": [
         "src/models/granite-switch.cpp"
       ]
@@ -345,7 +345,7 @@
         "grovemoe"
       ],
       "file": "0034-family-grovemoe.patch",
-      "sha256": "568fcaec74ff989baa792df65fd7bb8d4e1556a9563c25e8abc852fb1abc9a2e",
+      "sha256": "ebe73db11a2081d826148410c38afb295aa57e6fb4f11b858d49efb7e89a6275",
       "sources": [
         "src/models/grovemoe.cpp"
       ]
@@ -355,7 +355,7 @@
         "hunyuan-dense"
       ],
       "file": "0035-family-hunyuan-dense.patch",
-      "sha256": "9b3d25311aafcf934ff1be1e50eb2dd7c13e87836d4c63c735acdd5c82dcbb0b",
+      "sha256": "322255821bd797d3210e46d27f16b94fcb3cf642673684308fc1886e36efeced",
       "sources": [
         "src/models/hunyuan-vl.cpp"
       ]
@@ -365,7 +365,7 @@
         "hy-v3"
       ],
       "file": "0036-family-hy-v3.patch",
-      "sha256": "c75ee7bd8238e5f1f57c6979faf166019958592a24665ff1849c7c3ba199d32c",
+      "sha256": "8355ba23657a8d6502d965cc21c45fa46ac79fa9d8155a46ae2b001c4e8c6374",
       "sources": [
         "src/models/hy-v3.cpp"
       ]
@@ -375,7 +375,7 @@
         "inkling"
       ],
       "file": "0037-family-inkling.patch",
-      "sha256": "836630a4c3279a560f0db40bdabd4cfc9d5d1411d41761aff334c716805bf473",
+      "sha256": "d7d0bf3dc90249f36655b55282e7feb48ceefdd439a3630ebab2f9e3d7124e22",
       "sources": [
         "src/models/inkling.cpp"
       ]
@@ -385,7 +385,7 @@
         "internlm2"
       ],
       "file": "0038-family-internlm2.patch",
-      "sha256": "ebfee2813faa89982e5e56f36fe768fd896a04645e2cd316eb0a780b2d71fef7",
+      "sha256": "749e31720a48df23229689bcde52016104c0d08041cdb7db34e1f394f65e1267",
       "sources": [
         "src/models/internlm2.cpp"
       ]
@@ -395,7 +395,7 @@
         "jais"
       ],
       "file": "0039-family-jais.patch",
-      "sha256": "c0f1e395aeabd7036ee91a5aa945365c47be43e3df6342944c19b0aa4918a80c",
+      "sha256": "9759c8eda8334846a437fb0e046ba590ed08fce69244e3ef040aee48a5a41786",
       "sources": [
         "src/models/jais.cpp"
       ]
@@ -405,7 +405,7 @@
         "jais2"
       ],
       "file": "0040-family-jais2.patch",
-      "sha256": "31d23be525c97b0d185c99ad5d2ec1af0240e46e5bb319bd2a01e7aab349cd0b",
+      "sha256": "5675bb8e13b35b55d2f89bb49e75fb5deb9be509312c5bf87632f0308aa516b1",
       "sources": [
         "src/models/jais2.cpp"
       ]
@@ -415,7 +415,7 @@
         "jamba2"
       ],
       "file": "0041-family-jamba2.patch",
-      "sha256": "4064a32380c995793b0d5debd7a3929f7e4aee24795848f422df435da6dba3c2",
+      "sha256": "c3ea2767fc880e0ed185a738367c61088823a4256896e91399af03676a940b30",
       "sources": [
         "src/models/jamba.cpp"
       ]
@@ -425,7 +425,7 @@
         "kimi-k3"
       ],
       "file": "0042-family-kimi-k3.patch",
-      "sha256": "2bf6290aed4f6d178d0fbae7bf4e3582f43969638d32880dfb5d6e05c8d6800c",
+      "sha256": "9396cae5e6526fb5b7d1a9385aa4cdde662293dc22e347f02bb1288c2514b7b1",
       "sources": [
         "src/models/kimi-k3.cpp"
       ]
@@ -435,7 +435,7 @@
         "kimi-linear"
       ],
       "file": "0043-family-kimi-linear.patch",
-      "sha256": "bded431df5ff138ac8409adb2cf60e057144067f138e31599055e03ae9616f00",
+      "sha256": "78c7cc614d36610d1b4a15ef3d6b531b8893b5c52eab5ab0dde54ffb462fcb93",
       "sources": [
         "src/models/kimi-linear.cpp"
       ]
@@ -445,7 +445,7 @@
         "laguna"
       ],
       "file": "0044-family-laguna.patch",
-      "sha256": "86a8343ebd0b733a8a55f6418cb75fb833822211bf9291229b9b8c51af331afb",
+      "sha256": "1fb6db0a0d2a3f2cbaa563f313b65cea788bc58362175dc70b857f734383bb26",
       "sources": [
         "src/models/laguna.cpp"
       ]
@@ -457,7 +457,7 @@
         "lfm2-vl"
       ],
       "file": "0045-family-lfm2--lfm2-moe--lfm2-vl.patch",
-      "sha256": "df34e4470be04a4dc5a1803ef9d3c8f7fdd6942dd37a663742355aa6bfcb7398",
+      "sha256": "3e5ab556f54b2e8e08a04a2d7e0d145b5bc8024496ddd4a72ccd2b129aaae0c6",
       "sources": [
         "src/models/lfm2.cpp"
       ]
@@ -467,7 +467,7 @@
         "llama"
       ],
       "file": "0046-family-llama.patch",
-      "sha256": "e4869daa5184a7f821f74bc00a55d1091ab51c5538adf23d58b6e5d19182d920",
+      "sha256": "893f65cddbe48038291ef1456903b9738b56757a9c28cc538d29c691fe5316bf",
       "sources": [
         "src/models/llama.cpp"
       ]
@@ -478,7 +478,7 @@
         "olmo2"
       ],
       "file": "0047-family-llama--olmo2.patch",
-      "sha256": "321c791d4f3583cd65eb70bba4d981ab3b49771fcf174091b1a28f76599d8bcc",
+      "sha256": "6f7e9bbb650b6f055a95c994ddba80828dd42b1149d8231ac0aafc5032774b6d",
       "sources": [
         "src/models/olmo2.cpp"
       ]
@@ -488,7 +488,7 @@
         "llama4"
       ],
       "file": "0048-family-llama4.patch",
-      "sha256": "feb748bcd5d49b35146e0d7fdb64c8ca654434fbba0128a91833baa8edc0f0b5",
+      "sha256": "cc03e04b1ffcd3ac739055dafa7c7113421d51a63a07f06cffd791f35789bc99",
       "sources": [
         "src/models/llama4.cpp"
       ]
@@ -498,7 +498,7 @@
         "maincoder"
       ],
       "file": "0049-family-maincoder.patch",
-      "sha256": "85570c511f7649d196aed2aa5d74d3807e6b74e4dbe4a6d25808827fad4038b7",
+      "sha256": "c116eb7c83156e044361c32e2cba8df818171a262f014a34c94f2bab3bf08562",
       "sources": [
         "src/models/maincoder.cpp"
       ]
@@ -509,7 +509,7 @@
         "mamba2"
       ],
       "file": "0050-family-mamba--mamba2.patch",
-      "sha256": "e44972ca305cd42971f8579b3d3caa06ca73cac2503582334d2d632dddc608a8",
+      "sha256": "f755a09d1d4454b952b071936ec8ffb421128d0ba2d111eb275215999abdc604",
       "sources": [
         "src/models/mamba.cpp"
       ]
@@ -519,7 +519,7 @@
         "mellum"
       ],
       "file": "0051-family-mellum.patch",
-      "sha256": "3acf68c74a77d8f822e8166d1c9763b727da4b74631d245b814d1bc42a13c3a9",
+      "sha256": "1267b9caca7a998e78576eedaa180e7fbf0c7f32b35c139fe0273edc2e60f5fe",
       "sources": [
         "src/models/mellum.cpp"
       ]
@@ -529,7 +529,7 @@
         "mimo2"
       ],
       "file": "0052-family-mimo2.patch",
-      "sha256": "056e3cc3e7b4297df4c8f057e079a113f4e65b73f61bdf0d12a921c60416036c",
+      "sha256": "4eda7cb53da815be1d846b06e921738fe649a57c2c881d738da5499b991dcd8b",
       "sources": [
         "src/models/mimo2.cpp"
       ]
@@ -539,7 +539,7 @@
         "minicpm3"
       ],
       "file": "0053-family-minicpm3.patch",
-      "sha256": "e32eea8607497d89beedb5e6d1caba94bcc6504861a2892e366b05f7108973c2",
+      "sha256": "849293b29a2f305d20301e4a5dabb9402967ad0c798e74f3178f2df338dd19c2",
       "sources": [
         "src/models/minicpm3.cpp"
       ]
@@ -549,7 +549,7 @@
         "minimax-m2"
       ],
       "file": "0054-family-minimax-m2.patch",
-      "sha256": "522cfb132985f67090b5d608d8395f78896d39eb8a39b804516266bac14bd168",
+      "sha256": "2fa688a425887d0068b877e014f6e2af64db28940830b5d409aaeeb82b6b3fcf",
       "sources": [
         "src/models/minimax-m2.cpp"
       ]
@@ -559,7 +559,7 @@
         "minimax-m3"
       ],
       "file": "0055-family-minimax-m3.patch",
-      "sha256": "4865e0aff8b385b6cc1d65e0d3be78ecbce4aa7a405684653cde105419be997d",
+      "sha256": "a9d86ff7316e7768c0415209734b592f845eea589b934e4f9d78d2e4cac54c55",
       "sources": [
         "src/models/minimax-m3.cpp"
       ]
@@ -570,7 +570,7 @@
         "mistral3"
       ],
       "file": "0056-family-mistral-small--mistral3.patch",
-      "sha256": "c1d3c40c5ebc3075d95b864af1f8030f295080d37b536c40154535f7eb82f627",
+      "sha256": "caf5f0ea333e2a2e03a9dd52fdb6538ce0482a4f78f5c84336987963fa7d288e",
       "sources": [
         "src/models/mistral3.cpp"
       ]
@@ -580,7 +580,7 @@
         "mpt"
       ],
       "file": "0057-family-mpt.patch",
-      "sha256": "ec50f60eb8a712f9f8c78d8a90ed99604882b08a12302cab8bb5ffaf70ec269d",
+      "sha256": "a3cf9d9f61f5f790049e1f75a8327e4d55f326322d31b3679d84af92be2e5e7e",
       "sources": [
         "src/models/mpt.cpp"
       ]
@@ -590,7 +590,7 @@
         "muse-glimmer"
       ],
       "file": "0058-family-muse-glimmer.patch",
-      "sha256": "dbcb81b8f5faf48d760e270a80d4c2110102318b47ec8b0324a7e7beddd8d364",
+      "sha256": "dce2a194156c2d9f12ea00629b40fc7621dd85734ceb40edcca0c3037a8a358e",
       "sources": [
         "src/models/muse-glimmer.cpp"
       ]
@@ -601,7 +601,7 @@
         "nemotron-nano"
       ],
       "file": "0059-family-nemotron--nemotron-nano.patch",
-      "sha256": "590bd9686b8d6156b1f432cfc4ab99d38ee2395b80ffd72a2909841b53b36d82",
+      "sha256": "37f2a3883899e92e8ebcb3ab69df1ffa3196971423dcf3dd803f57df2ab144f8",
       "sources": [
         "src/models/nemotron-h.cpp"
       ]
@@ -611,7 +611,7 @@
         "nemotron-expansion"
       ],
       "file": "0060-family-nemotron-expansion.patch",
-      "sha256": "8d47eda66876506080e7f68a31bbead40aa87fe83199a57ee8bf8f7efcf327b6",
+      "sha256": "aa0187cea7d82c13d6ab6c8433c73fec64a4b231d728a1c59b9577eee10d6eac",
       "sources": [
         "src/models/nemotron.cpp"
       ]
@@ -621,7 +621,7 @@
         "phi2"
       ],
       "file": "0061-family-phi2.patch",
-      "sha256": "4869029e0b1c3363a4ba3473713a7b5f90068442c97110853e5132b6052635d4",
+      "sha256": "372fbf4980acd45f240a4435b15d0903421b2c11cff66cbe2c703370452d664e",
       "sources": [
         "src/models/phi2.cpp"
       ]
@@ -632,7 +632,7 @@
         "phi4"
       ],
       "file": "0062-family-phi3--phi4.patch",
-      "sha256": "6c047a7df4796c73d780ce2f262764463747eec5e3a2b5b7eeaf7d019a6594cc",
+      "sha256": "954eb5bc44470b304c2b756cbeb4f8c2f21f0774ede5c912f9034999c93fe7d2",
       "sources": [
         "src/models/phi3.cpp"
       ]
@@ -642,7 +642,7 @@
         "qwen2"
       ],
       "file": "0063-family-qwen2.patch",
-      "sha256": "b2d61f84a99eec3df30e3e5aff99033cfeb64034c0487bc39b8c7ed9eeb8ab98",
+      "sha256": "8ec0bec01171dd135ea128b881dcf9a6d68240e3107ccf5898eeb05d32b3cd89",
       "sources": [
         "src/models/qwen2.cpp"
       ]
@@ -652,7 +652,7 @@
         "qwen2-moe"
       ],
       "file": "0064-family-qwen2-moe.patch",
-      "sha256": "eef6258f5bb87046144e146bf9ee8d2f6ccda05070c810dbc6693c65aed7b36f",
+      "sha256": "b510ed36e4216afaba16e330c2f60931054ad8d4658370b07c551e6d38ee27eb",
       "sources": [
         "src/models/qwen2moe.cpp"
       ]
@@ -662,7 +662,7 @@
         "qwen2-vl"
       ],
       "file": "0065-family-qwen2-vl.patch",
-      "sha256": "4745ebddcad397cf6ca4d3c523d0f4e980b629fca20be2d9e9dd4c5b1bbf0afd",
+      "sha256": "d418583451b4ab1885d8ee2d1917e196e3dd0cc63aa5236432fc130c97ec0d2e",
       "sources": [
         "src/models/qwen2vl.cpp"
       ]
@@ -672,7 +672,7 @@
         "qwen3-dense"
       ],
       "file": "0066-family-qwen3-dense.patch",
-      "sha256": "e3285c58884c48b9252a0821ee3241b646ac92ce7923fda1027b8e9819d0dd08",
+      "sha256": "9ec1fef0a4ffe4df1483436bb759437a9e2ea0f8949301183ee3568709a5d06d",
       "sources": [
         "src/models/qwen3.cpp"
       ]
@@ -682,7 +682,7 @@
         "qwen3-moe"
       ],
       "file": "0067-family-qwen3-moe.patch",
-      "sha256": "50c5ab5dff404f4dd64a85453d1cfd11e0e59ceb1a593a95ee6ceff2bee0a8f0",
+      "sha256": "817551e761175a85ac124e5290dd0324f32d0c3b9e685bc10925c6be60ef39ec",
       "sources": [
         "src/models/qwen3moe.cpp"
       ]
@@ -692,7 +692,7 @@
         "qwen3-next"
       ],
       "file": "0068-family-qwen3-next.patch",
-      "sha256": "eeb8f8f4de3ebe72cee9b49e1b44bfe018e7329fa546fa27194c52537ad2d93e",
+      "sha256": "9f5453a2f761281e70a24c36edad5a5b7290f5d66a71b9cff2349d9bbad750ca",
       "sources": [
         "src/models/qwen3next.cpp"
       ]
@@ -702,7 +702,7 @@
         "qwen3-vl"
       ],
       "file": "0069-family-qwen3-vl.patch",
-      "sha256": "780670f4f552fd53deca5de88a23333b00767b2097df4db7087331e3bb1c5ec9",
+      "sha256": "d38f3c2cd3213f276525d2c8e640a3caf30a90c430668278e2d2b7c140c704fd",
       "sources": [
         "src/models/qwen3vl.cpp"
       ]
@@ -712,7 +712,7 @@
         "qwen35"
       ],
       "file": "0070-family-qwen35.patch",
-      "sha256": "378366e6236c4da47143ecf2a3383411a27261bb7c25a0528928b7b24434d5b6",
+      "sha256": "67ba8b7f7d435b819e1ba3e491df4e1b9ecfc309113e655b2eaf46e15556734a",
       "sources": [
         "src/models/qwen35.cpp"
       ]
@@ -722,7 +722,7 @@
         "qwen35moe"
       ],
       "file": "0071-family-qwen35moe.patch",
-      "sha256": "34ee142c08aebcd74246575472b4e02a8bfd8bf66c44763e1d22d90551871c93",
+      "sha256": "f05ccd541dd4f899be0ac1b2d9768fb2652b8fb8e4cdb8912c512ffabf41068b",
       "sources": [
         "src/models/qwen35moe.cpp"
       ]
@@ -732,7 +732,7 @@
         "qwen3vlmoe"
       ],
       "file": "0072-family-qwen3vlmoe.patch",
-      "sha256": "4c393f169d4861dce76415e00c6d65f1318c00c4bf930f2eeb1f4a0dbcdb0c76",
+      "sha256": "5af929715c64a1f628d0bb384dd3c0fe63204b55311cb4d131c62e39575e57b0",
       "sources": [
         "src/models/qwen3vlmoe.cpp"
       ]
@@ -742,7 +742,7 @@
         "qwen4exp"
       ],
       "file": "0073-family-qwen4exp.patch",
-      "sha256": "f7c8c96096a686996003574066a0d74297d4f61aa3c74a6a6d38d0b9479ccd07",
+      "sha256": "596c27f0b4bc7753cf333609b7d7f3880045824d7a22596c7996c583452f3fd9",
       "sources": [
         "src/models/qwen4exp.cpp"
       ]
@@ -752,7 +752,7 @@
         "rwkv6"
       ],
       "file": "0074-family-rwkv6.patch",
-      "sha256": "7e635625559debbec6eb06fa26e47d5fd46f7234bb7fce684d11293ef5a19f87",
+      "sha256": "59c26dba82861232d18a4151441c131c8f8a29ff7b2848f66547bea739b2984b",
       "sources": [
         "src/models/rwkv6.cpp",
         "src/models/rwkv6qwen2.cpp"
@@ -763,7 +763,7 @@
         "rwkv7"
       ],
       "file": "0075-family-rwkv7.patch",
-      "sha256": "141d3a6176d59ba25ca749656518a127e52944ab80a3aa7587cea473fd471c79",
+      "sha256": "7289033cae4c08d0e38982e2f4969df039678c6c306e38005cd43366656bbdc8",
       "sources": [
         "src/models/rwkv7.cpp"
       ]
@@ -773,7 +773,7 @@
         "smollm3"
       ],
       "file": "0076-family-smollm3.patch",
-      "sha256": "5b7096dc148796232efe34b101a84716b4287ce707bcd43689c5ce8cc14c2614",
+      "sha256": "1a3a6f2e6cdfc1db49ceb0093dd013b15873621eab6f66e91785a05120c783f0",
       "sources": [
         "src/models/smollm3.cpp"
       ]
@@ -783,7 +783,7 @@
         "spark2-5"
       ],
       "file": "0077-family-spark2-5.patch",
-      "sha256": "d707bada11aaee29e56fd5ef03f393498b59779350155d8743e249a63d85899f",
+      "sha256": "67de86a105d6a3778539bfc80303f7c0edf7c116361848ee8f5325aaaabc7d53",
       "sources": [
         "src/models/spark2-5.cpp"
       ]
@@ -793,7 +793,7 @@
         "stablelm"
       ],
       "file": "0078-family-stablelm.patch",
-      "sha256": "f04eec145dfd0131bccba463317d89f19b88b004de4fce494c9f369235374408",
+      "sha256": "869cef6db1e1590f76e2877a0508ce0cdea63d1eb050ac8246bb4eae18a63dca",
       "sources": [
         "src/models/stablelm.cpp"
       ]
@@ -803,7 +803,7 @@
         "starcoder2"
       ],
       "file": "0079-family-starcoder2.patch",
-      "sha256": "867ba57da47db5d35887c2b397176e431de595607c3e10ebb1bc98cc4f092f5c",
+      "sha256": "e899be635ee30b70b33e824056e3ac029ff1bc1ee88a2e21c7030f0b3a28d25b",
       "sources": [
         "src/models/starcoder2.cpp"
       ]
@@ -813,7 +813,7 @@
         "step35"
       ],
       "file": "0080-family-step35.patch",
-      "sha256": "d4b2774705bc637355d082e6d5b5b0a91d52f9656a6622c7cb30b32472c92922",
+      "sha256": "a575217edbc39bc090f930c0496438068c1cc721a222185eb5cb76cbb46cb61d",
       "sources": [
         "src/models/step35.cpp"
       ]
@@ -821,7 +821,7 @@
     {
       "families": [],
       "file": "0081-family-unmapped.patch",
-      "sha256": "80d983665136bb424c3b8a1080d105b20eafe3a2b7f5e7dd31785f6896a4d043",
+      "sha256": "5bef349e8a96cd01ccc917e5f1b7905f0d42c4805e99bc68c5e6965a4d4145ae",
       "sources": [
         "src/models/arctic.cpp",
         "src/models/baichuan.cpp",
@@ -853,6 +853,7 @@
         "src/models/gpt2.cpp",
         "src/models/grok.cpp",
         "src/models/hunyuan-moe.cpp",
+        "src/models/hy-v4-flash.cpp",
         "src/models/hy-v4.cpp",
         "src/models/inkling2.cpp",
         "src/models/k2-horizon.cpp",
@@ -884,6 +885,7 @@
         "src/models/plm.cpp",
         "src/models/pockettts.cpp",
         "src/models/qwen.cpp",
+        "src/models/raon1-mini.cpp",
         "src/models/refact.cpp",
         "src/models/ricursive.cpp",
         "src/models/rnd1.cpp",

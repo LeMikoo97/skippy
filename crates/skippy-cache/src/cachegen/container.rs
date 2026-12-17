@@ -406,7 +406,7 @@ mod tests {
         );
     }
 
-    /// scama re-review blocker 1, reproduced exactly: a NaN calibration
+    /// Boundary-refusal case, reproduced exactly: a NaN calibration
     /// minimum, a negative scale, and a 92-byte container claiming
     /// billions of decoded values must all be refused at the boundary —
     /// `container_calibration` and `decoded_value_count` are capability
@@ -448,8 +448,8 @@ mod tests {
         }
 
         // dims=16, rows=u32::MAX, every histogram entry u32::MAX, a
-        // 4-byte stream: the exact shape that used to decode as
-        // 68,719,476,720 values.
+        // 4-byte stream: a shape that must be refused rather than
+        // decoded as 68,719,476,720 values.
         let mut bomb = vec![0u8; HEADER_LEN + 4];
         bomb[0..4].copy_from_slice(&MAGIC);
         bomb[4..6].copy_from_slice(&(dims as u16).to_le_bytes());
@@ -490,7 +490,7 @@ mod tests {
         payload
     }
 
-    /// scama's remaining blocker, bounded at both edges of the ceiling.
+    /// The remaining boundary case, bounded at both edges of the ceiling.
     /// Exactly `MAX_DECODED_VALUES` (65536 x 256) must be admitted by the
     /// boundary probes; exactly one value more (16777217 == 97 x 172961,
     /// a real shape, not a truncation artifact) must be refused by every
@@ -531,7 +531,7 @@ mod tests {
     }
 
     /// The encoder enforces the same ceiling before any work — the
-    /// symmetric half of the blocker. The direct probe covers the exact
+    /// symmetric half of the boundary rule. The direct probe covers the exact
     /// +1 edge without materializing the tile; the end-to-end call proves
     /// the encoder actually routes through it (33.5 MB of f16 input is
     /// refused before the f32 conversion, so the test stays cheap).
@@ -602,7 +602,7 @@ mod tests {
 
         // A histogram that plausibly formats but does not sum to the
         // declared tile is refused at parse, before any table is built:
-        // this is the bounded-normalization contract (scama blocker 2).
+        // this is the bounded-normalization contract.
         let mut total_lie = encoded.clone();
         let lie_position = FIXED_HEADER_LEN + 4 * 3;
         let current = u32::from_le_bytes(
@@ -619,7 +619,7 @@ mod tests {
         );
     }
 
-    /// The exact shape scama's review measured and the spike reports:
+    /// The exact measured shape, matching the spike reports:
     /// 4096 rows x 128 dims, end to end through the real CGv1 container,
     /// not a bypass. This is the regression for the u16 histogram cap.
     #[test]

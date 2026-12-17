@@ -1,12 +1,17 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use super::{CachedFileInfo, CachedRepoInfo, CachedRevisionInfo, HFCacheInfo};
+use super::{CacheScanWarning, CachedFileInfo, CachedRepoInfo, CachedRevisionInfo, HFCacheInfo};
 
 pub(crate) struct CacheLock {
     _file: File,
+}
+
+pub(crate) struct PointerResult {
+    pub(crate) references_blob: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,14 +21,10 @@ pub(crate) enum PartialDownloadState {
     Restart,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PointerSource {
-    ExistingBlob,
-    NewBlob,
-}
-
 pub(crate) fn incomplete_path(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.incomplete", path.display()))
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".incomplete");
+    PathBuf::from(name)
 }
 
 pub(crate) fn partial_download_state(
@@ -81,6 +82,36 @@ pub(crate) async fn write_ref(
     revision: &str,
     commit_hash: &str,
 ) -> crate::error::HFResult<()> {
+    let _lock = lock_refs(cache_dir, repo_folder).await?;
+    write_ref_locked(cache_dir, repo_folder, revision, commit_hash)
+}
+
+pub(crate) async fn write_ref_if_current(
+    cache_dir: &Path,
+    repo_folder: &str,
+    revision: &str,
+    expected: Option<&[u8]>,
+    commit_hash: &str,
+) -> crate::error::HFResult<()> {
+    let _lock = lock_refs(cache_dir, repo_folder).await?;
+    if read_ref_bytes(cache_dir, repo_folder, revision)?.as_deref() == expected {
+        write_ref_locked(cache_dir, repo_folder, revision, commit_hash)?;
+    }
+    Ok(())
+}
+
+async fn lock_refs(cache_dir: &Path, repo_folder: &str) -> crate::error::HFResult<CacheLock> {
+    // Distinct revision spellings can address the same file on case-insensitive
+    // filesystems. Serialize ref writes across this repository.
+    acquire_lock(cache_dir, &format!("{repo_folder}/refs"), "write").await
+}
+
+fn write_ref_locked(
+    cache_dir: &Path,
+    repo_folder: &str,
+    revision: &str,
+    commit_hash: &str,
+) -> crate::error::HFResult<()> {
     let path = ref_path(cache_dir, repo_folder, revision);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -102,6 +133,19 @@ pub(crate) fn read_ref_sync(
     repo_folder: &str,
     revision: &str,
 ) -> crate::error::HFResult<Option<String>> {
+    read_ref_bytes(cache_dir, repo_folder, revision)?
+        .as_deref()
+        .map(|bytes| parse_ref_commit(bytes).map(str::to_owned))
+        .transpose()
+}
+
+// Keep the observed bytes for conditional writes, even when the commit is
+// malformed. An unchanged legacy ref can then be repaired safely.
+pub(crate) fn read_ref_bytes(
+    cache_dir: &Path,
+    repo_folder: &str,
+    revision: &str,
+) -> crate::error::HFResult<Option<Vec<u8>>> {
     use std::io::Read as _;
     let safe = |value: &str| {
         !value.is_empty()
@@ -134,25 +178,37 @@ pub(crate) fn read_ref_sync(
             "cached reference must be a bounded regular file".into(),
         ));
     }
-    let mut content = String::new();
-    file.take(129).read_to_string(&mut content)?;
-    let commit = content.trim();
-    if content.len() > 128 || !is_commit_hash(commit) {
+    let mut content = Vec::new();
+    file.take(129).read_to_end(&mut content)?;
+    if content.len() > 128 {
+        return Err(crate::error::HFError::InvalidParameter(
+            "cached reference must be a bounded regular file".into(),
+        ));
+    }
+    Ok(Some(content))
+}
+
+pub(crate) fn parse_ref_commit(bytes: &[u8]) -> crate::error::HFResult<&str> {
+    let commit = std::str::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        .trim();
+    if !is_commit_hash(commit) {
         return Err(crate::error::HFError::InvalidParameter(
             "cached reference is not an immutable commit".into(),
         ));
     }
-    Ok(Some(commit.to_owned()))
+    Ok(commit)
 }
 
 pub(crate) async fn create_pointer_symlink(
+    _lock: &CacheLock,
     cache_dir: &Path,
     repo_folder: &str,
     commit_hash: &str,
     filename: &str,
     etag: &str,
-    source: PointerSource,
-) -> crate::error::HFResult<()> {
+    new_blob: bool,
+) -> crate::error::HFResult<PointerResult> {
     let pointer = snapshot_path(cache_dir, repo_folder, commit_hash, filename);
     if let Some(parent) = pointer.parent() {
         std::fs::create_dir_all(parent)?;
@@ -162,42 +218,48 @@ pub(crate) async fn create_pointer_symlink(
     let relative = pathdiff::diff_paths(&blob, pointer_parent).unwrap_or_else(|| blob.clone());
     let _ = std::fs::remove_file(&pointer);
     #[cfg(not(windows))]
-    let _ = source;
+    let _ = new_blob;
 
     #[cfg(not(windows))]
     {
         match std::os::unix::fs::symlink(&relative, &pointer) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
+            Ok(()) => Ok(PointerResult {
+                references_blob: true,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(PointerResult {
+                references_blob: true,
+            }),
+            Err(e) => Err(e.into()),
         }
     }
     #[cfg(windows)]
     {
         match std::os::windows::fs::symlink_file(&relative, &pointer) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => create_pointer_without_symlink(&blob, &pointer, source)?,
+            Ok(()) => Ok(PointerResult {
+                references_blob: true,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(PointerResult {
+                references_blob: pointer.symlink_metadata()?.file_type().is_symlink(),
+            }),
+            Err(_) => create_pointer_without_symlink(&blob, &pointer, new_blob),
         }
     }
-    Ok(())
 }
 
 #[cfg(any(windows, test))]
 fn create_pointer_without_symlink(
     blob: &Path,
     pointer: &Path,
-    source: PointerSource,
-) -> crate::error::HFResult<()> {
-    match source {
-        PointerSource::ExistingBlob => {
-            std::fs::copy(blob, pointer)?;
-        }
-        PointerSource::NewBlob => {
-            std::fs::rename(blob, pointer)?;
-        }
+    new_blob: bool,
+) -> crate::error::HFResult<PointerResult> {
+    if new_blob {
+        std::fs::rename(blob, pointer)?;
+    } else {
+        std::fs::copy(blob, pointer)?;
     }
-    Ok(())
+    Ok(PointerResult {
+        references_blob: false,
+    })
 }
 
 pub(crate) fn is_commit_hash(revision: &str) -> bool {
@@ -302,11 +364,16 @@ struct BlobInfo {
     modified: SystemTime,
 }
 
-fn resolve_blob_info(file_path: &Path) -> Result<BlobInfo, String> {
-    let resolved = std::fs::canonicalize(file_path)
-        .map_err(|e| format!("Cannot resolve {}: {}", file_path.display(), e))?;
-    let meta = std::fs::metadata(&resolved)
-        .map_err(|e| format!("Cannot read blob for {}: {}", file_path.display(), e))?;
+fn resolve_blob_info(file_path: &Path) -> Result<BlobInfo, CacheScanWarning> {
+    let resolved =
+        std::fs::canonicalize(file_path).map_err(|e| CacheScanWarning::UnresolvablePointer {
+            path: file_path.to_path_buf(),
+            source: Arc::new(e),
+        })?;
+    let meta = std::fs::metadata(&resolved).map_err(|e| CacheScanWarning::UnreadableBlob {
+        path: file_path.to_path_buf(),
+        source: Arc::new(e),
+    })?;
     Ok(BlobInfo {
         blob_path: resolved,
         size: meta.len(),
@@ -315,7 +382,7 @@ fn resolve_blob_info(file_path: &Path) -> Result<BlobInfo, String> {
     })
 }
 
-fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<String>) -> Vec<CachedFileInfo> {
+fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<CacheScanWarning>) -> Vec<CachedFileInfo> {
     let mut files = Vec::new();
     let mut stack = vec![snap_path.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -335,8 +402,8 @@ fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<String>) -> Vec<CachedFile
 
                 let blob = match resolve_blob_info(&file_path) {
                     Ok(b) => b,
-                    Err(msg) => {
-                        warnings.push(msg);
+                    Err(warning) => {
+                        warnings.push(warning);
                         continue;
                     }
                 };
@@ -356,6 +423,17 @@ fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<String>) -> Vec<CachedFile
 }
 
 pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> crate::error::HFResult<HFCacheInfo> {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return scan_cache_dir_blocking(cache_dir);
+    };
+    let cache_dir = cache_dir.to_path_buf();
+    runtime
+        .spawn_blocking(move || scan_cache_dir_blocking(&cache_dir))
+        .await
+        .map_err(|e| crate::error::HFError::Other(format!("Cache scan task failed: {e}")))?
+}
+
+fn scan_cache_dir_blocking(cache_dir: &Path) -> crate::error::HFResult<HFCacheInfo> {
     let mut repos = Vec::new();
     let mut warnings = Vec::new();
     let mut total_size: u64 = 0;
@@ -414,7 +492,7 @@ pub(crate) fn scan_cached_repo_dir(
 fn scan_repo_dir(
     repo_path: &Path,
     folder_name: &str,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<CacheScanWarning>,
 ) -> Option<CachedRepoInfo> {
     let (repo_type, repo_id) = parse_repo_folder_name(folder_name)?;
     let commit_refs = read_commit_refs(repo_path);
@@ -490,11 +568,27 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        PartialDownloadState, PointerSource, acquire_lock, blob_path, create_pointer_symlink,
-        create_pointer_without_symlink, is_commit_hash, lock_path, no_exist_path,
-        parse_repo_folder_name, partial_download_state, read_commit_refs, read_ref, ref_path,
-        repo_folder_name, scan_cache_dir, scan_cached_repo_dir, snapshot_path, write_ref,
+        PartialDownloadState, acquire_lock, blob_path, create_pointer_without_symlink,
+        is_commit_hash, lock_path, no_exist_path, parse_repo_folder_name, partial_download_state,
+        read_ref, ref_path, repo_folder_name, scan_cache_dir, scan_cached_repo_dir, snapshot_path,
+        write_ref,
     };
+    // Only the symlink and nested-ref tests use these, and they skip Windows.
+    #[cfg(not(windows))]
+    use super::{create_pointer_symlink, read_commit_refs};
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_path_preserves_non_utf8_parent() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let parent = Path::new(OsStr::from_bytes(b"cache-\xff"));
+        assert_eq!(
+            super::incomplete_path(&parent.join("model.bin")),
+            parent.join("model.bin.incomplete")
+        );
+    }
 
     #[test]
     fn test_repo_folder_name_model_with_org() {
@@ -592,6 +686,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_scan_cache_outside_tokio() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let result = futures::executor::block_on(scan_cache_dir(&missing)).unwrap();
+        assert!(result.repos.is_empty());
+    }
+
     #[tokio::test]
     async fn test_write_and_read_ref() {
         let dir = tempfile::tempdir().unwrap();
@@ -644,6 +746,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conditional_ref_write_repairs_unchanged_invalid_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = "models--owner--repo";
+        let path = ref_path(dir.path(), repo, "main");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"invalid-\xff").unwrap();
+        let observed = super::read_ref_bytes(dir.path(), repo, "main").unwrap();
+        let commit = "1".repeat(40);
+        super::write_ref_if_current(dir.path(), repo, "main", observed.as_deref(), &commit)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_ref(dir.path(), repo, "main").await.unwrap(),
+            Some(commit)
+        );
+    }
+
+    #[tokio::test]
     async fn test_read_ref_missing() {
         let dir = tempfile::tempdir().unwrap();
         let hash = read_ref(dir.path(), "models--gpt2", "main").await.unwrap();
@@ -658,13 +778,15 @@ mod tests {
         let blob = blob_path(cache, "models--gpt2", "abc123");
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"file content").unwrap();
+        let lock = acquire_lock(cache, "models--gpt2", "abc123").await.unwrap();
         create_pointer_symlink(
+            &lock,
             cache,
             "models--gpt2",
             "def456",
             "config.json",
             "abc123",
-            PointerSource::ExistingBlob,
+            false,
         )
         .await
         .unwrap();
@@ -683,13 +805,15 @@ mod tests {
         let blob = blob_path(cache, "models--gpt2", "abc123");
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"nested content").unwrap();
+        let lock = acquire_lock(cache, "models--gpt2", "abc123").await.unwrap();
         create_pointer_symlink(
+            &lock,
             cache,
             "models--gpt2",
             "def456",
             "subdir/model.bin",
             "abc123",
-            PointerSource::ExistingBlob,
+            false,
         )
         .await
         .unwrap();
@@ -715,8 +839,9 @@ mod tests {
         std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"cached content").unwrap();
 
-        create_pointer_without_symlink(&blob, &pointer, PointerSource::ExistingBlob).unwrap();
+        let result = create_pointer_without_symlink(&blob, &pointer, false).unwrap();
 
+        assert!(!result.references_blob);
         assert_eq!(std::fs::read(&blob).unwrap(), b"cached content");
         assert_eq!(std::fs::read(&pointer).unwrap(), b"cached content");
     }
@@ -735,8 +860,9 @@ mod tests {
         std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"new content").unwrap();
 
-        create_pointer_without_symlink(&blob, &pointer, PointerSource::NewBlob).unwrap();
+        let result = create_pointer_without_symlink(&blob, &pointer, true).unwrap();
 
+        assert!(!result.references_blob);
         assert!(!blob.exists());
         assert_eq!(std::fs::read(&pointer).unwrap(), b"new content");
     }
@@ -787,40 +913,6 @@ mod tests {
     #[test]
     fn test_parse_repo_folder_name_invalid() {
         assert_eq!(parse_repo_folder_name(".locks"), None);
-    }
-
-    #[test]
-    fn partial_download_state_classifies_resume_cases() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("blob.incomplete");
-
-        assert_eq!(
-            partial_download_state(&path, 10, false).unwrap(),
-            PartialDownloadState::Restart
-        );
-
-        std::fs::write(&path, b"abc").unwrap();
-        assert_eq!(
-            partial_download_state(&path, 10, false).unwrap(),
-            PartialDownloadState::Resume(3)
-        );
-
-        std::fs::write(&path, b"0123456789").unwrap();
-        assert_eq!(
-            partial_download_state(&path, 10, false).unwrap(),
-            PartialDownloadState::Complete
-        );
-
-        assert_eq!(
-            partial_download_state(&path, 10, true).unwrap(),
-            PartialDownloadState::Restart
-        );
-
-        std::fs::write(&path, b"01234567890").unwrap();
-        assert_eq!(
-            partial_download_state(&path, 10, false).unwrap(),
-            PartialDownloadState::Restart
-        );
     }
 
     #[tokio::test]
@@ -961,5 +1053,58 @@ mod tests {
         // a different repository must not resolve to that repository's folder.
         assert!(scan_cached_repo_dir(cache, "unsloth--one", "models").is_none());
         assert!(scan_cached_repo_dir(cache, "unsloth/one", "datasets").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_broken_pointer_warns() {
+        use crate::cache::CacheScanWarning;
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("models--org--repo/snapshots/abc123");
+        std::fs::create_dir_all(&snap).unwrap();
+        let pointer = snap.join("model.bin");
+        std::os::unix::fs::symlink("../../blobs/missing", &pointer).unwrap();
+
+        let result = scan_cache_dir(dir.path()).await.unwrap();
+
+        assert!(result.repos[0].revisions[0].files.is_empty());
+        assert!(matches!(
+            result.warnings.as_slice(),
+            [CacheScanWarning::UnresolvablePointer { path, .. }] if *path == pointer
+        ));
+    }
+    #[test]
+    fn partial_download_state_classifies_resume_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob.incomplete");
+
+        assert_eq!(
+            partial_download_state(&path, 10, false).unwrap(),
+            PartialDownloadState::Restart
+        );
+
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            partial_download_state(&path, 10, false).unwrap(),
+            PartialDownloadState::Resume(3)
+        );
+
+        std::fs::write(&path, b"0123456789").unwrap();
+        assert_eq!(
+            partial_download_state(&path, 10, false).unwrap(),
+            PartialDownloadState::Complete
+        );
+
+        assert_eq!(
+            partial_download_state(&path, 10, true).unwrap(),
+            PartialDownloadState::Restart
+        );
+
+        std::fs::write(&path, b"01234567890").unwrap();
+        assert_eq!(
+            partial_download_state(&path, 10, false).unwrap(),
+            PartialDownloadState::Restart
+        );
     }
 }

@@ -56,6 +56,10 @@ runs:
               target=x86_64-pc-windows-msvc
               checksum=130e4f8eb672e76590e9993c2ab890c4763b88238577bb11d8062158c7698353
               ;;
+            Windows/ARM64)
+              target=aarch64-pc-windows-msvc
+              checksum=a680e8e6058b033cd6ff56d56b2219ca13f1c1a45f50fb3b04f4ed80851f5c2b
+              ;;
             *)
               echo "sccache $version is not provisioned for $RUNNER_OS/$RUNNER_ARCH" >&2
               exit 1
@@ -63,8 +67,20 @@ runs:
           esac
           archive="$temp_dir/sccache-v$version-$target.tar.gz"
           install_dir="$temp_dir/skippy-sccache"
-          curl --fail --location --retry 3 --output "$archive" \
-            "https://github.com/mozilla/sccache/releases/download/v$version/sccache-v$version-$target.tar.gz"
+          asset_url="https://github.com/mozilla/sccache/releases/download/v$version/sccache-v$version-$target.tar.gz"
+          download_url="$asset_url"
+          for attempt in 1 2 3 4; do
+            if curl --fail --location --connect-timeout 20 --max-time 180 --output "$archive" "$download_url"; then
+              break
+            fi
+            if (( attempt == 4 )); then
+              echo "::error::Could not download sccache $version for $target after $attempt attempts."
+              exit 1
+            fi
+            # Ask GitHub for a new signed redirect when a cached one has expired.
+            download_url="$asset_url?retry=$(date +%s)-$RANDOM-$attempt"
+            sleep "$attempt"
+          done
           [[ "$(bash scripts/artifact-file.sh sha256 "$archive")" == "$checksum" ]]
           mkdir -p "$install_dir"
           tar -xzf "$archive" --strip-components=1 -C "$install_dir"

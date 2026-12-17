@@ -1,4 +1,4 @@
-From 3a5e73a101fcc8d8df7f2bda2287e34ad2caa5b2 Mon Sep 17 00:00:00 2001
+From 770a542ca72c2bb8a3277a75ad6d5e6859a195da Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Thu, 26 Nov 2026 14:39:36 +1100
 Subject: [PATCH] graph: preserve registered expert scales in explicit overload
@@ -7,15 +7,15 @@ Subject: [PATCH] graph: preserve registered expert scales in explicit overload
  src/CMakeLists.txt                 |  7 +++
  src/llama-graph.cpp                |  4 ++
  src/llama-graph.h                  |  1 +
- src/skippy/tests/expert_scales.cpp | 94 ++++++++++++++++++++++++++++++
- 4 files changed, 106 insertions(+)
+ src/skippy/tests/expert_scales.cpp | 95 ++++++++++++++++++++++++++++++
+ 4 files changed, 107 insertions(+)
  create mode 100644 src/skippy/tests/expert_scales.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 735f3081d..cccbf74c1 100644
+index 86e25d60fa8197e71399745e012a6b13b61ab38d..37542b3ce4202c5af3d0df2eef01f8f98cde1c13 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -463,12 +463,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -384,12 +384,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
          NAME skippy_stage_slice_plan
          COMMAND skippy-stage-slice-plan)
  
@@ -36,25 +36,25 @@ index 735f3081d..cccbf74c1 100644
      add_test(NAME skippy_decode_input_width COMMAND skippy-graph-build-inputs --input-width)
  
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index de693bf4b..46d304c0e 100644
+index 4d55697185aae35ea4cb0183deb23b913b94f43f..2ff79debfbf52afb9404a8d4884bcfb90fff5bc6 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2434,6 +2434,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2483,6 +2483,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
            ggml_tensor * w_s,
            ggml_tensor * slots,
                   bool   cached) const {
 +    if (!w_s) {
-+        w_s = model.get_w_scale(w);
++        w_s = model.w_scales.get(w);
 +    }
 +
      // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
      // the experts in the MoE cache are selected by their slots
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index dc816099e..b8fe5d263 100644
+index 7422c0e5bf3461c83cb96e7a0e68ef9010be5368..8f2faf06cb6a6fb4690379156e40af0430bbdec3 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -1387,6 +1387,7 @@ struct llm_graph_context {
+@@ -1412,6 +1412,7 @@ struct llm_graph_context {
                ggml_tensor * ids,
                ggml_tensor * slots  = nullptr,
                       bool   cached = true) const;
@@ -64,10 +64,10 @@ index dc816099e..b8fe5d263 100644
                ggml_tensor * cur, // ggml_tensor * b
 diff --git a/src/skippy/tests/expert_scales.cpp b/src/skippy/tests/expert_scales.cpp
 new file mode 100644
-index 000000000..ac9a7824e
+index 0000000000000000000000000000000000000000..0d9a7ee8e4dcc1df6f8184dfd7d39302e2c18fdb
 --- /dev/null
 +++ b/src/skippy/tests/expert_scales.cpp
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
 +#include "llama-adapter.h"
 +#include "llama-graph.h"
 +#include "llama-model.h"
@@ -96,6 +96,7 @@ index 000000000..ac9a7824e
 +    params.res = &result;
 +    params.loras = &loras;
 +    params.ubatch.n_tokens = 2;
++    params.w_scales = &model->w_scales;
 +    llm_graph_context graph(params);
 +    ggml_context * ctx = result.get_ctx();
 +
@@ -105,13 +106,13 @@ index 000000000..ac9a7824e
 +    auto * slots = use_slots ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 2) : nullptr;
 +    auto * registered = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
 +    auto * explicit_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
-+    model->w_scales.emplace(weight, registered);
++    model->w_scales.scale.emplace(weight, registered);
 +
-+    // The null explicit scale must agree with the ordinary helper's registered scale.
-+    auto * ordinary = graph.build_lora_mm_id(weight, input, ids, slots, false);
++    // The null explicit scale falls back to the model's registered per-expert scale.
++    auto * ordinary = graph.build_lora_mm_id(weight, input, ids, nullptr, slots, false);
 +    auto * fallback = graph.build_lora_mm_id(weight, input, ids, nullptr, slots, false);
 +    auto * override = graph.build_lora_mm_id(weight, input, ids, explicit_scale, slots, false);
-+    model->w_scales.clear();
++    model->w_scales.scale.clear();
 +    auto * unscaled = graph.build_lora_mm_id(weight, input, ids, nullptr, slots, false);
 +    for (auto * output : {ordinary, fallback, override, unscaled}) {
 +        ggml_build_forward_expand(result.get_gf(), output);
@@ -162,6 +163,3 @@ index 000000000..ac9a7824e
 +int main() {
 +    return check_expert_scales(false) && check_expert_scales(true) ? 0 : 1;
 +}
--- 
-2.56.0
-

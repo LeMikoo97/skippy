@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/apertus.cpp b/src/models/apertus.cpp
-index c0bb23659b898d203baf2d8d1bfec27bf552031c..dd89464b7dc10c1184867f033849bb852a7d20b5 100644
+index ed42d1c6ff817721c9b8a9351663d911cd088280..5c966621a23491c6d43046a725da5d412fbea27a 100644
 --- a/src/models/apertus.cpp
 +++ b/src/models/apertus.cpp
 @@ -77,6 +77,8 @@ llama_model_apertus::graph::graph(const llm_graph_params & params) : llm_graph_c

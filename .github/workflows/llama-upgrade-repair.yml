@@ -92,6 +92,8 @@ jobs:
         id: prepare
         if: steps.failure.outputs.repairable == 'true'
         env:
+          GOOSE_MODEL: glm-5.3
+          GOOSE_THINKING_EFFORT: high
           UPSTREAM_SHA: ${{ inputs.upstream_sha }}
         run: >-
           just automation-run upgrade prepare "$UPSTREAM_SHA"

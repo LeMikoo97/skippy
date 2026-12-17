@@ -1,0 +1,137 @@
+From e686f260ddf928151cd7387e159e8304ae0a7b2c Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 3 Dec 2026 23:34:55 +1100
+Subject: [PATCH] metal: preserve fused activation intermediate rounding
+
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp |  5 ++
+ ggml/src/ggml-metal/kernels/unary.metal   |  2 +-
+ tests/CMakeLists.txt                      |  1 +
+ tests/test-metal-unary-mul-rounding.cpp   | 70 +++++++++++++++++++++++
+ 4 files changed, 77 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test-metal-unary-mul-rounding.cpp
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index beda1fb5f69f35fa35cc3ded0f57912d941f8074..4dfde0bb66fdf8408c37246b900b4edd37092c22 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstring>
+ #include <set>
+ #include <string>
+@@ -893,6 +894,10 @@ static bool ggml_metal_fusion_check_unary_mul(
+         const ggml_tensor * const * nodes,
+         const ggml_cgraph * gf, const int * node_idxs, int idx,
+         ggml_metal_fusion_mode mode) {
++    const char * disabled = std::getenv("GGML_METAL_UNARY_MUL_DISABLE");
++    if (disabled && std::strcmp(disabled, "1") == 0) {
++        return false;
++    }
+     const ggml_tensor * unary = nodes[0];
+     const ggml_tensor * mul = nodes[1];
+     const auto op = ggml_get_unary_op(unary);
+diff --git a/ggml/src/ggml-metal/kernels/unary.metal b/ggml/src/ggml-metal/kernels/unary.metal
+index 56c6e3b7d66f9158128715a9fd23cb808c696a45..8ab102bb8c9d8753a89c783aa52c22aa9dc3f779 100644
+--- a/ggml/src/ggml-metal/kernels/unary.metal
++++ b/ggml/src/ggml-metal/kernels/unary.metal
+@@ -19,7 +19,7 @@ kernel void kernel_unary_mul_f32(
+     const uint col = i % args.width;
+     const float x = src0[row * args.unary_width + (args.unary_width == 1 ? 0 : col)];
+     const float y = src1[row * args.other_width + (args.other_width == 1 ? 0 : col)];
+-    const float activated = (silu ? x : 1.0f) / (1.0f + exp(-x));
++    volatile float activated = (silu ? x : 1.0f) / (1.0f + exp(-x));
+     dst[i] = activated * y;
+ }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1d0f92c2c73343316bdbb76fe71aadb9aaca17fd..2711bbd2ce508b941b0edd46cac202165d340850 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -418,6 +418,7 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
+ endif()
+ if (GGML_METAL AND NOT GGML_BACKEND_DL)
+     # Explicit hardware qualification, outside the default CTest roster.
++    llama_build(test-metal-unary-mul-rounding.cpp LINK ggml ggml-metal)
+     llama_build(test-metal-routed-u32.cpp LINK ggml ggml-metal)
+     llama_test(test-metal-routed-u32 NAME metal_routed_u32_policy LABEL "main behavior backend" ARGS --policy-only)
+     target_include_directories(test-metal-routed-u32 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
+diff --git a/tests/test-metal-unary-mul-rounding.cpp b/tests/test-metal-unary-mul-rounding.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b85f07b79a80554d068d6cc74aa2e74e5e5361e0
+--- /dev/null
++++ b/tests/test-metal-unary-mul-rounding.cpp
+@@ -0,0 +1,70 @@
++#include "ggml.h"
++#include "ggml-backend.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <vector>
++
++static void require(bool ok, const char * message) { if (!ok) throw std::runtime_error(message); }
++struct storage {
++    ggml_context * ctx = ggml_init({ggml_tensor_overhead()*64+ggml_graph_overhead_custom(32,false),nullptr,true});
++    ggml_backend_buffer_t buffer = nullptr;
++    ~storage() { if (buffer) ggml_backend_buffer_free(buffer); if (ctx) ggml_free(ctx); }
++};
++
++static size_t run_case(ggml_backend_t backend, ggml_unary_op op, int unary_width, int other_width) {
++    using get_t = void * (*)(ggml_backend_dev_t);
++    using enable_t = void (*)(void *, bool);
++    using init_t = void (*)(void *);
++    using counts_t = int (*)(void *,const char **,uint64_t *,int);
++    auto dev=ggml_backend_get_device(backend); auto reg=ggml_backend_dev_backend_reg(dev);
++    auto get=reinterpret_cast<get_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_fusion_get"));
++    auto enable=reinterpret_cast<enable_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_fusion_set_enabled"));
++    auto init=reinterpret_cast<init_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_fusion_stats_init"));
++    auto reset=reinterpret_cast<init_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_fusion_stats_reset"));
++    auto counts=reinterpret_cast<counts_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_fusion_stats_get"));
++    require(get&&enable&&init&&reset&&counts,"fusion controls unavailable");auto info=get(dev);init(info);
++    storage s; auto a=ggml_new_tensor_3d(s.ctx,GGML_TYPE_F32,unary_width,32,8);
++    auto b=ggml_new_tensor_3d(s.ctx,GGML_TYPE_F32,other_width,32,8);
++    auto unary=ggml_unary(s.ctx,a,op);
++    auto out=unary_width==1 ? ggml_mul(s.ctx,b,unary) : ggml_mul(s.ctx,unary,b);
++    auto graph=ggml_new_graph_custom(s.ctx,32,false);ggml_build_forward_expand(graph,out);
++    s.buffer=ggml_backend_alloc_ctx_tensors(s.ctx,backend);require(s.buffer,"allocation failed");
++    std::vector<float> x(ggml_nelements(a)),y(ggml_nelements(b));uint32_t rng=0x4782bd13;
++    for(auto & v:x){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;v=float(int32_t(rng))/2147483648.0f*16;}
++    for(auto & v:y){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;v=float(int32_t(rng))/2147483648.0f*2;}
++    ggml_backend_tensor_set(a,x.data(),0,ggml_nbytes(a));ggml_backend_tensor_set(b,y.data(),0,ggml_nbytes(b));
++    std::vector<float> values[2];
++    for(int arm=0;arm<2;++arm){
++        enable(info,arm!=0);reset(info);
++        require(ggml_backend_graph_compute(backend,graph)==GGML_STATUS_SUCCESS,"graph failed");ggml_backend_synchronize(backend);
++        const int n=counts(info,nullptr,nullptr,0);std::vector<const char*> labels(n);std::vector<uint64_t> hits(n);counts(info,labels.data(),hits.data(),n);
++        uint64_t fused=0;for(int i=0;i<n;++i)if(std::strcmp(labels[i],"UNARY+MUL")==0)fused+=hits[i];
++        require(fused==uint64_t(arm),"activation fusion execution mismatch");
++        values[arm].resize(ggml_nelements(out));ggml_backend_tensor_get(out,values[arm].data(),0,ggml_nbytes(out));
++    }
++    size_t different=0;double maximum=0,error=0,scale=0;
++    for(size_t i=0;i<values[0].size();++i){
++        require(std::isfinite(values[0][i])&&std::isfinite(values[1][i]),"nonfinite output");
++        const double delta=double(values[1][i])-values[0][i];maximum=std::max(maximum,std::abs(delta));error+=delta*delta;scale+=double(values[0][i])*values[0][i];
++        if(values[0][i]!=values[1][i]){
++            if(different==0)std::printf("first_diff index=%zu unfused=%.9g fused=%.9g\n",i,values[0][i],values[1][i]);
++            ++different;
++        }
++    }
++    std::printf("ROUNDING op=%s unary_width=%d other_width=%d compared=%zu different=%zu max_abs=%.9g nmse=%.9g\n",ggml_unary_op_name(op),unary_width,other_width,values[0].size(),different,maximum,error/std::max(scale,1e-30));
++    return different;
++}
++int main(){
++    std::setvbuf(stdout,nullptr,_IOLBF,0);
++    try{
++        ggml_backend_load_all();auto backend=ggml_backend_init_by_name("MTL0",nullptr);require(backend,"Metal backend missing");size_t different=0;
++        for(auto op:{GGML_UNARY_OP_SILU,GGML_UNARY_OP_SIGMOID}){
++            different+=run_case(backend,op,2048,2048);different+=run_case(backend,op,2048,1);different+=run_case(backend,op,1,2048);
++        }
++        ggml_backend_free(backend);return different?1:0;
++    }catch(const std::exception & e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
++}

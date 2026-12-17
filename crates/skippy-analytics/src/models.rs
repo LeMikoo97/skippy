@@ -22,7 +22,7 @@ use crate::event::{Label, Properties};
 static LOADED_MODELS: Mutex<Option<HashMap<String, ModelIdentity>>> = Mutex::new(None);
 
 /// The reportable description of one model.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ModelIdentity {
     /// The catalog name, or `redacted`.
     pub model: Label,

@@ -1,5 +1,6 @@
 //! Checkpoint-aware prefill yields native iterations between exact boundaries.
 use super::*;
+use crate::frontend::local_generation::resident_prefill::PromptPrefill;
 
 pub(super) fn deferred_suffix_prefill_enabled(
     scheduling: Option<CacheSchedulingPolicy>,
@@ -195,6 +196,12 @@ impl StageOpenAiBackend {
             max_tokens,
         );
         if deferred_suffix_prefill && capacity.admitted {
+            let prompt = PromptPrefill::begin(
+                session_id,
+                cache_operation_deadline,
+                request.cancellation,
+                self.iteration_scheduler.prefilling(),
+            );
             let exact_state = self
                 .kv
                 .as_ref()
@@ -226,12 +233,10 @@ impl StageOpenAiBackend {
                     continue;
                 };
                 let checkpoint_prefill = self.prefill_suffix(
-                    session_id,
+                    &prompt,
                     &request.prompt_token_ids[suffix_start..boundary],
                     None,
                     false,
-                    cache_operation_deadline,
-                    request.cancellation,
                 )?;
                 checkpoint_chunks =
                     checkpoint_chunks.saturating_add(checkpoint_prefill.chunk_count);
@@ -257,12 +262,10 @@ impl StageOpenAiBackend {
             }
 
             let suffix_outcome = self.prefill_suffix(
-                session_id,
+                &prompt,
                 &request.prompt_token_ids[suffix_start..],
                 request.sampling.enabled.then_some(request.sampling),
                 max_tokens > 0,
-                cache_operation_deadline,
-                request.cancellation,
             )?;
             prompt_prefill_sample = if max_tokens > 0 {
                 Some(suffix_outcome.predicted.ok_or_else(|| {
@@ -297,6 +300,28 @@ impl StageOpenAiBackend {
                 ) {
                     record.resident_enqueued_checkpoints =
                         record.resident_enqueued_checkpoints.saturating_add(1);
+                }
+                // A recurrent prompt records its states above rather than in
+                // `record_and_evict_kv`, so it frees its decode batch here.
+                if let Some(kv) = self.kv.as_ref().filter(|kv| kv.records_resident_prefixes()) {
+                    let headroom_kv = Arc::clone(kv);
+                    let headroom_session_id = session_id.to_string();
+                    let headroom = self.iteration_scheduler.execute_runtime_timed_bounded(
+                        "feature-kv-decode-headroom",
+                        request.ids.request_id_string(),
+                        cache_operation_deadline,
+                        request.cancellation,
+                        move |runtime| {
+                            Ok(headroom_kv.evict_resident_prefix_for_decode_batch(
+                                runtime,
+                                &headroom_session_id,
+                            ))
+                        },
+                    )?;
+                    runtime_lock_wait_ms += headroom.runtime_lock_wait_ms;
+                    runtime_lock_hold_ms += headroom.runtime_lock_hold_ms;
+                    runtime_lock_acquires = runtime_lock_acquires.saturating_add(1);
+                    record = record.with_decode_headroom(headroom.value);
                 }
             } else {
                 let scheduler_backend = self.clone();

@@ -1,4 +1,4 @@
-From f8a7244e9ef78f1fa0c9f8e203e0fe2d40fdc901 Mon Sep 17 00:00:00 2001
+From aa530bbd0e840eae5f0eb64dc3639b4920b332cb Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Thu, 29 Oct 2026 19:55:52 -0400
 Subject: [PATCH] fix(skippy): take the argmax path for temperature-0 chains
@@ -17,7 +17,7 @@ Subject: [PATCH] fix(skippy): take the argmax path for temperature-0 chains
  create mode 100644 src/skippy/sampling_argmax.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 05108ad38..ead5ea4b4 100644
+index 05108ad3894886d92e0e376bc2e3b40c296965a1..ead5ea4b4527ab884a792174afa50a75aef32eb4 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -50,6 +50,7 @@ add_library(llama
@@ -38,7 +38,7 @@ index 05108ad38..ead5ea4b4 100644
                  COMMAND skippy-sampling-history
                      "${SKIPPY_MODEL_FIXTURE_DIR}/${family}-dense.gguf" ${mode} ${state})
 diff --git a/src/skippy/chat_sampling.cpp b/src/skippy/chat_sampling.cpp
-index 3c9fc758b..2d266fbb7 100644
+index 3c9fc758bdae343a7ae9581a32bb95b436d5de28..2d266fbb71755be7e27aeed0f756f6b0f19ba364 100644
 --- a/src/skippy/chat_sampling.cpp
 +++ b/src/skippy/chat_sampling.cpp
 @@ -5,6 +5,7 @@
@@ -106,7 +106,7 @@ index 3c9fc758b..2d266fbb7 100644
      skippy_mark_context_synchronized(session->stage_model);
      const auto * candidates = common_sampler_get_candidates(session->sampler, false);
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index f44e874d9..46e907aa0 100644
+index f44e874d9f33529cbf4a62b2c2cf6070556d44cf..46e907aa0d03e2b8eeb1cfbaf70e4ab845026390 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
 @@ -1,6 +1,7 @@
@@ -128,7 +128,7 @@ index f44e874d9..46e907aa0 100644
      bool sampling_config_valid = false;
      std::string chat_sampling_metadata;
 diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
-index de5fa6ba5..6a1352271 100644
+index de5fa6ba5b7eaab955cd2bc4169b38e6830e797f..6a13522711cd8119231df0dad8aa64219ca8e6a7 100644
 --- a/src/skippy/sampling.cpp
 +++ b/src/skippy/sampling.cpp
 @@ -331,6 +331,7 @@ void skippy_clear_chat_sampling(skippy_session * session) {
@@ -149,7 +149,7 @@ index de5fa6ba5..6a1352271 100644
  static void skippy_log_sampling_cache_metrics(
 diff --git a/src/skippy/sampling_argmax.cpp b/src/skippy/sampling_argmax.cpp
 new file mode 100644
-index 000000000..42e777f89
+index 0000000000000000000000000000000000000000..42e777f8991ee8a1b4034652aaee7ab66be2346f
 --- /dev/null
 +++ b/src/skippy/sampling_argmax.cpp
 @@ -0,0 +1,136 @@
@@ -291,7 +291,7 @@ index 000000000..42e777f89
 +}
 diff --git a/src/skippy/sampling_argmax.h b/src/skippy/sampling_argmax.h
 new file mode 100644
-index 000000000..d06000f11
+index 0000000000000000000000000000000000000000..d06000f1149c0d43ac1ce340136f1614ef394bda
 --- /dev/null
 +++ b/src/skippy/sampling_argmax.h
 @@ -0,0 +1,42 @@
@@ -338,7 +338,7 @@ index 000000000..d06000f11
 +        int32_t n_vocab,
 +        const skippy_argmax_plan & plan);
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index b191ecf34..5ae8e15b4 100644
+index b191ecf34eb520294c09efe517676db6d9ab16bb..5ae8e15b4b0bf31f2cd3b15ce96ac8a6a8463de1 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -1,5 +1,7 @@
@@ -485,6 +485,3 @@ index b191ecf34..5ae8e15b4 100644
      } else {
          for (const bool full : {false, true}) {
              if (grammar) {
--- 
-2.56.1
-

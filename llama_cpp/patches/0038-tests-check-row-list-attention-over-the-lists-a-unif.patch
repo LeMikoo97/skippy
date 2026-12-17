@@ -1,4 +1,4 @@
-From b6bedeb040834a5df0a7d41a1417e71c3eaa09e4 Mon Sep 17 00:00:00 2001
+From fc9cea0f543b86882868b3c4b5df7d3f8d63e38a Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 15:55:33 +1100
 Subject: [PATCH] tests: check row-list attention over the lists a unified KV
@@ -31,10 +31,10 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  2 files changed, 113 insertions(+), 5 deletions(-)
 
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 687681d2a..a80911aa4 100644
+index 18134816d471fad63570f3140ebeeb952065a0b3..b3f0cce27e22cf9cf3db64db19f2fb69c3f36499 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -409,6 +409,11 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
+@@ -416,6 +416,11 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
  endif()
  
  llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
@@ -47,10 +47,10 @@ index 687681d2a..a80911aa4 100644
  llama_build_and_test(test-backend-tensor.cpp LINK ggml)
  llama_build_and_test(test-sleep.cpp LINK ggml)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 91ff4c86a..4b1994475 100644
+index 0d0d020feec0c62c08016e3cec59ffb44fc6cf9b..4830797213db7a017712d882ab9cf5487250c90f 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -9420,11 +9420,8 @@ struct test_flash_attn_ext_kv_rows : public test_case {
+@@ -10485,11 +10485,8 @@ struct test_flash_attn_ext_kv_rows : public test_case {
          return out;
      }
  
@@ -64,7 +64,7 @@ index 91ff4c86a..4b1994475 100644
          std::vector<int32_t> order(n_cells);
          for (int64_t s = 0; s < n_slices; ++s) {
              for (int64_t i = 0; i < n_cells; ++i) {
-@@ -9436,6 +9433,13 @@ struct test_flash_attn_ext_kv_rows : public test_case {
+@@ -10501,6 +10498,13 @@ struct test_flash_attn_ext_kv_rows : public test_case {
                  rows[s*kv + i] = order[i];
              }
          }
@@ -78,7 +78,7 @@ index 91ff4c86a..4b1994475 100644
  
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              if (t->view_src) {
-@@ -9465,6 +9469,91 @@ struct test_flash_attn_ext_kv_rows : public test_case {
+@@ -10679,6 +10683,91 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
      }
  };
  
@@ -170,9 +170,9 @@ index 91ff4c86a..4b1994475 100644
  // GGML_OP_CROSS_ENTROPY_LOSS
  struct test_cross_entropy_loss : public test_case {
      const ggml_type type;
-@@ -13436,6 +13525,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-         }
-     }
+@@ -15024,6 +15113,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
+     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
  
 +    // the same op over lists of consecutive runs in blocks of 32 entries
 +    for (auto layout : { test_flash_attn_ext_kv_rows_runs::LAYOUT_CONSECUTIVE,
@@ -191,6 +191,3 @@ index 91ff4c86a..4b1994475 100644
      // sparse mask with large batch size
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
--- 
-2.56.1
-

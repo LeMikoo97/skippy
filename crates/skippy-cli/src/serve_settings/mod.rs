@@ -144,6 +144,7 @@ fn resolve(command: &clap::Command, settings: ServeSettings) -> Result<Cli> {
     let resolved = command.clone().try_get_matches_from(argv)?;
     let mut cli = Cli::from_arg_matches(&resolved)?;
     if let Command::Serve(args) = &mut cli.command {
+        args.stage.receipts.validate()?;
         args.public.settings = settings;
     }
     Ok(cli)
@@ -431,6 +432,7 @@ fn is_path(name: &str) -> bool {
             | "runtime-cache"
             | "runtime-bundle"
             | "kv-cache-disk-dir"
+            | "receipts-signing-key"
     )
 }
 
@@ -465,6 +467,9 @@ pub fn section(name: &str) -> &'static str {
     }
     if name.starts_with("downstream-wire-") {
         return "network";
+    }
+    if crate::receipts::is_serve_setting(name) {
+        return "distributed";
     }
     if name.contains("speculative") || name.starts_with("draft-") || name.starts_with("native-mtp-")
     {
@@ -549,7 +554,9 @@ fn description(name: &str) -> Option<&'static str> {
         "default-max-tokens" => Some(
             "Default completion ceiling when a request omits its output limit; clamped to remaining context",
         ),
-        "prefill-chunk-size" => Some("Tokens per fixed prefill chunk"),
+        "prefill-chunk-size" => {
+            Some("Tokens per fixed prefill chunk on stage 0 of a split model; split stage 0 only")
+        }
         "prefill-adaptive-start" => Some("Initial adaptive prefill chunk size in tokens"),
         "prefill-adaptive-step" => Some("Token increment when adaptive prefill grows a chunk"),
         "prefill-adaptive-max" => Some("Maximum adaptive prefill chunk size in tokens"),

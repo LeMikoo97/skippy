@@ -1,4 +1,4 @@
-From 1ef6a04c0e631d05768fd312077b7be9bf37e6ed Mon Sep 17 00:00:00 2001
+From 4b425d26ff07b67e59783a57899fe84fcfcb25d6 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sat, 10 Oct 2026 17:10:06 +0100
 Subject: [PATCH] fix(skippy): keep native MTP state across verify trims
@@ -29,7 +29,7 @@ resumes. Callers that discard drafts from rejected windows are unaffected.
  6 files changed, 144 insertions(+), 8 deletions(-)
 
 diff --git a/src/skippy/runtime_support.h b/src/skippy/runtime_support.h
-index d7e991307..8ba595623 100644
+index d7e99130754c2447fac040b6af979b687b59241b..8ba5956234e4e322463d515d93f18271a3d94a84 100644
 --- a/src/skippy/runtime_support.h
 +++ b/src/skippy/runtime_support.h
 @@ -36,6 +36,7 @@ void skippy_mark_context_synchronized(skippy_model * model);
@@ -41,7 +41,7 @@ index d7e991307..8ba595623 100644
  bool skippy_verify_window_can_roll_back_in_place(
          const skippy_session * session,
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index f19a25b76..38ebae8d7 100644
+index f19a25b76a54088ef1cf49c27ac75a22f88514cd..38ebae8d74ec710d59ed3d07ccded0a42836b7af 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
 @@ -177,6 +177,11 @@ struct skippy_session {
@@ -57,7 +57,7 @@ index f19a25b76..38ebae8d7 100644
      bool reset_required = false;
      std::vector<skippy_verify_checkpoint> verify_checkpoints;
 diff --git a/src/skippy/speculative_decoding.cpp b/src/skippy/speculative_decoding.cpp
-index 3d15111fb..7f55c0d88 100644
+index 3d15111fb304c38341aade0a9e44e09962f55c87..7f55c0d88d493f9d9aae9245877dd208bbfcf54e 100644
 --- a/src/skippy/speculative_decoding.cpp
 +++ b/src/skippy/speculative_decoding.cpp
 @@ -91,6 +91,8 @@ void skippy_mtp_clear_session_state(skippy_session * session) {
@@ -200,7 +200,7 @@ index 3d15111fb..7f55c0d88 100644
 +    return status;
 +}
 diff --git a/src/skippy/speculative_internal.h b/src/skippy/speculative_internal.h
-index d8276944d..3a147d14d 100644
+index d8276944dea03fc64c202fa184213d47a73cfcf3..3a147d14d8c87f44fe73b84dd7296183ba3f60eb 100644
 --- a/src/skippy/speculative_internal.h
 +++ b/src/skippy/speculative_internal.h
 @@ -30,3 +30,15 @@ enum skippy_status skippy_mtp_propose_next(
@@ -220,7 +220,7 @@ index d8276944d..3a147d14d 100644
 +        skippy_native_mtp_draft * out_mtp_draft,
 +        skippy_error ** out_error);
 diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
-index f035ea13f..15c48419d 100644
+index f035ea13fdcfd88fb0681918f3acf389199bc81b..15c48419d05f9c1ea36751e793de609c37e7ad06 100644
 --- a/src/skippy/state.cpp
 +++ b/src/skippy/state.cpp
 @@ -852,7 +852,7 @@ enum skippy_status skippy_trim_session(
@@ -233,7 +233,7 @@ index f035ea13f..15c48419d 100644
      session->ctx->synchronize();
  
 diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
-index 0812485d7..bb3c0e621 100644
+index 0812485d71dfedc65a8760fe682ab8b89c3771a0..bb3c0e6214fcae24ae75193ee1dbbf31f4a2670c 100644
 --- a/src/skippy/verification.cpp
 +++ b/src/skippy/verification.cpp
 @@ -230,13 +230,24 @@ enum skippy_status skippy_verify_tokens_frame_sampled(
@@ -268,6 +268,3 @@ index 0812485d7..bb3c0e621 100644
              if (status != SKIPPY_STATUS_OK) {
                  return status;
              }
--- 
-2.56.1
-

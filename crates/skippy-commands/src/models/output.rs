@@ -15,6 +15,10 @@ pub struct ModelCommandContext {
     pub console_out: fn() -> Box<dyn Write + Send>,
     pub console_err: fn() -> Box<dyn Write + Send>,
     pub machine_out: fn() -> Box<dyn Write + Send>,
+    /// Shows a long table a page at a time and returns true, or returns false
+    /// to have the table written to `console_out`. A product whose console is
+    /// the process's own terminal can pass [`crate::console::page_model_table`].
+    pub pager: fn(&str) -> anyhow::Result<bool>,
 }
 
 tokio::task_local! { static CONTEXT: ModelCommandContext; }
@@ -60,6 +64,7 @@ pub(super) fn standalone_context() -> ModelCommandContext {
         console_out: crate::console::model_console_out,
         console_err: crate::console::model_console_err,
         machine_out: crate::console::model_machine_out,
+        pager: crate::console::page_model_table,
     }
 }
 
@@ -84,7 +89,7 @@ pub(super) fn progress(label: &str, current: u64, total: u64) -> std::io::Result
 }
 
 pub(super) fn print_or_page(text: &str) -> anyhow::Result<()> {
-    if !crate::console::page_model_table(text)? {
+    if !(context().pager)(text)? {
         let mut output = console_out();
         output.write_all(text.as_bytes())?;
         output.flush()?;

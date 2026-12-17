@@ -100,8 +100,10 @@ pub struct EmbeddedRuntimeOptions {
     pub telemetry_queue_capacity: usize,
     pub telemetry_level: TelemetryLevel,
     /// Optional session-lifecycle observer, attached to the loaded
-    /// `RuntimeState` at construction (plan task 12, §8.7).
+    /// `RuntimeState` at construction.
     pub session_lifecycle_observer: Option<Arc<dyn crate::runtime_state::SessionLifecycleObserver>>,
+    /// Issue inference receipts for the turns this runtime serves.
+    pub receipts: Option<crate::receipts::ReceiptsOptions>,
 }
 
 pub struct SkippyRuntimeHandle {
@@ -225,6 +227,9 @@ impl SkippyRuntimeHandle {
             options.session_lifecycle_observer.clone(),
         )?
         .with_context(|| format!("stage {} requires model_path", options.config.stage_id))?;
+        if let Some(receipts) = options.receipts {
+            crate::receipts::start(receipts, &options.config, runtime.clone())?;
+        }
         telemetry.emit(
             "stage.embedded_runtime_ready",
             lifecycle_attrs(&options.config),
@@ -277,6 +282,9 @@ impl SkippyRuntimeHandle {
             options.session_lifecycle_observer.clone(),
         )?
         .with_context(|| format!("stage {} requires model_path", options.config.stage_id))?;
+        if let Some(receipts) = options.receipts {
+            crate::receipts::start(receipts, &options.config, runtime.clone())?;
+        }
         telemetry.emit(
             "stage.embedded_runtime_ready",
             lifecycle_attrs(&options.config),
@@ -303,6 +311,25 @@ impl SkippyRuntimeHandle {
 
     pub fn runtime(&self) -> Arc<Mutex<RuntimeState>> {
         self.runtime.clone()
+    }
+
+    /// The receipts route for the OpenAI surface, when this runtime issues
+    /// receipts ([`crate::receipts::client_router`]).
+    pub fn receipts_router(&self) -> Option<Router> {
+        crate::receipts::client_router(&self.runtime)
+    }
+
+    /// The backend this runtime's receipts name, when it issues receipts
+    /// ([`crate::receipts::backend_name`]).
+    pub fn receipts_backend(&self) -> Option<String> {
+        crate::receipts::backend_name(&self.runtime)
+    }
+
+    /// Whether this runtime issues receipts on a stage with recurrent
+    /// state, which gives a turn that continues a cached prefix none
+    /// ([`crate::receipts::keeps_recurrent_state`]).
+    pub fn receipts_keep_recurrent_state(&self) -> bool {
+        crate::receipts::keeps_recurrent_state(&self.runtime)
     }
 
     pub fn telemetry(&self) -> Telemetry {
@@ -522,11 +549,14 @@ fn spawn_openai_backend(bind_addr: SocketAddr, router: Router) -> EmbeddedServer
                 let mut status = task_status.lock().expect("server status lock poisoned");
                 status.state = EmbeddedState::Ready;
             }
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await?;
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await?;
             Ok(())
         }
         .await;
@@ -570,8 +600,27 @@ pub fn start_openai_backend_with_tokenizer_and_lifecycle_observer(
     tokenizer: TokenizerCapability,
     lifecycle_observer: Option<Arc<dyn InferenceLifecycleObserver>>,
 ) -> EmbeddedServerHandle {
+    start_openai_backend_with_routes(
+        bind_addr,
+        backend,
+        tokenizer,
+        lifecycle_observer,
+        Router::new(),
+    )
+}
+
+/// [`start_openai_backend_with_tokenizer_and_lifecycle_observer`] with
+/// `routes` merged in, such as [`SkippyRuntimeHandle::receipts_router`].
+pub fn start_openai_backend_with_routes(
+    bind_addr: SocketAddr,
+    backend: Arc<dyn InferenceBackend>,
+    tokenizer: TokenizerCapability,
+    lifecycle_observer: Option<Arc<dyn InferenceLifecycleObserver>>,
+    routes: Router,
+) -> EmbeddedServerHandle {
     let router = openai_backend_router_with_lifecycle_observer(backend, lifecycle_observer)
-        .merge(tokenizer_http_router(tokenizer));
+        .merge(tokenizer_http_router(tokenizer))
+        .merge(routes);
     spawn_openai_backend(bind_addr, router)
 }
 

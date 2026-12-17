@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .ci_process import capture, command
 from .upgrade_source import PIN, git
+from .upgrade_replay import normalize_core, verify_replay
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -53,6 +54,7 @@ def regenerate(checkout):
            "LLAMA_BUILD_DIR": str(native), "LLAMA_STAGE_BACKEND": "cpu", "LLAMA_STAGE_LINK_MODE": "static"}
     just = ["just", "--justfile", str(checkout / "Justfile")]
     command([*just, "llama-build"], overrides=env, timeout=7200)
+    normalize_core(checkout, source)
     base = git(source, "rev-parse", "HEAD")
     llvm = Path(os.environ["SKIPPY_REWRITER_LLVM_PREFIX"]).resolve(strict=True)
     command(["cmake", "-S", str(checkout / "scripts/tools/skippy-stage-rewriter"), "-B", str(tools),
@@ -89,3 +91,4 @@ def regenerate(checkout):
             overrides=dict(env, SKIPPY_FFI_BINDGEN="regen"), timeout=3600)
     command([sys.executable, str(SCRIPTS / "generate-skippy-api-doc.py"),
              "--include-dir", str(source / "include/skippy"), "--output", str(checkout / "docs/native-api.md")])
+    verify_replay(checkout, source)

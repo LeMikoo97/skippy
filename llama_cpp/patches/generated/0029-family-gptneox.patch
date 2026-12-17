@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/gptneox.cpp b/src/models/gptneox.cpp
-index 8217e5a8a71db7decb5411779c442d827a33e7ff..366277122a9f88c452329199030875a13720643b 100644
+index bd56a77369046a1e2b91a67aae107f8504fc7506..e0e66d83b3d297a122cd7d8366abff2f309b1370 100644
 --- a/src/models/gptneox.cpp
 +++ b/src/models/gptneox.cpp
 @@ -102,6 +102,8 @@ llama_model_gptneox::graph::graph(const llm_graph_params & params) : llm_graph_c

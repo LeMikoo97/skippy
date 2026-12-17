@@ -123,6 +123,9 @@ class PeerTests(unittest.TestCase):
 
 
 class ExecuteTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("lib.inference_failure.resources", return_value={}))
+
     def test_control_precedes_model_admission_and_split_planning(self):
         execute = run_path(str(Path(__file__).resolve().parents[1] / "inference-execute.py"))["execute"]
         for role in ("leader", "worker"):
@@ -144,7 +147,7 @@ class ExecuteTests(unittest.TestCase):
                     overrides = {
                         "authority": lambda: (SHA, "GB10"),
                         "plan": lambda *_: {"rows": [{"id": "fixture-split"}]},
-                        "record": Mock(), "available_memory": lambda: 10**15,
+                        "record": Mock(), "wait_until_ready": Mock(), "reset_memory": Mock(),
                         "fixture": lambda _: {"files": [{"size": 1}], "repo": "Fixture/Model", "revision": "b" * 40},
                         "admit": Mock(return_value=Path("fixture.gguf")),
                         "prepare_split": Mock(return_value=[]), "start": start,
@@ -174,7 +177,7 @@ class ExecuteTests(unittest.TestCase):
                      patch.dict(execute.__globals__, {
                          "authority": lambda: (SHA, "GB10"),
                          "plan": lambda *_: {"rows": [{"id": "fixture-split"}]},
-                         "record": Mock(), "available_memory": lambda: 10**15,
+                         "record": Mock(), "wait_until_ready": Mock(), "reset_memory": Mock(),
                          "fixture": lambda _: {"files": [{"size": 1}], "repo": "Fixture/Model", "revision": "b" * 40},
                          "admit": Mock(), "prepare_split": Mock(return_value=[]), "numerical": numerical,
                          "PeerControl": Mock(from_environment=Mock(return_value=leader)),
@@ -195,12 +198,12 @@ class ExecuteTests(unittest.TestCase):
              patch.dict(execute.__globals__, {
                  "authority": lambda: (SHA, "GB10"),
                  "plan": lambda *_: {"rows": [{"id": "fixture-split"}], "performance_claim": "smoke-only"},
-                 "record": Mock(), "available_memory": lambda: 10**15,
+                 "record": Mock(), "wait_until_ready": Mock(), "reset_memory": Mock(),
                  "fixture": lambda _: {"files": [{"size": 1}], "repo": "Fixture/Model", "revision": "b" * 40, "layers": 2},
                  "admit": Mock(), "prepare_split": Mock(return_value=[]), "port_available": Mock(),
                  "PeerControl": Mock(from_environment=Mock(return_value=peer)),
                  "start": Mock(return_value=native), "stop": stop, "wait_for": Mock(), "offload": Mock(),
-                 "score": Mock(), "streaming": Mock(), "measure": Mock(),
+                 "score": Mock(), "responses": Mock(), "streaming": Mock(), "measure": Mock(),
              }):
             with self.assertRaisesRegex(RuntimeError, "missing acknowledgement"):
                 execute("pr", "fixture", "split")

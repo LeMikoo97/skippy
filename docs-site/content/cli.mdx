@@ -77,6 +77,7 @@ run its full path, such as `skippy models download --help`.
 | --- | --- |
 | `skippy serve --model MODEL` | Serve a catalog ID, Hugging Face GGUF or layer-package reference, or local GGUF path. |
 | `skippy serve --model-path PATH` | Open a local GGUF file. For a multipart model, pass the first shard. |
+| `skippy serve --model-path TARGET --draft-model-path DRAFT --speculative-strategy dflash --draft-device ANE` | Convert a compatible single-stage DFlash pair at load time and require Apple Neural Engine placement on macOS 15 or newer. |
 | `skippy serve --config FILE` | Serve a prepared JSON stage configuration. For a pipeline, add `--stage-transport binary`, and add `--worker-only` on downstream stages. |
 | `--settings FILE` | Load TOML for one model or a list of models. Each `[[models]]` entry can use a `model` reference or an explicit `model_path`. |
 | `--print-effective-config` | Report resolved settings and where they came from, then exit. |
@@ -99,9 +100,40 @@ cover TOML keys, environment variables, and tuning controls.
 
 ## `prompt`
 
-Run `skippy prompt` to chat with a running server. It requires human output.
-Enter `:reset` to clear conversation context, `:history` to list the prompts
-entered in this session, or `:quit` to exit the client.
+Run `skippy prompt` to chat with a running server or try its decision model. It
+requires human output. The same prompt opens when you start a server with
+`skippy serve --model MODEL --prompt` or `skippy serve --settings serving.toml --prompt`.
+With a model list, the attached prompt starts on the first configured model.
+Type `:model` to list served IDs and `:model ID` to switch. Chat history is
+kept per model. Enter `:reset` to clear the selected model's chat context,
+`:history` to list the prompts entered in this session, or `:quit` to exit.
+[Serve two models in one prompt](/configuration/#use-two-models-in-one-prompt) ·
+[Supported decision models and API examples](/running-models/decision-models/)
+
+### Try a decision
+
+Type `:decide` and follow the two prompts. This example uses illustrative model
+scores.
+
+```text
+> :decide
+Question (blank to cancel)> Which team should handle this ticket?
+Choices (comma-separated, blank for yes/no)> billing, technical, account
+decision> I was charged twice for my subscription.
+  billing 96% · account 3% · technical 1%
+```
+
+Leave choices blank to get a yes/no probability. Keep entering examples to
+score them independently against the same question. Use `:decide` again to
+change the question or `:chat` to return to the mode the prompt started in.
+
+Each example calls `POST /v1/decisions` on the selected server and model.
+Switching models in decision mode keeps the question so you can try it again.
+If the server reports that decisions are unsupported, select a model served by
+a backend that supports this route. You can keep using the prompt after a
+failed request or `:model` command. When the input is piped, either one ends
+the prompt with an error status, so a script does not continue against the
+wrong model.
 
 | Option | Meaning and default |
 | --- | --- |

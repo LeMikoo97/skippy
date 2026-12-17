@@ -366,6 +366,7 @@ fn tool_call_chunk(
         }],
         usage: None,
         timings: None,
+        receipt: None,
     }
 }
 
@@ -539,7 +540,7 @@ async fn simulated_agent_tool_use_loop_round_trips_over_streaming_messages() {
 }
 
 #[test]
-fn review_preserves_mesh_hooks() {
+fn preserves_mesh_hooks() {
     let mut body = messages_body();
     body["mesh_hooks"] = json!(true);
     let req = skippy_inference_api::anthropic::messages_request_to_generation(
@@ -553,7 +554,7 @@ fn review_preserves_mesh_hooks() {
 }
 
 #[test]
-fn review_preserves_skippy_hooks() {
+fn preserves_skippy_hooks() {
     let mut body = messages_body();
     body["skippy_hooks"] = json!(true);
     let req = skippy_inference_api::anthropic::messages_request_to_generation(
@@ -564,7 +565,7 @@ fn review_preserves_skippy_hooks() {
 }
 
 #[test]
-fn review_preserves_image_content() {
+fn preserves_image_content() {
     let mut body = messages_body();
     body["messages"][0]["content"] = json!([{"type":"text","text":"describe"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]);
     let req = skippy_inference_api::anthropic::messages_request_to_generation(
@@ -575,14 +576,14 @@ fn review_preserves_image_content() {
     assert!(wire.to_string().contains("AAAA"), "image discarded: {wire}");
 }
 #[tokio::test]
-async fn review_count_tokens_without_max_tokens() {
+async fn count_tokens_without_max_tokens() {
     let mut body = messages_body();
     body.as_object_mut().unwrap().remove("max_tokens");
     let (status, body) = post_json("/v1/messages/count_tokens", body).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 #[tokio::test]
-async fn review_two_streamed_tools_remain_distinct() {
+async fn two_streamed_tools_remain_distinct() {
     let backend = RecordingBackend::default();
     let first = tool_call_chunk(MODEL_ID, Some("toolu_a"), Some("alpha"), "{}");
     let mut second = tool_call_chunk(MODEL_ID, Some("toolu_b"), Some("beta"), "{}");
@@ -605,7 +606,7 @@ async fn review_two_streamed_tools_remain_distinct() {
     assert_eq!(starts, 2, "{wire}");
 }
 #[tokio::test]
-async fn review_error_does_not_emit_success_end_turn() {
+async fn error_does_not_emit_success_end_turn() {
     let backend = RecordingBackend::default();
     backend.queue_stream(vec![
         Ok(GenerationEvent::delta(MODEL_ID, "partial")),
@@ -625,7 +626,7 @@ async fn review_error_does_not_emit_success_end_turn() {
     assert!(!wire.contains("after failure"), "{wire}");
 }
 #[tokio::test]
-async fn review_usage_after_finish_is_reported() {
+async fn usage_after_finish_is_reported() {
     let backend = RecordingBackend::default();
     backend.queue_stream(vec![
         Ok(GenerationEvent::delta(MODEL_ID, "ok")),

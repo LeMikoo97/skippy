@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/smollm3.cpp b/src/models/smollm3.cpp
-index fa9e9c5395a7ad68e925267f7089f5892701e40f..4fe7a41c87083788767b759a2eed8fcfee268644 100644
+index dcb52b0a37605e7f86e1deb8145ba6e037a6240c..bf443124fc9720a6842927b7300b0e9423a2fac3 100644
 --- a/src/models/smollm3.cpp
 +++ b/src/models/smollm3.cpp
 @@ -67,6 +67,8 @@ llama_model_smollm3::graph::graph(const llm_graph_params & params) : llm_graph_c

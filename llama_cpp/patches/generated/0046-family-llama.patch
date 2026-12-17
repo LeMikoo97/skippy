@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/llama.cpp b/src/models/llama.cpp
-index 3925699f418894d4eb8872ab7270feaacbc7ea75..1a1075023c6532717b249e763e6e842e32c403c0 100644
+index 8e1dbed9026cf97f838dd144459492ae865c7196..5f36a7c9f3ed8db840a9b0aa6252ff2a24b80083 100644
 --- a/src/models/llama.cpp
 +++ b/src/models/llama.cpp
 @@ -124,6 +124,8 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr

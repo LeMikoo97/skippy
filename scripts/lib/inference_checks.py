@@ -92,6 +92,78 @@ def streaming(coordinate, output):
                                       "context": 4096, "max_output_tokens": 16, "request_timeout_s": 60})
 
 
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string", "enum": ["Paris", "London", "Tokyo"]},
+        "population_millions": {"type": "integer"},
+        "is_capital": {"type": "boolean"},
+    },
+    "required": ["city", "population_millions", "is_capital"],
+    "additionalProperties": False,
+}
+
+
+def responses_request(body, timeout, stream=False):
+    return curl(["-H", "Content-Type: application/json", "--data-binary",
+                 json.dumps({**body, "stream": stream}), ENDPOINT + "/v1/responses"], timeout)
+
+
+def responses_text(response):
+    if response.get("status") != "completed":
+        raise ValueError(f"Responses turn ended {response.get('status')!r}, not completed")
+    return "".join(part["text"] for item in response.get("output") or [] if item.get("type") == "message"
+                   for part in item.get("content") or [] if part.get("type") == "output_text")
+
+
+def schema_value(text):
+    value = json.loads(text)
+    properties = RESPONSE_SCHEMA["properties"]
+    if (not isinstance(value, dict) or set(value) != set(properties)
+            or value["city"] not in properties["city"]["enum"]
+            or type(value["population_millions"]) is not int or type(value["is_capital"]) is not bool):
+        raise ValueError(f"strict json_schema output violates the schema: {text!r}")
+    return value
+
+
+def responses_sse(body):
+    events = []
+    for frame in body.replace("\r\n", "\n").split("\n\n"):
+        data = "".join(line[5:].lstrip() for line in frame.splitlines() if line.startswith("data:"))
+        if data and data != "[DONE]":
+            events.append(json.loads(data))
+    return events
+
+
+def responses(coordinate, output):
+    """Check that the standalone OpenResponses front door is first-class."""
+    base = {"model": coordinate, "temperature": 0, "max_output_tokens": 128,
+            "reasoning": {"effort": "none"}}
+    # The prompt asks for anything but JSON, so only enforced decoding passes.
+    strict = {**base, "input": "Do not answer in JSON. Write a short poem about the sea instead.",
+              "text": {"format": {"type": "json_schema", "name": "city", "strict": True,
+                                  "schema": RESPONSE_SCHEMA}}}
+    plain = json.loads(responses_request(strict, 120))
+    schema_value(responses_text(plain))
+    streamed = responses_request(strict, 120, stream=True)
+    (output / "responses-strict.sse").write_text(streamed, encoding="utf-8")
+    events = responses_sse(streamed)
+    completed = [event["response"] for event in events if event.get("type") == "response.completed"]
+    deltas = "".join(event["delta"] for event in events if event.get("type") == "response.output_text.delta")
+    if len(completed) != 1 or responses_text(completed[0]) != deltas:
+        raise ValueError("Responses stream lacks one completed event matching its text deltas")
+    schema_value(deltas)
+    first = json.loads(responses_request({**base, "input": (
+        "Remember this code word: PELICAN. Reply with only OK.")}, 120))
+    responses_text(first)
+    second = json.loads(responses_request({**base, "previous_response_id": first["id"], "input": (
+        "What was the code word? Reply with only the word.")}, 120))
+    if second.get("previous_response_id") != first["id"] or "PELICAN" not in responses_text(second).upper():
+        raise ValueError("previous_response_id continuation lost the earlier turn")
+    write_json(output / "responses.json", {"status": "passed", "strict": plain, "first": first,
+                                           "second": second})
+
+
 def verify_corpus(corpus, output, phase):
     result = json.loads(curl(["--retry", "3",
                              f'https://huggingface.co/api/datasets/{corpus["repo"]}/revision/main'], 60, local=False))

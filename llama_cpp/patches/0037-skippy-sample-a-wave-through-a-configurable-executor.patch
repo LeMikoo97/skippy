@@ -1,4 +1,4 @@
-From f15dfd3c6c64c66f6003bef564f2d94a705e39d1 Mon Sep 17 00:00:00 2001
+From 9506f72ca424c0a5896d6791a824dfb38a07f0b8 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 12:25:11 +1100
 Subject: [PATCH] skippy: sample a wave through a configurable executor
@@ -44,7 +44,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 tests/test-skippy-task-pool.cpp
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index b16229b1b..557ba5169 100644
+index b16229b1b78c2df981ca9870f6e4c7357b885af9..557ba51694839de1611ef2b33a7cce90437e8b84 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -57,7 +57,7 @@ index b16229b1b..557ba5169 100644
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index 31ce347ea..58b157319 100644
+index 31ce347ea8fda1aec0c350c5d92341968ccfcb85..58b157319bd5fba131d5212bde7cc5810e4213ac 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
 @@ -111,6 +111,9 @@ struct skippy_runtime_config {
@@ -71,7 +71,7 @@ index 31ce347ea..58b157319 100644
      // config.
      /** @brief Whether the backend offloads host tensor operations to device (mirrors upstream `op_offload`). SKIPPY_TRISTATE_AUTO preserves llama.cpp's derived default (enabled); FALSE/TRUE force the value. */
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index c6675d944..cd6340976 100644
+index c6675d944001872c468294ca87bddb4f3b1d7a5b..cd6340976c2ef21c2972b2e0c77b4756f480c028 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -84,6 +84,8 @@ add_library(llama
@@ -84,7 +84,7 @@ index c6675d944..cd6340976 100644
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp
 diff --git a/src/skippy/batch_sampling.cpp b/src/skippy/batch_sampling.cpp
-index e59c89857..0b01db542 100644
+index e59c898575ea262476bad7c3719119d3f45d9440..0b01db542d9f6485db56ca4bfbe50951c15da7b2 100644
 --- a/src/skippy/batch_sampling.cpp
 +++ b/src/skippy/batch_sampling.cpp
 @@ -3,13 +3,12 @@
@@ -151,7 +151,7 @@ index e59c89857..0b01db542 100644
  bool share_context(
 diff --git a/src/skippy/sample_executor.cpp b/src/skippy/sample_executor.cpp
 new file mode 100644
-index 000000000..614074d52
+index 0000000000000000000000000000000000000000..614074d522f3b55a8dd79138d63aad2cb6b5d484
 --- /dev/null
 +++ b/src/skippy/sample_executor.cpp
 @@ -0,0 +1,17 @@
@@ -174,7 +174,7 @@ index 000000000..614074d52
 +}
 diff --git a/src/skippy/sample_executor.h b/src/skippy/sample_executor.h
 new file mode 100644
-index 000000000..7eeb5937c
+index 0000000000000000000000000000000000000000..7eeb5937c9453482a41009a70a39e396336e0726
 --- /dev/null
 +++ b/src/skippy/sample_executor.h
 @@ -0,0 +1,50 @@
@@ -230,7 +230,7 @@ index 000000000..7eeb5937c
 +}
 diff --git a/src/skippy/task_pool.cpp b/src/skippy/task_pool.cpp
 new file mode 100644
-index 000000000..88f8d3b59
+index 0000000000000000000000000000000000000000..88f8d3b5990bd0410e92acd9b6f53e3b35e69894
 --- /dev/null
 +++ b/src/skippy/task_pool.cpp
 @@ -0,0 +1,97 @@
@@ -333,7 +333,7 @@ index 000000000..88f8d3b59
 +}
 diff --git a/src/skippy/task_pool.h b/src/skippy/task_pool.h
 new file mode 100644
-index 000000000..e33523ea7
+index 0000000000000000000000000000000000000000..e33523ea799a63f4278b88af650d5c9b2fe72cb1
 --- /dev/null
 +++ b/src/skippy/task_pool.h
 @@ -0,0 +1,59 @@
@@ -397,7 +397,7 @@ index 000000000..e33523ea7
 +    std::vector<std::thread> threads; // grown by run() under `turn`
 +};
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 8ceab864c..687681d2a 100644
+index 4189d102dead13cc2a14bf48e8d76d67ae1dc9ba..18134816d471fad63570f3140ebeeb952065a0b3 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -195,6 +195,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
@@ -411,7 +411,7 @@ index 8ceab864c..687681d2a 100644
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
 diff --git a/tests/test-skippy-task-pool.cpp b/tests/test-skippy-task-pool.cpp
 new file mode 100644
-index 000000000..e9b9284e0
+index 0000000000000000000000000000000000000000..e9b9284e0ab5b403f5dee0e2fb19920b8aa75b53
 --- /dev/null
 +++ b/tests/test-skippy-task-pool.cpp
 @@ -0,0 +1,171 @@
@@ -586,6 +586,3 @@ index 000000000..e9b9284e0
 +    }
 +    return failures == 0 ? 0 : 1;
 +}
--- 
-2.56.1
-

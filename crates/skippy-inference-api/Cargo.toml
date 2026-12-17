@@ -11,7 +11,9 @@ homepage = "https://github.com/Mesh-LLM/skippy"
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
+hex = "0.4"
 base64 = "0.22"
+chacha20poly1305 = "0.11"
 futures-core = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 http-body = "1"
@@ -26,6 +28,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
-tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "test-util", "time"] }
 tokio-tungstenite.workspace = true
 tower = { version = "0.5", features = ["util"] }

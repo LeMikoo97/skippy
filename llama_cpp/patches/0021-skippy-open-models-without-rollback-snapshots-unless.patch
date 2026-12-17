@@ -1,4 +1,4 @@
-From 78d3fa59de260a92ab27077aec9322d99aa62ff4 Mon Sep 17 00:00:00 2001
+From 038023133b1e453a199b6bd92dcaa9ef46851faa Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 21:05:00 +1100
 Subject: [PATCH] skippy: open models without rollback snapshots unless a plan
@@ -39,13 +39,13 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  src/skippy/execution-single.cpp              |  11 +
  src/skippy/model_loading.cpp                 |  14 +-
  src/skippy/tests/backend_sample_capacity.cpp | 251 ++++++++++++++
- src/skippy/tests/recurrent_retention.cpp     | 326 +++++++++++++++++++
- 6 files changed, 628 insertions(+), 5 deletions(-)
+ src/skippy/tests/recurrent_retention.cpp     | 338 +++++++++++++++++++
+ 6 files changed, 640 insertions(+), 5 deletions(-)
  create mode 100644 src/skippy/tests/backend_sample_capacity.cpp
  create mode 100644 src/skippy/tests/recurrent_retention.cpp
 
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index 856c98f97..10ea60e7c 100644
+index 856c98f97a4ff9853d7777eec51183f48c5039e6..10ea60e7c436c9483b821149f72b582da3733cc7 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
 @@ -125,11 +125,11 @@ struct skippy_runtime_config {
@@ -63,7 +63,7 @@ index 856c98f97..10ea60e7c 100644
  
  /** @brief Sentinel for `skippy_runtime_config` tri-state fields: keep the derived default. */
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 2e85dbfe1..fb1c5b560 100644
+index 2e85dbfe12ae83a942324304529a6c3c7959d725..fb1c5b560dadc653821969f338d32bf0d5a51a15 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -435,6 +435,33 @@ if (LLAMA_STAGE_BUILD_TESTS)
@@ -101,7 +101,7 @@ index 2e85dbfe1..fb1c5b560 100644
          skippy/tests/sampling_history.cpp
          skippy/tests/resident_checkpoint_gpu.cpp
 diff --git a/src/skippy/execution-single.cpp b/src/skippy/execution-single.cpp
-index 8a1b320ff..965880071 100644
+index 8a1b320ff3e5fe0d410aa82c4b86d67d70dd4b89..9658800712be5cf26a689ecdd871bae6db0b6345 100644
 --- a/src/skippy/execution-single.cpp
 +++ b/src/skippy/execution-single.cpp
 @@ -195,6 +195,17 @@ enum skippy_status skippy_decode_batch_sampled(
@@ -123,7 +123,7 @@ index 8a1b320ff..965880071 100644
      llama_batch batch = llama_batch_init(n_tokens, 0, 1);
      batch.n_tokens = n_tokens;
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 5bfd47c93..bbc1c2d42 100644
+index 5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e..bbc1c2d4204ec72a331fab992a8abce333e5eeec 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -590,6 +590,7 @@ struct skippy_runtime_config skippy_runtime_config_default(void) {
@@ -170,7 +170,7 @@ index 5bfd47c93..bbc1c2d42 100644
          if (stage_model->mtp_ctx != nullptr) {
 diff --git a/src/skippy/tests/backend_sample_capacity.cpp b/src/skippy/tests/backend_sample_capacity.cpp
 new file mode 100644
-index 000000000..b234872a7
+index 0000000000000000000000000000000000000000..b234872a70e8e97d211ecd317fbb3c317d77a1f9
 --- /dev/null
 +++ b/src/skippy/tests/backend_sample_capacity.cpp
 @@ -0,0 +1,251 @@
@@ -427,10 +427,10 @@ index 000000000..b234872a7
 +}
 diff --git a/src/skippy/tests/recurrent_retention.cpp b/src/skippy/tests/recurrent_retention.cpp
 new file mode 100644
-index 000000000..8eacda334
+index 0000000000000000000000000000000000000000..f78090f2cb1983e0fb8f725d72440a7fa7455021
 --- /dev/null
 +++ b/src/skippy/tests/recurrent_retention.cpp
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,338 @@
 +// Explicit snapshot retention must preserve outputs and cache continuation.
 +#include "skippy.h"
 +#include "../runtime_types.h"
@@ -539,12 +539,15 @@ index 000000000..8eacda334
 +    size_t tensors = 0;
 +    for (auto * tensor : memory->r_l) {
 +        if (!tensor) { continue; }
-+        CHECK(tensor->ne[1] == static_cast<int64_t>(memory->size) * (1 + requested));
++        // rs_replay defers the commit into widened pending rows, so it keeps
++        // a single row group instead of (1 + requested) snapshot planes
++        const int64_t groups = memory->rs_replay ? 1 : 1 + requested;
++        CHECK(tensor->ne[1] == static_cast<int64_t>(memory->size) * groups);
 +        ++tensors;
 +    }
 +    CHECK(tensors > 0);
-+    std::fprintf(stderr, "RETENTION depth=%u snapshot_groups=%u tensors=%zu\n",
-+            memory->n_rs_seq, 1 + memory->n_rs_seq, tensors);
++    std::fprintf(stderr, "RETENTION depth=%u row_groups=%u tensors=%zu\n",
++            memory->n_rs_seq, memory->rs_replay ? 1u : 1u + memory->n_rs_seq, tensors);
 +}
 +
 +void prefill(skippy_session * session, const std::vector<llama_token> & tokens) {
@@ -697,6 +700,15 @@ index 000000000..8eacda334
 +}
 +
 +void cross_mode_restore(skippy_model * source_model, skippy_model * target_model) {
++    auto * source_memory = skippy_memory_recurrent_adapter(source_model->ctx->get_memory());
++    auto * target_memory = skippy_memory_recurrent_adapter(target_model->ctx->get_memory());
++    // rs_replay widened the recurrent rows and added per-cell pending counts,
++    // so recurrent state saved under one layout cannot import into the other
++    if ((source_memory == nullptr) != (target_memory == nullptr) ||
++            (source_memory != nullptr && source_memory->rs_replay != target_memory->rs_replay)) {
++        std::fprintf(stderr, "CROSS_MODE layouts differ, skipped\n");
++        return;
++    }
 +    Session source(source_model);
 +    prefill(source.value, prefix);
 +    const Snapshot saved(source.value);
@@ -757,6 +769,3 @@ index 000000000..8eacda334
 +    std::fprintf(stderr, "RECURRENT_RETENTION defaults=2 explicit_off=0 positive=1 teacher_steps=32 PASS\n");
 +    return 0;
 +}
--- 
-2.56.1
-

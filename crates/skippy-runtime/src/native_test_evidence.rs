@@ -2,9 +2,8 @@
 //!
 //! `crates/skippy-runtime/tests/runtime_events_native.rs` needs to prove, to
 //! a reader who never ran it, whether a specific gated step genuinely
-//! executed. Defect D10 (`.omo/plans/event-system-fixes.md` task 11) was
-//! exactly this contract broken: the marker file's `executed` line was
-//! written before the test's own gate check ran, so an ungated (default)
+//! executed. This exact contract was broken once: the marker file's
+//! `executed` line was written before the test's own gate check ran, so an ungated (default)
 //! `cargo test` produced a marker file that overclaimed a real native run.
 //!
 //! This module owns the one append-only write both the integration test and

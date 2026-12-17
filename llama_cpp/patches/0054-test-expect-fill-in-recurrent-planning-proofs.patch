@@ -1,4 +1,4 @@
-From d7ed180f07fde50293ec7007dc2cf4f4ac5b1301 Mon Sep 17 00:00:00 2001
+From 502b82e9197f810cbb86e16fd8a76dc929b2a014 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 08:16:42 +1100
 Subject: [PATCH] test: expect native fill operations in recurrent planning
@@ -10,7 +10,7 @@ Subject: [PATCH] test: expect native fill operations in recurrent planning
  2 files changed, 3 insertions(+), 3 deletions(-)
 
 diff --git a/src/skippy/tests/noalloc_graph_planning.cpp b/src/skippy/tests/noalloc_graph_planning.cpp
-index 7470f3309..19c998e6a 100644
+index 7470f33093c372d6ba12826d1f45500d0a527ea0..19c998e6a9aa71d8d3146620e7943e08fdee98de 100644
 --- a/src/skippy/tests/noalloc_graph_planning.cpp
 +++ b/src/skippy/tests/noalloc_graph_planning.cpp
 @@ -731,7 +731,7 @@ static bool check_state_effects(
@@ -23,7 +23,7 @@ index 7470f3309..19c998e6a 100644
              if (node->op != expected) {
                  std::fprintf(stderr, "metadata-only %s state write uses op %d, expected %d\n",
 diff --git a/src/skippy/tests/renamed_multishard_planning.cpp b/src/skippy/tests/renamed_multishard_planning.cpp
-index 720ba457a..9dbebc7b3 100644
+index 720ba457a714f33af14b6a234f6b563da5e5846d..9dbebc7b3c148cdb328ddd0a0782c1f9817bb8cc 100644
 --- a/src/skippy/tests/renamed_multishard_planning.cpp
 +++ b/src/skippy/tests/renamed_multishard_planning.cpp
 @@ -726,7 +726,7 @@ bool build_profile(
@@ -44,6 +44,3 @@ index 720ba457a..9dbebc7b3 100644
                          rollback_conv ? GGML_OP_SET_ROWS : GGML_OP_CPY;
                  if (node->op != expect) {
                      error = "delta-net state write at layer " + std::to_string(il) +
--- 
-2.56.0
-

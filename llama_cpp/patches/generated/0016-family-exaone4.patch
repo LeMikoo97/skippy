@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/exaone4.cpp b/src/models/exaone4.cpp
-index bca08e0616cad8a65d44d0f5b1f9c81bbd47b6be..73a9a61aefa3812401843cd4ff49f3118c178a4e 100644
+index d405b076cbb4fe631d4c0961c646666897e816b3..1ae3a72d47bafeb69974d184fe02b2266e7fb755 100644
 --- a/src/models/exaone4.cpp
 +++ b/src/models/exaone4.cpp
 @@ -116,6 +116,8 @@ llama_model_exaone4::graph<iswa>::graph(const llm_graph_params & params) :
