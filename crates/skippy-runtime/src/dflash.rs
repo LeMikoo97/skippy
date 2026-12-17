@@ -167,10 +167,26 @@ struct PendingIngest {
     truncate_from: Option<u64>,
 }
 
+// Fields drop in declaration order. The draft's destructor accesses the target
+// context, so release the job's draft reference before the model owner.
+struct AneDraftLease<D, T> {
+    draft: Arc<Mutex<D>>,
+    _target: Arc<T>,
+}
+
+impl<D, T> AneDraftLease<D, T> {
+    fn new(draft: Arc<Mutex<D>>, target: &Arc<T>) -> Self {
+        Self {
+            draft,
+            _target: Arc::clone(target),
+        }
+    }
+}
+
 /// Self-contained ANE draft proposal job that executes outside the GPU runtime
 /// mutex (`Mutex<RuntimeState>`), locking only the ANE draft's own mutex.
 pub struct AneProposalJob {
-    draft: Arc<Mutex<DFlashDraft>>,
+    lease: AneDraftLease<DFlashDraft, crate::native::StageModelInner>,
     seq_id: i32,
     anchor: i32,
     anchor_position: u64,
@@ -195,8 +211,8 @@ impl AneProposalJob {
     /// Executes any deferred ANE ingest and the ANE Core ML block proposal
     /// without holding the target GPU runtime mutex.
     pub fn execute(self) -> AneProposalOutcome {
-        let total_started = Instant::now();
-        let mut draft = lock_draft(&self.draft);
+        let (mut draft, total_started) =
+            lock_for_ane_compute(&self.lease.draft, DFlashDraft::clear_all);
         let mut pending_ok = true;
         let pending_ingest = self.pending.map(|pending| {
             let ingest_started = Instant::now();
@@ -1203,6 +1219,14 @@ fn lock_draft(draft: &Mutex<DFlashDraft>) -> MutexGuard<'_, DFlashDraft> {
     lock_recovering(draft, DFlashDraft::clear_all)
 }
 
+fn lock_for_ane_compute<T>(
+    mutex: &Mutex<T>,
+    reset: impl FnOnce(&mut T),
+) -> (MutexGuard<'_, T>, Instant) {
+    let draft = lock_recovering(mutex, reset);
+    (draft, Instant::now())
+}
+
 fn lock_recovering<T>(mutex: &Mutex<T>, reset: impl FnOnce(&mut T)) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| {
         let mut guard = poisoned.into_inner();
@@ -1342,6 +1366,10 @@ impl StageSession {
         let Some(draft) = link.draft.upgrade() else {
             return Ok(None);
         };
+        let target = self
+            ._model_owner
+            .as_ref()
+            .context("ANE draft requires a target model")?;
         let pending = link.pending.take();
         let pending_clear_from = pending
             .as_ref()
@@ -1358,7 +1386,7 @@ impl StageSession {
             None
         };
         Ok(Some(AneProposalJob {
-            draft,
+            lease: AneDraftLease::new(draft, target),
             seq_id: link.seq_id,
             anchor,
             anchor_position,
@@ -2011,6 +2039,36 @@ fn refresh_target_program(session: &StageSession) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ane_job_releases_its_draft_while_the_target_is_alive() {
+        struct BorrowingDraft(Weak<()>);
+        impl Drop for BorrowingDraft {
+            fn drop(&mut self) {
+                assert!(self.0.upgrade().is_some(), "draft outlived target");
+            }
+        }
+        let target = Arc::new(());
+        let weak = Arc::downgrade(&target);
+        let draft = Arc::new(Mutex::new(BorrowingDraft(weak.clone())));
+        let job_draft = AneDraftLease::new(Arc::clone(&draft), &target);
+        drop(draft);
+        drop(target);
+        drop(job_draft);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn ane_compute_starts_after_draft_lock_recovery() {
+        let draft = Mutex::new(None);
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = draft.lock().unwrap();
+            panic!("poison the draft lock");
+        });
+        let (guard, started) =
+            lock_for_ane_compute(&draft, |locked| *locked = Some(Instant::now()));
+        assert!(started >= guard.unwrap());
+    }
 
     /// Every runtime the host ships carries the draft-context entry points,
     /// whichever C++ decoration its toolchain gives the `llama-ext.h` ones.
