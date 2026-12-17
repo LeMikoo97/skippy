@@ -1307,6 +1307,39 @@ fn verify_window_scales_auto_stall_cap_and_reserves_step_tokens() {
 }
 
 #[test]
+fn only_serial_steps_warm_the_stall_cap() {
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    let verify = StepShape::decode_only(0, 2048).with_verify(2, 16);
+    let before = online.predict(&verify);
+    online.observe(&verify, Duration::from_millis(120));
+    assert_ne!(online.predict(&verify), before);
+    let gens = generating(2, 2048);
+    let view = StepView::new(&gens, &[], limits()).unwrap();
+    let config =
+        DynamicStallConfig::new(6.0, Duration::from_millis(1), Duration::from_millis(750)).unwrap();
+    let mut policy = SetupAwarePartition::new(PartitionParams {
+        stall_cap: StallCap::Auto(config),
+        ..PartitionParams::shortest_first()
+    });
+    let mut effective_ms = |cost: &OnlineStepCost| {
+        policy.plan(&view, cost).unwrap();
+        policy
+            .telemetry()
+            .into_iter()
+            .find(|(key, _)| *key == "effective_stall_cap_ms")
+            .unwrap()
+            .1
+    };
+    assert_eq!(effective_ms(&online), 1.0);
+    let serial = StepShape::decode_only(2, 2048);
+    online.observe(&serial.with_verify(1, 4), Duration::from_millis(80));
+    assert_eq!(online.decode_observed(), 0);
+    online.observe(&serial, Duration::from_millis(20));
+    assert_eq!(online.decode_observed(), 1);
+    assert!(effective_ms(&online) > 1.0);
+}
+
+#[test]
 fn online_step_cost_converges_on_verify_window_rows() {
     let truth = StepCostTerms {
         per_verify_row: 1.75,

@@ -194,7 +194,7 @@ pub trait StepCostModel: Send {
     fn mixed_observed(&self) -> Option<u64> {
         None
     }
-    /// How many decode-only steps it has learned from, when it learns from them.
+    /// How many serial-only decode steps it has learned from, when it learns from them.
     fn decode_observed(&self) -> Option<u64> {
         None
     }
@@ -811,7 +811,8 @@ impl StepCostModel for OnlineStepCost {
         });
         self.observed += 1;
         self.mixed_observed += u64::from(shape.is_mixed());
-        self.decode_observed += u64::from(shape.total_generation_rows() > 0 && shape.prompts == 0);
+        self.decode_observed +=
+            u64::from(shape.decode_rows > 0 && shape.verify_rows == 0 && shape.prompts == 0);
     }
 
     fn terms(&self) -> Option<StepCostTerms> {
