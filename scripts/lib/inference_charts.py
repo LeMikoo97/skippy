@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 
 from .inference_health import health_view
 from .inference_labels import configuration_label
@@ -37,6 +38,7 @@ class HealthFigure:
     unit: str
     scale: float
     panels: tuple
+    tolerance: Decimal
 
 
 def health_charts(view):
@@ -55,7 +57,7 @@ def health_charts(view):
             ))
         if panels:
             title, unit, scale = METRICS[metric]
-            figures.append(HealthFigure(metric, title, unit, scale, tuple(panels)))
+            figures.append(HealthFigure(metric, title, unit, scale, tuple(panels), view["tolerance"]))
     return figures
 
 

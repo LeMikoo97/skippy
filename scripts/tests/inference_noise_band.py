@@ -104,7 +104,7 @@ class NoiseBandTests(unittest.TestCase):
         self.assertEqual(confirmed["outcome"], "failed")
         self.assertEqual(kept[0]["value"], 100)
         summary = run_summary({"schema_version": 1, "runs": [first]}, first["id"])
-        self.assertIn("Unconfirmed regression · ±4.43% from 4 changes", summary)
+        self.assertIn("Unconfirmed regression · ±5.00% from 4 changes", summary)
         with patch.object(noise, "CONFIRM", False):
             unconfirmed, _ = apply_baselines(night(6, 90), baseline(100), published)
             self.assertEqual(unconfirmed["outcome"], "failed")

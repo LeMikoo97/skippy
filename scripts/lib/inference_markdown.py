@@ -11,7 +11,7 @@ from math import isfinite
 import re
 
 from .inference_charts import METRICS as CHART_METRICS, dataset_charts, health_charts, image_path
-from .inference_baselines import TOLERANCE, DIRECTION
+from .inference_baselines import DIRECTION
 from .inference_health import health_view, ordered_runs, utc
 from .inference_labels import configuration_label, workload_label
 
@@ -289,7 +289,7 @@ def latest_tables(view):
 
 def health_sections(view, charts, image_base_url=None):
     run, counts = view["run"], view["counts"]
-    tolerance = f"{TOLERANCE * 100:.0f}%"
+    tolerance = f'{view["tolerance"] * 100:.0f}%'
     lines = [
         f'**{counts.get("regressed", 0)} regressions · {counts.get("improved", 0)} improvements · '
         f'{counts.get("passed", 0)} within tolerance · {counts.get("new", 0)} first measurements**', "",

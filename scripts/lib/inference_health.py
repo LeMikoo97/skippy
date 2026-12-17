@@ -3,7 +3,7 @@
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from .inference_baselines import classify
+from .inference_baselines import NIGHTLY_TOLERANCE, TOLERANCE, classify
 from .inference_comparability import contracts_match
 from .inference_nightly_metrics import metric_value
 
@@ -77,6 +77,8 @@ def health_view(report, run_id=None):
     timeline = [(run, rows) for run, rows in timeline if run["id"] != target["id"]]
     timeline.append((target, indexed(target)))
     current = indexed(target)
+    tolerance = (NIGHTLY_TOLERANCE if any("noise_band" in row for row in current.values())
+                 else TOLERANCE)
     metrics = (*AGENTX, *SMOKE)
     groups, chart_groups, counts = {}, {}, Counter()
     retained = {key: row for _, rows in timeline for key, row in rows.items()}
@@ -94,7 +96,7 @@ def health_view(report, run_id=None):
         measured = row["measured"]
         verdict = None
         if reference is not None and measured is not None:
-            verdict = row.get("verdict") or classify(metric, measured, reference)
+            verdict = row.get("verdict") or classify(metric, measured, reference, tolerance=tolerance)
         change = None if reference is None or measured is None else (measured / reference - 1) * 100
         analyzed = {**row, "reference_value": reference, "change_pct": change,
                     "health_verdict": verdict, "points": points}
@@ -120,4 +122,4 @@ def health_view(report, run_id=None):
                         for key, row in current.items())
     return {"run": target, "configurations": configurations, "metrics": metrics,
             "chart_configurations": chart_configurations, "counts": dict(counts), "issues": issues, "errors": errors, "requests": requests,
-            "error_samples": error_samples, "preview": report.get("preview") is True}
+            "error_samples": error_samples, "tolerance": tolerance, "preview": report.get("preview") is True}

@@ -7,21 +7,24 @@ const workflow = readFileSync(join(__dirname, '../workflows/inference.yml'), 'ut
 const summary = workflow.split('\n  summary:\n')[1].split('\n  report:\n')[0];
 const script = summary.split('          script: |\n')[1].replace(/^ {12}/gm, '');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const evaluate = new AsyncFunction('process', 'github', 'context', 'core', script);
+const evaluate = new AsyncFunction('process', 'github', 'context', 'core', 'require', script);
 
 async function status(eventName, publication, overrides = {}) {
   const statuses = [];
   const failures = [];
   const process = { env: {
     SOURCE_SHA: 'a'.repeat(40), PLAN: 'success', RESULT: 'success', ROUTE: 'success', REQUIRED: 'true',
-    PUBLICATION_REQUIRED: 'true', PUBLICATION: publication,
+    PUBLICATION_REQUIRED: 'true', PUBLICATION: publication, GITHUB_RUN_ATTEMPT: '1',
     RUN_URL: 'https://example.invalid/run', ...overrides,
   } };
-  const github = { rest: { repos: {
-    createCommitStatus: async value => statuses.push(value),
-  } } };
+  const github = {
+    paginate: async () => [],
+    rest: { actions: { listJobsForWorkflowRun: 'jobs' }, repos: {
+      createCommitStatus: async value => statuses.push(value),
+    } },
+  };
   await evaluate(process, github, { eventName, repo: { owner: 'Mesh-LLM', repo: 'skippy' } },
-    { setFailed: message => failures.push(message) });
+    { setFailed: message => failures.push(message) }, path => require(join(__dirname, '../..', path)));
   assert.equal(statuses.length, 1);
   return { state: statuses[0].state, failures };
 }

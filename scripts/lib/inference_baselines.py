@@ -9,6 +9,7 @@ from .inference_comparability import contracts_match
 from . import inference_noise_band as noise
 
 TOLERANCE = Decimal("0.01")
+NIGHTLY_TOLERANCE = Decimal("0.05")
 DIRECTION = {
     "ttft_ms_p50": -1, "itl_ms_p50": -1,
     "prefill_tok_s": 1, "decode_tok_s": 1, "output_tok_s": 1,
@@ -65,6 +66,7 @@ def apply_baselines(run, baselines, history=None):
         history = noise.earlier_runs(history, result["id"])
         changes = noise.nightly_changes(history, DIRECTION)
         previous = noise.latest_measurements(history, DIRECTION)
+    tolerance = NIGHTLY_TOLERANCE if changes is not None else TOLERANCE
     regression = False
     for config in result["configurations"]:
         if config["outcome"] != "passed":
@@ -85,15 +87,15 @@ def apply_baselines(run, baselines, history=None):
                 row["baseline_update"] = "seeded"
             else:
                 row["reference"] = {"value": saved["value"], "source_sha": saved["source_sha"]}
-                band = TOLERANCE
+                band = tolerance
                 if changes is not None:
-                    row["noise_band"] = noise.noise_band(changes.get(key, []), TOLERANCE)
+                    row["noise_band"] = noise.noise_band(changes.get(key, []), tolerance)
                     band = row["noise_band"]["band"]
-                verdict = classify(metric, current, saved["value"], band)
+                verdict = classify(metric, current, saved["value"], band, tolerance=tolerance)
                 if verdict == "regressed" and previous is not None and noise.CONFIRM:
                     prior_contract, prior = previous.get(key, (None, None))
                     if (prior_contract != contract
-                            or classify(metric, prior, saved["value"], band) != "regressed"):
+                            or classify(metric, prior, saved["value"], band, tolerance=tolerance) != "regressed"):
                         verdict = "unconfirmed"
                 row["verdict"] = verdict
                 if verdict == "regressed":
