@@ -266,3 +266,396 @@ impl StageModelInner {
         projector.project_argmax_batch(hidden, rows, width)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MtpSource, RuntimeConfig, StageModel};
+
+    const TEST_EMBD: usize = 32;
+    const TEST_VOCAB: usize = 64;
+    const TEST_FF: usize = 64;
+    const GGUF_MAGIC: u32 = 0x4655_4747;
+    const GGUF_VERSION: u32 = 3;
+    const GGUF_ALIGNMENT: usize = 32;
+    const GGUF_TYPE_UINT32: u32 = 4;
+    const GGUF_TYPE_INT32: u32 = 5;
+    const GGUF_TYPE_FLOAT32: u32 = 6;
+    const GGUF_TYPE_STRING: u32 = 8;
+    const GGUF_TYPE_ARRAY: u32 = 9;
+    const GGML_TYPE_F32: u32 = 0;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
+        push_str(buf, key);
+        buf.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
+        push_str(buf, val);
+    }
+
+    fn push_kv_u32(buf: &mut Vec<u8>, key: &str, val: u32) {
+        push_str(buf, key);
+        buf.extend_from_slice(&GGUF_TYPE_UINT32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn push_kv_f32(buf: &mut Vec<u8>, key: &str, val: f32) {
+        push_str(buf, key);
+        buf.extend_from_slice(&GGUF_TYPE_FLOAT32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn push_kv_str_array(buf: &mut Vec<u8>, key: &str, vals: &[String]) {
+        push_str(buf, key);
+        buf.extend_from_slice(&GGUF_TYPE_ARRAY.to_le_bytes());
+        buf.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            push_str(buf, v);
+        }
+    }
+
+    fn push_kv_f32_array(buf: &mut Vec<u8>, key: &str, vals: &[f32]) {
+        push_str(buf, key);
+        buf.extend_from_slice(&GGUF_TYPE_ARRAY.to_le_bytes());
+        buf.extend_from_slice(&GGUF_TYPE_FLOAT32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn push_kv_i32_array(buf: &mut Vec<u8>, key: &str, vals: &[i32]) {
+        push_str(buf, key);
+        buf.extend_from_slice(&GGUF_TYPE_ARRAY.to_le_bytes());
+        buf.extend_from_slice(&GGUF_TYPE_INT32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn align_up(len: usize, align: usize) -> usize {
+        (len + align - 1) & !(align - 1)
+    }
+
+    /// Writes a minimal valid 1-layer Llama GGUF whose `output.weight` row `v`
+    /// places `+4.0` at `v % 32` for `v < 32` and `-4.0` at `v % 32` for `v >= 32`.
+    fn write_tiny_llama_gguf(path: &std::path::Path) -> Result<()> {
+        let mut output_weight = vec![0.0_f32; TEST_EMBD * TEST_VOCAB];
+        for v in 0..TEST_VOCAB {
+            let dim = v % TEST_EMBD;
+            output_weight[v * TEST_EMBD + dim] = if v < TEST_EMBD { 4.0 } else { -4.0 };
+        }
+        let ones_embd = vec![1.0_f32; TEST_EMBD];
+        let small_sq = vec![0.01_f32; TEST_EMBD * TEST_EMBD];
+        let small_ff = vec![0.01_f32; TEST_EMBD * TEST_FF];
+        let small_embd = vec![0.01_f32; TEST_EMBD * TEST_VOCAB];
+
+        let tensors: Vec<(&str, Vec<u64>, &[f32])> = vec![
+            (
+                "token_embd.weight",
+                vec![TEST_EMBD as u64, TEST_VOCAB as u64],
+                &small_embd,
+            ),
+            ("blk.0.attn_norm.weight", vec![TEST_EMBD as u64], &ones_embd),
+            (
+                "blk.0.attn_q.weight",
+                vec![TEST_EMBD as u64, TEST_EMBD as u64],
+                &small_sq,
+            ),
+            (
+                "blk.0.attn_k.weight",
+                vec![TEST_EMBD as u64, TEST_EMBD as u64],
+                &small_sq,
+            ),
+            (
+                "blk.0.attn_v.weight",
+                vec![TEST_EMBD as u64, TEST_EMBD as u64],
+                &small_sq,
+            ),
+            (
+                "blk.0.attn_output.weight",
+                vec![TEST_EMBD as u64, TEST_EMBD as u64],
+                &small_sq,
+            ),
+            ("blk.0.ffn_norm.weight", vec![TEST_EMBD as u64], &ones_embd),
+            (
+                "blk.0.ffn_gate.weight",
+                vec![TEST_EMBD as u64, TEST_FF as u64],
+                &small_ff,
+            ),
+            (
+                "blk.0.ffn_down.weight",
+                vec![TEST_FF as u64, TEST_EMBD as u64],
+                &small_ff,
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                vec![TEST_EMBD as u64, TEST_FF as u64],
+                &small_ff,
+            ),
+            ("output_norm.weight", vec![TEST_EMBD as u64], &ones_embd),
+            (
+                "output.weight",
+                vec![TEST_EMBD as u64, TEST_VOCAB as u64],
+                &output_weight,
+            ),
+        ];
+
+        let vocab_tokens: Vec<String> = (0..TEST_VOCAB).map(|i| format!("t{i}")).collect();
+        let vocab_scores = vec![0.0_f32; TEST_VOCAB];
+        let vocab_types = vec![1_i32; TEST_VOCAB];
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&13_u64.to_le_bytes());
+
+        push_kv_str(&mut buf, "general.architecture", "llama");
+        push_kv_str(&mut buf, "general.name", "tiny-output-head-test");
+        push_kv_u32(&mut buf, "llama.context_length", 64);
+        push_kv_u32(&mut buf, "llama.embedding_length", TEST_EMBD as u32);
+        push_kv_u32(&mut buf, "llama.block_count", 1);
+        push_kv_u32(&mut buf, "llama.feed_forward_length", TEST_FF as u32);
+        push_kv_u32(&mut buf, "llama.attention.head_count", 1);
+        push_kv_u32(&mut buf, "llama.attention.head_count_kv", 1);
+        push_kv_f32(&mut buf, "llama.attention.layer_norm_rms_epsilon", 1e-5);
+        push_kv_str(&mut buf, "tokenizer.ggml.model", "llama");
+        push_kv_str_array(&mut buf, "tokenizer.ggml.tokens", &vocab_tokens);
+        push_kv_f32_array(&mut buf, "tokenizer.ggml.scores", &vocab_scores);
+        push_kv_i32_array(&mut buf, "tokenizer.ggml.token_type", &vocab_types);
+
+        let mut offset = 0usize;
+        for (name, dims, data) in &tensors {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&GGML_TYPE_F32.to_le_bytes());
+            buf.extend_from_slice(&(offset as u64).to_le_bytes());
+            offset = align_up(offset + std::mem::size_of_val(*data), GGUF_ALIGNMENT);
+        }
+
+        let aligned_header = align_up(buf.len(), GGUF_ALIGNMENT);
+        buf.resize(aligned_header, 0);
+        let data_start = buf.len();
+        for (_, _, data) in &tensors {
+            let start = align_up(buf.len() - data_start, GGUF_ALIGNMENT) + data_start;
+            buf.resize(start, 0);
+            for &v in *data {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::write(path, &buf)?;
+        Ok(())
+    }
+
+    fn open_tiny_model(
+        path: &std::path::Path,
+        device: Option<&str>,
+        n_gpu_layers: i32,
+    ) -> Result<StageModel> {
+        let on_gpu = n_gpu_layers > 0;
+        let config = RuntimeConfig {
+            layer_end: 1,
+            ctx_size: 256,
+            lane_count: 1,
+            n_gpu_layers,
+            selected_backend_device: device.map(str::to_owned),
+            kv_offload: Some(on_gpu),
+            op_offload: Some(on_gpu),
+            n_batch: Some(64),
+            n_ubatch: Some(64),
+            n_threads: Some(2),
+            n_threads_batch: Some(2),
+            mtp_source: MtpSource::Disabled,
+            ..RuntimeConfig::default()
+        };
+        StageModel::open(path, &config)
+    }
+
+    fn make_batch(targets: &[i32]) -> Vec<f32> {
+        let mut hidden = vec![0.0_f32; targets.len() * TEST_EMBD];
+        for (row, &tok) in targets.iter().enumerate() {
+            let tok_u = usize::try_from(tok).expect("non-negative target token");
+            assert!(tok_u < TEST_VOCAB);
+            let dim = tok_u % TEST_EMBD;
+            hidden[row * TEST_EMBD + dim] = if tok_u < TEST_EMBD { 1.0 } else { -1.0 };
+        }
+        hidden
+    }
+
+    #[test]
+    fn output_head_projector_argmax_and_arena_reuse_across_oscillating_rows() -> Result<()> {
+        crate::test_support::require_native_runtime();
+        let dir = tempfile::tempdir()?;
+        let gguf = dir.path().join("tiny-llama.gguf");
+        write_tiny_llama_gguf(&gguf)?;
+
+        // Always test CPU; also test primary GPU device when available.
+        let mut configs: Vec<(Option<String>, i32)> = vec![(Some("CPU".into()), 0)];
+        if let Ok(devices) = crate::backend_devices()
+            && let Some(gpu) = devices
+                .iter()
+                .find(|d| d.name != "CPU" && !d.name.is_empty())
+        {
+            configs.push((Some(gpu.name.clone()), 99));
+        }
+
+        // Cover >32 distinct row counts (evicting cached graphs) plus geometric
+        // arena growth (>64 rows) and shrinking oscillations.
+        let mut row_counts: Vec<usize> = (1..=36).collect();
+        row_counts.extend([64, 1, 65, 3, 128, 17, 2, 100, 7]);
+        let width = NonZeroUsize::new(TEST_EMBD).unwrap();
+        let mut out = vec![0_i32; 128];
+
+        for (device, n_gpu_layers) in configs {
+            let model = match open_tiny_model(&gguf, device.as_deref(), n_gpu_layers) {
+                Ok(model) => model,
+                Err(_) if n_gpu_layers > 0 => continue,
+                Err(err) => return Err(err),
+            };
+            assert!(
+                model.ensure_output_head_projector()?,
+                "expected native output head projector (device={device:?}, n_gpu_layers={n_gpu_layers})"
+            );
+
+            for (step, &rows) in row_counts.iter().enumerate() {
+                let expected: Vec<i32> = (0..rows)
+                    .map(|r| ((step * 7 + r * 5) % TEST_VOCAB) as i32)
+                    .collect();
+                let hidden = make_batch(&expected);
+                let rows_nz = NonZeroUsize::new(rows).unwrap();
+                out[..rows].fill(-1);
+                model.dflash_project_output_head_into(&hidden, rows_nz, width, &mut out[..rows])?;
+                assert_eq!(
+                    &out[..rows],
+                    expected.as_slice(),
+                    "argmax mismatch for device={device:?}, rows={rows}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn output_head_projector_rejects_non_finite_overflow_and_invalid_ffi_args() -> Result<()> {
+        crate::test_support::require_native_runtime();
+        let dir = tempfile::tempdir()?;
+        let gguf = dir.path().join("tiny-llama.gguf");
+        write_tiny_llama_gguf(&gguf)?;
+
+        let model = open_tiny_model(&gguf, Some("CPU"), 0)?;
+        assert!(model.ensure_output_head_projector()?);
+        let width = NonZeroUsize::new(TEST_EMBD).unwrap();
+        let rows2 = NonZeroUsize::new(2).unwrap();
+        let mut out = [0_i32; 2];
+
+        for (bad_val, idx) in [
+            (f32::NAN, 0usize),
+            (f32::INFINITY, TEST_EMBD - 1),
+            (f32::NEG_INFINITY, 2 * TEST_EMBD - 1),
+        ] {
+            let mut hidden = make_batch(&[3, 41]);
+            hidden[idx] = bad_val;
+            let err = model
+                .dflash_project_output_head_into(&hidden, rows2, width, &mut out)
+                .expect_err("non-finite hidden input must be rejected");
+            assert!(
+                err.to_string().contains("non-finite"),
+                "unexpected error for {bad_val}: {err:#}"
+            );
+        }
+
+        // Direct FFI boundary validation (nulls, width mismatch, capacity, usize overflow).
+        let create_fn = skippy_ffi::skippy_output_head_projector_create_fn()
+            .context("missing skippy_output_head_projector_create")?;
+        let free_fn = skippy_ffi::skippy_output_head_projector_free_fn()
+            .context("missing skippy_output_head_projector_free")?;
+        let argmax_fn = skippy_ffi::skippy_output_head_projector_argmax_fn()
+            .context("missing skippy_output_head_projector_argmax")?;
+
+        let mut raw_proj = ptr::null_mut();
+        let mut err_ptr = ptr::null_mut();
+        assert_eq!(
+            unsafe { (create_fn)(ptr::null(), &mut raw_proj, &mut err_ptr) },
+            skippy_ffi::Status::InvalidArgument
+        );
+        crate::error::free_error(err_ptr);
+
+        let session = model.create_session()?;
+        let ctx = unsafe { skippy_ffi::skippy_session_llama_context(session.raw) };
+        assert!(!ctx.is_null());
+        err_ptr = ptr::null_mut();
+        assert_eq!(
+            unsafe { (create_fn)(ctx, &mut raw_proj, &mut err_ptr) },
+            skippy_ffi::Status::Ok
+        );
+        crate::error::free_error(err_ptr);
+        assert!(!raw_proj.is_null());
+
+        let dummy_in = [0.0_f32; TEST_EMBD];
+        let mut dummy_out = [0_i32; 2];
+
+        // Zero rows is a valid no-op.
+        err_ptr = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (argmax_fn)(
+                    raw_proj,
+                    ptr::null(),
+                    0,
+                    TEST_EMBD,
+                    ptr::null_mut(),
+                    0,
+                    &mut err_ptr,
+                )
+            },
+            skippy_ffi::Status::Ok
+        );
+        crate::error::free_error(err_ptr);
+
+        // Wrong hidden width, insufficient output capacity, and overflowing row_count.
+        for (rows, w, cap, expect_substr) in [
+            (1usize, TEST_EMBD + 1, 1usize, "hidden_width"),
+            (2, TEST_EMBD, 1, "out_token_capacity"),
+            (
+                (usize::MAX / TEST_VOCAB) + 1,
+                TEST_EMBD,
+                usize::MAX,
+                "overflow",
+            ),
+        ] {
+            err_ptr = ptr::null_mut();
+            let status = unsafe {
+                (argmax_fn)(
+                    raw_proj,
+                    dummy_in.as_ptr(),
+                    rows,
+                    w,
+                    dummy_out.as_mut_ptr(),
+                    cap,
+                    &mut err_ptr,
+                )
+            };
+            assert_eq!(status, skippy_ffi::Status::InvalidArgument);
+            let err = crate::error::ensure_ok(status, err_ptr).unwrap_err();
+            assert!(
+                err.to_string().contains(expect_substr),
+                "expected {expect_substr:?} in {err:#}"
+            );
+        }
+
+        unsafe { (free_fn)(raw_proj) };
+        // Explicitly drop session before model to exercise teardown ordering too.
+        drop(session);
+        drop(model);
+        Ok(())
+    }
+}
