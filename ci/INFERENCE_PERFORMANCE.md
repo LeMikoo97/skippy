@@ -289,6 +289,9 @@ but never `kv-cache-disk-dir`. The `...-turn-end` variants pair with the
 `...-disk-auto` server of the same points and add
 `prefix-cache-turn-persistence=turn-end`, which captures each finished turn at
 once; their `restart_before` point measures what that leaves in the disk tier.
+`lanes4-sharegpt-turn-end-delta-off` pairs with `lanes4-sharegpt-turn-end` and
+adds `prefix-cache-delta-capture=false`, so that pair measures what delta capture
+saves when every finished turn is captured over the turn before it.
 
 AIPerf's loaders resolve each dataset's main branch, so the point checks main
 against the pin before and after it runs, as qualification does, and keeps both
