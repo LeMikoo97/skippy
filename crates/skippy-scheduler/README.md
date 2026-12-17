@@ -55,7 +55,7 @@ changes unified-cache recency.
 ## Speculative scheduling and adaptive block sizing
 
 - **`step_plan` verify windows:** `GeneratingRequest` carries a typed
-  `GenerationMode` (`SingleToken` or `VerifyWindow`), `StepLimits` carries
+  `GenerationMode::Serial` or `GenerationMode::VerifyWindow`. `StepLimits` carries
   `VerifyBatchCapability`, `StepShape` tracks `verify_requests` and
   `verify_rows`, and `StepCostTerms::per_verify_row` prices verification rows
   without altering single-token plans when `verify_rows == 0`.
@@ -66,9 +66,10 @@ changes unified-cache recency.
   probes (`limit == 0` is a strict no-op; load transitions preserve acceptance
   while skipping cross-load timings). `DraftPlan::new` plans ragged multi-lane
   draft batches, `VerifyBatchSelection::select_with_singleton_skip` selects
-  equal-width verify batches with starvation-free singleton-head skipping and
-  per-session FIFO ordering, and `speculative_gather_window` caps speculative
-  coalescing waits at 300 microseconds.
+  equal-width verify batches while preserving per-session FIFO order.
+  Serving disables the next skip after a successful singleton-head skip so
+  the deferred head runs on the next selection. `speculative_gather_window`
+  caps speculative coalescing waits at 300 microseconds.
 
 ## License
 
