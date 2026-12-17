@@ -1,0 +1,271 @@
+From ba937d293721795827a3043f5b9f0cc8bbf2a912 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Tue, 1 Dec 2026 16:32:23 +1100
+Subject: [PATCH] ggml-cuda: ssm_conv_update, storing its next states in the
+ cache
+
+ssm_conv_update runs one thread per row and sequence. The thread keeps
+its conv window in registers, writes the conv output for each new token
+and then the window's last d_conv - 1 columns as the sequence's next
+state.
+
+When the cpy after the op stores those next states in the cache, the
+kernel writes them straight into the cache rows and the cpy is skipped.
+The states it reads may be those same rows, read in place, since each
+thread writes only the state it read; any other overlap keeps the cpy.
+
+On main's pin the graph fusions live in fusion.cu, so the matcher and
+its call in ggml_cuda_try_fuse sit there, before the ssm_scan cache
+fusion, as they sat before it in ggml-cuda.cu.
+
+test-backend-ops' ssm_conv_update cases cover the op alone and with
+that cpy.
+---
+ ggml/src/ggml-cuda/fusion.cu    |  69 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu |   6 ++
+ ggml/src/ggml-cuda/ssm-conv.cu  | 104 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ssm-conv.cuh |  11 ++++
+ 4 files changed, 190 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 343857579f7ae430d02edcfbb46c280a30403a37..55953c3a01a36d34db25a6af0d294f5ed6fb767b 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -512,6 +512,61 @@ static int ggml_cuda_try_gdn_cache_fusion(
+     return skip;
+ }
+ 
++// match ssm_conv_update + the cpy that stores its next states in the cache, so the kernel writes them and skips the cpy
++static int ggml_cuda_try_ssm_conv_update_cache_fusion(
++        const ggml_cgraph * cgraph, int node_idx, ggml_cuda_ssm_conv_update_fused_cache & fused_cache) {
++    const ggml_tensor * conv = cgraph->nodes[node_idx];
++    // the kernel skips the result's tail, so the result must not be a graph output
++    if (conv->op != GGML_OP_SSM_CONV_UPDATE || (conv->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return 0;
++    }
++
++    const ggml_tensor * s        = conv->src[0];
++    const int64_t       nc       = conv->src[2]->ne[0];
++    const int64_t       nr       = conv->src[2]->ne[1];
++    const int64_t       n_t      = conv->src[1]->ne[1];
++    const int64_t       n_s      = conv->src[1]->ne[2];
++    const int64_t       n_embd_r = (nc - 1) * nr;
++    const size_t        tail_off = ggml_row_size(GGML_TYPE_F32, nr * n_t * n_s);
++
++    // the cpy is the first real node after the conv (skip views/no-ops)
++    ggml_tensor * const * after = cgraph->nodes + node_idx + 1;
++    ggml_tensor * const * end   = cgraph->nodes + cgraph->n_nodes;
++    ggml_tensor * const * found = std::find_if_not(after, end, ggml_cuda_is_view_or_noop);
++    if (found == end || (*found)->op != GGML_OP_CPY || ((*found)->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return 0;
++    }
++    const ggml_tensor * cpy  = *found;
++    const int           skip = (int) (found - after) + 1;
++
++    const ggml_tensor * src = cpy->src[0]; // view of the conv's next states
++    const ggml_tensor * dst = cpy->src[1]; // cache rows the kernel writes to
++
++    if (src->op != GGML_OP_VIEW || src->view_src != conv || src->view_offs != tail_off || !ggml_is_contiguous(src)) {
++        return 0;
++    }
++
++    const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { n_embd_r, n_s, 1, 1 };
++    if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr || s->data == nullptr ||
++        !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) || dst->nb[0] != ggml_type_size(GGML_TYPE_F32)) {
++        return 0;
++    }
++
++    // a thread writes only the state it read, so the rows may overlap the states read only when they are those rows
++    const char * s_lo     = (const char *) s->data;
++    const char * s_hi     = s_lo + (n_s - 1) * s->nb[2] + ggml_row_size(GGML_TYPE_F32, n_embd_r);
++    const char * dst_lo   = (const char *) dst->data;
++    const char * dst_hi   = dst_lo + (n_s - 1) * dst->nb[1] + ggml_row_size(GGML_TYPE_F32, n_embd_r);
++    const bool   overlaps = s_lo < dst_hi && dst_lo < s_hi;
++    if (overlaps && (s_lo != dst_lo || s->nb[2] != dst->nb[1])) {
++        return 0;
++    }
++
++    fused_cache.data = (float *) dst->data;
++    fused_cache.nb1  = (int64_t) dst->nb[1];
++    return skip;
++}
++
+ // match ssm_scan + the strided cpy that scatters its state snapshots into the cache, so the kernel writes them and skips the cpy
+ static int ggml_cuda_try_ssm_scan_cache_fusion(
+         const ggml_cgraph * cgraph, int node_idx, ggml_cuda_ssm_scan_fused_cache & fused_state_cpy) {
+@@ -1999,6 +2054,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
++    // ssm_conv_update -> cpy: store the next conv states in the cache
++    if (node->op == GGML_OP_SSM_CONV_UPDATE) {
++        ggml_cuda_ssm_conv_update_fused_cache fused_cache;
++        const int nodes_to_skip = ggml_cuda_try_ssm_conv_update_cache_fusion(cgraph, i, fused_cache);
++        if (nodes_to_skip > 0) {
++#ifdef GGML_CUDA_DEBUG
++            GGML_LOG_INFO("%s: fused ssm_conv_update state copy for %s (skipped %d nodes)\n",
++                          __func__, node->name, nodes_to_skip);
++#endif
++            ggml_cuda_op_ssm_conv_update(*cuda_ctx, node, &fused_cache);
++            return nodes_to_skip;
++        }
++    }
++
+     // ssm_scan -> cpy: scatter recurrent-state snapshots into the cache
+     if (node->op == GGML_OP_SSM_SCAN) {
+         ggml_cuda_ssm_scan_fused_cache fused_state_cpy;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 9dda88744d744cd4accea4bd155321fa601b94d7..bd8b33e9371587c54801e3b1a14b1a2120400f1c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2951,6 +2951,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_SSM_CONV:
+             ggml_cuda_op_ssm_conv(ctx, dst);
+             break;
++        case GGML_OP_SSM_CONV_UPDATE:
++            ggml_cuda_op_ssm_conv_update(ctx, dst);
++            break;
+         case GGML_OP_SSM_SCAN:
+             ggml_cuda_op_ssm_scan(ctx, dst);
+             break;
+@@ -4642,6 +4645,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             // assumes d_inner % threads == 0
+             return op->src[0]->ne[1] % 128 == 0;
+         }
++        case GGML_OP_SSM_CONV_UPDATE:
++            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
++                   op->src[2]->type == GGML_TYPE_F32 && ggml_cuda_ssm_conv_update_supports_conv_size(op->src[2]->ne[0]);
+         case GGML_OP_CONT:
+             return true;
+         case GGML_OP_SOFT_MAX:
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index 0e77a3b221af70c38cc488a09322268794449c23..8e0c15a1fb4331ea664451c511eb9825ccdea2b2 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -206,3 +206,107 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
+                           out->nb[2], nc, nr, n_t, n_s, stream);
+     }
+ }
++
++// one thread per row and sequence: it reads its state before it writes the next one, so `s` and `next` may
++// be the same cache rows
++template <bool apply_silu, int d_conv>
++static __global__ void ssm_conv_update_f32(const float * s, const float * x, const float * c, float * y, float * next,
++                                           const int64_t nr, const int64_t n_t, const int64_t s_nb1, const int64_t s_nb2,
++                                           const int64_t x_nb0, const int64_t x_nb1, const int64_t x_nb2,
++                                           const int64_t c_nb1, const int64_t next_nb1) {
++    ggml_cuda_pdl_lc();
++    const int64_t ir = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
++    const int64_t is = blockIdx.x;
++
++    ggml_cuda_pdl_sync();
++    if (ir >= nr) {
++        return;
++    }
++
++    const float * c_row    = (const float *) ((const char *) c + ir * c_nb1);
++    const float * s_row    = (const float *) ((const char *) s + ir * s_nb1 + is * s_nb2);
++    const char  * x_row    = (const char *) x + ir * x_nb0 + is * x_nb2;
++    float       * y_row    = y + ir + nr * n_t * is;
++    float       * next_row = (float *) ((char *) next + is * next_nb1) + (d_conv - 1) * ir;
++
++    float w[d_conv];
++    float window[d_conv];
++#pragma unroll
++    for (int j = 0; j < d_conv; ++j) {
++        w[j] = c_row[j];
++    }
++#pragma unroll
++    for (int j = 0; j < d_conv - 1; ++j) {
++        window[j] = s_row[j];
++    }
++
++    for (int64_t t = 0; t < n_t; ++t) {
++        window[d_conv - 1] = *(const float *) (x_row + t * x_nb1);
++        float sumf = 0.0f;
++#pragma unroll
++        for (int j = 0; j < d_conv; ++j) {
++            sumf += window[j] * w[j];
++        }
++        y_row[nr * t] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
++#pragma unroll
++        for (int j = 0; j < d_conv - 1; ++j) {
++            window[j] = window[j + 1];
++        }
++    }
++
++#pragma unroll
++    for (int j = 0; j < d_conv - 1; ++j) {
++        next_row[j] = window[j];
++    }
++}
++
++template <typename F>
++static bool ssm_conv_update_with_conv_size(int64_t d_conv, F && f) {
++    switch (d_conv) {
++        case 2:  f(std::integral_constant<int, 2 >{}); return true;
++        case 3:  f(std::integral_constant<int, 3 >{}); return true;
++        case 4:  f(std::integral_constant<int, 4 >{}); return true;
++        case 5:  f(std::integral_constant<int, 5 >{}); return true;
++        case 7:  f(std::integral_constant<int, 7 >{}); return true;
++        case 9:  f(std::integral_constant<int, 9 >{}); return true;
++        case 15: f(std::integral_constant<int, 15>{}); return true;
++        default: return false;
++    }
++}
++
++bool ggml_cuda_ssm_conv_update_supports_conv_size(int64_t d_conv) {
++    return ssm_conv_update_with_conv_size(d_conv, [](auto) {});
++}
++
++void ggml_cuda_op_ssm_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const ggml_cuda_ssm_conv_update_fused_cache * fused_cache) {
++    const ggml_tensor * s = dst->src[0]; // {d_conv - 1, d_inner, n_s}
++    const ggml_tensor * x = dst->src[1]; // {d_inner, n_t, n_s}
++    const ggml_tensor * c = dst->src[2]; // {d_conv, d_inner}
++
++    const int64_t nc   = c->ne[0];
++    const int64_t nr   = c->ne[1];
++    const int64_t n_t  = x->ne[1];
++    const int64_t n_s  = x->ne[2];
++    const bool    silu = ggml_get_op_params_i32(dst, 0) != 0;
++
++    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(s->nb[1] == (size_t) (nc - 1) * sizeof(float));
++
++    float * y    = (float *) dst->data;
++    float * next = fused_cache != nullptr ? fused_cache->data : y + nr * n_t * n_s;
++    const int64_t next_nb1 = fused_cache != nullptr ? fused_cache->nb1 : (int64_t) ((nc - 1) * nr * sizeof(float));
++
++    const int  threads = 128;
++    const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
++
++    const bool launched = ssm_conv_update_with_conv_size(nc, [&](auto NC) {
++        constexpr int kNC = decltype(NC)::value;
++        const auto kernel = silu ? ssm_conv_update_f32<true, kNC> : ssm_conv_update_f32<false, kNC>;
++        ggml_cuda_kernel_launch(kernel, launch_params, (const float *) s->data, (const float *) x->data,
++                                (const float *) c->data, y, next, nr, n_t, (int64_t) s->nb[1], (int64_t) s->nb[2],
++                                (int64_t) x->nb[0], (int64_t) x->nb[1], (int64_t) x->nb[2], (int64_t) c->nb[1], next_nb1);
++    });
++    GGML_ASSERT(launched && "ssm_conv_update: unsupported d_conv");
++}
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
+index 8514ca84920fd5830c6510dbd79d5386434427c3..f010812fd4885740e524664451429d4d94f7980a 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cuh
++++ b/ggml/src/ggml-cuda/ssm-conv.cuh
+@@ -1,3 +1,14 @@
+ #include "common.cuh"
+ 
+ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
++
++// where a fused ssm_conv_update writes its next states, in place of its result's tail
++struct ggml_cuda_ssm_conv_update_fused_cache {
++    float * data;
++    int64_t nb1; // bytes between sequences
++};
++
++void ggml_cuda_op_ssm_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const ggml_cuda_ssm_conv_update_fused_cache * fused_cache = nullptr);
++
++bool ggml_cuda_ssm_conv_update_supports_conv_size(int64_t d_conv);

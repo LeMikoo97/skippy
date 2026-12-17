@@ -40,6 +40,8 @@ fn stats() -> GenerationStats {
             tool_results: true,
             system_prompt: true,
             user_turns: 3,
+            top_logprobs: Some(20),
+            sampled: true,
         },
     }
 }
@@ -93,6 +95,8 @@ fn request_properties_carry_the_workload_without_content() {
     assert_eq!(properties.get("system_prompt"), Some(&Value::Bool(true)));
     // Three user turns land in the 3-4 bucket, not as an exact count.
     assert_eq!(properties.get("user_turns"), Some(&Value::Static("3-4")));
+    assert_eq!(properties.get("logprobs"), Some(&Value::Static("top_6_20")));
+    assert_eq!(properties.get("sampled"), Some(&Value::Bool(true)));
     assert_eq!(
         properties.get("context_band"),
         Some(&Value::Static("2k-8k"))
@@ -112,6 +116,16 @@ fn request_kinds_split_agentic_chat_and_completion() {
         ..chat
     };
     assert_eq!(request_kind(&tool_loop), "agentic");
+}
+
+#[test]
+fn logprobs_bands_split_none_chosen_and_alternatives() {
+    assert_eq!(logprobs_band(None), "none");
+    assert_eq!(logprobs_band(Some(0)), "chosen");
+    assert_eq!(logprobs_band(Some(1)), "top_1_5");
+    assert_eq!(logprobs_band(Some(5)), "top_1_5");
+    assert_eq!(logprobs_band(Some(6)), "top_6_20");
+    assert_eq!(logprobs_band(Some(20)), "top_6_20");
 }
 
 #[test]
@@ -173,16 +187,29 @@ fn model_names_are_redacted_unless_a_catalog_identity_was_registered() {
 }
 
 #[test]
-fn limiter_weights_the_next_event_by_what_it_dropped() {
+fn limiter_only_adds_drops_to_the_same_model_and_serving_mode() {
     let limiter = RateLimiter::new(2);
     let start = Instant::now();
+    let a = ModelIdentity {
+        model: Label::sanitize("model-a").unwrap(),
+        ..ModelIdentity::redacted()
+    };
+    let b = ModelIdentity {
+        model: Label::sanitize("model-b").unwrap(),
+        ..ModelIdentity::redacted()
+    };
 
-    assert_eq!(limiter.admit(start), Some(1));
-    assert_eq!(limiter.admit(start), Some(1));
-    assert_eq!(limiter.admit(start), None);
-    assert_eq!(limiter.admit(start), None);
-    // The next window's first event stands for itself and the two dropped.
-    assert_eq!(limiter.admit(start + RateLimiter::WINDOW), Some(3));
+    assert_eq!(limiter.admit(start, &a, false), Some(1));
+    assert_eq!(limiter.admit(start, &a, false), Some(1));
+    assert_eq!(limiter.admit(start, &a, false), None);
+    assert_eq!(limiter.admit(start, &a, false), None);
+
+    let next = start + RateLimiter::WINDOW;
+    assert_eq!(limiter.admit(next, &b, false), Some(1));
+    assert_eq!(limiter.admit(next, &a, true), Some(1));
+    let later = next + RateLimiter::WINDOW;
+    assert_eq!(limiter.admit(later, &a, false), Some(3));
+    assert_eq!(limiter.admit(later, &a, false), Some(1));
 }
 
 #[test]

@@ -4,9 +4,10 @@ use crate::StageActivationCodec;
 
 use super::invalid_data;
 
-// v17 adds unsampled prefill readouts and bounded selected-score replies.
+// v18 adds the request tier and private-partition flags on stage messages.
+// v19 adds optional W3C trace context sideband gated by `state_flags::TRACE_CONTEXT`.
 // Stage peers must be upgraded together; the Mesh gossip envelope stays additive.
-pub const STAGE_STATE_VERSION: i32 = 17;
+pub const STAGE_STATE_VERSION: i32 = 19;
 pub const MAX_STAGE_LOGIT_BIAS: usize = 256;
 pub const MAX_STAGE_SAMPLERS: usize = 16;
 pub const MAX_STAGE_DRY_SEQUENCE_BREAKERS: usize = 8;
@@ -33,6 +34,8 @@ pub const STAGE_REPLY_STATS_FIELD_COUNT: usize = 34;
 pub const STAGE_REPLY_STATS_WIRE_BYTES: usize =
     STAGE_REPLY_STATS_FIELD_COUNT * std::mem::size_of::<i64>();
 pub const STAGE_WIRE_FIXED_HEADER_BYTES: usize = 6 * 4 + STAGE_STATE_HEADER_BYTES + 2 * 8;
+/// Wire bytes of the optional W3C trace context (`trace_id` + `parent_span_id` + `trace_flags`).
+pub const STAGE_TRACE_CONTEXT_WIRE_BYTES: usize = 16 + 8 + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -236,6 +239,84 @@ pub mod state_flags {
     /// attention window. Stages forward no DFlash feature rows for them, and
     /// the draft does not ingest them; its context starts after them.
     pub const SPLIT_DFLASH_UNATTENDED_ROWS: i32 = 1 << 16;
+    /// Bits 17..=18: how many tiers below `local` the request is served at
+    /// (0 local, 1 trusted, 2 mesh; 3 is read as mesh). A stage caps this at
+    /// its own classification of the coordinator, partitions its caches by
+    /// it, and evicts lower tiers first.
+    pub const REQUEST_TIER_DEMOTION_SHIFT: u32 = 17;
+    pub const REQUEST_TIER_DEMOTION_MASK: i32 = 0x3 << REQUEST_TIER_DEMOTION_SHIFT;
+    /// The request uses the private cache partition of its tier.
+    pub const PRIVATE_CACHE_PARTITION: i32 = 1 << 19;
+    /// A 25-byte W3C trace context (`trace_id`, `parent_span_id`, `trace_flags`)
+    /// follows the optional chat sampling metadata.
+    pub const TRACE_CONTEXT: i32 = 1 << 20;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageTraceContext {
+    trace_id: [u8; 16],
+    parent_span_id: [u8; 8],
+    trace_flags: u8,
+}
+
+impl StageTraceContext {
+    pub const fn new(trace_id: [u8; 16], parent_span_id: [u8; 8], trace_flags: u8) -> Option<Self> {
+        if u128::from_be_bytes(trace_id) == 0 || u64::from_be_bytes(parent_span_id) == 0 {
+            return None;
+        }
+        Some(Self {
+            trace_id,
+            parent_span_id,
+            trace_flags,
+        })
+    }
+
+    pub const fn trace_id_bytes(&self) -> &[u8; 16] {
+        &self.trace_id
+    }
+
+    pub const fn parent_span_id_bytes(&self) -> &[u8; 8] {
+        &self.parent_span_id
+    }
+
+    pub const fn trace_flags_raw(&self) -> u8 {
+        self.trace_flags
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn trace_id(&self) -> skippy_trace::TraceId {
+        skippy_trace::TraceId::try_from(self.trace_id)
+            .expect("StageTraceContext guarantees non-zero trace_id")
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn parent_span_id(&self) -> skippy_trace::SpanId {
+        skippy_trace::SpanId::try_from(self.parent_span_id)
+            .expect("StageTraceContext guarantees non-zero parent_span_id")
+    }
+
+    #[cfg(feature = "trace")]
+    pub const fn trace_flags(&self) -> skippy_trace::TraceFlags {
+        skippy_trace::TraceFlags::from_u8(self.trace_flags)
+    }
+}
+
+#[cfg(feature = "trace")]
+impl From<&skippy_trace::SpanContext> for StageTraceContext {
+    fn from(context: &skippy_trace::SpanContext) -> Self {
+        Self {
+            trace_id: *context.trace_id.as_bytes(),
+            parent_span_id: *context.span_id.as_bytes(),
+            trace_flags: context.trace_flags.as_u8(),
+        }
+    }
+}
+
+#[cfg(feature = "trace")]
+impl From<StageTraceContext> for skippy_trace::SpanContext {
+    fn from(wire: StageTraceContext) -> Self {
+        Self::new(wire.trace_id(), wire.parent_span_id(), wire.trace_flags())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -444,6 +525,34 @@ impl StageStateHeader {
             | state_flags::NATIVE_MTP_DRAFT_TOKENS_SET;
     }
 
+    /// How many tiers below `local` the request is served at: 0 local,
+    /// 1 trusted, 2 mesh. The unused value 3 reads as mesh.
+    pub fn request_tier_demotion(self) -> u8 {
+        let value = (self.flags & state_flags::REQUEST_TIER_DEMOTION_MASK)
+            >> state_flags::REQUEST_TIER_DEMOTION_SHIFT;
+        (value as u8).min(2)
+    }
+
+    /// Stamp the request tier as tiers below `local`, saturating at mesh.
+    pub fn set_request_tier_demotion(&mut self, demotion: u8) {
+        let value = i32::from(demotion.min(2));
+        self.flags = (self.flags & !state_flags::REQUEST_TIER_DEMOTION_MASK)
+            | (value << state_flags::REQUEST_TIER_DEMOTION_SHIFT);
+    }
+
+    /// Whether the request uses its tier's private cache partition.
+    pub fn private_cache_partition(self) -> bool {
+        self.flags & state_flags::PRIVATE_CACHE_PARTITION != 0
+    }
+
+    pub fn set_private_cache_partition(&mut self, private: bool) {
+        if private {
+            self.flags |= state_flags::PRIVATE_CACHE_PARTITION;
+        } else {
+            self.flags &= !state_flags::PRIVATE_CACHE_PARTITION;
+        }
+    }
+
     /// Whether the sender accepts drafts that follow a rejected window's correction.
     pub fn accepts_native_mtp_draft_after_correction(self) -> bool {
         self.flags & state_flags::NATIVE_MTP_DRAFT_AFTER_CORRECTION != 0
@@ -570,6 +679,7 @@ pub struct StageWireMessage {
     pub session_id: u64,
     pub sampling: Option<StageSamplingConfig>,
     pub chat_sampling_metadata: Option<String>,
+    pub trace_context: Option<StageTraceContext>,
     pub tokens: Vec<i32>,
     pub positions: Vec<i32>,
     pub activation: Vec<u8>,
@@ -624,9 +734,14 @@ impl StageWireMessage {
             .chat_sampling_metadata
             .as_ref()
             .map_or(0, |metadata| std::mem::size_of::<u32>() + metadata.len());
+        let trace_context_bytes = self
+            .trace_context
+            .as_ref()
+            .map_or(0, |_| STAGE_TRACE_CONTEXT_WIRE_BYTES);
         STAGE_WIRE_FIXED_HEADER_BYTES
             .saturating_add(sampling_bytes)
             .saturating_add(chat_metadata_bytes)
+            .saturating_add(trace_context_bytes)
             .saturating_add(self.payload_wire_bytes())
             .saturating_add(if self.kind == WireMessageKind::PrefillReadout {
                 4 + 4 * self.readout_tokens.len()
@@ -675,6 +790,7 @@ impl StageWireMessage {
             session_id,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -702,6 +818,7 @@ impl StageWireMessage {
             session_id,
             sampling,
             chat_sampling_metadata,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),

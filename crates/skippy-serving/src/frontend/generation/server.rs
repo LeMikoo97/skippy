@@ -29,6 +29,7 @@ use crate::kv_integration::KvStageIntegration;
 use crate::listener::bind_serve_listener;
 use crate::runtime_state::RuntimeState;
 use crate::runtime_state::loaded_model_state_kind;
+use crate::stage_coordinator::StageCoordinator;
 use crate::telemetry::Telemetry;
 use crate::telemetry::active_span::{ActiveSpan, SpanLevel};
 use crate::telemetry::lifecycle_attrs;
@@ -73,10 +74,7 @@ pub async fn serve_openai_backend_with_shutdown(
             message: format!("skippy-serving listening: openai={bind_addr}"),
         })
     })?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
-    Ok(())
+    serve_openai_router(listener, app, shutdown).await
 }
 
 #[derive(Clone)]
@@ -98,6 +96,8 @@ pub struct EmbeddedOpenAiArgs {
     pub pipeline_decode_groups: Option<usize>,
     pub adaptive_generation_min_concurrency: Option<usize>,
     pub generation_queue_capacity: usize,
+    /// Percent of the KV token budget only `local`-tier requests may reserve.
+    pub local_kv_reserve_percent: u8,
     pub generation_admission_timeout_secs: u64,
     pub prefill_chunk_size: usize,
     pub prefill_chunk_policy: String,
@@ -173,9 +173,20 @@ async fn serve_embedded_openai_with_shutdown_and_scheduler(
         })
     })?;
 
-    axum::serve(listener, binding.router)
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    serve_openai_router(listener, binding.router, shutdown).await
+}
+
+async fn serve_openai_router(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
     Ok(())
 }
 
@@ -226,18 +237,33 @@ pub fn embedded_openai_backend(args: EmbeddedOpenAiArgs) -> Result<EmbeddedOpenA
     embedded_openai_backend_with_scheduler(args, None)
 }
 
+impl EmbeddedOpenAiArgs {
+    /// Construct a split backend requiring per-attempt stage authorization.
+    pub fn into_backend_with_stage_coordinator(
+        self,
+        coordinator: Arc<dyn StageCoordinator>,
+    ) -> Result<EmbeddedOpenAiBackend> {
+        if self.config.downstream.is_none() {
+            bail!("stage coordination requires a split model");
+        }
+        let state_kind = loaded_model_state_kind(Some(&self.runtime));
+        embedded_openai_backend_with_state_kind(self, None, state_kind, Some(coordinator))
+    }
+}
+
 fn embedded_openai_backend_with_scheduler(
     args: EmbeddedOpenAiArgs,
     iteration_scheduler: Option<IterationScheduler>,
 ) -> Result<EmbeddedOpenAiBackend> {
     let state_kind = loaded_model_state_kind(Some(&args.runtime));
-    embedded_openai_backend_with_state_kind(args, iteration_scheduler, state_kind)
+    embedded_openai_backend_with_state_kind(args, iteration_scheduler, state_kind, None)
 }
 
 fn embedded_openai_backend_with_state_kind(
     mut args: EmbeddedOpenAiArgs,
     iteration_scheduler: Option<IterationScheduler>,
     state_kind: Option<skippy_runtime::ModelStateKind>,
+    stage_coordinator: Option<Arc<dyn StageCoordinator>>,
 ) -> Result<EmbeddedOpenAiBackend> {
     // Startup work (prewarm, cache wiring, scheduler start) nests here.
     let setup = ActiveSpan::start(
@@ -254,7 +280,7 @@ fn embedded_openai_backend_with_state_kind(
     }
     // Admission is measured against the loaded runtime, not the configured
     // `lane_count`: an encoder-decoder model serves one lane however many the
-    // stage config asks for (#1954).
+    // stage config asks for.
     let admission_lane_count = generation_admission_lane_count(&args.runtime);
     ensure_generation_concurrency_fits_lanes(
         args.generation_concurrency,
@@ -374,6 +400,7 @@ fn embedded_openai_backend_with_state_kind(
         .context("create embedded OpenAI persistent downstream lanes")?;
         let prefill_reply_credit_limit = args.reply_credit_limit.unwrap_or(3);
         InferenceBackendMode::EmbeddedStageZero {
+            stage_coordinator,
             config: args.config.clone(),
             prefill_chunk_policy,
             activation_width: args.activation_width,
@@ -434,7 +461,11 @@ fn embedded_openai_backend_with_state_kind(
     let (generation_token_budget, runtime_lane_admission) = {
         let mut runtime = crate::runtime_state::panic_recovery::lock_runtime(&args.runtime);
         (
-            GenerationTokenBudget::shared_for_runtime(&mut runtime, ctx_size),
+            GenerationTokenBudget::shared_for_runtime(
+                &mut runtime,
+                ctx_size,
+                args.local_kv_reserve_percent,
+            ),
             runtime.lane_admission(),
         )
     };
@@ -449,6 +480,29 @@ fn embedded_openai_backend_with_state_kind(
             args.telemetry.clone(),
         )?,
     };
+    let decision_calibration = args
+        .config
+        .model_path
+        .as_deref()
+        .or(args.config.materialized_path.as_deref())
+        .and_then(|path| {
+            skippy_runtime::decision::calibration::discover_beside_model(std::path::Path::new(path))
+        })
+        .map(|path| {
+            let calibration =
+                skippy_runtime::decision::calibration::DecisionCalibration::load(&path);
+            if let Ok(Some(calibration)) = calibration.as_ref() {
+                let mut attrs = lifecycle_attrs(&args.config);
+                attrs.insert("active".to_string(), calibration.is_active().into());
+                args.telemetry
+                    .emit("stage.decision_calibration_loaded", attrs);
+            }
+            calibration
+        })
+        .transpose()
+        .context("load decision calibration beside model")?
+        .flatten()
+        .map(std::sync::Arc::new);
     let model = LoadedModel::from_runtime(&args.runtime);
     let stage_backend = Arc::new(StageOpenAiBackend {
         runtime: args.runtime,
@@ -515,6 +569,7 @@ fn embedded_openai_backend_with_state_kind(
         linear_proposal_ingress: args.linear_proposal_ingress,
         kv,
         iteration_scheduler,
+        decision_calibration,
     });
     let backend: Arc<dyn InferenceBackend> = stage_backend.clone();
     let openai_guardrails = args
@@ -634,7 +689,11 @@ pub(in crate::frontend) fn instrumented_openai_router(
     tokenizer: TokenizerCapability,
     telemetry: Telemetry,
 ) -> Router {
-    skippy_inference_api::router_for(backend)
+    // Standalone serving is the front door clients connect to, so it owns
+    // Responses conversation state. Embedded backends stay stateless.
+    let config =
+        skippy_inference_api::InferenceFrontendConfig::default().with_configured_response_storage();
+    skippy_inference_api::router_for_with_config(backend, config)
         .merge(tokenizer_http_router(tokenizer))
         .layer(middleware::from_fn_with_state(
             telemetry,
@@ -665,6 +724,112 @@ mod tests {
     use std::io::Write;
     use std::sync::Arc;
 
+    #[derive(Default)]
+    struct ContinuationBackend {
+        requests: std::sync::Mutex<Vec<skippy_inference_api::generation::GenerationRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl skippy_inference_api::InferenceBackend for ContinuationBackend {
+        async fn models(
+            &self,
+        ) -> skippy_inference_api::InferenceResult<Vec<skippy_inference_api::ModelObject>> {
+            Ok(Vec::new())
+        }
+
+        async fn chat_completion(
+            &self,
+            request: skippy_inference_api::generation::GenerationRequest,
+        ) -> skippy_inference_api::InferenceResult<
+            skippy_inference_api::generation::GenerationResponse,
+        > {
+            self.requests.lock().unwrap().push(request);
+            Ok(skippy_inference_api::generation::GenerationResponse::new(
+                "m",
+                "answer",
+                skippy_inference_api::Usage::new(1, 1),
+            ))
+        }
+
+        async fn chat_completion_stream(
+            &self,
+            _request: skippy_inference_api::generation::GenerationRequest,
+            _context: skippy_inference_api::InferenceRequestContext,
+        ) -> skippy_inference_api::InferenceResult<
+            skippy_inference_api::generation::GenerationEventStream,
+        > {
+            Err(skippy_inference_api::InferenceError::unsupported(
+                "streaming is not used by this test",
+            ))
+        }
+    }
+
+    async fn post_json(
+        address: std::net::SocketAddr,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let body = body.to_string();
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len(),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        let body_start = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        serde_json::from_slice(&response[body_start..]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn served_router_supplies_connect_info_for_responses_continuation() {
+        let backend = Arc::new(ContinuationBackend::default());
+        let config = skippy_inference_api::InferenceFrontendConfig::default().with_response_store(
+            Arc::new(skippy_inference_api::responses::ResponseStore::default()),
+        );
+        let router = skippy_inference_api::router_with_config(backend.clone(), config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(super::serve_openai_router(listener, router, async move {
+            let _ = stopped.await;
+        }));
+
+        let first = post_json(
+            address,
+            serde_json::json!({"model": "m", "input": "remember"}),
+        )
+        .await;
+        assert_eq!(first["store"], true);
+        let second = post_json(
+            address,
+            serde_json::json!({
+                "previous_response_id": first["id"],
+                "input": "again",
+            }),
+        )
+        .await;
+        assert_eq!(second["status"], "completed");
+        {
+            let requests = backend.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].messages.len(), 3);
+        }
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
     #[test]
     fn backend_setup_stores_capped_native_mtp_plan() {
         for (state_kind, expected_min, expected_max) in [
@@ -680,7 +845,7 @@ mod tests {
             args.speculative.native_mtp.max_draft_tokens = 3;
             args.speculative.native_mtp.min_draft_tokens = 2;
             let binding =
-                super::embedded_openai_backend_with_state_kind(args, None, Some(state_kind))
+                super::embedded_openai_backend_with_state_kind(args, None, Some(state_kind), None)
                     .expect("create backend with recurrent model state");
             let plan = &binding.stage_backend.speculative.native_mtp;
             assert!(plan.enabled);

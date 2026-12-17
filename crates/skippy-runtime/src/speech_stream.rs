@@ -148,6 +148,7 @@ pub type Transcribe<'a> = dyn FnMut(&[f32], &TranscriptionOptions) -> Result<Tra
 #[derive(Debug)]
 pub struct SpeechStream {
     config: SpeechStreamConfig,
+    whole_windows: bool,
     /// Samples received so far, which places every event on the audio clock.
     received: u64,
     turn: u64,
@@ -188,6 +189,7 @@ impl SpeechStream {
     pub fn new(config: SpeechStreamConfig) -> Self {
         Self {
             config,
+            whole_windows: false,
             received: 0,
             turn: 0,
             in_turn: false,
@@ -206,6 +208,16 @@ impl SpeechStream {
             held: Vec::new(),
             reported_tentative: String::new(),
             last_pass_at: 0,
+        }
+    }
+
+    /// Creates a stream for a transcriber that reports text without segment
+    /// times. Each full window is finalized before the next window starts.
+    /// Audio is never trimmed from a hypothesis whose words cannot be placed.
+    pub fn new_without_segment_times(config: SpeechStreamConfig) -> Self {
+        Self {
+            whole_windows: true,
+            ..Self::new(config)
         }
     }
 
@@ -236,10 +248,10 @@ impl SpeechStream {
         events
     }
 
-    /// Whether a turn is open with audio or confirmed words that its
-    /// `Completed` has not reported yet.
+    /// Whether audio opened a turn that has yet to complete or be cleared.
+    /// A turn remains open when its buffered audio rolls out of the window.
     pub fn has_pending_audio(&self) -> bool {
-        self.in_turn && (!self.buffer.is_empty() || !self.confirmed.is_empty())
+        self.in_turn
     }
 
     /// The turn the next events belong to.
@@ -264,7 +276,11 @@ impl SpeechStream {
         for frame in frames.chunks(FRAME_SAMPLES) {
             self.received += frame.len() as u64;
             self.push_frame(frame, transcribe, &mut events)?;
-            if self.in_turn && self.received - self.last_pass_at >= self.step_samples() {
+            if self.in_turn && self.whole_window_full() {
+                self.settle_window(transcribe, &mut events)?;
+                self.reset_window();
+                self.report_tentative(&mut events);
+            } else if self.in_turn && self.received - self.last_pass_at >= self.step_samples() {
                 self.run_pass(transcribe, &mut events)?;
             }
         }
@@ -275,6 +291,13 @@ impl SpeechStream {
     /// let audio leave the window before any pass heard it.
     fn step_samples(&self) -> u64 {
         u64::from(self.config.step_ms).min(WHISPER_WINDOW_MS) * SAMPLES_PER_MS
+    }
+
+    fn whole_window_full(&self) -> bool {
+        let max = u64::from(self.config.max_buffer_ms).min(WHISPER_WINDOW_MS) * SAMPLES_PER_MS;
+        // Settle on a whole frame at or before the requested bound.
+        let frames = (max / FRAME_SAMPLES as u64).max(1);
+        self.whole_windows && self.buffer.len() as u64 >= frames * FRAME_SAMPLES as u64
     }
 
     /// Ends the current turn now, confirming everything the final pass hears.
@@ -485,7 +508,10 @@ impl SpeechStream {
             self.buffer.drain(0..drop as usize);
             self.release_dropped_ownership(&segments, drop / SAMPLES_PER_MS, aligned.is_some());
             self.speech_started_at = None;
-        } else if buffer_ms > u64::from(self.config.trim_after_ms) && aligned.is_some() {
+        } else if !self.whole_windows
+            && buffer_ms > u64::from(self.config.trim_after_ms)
+            && aligned.is_some()
+        {
             self.trim_confirmed(&segments, boundary + agreed);
         }
         self.report_tentative(events);
@@ -573,6 +599,21 @@ impl SpeechStream {
         transcribe: &mut Transcribe<'_>,
         events: &mut Vec<SpeechStreamEvent>,
     ) -> Result<()> {
+        self.settle_window(transcribe, events)?;
+        events.push(SpeechStreamEvent::Completed {
+            turn: self.turn,
+            transcript: self.confirmed.join(" "),
+        });
+        self.turn += 1;
+        self.reset_turn();
+        Ok(())
+    }
+
+    fn settle_window(
+        &mut self,
+        transcribe: &mut Transcribe<'_>,
+        events: &mut Vec<SpeechStreamEvent>,
+    ) -> Result<()> {
         if self.buffer_has_speech {
             // The final pass hears the newest window only: the audio
             // older than the transcriber's window is already confirmed.
@@ -606,13 +647,19 @@ impl SpeechStream {
                 self.confirm(rest, events);
             }
         }
-        events.push(SpeechStreamEvent::Completed {
-            turn: self.turn,
-            transcript: self.confirmed.join(" "),
-        });
-        self.turn += 1;
-        self.reset_turn();
         Ok(())
+    }
+
+    fn reset_window(&mut self) {
+        self.buffer_start = self.received;
+        self.last_pass_at = self.received;
+        self.buffer.clear();
+        self.buffer_has_speech = false;
+        self.confirmed_in_buffer = 0;
+        self.confirmed_prefix.clear();
+        self.pending.clear();
+        self.held.clear();
+        self.speech_started_at = None;
     }
 
     /// Clears the turn's audio, ownership, and reporting state.
@@ -680,6 +727,9 @@ impl SpeechStream {
     /// The configured prompt, then the tail of the text confirmed from audio
     /// that has been trimmed away.
     fn prompt(&self) -> Option<String> {
+        if self.whole_windows {
+            return self.config.prompt.clone();
+        }
         let trimmed = &self.confirmed[..self.confirmed.len() - self.confirmed_in_buffer];
         let carried = trimmed.join(" ");
         let carried = match carried.char_indices().rev().nth(PROMPT_TAIL_CHARS) {

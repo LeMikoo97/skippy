@@ -460,3 +460,110 @@ fn cached_metadata_cannot_escape_through_an_artifact_or_parent_symlink() {
         .unwrap_err();
     assert!(format!("{error:#}").contains("file escapes"), "{error:#}");
 }
+
+fn payload_admission(manifest: &PackageManifest) -> StageAdmissionDescriptor {
+    StageAdmissionDescriptor {
+        package_id: manifest.package_id.clone(),
+        resident_tensor_ids: vec![TENSOR.into()],
+        sidecars: Vec::new(),
+    }
+}
+
+/// A cached payload that fails its digest is fetched again, not refused on
+/// every load: the HF cache would otherwise hand the same bytes back.
+#[test]
+fn stage_load_downloads_a_corrupted_cached_payload_again() {
+    let cache = tempfile::tempdir().unwrap();
+    let (manifest, files) = v2_files();
+    let mut cached = files.clone();
+    cached.insert(PAYLOAD.into(), vec![0; files[PAYLOAD].len()]);
+    cache_ref(cache.path(), COMMIT, &cached);
+    let server = PackageServer::new(files.clone());
+    let (acquisition, _) = counted_acquisition(cache.path(), &server);
+    let (_, parts, _) = acquisition
+        .resolve_package_v2_stage_to_local(
+            &format!("{REFERENCE}@{COMMIT}"),
+            &payload_admission(&manifest),
+        )
+        .unwrap();
+    assert_eq!(fs::read(&parts[1]).unwrap(), files[PAYLOAD]);
+    let requests = server.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|path| path.ends_with(&format!("/resolve/{COMMIT}/{PAYLOAD}"))),
+        "{requests:?}"
+    );
+}
+
+/// When the fresh copy still fails its digest, the error names the local
+/// file so the operator can find it.
+#[test]
+fn stage_load_names_the_cached_file_when_a_fresh_copy_still_fails() {
+    let cache = tempfile::tempdir().unwrap();
+    let (manifest, mut files) = v2_files();
+    let mut cached = files.clone();
+    cached.insert(PAYLOAD.into(), vec![0; files[PAYLOAD].len()]);
+    let snapshot = cache_ref(cache.path(), COMMIT, &cached);
+    files.get_mut(PAYLOAD).unwrap()[0] ^= 0xff;
+    let server = PackageServer::new(files);
+    let (acquisition, _) = counted_acquisition(cache.path(), &server);
+    let error = acquisition
+        .resolve_package_v2_stage_to_local(
+            &format!("{REFERENCE}@{COMMIT}"),
+            &payload_admission(&manifest),
+        )
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("SHA-256 differs"), "{message}");
+    assert!(
+        message.contains(&snapshot.join(PAYLOAD).display().to_string()),
+        "{message}"
+    );
+}
+
+#[test]
+fn stage_load_rejects_a_downloaded_payload_that_fails_its_digest() {
+    let cache = tempfile::tempdir().unwrap();
+    let (manifest, mut files) = v2_files();
+    let mut cached = files.clone();
+    cached.remove(PAYLOAD);
+    cache_ref(cache.path(), COMMIT, &cached);
+    files.get_mut(PAYLOAD).unwrap()[0] = 0;
+    let server = PackageServer::new(files);
+    let (acquisition, _) = counted_acquisition(cache.path(), &server);
+    let error = acquisition
+        .resolve_package_v2_stage_to_local(
+            &format!("{REFERENCE}@{COMMIT}"),
+            &payload_admission(&manifest),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("SHA-256 differs"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn cached_stage_load_hashes_each_required_artifact_once() {
+    let cache = tempfile::tempdir().unwrap();
+    let (manifest, files) = v2_files();
+    cache_ref(cache.path(), COMMIT, &files);
+    let server = PackageServer::new(files);
+    let (acquisition, _) = counted_acquisition(cache.path(), &server);
+    crate::materialization::ARTIFACT_VERIFICATIONS.with(|count| count.set(0));
+    let (_, parts, _) = acquisition
+        .resolve_package_v2_stage_to_local(
+            &format!("{REFERENCE}@{COMMIT}"),
+            &payload_admission(&manifest),
+        )
+        .unwrap();
+    // Resolving the package checks its metadata carrier once, then the stage
+    // hashes each required artifact (carrier and layer) once. Hashing the
+    // required artifacts twice would make this 5.
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        crate::materialization::ARTIFACT_VERIFICATIONS.with(std::cell::Cell::get),
+        3
+    );
+}

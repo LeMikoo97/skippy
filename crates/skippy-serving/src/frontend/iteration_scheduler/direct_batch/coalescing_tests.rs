@@ -15,11 +15,13 @@ fn worker(commands: std_mpsc::Receiver<SchedulerCommand>) -> SchedulerWorker {
         max_direct_batch_size: 4,
         direct_group_batch_size: 4,
         batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+        step_planner: None,
         max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
         // Leave the sentinel command for coalescing or the next idle turn.
         max_commands_per_turn: 0,
         iteration_interval: Duration::ZERO,
         active_runtime_sessions: 4,
+        direct_sessions: Arc::default(),
         cache_wave_sessions: 0,
         direct_wave_full: false,
         telemetry: None,
@@ -52,6 +54,23 @@ fn nonempty_coalescing_still_tracks_sessions_queue_and_group_limit() {
 }
 
 #[test]
+fn direct_waits_count_only_the_sessions_handing_in_steps() {
+    let (_commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    assert_eq!(worker.awaited_sessions(), 4);
+    let config = skippy_protocol::BatchConfig {
+        wait_sessions: Some(skippy_protocol::WaitSessions::Direct),
+        ..Default::default()
+    };
+    worker.batch_policy = batch_policy(
+        skippy_protocol::BatchPolicyKind::default(),
+        BatchTuning::resolve(BatchPlatform::Other, &config, None),
+    );
+    let _generating = DirectSession::enter(&worker.direct_sessions, DirectRole::Generating);
+    assert_eq!(worker.awaited_sessions(), 1);
+}
+
+#[test]
 fn nonempty_direct_batch_collects_queued_commands_to_its_target() {
     let (commands, receiver) = std_mpsc::channel();
     let mut worker = worker(receiver);
@@ -77,6 +96,7 @@ fn planned_work_reaches_runtime_admission_without_coalescing_an_empty_direct_que
     let (reply, events) = std_mpsc::channel();
     worker.submit(ScheduledRequest {
         id: "planned".into(),
+        priority: 0,
         prompt_tokens: vec![1, 2],
         max_tokens: 1,
         sampling: None,

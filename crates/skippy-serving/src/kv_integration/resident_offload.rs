@@ -1,7 +1,11 @@
-//! Materialize a native prefix only when releasing it to the persistent tier.
+//! Capture resident prefixes for optional persistence between scheduler work turns.
 use super::*;
 use crate::runtime_state::RuntimeState;
-use config::durable_spill::PendingDurableSpill;
+
+mod kv_chunks;
+mod work;
+
+pub(in crate::kv_integration) use work::NativeCapturePayload;
 
 #[derive(Debug)]
 pub(super) struct NativeOffloadClaim {
@@ -43,6 +47,22 @@ impl Drop for NativeOffloadClaim {
 }
 
 impl KvStageIntegration {
+    pub(super) fn rewarm_resident_prefix(
+        &self,
+        runtime: &mut RuntimeState,
+        session_id: &str,
+        identity: &PrefillKvIdentity,
+        tokens: &[i32],
+    ) -> Result<()> {
+        runtime.restore_token_history(session_id, tokens)?;
+        let mut prefix = identity.clone();
+        prefix.token_ids = tokens.to_vec();
+        prefix.identity.token_count = tokens.len() as u64;
+        let _ = self.record_resident_prefix(runtime, session_id, &prefix, tokens);
+        Ok(())
+    }
+
+    /// Whether a durable record of `kind` holds every part of this stage's prefix.
     pub(super) fn native_payload_is_complete(
         &self,
         kind: skippy_cache::ExactStatePayloadKind,
@@ -50,14 +70,25 @@ impl KvStageIntegration {
         if !self.records_resident_prefixes() {
             return kind != skippy_cache::ExactStatePayloadKind::RecurrentOnly;
         }
-        self.loaded_memory_cache.is_some_and(|caps| {
-            if caps.resident_attention {
-                kind == skippy_cache::ExactStatePayloadKind::KvRecurrent
-            } else {
-                caps.resident_checkpoint
-                    && kind == skippy_cache::ExactStatePayloadKind::RecurrentOnly
-            }
-        })
+        if !self.page_is_complete() {
+            return kind == skippy_cache::ExactStatePayloadKind::FullState;
+        }
+        self.resident_checkpoint_shape()
+            .is_some_and(|shape| shape.payload_kind() == kind)
+    }
+
+    /// Whether a KV page with the recurrent state covers the stage: false
+    /// while it keeps cell tiers a page leaves out, such as an indexer key
+    /// cache, which only whole state carries.
+    fn page_is_complete(&self) -> bool {
+        self.loaded_memory_cache
+            .is_none_or(|capabilities| capabilities.kv_recurrent)
+    }
+
+    /// The parts a resident prefix of this stage is checkpointed by.
+    fn resident_checkpoint_shape(&self) -> Option<skippy_runtime::CheckpointShape> {
+        self.loaded_memory_cache
+            .and_then(skippy_runtime::CheckpointShape::of_resident)
     }
 
     pub(super) fn native_components_are_complete(
@@ -66,11 +97,8 @@ impl KvStageIntegration {
         recurrent_bytes: u64,
         has_descriptor: bool,
     ) -> bool {
-        self.loaded_memory_cache.is_none_or(|caps| {
-            !caps.resident
-                || ((!caps.resident_attention || (kv_bytes > 0 && has_descriptor))
-                    && (!caps.resident_checkpoint || recurrent_bytes > 0))
-        })
+        self.resident_checkpoint_shape()
+            .is_none_or(|shape| shape.is_covered_by(kv_bytes, recurrent_bytes, has_descriptor))
     }
 
     pub(super) fn release_native_prefix(
@@ -79,111 +107,60 @@ impl KvStageIntegration {
         session: &str,
         victim: &skippy_cache::RadixEvictionCandidate<RadixResidentEntry>,
     ) -> Result<()> {
-        // Disk admission/export is optional. Failure must not prevent reclaiming
-        // native cells needed by an active request.
-        if let Err(error) = self.offload_native_prefix(runtime, session, victim) {
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                let _ = skippy_events::diagnostics::emit(
-                    skippy_events::diagnostics::ServingDiagnostic::Warning {
-                        message:
-                            "Native prefix cold offload failed; continuing with cache eviction"
-                                .into(),
-                        context: Some(format!("reason={error:#}")),
-                    },
-                );
-            }
-        }
         runtime.drop_resident_prefix_sequence(session, victim.value.seq_id)
     }
 
-    fn offload_native_prefix(
+    pub(crate) fn offer_prefix_capture(
+        self: &Arc<Self>,
+        runtime: &mut RuntimeState,
+        session_id: &str,
+        identity: PrefillKvIdentity,
+        preferred: bool,
+    ) {
+        let cache = Arc::downgrade(self);
+        let mut capture = None;
+        runtime.offer_prefix_capture(session_id, preferred, move |runtime, session| {
+            let Some(cache) = cache.upgrade() else {
+                return std::ops::ControlFlow::Break(());
+            };
+            match cache.advance_prefix_capture(runtime, session, &identity, &mut capture) {
+                Ok(std::ops::ControlFlow::Continue(())) => std::ops::ControlFlow::Continue(()),
+                Ok(std::ops::ControlFlow::Break(_)) => std::ops::ControlFlow::Break(()),
+                Err(error) => {
+                    tracing::debug!(%error, "durable prefix capture abandoned");
+                    std::ops::ControlFlow::Break(())
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_resident_prefix_for_l3(
         &self,
         runtime: &mut RuntimeState,
-        session: &str,
-        victim: &skippy_cache::RadixEvictionCandidate<RadixResidentEntry>,
+        identity: &PrefillKvIdentity,
     ) -> Result<bool> {
-        let sender = self
-            .exact_state_record_worker
-            .durable_sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some(sender) = sender else {
-            return Ok(false);
+        let mut capture = None;
+        const IDLE_SESSION: &str = "test-durable-prefix-capture";
+        let active = runtime.active_session_id();
+        let session = match active.as_deref() {
+            Some(session) => session,
+            None => {
+                runtime.ensure_session_active(IDLE_SESSION)?;
+                IDLE_SESSION
+            }
         };
-        let Some(capabilities) = self.loaded_memory_cache else {
-            return Ok(false);
+        let result = loop {
+            match self.advance_prefix_capture(runtime, session, identity, &mut capture) {
+                Ok(std::ops::ControlFlow::Continue(())) => {}
+                Ok(std::ops::ControlFlow::Break(committed)) => break Ok(committed),
+                Err(error) => break Err(error),
+            }
         };
-        if self.l3.is_none() {
-            return Ok(false);
+        if active.is_none() {
+            runtime.drop_session_timed(IDLE_SESSION)?;
         }
-        let Some(claim) =
-            NativeOffloadClaim::acquire(&self.inflight_records, &victim.namespace, &victim.tokens)
-        else {
-            return Ok(false);
-        };
-        let sequence = victim.value.seq_id;
-        let tokens = victim.tokens.len() as u64;
-        let desc = if capabilities.resident_attention {
-            Some(runtime.resident_kv_page_desc(session, sequence, tokens)?)
-        } else {
-            None
-        };
-        let recurrent_bytes = if capabilities.resident_checkpoint {
-            runtime.resident_recurrent_state_bytes(session, sequence)?
-        } else {
-            0
-        };
-        let kv_bytes = desc.as_ref().map_or(0, |desc| desc.payload_bytes);
-        let bytes = kv_bytes
-            .checked_add(recurrent_bytes as u64)
-            .ok_or_else(|| anyhow::anyhow!("native offload size overflow"))?;
-        if bytes == 0 {
-            return Ok(false);
-        }
-        let Some(reservation) = sender.try_reserve(bytes) else {
-            return Ok(false);
-        };
-        let kv = if let Some(desc) = &desc {
-            runtime
-                .export_resident_kv_page(
-                    session,
-                    sequence,
-                    tokens,
-                    usize::try_from(desc.payload_bytes)?,
-                )?
-                .payload
-        } else {
-            Vec::new()
-        };
-        let recurrent = if recurrent_bytes > 0 {
-            runtime.export_resident_recurrent_state(session, sequence, recurrent_bytes)?
-        } else {
-            Vec::new()
-        };
-        let payload = if capabilities.resident_attention {
-            ExactStatePayload::kv_recurrent(kv, recurrent)
-        } else {
-            anyhow::ensure!(
-                capabilities.resident_checkpoint && !recurrent.is_empty(),
-                "resident prefix has no complete export component"
-            );
-            ExactStatePayload::recurrent_only(recurrent)
-        };
-        Ok(sender.send_reserved(
-            PendingDurableSpill {
-                page_id: victim.value.page_id.clone(),
-                payload,
-                extra: ExactStateExtra { kv_desc: desc },
-                namespace: victim.namespace.clone(),
-                token_ids: victim.tokens.clone(),
-                l3_cost: None,
-                native_raw: true,
-            },
-            reservation,
-            claim,
-        ))
+        result
     }
 }
 
@@ -201,5 +178,60 @@ mod tests {
         drop(claim);
         assert!(NativeOffloadClaim::acquire(&claims, "model", &[1, 2]).is_some());
         assert!(claims.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_resident_prefix_is_durable_only_as_the_representation_its_page_covers() {
+        use skippy_cache::ExactStatePayloadKind;
+        use skippy_protocol::{StageConfig, StageKvCacheConfig, StageKvCacheMode};
+        let config = StageConfig {
+            kv_cache: Some(StageKvCacheConfig {
+                mode: StageKvCacheMode::LookupRecord,
+                max_entries: 64,
+                max_bytes: 0,
+                l2_max_bytes: 128,
+                l1_checkpoint_max_bytes: None,
+                exact_max_bytes: None,
+                codec: Default::default(),
+                min_tokens: 1,
+                shared_prefix_stride_tokens: 128,
+                shared_prefix_record_limit: 2,
+                prefill_admission: Default::default(),
+                retention: Default::default(),
+                persistence: None,
+            }),
+            ..StageConfig::default()
+        };
+        for (kv_recurrent, durable) in [
+            (true, ExactStatePayloadKind::KvRecurrent),
+            (false, ExactStatePayloadKind::FullState),
+        ] {
+            let integration = KvStageIntegration::from_loaded_model_with_l3_manager(
+                &config,
+                Some(skippy_runtime::ModelStateKind::Hybrid),
+                Some(MemoryCacheCapabilities {
+                    resident: true,
+                    resident_attention: true,
+                    resident_checkpoint: true,
+                    kv_recurrent,
+                    full_state: true,
+                }),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            for kind in [
+                ExactStatePayloadKind::KvRecurrent,
+                ExactStatePayloadKind::FullState,
+                ExactStatePayloadKind::RecurrentOnly,
+            ] {
+                assert_eq!(
+                    integration.native_payload_is_complete(kind),
+                    kind == durable,
+                    "{kind:?}"
+                );
+            }
+        }
     }
 }

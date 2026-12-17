@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use hf_hub::cache::{CachedFileInfo, CachedRevisionInfo, HFCacheInfo};
 use hf_hub::{RepoType, RepoTypeModel};
-use skippy_model_artifact::{ModelArtifactFile, select_primary_artifact_file};
+use skippy_model_artifact::{
+    ModelArtifactFile,
+    onnx::{OnnxBundle, is_onnx_selector},
+    select_primary_artifact_file,
+};
 
 use super::local::{
     find_model_path, gguf_metadata_cache_path_in, huggingface_hub_cache_dir,
@@ -62,6 +66,16 @@ async fn parse_delete_model_ref(
         || input.starts_with("~/")
     {
         bail!("Delete does not support filesystem paths. Use a model stem or Hugging Face ref.");
+    }
+
+    if let Some((repo, revision, Some(selector))) = parse_huggingface_repo_ref(input)
+        && is_onnx_selector(&selector)
+    {
+        return Ok(DeleteModelRef::HuggingFace {
+            repo,
+            revision,
+            file: selector,
+        });
     }
 
     if let Some((repo, revision, file)) = parse_huggingface_file_ref(input) {
@@ -244,7 +258,12 @@ async fn resolve_cached_hf_ref(
                     let size = std::fs::metadata(&entry.file_path)
                         .ok()
                         .map(|meta| meta.len());
-                    (entry.file_name.clone(), size)
+                    let relative = entry
+                        .file_path
+                        .strip_prefix(&cached_revision.snapshot_path)
+                        .map(|path| path.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| entry.file_name.clone());
+                    (relative, size)
                 })
                 .collect();
             let resolved_file = resolve_huggingface_file_from_sibling_entries(
@@ -253,7 +272,20 @@ async fn resolve_cached_hf_ref(
                 file,
                 &sibling_entries,
             )
-            .await?;
+            .await;
+            if resolved_file.is_err() && is_onnx_selector(file) {
+                continue;
+            }
+            let resolved_file = resolved_file?;
+            if resolved_file.ends_with(".onnx") {
+                let directory = &cached_revision.snapshot_path;
+                let Some(bundle) = OnnxBundle::in_directory(directory, Some(&resolved_file)) else {
+                    continue;
+                };
+                let mut matches = bundle.exclusively_owned_files(directory);
+                matches.sort();
+                return Ok(matches);
+            }
             if !resolved_file.ends_with(".gguf") {
                 bail!("Delete only supports GGUF models: {repo_id}");
             }
@@ -346,6 +378,13 @@ pub fn collect_delete_paths_in(
         return Ok(Vec::new());
     }
 
+    if resolved_paths
+        .iter()
+        .any(|path| path.extension().is_some_and(|ext| ext == "onnx"))
+    {
+        return collect_onnx_delete_paths(resolved_paths, &huggingface_hub_cache_dir(), cache_root);
+    }
+
     for path in resolved_paths {
         ensure_delete_path_allowed(path, cache_root)?;
         to_delete.insert(normalize_path(path));
@@ -363,6 +402,40 @@ pub fn collect_delete_paths_in(
     }
 
     Ok(to_delete.into_iter().collect())
+}
+
+pub(super) fn collect_onnx_delete_paths(
+    resolved_paths: &[PathBuf],
+    hub_root: &Path,
+    cache_root: &Path,
+) -> Result<Vec<PathBuf>> {
+    let pointers = resolved_paths
+        .iter()
+        .map(|path| usage::snapshot_pointer(path))
+        .collect::<BTreeSet<_>>();
+    let mut blobs = BTreeSet::new();
+    for path in &pointers {
+        ensure_delete_path_in_roots(path, hub_root, cache_root)?;
+        let blob = normalize_path(path);
+        if &blob != path && std::fs::symlink_metadata(path)?.is_symlink() {
+            blobs.insert(blob);
+        }
+    }
+    if let Some(info) = scan_hf_cache_info(hub_root) {
+        for file in info
+            .repos
+            .iter()
+            .flat_map(|repo| &repo.revisions)
+            .flat_map(|rev| &rev.files)
+        {
+            if !pointers.contains(&usage::snapshot_pointer(&file.file_path)) {
+                blobs.remove(&file.blob_path);
+            }
+        }
+    } else {
+        blobs.clear();
+    }
+    Ok(pointers.into_iter().chain(blobs).collect())
 }
 
 pub async fn delete_model_by_identifier(identifier: &str) -> Result<DeleteResult> {
@@ -392,7 +465,7 @@ pub async fn delete_model_by_identifier_with_catalog_in(
 
     if all_paths.is_empty() {
         bail!(
-            "No GGUF files found at resolved path: {}",
+            "No model files found at resolved path: {}",
             resolved_paths[0].display()
         );
     }
@@ -403,9 +476,15 @@ pub async fn delete_model_by_identifier_with_catalog_in(
     let mut deleted_paths: Vec<PathBuf> = Vec::new();
     let mut removed_record_paths = BTreeSet::new();
 
+    let records = all_paths
+        .iter()
+        .filter_map(|path| usage::load_model_usage_record_for_path_in(path, cache_root))
+        .collect::<Vec<_>>();
     for path in &all_paths {
         if path.exists() {
-            if let Ok(meta) = std::fs::metadata(path) {
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && meta.is_file()
+            {
                 reclaimed_bytes += meta.len();
             }
             std::fs::remove_file(path).with_context(|| format!("Remove {}", path.display()))?;
@@ -424,15 +503,13 @@ pub async fn delete_model_by_identifier_with_catalog_in(
         }
     }
 
-    for path in &all_paths {
-        if let Some(record) = usage::load_model_usage_record_for_path_in(path, cache_root) {
-            let usage_dir = usage::model_usage_cache_dir_in(cache_root);
-            let record_path = usage::usage_record_path(&usage_dir, &record.lookup_key);
-            if removed_record_paths.insert(record_path.clone()) && record_path.exists() {
-                std::fs::remove_file(&record_path)
-                    .with_context(|| format!("Remove usage record {}", record_path.display()))?;
-                removed_usage_records += 1;
-            }
+    for record in records {
+        let usage_dir = usage::model_usage_cache_dir_in(cache_root);
+        let record_path = usage::usage_record_path(&usage_dir, &record.lookup_key);
+        if removed_record_paths.insert(record_path.clone()) && record_path.exists() {
+            std::fs::remove_file(&record_path)
+                .with_context(|| format!("Remove usage record {}", record_path.display()))?;
+            removed_usage_records += 1;
         }
     }
 
@@ -475,8 +552,12 @@ pub async fn delete_model_by_identifier_with_catalog_in(
 }
 
 fn ensure_delete_path_allowed(path: &Path, cache_root: &Path) -> Result<()> {
+    ensure_delete_path_in_roots(path, &huggingface_hub_cache_dir(), cache_root)
+}
+
+fn ensure_delete_path_in_roots(path: &Path, hub_root: &Path, cache_root: &Path) -> Result<()> {
     let normalized = normalize_path(path);
-    let hf_root = normalize_path(&huggingface_hub_cache_dir());
+    let hf_root = normalize_path(hub_root);
     let app_root = normalize_path(cache_root);
     if normalized.starts_with(&hf_root) || normalized.starts_with(&app_root) {
         Ok(())

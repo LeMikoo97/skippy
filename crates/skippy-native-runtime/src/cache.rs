@@ -244,9 +244,9 @@ impl NativeRuntimeCache {
     /// skipped instead of failing the scan.
     ///
     /// Startup paths must use this instead of [`Self::installed`] so a stale
-    /// entry written by an older Skippy version (pre-checksum manifests,
-    /// issue #1162) can never abort runtime resolution while a valid runtime
-    /// is present or installable.
+    /// entry written by an older Skippy version (pre-checksum manifests) can
+    /// never abort runtime resolution while a valid runtime is present or
+    /// installable.
     pub fn installed_lenient(&self) -> Result<LenientInstalledScan> {
         let mut scan = LenientInstalledScan::default();
         if !self.root.exists() {
@@ -346,9 +346,10 @@ impl NativeRuntimeCache {
 
     /// Returns strictly validated runtimes for one Skippy version.
     ///
-    /// TODO(issue #1162): Remove this resolver-specific compatibility boundary
-    /// once the oldest supported upgrade path no longer contains pre-checksum
-    /// runtime caches, if full-cache resolver enumeration is safe again.
+    /// TODO(Mesh-LLM/mesh-llm#1162): Remove this resolver-specific
+    /// compatibility boundary once the oldest supported upgrade path no longer
+    /// contains pre-checksum runtime caches, if full-cache resolver
+    /// enumeration is safe again.
     pub(crate) fn installed_for_version(
         &self,
         release_version: &str,

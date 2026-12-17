@@ -6,7 +6,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(SKIPPY_LINK_COMPILE_COMMANDS
   "Symlink compile_commands.json into the source tree"
-  ON)
+  OFF)
 
 if(SKIPPY_LINK_COMPILE_COMMANDS
    AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR
@@ -47,6 +47,16 @@ if(SKIPPY_SANITIZERS)
 
   message(STATUS "skippy: sanitizers enabled: ${_skippy_sanitize}")
 endif()
+
+set(_skippy_has_sanitizers OFF)
+if(SKIPPY_SANITIZERS)
+  set(_skippy_has_sanitizers ON)
+endif()
+
+add_compile_definitions(
+  "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<OR:$<CONFIG:Debug>,$<BOOL:${_skippy_has_sanitizers}>>>:_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG>"
+  "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<OR:$<CONFIG:Debug>,$<BOOL:${_skippy_has_sanitizers}>>>:_GLIBCXX_ASSERTIONS>"
+)
 option(SKIPPY_ENABLE_CLANG_TIDY "Run clang-tidy while compiling skippy targets" OFF)
 if(SKIPPY_ENABLE_CLANG_TIDY)
   find_program(SKIPPY_CLANG_TIDY_EXE NAMES clang-tidy REQUIRED)
@@ -101,6 +111,7 @@ if(SKIPPY_BUILD_LLAMA)
     set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 
     add_subdirectory(
             "${SKIPPY_LLAMA_SOURCE_DIR}"
@@ -134,6 +145,7 @@ option(SKIPPY_API_BUILD_TESTS "Build Skippy API tests" OFF)
 if(SKIPPY_API_BUILD_TESTS)
   include(FetchContent)
   enable_testing()
+  find_package(Threads REQUIRED)
 
   if(NOT TARGET GTest::gmock_main)
     FetchContent_Declare(
@@ -185,7 +197,11 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/workload_profile_test.cpp
       tests/borrow_stress_test.cpp
       tests/inventory_parser_test.cpp
+      tests/range_collect_fallback_test.cpp
+      tests/range_collect_test.cpp
+      tests/state_wire_test.cpp
       tests/type_contracts_test.cpp
+      tests/verify_rollback_test.cpp
       tests/toolchain_test.cpp
       tests/probe_arguments_test.cpp
       tests/properties_test.cpp
@@ -194,12 +210,17 @@ if(SKIPPY_API_BUILD_TESTS)
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_compile_definitions(skippy_api_tests
+    PRIVATE
+      SKIPPY_API_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
   target_link_libraries(skippy_api_tests
         PRIVATE
             Skippy::Core
             GTest::gmock_main
             rapidcheck
             rapidcheck_gtest
+            Threads::Threads
     )
   include(GoogleTest)
   gtest_discover_tests(skippy_api_tests)
@@ -233,7 +254,7 @@ if(SKIPPY_API_BUILD_BENCHMARKS)
   FetchContent_Declare(
         googlebenchmark
         GIT_REPOSITORY https://github.com/google/benchmark.git
-        GIT_TAG v1.9.1
+        GIT_TAG v1.10.0
         GIT_SHALLOW TRUE
     )
   FetchContent_MakeAvailable(googlebenchmark)
@@ -256,10 +277,8 @@ if(SKIPPY_API_BUILD_BENCHMARKS)
 
   # Old C ABI (skippy.h) against the facade, in one process on one llama build.
   # Needs the backend, since the C ABI lives inside the llama target.
-  option(SKIPPY_API_BUILD_PLANNER_PROBE
-  "Build the stage planner probe (needs SKIPPY_BUILD_LLAMA)" OFF)
-option(SKIPPY_API_BUILD_FFI_BENCHMARKS
-    "Build the old C ABI vs skippy_api benchmark (requires the llama backend)" OFF)
+  option(SKIPPY_API_BUILD_FFI_BENCHMARKS
+      "Build the old C ABI vs skippy_api benchmark (requires the llama backend)" OFF)
 
   if(SKIPPY_API_BUILD_FFI_BENCHMARKS)
     if(NOT SKIPPY_BUILD_LLAMA)
@@ -281,6 +300,9 @@ option(SKIPPY_API_BUILD_FFI_BENCHMARKS
       )
   endif()
 endif()
+
+option(SKIPPY_API_BUILD_PLANNER_PROBE
+  "Build the stage planner probe (needs SKIPPY_BUILD_LLAMA)" OFF)
 
 if(SKIPPY_API_BUILD_PLANNER_PROBE)
   if(NOT SKIPPY_BUILD_LLAMA)

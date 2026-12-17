@@ -5,7 +5,7 @@ runs:
   steps:
     - name: Restore prepared llama.cpp source
       if: ${{ !startsWith(runner.name, 'depot-') && env.LLAMA_WORKDIR == '' && env.LLAMA_UPSTREAM_URL == '' && env.LLAMA_PIN_FILE == '' && env.LLAMA_PATCH_DIR == '' && env.SKIPPY_LLAMA_DIR == '' }}
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .deps/llama.cpp
         key: native-source-v1-${{ runner.os }}-${{ hashFiles('llama_cpp/upstream.txt') }}-${{ hashFiles('llama_cpp/patches/**', 'scripts/prepare-llama.sh') }}
@@ -13,7 +13,7 @@ runs:
           native-source-v1-${{ runner.os }}-${{ hashFiles('llama_cpp/upstream.txt') }}-
     - name: Restore pinned whisper.cpp source
       if: ${{ !startsWith(runner.name, 'depot-') && env.WHISPER_WORKDIR == '' && env.WHISPER_UPSTREAM_URL == '' && env.WHISPER_PIN_FILE == '' }}
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .deps/whisper.cpp
         key: whisper-source-v1-${{ runner.os }}-${{ hashFiles('llama_cpp/whisper-upstream.txt', 'scripts/prepare-whisper.sh') }}

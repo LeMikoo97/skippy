@@ -1,6 +1,7 @@
 use super::*;
 use crate::frontend::generation::EmbeddedFusedFirstDecode;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub(super) struct EmbeddedPrefixRestore {
@@ -110,7 +111,11 @@ impl StageOpenAiBackend {
                 request,
                 session_key,
                 downstream,
-                prefill_tokens,
+                chain_restore_tokens(
+                    self.kv.as_ref(),
+                    request.config.downstream.is_some(),
+                    prefill_tokens,
+                ),
             )?
         {
             chain_restored_tokens = restore.restored_tokens;
@@ -136,6 +141,31 @@ impl StageOpenAiBackend {
             fused_first_decode,
         })
     }
+}
+
+/// The longest prefix a split chain restore may ask every stage to reopen.
+///
+/// A downstream stage persists only the canonical shared checkpoint of the
+/// prompt — one stride below its near-tail grid page — so it can never reopen
+/// past that boundary. Stage 0 may hold a longer local entry (the full prompt
+/// boundary), and reopening there makes every downstream stage answer
+/// `try_restore_short`; the both-stages rule then drops the whole restore and
+/// the request re-prefills from zero. Clamp the restore target to the shared
+/// checkpoint so every stage reopens the same prefix, exactly as the durable
+/// lookup path does.
+fn chain_restore_tokens<'a>(
+    kv: Option<&Arc<crate::kv_integration::KvStageIntegration>>,
+    has_downstream: bool,
+    prefill_tokens: &'a [i32],
+) -> &'a [i32] {
+    let Some(kv) = kv else {
+        return prefill_tokens;
+    };
+    if !has_downstream {
+        return prefill_tokens;
+    }
+    let checkpoint = kv.durable_exact_lookup_token_ids(prefill_tokens);
+    &prefill_tokens[..checkpoint.len().min(prefill_tokens.len())]
 }
 
 /// Whether a split generation may restore a cached prompt prefix.
@@ -174,7 +204,71 @@ pub(super) fn split_prefix_cache_stats(
 
 #[cfg(test)]
 mod tests {
+    use super::chain_restore_tokens;
     use super::restore_allowed;
+    use skippy_protocol::{CheckpointAlign, StageConfig, StageKvCacheConfig};
+    use std::sync::Arc;
+
+    fn recurrent_kv(
+        align: Option<CheckpointAlign>,
+    ) -> Arc<crate::kv_integration::KvStageIntegration> {
+        let cache: StageKvCacheConfig = serde_json::from_str(
+            r#"{"mode": "lookup-record", "max_entries": 8, "min_tokens": 64,
+                "shared_prefix_stride_tokens": 128}"#,
+        )
+        .expect("kv cache config");
+        let mut config = StageConfig {
+            model_id: "tiiuae/Falcon-H1-0.5B-Instruct-GGUF:Q4_K_M".to_string(),
+            ctx_size: 8192,
+            load_mode: skippy_protocol::LoadMode::RuntimeSlice,
+            kv_cache: Some(cache),
+            ..StageConfig::default()
+        };
+        config.batch.checkpoint_align = align;
+        Arc::new(
+            crate::kv_integration::KvStageIntegration::from_test_state(
+                &config,
+                skippy_runtime::ModelStateKind::Recurrent,
+            )
+            .expect("test cache integration")
+            .expect("cache enabled"),
+        )
+    }
+
+    #[test]
+    fn a_split_chain_restore_stops_at_the_shared_checkpoint() {
+        let tokens = (0..47_503).collect::<Vec<_>>();
+        let stride_kv = recurrent_kv(Some(CheckpointAlign::Stride));
+        assert_eq!(
+            chain_restore_tokens(Some(&stride_kv), true, &tokens),
+            &tokens[..47_360]
+        );
+        let microbatch_kv = recurrent_kv(Some(CheckpointAlign::Microbatch));
+        assert_eq!(
+            chain_restore_tokens(Some(&microbatch_kv), true, &tokens),
+            &tokens[..47_104]
+        );
+    }
+
+    #[test]
+    fn a_single_stage_restore_keeps_the_whole_prefix() {
+        let kv = recurrent_kv(None);
+        let tokens = (0..47_503).collect::<Vec<_>>();
+        assert_eq!(
+            chain_restore_tokens(Some(&kv), false, &tokens).len(),
+            tokens.len()
+        );
+    }
+
+    #[test]
+    fn a_prompt_below_the_checkpoint_floor_is_restored_whole() {
+        let kv = recurrent_kv(None);
+        let tokens = (0..48).collect::<Vec<_>>();
+        assert_eq!(
+            chain_restore_tokens(Some(&kv), true, &tokens).len(),
+            tokens.len()
+        );
+    }
 
     #[test]
     fn split_dflash_restores_a_prefix_and_native_mtp_does_not() {

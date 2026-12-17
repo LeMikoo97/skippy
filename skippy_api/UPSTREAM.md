@@ -48,7 +48,7 @@ that wrap (`tests/inventory_parser_test.cpp`,
 `RejectsDimensionsWhoseProductWrapsToZero`), so the planner never sees the
 shape. Action item: when the pin moves, re-run the sweep below and confirm the
 gguf layer rejects the wrap corpus; if it still parses, keep our guard and
-consider re-reporting to #27203 with the wrap-to-zero repro.
+consider re-reporting to ggml-org/llama.cpp#27203 with the wrap-to-zero repro.
 
 ## API gaps that force façade-side duplication
 
@@ -88,6 +88,43 @@ so encoder models cannot take the two-stage path yet.
 Manifest: row `0003 B stage_open_encoder blocked-upstream`.
 
 ## Performance worth asking llama for
+
+### Deferred `skippy-api` batch: Metal hardware profile & typed chunk-policy surface (Layer 3)
+
+Status: **queued for upcoming `skippy-api` batch** (native Layers 1–2 landed in
+`llama_cpp/patches/0091`–`0094`).
+
+What the native `ggml-metal` C ABI (`ggml/include/ggml-metal.h`) now exposes:
+
+- `ggml_backend_metal_get_hw_props(backend, &out)` returning `gpu_family`,
+  `metal_family`, `gpu_core_count` (IOKit `gpu-core-count` via dynamic lookup,
+  no extra framework link deps), `cb_gap_ns` (pre-encoded compute-CB probe at
+  device init), and `has_tensor`.
+- `ggml_metal_chunk_policy` (`AUTO` default, `FIXED`, `SCHEDULE`, plus opt-in
+  `auto_warmup_observe`, default `false`) via
+  `ggml_backend_metal_{get,set}_chunk_policy`.
+
+Why this needs to be surfaced cleanly in `skippy_api` / `skippy-api-rs` /
+`skippy-serving` (Layer 3) when the next `skippy-api` batch runs:
+
+- Measured evidence (Qwen4-35B-A3B `UD-Q4_K_M`, Skippy PR #340):
+  - M1 Ultra (Metal 3): `0.84–0.96 ms` inter-CB gap across 21 CBs (~42 µs/CB);
+    larger chunks save `-0.42 ms` (`-2.3%`) at `c=1` and `-0.48 ms` (`-1.4%`) at
+    `c=4`.
+  - M3 Ultra (80 cores, Metal 4): `0.022 ms` inter-CB gap across 21 CBs (~1.1
+    µs/CB); flat `1024` regresses `+0.21 ms` at `c=1` by delaying `cb0` start.
+- Planned façade work:
+  1. Expose a typed `MetalTuning` config struct (`chunk_policy: Auto {
+     warmup_observe: bool } | Fixed(NonZeroU16) | Schedule(...)`, default
+     `Auto { warmup_observe: false }`) through `skippy_api` and `skippy-api-rs`
+     (CLI/env maps into the typed struct at the serving boundary rather than
+     making env vars the primary API).
+  2. Emit the resolved hardware facts (`gpu_family`, `metal_family`,
+     `gpu_core_count`, `cb_gap_ns`) and active chunk policy in startup
+     telemetry / `status` logs so every trace and benchmark is self-describing.
+  3. Keep policy derivation fresh at device init (no mutable autotune cache
+     unless kernel-level autotuning is added later, in which case key strictly
+     on `(device_name, gpu_core_count, os_build, metallib_sha256)`).
 
 ### Chain-validation scope must match before timing
 

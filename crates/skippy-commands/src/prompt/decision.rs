@@ -80,6 +80,11 @@ impl DecisionQuestion {
             bail!("/decisions returned {status}: {detail}");
         }
         let response: DecisionResponse = response.json().context("read /decisions answer")?;
+        self.answer_text(response)
+    }
+
+    /// The line the prompt prints for the answer to this question.
+    fn answer_text(&self, response: DecisionResponse) -> Result<String> {
         let [answer] = response.answers;
         match (self, answer) {
             (Self::Predicate { .. }, DecisionAnswer::Predicate { probability }) => {
@@ -220,5 +225,37 @@ mod tests {
             Ok(DecisionQuestion::Choice { choices, .. }) if choices.len() == 26
         ));
         assert!(parse_question("Which team?", &format!("{choices}, team 27")).is_err());
+    }
+
+    #[test]
+    fn answers_show_the_yes_share_or_each_choice_most_likely_first() {
+        let read = |answer: Value| -> DecisionResponse {
+            serde_json::from_value(json!({"answers": [answer]})).unwrap()
+        };
+        let predicate = parse_question("Does this need action today?", "").unwrap();
+        let choice = parse_question("Which team?", "billing, technical, account").unwrap();
+        // Answers carry every field POST /v1/decisions sends for them.
+        let yes = json!({"type": "predicate", "name": null, "probability": 0.875});
+        let team = json!({
+            "type": "choice",
+            "name": null,
+            "choice": "technical",
+            "probabilities": [
+                {"value": "billing", "probability": 0.25},
+                {"value": "technical", "probability": 0.625},
+                {"value": "account", "probability": 0.125},
+            ],
+            "confidence": 0.625,
+        });
+        assert_eq!(
+            predicate.answer_text(read(yes.clone())).unwrap(),
+            "87.5% yes"
+        );
+        assert_eq!(
+            choice.answer_text(read(team.clone())).unwrap(),
+            "technical 62.5% · billing 25% · account 12.5%"
+        );
+        assert!(predicate.answer_text(read(team)).is_err());
+        assert!(choice.answer_text(read(yes)).is_err());
     }
 }

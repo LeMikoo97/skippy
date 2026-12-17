@@ -212,6 +212,15 @@ fn write_atomically(dir: &Path, current: &str) -> std::io::Result<()> {
     })
 }
 
+/// Version tests hold this for reading while they may have a lock file open;
+/// tests that start a child process hold it for writing while the child
+/// starts. Until it execs, a child holds a copy of every descriptor open in
+/// this process, and with it the `flock` of a lock file a version test has
+/// just released, so that test's next [`begin`] would find the lock taken and
+/// stay inert. Windows handles are not inherited, but the guard costs nothing.
+#[cfg(test)]
+pub(crate) static CHILD_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(test)]
 #[path = "version_state/tests.rs"]
 mod tests;

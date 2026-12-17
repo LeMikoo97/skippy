@@ -72,6 +72,46 @@ fn deltas(events: &[SpeechStreamEvent]) -> Vec<String> {
 }
 
 #[test]
+fn untimed_windows_settle_every_sample_once_at_rollover() {
+    let mut stream = SpeechStream::new_without_segment_times(SpeechStreamConfig {
+        turn_detection: None,
+        ..SpeechStreamConfig::default()
+    });
+    let mut observed = Vec::new();
+    let mut transcribe = |samples: &[f32], options: &TranscriptionOptions| {
+        assert!(options.prompt.is_none());
+        let level = samples[0];
+        assert!(samples.iter().all(|sample| *sample == level));
+        observed.push(samples.len());
+        Ok(Transcription {
+            language: "en".into(),
+            duration_seconds: 0.0,
+            segments: vec![TranscriptSegment {
+                text: if level < 0.3 { "first" } else { "second" }.to_owned(),
+                start_ms: 0,
+                end_ms: 0,
+                no_speech_prob: 0.0,
+            }],
+        })
+    };
+    let rate = SPEECH_SAMPLE_RATE as usize;
+    let mut events = stream.push(&vec![0.2; 28 * rate], &mut transcribe).unwrap();
+    assert_eq!(deltas(&events), ["first"]);
+    events.extend(stream.push(&vec![0.4; 3 * rate], &mut transcribe).unwrap());
+    events.extend(stream.commit(&mut transcribe).unwrap());
+    assert_eq!(deltas(&events).concat(), "first second");
+    assert_eq!(
+        events.last(),
+        Some(&SpeechStreamEvent::Completed {
+            turn: 0,
+            transcript: "first second".into()
+        }),
+    );
+    assert!(observed.contains(&(28 * rate)));
+    assert_eq!(observed.last(), Some(&(3 * rate)));
+}
+
+#[test]
 fn words_are_confirmed_once_two_passes_agree() {
     let mut script = Script::new(vec![
         vec![(900, " Hello")],
@@ -700,6 +740,41 @@ fn silence_without_turn_detection_is_bounded_and_never_transcribed() {
     }
     assert!(stream.buffer.len() <= 3_000 * MS, "{}", stream.buffer.len());
     assert!(script.seen.is_empty());
+}
+
+#[test]
+fn a_silent_full_window_can_still_be_committed() {
+    let mut stream = SpeechStream::new_without_segment_times(SpeechStreamConfig {
+        max_buffer_ms: 100,
+        ..manual()
+    });
+    let mut transcribe = |_: &[f32], _: &TranscriptionOptions| {
+        panic!("silence must not reach the transcriber");
+    };
+    assert!(stream.commit(&mut transcribe).unwrap().is_empty());
+
+    assert!(
+        stream
+            .push(&quiet(100), &mut transcribe)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(stream.buffer.is_empty(), "the full window was reset");
+    assert!(stream.has_pending_audio());
+    assert_eq!(
+        stream.commit(&mut transcribe).unwrap(),
+        [SpeechStreamEvent::Completed {
+            turn: 0,
+            transcript: String::new()
+        }]
+    );
+    assert_eq!(stream.current_turn(), 1);
+    assert!(!stream.has_pending_audio());
+
+    stream.push(&quiet(100), &mut transcribe).unwrap();
+    stream.clear();
+    assert!(!stream.has_pending_audio());
+    assert!(stream.commit(&mut transcribe).unwrap().is_empty());
 }
 
 #[test]

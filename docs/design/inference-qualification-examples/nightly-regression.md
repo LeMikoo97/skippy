@@ -1,6 +1,6 @@
 # Inference qualification
 
-**2 regressions · 0 improvements · 1 within tolerance · 0 first measurements**
+**1 regressions · 0 improvements · 2 within tolerance · 0 first measurements**
 
 24 Nov 2026 14:00 UTC · Engine `cccccccccccc` · nightly · Qualification: Failed · **Tolerance: ±1%** · NVIDIA GB10 DGX Spark
 
@@ -11,7 +11,6 @@
 | Configuration | Metric | Latest | Reference | Change |
 | --- | --- | --- | --- | --- |
 | Qwen3.5-4B (1 Spark) | Output throughput | 26.71 tok/s | 30.42 tok/s | -12.20% |
-| Qwen3.5-4B (1 Spark) | Time to first token | 14.53 seconds | 14.34 seconds | +1.37% |
 
 ## Performance over time
 
@@ -43,7 +42,7 @@ Current values and signed changes against the saved reference, or the previous c
 
 | Model | Output throughput (tok/s) | Time to first token (seconds) | Decode throughput (tok/s) |
 | --- | --- | --- | --- |
-| Qwen3.5-4B (1 Spark) | 26.71 (-12.20% · Regressed) | 14.53 (+1.37% · Regressed) | — |
+| Qwen3.5-4B (1 Spark) | 26.71 (-12.20% · Regressed) | 14.53 (+1.37% · Within tolerance) | — |
 | Qwen3.5-4B (1 Spark) | — | — | 62.95 (-0.58% · Within tolerance) |
 
 

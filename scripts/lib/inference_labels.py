@@ -15,6 +15,12 @@ def model_names():
 
 
 def configuration_label(configuration):
+    if "/" in configuration:
+        parts = configuration.split("/")
+        if len(parts) == 4:
+            lane, model, _server, point = parts
+            return f"{lane} · {model_names().get(model, model)} · {point}"
+        return configuration
     if configuration.startswith("metal-"):
         model = configuration.removeprefix("metal-").removesuffix("-standalone")
         name = model_names().get(model, model)

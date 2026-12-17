@@ -17,16 +17,11 @@ use crate::{
     serve_settings::ServeSettings,
 };
 
-pub async fn run(mut args: ServeCommandArgs) -> Result<()> {
+pub async fn run(args: ServeCommandArgs) -> Result<()> {
     let bind = args
         .public
         .bind_addr
         .unwrap_or_else(default_public_bind_addr);
-    for model in &mut args.local_models {
-        crate::model_source::resolve(model)
-            .await
-            .with_context(|| format!("resolve {}", describe_model(model)))?;
-    }
     let prompt = args.prompt;
     let server = tokio::task::spawn_blocking(move || {
         let models = prepare_models(args.local_models)?;

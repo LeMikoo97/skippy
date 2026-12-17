@@ -32,12 +32,48 @@ fn absent_weight_identity_disables_disk_without_disabling_native_cache() {
 }
 
 #[test]
-fn well_formed_declared_hashes_do_not_authorize_raw_config_disk_reuse() {
+fn l3_admission_rejects_unenforced_persistence_policies() {
     let root = tempfile::tempdir().unwrap();
     let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1_000_000, 0)).unwrap();
-    let mut config = enabled_auto_config("forged-weight-identity");
+    let mut config = enabled_auto_config("persistence-policy");
+    let admit = |config: &StageConfig| {
+        KvStageIntegration::from_loaded_model_with_l3_manager(
+            config,
+            Some(ModelStateKind::Dense),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident: true,
+                resident_attention: true,
+                resident_checkpoint: false,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            Some(manager.clone()),
+            None,
+        )
+    };
+    assert!(admit(&config).unwrap().unwrap().l3.is_some());
+
+    config.kv_cache.as_mut().unwrap().persistence = Some(skippy_protocol::CachePersistencePolicy {
+        model_disk_budget: Some(skippy_protocol::ModelDiskBudget {
+            budget_bytes: NonZeroU64::new(4_096).unwrap(),
+            low_water: skippy_protocol::LowWaterPercent::DEFAULT,
+        }),
+        ..Default::default()
+    });
+    let Err(error) = admit(&config) else {
+        panic!("L3 admission accepted an unenforced persistence policy");
+    };
+    assert!(error.to_string().contains("kv_cache.persistence"));
+}
+
+#[test]
+fn admitted_model_identity_enables_disk_without_reopening_model_files() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1_000_000, 0)).unwrap();
+    let mut config = enabled_auto_config("admitted-model");
     config.source_model_sha256 = Some("ab".repeat(32));
     config.manifest_sha256 = Some("cd".repeat(32));
+    config.model_path = Some(root.path().join("unavailable.gguf").display().to_string());
     let kv = KvStageIntegration::from_loaded_model_with_l3_manager(
         &config,
         Some(ModelStateKind::Dense),
@@ -54,27 +90,32 @@ fn well_formed_declared_hashes_do_not_authorize_raw_config_disk_reuse() {
     .unwrap()
     .unwrap();
     assert!(kv.records_resident_prefixes());
-    assert!(kv.l3.is_none());
-    assert!(kv.durable_payload.is_none());
+    let tier = kv.l3.as_ref().expect("admitted model identity enables L3");
+    assert_eq!(
+        tier.model_identity(),
+        numerical_model_identity_for_stage(&config)
+    );
+    assert_eq!(
+        tier.state_identity(),
+        exact_state_identity_for_stage(&config, "kv-recurrent")
+    );
+    assert_eq!(
+        kv.durable_payload,
+        Some(StagePrefixCachePayload::KvRecurrent)
+    );
 }
 
 #[test]
-fn actual_weight_content_separates_disk_and_prefix_keys_under_one_claimed_identity() {
-    use crate::runtime_state::model_content::VerifiedModelContent;
+fn admitted_weight_identity_separates_disk_and_prefix_keys() {
     let root = tempfile::tempdir().unwrap();
-    let model = root.path().join("model.gguf");
     let disk = root.path().join("cache");
     let manager = L3CacheManager::acquire(&disk, StoreLimits::new(1_000_000, 0)).unwrap();
     let mut config = enabled_auto_config("same-model-name");
-    config.model_path = Some(model.to_string_lossy().into_owned());
     config.source_model_sha256 = Some("ab".repeat(32));
     config.manifest_sha256 = Some("cd".repeat(32));
-    let create = || {
-        let content = VerifiedModelContent::observe(&config)
-            .unwrap()
-            .map(Arc::new);
-        KvStageIntegration::from_loaded_model_with_l3(
-            &config,
+    let create = |config: &StageConfig| {
+        KvStageIntegration::from_loaded_model_with_l3_manager(
+            config,
             Some(ModelStateKind::Dense),
             Some(skippy_runtime::MemoryCacheCapabilities {
                 resident: true,
@@ -83,28 +124,29 @@ fn actual_weight_content_separates_disk_and_prefix_keys_under_one_claimed_identi
                 kv_recurrent: true,
                 full_state: true,
             }),
-            content,
-            || Ok(Some(manager.clone())),
+            Some(manager.clone()),
             None,
         )
         .unwrap()
         .unwrap()
     };
-    std::fs::write(&model, b"first numerical weights").unwrap();
-    let first = create();
-    let same = create();
+    let first = create(&config);
+    let same = create(&config);
     assert_eq!(
         first.l3.as_ref().unwrap().state_identity(),
         same.l3.as_ref().unwrap().state_identity()
     );
-    std::fs::write(&model, b"other numerical weights").unwrap();
-    let changed = create();
+    let changed_config = StageConfig {
+        source_model_sha256: Some("ef".repeat(32)),
+        ..config.clone()
+    };
+    let changed = create(&changed_config);
     let first_l3 = first.l3.as_ref().unwrap();
     let changed_l3 = changed.l3.as_ref().unwrap();
-    assert_eq!(
+    assert_ne!(
         first_l3.model_identity(),
         changed_l3.model_identity(),
-        "canonical model lifecycle remains shared"
+        "different admitted weights have different model identities"
     );
     assert_ne!(first_l3.state_identity(), changed_l3.state_identity());
     let base = skippy_protocol::MessageBase {
@@ -121,7 +163,7 @@ fn actual_weight_content_separates_disk_and_prefix_keys_under_one_claimed_identi
         seq: None,
     };
     let old_prefix = first.prefill_identity(&config, &base, 0, &[1, 2, 3]);
-    let changed_prefix = changed.prefill_identity(&config, &base, 0, &[1, 2, 3]);
+    let changed_prefix = changed.prefill_identity(&changed_config, &base, 0, &[1, 2, 3]);
     assert_ne!(old_prefix.namespace, changed_prefix.namespace);
     assert_ne!(old_prefix.page_id, changed_prefix.page_id);
     assert_ne!(
@@ -156,7 +198,7 @@ fn injected_manager_is_shared_across_placement_equivalent_stages() {
         ..first.clone()
     };
 
-    let first = KvStageIntegration::from_test_model_with_l3_manager(
+    let first = KvStageIntegration::from_loaded_model_with_l3_manager(
         &first,
         Some(ModelStateKind::Dense),
         Some(skippy_runtime::MemoryCacheCapabilities {
@@ -171,7 +213,7 @@ fn injected_manager_is_shared_across_placement_equivalent_stages() {
     )
     .unwrap()
     .unwrap();
-    let second = KvStageIntegration::from_test_model_with_l3_manager(
+    let second = KvStageIntegration::from_loaded_model_with_l3_manager(
         &second,
         Some(ModelStateKind::Dense),
         Some(skippy_runtime::MemoryCacheCapabilities {
@@ -216,7 +258,7 @@ fn native_resident_cache_does_not_materialize_a_duplicate_disk_payload() {
     let manager = L3CacheManager::acquire(&root, StoreLimits::new(1_000_000, 0)).unwrap();
     let config = enabled_auto_config("future/model");
 
-    let kv = KvStageIntegration::from_test_model_with_l3_manager(
+    let kv = KvStageIntegration::from_loaded_model_with_l3_manager(
         &config,
         Some(ModelStateKind::Dense),
         Some(skippy_runtime::MemoryCacheCapabilities {
@@ -261,7 +303,7 @@ fn cache_ram_budget_enables_stage_l2_with_disk_authority() {
     let root = tempfile::tempdir().unwrap();
     let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1 << 30, 0)).unwrap();
 
-    let kv = KvStageIntegration::from_test_model_with_l3_manager(
+    let kv = KvStageIntegration::from_loaded_model_with_l3_manager(
         &config,
         Some(ModelStateKind::Dense),
         Some(skippy_runtime::MemoryCacheCapabilities {
@@ -294,9 +336,9 @@ fn native_checkpoint_ram_budget_works_without_disk() {
         .kv_cache
         .as_mut()
         .expect("enabled cache config")
-        .l2_max_bytes = 64 * 1024 * 1024;
+        .l1_checkpoint_max_bytes = std::num::NonZeroU64::new(64 * 1024 * 1024);
 
-    let kv = KvStageIntegration::from_test_model_with_l3_manager(
+    let kv = KvStageIntegration::from_loaded_model_with_l3_manager(
         &config,
         Some(ModelStateKind::Hybrid),
         Some(skippy_runtime::MemoryCacheCapabilities {
@@ -317,6 +359,83 @@ fn native_checkpoint_ram_budget_works_without_disk() {
     assert!(!kv.payload_is_exact_state());
     assert!(kv.l2.is_none());
     assert!(kv.l3.is_none());
+}
+
+#[test]
+fn only_a_resident_prefix_tier_reserves_checkpoint_buffers() {
+    let mut config = enabled_auto_config("future/model");
+    config
+        .kv_cache
+        .as_mut()
+        .expect("enabled cache config")
+        .l1_checkpoint_max_bytes = std::num::NonZeroU64::new(64 * 1024 * 1024);
+    let reservation = |resident| {
+        let root = tempfile::tempdir().unwrap();
+        let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1 << 30, 0)).unwrap();
+        KvStageIntegration::from_loaded_model_with_l3_manager(
+            &config,
+            Some(ModelStateKind::Hybrid),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident_checkpoint: resident,
+                resident_attention: resident,
+                resident,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            Some(manager),
+            None,
+        )
+        .unwrap()
+        .expect("prefix cache should remain enabled")
+        .resident_checkpoint_reservation()
+    };
+
+    assert_eq!(reservation(true), Some(64 * 1024 * 1024));
+    assert_eq!(reservation(false), None);
+}
+
+#[test]
+fn exact_state_catalog_owns_the_checkpoint_budget_only_without_a_resident_tier() {
+    let mib = |mib: u64| mib * 1024 * 1024;
+    let limits = |soft_bytes, hard_bytes, hard_is_explicit| ExactStateByteLimits {
+        soft_bytes,
+        hard_bytes,
+        hard_is_explicit,
+    };
+    for (resident, max_bytes, exact_max_bytes, expected) in [
+        // Eight times 1 MiB sits under the 64 MiB budget: the floor lifts it.
+        (false, mib(1), None, limits(mib(1), mib(64), false)),
+        // An unbounded stage budget stays unbounded.
+        (false, 0, None, limits(0, 0, false)),
+        // The native resident tier owns the budget; the catalog gets none.
+        (true, mib(1), None, limits(mib(1), mib(8), false)),
+        (false, mib(1), Some(0), limits(mib(1), 0, true)),
+        (false, mib(1), Some(mib(32)), limits(mib(1), mib(32), true)),
+    ] {
+        let mut config = enabled_auto_config("future/model");
+        let cache = config.kv_cache.as_mut().expect("enabled cache config");
+        cache.l1_checkpoint_max_bytes = std::num::NonZeroU64::new(mib(64));
+        cache.max_bytes = max_bytes;
+        cache.exact_max_bytes = exact_max_bytes;
+        let kv = KvStageIntegration::from_loaded_model(
+            &config,
+            Some(ModelStateKind::Hybrid),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident_attention: resident,
+                resident_checkpoint: resident,
+                resident,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            None,
+        )
+        .unwrap()
+        .expect("prefix cache should remain enabled");
+        assert_eq!(
+            kv.exact_byte_limits, expected,
+            "resident={resident} max_bytes={max_bytes} exact_max_bytes={exact_max_bytes:?}"
+        );
+    }
 }
 
 #[test]

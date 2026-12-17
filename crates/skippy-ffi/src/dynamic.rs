@@ -5,20 +5,24 @@ use std::{
 };
 
 use crate::llama_draft::LlamaDraftApi;
-use crate::runtime::{SkippyModelOpenFromPartsWithEventsFn, SkippyModelOpenWithEventsFn};
+use crate::runtime::{
+    SkippyClearRuntimeEventReporterFn, SkippyModelOpenFromPartsWithEventsFn,
+    SkippyModelOpenWithEventsFn, SkippySetRuntimeEventReporterFn,
+};
 use crate::{
     ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, ActivationBoundaryDesc,
     ActivationDesc, AsrAbortCallback, AsrInfoV1, AsrModel, AsrResult, AsrSegmentV1,
-    AsrTranscribeParamsV1, BackendDevice, CacheGenRecordV1, ClefInfoV1, ClefModel, Error,
-    GenerationSignalWindow, IterationRequest, KvPageDesc, LayaInfoV1, LayaMemoryV1, LayaModel,
-    LayaSequence, LlamaLogCallback, LlamaModelQuantizeParams, LlamaPerfContextFn, Model, ModelInfo,
-    MtmdBitmap, MtmdContext, MtmdContextParams, MtmdDecoderPos, MtmdGenAudioInfo,
-    MtmdHelperBitmapWrapper, MtmdHelperDecodeBudget, MtmdHelperGenAudio, MtmdHelperGenAudioInput,
-    MtmdHelperInitOpt, MtmdHelperVideo, MtmdInputChunkType, MtmdInputChunks, MtmdInputText,
-    NativeMtpDraft, NativeRuntimeLoadError, NgramCache, Opaque, ReceiptAnchor, ReceiptGlueRequest,
-    ReceiptMemoryFn, ReceiptReplayStep, ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig,
-    SamplingConfig, Session, SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn,
-    SkippyRuntimeEventReporterV1, StagePlan, StagePlanDescV1, StagePlanProfileDescV1,
+    AsrTranscribeParamsV1, BackendDevice, CacheGenRecordV1, CheckpointView, ClefInfoV1, ClefModel,
+    Error, GenerationSignalWindow, IterationRequest, KvPageChunk, KvPageComponentRole, KvPageDesc,
+    LayaInfoV1, LayaMemoryV1, LayaModel, LayaSequence, LlamaLogCallback, LlamaModelQuantizeParams,
+    LlamaPerfContextFn, Model, ModelInfo, MtmdBitmap, MtmdContext, MtmdContextParams,
+    MtmdDecoderPos, MtmdGenAudioInfo, MtmdHelperBitmapWrapper, MtmdHelperDecodeBudget,
+    MtmdHelperGenAudio, MtmdHelperGenAudioInput, MtmdHelperInitOpt, MtmdHelperVideo,
+    MtmdInputChunkType, MtmdInputChunks, MtmdInputText, NativeMtpDraft, NativeRuntimeLoadError,
+    NgramCache, Opaque, ReceiptAnchor, ReceiptGlueRequest, ReceiptMemoryFn, ReceiptReplayStep,
+    ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig, SamplingConfig, Session,
+    SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn,
+    SkippySessionExportResidentFullStateFn, StagePlan, StagePlanDescV1, StagePlanProfileDescV1,
     StagePlanStateDescV1, StagePlanStringRefV1, StagePlanValueDescV1, StagePlanValueKind,
     StagePlanner, StagePlannerConfigV1, Status, SystemOneSlot, TensorInfo, TokenLogprobs,
     TokenSignal, WorkloadInfoV1, runtime_abi_supported,
@@ -233,6 +237,8 @@ dynamic_symbols! {
     skippy_session_sample_current(session: *mut Session, sampling: *const SamplingConfig, out_predicted_token: *mut i32, out_error: *mut *mut Error) -> Status;
     skippy_session_configure_chat_sampling(session: *mut Session, sampling: *const SamplingConfig, metadata_json: *const c_char, prompt_token_count: u64, out_error: *mut *mut Error) -> Status;
     skippy_session_embed(session: *mut Session, token_ids: *const i32, token_count: usize, output: *mut f32, output_capacity: usize, out_dimensions: *mut usize, out_error: *mut *mut Error) -> Status;
+    skippy_session_embed_batch_capacity(session: *mut Session, out_max_inputs: *mut usize, out_max_tokens: *mut usize, out_error: *mut *mut Error) -> Status;
+    skippy_session_embed_batch(session: *mut Session, token_ids: *const i32, token_counts: *const usize, input_count: usize, output: *mut f32, output_capacity: usize, out_dimensions: *mut usize, out_vectors: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_session_rerank(session: *mut Session, query: *const c_char, document: *const c_char, out_score: *mut f32, out_token_count: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_session_encode_prompt(session: *mut Session, token_ids: *const i32, token_count: usize, out_decoder_start_token: *mut i32, out_error: *mut *mut Error) -> Status;
     skippy_session_reset(session: *mut Session, out_error: *mut *mut Error) -> Status;
@@ -281,13 +287,19 @@ dynamic_symbols! {
     skippy_import_full_state(session: *mut Session, layer_start: i32, layer_end: i32, input: *const c_void, input_bytes: usize, out_error: *mut *mut Error) -> Status;
     skippy_export_kv_page(session: *mut Session, layer_start: i32, layer_end: i32, token_start: u64, token_count: u64, out_desc: *mut KvPageDesc, output: *mut c_void, output_capacity: usize, out_bytes: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_import_kv_page(session: *mut Session, desc: *const KvPageDesc, input: *const c_void, input_bytes: usize, out_error: *mut *mut Error) -> Status;
+    skippy_import_kv_page_chunks(session: *mut Session, desc: *const KvPageDesc, chunks: *const KvPageChunk, chunk_count: usize, out_error: *mut *mut Error) -> Status;
     skippy_import_cachegen_kv_page_v1(session: *mut Session, desc: *const KvPageDesc, records: *const CacheGenRecordV1, record_count: usize, out_error: *mut *mut Error) -> Status;
     skippy_model_memory_cache_capabilities(model: *const Model) -> u32;
     skippy_model_kv_pool_cells(model: *const Model) -> u32;
+    skippy_model_reserve_resident_checkpoints(model: *mut Model, max_bytes: u64, out_reserved_bytes: *mut u64, out_error: *mut *mut Error) -> Status;
     skippy_export_recurrent_state(session: *mut Session, output: *mut c_void, output_capacity: usize, out_bytes: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_import_recurrent_state(session: *mut Session, input: *const c_void, input_bytes: usize, out_error: *mut *mut Error) -> Status;
+    skippy_model_checkpoint_parts(model: *const Model) -> u32;
+    skippy_import_checkpoint(session: *mut Session, checkpoint: *const CheckpointView, out_error: *mut *mut Error) -> Status;
     skippy_session_export_resident_kv_page(session: *mut Session, cache_seq_id: i32, layer_start: i32, layer_end: i32, token_start: u64, token_count: u64, out_desc: *mut KvPageDesc, output: *mut c_void, output_capacity: usize, out_bytes: *mut usize, out_error: *mut *mut Error) -> Status;
+    skippy_session_export_resident_kv_component(session: *mut Session, cache_seq_id: i32, role: KvPageComponentRole, layer_start: i32, layer_end: i32, token_start: u64, token_count: u64, out_desc: *mut KvPageDesc, output: *mut c_void, output_capacity: usize, out_bytes: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_session_export_resident_recurrent_state(session: *mut Session, cache_seq_id: i32, output: *mut c_void, output_capacity: usize, out_bytes: *mut usize, out_error: *mut *mut Error) -> Status;
+    skippy_session_copy_resident_recurrent_range(session: *mut Session, cache_seq_id: i32, offset: usize, output: *mut c_void, bytes: usize, out_error: *mut *mut Error) -> Status;
     skippy_session_resident_prefix_bytes(session: *mut Session, cache_seq_id: i32, out_bytes: *mut u64, out_error: *mut *mut Error) -> Status;
     skippy_session_save_prefix(session: *mut Session, cache_seq_id: i32, token_count: u64, out_error: *mut *mut Error) -> Status;
     skippy_session_restore_prefix(session: *mut Session, cache_seq_id: i32, token_ids: *const i32, token_count: usize, out_error: *mut *mut Error) -> Status;
@@ -431,9 +443,15 @@ pub fn symbol_present(name: &[u8]) -> bool {
     symbols().symbol_exists(name)
 }
 
-type SkippySetRuntimeEventReporterFn =
-    unsafe extern "C" fn(reporter: *const SkippyRuntimeEventReporterV1) -> Status;
-type SkippyClearRuntimeEventReporterFn = unsafe extern "C" fn();
+pub(crate) fn skippy_clef_read_cancellable_fn() -> Option<crate::ClefReadCancellableFn> {
+    static CACHE: OnceLock<Option<crate::ClefReadCancellableFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| symbols().lookup_optional(b"skippy_clef_read_cancellable\0"))
+}
+
+pub(crate) fn skippy_system_one_read_cancellable_fn() -> Option<crate::SystemOneReadCancellableFn> {
+    static CACHE: OnceLock<Option<crate::SystemOneReadCancellableFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| symbols().lookup_optional(b"skippy_system_one_read_cancellable\0"))
+}
 
 pub fn skippy_set_runtime_event_reporter_fn() -> Option<SkippySetRuntimeEventReporterFn> {
     static CACHE: OnceLock<Option<SkippySetRuntimeEventReporterFn>> = OnceLock::new();
@@ -509,6 +527,40 @@ pub(crate) fn llama_model_is_diffusion_fn() -> Option<LlamaModelStateFn> {
     static CACHE: OnceLock<Option<LlamaModelStateFn>> = OnceLock::new();
     *CACHE.get_or_init(|| {
         symbols().lookup_optional::<LlamaModelStateFn>(b"llama_model_is_diffusion\0")
+    })
+}
+
+pub(crate) fn llama_model_n_embd_fn() -> Option<crate::LlamaModelNEmbdFn> {
+    static CACHE: OnceLock<Option<crate::LlamaModelNEmbdFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        symbols().lookup_optional::<crate::LlamaModelNEmbdFn>(b"llama_model_n_embd\0")
+    })
+}
+
+type LlamaAdapterInitFn =
+    unsafe extern "C" fn(model: *const Opaque, path: *const c_char) -> *mut Opaque;
+type LlamaAdapterFreeFn = unsafe extern "C" fn(adapter: *mut Opaque);
+type LlamaSetAdaptersFn = unsafe extern "C" fn(
+    ctx: *mut Opaque,
+    adapters: *mut *mut Opaque,
+    adapter_count: usize,
+    scales: *mut f32,
+) -> c_int;
+
+/// Returns the complete llama.cpp LoRA API only when all required symbols are
+/// exported. Older compatible runtimes remain loadable; BigHead reports a
+/// clear error if an adapter is requested from one of them.
+pub(crate) fn llama_lora_adapter_api_optional()
+-> Option<(LlamaAdapterInitFn, LlamaAdapterFreeFn, LlamaSetAdaptersFn)> {
+    static CACHE: OnceLock<Option<(LlamaAdapterInitFn, LlamaAdapterFreeFn, LlamaSetAdaptersFn)>> =
+        OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let symbols = symbols();
+        Some((
+            symbols.lookup_optional(b"llama_adapter_lora_init\0")?,
+            symbols.lookup_optional(b"llama_adapter_lora_free\0")?,
+            symbols.lookup_optional(b"llama_set_adapters_lora\0")?,
+        ))
     })
 }
 
@@ -621,6 +673,16 @@ pub fn skippy_decode_step_sampled_mtp_fn() -> Option<SkippyDecodeStepSampledMtpF
     *CACHE.get_or_init(|| {
         symbols()
             .lookup_optional::<SkippyDecodeStepSampledMtpFn>(b"skippy_decode_step_sampled_mtp\0")
+    })
+}
+
+pub fn skippy_session_export_resident_full_state_fn()
+-> Option<SkippySessionExportResidentFullStateFn> {
+    static CACHE: OnceLock<Option<SkippySessionExportResidentFullStateFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        symbols().lookup_optional::<SkippySessionExportResidentFullStateFn>(
+            b"skippy_session_export_resident_full_state\0",
+        )
     })
 }
 
@@ -753,6 +815,38 @@ pub unsafe fn skippy_decode_step_sampled_mtp(
             out_predicted_token,
             max_draft_tokens,
             out_mtp_draft,
+            out_error,
+        )
+    }
+}
+
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn skippy_session_export_resident_full_state(
+    session: *mut Session,
+    cache_seq_id: i32,
+    token_ids: *const i32,
+    token_count: usize,
+    layer_start: i32,
+    layer_end: i32,
+    output: *mut c_void,
+    output_capacity: usize,
+    out_bytes: *mut usize,
+    out_error: *mut *mut Error,
+) -> Status {
+    let Some(function) = skippy_session_export_resident_full_state_fn() else {
+        return Status::Unsupported;
+    };
+    unsafe {
+        function(
+            session,
+            cache_seq_id,
+            token_ids,
+            token_count,
+            layer_start,
+            layer_end,
+            output,
+            output_capacity,
+            out_bytes,
             out_error,
         )
     }

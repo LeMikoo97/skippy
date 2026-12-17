@@ -16,15 +16,16 @@
 //! - **Idempotency**: putting a segment that already exists is a no-op;
 //!   concurrent writers of the same bytes converge on one object via
 //!   temp-file + atomic rename.
-//! - **Capped budget**: `enforce_budget` evicts oldest manifests first (the
-//!   newest is never evicted) and garbage-collects unreferenced segments.
+//! - **Capped budget**: `enforce_budget` evicts inactive manifests in
+//!   [`L3EvictionRanker`] order (defaulting to [`LruEvictionRanker`], oldest
+//!   first) and garbage-collects unreferenced segments.
 
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Mutex, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -67,8 +68,8 @@ pub const MANIFEST_VERSION: u32 = 4;
 /// written at this version.
 pub const LEGACY_MANIFEST_VERSION: u32 = 2;
 
-/// The payload-level-codec manifest format (#1750): codec identity is carried
-/// once on the payload and every segment is implicitly that codec. Read for
+/// The payload-level-codec manifest format: codec identity is carried once on
+/// the payload and every segment is implicitly that codec. Read for
 /// compatibility, never written. New manifests stamp identity per segment.
 pub const LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION: u32 = 3;
 
@@ -525,6 +526,11 @@ impl StoreLimits {
             minimum_free_bytes,
         }
     }
+
+    pub fn low_water_bytes(self) -> Option<u64> {
+        (self.budget_bytes > 0)
+            .then(|| self.budget_bytes.saturating_mul(EVICTION_LOW_WATER_PERCENT) / 100)
+    }
 }
 
 /// Why a write was not admitted. Every refusal is a miss with a stable reason,
@@ -632,7 +638,7 @@ impl Drop for ManifestPin<'_> {
 }
 
 /// What the store currently holds, for the status contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreUsage {
     pub budget_bytes: u64,
     pub used_bytes: u64,
@@ -646,12 +652,36 @@ pub struct StoreUsage {
 }
 
 /// Repairs performed before a node starts serving a cache root.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreReconciliation {
     pub removed_temporary_files: u64,
     pub quarantined_manifests: u64,
     pub removed_prefix_links: u64,
     pub removed_orphan_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3EvictionCandidate {
+    pub payload_digest: String,
+    pub model_identity: String,
+    pub payload_bytes: u64,
+    pub token_count: u64,
+    /// Zero is least-recently-used; higher values were used more recently.
+    pub recency_rank: u64,
+}
+
+/// Orders L3 manifests for eviction; index 0 is evicted first.
+pub trait L3EvictionRanker: Send + Sync + std::fmt::Debug {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]);
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LruEvictionRanker;
+
+impl L3EvictionRanker for LruEvictionRanker {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]) {
+        candidates.sort_by_key(|candidate| candidate.recency_rank);
+    }
 }
 
 #[derive(Debug)]
@@ -696,14 +726,32 @@ pub struct HandoffSegmentStore {
     /// segment" under exactly the pressure the cache is for.
     inflight_segments: Mutex<std::collections::BTreeMap<String, usize>>,
     packed: PackedSegmentStore,
+    eviction_ranker: Arc<dyn L3EvictionRanker>,
 }
 
 pub fn segment_digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+/// Another process has the exclusive lock for this cache directory.
+#[derive(Debug)]
+pub struct CacheRootInUse(PathBuf);
+
+impl std::fmt::Display for CacheRootInUse {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            output,
+            "cache root {} is already owned by another manager",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for CacheRootInUse {}
+
 fn acquire_root_lock(root: &Path) -> Result<fs::File> {
     let path = root.join(ROOT_LOCK_FILE);
+    fsinfo::refuse_symlink(&path)?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -711,18 +759,14 @@ fn acquire_root_lock(root: &Path) -> Result<fs::File> {
         .write(true)
         .open(&path)
         .with_context(|| format!("failed to open cache root lock {}", path.display()))?;
-    fsinfo::restrict_to_owner(&path, 0o600)?;
-
     if let Err(error) = fs2::FileExt::try_lock_exclusive(&file) {
         if fsinfo::is_lock_contended(&error) {
-            bail!(
-                "cache root {} is already owned by another manager",
-                root.display()
-            );
+            return Err(CacheRootInUse(root.to_path_buf()).into());
         }
         return Err(error).with_context(|| format!("failed to lock cache root {}", root.display()));
     }
 
+    fsinfo::restrict_to_owner(&path, 0o600)?;
     Ok(file)
 }
 
@@ -750,6 +794,14 @@ impl HandoffSegmentStore {
         root: impl Into<PathBuf>,
         limits: StoreLimits,
     ) -> Result<Self> {
+        Ok(Self::open_unreconciled(root, |_| Ok(Some(limits)))?
+            .expect("a fixed limit always opens the cache or returns an error"))
+    }
+
+    pub(crate) fn open_unreconciled(
+        root: impl Into<PathBuf>,
+        select_limits: impl FnOnce(&Path) -> Result<Option<StoreLimits>>,
+    ) -> Result<Option<Self>> {
         let root = root.into();
         if !root.is_absolute() {
             bail!("cache root must be absolute: {}", root.display());
@@ -767,6 +819,11 @@ impl HandoffSegmentStore {
                 root.display()
             );
         }
+        let root_lock = acquire_root_lock(&root)?;
+        fsinfo::restrict_to_owner(&root, 0o700)?;
+        let Some(limits) = select_limits(&root)? else {
+            return Ok(None);
+        };
         for directory in [
             SEGMENT_DIR,
             MANIFEST_DIR,
@@ -781,10 +838,8 @@ impl HandoffSegmentStore {
             })?;
             fsinfo::restrict_to_owner(&path, 0o700)?;
         }
-        fsinfo::restrict_to_owner(&root, 0o700)?;
-        let root_lock = acquire_root_lock(&root)?;
         let packed = PackedSegmentStore::open(&root)?;
-        Ok(Self {
+        Ok(Some(Self {
             root,
             limits: RwLock::new(limits),
             _root_lock: root_lock,
@@ -799,7 +854,13 @@ impl HandoffSegmentStore {
             quarantined_objects: AtomicU64::new(0),
             inflight_segments: Mutex::new(std::collections::BTreeMap::new()),
             packed,
-        })
+            eviction_ranker: Arc::new(LruEvictionRanker),
+        }))
+    }
+
+    pub fn with_eviction_ranker(mut self, ranker: Arc<dyn L3EvictionRanker>) -> Self {
+        self.eviction_ranker = ranker;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -1721,10 +1782,7 @@ impl HandoffSegmentStore {
 
     /// The level eviction drops to once it runs.
     fn low_water_bytes(&self) -> u64 {
-        self.limits()
-            .budget_bytes
-            .saturating_mul(EVICTION_LOW_WATER_PERCENT)
-            / 100
+        self.limits().low_water_bytes().unwrap_or_default()
     }
 
     /// Evict until managed usage is at or below `target_bytes`.
@@ -1747,7 +1805,6 @@ impl HandoffSegmentStore {
         if usage_before <= target_bytes {
             return Ok(0);
         }
-        // Least-recently-used last, so eviction pops from the back.
         let keys = self.list_manifests()?;
         let mut manifests = Vec::with_capacity(keys.len());
         let mut reference_counts: std::collections::HashMap<String, (usize, u64)> =
@@ -1776,18 +1833,46 @@ impl HandoffSegmentStore {
             }
             manifests.push((manifest, locations));
         }
+        let manifest_count = manifests.len();
+        let mut candidates = Vec::new();
+        let mut eligible_lru = Vec::new();
+        let mut by_digest = std::collections::HashMap::with_capacity(manifest_count);
+        for (idx, (manifest, locations)) in manifests.into_iter().enumerate() {
+            let eligible = !self.is_pinned(&manifest.payload_digest)
+                && model_identity.is_none_or(|identity| manifest.model_identity == identity);
+            if eligible {
+                let digest = manifest.payload_digest.clone();
+                candidates.push(L3EvictionCandidate {
+                    payload_digest: digest.clone(),
+                    model_identity: manifest.model_identity.clone(),
+                    payload_bytes: manifest.total_bytes,
+                    token_count: manifest.token_count,
+                    // `list_manifests` returns newest first, oldest last; rank 0 is oldest.
+                    recency_rank: (manifest_count - 1 - idx) as u64,
+                });
+                eligible_lru.push(digest.clone());
+                by_digest.insert(digest, (manifest, locations));
+            }
+        }
+        // `manifests` is newest-first; reversing gives oldest-first LRU fallback order.
+        eligible_lru.reverse();
+        self.eviction_ranker.rank_victims(&mut candidates);
         let mut freeable = usage_before;
         let mut evicted_any = false;
-        while freeable > target_bytes {
-            let Some(position) = manifests.iter().rposition(|(manifest, _)| {
-                !self.is_pinned(&manifest.payload_digest)
-                    && model_identity.is_none_or(|identity| manifest.model_identity == identity)
-            }) else {
-                // Everything left is in use. Refusing the write is correct;
-                // tearing state out from under a live operation is not.
+        let victim_order = candidates
+            .into_iter()
+            .map(|candidate| candidate.payload_digest)
+            .chain(eligible_lru);
+        for digest in victim_order {
+            if freeable <= target_bytes {
                 break;
+            }
+            if self.is_pinned(&digest) {
+                continue;
+            }
+            let Some((evicted, locations)) = by_digest.remove(&digest) else {
+                continue;
             };
-            let (evicted, locations) = manifests.remove(position);
             let manifest_path = self.manifest_path(&evicted.payload_digest);
             let manifest_bytes = fs::metadata(&manifest_path)
                 .map(|metadata| metadata.len())
@@ -2182,7 +2267,7 @@ fn decode_manifest(payload_digest: &str, bytes: &[u8]) -> Result<HandoffManifest
             require_v4_segment_identities(&manifest)?;
         }
         LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION => {
-            // #1750 format: codec identity is carried once at the payload
+            // Payload-level codec format: codec identity is carried once at the payload
             // level and every segment implicitly is that codec. The payload
             // codec is required there (a stripped one is rejected, same as
             // current), and no per-segment identity exists to normalize —

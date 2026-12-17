@@ -1,6 +1,6 @@
 # Inference qualification
 
-**0 regressions · 2 improvements · 1 within tolerance · 0 first measurements**
+**0 regressions · 1 improvements · 2 within tolerance · 0 first measurements**
 
 19 Nov 2026 14:00 UTC · Engine `bbbbbbbbbbbb` · nightly · Qualification: Passed · **Tolerance: ±1%** · NVIDIA GB10 DGX Spark
 
@@ -37,7 +37,7 @@ Current values and signed changes against the saved reference, or the previous c
 | Model | Output throughput (tok/s) | Time to first token (seconds) | Decode throughput (tok/s) |
 | --- | --- | --- | --- |
 | Qwen3.5-4B (1 Spark) | 30.42 (+15.71% · Improved) | 14.23 (-0.73% · Within tolerance) | — |
-| Qwen3.5-4B (1 Spark) | — | — | 64.01 (+1.09% · Improved) |
+| Qwen3.5-4B (1 Spark) | — | — | 64.01 (+1.09% · Within tolerance) |
 
 
 ## Measurement notes

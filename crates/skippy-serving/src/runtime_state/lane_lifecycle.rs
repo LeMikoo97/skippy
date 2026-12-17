@@ -41,9 +41,9 @@ impl RuntimeState {
         Ok(self.session_stats())
     }
 
-    /// Only DiffusionGemma reports a System One canvas.
+    /// BigHead and DiffusionGemma claim their own execution lane for System One.
     pub(crate) fn serves_system_one(&self) -> bool {
-        self.model.system_one_canvas_length().is_ok()
+        self.model.has_bighead() || self.model.system_one_canvas_length().is_ok()
     }
 
     /// Whether this loaded runtime can execute the System One endpoint, not
@@ -68,19 +68,7 @@ impl RuntimeState {
     }
 
     pub(crate) fn warmup_generation_graph(&mut self) -> Result<bool> {
-        // Prewarming invokes decode_step. Encode-only models cannot decode,
-        // and encoder-decoder models must encode a source first.
-        if self.model.workload_info()?.kind != ModelWorkload::CausalGeneration {
-            return Ok(false);
-        }
-        if self.model.input_activation_boundary().is_some()
-            || self.model.output_activation_boundary().is_some()
-        {
-            return Ok(false);
-        }
-        // DiffusionGemma runs non-causally with no KV memory, so a decode
-        // step has no graph to warm and the reset would fail.
-        if self.serves_system_one() {
+        if !self.can_warm_generation_graph() {
             return Ok(false);
         }
         let token_id = self
@@ -91,40 +79,320 @@ impl RuntimeState {
             .unwrap_or(0);
         // Binary startup may already have parked every native lane in the idle
         // pool. Borrow a clean session instead of requesting an extra lane.
-        // Never overwrite an idle session's retained prefix just for warmup.
         self.complete_parked_session_ends();
-        let idle_index = self
-            .idle_sessions
-            .iter()
-            .position(|idle| idle.resident_prefix.is_none());
-        let mut lane = match idle_index {
-            Some(index) => self.idle_sessions.swap_remove(index),
-            None => self.create_lane_session()?,
+        let Some(borrowed) = self.borrow_clean_lane()? else {
+            bail!("all execution lanes are busy");
         };
+        let mut lane = borrowed.lane;
         let result = lane
             .session
             .decode_step(token_id)
             .and_then(|_| lane.session.reset());
-        self.finish_generation_warmup(lane, result, idle_index.is_some())?;
+        self.park_borrowed_lane(
+            BorrowedLane {
+                lane,
+                from_pool: borrowed.from_pool,
+            },
+            result.is_ok(),
+        );
+        result?;
         Ok(true)
     }
 
-    fn finish_generation_warmup(
-        &mut self,
-        lane: RuntimeLaneSession,
-        result: Result<()>,
-        return_to_pool: bool,
-    ) -> Result<()> {
-        if result.is_ok() && return_to_pool {
+    /// Whether [`Self::warmup_generation_graph`] can run for this runtime.
+    fn can_warm_generation_graph(&self) -> bool {
+        // Prewarming invokes decode_step. Encode-only models cannot decode,
+        // and encoder-decoder models must encode a source first.
+        if !matches!(
+            self.model.workload_info().map(|info| info.kind),
+            Ok(ModelWorkload::CausalGeneration)
+        ) {
+            return false;
+        }
+        if self.model.input_activation_boundary().is_some()
+            || self.model.output_activation_boundary().is_some()
+        {
+            return false;
+        }
+        // DiffusionGemma runs non-causally with no KV memory, so a decode
+        // step has no graph to warm and the reset would fail.
+        !self.serves_system_one()
+    }
+
+    /// Reserve the compute graphs serving will actually use before the first
+    /// request pays for them. [`Self::warmup_generation_graph`] exercises a
+    /// one-token single-sequence decode; the first real prefill and the first
+    /// concurrent decode wave each need a larger graph, and the native
+    /// runtime's lazy graph reservation charges that growth to the request
+    /// that triggers it (a 314 ms `sched_reserve` on a GB10 spark for the
+    /// first full ubatch). Warm both serving shapes at startup instead: one
+    /// single-session prefill capped to the loaded batch limit, then one
+    /// one-token decode wave within that limit. Best-effort: a model that cannot run the
+    /// larger shapes still serves, keeping the lazy reservation.
+    pub(crate) fn warmup_serving_shapes(&mut self, prefill_tokens: usize) -> Result<()> {
+        if !self.can_warm_generation_graph() || prefill_tokens == 0 {
+            return Ok(());
+        }
+        let token_id = self
+            .model
+            .tokenize("", true)?
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        self.warmup_prefill_shape(token_id, prefill_tokens);
+        self.warmup_concurrent_decode_shape(token_id);
+        Ok(())
+    }
+
+    fn warmup_prefill_shape(&mut self, token_id: i32, prefill_tokens: usize) {
+        let borrowed = match self.borrow_clean_lane() {
+            Ok(Some(borrowed)) => borrowed,
+            Ok(None) => {
+                tracing::warn!(
+                    "serving prefill warmup could not borrow a lane: all execution lanes are busy"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "serving prefill warmup could not borrow a lane");
+                return;
+            }
+        };
+        let mut lane = borrowed.lane;
+        let warmed = (|| {
+            // The native context clamps configured limits during loading.
+            let tokens = vec![token_id; prefill_tokens.min(lane.session.batch_size()?)];
+            let request = IterationBatchRequest {
+                session: &mut lane.session,
+                token_ids: &tokens,
+                positions: &[],
+                sampling: None,
+                input: None,
+                // Real prefill chunks sample their final row: the graph the
+                // reservation must cover includes the output head, which a
+                // consumerless warmup iteration omits entirely.
+                sample_last: true,
+                phase: IterationBatchPhase::Prefill,
+            };
+            StageSession::iteration_batch_sampled(&mut [request]).map(|_| ())
+        })();
+        let result = warmed.and_then(|_| lane.session.reset());
+        self.park_borrowed_lane(
+            BorrowedLane {
+                lane,
+                from_pool: borrowed.from_pool,
+            },
+            result.is_ok(),
+        );
+        if let Err(error) = result {
+            tracing::warn!(
+                ?error,
+                "serving prefill warmup failed; keeping lazy reservation"
+            );
+        }
+    }
+
+    fn warmup_concurrent_decode_shape(&mut self, token_id: i32) {
+        let mut lanes = Vec::new();
+        let mut wave_limit = self.lane_count as usize;
+        while lanes.len() < wave_limit {
+            let borrowed = match self.borrow_clean_lane() {
+                Ok(Some(borrowed)) => borrowed,
+                Ok(None) | Err(_) => break,
+            };
+            let lane = borrowed.lane;
+            match lane.session.batch_size() {
+                Ok(batch_size) => wave_limit = wave_limit.min(batch_size),
+                Err(_) => {
+                    self.park_borrowed_lane(
+                        BorrowedLane {
+                            lane,
+                            from_pool: borrowed.from_pool,
+                        },
+                        false,
+                    );
+                    break;
+                }
+            }
+            lanes.push((lane, borrowed.from_pool));
+        }
+        if lanes.is_empty() {
+            return;
+        }
+        let mut requests = Vec::with_capacity(lanes.len());
+        let warmup_sampling = SamplingConfig {
+            enabled: true,
+            temperature: 0.0,
+            ..SamplingConfig::default()
+        };
+        // An empty metadata string clears chat sampling instead of
+        // configuring it (the native entry's early-out), so the attach the
+        // warmup exists to provoke never happened. A minimal grammar-free
+        // metadata document reaches the real configure path.
+        const WARMUP_SAMPLING_METADATA: &str = r#"{"grammar":""}"#;
+        for (lane, _) in lanes.iter_mut() {
+            // Real requests configure chat sampling through the frontend
+            // before their first iteration; that configuration is what
+            // attaches the backend sampler and grows the reservation. Walk
+            // the same entry here so the sampler-aware reservation is built
+            // at startup instead of on the first request.
+            if let Err(error) = lane.session.configure_chat_sampling(
+                WARMUP_SAMPLING_METADATA,
+                0,
+                Some(&warmup_sampling),
+            ) {
+                tracing::warn!(?error, "serving warmup could not configure chat sampling");
+            }
+            requests.push(IterationBatchRequest {
+                session: &mut lane.session,
+                token_ids: std::slice::from_ref(&token_id),
+                positions: &[],
+                // Real decode steps sample every iteration; warm the shape
+                // that includes the sampler's logits row, and attach the
+                // samplers so the sampler-aware graph reservation happens
+                // here rather than on the first request.
+                sampling: Some(&warmup_sampling),
+                input: None,
+                sample_last: true,
+                phase: IterationBatchPhase::Decode,
+            });
+        }
+        let warmed = StageSession::iteration_batch_sampled(&mut requests).map(|_| ());
+        if let Err(error) = &warmed {
+            tracing::warn!(
+                ?error,
+                "serving decode-wave warmup failed; keeping lazy reservation"
+            );
+        }
+        for (mut lane, from_pool) in lanes {
+            // Only successfully warmed and reset borrowed lanes are reusable.
+            let result = lane.session.reset();
+            self.park_borrowed_lane(
+                BorrowedLane { lane, from_pool },
+                warmed.is_ok() && result.is_ok(),
+            );
+            if let Err(error) = result {
+                tracing::warn!(?error, "serving decode-wave warmup cleanup failed");
+            }
+        }
+        // Converge the sampler-aware reservation: sampling attaches happen
+        // after an iteration's decode, so the warmup so far can end with
+        // the re-reserve armed (or never consumed) and the reservation
+        // still sampler-less; the first request would then pay a
+        // worst-case graph re-reserve. One decode with a sampler attached
+        // guarantees the reservation is rebuilt sampler-aware (or confirmed
+        // already covering) before traffic arrives.
+        let borrowed = match self.borrow_clean_lane() {
+            Ok(Some(borrowed)) => borrowed,
+            Ok(None) => {
+                tracing::warn!(
+                    "sampler-aware warmup could not borrow a lane: all execution lanes are busy"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "sampler-aware warmup could not borrow a lane");
+                return;
+            }
+        };
+        let mut lane = borrowed.lane;
+        let converged = lane
+            .session
+            .configure_chat_sampling(WARMUP_SAMPLING_METADATA, 0, Some(&warmup_sampling))
+            .and_then(|_| lane.session.decode_step(token_id))
+            .and_then(|_| lane.session.reset());
+        self.park_borrowed_lane(
+            BorrowedLane {
+                lane,
+                from_pool: borrowed.from_pool,
+            },
+            converged.is_ok(),
+        );
+        if let Err(error) = converged {
+            tracing::warn!(
+                ?error,
+                "sampler-aware warmup failed; keeping lazy reservation"
+            );
+        }
+    }
+
+    /// Takes an idle lane that kept no resident prefix, or a new one while a
+    /// lane is free. `None` when every lane is busy. Never overwrite an idle
+    /// session's retained prefix.
+    fn borrow_clean_lane(&mut self) -> Result<Option<BorrowedLane>> {
+        if let Some(index) = self
+            .idle_sessions
+            .iter()
+            .position(|idle| idle.resident_prefix.is_none())
+        {
+            return Ok(Some(BorrowedLane {
+                lane: self.idle_sessions.swap_remove(index),
+                from_pool: true,
+            }));
+        }
+        if !self.lane_is_free() {
+            return Ok(None);
+        }
+        Ok(Some(BorrowedLane {
+            lane: self.create_lane_session()?,
+            from_pool: false,
+        }))
+    }
+
+    /// Whether a lane is free for a new session: a discarded lane's index, or
+    /// one never handed out.
+    fn lane_is_free(&self) -> bool {
+        !self.free_lane_indices.is_empty() || self.next_lane_index < self.lane_count as usize
+    }
+
+    /// Parks a borrowed lane that finished its job clean when the idle pool
+    /// lent it. Any other lane is dropped, which frees it for the next session.
+    fn park_borrowed_lane(&mut self, borrowed: BorrowedLane, clean: bool) {
+        let BorrowedLane { lane, from_pool } = borrowed;
+        if clean && from_pool {
             self.idle_sessions.push(lane);
         } else {
-            // A failed decode/reset must not leave a dirty session reusable.
-            // Temporary warmup sessions also release their native lane here.
+            // A failed decode or reset must not leave a dirty session reusable.
             let index = lane.index;
             drop(lane);
             self.free_lane_indices.push(index);
         }
-        result
+    }
+
+    /// Runs `work` on a clean lane and parks the lane again once it is reset.
+    /// `None` when every lane is busy.
+    pub(super) fn with_clean_lane<T>(
+        &mut self,
+        work: impl FnOnce(&mut StageSession) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let Some(borrowed) = self.borrow_clean_lane()? else {
+            return Ok(None);
+        };
+        let mut lane = borrowed.lane;
+        let outcome = work(&mut lane.session);
+        let clean = outcome.is_ok() && lane.session.reset().is_ok();
+        self.park_borrowed_lane(
+            BorrowedLane {
+                lane,
+                from_pool: borrowed.from_pool,
+            },
+            clean,
+        );
+        outcome
+    }
+
+    /// Runs `work` on a lane that holds a copy of resident prefix `cache_seq_id`.
+    /// `None` when every lane is busy.
+    pub(super) fn with_resident_prefix_copy<T>(
+        &mut self,
+        cache_seq_id: i32,
+        token_ids: &[i32],
+        work: impl FnOnce(&mut StageSession) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        self.with_clean_lane(|lane| {
+            lane.restore_prefix(cache_seq_id, token_ids)?;
+            work(lane)
+        })
     }
 
     /// Release the session slot identified by `session_id`.
@@ -180,7 +448,7 @@ impl RuntimeState {
             // parallel with the cells the cache layer itself pins, and
             // the pool runs out of contiguous space — producing
             // `decode: failed to find a memory slot` under repeated
-            // tool-using agent traffic (#652). Cross-request prefix
+            // tool-using agent traffic. Cross-request prefix
             // reuse is still done by the cache layer (by `page_id`); we
             // just stop double-claiming cells on the lane side.
             self.session_resident_prefixes.remove(session_id);

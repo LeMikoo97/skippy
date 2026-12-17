@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use skippy_protocol::{StageConfig, StageKvCacheMode};
+use skippy_protocol::{StageConfig, StageKvCacheMode, StagePrefillAdmission};
 use std::path::Path;
 
 use skippy_serving::{
@@ -13,6 +13,21 @@ use super::{
     ServeSettings,
     catalog::{Kind, OPTIONS},
 };
+
+/// Read only on stage 0 of a split model.
+const SPLIT_PREFILL_CHUNKING: [&str; 7] = [
+    "prefill-chunk-size",
+    "prefill-chunk-policy",
+    "prefill-chunk-schedule",
+    "prefill-adaptive-start",
+    "prefill-adaptive-step",
+    "prefill-adaptive-max",
+    "prefill-adaptive-target-ms",
+];
+
+/// Read only by a single-stage server's cooperative prefill.
+const COOPERATIVE_PREFILL_CHUNKING: [&str; 2] =
+    ["batch-prefill-chunk", "batch-prefill-shared-tokens"];
 
 impl ServeSettings {
     pub fn validate_mode(&self, args: &crate::cli::ServeCommandArgs) -> Result<()> {
@@ -68,7 +83,8 @@ impl ServeSettings {
     pub fn validate_cache_dependencies(&self, config: &StageConfig) -> Result<()> {
         if let Some(cache) = &config.kv_cache {
             anyhow::ensure!(
-                cache.mode != StageKvCacheMode::Disabled || cache.l2_max_bytes == 0,
+                cache.mode != StageKvCacheMode::Disabled
+                    || (cache.l2_max_bytes == 0 && cache.l1_checkpoint_max_bytes.is_none()),
                 "RAM caching requires enabled prefix caching"
             );
         }
@@ -83,6 +99,57 @@ impl ServeSettings {
                 anyhow::ensure!(
                     !disabled,
                     "{name} is an active legacy cache kill switch; unset it before enabling --prefix-cache"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject explicit chunk sizing that the prefill path `config` selects
+    /// never reads. Stage 0 of a split model sizes chunks by `prefill-chunk-*`,
+    /// a single-stage server by `batch-prefill-*` under cooperative admission,
+    /// and serialized admission by the microbatch alone.
+    pub fn validate_prefill_chunking(&self, config: &StageConfig) -> Result<()> {
+        let admission_override = skippy_serving::kv_integration::prefill_admission_override(
+            std::env::var(skippy_serving::kv_integration::PREFILL_ADMISSION_ENV)
+                .ok()
+                .as_deref(),
+        );
+        self.validate_prefill_chunking_with(config, admission_override)
+    }
+
+    /// `admission_override` is the escape hatch: forcing cooperative admission
+    /// lets `batch-prefill-*` through a serialized plan, and forcing serialized
+    /// admission over a cooperative one is warned about when the stage starts
+    /// rather than refused here.
+    pub(super) fn validate_prefill_chunking_with(
+        &self,
+        config: &StageConfig,
+        admission_override: Option<StagePrefillAdmission>,
+    ) -> Result<()> {
+        let split = config.downstream.is_some();
+        let serialized = config.kv_cache.as_ref().is_some_and(|cache| {
+            cache.mode == StageKvCacheMode::Disabled
+                || (cache.prefill_admission == StagePrefillAdmission::Serialized
+                    && admission_override != Some(StagePrefillAdmission::Cooperative))
+        });
+        for name in self.values.keys().map(String::as_str) {
+            if !split && SPLIT_PREFILL_CHUNKING.contains(&name) {
+                bail!(
+                    "--{name} sizes prefill chunks only on stage 0 of a split model; a single-stage server sizes them with --batch-prefill-chunk"
+                );
+            }
+            if !COOPERATIVE_PREFILL_CHUNKING.contains(&name) {
+                continue;
+            }
+            if split {
+                bail!(
+                    "--{name} applies only to a single-stage server; stage 0 of a split model sizes prefill chunks with --prefill-chunk-size or --prefill-chunk-policy"
+                );
+            }
+            if serialized {
+                bail!(
+                    "--{name} requires cooperative prefill admission with prefix caching on; serialized admission prefills one --microbatch-size at a time"
                 );
             }
         }
@@ -116,9 +183,17 @@ impl ServeSettings {
                     spec.name != "prefix-cache-budget" || value.as_str() != Some("off"),
                     "use --prefix-cache off to disable caching"
                 );
-                bytes(value)?
+                let budget = bytes(value)?;
+                anyhow::ensure!(
+                    spec.name != "prefix-cache-checkpoint-ram"
+                        || budget.as_u64().is_some_and(|bytes| bytes > 0),
+                    "prefix-cache-checkpoint-ram requires auto or a positive fixed IEC budget"
+                );
+                budget
             } else if spec.name == "prefix-cache-retention-tokens" {
                 retention(value)?
+            } else if spec.name == "batch-prefill-prompts" {
+                prefill_prompts(value)
             } else if spec.name == "prefix-cache" {
                 Value::String(
                     match value.as_str().context("prefix-cache must be a string")? {
@@ -478,6 +553,15 @@ fn retention(value: &Value) -> Result<Value> {
         .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
         .context("prefix-cache-retention-tokens must be a token count or unbounded")?;
     Ok(json!({ "tokens": tokens }))
+}
+
+/// A count given as text becomes a number, so `PrefillPrompts` alone decides
+/// which values are valid.
+fn prefill_prompts(value: &Value) -> Value {
+    value
+        .as_str()
+        .and_then(|text| text.parse::<u64>().ok())
+        .map_or_else(|| value.clone(), Value::from)
 }
 
 pub(super) fn set(object: &mut Value, path: &str, value: Value) {

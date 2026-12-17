@@ -19,9 +19,9 @@ def plan(profile, sha):
     models = ladder["models"]
     if ladder["schema_version"] != 1 or not isinstance(models, list) or not models:
         raise ValueError("unsupported or empty inference ladder")
-    checks = (["gpu-startup", "scored-quality", "streaming-smoke",
+    checks = (["gpu-startup", "scored-quality", "responses", "streaming-smoke",
                "bounded-throughput-probes"] if profile == "pr"
-              else ["correctness", "scored-quality", "agentx-performance"])
+              else ["correctness", "scored-quality", "responses", "agentx-performance"])
     rows, ids, names = [], set(), set()
     for model in models:
         if set(model) != {"id", "model", "architecture", "pr", "split"}:

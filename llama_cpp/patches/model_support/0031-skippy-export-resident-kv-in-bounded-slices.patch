@@ -1,0 +1,288 @@
+From dadf183cc74abae51072eaf749bec97a7d1b659f Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 8 Dec 2026 11:17:29 +1100
+Subject: [PATCH 31/32] skippy: export resident KV in bounded slices
+
+---
+ include/skippy/state.h                |  27 ++++++
+ src/skippy/resident_prefix.cpp        | 126 ++++++++++++++++++++++++--
+ src/skippy/tests/sampling_history.cpp |  29 ++++++
+ 3 files changed, 175 insertions(+), 7 deletions(-)
+
+diff --git a/include/skippy/state.h b/include/skippy/state.h
+index da9896932..d01757101 100644
+--- a/include/skippy/state.h
++++ b/include/skippy/state.h
+@@ -334,6 +334,24 @@ LLAMA_API enum skippy_status skippy_session_export_resident_kv_page(
+         size_t * out_bytes,
+         struct skippy_error ** out_error);
+ 
++/** @brief Exports an absolute token range from one resident sliding-window page component.
++ * The selected range must still be resident in that component.
++ * The returned descriptor is a single page, with no component offset.
++ */
++LLAMA_API enum skippy_status skippy_session_export_resident_kv_component(
++        struct skippy_session * session,
++        int32_t cache_seq_id,
++        enum skippy_kv_page_component_role role,
++        int32_t layer_start,
++        int32_t layer_end,
++        uint64_t token_start,
++        uint64_t token_count,
++        struct skippy_kv_page_desc * out_desc,
++        void * output,
++        size_t output_capacity,
++        size_t * out_bytes,
++        struct skippy_error ** out_error);
++
+ /** @brief Copies a cache-owned recurrent-only checkpoint for cold offload; a size query does not read tensors. */
+ LLAMA_API enum skippy_status skippy_session_export_resident_recurrent_state(
+         struct skippy_session * session,
+@@ -343,6 +361,15 @@ LLAMA_API enum skippy_status skippy_session_export_resident_recurrent_state(
+         size_t * out_bytes,
+         struct skippy_error ** out_error);
+ 
++/** @brief Copies exactly `bytes` starting at `offset` in a cache-owned recurrent checkpoint. */
++LLAMA_API enum skippy_status skippy_session_copy_resident_recurrent_range(
++        struct skippy_session * session,
++        int32_t cache_seq_id,
++        size_t offset,
++        void * output,
++        size_t bytes,
++        struct skippy_error ** out_error);
++
+ /** @brief Reports cache-owned recurrent checkpoint and token identity bytes; shared attention cells remain in the native pool. */
+ LLAMA_API enum skippy_status skippy_session_resident_prefix_bytes(
+         struct skippy_session * session,
+diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
+index 757476689..2cbda5c66 100644
+--- a/src/skippy/resident_prefix.cpp
++++ b/src/skippy/resident_prefix.cpp
+@@ -22,6 +22,7 @@
+ #include <cstring>
+ #include <iterator>
+ #include <limits>
++#include <optional>
+ #include <stdexcept>
+ #include <string>
+ #include <variant>
+@@ -115,28 +116,45 @@ skippy_status validate_session(skippy_session * session, int32_t cache_seq_id,
+ // caller's allocation, avoiding an extra full recurrent payload temporary.
+ class recurrent_buffer_writer final : public llama_io_write_i {
+ public:
+-    recurrent_buffer_writer(void * data = nullptr, size_t capacity = 0)
+-        : data(static_cast<uint8_t *>(data)), capacity(capacity) {}
++    recurrent_buffer_writer(void * data = nullptr, size_t capacity = 0, size_t skip = 0, bool bounded = true)
++        : data(static_cast<uint8_t *>(data)), capacity(capacity), skip(skip), bounded(bounded) {}
+     void write(const void * source, size_t bytes) override {
+         reserve(bytes);
+-        if (data && bytes) { std::memcpy(data + position, source, bytes); }
++        if (data) {
++            const auto [lo, hi] = overlap(bytes);
++            if (lo < hi) {
++                std::memcpy(data + (lo - skip), static_cast<const uint8_t *>(source) + (lo - position), hi - lo);
++            }
++        }
+         position += bytes;
+     }
+     void write_tensor(ggml_tensor * tensor, size_t offset, size_t bytes) override {
+         reserve(bytes);
+-        if (data && bytes) { ggml_backend_tensor_get(tensor, data + position, offset, bytes); }
++        if (data) {
++            const auto [lo, hi] = overlap(bytes);
++            if (lo < hi) {
++                ggml_backend_tensor_get(tensor, data + (lo - skip), offset + (lo - position), hi - lo);
++            }
++        }
+         position += bytes;
+     }
+     size_t n_bytes() override { return position; }
+ private:
++    std::pair<size_t, size_t> overlap(size_t bytes) const {
++        const size_t lo = std::max(position, skip);
++        const size_t hi = std::min(position + bytes, skip + capacity);
++        return {lo, hi};
++    }
+     void reserve(size_t bytes) const {
+         if (bytes > std::numeric_limits<size_t>::max() - position
+-                || (data && (position > capacity || bytes > capacity - position))) {
++                || (data && bounded && (position > capacity || bytes > capacity - position))) {
+             throw std::runtime_error("recurrent export buffer is too small");
+         }
+     }
+     uint8_t * data;
+     size_t capacity;
++    size_t skip;
++    bool bounded;
+     size_t position = 0;
+ };
+ 
+@@ -631,10 +649,80 @@ enum skippy_status skippy_session_export_resident_recurrent_state(skippy_session
+     } catch (const std::exception & exception) { return native_error(error, exception); }
+ }
+ 
+-enum skippy_status skippy_session_export_resident_kv_page(skippy_session * session,
+-        int32_t cache_seq_id, int32_t layer_start, int32_t layer_end,
++enum skippy_status skippy_session_copy_resident_recurrent_range(skippy_session * session,
++        int32_t cache_seq_id, size_t offset, void * output, size_t bytes, skippy_error ** error) {
++    if (!output || bytes == 0) {
++        skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "recurrent destination range is required");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    const auto valid = validate_session(session, cache_seq_id, error);
++    if (valid != SKIPPY_STATUS_OK) { return valid; }
++    try {
++        std::lock_guard<std::mutex> lock(session->stage_model->resident_prefix_mutex);
++        const auto & prefixes = session->stage_model->resident_prefixes;
++        const auto found = prefixes.find(cache_seq_id);
++        const size_t total = found == prefixes.end() ? 0 : recurrent_size(found->second.recurrent);
++        if (found == prefixes.end() || offset > total || bytes > total - offset) {
++            skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "recurrent copy exceeds the saved prefix");
++            return SKIPPY_STATUS_INVALID_ARGUMENT;
++        }
++        if (std::holds_alternative<skippy_resident_cell>(found->second.recurrent)) {
++            skippy_synchronize_context_if_pending(session->stage_model);
++            recurrent_buffer_writer writer(output, bytes, offset, false);
++            skippy_memory_recurrent_adapter(session->ctx->get_memory())->state_write(writer, cache_seq_id,
++                    LLAMA_STATE_SEQ_FLAGS_NONE);
++            return skippy_success(error);
++        }
++        const auto & payload = std::get<skippy_checkpoint_buffer>(found->second.recurrent);
++        std::memcpy(output, payload.data() + offset, bytes);
++        return skippy_success(error);
++    } catch (const std::exception & exception) { return native_error(error, exception); }
++}
++
++} // extern "C"
++
++namespace {
++
++skippy_status export_resident_kv_component(skippy_session * session, int32_t cache_seq_id,
++        skippy_kv_page_component_role role, int32_t layer_start, int32_t layer_end,
+         uint64_t token_start, uint64_t token_count, skippy_kv_page_desc * descriptor,
+         void * output, size_t capacity, size_t * bytes, skippy_error ** error) {
++    if (!descriptor || !bytes ||
++            (role != SKIPPY_KV_PAGE_COMPONENT_BASE && role != SKIPPY_KV_PAGE_COMPONENT_SWA)) {
++        skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "valid component and descriptor outputs are required");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    auto * iswa = skippy_memory_iswa_adapter(session->ctx->get_memory());
++    if (!iswa) {
++        skippy_set_error(error, SKIPPY_STATUS_UNSUPPORTED, "runtime memory has no composite KV page");
++        return SKIPPY_STATUS_UNSUPPORTED;
++    }
++    auto * kv = role == SKIPPY_KV_PAGE_COMPONENT_BASE ? iswa->get_base() : iswa->get_swa();
++    if (output) {
++        session->ctx->synchronize();
++    }
++    *descriptor = {};
++    std::string message;
++    const bool exported = kv->stage_export_kv_page(cache_seq_id, layer_start, layer_end, token_start,
++            token_count, descriptor, output, capacity, bytes, message);
++    descriptor->codec = SKIPPY_KV_PAGE_CODEC_SINGLE_V1;
++    if (!exported) {
++        const auto status = *bytes > capacity ? SKIPPY_STATUS_BUFFER_TOO_SMALL : SKIPPY_STATUS_RUNTIME_ERROR;
++        skippy_set_error(error, status, message.c_str());
++        return status;
++    }
++    if (!output) {
++        skippy_set_error(error, SKIPPY_STATUS_BUFFER_TOO_SMALL, "KV component output buffer is required");
++        return SKIPPY_STATUS_BUFFER_TOO_SMALL;
++    }
++    return skippy_success(error);
++}
++
++skippy_status export_resident_kv_page(skippy_session * session,
++        int32_t cache_seq_id, int32_t layer_start, int32_t layer_end,
++        uint64_t token_start, uint64_t token_count, skippy_kv_page_desc * descriptor,
++        void * output, size_t capacity, size_t * bytes, skippy_error ** error,
++        std::optional<skippy_kv_page_component_role> role) {
+     if (bytes) { *bytes = 0; }
+     const auto valid = validate_session(session, cache_seq_id, error);
+     if (valid != SKIPPY_STATUS_OK) { return valid; }
+@@ -647,6 +735,10 @@ enum skippy_status skippy_session_export_resident_kv_page(skippy_session * sessi
+             skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident KV export exceeds the saved prefix");
+             return SKIPPY_STATUS_INVALID_ARGUMENT;
+         }
++        if (role) {
++            return export_resident_kv_component(session, cache_seq_id, *role, layer_start, layer_end,
++                    token_start, token_count, descriptor, output, capacity, bytes, error);
++        }
+         // This stack view neither claims an execution lane nor changes its
+         // state. Only the explicitly requested cold payload is materialized.
+         skippy_session view{};
+@@ -659,4 +751,24 @@ enum skippy_status skippy_session_export_resident_kv_page(skippy_session * sessi
+     } catch (const std::exception & exception) { return native_error(error, exception); }
+ }
+ 
++} // namespace
++
++extern "C" {
++
++enum skippy_status skippy_session_export_resident_kv_page(skippy_session * session,
++        int32_t cache_seq_id, int32_t layer_start, int32_t layer_end,
++        uint64_t token_start, uint64_t token_count, skippy_kv_page_desc * descriptor,
++        void * output, size_t capacity, size_t * bytes, skippy_error ** error) {
++    return export_resident_kv_page(session, cache_seq_id, layer_start, layer_end,
++            token_start, token_count, descriptor, output, capacity, bytes, error, std::nullopt);
++}
++
++enum skippy_status skippy_session_export_resident_kv_component(skippy_session * session,
++        int32_t cache_seq_id, skippy_kv_page_component_role role, int32_t layer_start, int32_t layer_end,
++        uint64_t token_start, uint64_t token_count, skippy_kv_page_desc * descriptor,
++        void * output, size_t capacity, size_t * bytes, skippy_error ** error) {
++    return export_resident_kv_page(session, cache_seq_id, layer_start, layer_end,
++            token_start, token_count, descriptor, output, capacity, bytes, error, role);
++}
++
+ } // extern "C"
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index db222ef06..626d72a82 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -883,6 +883,21 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+             0, prefix.size(), &persistent.page, persistent.payload.data(), kv_bytes,
+             &kv_bytes, &error), error);
+     CHECK(persistent.payload == source_page);
++    if (persistent.page.codec == SKIPPY_KV_PAGE_CODEC_ISWA_COMPOSITE_V1) {
++        for (const auto & component : persistent.page.components) {
++            skippy_kv_page_desc slice{};
++            std::vector<uint8_t> payload(component.payload_bytes);
++            size_t bytes = 0;
++            error = nullptr;
++            ok(skippy_session_export_resident_kv_component(a, cache_id,
++                    static_cast<skippy_kv_page_component_role>(component.role), 0, persistent.layers,
++                    component.token_start, component.token_count, &slice, payload.data(), payload.size(),
++                    &bytes, &error), error);
++            CHECK(bytes == payload.size());
++            CHECK(slice.codec == SKIPPY_KV_PAGE_CODEC_SINGLE_V1 && slice.component_count == 0);
++            CHECK(std::equal(payload.begin(), payload.end(), source_page.begin() + component.payload_offset));
++        }
++    }
+     size_t recurrent_bytes = 0;
+     error = nullptr;
+     const auto recurrent_status = skippy_session_export_resident_recurrent_state(a,
+@@ -896,6 +911,20 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+         ok(skippy_session_export_resident_recurrent_state(a, cache_id,
+                 retained_recurrent.data(), recurrent_bytes, &recurrent_bytes, &error), error);
+         CHECK(retained_recurrent == persistent.recurrent);
++        const size_t split = recurrent_bytes / 3;
++        CHECK(split > 0);
++        std::vector<uint8_t> sliced_recurrent(recurrent_bytes);
++        error = nullptr;
++        ok(skippy_session_copy_resident_recurrent_range(a, cache_id,
++                0, sliced_recurrent.data(), split, &error), error);
++        error = nullptr;
++        ok(skippy_session_copy_resident_recurrent_range(a, cache_id,
++                split, sliced_recurrent.data() + split, recurrent_bytes - split, &error), error);
++        CHECK(sliced_recurrent == retained_recurrent);
++        error = nullptr;
++        CHECK(skippy_session_copy_resident_recurrent_range(a, cache_id,
++                recurrent_bytes, sliced_recurrent.data(), 1, &error) == SKIPPY_STATUS_INVALID_ARGUMENT);
++        skippy_error_free(error);
+     }
+     CHECK(a->token_history == history_a && b->token_history == history_b);
+     CHECK(a->n_past == static_cast<int32_t>(prefix.size()) && b->n_past == a->n_past);
+-- 
+2.54.0 (Apple Git-157)
+

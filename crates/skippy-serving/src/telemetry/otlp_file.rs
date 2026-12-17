@@ -231,6 +231,7 @@ mod tests {
         sink::SpanRecord,
         trace_context::{Frame, SpanEvent},
     };
+    use skippy_trace::AttrValue;
 
     fn config(stage_id: &str) -> Arc<StageConfig> {
         Arc::new(
@@ -250,8 +251,16 @@ mod tests {
         )
     }
 
-    fn record(frame: &Frame) -> SpanRecord {
-        let attributes = BTreeMap::from([("skippy.scheduler.step_ms".to_string(), json!(2.5))]);
+    #[cfg(test)]
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn test_record(frame: &Frame) -> SpanRecord {
+        let attributes = BTreeMap::from([(
+            "skippy.scheduler.step_ms".to_string(),
+            AttrValue::from_json(json!(2.5)),
+        )]);
         SpanRecord::of_frame(
             frame,
             "stage.scheduler_iteration",
@@ -283,17 +292,13 @@ mod tests {
             .collect()
     }
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
     #[test]
     fn writes_otlp_json_with_hex_ids_and_string_nanos() {
         let stage = config("stage-0");
         let frame = Frame::child();
         let lines = written_lines(vec![
-            file_span(&stage, &record(&frame)),
-            file_span(&stage, &record(&Frame::child())),
+            file_span(&stage, &test_record(&frame)),
+            file_span(&stage, &test_record(&Frame::child())),
         ]);
 
         assert_eq!(lines.len(), 1);
@@ -301,8 +306,8 @@ mod tests {
         assert_eq!(spans.as_array().map(Vec::len), Some(2));
         let span = &spans[0];
         assert_eq!(span["name"], "stage.scheduler_iteration");
-        assert_eq!(span["spanId"], hex(&frame.context().span_id));
-        assert_eq!(span["traceId"], hex(&frame.context().trace_id));
+        assert_eq!(span["spanId"], hex(frame.context().span_id.as_bytes()));
+        assert_eq!(span["traceId"], hex(frame.context().trace_id.as_bytes()));
         assert_eq!(span["startTimeUnixNano"], "1000");
         assert_eq!(span["endTimeUnixNano"], "3500000");
         assert_eq!(
@@ -317,18 +322,28 @@ mod tests {
         let _entered = parent.enter();
         let child = Frame::child();
         let linked = Frame::child();
-        let mut traced = record(&child);
-        traced.links = vec![linked.context()];
+        let mut traced = test_record(&child);
+        traced.scope_name = "skippy-serving";
+        traced.links = vec![linked.context().clone()];
         traced.events = vec![SpanEvent {
             name: "stage.openai_kv_lookup_decision".to_string(),
             time_unix_nanos: 2_000,
-            attributes: BTreeMap::from([("skippy.kv.decision".to_string(), json!("hit"))]),
+            attributes: BTreeMap::from([(
+                "skippy.kv.decision".to_string(),
+                AttrValue::from_json(json!("hit")),
+            )]),
         }];
 
         let lines = written_lines(vec![file_span(&config("stage-0"), &traced)]);
         let span = &lines[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
-        assert_eq!(span["parentSpanId"], hex(&parent.context().span_id));
-        assert_eq!(span["links"][0]["spanId"], hex(&linked.context().span_id));
+        assert_eq!(
+            span["parentSpanId"],
+            hex(parent.context().span_id.as_bytes())
+        );
+        assert_eq!(
+            span["links"][0]["spanId"],
+            hex(linked.context().span_id.as_bytes())
+        );
         assert_eq!(span["events"][0]["name"], "stage.openai_kv_lookup_decision");
         assert_eq!(span["events"][0]["timeUnixNano"], "2000");
     }
@@ -337,9 +352,9 @@ mod tests {
     fn separate_stages_keep_separate_resources() {
         let (first, second) = (config("stage-0"), config("stage-1"));
         let lines = written_lines(vec![
-            file_span(&first, &record(&Frame::child())),
-            file_span(&second, &record(&Frame::child())),
-            file_span(&first, &record(&Frame::child())),
+            file_span(&first, &test_record(&Frame::child())),
+            file_span(&second, &test_record(&Frame::child())),
+            file_span(&first, &test_record(&Frame::child())),
         ]);
 
         assert_eq!(lines[0]["resourceSpans"].as_array().map(Vec::len), Some(3));
@@ -349,10 +364,10 @@ mod tests {
     fn each_component_gets_its_own_service() {
         let stage = config("stage-0");
         let call = Frame::child();
-        let mut native = record(&call);
+        let mut native = test_record(&call);
         native.name = "llama.graph_compute".to_string();
         let lines = written_lines(vec![
-            file_span(&stage, &record(&Frame::child())),
+            file_span(&stage, &test_record(&Frame::child())),
             file_span(&stage, &native),
         ]);
 
@@ -405,7 +420,7 @@ mod tests {
         std::fs::write(&path, "{\"resourceSpans\":[]}\n").expect("seed existing line");
         let sink = OtlpFileSink::open(&path).expect("open sink");
         let frame = Frame::child();
-        let FileSpan { config, span } = file_span(&config("stage-0"), &record(&frame));
+        let FileSpan { config, span } = file_span(&config("stage-0"), &test_record(&frame));
         assert!(sink.try_send(&config, span));
 
         sink.flush(Duration::from_secs(5));
@@ -416,7 +431,7 @@ mod tests {
         let request: Value = serde_json::from_str(lines[1]).expect("JSON request");
         assert_eq!(
             request["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["spanId"],
-            hex(&frame.context().span_id)
+            hex(frame.context().span_id.as_bytes())
         );
     }
 }

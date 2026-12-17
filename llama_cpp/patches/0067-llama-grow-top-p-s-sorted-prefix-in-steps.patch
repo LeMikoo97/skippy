@@ -1,0 +1,131 @@
+From 77c1e04fb95c30e12a9baa29d32ab5390e0b1f2b Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 2 Dec 2026 18:36:56 +1100
+Subject: [PATCH] llama: grow top_p's sorted prefix in steps
+
+top_p sorts the 256 most likely candidates first. When their cumulative
+probability falls short of p it sorted the whole vocabulary, so a request
+with top_p and no top_k paid a full sort of every candidate on each token
+that needed a few hundred entries.
+
+The prefix now grows four times a step (256, 1024, 4096, ...) while it
+stays within an eighth of the array, and only then sorts everything. The
+kept set is unchanged, because each step sorts a longer prefix of the same
+order. A token that needs most of the vocabulary pays for the shorter
+sorts on the way there.
+---
+ src/llama-sampler.cpp              |  8 ++--
+ tests/CMakeLists.txt               |  1 +
+ tests/test-skippy-top-p-growth.cpp | 72 ++++++++++++++++++++++++++++++
+ 3 files changed, 78 insertions(+), 3 deletions(-)
+ create mode 100644 tests/test-skippy-top-p-growth.cpp
+
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index e52a94cd385e78ece504140bed8ef07c4189146d..8dedb8c5c595a2e79daa09b0b73450165e5bf206 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -1596,9 +1596,11 @@ static void llama_sampler_top_p_apply(struct llama_sampler * smpl, llama_token_d
+             break;
+         }
+ 
+-        // we exceeded the current top-k heuristic -> increase k and continue
+-        if (!cur_p->sorted && i == k - 1) {
+-            k = cur_p->size;
++        // we exceeded the current top-k heuristic -> grow k and continue. A longer partial sort
++        // is cheap only while the prefix is a small part of the array, so past an eighth of it
++        // everything is sorted
++        if (!cur_p->sorted && i == k - 1 && k < cur_p->size) {
++            k = 4 * k <= cur_p->size / 8 ? 4 * k : cur_p->size;
+             llama_token_data_array_partial_sort(*cur_p, k, buf_sort);
+             pdata = buf_sort.data();
+         }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 64e6f1cca01e06c50eafdff2bea7fe950f123079..7750ff482ebbd69f093e967a9b64b051dcdc9726 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -183,6 +183,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
+ 
+ llama_build_and_test(test-skippy-rerank-template.cpp)
+ llama_build_and_test(test-skippy-activation-validation.cpp)
++llama_build_and_test(test-skippy-top-p-growth.cpp)
+ 
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # scopes are internal to libllama
+diff --git a/tests/test-skippy-top-p-growth.cpp b/tests/test-skippy-top-p-growth.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..97b7bc20e7bf2bb490f43da0bd3b582a75e30070
+--- /dev/null
++++ b/tests/test-skippy-top-p-growth.cpp
+@@ -0,0 +1,72 @@
++// top_p over an unsorted, vocabulary-sized array (llama_sampler_top_p_apply) sorts a prefix of
++// the candidates and grows it until the cumulative probability reaches p, sorting everything
++// once the prefix would pass an eighth of the array. However far it has to grow, it keeps
++// exactly the highest-logit tokens, in order, and no more of them than p needs.
++#include "llama.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <numeric>
++#include <random>
++#include <vector>
++
++static int failures = 0;
++#define CHECK(cond) do { if (!(cond)) { ++failures; std::printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
++
++static const size_t n_vocab = 262144;
++
++// Token i gets logit -slope*i: no two logits tie, token i is the i-th most likely, and the
++// probabilities fall geometrically, so slope sets how many tokens p needs.
++static std::vector<llama_token_data> shuffled_candidates(float slope) {
++    std::vector<llama_token> ids(n_vocab);
++    std::iota(ids.begin(), ids.end(), 0);
++    std::vector<llama_token_data> data(n_vocab);
++    std::transform(ids.begin(), ids.end(), data.begin(), [slope](llama_token id) {
++        return llama_token_data{id, -slope * (float) id, 0.0f};
++    });
++    std::mt19937 rng(7);
++    std::shuffle(data.begin(), data.end(), rng);
++    return data;
++}
++
++static void keeps_the_top_tokens(float slope, size_t kept_min, size_t kept_max) {
++    const float p = 0.95f;
++    std::vector<llama_token_data> data = shuffled_candidates(slope);
++    llama_token_data_array cur_p = {data.data(), data.size(), -1, false};
++
++    llama_sampler * top_p = llama_sampler_init_top_p(p, 1);
++    llama_sampler_apply(top_p, &cur_p);
++    llama_sampler_free(top_p);
++
++    const size_t kept = cur_p.size;
++    CHECK(cur_p.sorted);
++    CHECK(kept >= kept_min && kept <= kept_max);
++    if (kept == 0 || kept > n_vocab) {
++        return;
++    }
++    std::vector<llama_token> expected(kept);
++    std::iota(expected.begin(), expected.end(), 0);
++    CHECK(std::equal(expected.begin(), expected.end(), data.begin(), [](llama_token id, const llama_token_data & td) {
++        return td.id == id;
++    }));
++
++    // float sums over thousands of entries drift, so the mass is checked to 1e-3, not to the token
++    const double mass = std::accumulate(data.begin(), data.begin() + kept, 0.0, [](double sum, const llama_token_data & td) {
++        return sum + td.p;
++    });
++    CHECK(mass >= p - 1e-3);
++    CHECK(mass - data[kept - 1].p < p + 1e-3);
++}
++
++int main() {
++    // each case ends in a different sorted prefix: 256, 1024, 4096, 16384, then the whole array
++    keeps_the_top_tokens(0.03f,       64,   256);
++    keeps_the_top_tokens(0.005f,     257,  1024);
++    keeps_the_top_tokens(0.001f,    1025,  4096);
++    keeps_the_top_tokens(0.00025f,  4097, 16384);
++    keeps_the_top_tokens(0.00012f, 16385, n_vocab);
++    if (failures == 0) {
++        std::printf("ok\n");
++    }
++    return failures == 0 ? 0 : 1;
++}

@@ -155,7 +155,7 @@ impl StageSession {
                     &[0],
                     &[*selected],
                 )
-                .map_err(|error| anyhow::Error::new(PartialBatchExecution::new(index, error)))?;
+                .map_err(|error| PartialBatchExecution::after_prefix(index, error))?;
                 outputs.request_outputs.append(&mut result.request_outputs);
                 outputs
                     .samples
@@ -251,22 +251,16 @@ impl StageSession {
             return Self::iteration_batch_sampled_raw(requests, &output_bytes, selections);
         }
         ensure_ok(status, error)?;
-        let samples = collect_iteration_samples(
-            requests.len(),
+        RawIterationOutput {
+            output_descs,
+            output_payloads,
+            output_bytes,
             sampled_output_count,
-            &sampled_request_indexes,
-            &predicted_tokens,
-        )?;
-        advance_iteration_counts(requests)?;
-        validate_score_outputs(requests, &mut score_outputs)?;
-        let request_outputs = iteration_frames(output_payloads, output_descs, output_bytes)?;
-        Ok((
-            IterationBatchOutput {
-                request_outputs,
-                samples,
-            },
+            sampled_request_indexes,
+            predicted_tokens,
             score_outputs,
-        ))
+        }
+        .finish(requests)
     }
 
     /// Execute requests serially when the native stage cannot export a shared batch.
@@ -380,6 +374,53 @@ fn raw_iteration_requests(
             },
         )
         .collect()
+}
+
+/// Outputs from a successful native iteration, before Rust validation.
+struct RawIterationOutput {
+    output_descs: Vec<RawActivationDesc>,
+    output_payloads: Vec<Vec<u8>>,
+    output_bytes: Vec<usize>,
+    sampled_output_count: usize,
+    sampled_request_indexes: Vec<usize>,
+    predicted_tokens: Vec<i32>,
+    score_outputs: Vec<Vec<f32>>,
+}
+
+impl RawIterationOutput {
+    /// Native success advances every session, even if an output is unusable.
+    /// Record the whole batch before validating any individual result.
+    fn finish(
+        self,
+        requests: &mut [IterationBatchRequest<'_>],
+    ) -> Result<(IterationBatchOutput, Vec<Vec<f32>>)> {
+        let executed = requests.len();
+        advance_iteration_counts(requests)
+            .and_then(|()| self.validate(requests))
+            .map_err(|error| PartialBatchExecution::new(executed, error).into())
+    }
+
+    fn validate(
+        mut self,
+        requests: &[IterationBatchRequest<'_>],
+    ) -> Result<(IterationBatchOutput, Vec<Vec<f32>>)> {
+        let samples = collect_iteration_samples(
+            requests.len(),
+            self.sampled_output_count,
+            &self.sampled_request_indexes,
+            &self.predicted_tokens,
+        )?;
+        validate_score_outputs(requests, &mut self.score_outputs)?;
+        let request_outputs =
+            iteration_frames(self.output_payloads, self.output_descs, self.output_bytes)?;
+        Ok((
+            IterationBatchOutput {
+                request_outputs,
+                samples,
+            },
+            self.score_outputs,
+        ))
+    }
 }
 
 /// Advance session token counts only for requests that actually completed.

@@ -28,12 +28,38 @@ pub(crate) fn default_public_bind_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9337))
 }
 
-pub async fn run(mut args: ServeCommandArgs) -> Result<()> {
+pub async fn run(
+    mut args: ServeCommandArgs,
+    prepare_native: impl Future<Output = Result<()>>,
+) -> Result<()> {
     validate(&args)?;
     if !args.local_models.is_empty() {
+        let mut has_native = false;
+        let mut has_onnx = false;
+        for model in &mut args.local_models {
+            crate::model_source::resolve(model).await.with_context(|| {
+                format!("resolve {}", crate::multi_model::describe_model(model))
+            })?;
+            let onnx = crate::onnx::bundle(model)?.is_some();
+            has_onnx |= onnx;
+            has_native |= !onnx;
+        }
+        if has_native {
+            prepare_native.await?;
+        }
+        if has_onnx {
+            return crate::onnx::serve(args).await;
+        }
         return crate::multi_model::run(args).await;
     }
     crate::model_source::resolve(&mut args.public).await?;
+    if let Some(speech) = crate::speech::detect(&args)? {
+        return crate::speech::serve(args, speech).await;
+    }
+    if crate::onnx::bundle(&args.public)?.is_some() {
+        return crate::onnx::serve(args).await;
+    }
+    prepare_native.await?;
     match args.stage_transport {
         Some(StageTransport::Binary) => serve_binary_stage(args).await,
         None => serve_public(args).await,
@@ -129,12 +155,10 @@ async fn serve_public(args: ServeCommandArgs) -> Result<()> {
         tokio::select! { _ = shutdown => {}, _ = stopped => {} }
     });
     let server = async move {
-        skippy_api::serving::serve_local_openai_with_default_draft(
-            options,
-            draft.as_ref(),
-            shutdown,
-        )
-        .await
+        let (bind_addr, request) = options.into_request()?;
+        let _admin = crate::kv_cache::start_admin(request.l3_manager.as_ref()).await?;
+        let served = request.load_served(draft.as_ref())?;
+        served.serve_http_with_shutdown(bind_addr, shutdown).await
     };
     serve_with_readiness(
         ReadinessServer {
@@ -162,6 +186,7 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
     args.stage.config = args.public.config.clone().context("--config is required")?;
     args.stage.topology = args.public.topology.clone();
     args.stage.metrics_otlp_grpc = args.public.metrics_otlp_grpc.clone();
+    args.stage.metrics_otlp_http = args.public.metrics_otlp_http.clone();
     args.stage.telemetry_queue_capacity = args.public.telemetry_queue_capacity;
     args.stage.telemetry_level = args.public.telemetry_level;
     args.stage.worker_only = args.worker_only;
@@ -177,6 +202,9 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
     args.public
         .settings
         .validate_cache_dependencies(&options.config)?;
+    args.public
+        .settings
+        .validate_prefill_chunking(&options.config)?;
     if args.print_effective_config {
         let frontend = options.openai.as_ref().map(|stage| {
             let mut frontend = skippy_api::serving::InferenceOptions::embedded_stage_defaults(
@@ -219,6 +247,7 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
         ));
     }
     options.l3_manager = disk_cache.and_then(skippy_api::serving::LocalDiskCacheOptions::acquire);
+    let _admin = crate::kv_cache::start_admin(options.l3_manager.as_ref()).await?;
     let Some(openai) = options.openai.as_ref() else {
         if args.prompt {
             bail!("--prompt requires stage 0 to expose the public inference API");
@@ -289,9 +318,9 @@ pub(crate) fn apply_public_frontend_tuning(public: &ServeOpenAiArgs, stage: &mut
 
 // Keep the observation with the server future instead of adding unrelated
 // shutdown arguments to every readiness call.
-struct ReadinessServer<F> {
-    future: F,
-    shutdown_requested: Arc<AtomicBool>,
+pub(crate) struct ReadinessServer<F> {
+    pub(crate) future: F,
+    pub(crate) shutdown_requested: Arc<AtomicBool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -300,7 +329,7 @@ enum ReadinessOutcome {
     ShutdownRequested,
 }
 
-fn track_shutdown_request(
+pub(crate) fn track_shutdown_request(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> (impl Future<Output = ()> + Send + 'static, Arc<AtomicBool>) {
     let requested = Arc::new(AtomicBool::new(false));
@@ -360,7 +389,7 @@ async fn serve_worker_with_readiness(
     server.await.context("join serving task")?
 }
 
-async fn serve_with_readiness(
+pub(crate) async fn serve_with_readiness(
     server: ReadinessServer<impl Future<Output = Result<()>> + Send + 'static>,
     bind_addr: SocketAddr,
     model_id: String,

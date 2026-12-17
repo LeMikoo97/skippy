@@ -18,12 +18,14 @@ from lib.ci_artifacts import read_json, write_json
 from lib.ci_process import cancel_on_signal, capture, command, start, stop
 from lib.ci_smoke import curl
 from lib import inference_metal
-from lib.inference_checks import ENDPOINT, numerical, offload, performance, score, streaming
+from lib.inference_checks import ENDPOINT, numerical, offload, performance, responses, score, streaming
 from lib.inference_inputs import admit, fixture, input_hashes, record
 from lib.inference_ladder import plan
 from lib.inference_admission import split_admissions_digest
 from lib.inference_probe import measure
 from lib.inference_failure import failure_diagnostics, record_failure
+from lib.inference_host import (HOST_UNAVAILABLE_EXIT, HostUnavailable, cuda_init_failed, reset_memory,
+                                wait_until_ready)
 from lib.inference_peer import PeerControl, port_available
 
 
@@ -40,17 +42,6 @@ def authority(backend):
     if "GB10" not in gpu:
         raise ValueError("NVIDIA GB10 required")
     return sha, gpu, None
-
-
-def available_memory(metal_budget):
-    if os.geteuid() == 0:
-        raise ValueError("native inference must not execute as root")
-    if metal_budget is not None:
-        return inference_metal.available_memory(capture(["vm_stat"]), metal_budget)
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) * 1024
-    raise ValueError("MemAvailable missing")
 
 
 def prepare_split(model, coordinate, profile, context, output, worker):
@@ -110,16 +101,30 @@ def execute(profile, key, mode, backend="cuda"):
     output.mkdir(parents=True, exist_ok=True)
     record(output, sha, backend=backend)
     inputs = fixture(key)
-    if available_memory(metal_budget) < sum(file["size"] for file in inputs["files"]) + 16 * 1024**3:
-        raise ValueError("insufficient free unified memory for weights and runtime reserve")
+    if os.geteuid() == 0:
+        raise ValueError("native inference must not execute as root")
+    required_memory = sum(file["size"] for file in inputs["files"]) + 16 * 1024**3
+    if backend == "metal":
+        if inference_metal.available_memory(capture(["vm_stat"]), metal_budget) < required_memory:
+            raise HostUnavailable("insufficient Metal unified memory for weights and runtime reserve")
+    else:
+        reset_memory()
+        wait_until_ready(required_memory)
     peer_context = PeerControl.from_environment(sha, key, profile) if mode == "split" else nullcontext()
-    with peer_context as peer:
+    with (
+        peer_context as peer,
+        tempfile.TemporaryDirectory(prefix="skippy-inference-kv-", dir=Path.cwd()) as cache_dir,
+    ):
         if peer is not None:
             peer.phase = "preparing"
         model = admit(key, inputs)
         coordinate = f'{inputs["repo"]}@{inputs["revision"]}'
         context = 4096 if profile == "pr" else 65536
-        args = ["target/debug/skippy", "--debug", "serve", "--startup-timeout-secs", "300"]
+        # A persistent runner's default L3 can warm the next job's uncached probe.
+        args = [
+            "target/debug/skippy", "--debug", "serve", "--startup-timeout-secs", "300",
+            "--kv-cache-disk-dir", cache_dir,
+        ]
         if backend == "metal":
             args[1:1] = ["--output", "jsonl"]
         if not worker:
@@ -159,13 +164,16 @@ def execute(profile, key, mode, backend="cuda"):
                 else:
                     offload(log)
                 score(coordinate, output, profile)
+                responses(coordinate, output)
                 if profile == "pr":
                     streaming(coordinate, output)
                     measure(coordinate, output)
-                    scope = "GPU startup, deterministic endpoint repeats and bounded streaming smoke"
+                    scope = ("GPU startup, deterministic endpoint repeats, bounded streaming smoke, "
+                             "strict-schema Responses and continuation")
                 else:
                     performance(profile, coordinate, context, output, inputs)
-                    scope = ("native chain parity, state handoff, deterministic endpoint repeat; "
+                    scope = ("native chain parity, state handoff, deterministic endpoint repeat, "
+                             "strict-schema Responses and continuation; "
                              "not an independent implementation reference")
                 if peer is not None:
                     peer.complete(server)
@@ -182,6 +190,9 @@ def execute(profile, key, mode, backend="cuda"):
                 })
             except (Exception, KeyboardInterrupt) as error:
                 record_failure(output, sha, f"{key}-{mode}", profile, error, server.pid)
+                if server.poll() is not None and cuda_init_failed(log):
+                    raise HostUnavailable("CUDA could not initialise: the Spark's memory was "
+                                          "already in use") from error
                 raise
             finally:
                 stop(server)
@@ -197,5 +208,8 @@ if __name__ == "__main__":
     try:
         with cancel_on_signal():
             execute(args.profile, args.model, args.mode, args.backend)
+    except HostUnavailable as error:
+        print(f"Lab host unavailable: {error}", file=sys.stderr, flush=True)
+        sys.exit(HOST_UNAVAILABLE_EXIT)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         sys.exit(str(error))

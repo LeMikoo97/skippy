@@ -29,6 +29,7 @@ add_library(SkippyTidyChecks MODULE
     checks/RustStringLossyCheck.cpp
     checks/ExplicitNarrowingCheck.cpp
     checks/ConstNativeMutationCheck.cpp
+    checks/SpanBufferExtentCheck.cpp
 )
 
 target_include_directories(SkippyTidyChecks SYSTEM PRIVATE ${CLANG_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
@@ -48,17 +49,15 @@ if(APPLE)
 endif()
 
 # Lit-free regression tests: each fixture carries its own FileCheck lines.
-find_program(SKIPPY_CLANG_TIDY_EXE NAMES clang-tidy HINTS "${LLVM_TOOLS_BINARY_DIR}")
-find_program(SKIPPY_FILECHECK_EXE NAMES FileCheck HINTS "${LLVM_TOOLS_BINARY_DIR}")
-if(SKIPPY_CLANG_TIDY_EXE AND SKIPPY_FILECHECK_EXE)
-    enable_testing()
-    file(GLOB SKIPPY_TIDY_FIXTURES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test/*.cpp")
-    foreach(fixture IN LISTS SKIPPY_TIDY_FIXTURES)
-        get_filename_component(name "${fixture}" NAME_WE)
-        add_test(NAME tidy.${name}
-            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/run.sh"
-                    "${SKIPPY_CLANG_TIDY_EXE}" "${SKIPPY_FILECHECK_EXE}"
-                    "$<TARGET_FILE:SkippyTidyChecks>" "${fixture}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/test/stubs")
-    endforeach()
-endif()
+find_program(SKIPPY_CLANG_TIDY_EXE NAMES clang-tidy HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+find_program(SKIPPY_FILECHECK_EXE NAMES FileCheck HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+enable_testing()
+file(GLOB SKIPPY_TIDY_FIXTURES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test/*.cpp")
+foreach(fixture IN LISTS SKIPPY_TIDY_FIXTURES)
+    get_filename_component(name "${fixture}" NAME_WE)
+    add_test(NAME tidy.${name}
+        COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/run.sh"
+                "${SKIPPY_CLANG_TIDY_EXE}" "${SKIPPY_FILECHECK_EXE}"
+                "$<TARGET_FILE:SkippyTidyChecks>" "${fixture}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/test/stubs")
+endforeach()

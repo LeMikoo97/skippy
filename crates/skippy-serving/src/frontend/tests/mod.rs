@@ -51,8 +51,9 @@ pub(super) use std::{
 pub(super) use tokio::sync::Semaphore;
 
 mod cache_publication;
-mod causal_decisions;
+pub(in crate::frontend) mod causal_decisions;
 mod chat_stream_deltas;
+mod deferred_tools;
 mod draft_runtime;
 pub(in crate::frontend) mod enc_dec_lane_admission;
 mod generation;
@@ -64,6 +65,7 @@ mod prefix_cache;
 mod prefix_cache_lifecycle;
 mod prompting;
 mod request;
+mod stage_sessions;
 mod support;
 mod tts_oracle;
 mod wire_messages;

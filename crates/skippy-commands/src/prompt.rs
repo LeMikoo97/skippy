@@ -17,6 +17,8 @@ use crate::console;
 mod decision;
 mod metrics;
 mod models;
+#[cfg(test)]
+mod session_tests;
 
 use decision::{DecisionQuestion, DecisionSetup};
 use metrics::PromptMetrics;
@@ -76,7 +78,8 @@ fn run_session(
         };
         let text = line.trim();
         if let Some(target) = models::selection(text) {
-            models::select(client, endpoint, &mut model, target)?;
+            let selected = models::select(client, endpoint, &mut model, target);
+            report_request(input, ":model", selected)?;
             continue;
         }
         match text {
@@ -182,13 +185,15 @@ enum PromptLine {
 
 enum PromptInput<'a> {
     Terminal(Box<DefaultEditor>),
-    Pipe(io::StdinLock<'a>),
+    /// Lines from anything that is not a terminal: piped standard input, or a
+    /// script in a test.
+    Pipe(Box<dyn BufRead + 'a>),
 }
 
 impl<'a> PromptInput<'a> {
     fn open(stdin: &'a io::Stdin, history_path: Option<&Path>) -> Result<Self> {
         if !stdin.is_terminal() {
-            return Ok(Self::Pipe(stdin.lock()));
+            return Ok(Self::Pipe(Box::new(stdin.lock())));
         }
         let mut editor = DefaultEditor::new().context("initialize prompt history")?;
         if let Some(path) = history_path.filter(|path| path.exists()) {
@@ -208,9 +213,9 @@ impl<'a> PromptInput<'a> {
                 }
                 Err(error) => Err(error).context("read prompt"),
             },
-            Self::Pipe(stdin) => {
+            Self::Pipe(reader) => {
                 let mut line = String::new();
-                if stdin.read_line(&mut line).context("read prompt")? == 0 {
+                if reader.read_line(&mut line).context("read prompt")? == 0 {
                     Ok(PromptLine::Eof)
                 } else {
                     Ok(PromptLine::Text(line))

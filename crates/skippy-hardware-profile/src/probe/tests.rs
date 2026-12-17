@@ -22,7 +22,7 @@ fn first_line_keeps_only_the_first_record() {
     assert_eq!(super::first_record(b"no newline".to_vec()), b"no newline");
 }
 
-/// #3067: a probe tool that exits by itself must be reaped and return its
+/// A probe tool that exits by itself must be reaped and return its
 /// output. On Windows the job-object wait must not block forever here, or
 /// every hardware survey hangs.
 #[test]

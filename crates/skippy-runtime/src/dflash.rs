@@ -1535,6 +1535,7 @@ impl StageSession {
             batched_activation_exports: true,
             dflash: Some(DFlashSessionLink::detached(0)),
             dflash_split: None,
+            _model_owner: None,
         }
     }
 
@@ -1664,6 +1665,7 @@ mod tests {
             batched_activation_exports: true,
             dflash: Some(DFlashSessionLink::detached(0)),
             dflash_split: None,
+            _model_owner: None,
         }
     }
 

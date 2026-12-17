@@ -66,6 +66,10 @@ fn layer_package_progress_label(repo: &str, revision: &str) -> String {
     }
 }
 
+/// Fetch one package file through the HF cache. `force_download` fetches it
+/// again even when the cache already holds it, which replaces a cached copy
+/// that failed its digest instead of handing the same bytes back.
+#[allow(clippy::too_many_arguments)]
 fn download_layer_package_file(
     model_api: &hf_hub::HFRepositorySync<hf_hub::RepoTypeModel>,
     revision: &str,
@@ -74,6 +78,7 @@ fn download_layer_package_file(
     total_bytes: Option<u64>,
     observer: &dyn PackageProgress,
     completed_before: usize,
+    force_download: bool,
 ) -> Result<PathBuf> {
     let progress = observer.file(label, file_name, total_bytes, completed_before);
     progress.ensuring();
@@ -83,6 +88,7 @@ fn download_layer_package_file(
         .download_file()
         .filename(file_name.to_string())
         .revision(revision.to_string())
+        .force_download(force_download)
         .maybe_progress(progress_handler)
         .send()
         .with_context(|| format!("download layer package file: {file_name}"))?;
@@ -275,6 +281,7 @@ impl PackageAcquisition {
             None,
             self.progress.as_ref(),
             0,
+            false,
         )
         .context("download layer package manifest")?;
 
@@ -310,6 +317,7 @@ impl PackageAcquisition {
                 *total_bytes,
                 package_scope.as_ref(),
                 index + 1,
+                false,
             )?;
         }
 
@@ -330,14 +338,19 @@ impl PackageAcquisition {
     ) -> Result<(String, Vec<PathBuf>, Option<PathBuf>)> {
         let local_ref = self.resolve_hf_package_to_local(package_ref, 0, 0, false, false)?;
         let package_dir = PathBuf::from(&local_ref);
-        let manifest_path = package_dir.join("model-package.json");
-        let manifest_bytes = fs::read(&manifest_path)
-            .with_context(|| format!("read package-v2 manifest {}", manifest_path.display()))?;
-        let manifest: PackageManifestV2 =
-            serde_json::from_slice(&manifest_bytes).context("parse package-v2 manifest")?;
-        let manifest =
-            skippy_model::package_carrier::resolve_package_carrier_from_dir(manifest, &package_dir)
-                .context("resolve package-v2 metadata carrier")?;
+        let manifest = crate::materialization::read_local_package_manifest(&package_dir)?;
+        self.resolve_package_v2_stage_in_dir(package_ref, package_dir, &manifest, admission)
+    }
+
+    /// Resolve a stage admission against a package already resolved to
+    /// `package_dir`, downloading and verifying what it needs.
+    fn resolve_package_v2_stage_in_dir(
+        &self,
+        package_ref: &str,
+        package_dir: PathBuf,
+        manifest: &PackageManifestV2,
+        admission: &PackageV2StageAdmissionDescriptor,
+    ) -> Result<(String, Vec<PathBuf>, Option<PathBuf>)> {
         let resolved = manifest
             .resolve_stage_admission(admission)
             .context("resolve exact package-v2 stage admission")?;
@@ -352,10 +365,15 @@ impl PackageAcquisition {
         {
             let _download_guard = lock_layer_package_downloads();
             let revision = revision.unwrap_or_else(|| "main".to_string());
+            // An artifact that is on disk but fails its digest is corrupt or
+            // truncated. The HF cache would return it as is, so fetch it again.
             let missing = required
                 .iter()
                 .filter(|artifact| verify_package_v2_artifact(&package_dir, artifact).is_err())
-                .cloned()
+                .map(|artifact| {
+                    let cached = package_dir.join(&artifact.path).exists();
+                    (artifact.clone(), cached)
+                })
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
                 let package_dir_for_download = package_dir.clone();
@@ -367,7 +385,7 @@ impl PackageAcquisition {
                     let model_api = api.model(owner, name);
                     let label = layer_package_progress_label(&repo, &revision);
                     let scope = acquisition.progress.batch(&label, missing.len());
-                    for (index, artifact) in missing.iter().enumerate() {
+                    for (index, (artifact, cached)) in missing.iter().enumerate() {
                         download_layer_package_file(
                             &model_api,
                             &revision,
@@ -376,14 +394,29 @@ impl PackageAcquisition {
                             Some(artifact.byte_size),
                             scope.as_ref(),
                             index,
+                            *cached,
                         )?;
                     }
                     for artifact in &required_for_download {
-                        verify_package_v2_artifact(&package_dir_for_download, artifact)?;
+                        verify_package_v2_artifact(&package_dir_for_download, artifact)
+                            .with_context(|| {
+                                format!(
+                                    "package-v2 artifact at {}",
+                                    package_dir_for_download.join(&artifact.path).display()
+                                )
+                            })?;
                     }
                     Ok(())
                 })?;
             }
+            // Every required artifact has now passed verification: either the
+            // check above found none missing, or they were downloaded and all
+            // verified again. Hashing them a second time would only re-read them.
+            return Ok(crate::materialization::verified_stage_parts(
+                &package_dir,
+                manifest,
+                &resolved,
+            ));
         }
         crate::materialization::resolve_local_package_stage(&package_dir, admission)
     }
@@ -414,17 +447,8 @@ impl PackageAcquisition {
         package_ref: &str,
     ) -> Result<(PathBuf, Vec<PathBuf>, Option<PathBuf>)> {
         let local_ref = self.resolve_hf_package_to_local(package_ref, 0, 0, false, false)?;
-        let manifest_path = Path::new(&local_ref).join("model-package.json");
-        let manifest: PackageManifestV2 =
-            serde_json::from_slice(&fs::read(&manifest_path).with_context(|| {
-                format!("read package-v2 manifest {}", manifest_path.display())
-            })?)
-            .context("parse package-v2 manifest")?;
-        let manifest = skippy_model::package_carrier::resolve_package_carrier_from_dir(
-            manifest,
-            Path::new(&local_ref),
-        )
-        .context("resolve package-v2 metadata carrier")?;
+        let package_dir = PathBuf::from(&local_ref);
+        let manifest = crate::materialization::read_local_package_manifest(&package_dir)?;
         let mut sidecars = manifest.sidecars.clone();
         sidecars.sort();
         let admission = PackageV2StageAdmissionDescriptor {
@@ -443,9 +467,13 @@ impl PackageAcquisition {
                 .collect(),
             sidecars,
         };
-        let (_, model_parts, projector) =
-            self.resolve_package_v2_stage_to_local(package_ref, &admission)?;
-        Ok((PathBuf::from(local_ref), model_parts, projector))
+        let (_, model_parts, projector) = self.resolve_package_v2_stage_in_dir(
+            package_ref,
+            package_dir.clone(),
+            &manifest,
+            &admission,
+        )?;
+        Ok((package_dir, model_parts, projector))
     }
 }
 

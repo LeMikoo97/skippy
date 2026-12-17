@@ -55,7 +55,7 @@ fn model_config() -> Result<StageConfig> {
 }
 
 /// Open the real-model decision backend used by HTTP and scheduling tests.
-fn backend() -> Result<Arc<StageOpenAiBackend>> {
+pub(in crate::frontend) fn backend() -> Result<Arc<StageOpenAiBackend>> {
     Ok(Arc::new(backend_with_config(model_config()?)?))
 }
 

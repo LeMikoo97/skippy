@@ -11,12 +11,12 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 
-use crate::activation_rounding::Profile;
+use crate::activation_rounding::{Profile, WeightRounding};
 use crate::draw::DrawStream;
 use crate::error_bound::{all_finite, exceeds, worst_of};
 use crate::glue::PlannedMatmul;
 use crate::node_fault::{BlameNode, NodeFault, ensure_node, node_fault};
-use crate::rounding_profiles::{BackendFamily, profiles_for};
+use crate::rounding_profiles::{BackendFamily, head_profiles_for, profiles_for};
 use crate::weights::{TensorInfo, WeightFile};
 use crate::wire::{LayerOpening, MatrixOpening};
 use column_check::{CheckedRows, ColumnCheck};
@@ -57,6 +57,20 @@ pub(crate) fn checked_profiles(
     profiles_for(family, weight_type).with_context(|| {
         format!(
             "no rounding profile for {} weights on {family:?}",
+            crate::ggml_types::type_name(weight_type)
+        )
+    })
+}
+
+/// [`head_profiles_for`] (`crate::rounding_profiles`), failing for a pair
+/// without output-head profiles.
+pub(crate) fn checked_head_profiles(
+    family: BackendFamily,
+    weight_type: u32,
+) -> Result<&'static [Profile]> {
+    head_profiles_for(family, weight_type).with_context(|| {
+        format!(
+            "no head rounding profile for {} output weights on {family:?}",
             crate::ggml_types::type_name(weight_type)
         )
     })
@@ -314,6 +328,10 @@ struct RowCache {
     rows: BTreeMap<(String, u64), Vec<f64>>,
     /// The same rows as sub-blocks, for the profiles with block sums.
     blocks: BTreeMap<(String, u64), Vec<crate::dequant::MinBlock>>,
+    /// The same rows decoded with [`WeightRounding::MetalF32`].
+    metal_f32: BTreeMap<(String, u64), Vec<f64>>,
+    /// The same rows decoded with [`WeightRounding::MetalF16`].
+    metal_f16: BTreeMap<(String, u64), Vec<f64>>,
     /// Row indices checked per weight; every row for a router.
     picked: BTreeMap<String, Vec<usize>>,
     /// The (position, expert) pairs whose expert matmuls are checked, for
@@ -371,6 +389,26 @@ impl RowCache {
         }
         Ok(())
     }
+
+    fn load_rounded(
+        &mut self,
+        weights: &WeightFile,
+        weight: &str,
+        row: u64,
+        rounding: WeightRounding,
+    ) -> Result<()> {
+        let map = match rounding {
+            WeightRounding::Exact => return self.load(weights, weight, row),
+            WeightRounding::MetalF32 => &mut self.metal_f32,
+            WeightRounding::MetalF16 => &mut self.metal_f16,
+        };
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            map.entry((weight.to_owned(), row))
+        {
+            entry.insert(weights.row_with(weight, row, rounding)?);
+        }
+        Ok(())
+    }
 }
 
 /// Column checks of every slice of one opened matmul column, each with
@@ -394,6 +432,12 @@ fn matmul_errors(
     let shape = matmul_slices(tensor, m, x.len(), y.len())?;
     let picked = cache.picked(&m.weight, shape.m, router, seed);
     let sums = profiles.iter().any(|p| p.block_sums().is_some());
+    let need_metal_f32 = profiles
+        .iter()
+        .any(|p| p.weight_rounding() == WeightRounding::MetalF32);
+    let need_metal_f16 = profiles
+        .iter()
+        .any(|p| p.weight_rounding() == WeightRounding::MetalF16);
     let mut checks = Vec::with_capacity(shape.slices.len());
     for g in cache.checked_slices(m, position, shape.slices.len()) {
         let (base, input) = shape.slices[g];
@@ -401,6 +445,22 @@ fn matmul_errors(
             cache.load(weights, &m.weight, base + r as u64)?;
             if sums {
                 cache.load_blocks(weights, &m.weight, base + r as u64)?;
+            }
+            if need_metal_f32 {
+                cache.load_rounded(
+                    weights,
+                    &m.weight,
+                    base + r as u64,
+                    WeightRounding::MetalF32,
+                )?;
+            }
+            if need_metal_f16 {
+                cache.load_rounded(
+                    weights,
+                    &m.weight,
+                    base + r as u64,
+                    WeightRounding::MetalF16,
+                )?;
             }
         }
         let key = |r: usize| (m.weight.clone(), base + r as u64);
@@ -413,6 +473,20 @@ fn matmul_errors(
                 true => picked
                     .iter()
                     .map(|&r| cache.blocks[&key(r)].as_slice())
+                    .collect(),
+                false => Vec::new(),
+            },
+            metal_f32: match need_metal_f32 {
+                true => picked
+                    .iter()
+                    .map(|&r| (r, cache.metal_f32[&key(r)].as_slice()))
+                    .collect(),
+                false => Vec::new(),
+            },
+            metal_f16: match need_metal_f16 {
+                true => picked
+                    .iter()
+                    .map(|&r| (r, cache.metal_f16[&key(r)].as_slice()))
                     .collect(),
                 false => Vec::new(),
             },

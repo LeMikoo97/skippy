@@ -283,11 +283,8 @@ impl Write for ModelDiagnosticWriter {
 }
 
 /// Page a long model table on interactive terminals; return false for direct output.
-pub(crate) fn page_model_table(output: &str) -> anyhow::Result<bool> {
-    use std::{
-        ffi::OsStr,
-        process::{Command, Stdio},
-    };
+pub fn page_model_table(output: &str) -> anyhow::Result<bool> {
+    use std::{ffi::OsStr, process::Command};
     if !io::stdin().is_terminal()
         || !io::stdout().is_terminal()
         || std::env::var_os("TERM")
@@ -296,11 +293,13 @@ pub(crate) fn page_model_table(output: &str) -> anyhow::Result<bool> {
     {
         return Ok(false);
     }
-    let mut child = match Command::new("less")
-        .args(["-F", "-R", "-X"])
-        .stdin(Stdio::piped())
-        .spawn()
-    {
+    page_through(Command::new("less").args(["-F", "-R", "-X"]), output)
+}
+
+/// Feed `output` to `pager` and wait for it to exit; return false when the
+/// program is not installed.
+fn page_through(pager: &mut std::process::Command, output: &str) -> anyhow::Result<bool> {
+    let mut child = match pager.stdin(std::process::Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
@@ -354,5 +353,25 @@ mod tests {
             String::from_utf8(output).unwrap(),
             "warning: cache disabled (stage=one)\nlistening\n"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pager_is_fed_the_whole_table() {
+        let directory = tempfile::tempdir().unwrap();
+        let shown = directory.path().join("shown");
+        let mut pager = std::process::Command::new("cat");
+        pager.stdout(std::fs::File::create(&shown).unwrap());
+        assert!(page_through(&mut pager, "NAME  SIZE\ndemo  4.0GB\n").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(shown).unwrap(),
+            "NAME  SIZE\ndemo  4.0GB\n"
+        );
+    }
+
+    #[test]
+    fn a_pager_that_is_not_installed_shows_nothing() {
+        let mut pager = std::process::Command::new("skippy-pager-that-is-not-installed");
+        assert!(!page_through(&mut pager, "NAME  SIZE\n").unwrap());
     }
 }

@@ -1,0 +1,473 @@
+From 4e1d856fe6ce9292faaa03db580cef09a591d4f9 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Sat, 28 Nov 2026 12:48:37 +1100
+Subject: [PATCH] ggml: gated delta net snapshots at chosen tokens
+
+ggml_gated_delta_net keeps the state after the last K tokens of a batch,
+for rolling back draft tokens. A recurrent prompt checkpoint sits at a
+chosen token inside the batch instead, so today the batch has to end
+there for the state to be read, which costs a forward pass per
+checkpoint.
+
+ggml_gated_delta_net_at takes an I32 tensor of token indices per
+sequence: slot 0 stays the final state and slot s + 1 is the state after
+token at[s]. A token outside the batch leaves its slot unwritten. It is
+its own op, so a backend that has not implemented it reports it
+unsupported instead of ignoring the indices. Only the CPU implements it
+so far; the op count change bumps the RPC patch version.
+
+On main's pin the op count is 102 and the RPC patch version goes from 2
+to 3. ggml_gated_delta_net is deprecated there and its replay inputs
+(ggml_gated_delta_net_ext) sit in sources 6 to 9, so the new op builds
+through the shared impl without replay and keeps its token indices in
+source 6: the CPU and the split backend read sources 6 to 9 as replay
+only for GGML_OP_GATED_DELTA_NET, and the split backend requires the
+indices mirrored. Without the new op every path is unchanged.
+---
+ ggml/include/ggml-rpc.h             |   4 +-
+ ggml/include/ggml.h                 |  15 ++++
+ ggml/src/ggml-backend-meta.cpp      |   7 +-
+ ggml/src/ggml-cpu/ggml-cpu.c        |   5 +-
+ ggml/src/ggml-cpu/ops.cpp           |  24 +++++-
+ ggml/src/ggml.c                     |  29 ++++++-
+ tests/CMakeLists.txt                |   1 +
+ tests/test-backend-ops.cpp          |  60 +++++++++++++++
+ tests/test-skippy-gdn-snapshots.cpp | 112 ++++++++++++++++++++++++++++
+ 9 files changed, 248 insertions(+), 9 deletions(-)
+ create mode 100644 tests/test-skippy-gdn-snapshots.cpp
+
+diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
+index 062d5004e8d478f2e7487fa4c98c0a2a966533f1..5f1444563fc478f32c9112353409aa2cd94cd3fe 100644
+--- a/ggml/include/ggml-rpc.h
++++ b/ggml/include/ggml-rpc.h
+@@ -8,10 +8,10 @@ extern "C" {
+ 
+ #define RPC_PROTO_MAJOR_VERSION    10
+ #define RPC_PROTO_MINOR_VERSION    0
+-#define RPC_PROTO_PATCH_VERSION    2
++#define RPC_PROTO_PATCH_VERSION    3
+ 
+ #ifdef  __cplusplus
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+ #endif
+ 
+ #define GGML_RPC_MAX_SERVERS       16
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 4666b82d9b3ee98583b87181546a94a97a9d3593..b2f97c885a9f9c003ead05a673de160cff77b9c3 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -410,6 +410,7 @@ extern "C" {
+         GGML_OP_RWKV_WKV7,
+         GGML_OP_SOLVE_TRI,
+         GGML_OP_GATED_DELTA_NET,
++        GGML_OP_GATED_DELTA_NET_AT,
+         GGML_OP_LIGHTNING_INDEXER,
+         GGML_OP_DSV4_HC_COMB,
+         GGML_OP_DSV4_HC_PRE,
+@@ -2494,6 +2495,20 @@ extern "C" {
+             int64_t               K),
+         "use ggml_gated_delta_net_ext instead");
+ 
++    // ggml_gated_delta_net with snapshots at chosen tokens instead of the last K: slot 0 is the
++    // final state and slot s (1 <= s <= at->ne[0]) the state after token at[s - 1, seq] of each
++    // sequence. a token outside [0, n_tokens) leaves its slot unwritten.
++    //   at : [n_at, n_seqs] I32
++    GGML_API struct ggml_tensor * ggml_gated_delta_net_at(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * v,
++            struct ggml_tensor  * g,
++            struct ggml_tensor  * beta,
++            struct ggml_tensor  * state,
++            struct ggml_tensor  * at);
++
+     // DSA lightning indexer
+     //
+     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index a41682c5e3566460c9cc0ad701d34066b557d54e..1218e44c4e8ca542a32fe6f465ceca5e6f6da582 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -887,7 +887,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+ 
+     auto handle_gated_delta_net = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+         // replay (src 6..9): the pending k, v and gates/betas are split by heads like k, v and g, n_rep is per seq
+-        const bool replay = tensor->src[6] != nullptr;
++        const bool replay = tensor->op == GGML_OP_GATED_DELTA_NET && tensor->src[6] != nullptr;
++        // GGML_OP_GATED_DELTA_NET_AT: src 6 holds per-sequence token indices
++        GGML_ASSERT(tensor->op != GGML_OP_GATED_DELTA_NET_AT || src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                 src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                 src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+@@ -1182,7 +1184,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_SOLVE_TRI: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+-            case GGML_OP_GATED_DELTA_NET: {
++            case GGML_OP_GATED_DELTA_NET:
++            case GGML_OP_GATED_DELTA_NET_AT: {
+                 split_state = handle_gated_delta_net(src_ss);
+             } break;
+             case GGML_OP_LIGHTNING_INDEXER: {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 39920c77bb8d70ae673fc758ee8731a4650a617b..957aacbb2b6f9d5826f77ccf84f53f459a5faba4 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2240,6 +2240,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+                 ggml_compute_forward_solve_tri(params, tensor);
+             } break;
+         case GGML_OP_GATED_DELTA_NET:
++        case GGML_OP_GATED_DELTA_NET_AT:
+             {
+                 ggml_compute_forward_gated_delta_net(params, tensor);
+             } break;
+@@ -2442,6 +2443,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_COUNT_EQUAL:
+         case GGML_OP_SOLVE_TRI:
+         case GGML_OP_GATED_DELTA_NET:
++        case GGML_OP_GATED_DELTA_NET_AT:
+         case GGML_OP_DSV4_HC_COMB:
+         case GGML_OP_DSV4_HC_PRE:
+         case GGML_OP_DSV4_HC_POST:
+@@ -3179,10 +3181,11 @@ struct ggml_cplan ggml_graph_plan(
+                         cur = ggml_type_size(node->type)*(n_tasks + node->src[0]->ne[0]*n_tasks);
+                     } break;
+                 case GGML_OP_GATED_DELTA_NET:
++                case GGML_OP_GATED_DELTA_NET_AT:
+                     {
+                         const int64_t S_v  = node->src[2]->ne[0];
+                         const int64_t K    = ggml_get_op_params_i32(node, 0);
+-                        const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
++                        const bool    keep = node->op == GGML_OP_GATED_DELTA_NET && node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
+                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+                         cur = per_thread * sizeof(float) * n_tasks;
+                     } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d01b6c11a905e38f1f298847a61278ab7eaeff82..d2a256843a63c86d066e01f0e3fead59c2a9100f 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11268,6 +11268,17 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
+ }
+ 
+ // ggml_compute_forward_gated_delta_net
++
++// copy `state` into slot s + 1 for every s whose token is t
++static void gated_delta_net_store_at(
++        const int32_t * at, int64_t n_at, int64_t t, const float * state, float * slot1, int64_t slot_floats, size_t bytes) {
++    std::for_each(at, at + n_at, [&](const int32_t & token) {
++        if (token == t) {
++            memcpy(slot1 + (&token - at) * slot_floats, state, bytes);
++        }
++    });
++}
++
+ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const ggml_compute_params * params,
+     ggml_tensor * dst,
+@@ -11313,9 +11324,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     GGML_ASSERT(K >= 1);
+     // per-seq stride in floats (seq s starts at state + s * seq_stride)
+     const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
++    // GGML_OP_GATED_DELTA_NET_AT: slot 0 stays the final state, slots 1..K-1 follow at[., seq]
++    const int32_t * at = dst->op == GGML_OP_GATED_DELTA_NET_AT ? (const int32_t *) dst->src[6]->data : nullptr;
+ 
+     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+-    const ggml_tensor * src_pk    = dst->src[6];
++    const ggml_tensor * src_pk    = at ? nullptr : dst->src[6];
+     const ggml_tensor * src_pv    = dst->src[7];
+     const ggml_tensor * src_pgb   = dst->src[8];
+     const ggml_tensor * src_n_rep = dst->src[9];
+@@ -11459,7 +11472,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+ 
+             attn_data += S_v * H; // advance to next token
+ 
+-            if (K > 1) {
++            if (at) {
++                float * slot0 = state_out_base + (iv3 * H + iv1) * S_v * S_v;
++                if (t == n_tokens - 1) {
++                    memcpy(slot0, s_out, S_v * S_v * sizeof(float));
++                }
++                gated_delta_net_store_at(at + iv3 * (K - 1), K - 1, t, s_out, slot0 + state_size_per_snap,
++                        state_size_per_snap, S_v * S_v * sizeof(float));
++            } else if (K > 1) {
+                 const int64_t target_slot = n_tokens - 1 - t;
+                 if (target_slot >= 0 && target_slot < K) {
+                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 7da6637bdef6d52263a53dd2bb33245b25282cf6..0c410d8ab9f4292904b2642774125b3ea1317b42 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1094,6 +1094,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "RWKV_WKV7",
+     "SOLVE_TRI",
+     "GATED_DELTA_NET",
++    "GATED_DELTA_NET_AT",
+     "LIGHTNING_INDEXER",
+     "DSV4_HC_COMB",
+     "DSV4_HC_PRE",
+@@ -1120,7 +1121,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1211,6 +1212,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "rwkv_wkv7(r, w, k, v, a, b, s)",
+     "A X = B, A triangular, solve X",
+     "gated_delta_net(q, k, v, g, beta, s)",
++    "gated_delta_net_at(q, k, v, g, beta, s, at)",
+     "lightning_indexer(q, k, weights, mask)",
+     "dsv4_hc_comb(mixes, scale, base)",
+     "dsv4_hc_pre(x, weights)",
+@@ -1237,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6582,6 +6584,29 @@ struct ggml_tensor * ggml_gated_delta_net(
+     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
+ }
+ 
++struct ggml_tensor * ggml_gated_delta_net_at(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * v,
++        struct ggml_tensor  * g,
++        struct ggml_tensor  * beta,
++        struct ggml_tensor  * state,
++        struct ggml_tensor  * at) {
++    GGML_ASSERT(at->type == GGML_TYPE_I32);
++    GGML_ASSERT(ggml_is_contiguous(at));
++    GGML_ASSERT(at->ne[0] >= 1);
++    GGML_ASSERT(at->ne[1] == v->ne[3]);
++    GGML_ASSERT(at->ne[2] == 1 && at->ne[3] == 1);
++
++    struct ggml_tensor * result = ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, 1 + at->ne[0], false);
++
++    result->op     = GGML_OP_GATED_DELTA_NET_AT;
++    result->src[6] = at;
++
++    return result;
++}
++
+ // ggml_lightning_indexer
+ 
+ struct ggml_tensor * ggml_lightning_indexer(
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 7750ff482ebbd69f093e967a9b64b051dcdc9726..f07c0fc21bdb459833dc57689495a2005a4f7f9f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -461,6 +461,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
++    llama_build_and_test(test-skippy-gdn-snapshots.cpp  LINK ggml)
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 3b73bb057d2914439459bc034f1b4ac2e29dcea5..f15d47575e4fa34eca2b135d0fac263d43687e10 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6211,6 +6211,61 @@ struct test_gated_delta_net_replay : public test_case {
+     }
+ };
+ 
++// GGML_OP_GATED_DELTA_NET_AT
++struct test_gated_delta_net_at : public test_case {
++    const int64_t head_count;
++    const int64_t head_size;
++    const int64_t n_seq_tokens;
++    const int64_t n_seqs;
++    const bool    kda;
++    const int64_t n_at; // snapshot slots besides the final state
++
++    std::string vars() override {
++        return VARS_TO_STR6(head_count, head_size, n_seq_tokens, n_seqs, kda, n_at);
++    }
++
++    test_gated_delta_net_at(int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 8,
++            int64_t n_seqs = 1, bool kda = false, int64_t n_at = 1)
++        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
++          kda(kda), n_at(n_at) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
++        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
++        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
++        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kda ? head_size : 1, head_count, n_seq_tokens, n_seqs);
++        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, head_count, n_seq_tokens, n_seqs);
++        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, head_count, n_seqs);
++        ggml_tensor * at    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_at, n_seqs);
++        ggml_set_name(g,    "g");
++        ggml_set_name(beta, "beta");
++        ggml_set_name(v,    "v");
++        q = ggml_l2_norm(ctx, q, 1e-6f);
++        k = ggml_l2_norm(ctx, k, 1e-6f);
++        return ggml_gated_delta_net_at(ctx, q, k, v, g, beta, state, at);
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (ggml_is_view_op(t->op)) { continue; }
++            if (t->type == GGML_TYPE_I32) {
++                // every slot written, so the whole output compares
++                std::vector<int32_t> tokens(ggml_nelements(t));
++                std::generate(tokens.begin(), tokens.end(), [&]() { return (int32_t) (rand() % n_seq_tokens); });
++                ggml_backend_tensor_set(t, tokens.data(), 0, tokens.size() * sizeof(int32_t));
++            } else if (strcmp(t->name, "g") == 0) {
++                init_tensor_uniform(t, -20.0f, -1e-4f);
++            } else if (strcmp(t->name, "beta") == 0) {
++                init_tensor_uniform(t, 0.0f, 1.0f);
++            } else if (strcmp(t->name, "v") == 0) {
++                init_tensor_uniform(t, -0.3f, 5.0f);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
+ struct test_gated_delta_net_cache_fusion : public test_case {
+     const ggml_type type;
+@@ -15493,6 +15548,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1, 1, true));
++    // snapshots at chosen tokens: within one chunk, across chunks, several sequences, KDA
++    test_cases.emplace_back(new test_gated_delta_net_at(4,  64,  16, 1, false, 1));
++    test_cases.emplace_back(new test_gated_delta_net_at(4,  64, 200, 1, false, 2));
++    test_cases.emplace_back(new test_gated_delta_net_at(16, 128, 130, 2, false, 1));
++    test_cases.emplace_back(new test_gated_delta_net_at(4,  64,  33, 2, true,  2));
+     // KDA (vector gate)
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 1, 1, 1, false, true));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 1, 2, 1, false, true));
+diff --git a/tests/test-skippy-gdn-snapshots.cpp b/tests/test-skippy-gdn-snapshots.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..317b9c5d9d95f730881aca57fff3f38d23d82ca7
+--- /dev/null
++++ b/tests/test-skippy-gdn-snapshots.cpp
+@@ -0,0 +1,112 @@
++// ggml_gated_delta_net_at on the CPU: slot 0 is the final state and slot s + 1 the state after
++// token at[s], bit for bit what ggml_gated_delta_net keeps when it keeps every token's state.
++#include "ggml.h"
++#include "ggml-cpu.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <numeric>
++#include <random>
++#include <vector>
++
++static int failures = 0;
++#define CHECK(cond) do { if (!(cond)) { ++failures; std::printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
++
++static const int64_t S        = 16;
++static const int64_t H        = 2;
++static const int64_t n_tokens = 37;
++static const int64_t n_seqs   = 2;
++static const int64_t n_at     = 3;
++
++static ggml_tensor * filled(ggml_context * ctx, std::mt19937 & rng, float lo, float hi,
++                            int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
++    ggml_tensor * t = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne0, ne1, ne2, ne3);
++    std::uniform_real_distribution<float> dist(lo, hi);
++    std::vector<float> values(ggml_nelements(t));
++    std::generate(values.begin(), values.end(), [&]() { return dist(rng); });
++    std::memcpy(t->data, values.data(), ggml_nbytes(t));
++    return t;
++}
++
++static std::vector<float> floats_of(const ggml_tensor * t) {
++    std::vector<float> values(ggml_nelements(t));
++    std::memcpy(values.data(), t->data, ggml_nbytes(t));
++    return values;
++}
++
++// the S*S*H floats of one sequence in one snapshot slot
++static std::vector<float> slot_of(const std::vector<float> & out, int64_t slot, int64_t seq) {
++    const int64_t attn  = S * H * n_tokens * n_seqs;
++    const int64_t per   = S * S * H;
++    const auto    first = out.begin() + attn + slot * per * n_seqs + seq * per;
++    return std::vector<float>(first, first + per);
++}
++
++static void snapshots_match_the_states_they_name(bool kda) {
++    ggml_init_params params = { 64u * 1024 * 1024, nullptr, false };
++    ggml_context * ctx = ggml_init(params);
++    std::mt19937 rng(kda ? 7 : 3);
++
++    ggml_tensor * q     = filled(ctx, rng, -0.3f, 0.3f, S, H, n_tokens, n_seqs);
++    ggml_tensor * k     = filled(ctx, rng, -0.3f, 0.3f, S, H, n_tokens, n_seqs);
++    ggml_tensor * v     = filled(ctx, rng, -1.0f, 1.0f, S, H, n_tokens, n_seqs);
++    ggml_tensor * g     = filled(ctx, rng, -2.0f, -1e-3f, kda ? S : 1, H, n_tokens, n_seqs);
++    ggml_tensor * beta  = filled(ctx, rng, 0.0f, 1.0f, 1, H, n_tokens, n_seqs);
++    ggml_tensor * state = filled(ctx, rng, -0.1f, 0.1f, S, S, H, n_seqs);
++
++    // a repeat, the first and last token, and a token outside the batch
++    const std::vector<int32_t> tokens = { 5, 0, 36, 20, 20, -1 };
++    ggml_tensor * at = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_at, n_seqs);
++    std::memcpy(at->data, tokens.data(), ggml_nbytes(at));
++
++    ggml_tensor * every = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, n_tokens);
++    ggml_tensor * snaps = ggml_gated_delta_net_at(ctx, q, k, v, g, beta, state, at);
++    CHECK(snaps->op == GGML_OP_GATED_DELTA_NET_AT);
++    CHECK(snaps->ne[1] == n_tokens * n_seqs + (1 + n_at) * S * n_seqs);
++
++    const float sentinel = 1234.5f;
++    std::vector<float> unwritten(ggml_nelements(snaps), sentinel);
++    std::memcpy(snaps->data, unwritten.data(), ggml_nbytes(snaps));
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, every);
++    ggml_build_forward_expand(gf, snaps);
++    CHECK(ggml_graph_compute_with_ctx(ctx, gf, 4) == GGML_STATUS_SUCCESS);
++
++    const auto every_out = floats_of(every);
++    const auto snaps_out = floats_of(snaps);
++    const int64_t attn   = S * H * n_tokens * n_seqs;
++    CHECK(std::equal(snaps_out.begin(), snaps_out.begin() + attn, every_out.begin()));
++
++    std::vector<int64_t> seqs(n_seqs);
++    std::iota(seqs.begin(), seqs.end(), int64_t(0));
++    std::for_each(seqs.begin(), seqs.end(), [&](int64_t seq) {
++        CHECK(slot_of(snaps_out, 0, seq) == slot_of(every_out, 0, seq));
++        std::vector<int64_t> slots(n_at);
++        std::iota(slots.begin(), slots.end(), int64_t(0));
++        std::for_each(slots.begin(), slots.end(), [&](int64_t s) {
++            const int32_t token = tokens[seq * n_at + s];
++            const auto    got   = slot_of(snaps_out, s + 1, seq);
++            if (token < 0 || token >= n_tokens) {
++                CHECK(std::all_of(got.begin(), got.end(), [&](float x) { return x == sentinel; }));
++            } else {
++                CHECK(got == slot_of(every_out, n_tokens - 1 - token, seq));
++            }
++        });
++    });
++
++    ggml_free(ctx);
++}
++
++int main() {
++    snapshots_match_the_states_they_name(false);
++    snapshots_match_the_states_they_name(true);
++    if (failures != 0) {
++        std::printf("%d failure(s)\n", failures);
++        return 1;
++    }
++    std::printf("OK\n");
++    return 0;
++}

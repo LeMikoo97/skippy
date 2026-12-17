@@ -41,13 +41,19 @@ fn configure_hf_tls_provider_for(has_arm_sha512: bool) -> HfTlsProvider {
             warn_about_unverified_provider("was installed before Hugging Face initialization");
             action
         }
-        HfTlsProvider::Ring => match rustls::crypto::ring::default_provider().install_default() {
-            Ok(()) => HfTlsProvider::Ring,
-            Err(_) => {
-                warn_about_unverified_provider("won a race with the ring fallback");
-                HfTlsProvider::ExistingUnverified
+        HfTlsProvider::Ring => {
+            // rustls deprecates ring because it lacks post-quantum algorithms.
+            // This fallback still needs ring's runtime SHA-512 dispatch on older ARM CPUs.
+            #[expect(deprecated, reason = "ring is the CPU-compatible SHA-512 fallback")]
+            let provider = rustls::crypto::ring::default_provider();
+            match provider.install_default() {
+                Ok(()) => HfTlsProvider::Ring,
+                Err(_) => {
+                    warn_about_unverified_provider("won a race with the ring fallback");
+                    HfTlsProvider::ExistingUnverified
+                }
             }
-        },
+        }
     }
 }
 

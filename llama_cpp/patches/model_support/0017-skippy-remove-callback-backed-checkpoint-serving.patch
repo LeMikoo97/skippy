@@ -210,7 +210,7 @@ index c772a376619df8ac204f51dd61eb59cc2169fa6d..8ac906c9ed4739bd32d8e6bf0ecce4ad
             SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 |
             SKIPPY_FEATURE_KV_EVENTS |
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 364ae850e8455830c3d9b12b5be119239d86b5ea..2cf87e1580ed7957fb517fd3e04dd6a1e82b4093 100644
+index 28fe55e76adbfc0fa33cfd9cb591bb44be563143..0e3b77c2bf52647ac21d2775e5df6c4fe33f7cd5 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -35,12 +35,14 @@
@@ -228,7 +228,7 @@ index 364ae850e8455830c3d9b12b5be119239d86b5ea..2cf87e1580ed7957fb517fd3e04dd6a1
  #include <thread>
  #include <unordered_set>
  #include <utility>
-@@ -961,6 +963,23 @@ enum skippy_status skippy_finish_model_open(
+@@ -982,6 +984,23 @@ enum skippy_status skippy_finish_model_open(
      return skippy_success(out_error);
  }
  
@@ -252,7 +252,7 @@ index 364ae850e8455830c3d9b12b5be119239d86b5ea..2cf87e1580ed7957fb517fd3e04dd6a1
  enum skippy_status skippy_model_open_impl(
          const char * path,
          const struct skippy_runtime_config * config,
-@@ -983,6 +1002,11 @@ enum skippy_status skippy_model_open_impl(
+@@ -1004,6 +1023,11 @@ enum skippy_status skippy_model_open_impl(
      }
  
      *out_model = nullptr;
@@ -264,7 +264,7 @@ index 364ae850e8455830c3d9b12b5be119239d86b5ea..2cf87e1580ed7957fb517fd3e04dd6a1
      if (const char * message = skippy_validate_stage_plan_config(config)) {
          event_scope.emit_failure(SKIPPY_STATUS_INVALID_ARGUMENT, message);
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
-@@ -1069,6 +1093,7 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1090,6 +1114,7 @@ enum skippy_status skippy_model_open_from_parts_impl(
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
          return SKIPPY_STATUS_INVALID_ARGUMENT;
      }
@@ -272,7 +272,7 @@ index 364ae850e8455830c3d9b12b5be119239d86b5ea..2cf87e1580ed7957fb517fd3e04dd6a1
      for (size_t i = 0; i < path_count; ++i) {
          if (paths[i] == nullptr) {
              const char * message = "package part path is null";
-@@ -1076,9 +1101,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1097,9 +1122,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
              skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
              return SKIPPY_STATUS_INVALID_ARGUMENT;
          }

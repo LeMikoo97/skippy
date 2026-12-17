@@ -55,7 +55,7 @@ pub fn unauditable(receipt: &Receipt, weights: &WeightFile, runtime: &str) -> Op
         let Some(family) = BackendFamily::of(&stage.backend) else {
             return Some(format!(
                 "stage {} ran on backend {}, whose rounding no profile models: an audit \
-                 covers CPU and CUDA stages",
+                 covers CPU, CUDA, ROCm and Metal stages",
                 stage.stage_index, stage.backend
             ));
         };
@@ -89,7 +89,7 @@ pub fn unauditable(receipt: &Receipt, weights: &WeightFile, runtime: &str) -> Op
     let Some(family) = BackendFamily::of(&last_stage.backend) else {
         return Some(format!(
             "stage {} ran on backend {}, whose rounding no profile models: an audit \
-             covers CPU and CUDA stages",
+             covers CPU, CUDA, ROCm and Metal stages",
             last_stage.stage_index, last_stage.backend
         ));
     };
@@ -165,7 +165,15 @@ mod tests {
         let weights = weights(GGML_Q8_0, GGML_Q8_0);
         let bound = receipt("CUDA0", Some(RUNTIME));
         assert_eq!(unauditable(&bound, &weights, RUNTIME), None);
+        assert_eq!(
+            unauditable(&receipt("ROCm0", Some(RUNTIME)), &weights, RUNTIME),
+            None
+        );
         assert_eq!(unauditable(&receipt("CPU", None), &weights, RUNTIME), None);
+        assert_eq!(
+            unauditable(&receipt("MTL0", Some(RUNTIME)), &weights, RUNTIME),
+            None
+        );
     }
 
     #[test]
@@ -176,7 +184,7 @@ mod tests {
         // a backend without measured rounding profiles: an honest Vulkan
         // node fails audits, so its receipts are not audited, also when a
         // node built before Vulkan lost its profiles still issues them
-        for backend in ["ROCm0", "Metal", "Vulkan0", "Vulkan1"] {
+        for backend in ["Vulkan0", "Vulkan1"] {
             let reason = unauditable(&receipt(backend, None), &covered, RUNTIME).unwrap();
             assert!(
                 reason.contains(backend) && reason.contains("no profile models"),
@@ -186,6 +194,13 @@ mod tests {
         let q4_1 = weights(GGML_Q4_1, GGML_F32);
         let reason = unauditable(&receipt("CUDA0", None), &q4_1, RUNTIME).unwrap();
         assert!(reason.contains("blk.0.attn_q.weight"), "{reason}");
+        let q2_k = weights(crate::ggml_types::GGML_Q2_K, GGML_F32);
+        let reason = unauditable(&receipt("ROCm0", None), &q2_k, RUNTIME).unwrap();
+        assert!(
+            reason.contains("q2_K weights (blk.0.attn_q.weight) on Rocm"),
+            "{reason}"
+        );
+        assert_eq!(unauditable(&receipt("MTL0", None), &q4_1, RUNTIME), None);
         let head = weights(GGML_Q8_0, 19);
         assert!(unauditable(&receipt("CPU", None), &head, RUNTIME).is_some());
     }
@@ -193,8 +208,8 @@ mod tests {
     /// CUDA sums f16 products in half precision, which no profile models:
     /// an honest node with f16 weights failed every audit. A receipt of
     /// such a stage is not audited, and neither is one whose final stage
-    /// multiplies f16 output weights on CUDA. The CPU takes the f32
-    /// activation of f16 weights as it is, and is audited.
+    /// multiplies f16 output weights on CUDA. The CPU and Metal accumulate
+    /// f16 products in f32 and are audited.
     #[test]
     fn f16_weights_on_cuda_are_not_audited() {
         let f16 = weights(GGML_F16, GGML_F16);
@@ -204,27 +219,44 @@ mod tests {
             "{reason}"
         );
         assert_eq!(unauditable(&receipt("CPU", None), &f16, RUNTIME), None);
+        assert_eq!(unauditable(&receipt("MTL0", None), &f16, RUNTIME), None);
         let f16_head = weights(GGML_Q8_0, GGML_F16);
         let reason = unauditable(&receipt("CUDA0", None), &f16_head, RUNTIME).unwrap();
         assert!(reason.contains("(output.weight) on Cuda"), "{reason}");
         assert_eq!(unauditable(&receipt("CPU", None), &f16_head, RUNTIME), None);
+        assert_eq!(
+            unauditable(&receipt("MTL0", None), &f16_head, RUNTIME),
+            None
+        );
     }
 
     #[test]
-    fn cuda_block_sum_output_head_is_not_audited() {
-        use crate::ggml_types::{GGML_Q4_K, GGML_Q5_K, GGML_Q6_K};
+    fn cuda_block_sum_and_metal_mma_output_heads_are_not_audited() {
+        use crate::ggml_types::{GGML_Q4_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K};
         for head_type in [GGML_Q4_K, GGML_Q5_K] {
             let w = weights(GGML_Q4_K, head_type);
             let reason = unauditable(&receipt("CUDA0", None), &w, RUNTIME).unwrap();
             assert!(reason.contains("output.weight"), "{reason}");
             assert_eq!(unauditable(&receipt("CPU", None), &w, RUNTIME), None);
         }
-        // Q4_K layer weights with a Q6_K or Q8_0 head stay audited on CUDA
+        // Metal refuses Q4_0 and Q4_1 output heads (mul_mv_mma_gen divides
+        // xb->d by 16.h in half precision), while Q4_K, Q5_K, Q6_K, and Q8_0 stay audited
+        for head_type in [GGML_Q4_0, GGML_Q4_1] {
+            let w = weights(GGML_Q4_K, head_type);
+            let reason = unauditable(&receipt("MTL0", None), &w, RUNTIME).unwrap();
+            assert!(reason.contains("output.weight"), "{reason}");
+        }
+        // Q4_K layer weights with a Q6_K or Q8_0 head stay audited on CUDA and Metal
         let q6_head = weights(GGML_Q4_K, GGML_Q6_K);
         assert_eq!(
             unauditable(&receipt("CUDA0", None), &q6_head, RUNTIME),
             None
         );
+        assert_eq!(unauditable(&receipt("MTL0", None), &q6_head, RUNTIME), None);
+        for head_type in [GGML_Q4_K, GGML_Q5_K] {
+            let w = weights(GGML_Q4_K, head_type);
+            assert_eq!(unauditable(&receipt("MTL0", None), &w, RUNTIME), None);
+        }
     }
 
     #[test]

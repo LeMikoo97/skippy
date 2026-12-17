@@ -332,7 +332,7 @@ impl NativeRuntimeResolver {
                 artifacts.push(artifact);
             }
         }
-        // Older cache versions can contain pre-checksum manifests (#1162), and
+        // Older cache versions can contain pre-checksum manifests, and
         // they cannot satisfy this resolver's exact Skippy version anyway.
         for installed in self.cache.installed_for_version(&self.release_version)? {
             let artifact = installed.manifest.runtime;
@@ -1121,7 +1121,7 @@ mod tests {
 
     /// Runtimes that ship their own CUDA libraries (Windows) do not depend on a
     /// host toolkit, so a newer driver must not reject them. Regression test for
-    /// the silent Vulkan fallback in #1127.
+    /// a silent fallback to Vulkan.
     #[test]
     fn self_contained_cuda_runtime_is_accepted_on_newer_driver() {
         let mut host = profile();
@@ -1723,7 +1723,7 @@ mod tests {
     }
 
     /// A CUDA 13 capable host where both toolkits are compatible, as in the
-    /// CUDA 13 Docker image on an RTX 4070 Ti (#2410).
+    /// CUDA 13 Docker image on an RTX 4070 Ti.
     fn cuda12_and_13_host() -> HostRuntimeProfile {
         HostRuntimeProfile {
             cuda: Some(HostCudaProfile {

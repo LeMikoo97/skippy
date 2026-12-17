@@ -56,7 +56,7 @@ RUN set -eu \
 # parent directories so symlinks survive: the vendor trees use /usr/local/cuda ->
 # /usr/local/cuda-<version> and the flattened /opt/rocm ->
 # /opt/rocm-<version>, and scripts call the versioned paths.
-FROM ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 # All GPU backends use the same host build tools for a given architecture.
 ARG DEBIAN_FRONTEND=noninteractive
@@ -106,21 +106,21 @@ RUN test "$(dpkg --print-architecture)" = "$TARGETARCH" \
     && case "$TARGETARCH" in \
          amd64) \
            rust_arch=x86_64; \
-           just_sha=4a5cc2f53e6f0f8c59092a6cc38291eb729d46a7dd95d3ae582008881b84931d; \
-           sccache_sha=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd ;; \
+           just_sha=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e; \
+           sccache_sha=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9 ;; \
          arm64) \
            rust_arch=aarch64; \
-           just_sha=748237128c4c40cbdabc65e841d05ceba13cc23a91eaba395495894c1d9764df; \
-           sccache_sha=3e47fc4a71b1ddd1b4294a0de9d34498922fdf41e3cd0bda5df3954e3d6deb9d ;; \
+           just_sha=23871b1702bfd550fb5f901778fd4290ecf2ee034a45a889fbe96d89b188086d; \
+           sccache_sha=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230 ;; \
          *) echo "unsupported image architecture: $TARGETARCH" >&2; exit 1 ;; \
        esac \
-    && sccache_release="sccache-v0.19.0-${rust_arch}-unknown-linux-musl" \
+    && sccache_release="sccache-v0.20.1-${rust_arch}-unknown-linux-musl" \
     && curl --fail --location --retry 3 -o /tmp/just.tar.gz \
-      "https://github.com/casey/just/releases/download/1.58.0/just-1.58.0-${rust_arch}-unknown-linux-musl.tar.gz" \
+      "https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-${rust_arch}-unknown-linux-musl.tar.gz" \
     && printf '%s  /tmp/just.tar.gz\n' "$just_sha" | sha256sum --check \
     && tar -xzf /tmp/just.tar.gz -C /usr/local/bin just \
     && curl --fail --location --retry 3 -o /tmp/sccache.tar.gz \
-      "https://github.com/mozilla/sccache/releases/download/v0.19.0/${sccache_release}.tar.gz" \
+      "https://github.com/mozilla/sccache/releases/download/v0.20.1/${sccache_release}.tar.gz" \
     && printf '%s  /tmp/sccache.tar.gz\n' "$sccache_sha" | sha256sum --check \
     && tar -xzf /tmp/sccache.tar.gz --strip-components=1 -C /usr/local/bin \
       "${sccache_release}/sccache" \

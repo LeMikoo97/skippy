@@ -57,6 +57,21 @@ class PeerTests(unittest.TestCase):
         self.assertEqual(proof["peer"], self.leader.proof()["local"])
         self.assertTrue(proof["completion_acknowledged"])
 
+    def test_aborted_completion_releases_worker_without_live_leader_process(self):
+        self.ready()
+        exited_leader = Mock(poll=Mock(return_value=1))
+        def worker():
+            self.worker.await_peer("complete", self.process, seconds=3)
+            self.worker.acknowledge()
+            return self.worker.peer_phase
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            finished = pool.submit(worker)
+            self.leader.complete(None, seconds=3, phase="aborted")
+            self.assertEqual(finished.result(timeout=4), "aborted")
+        self.assertTrue(self.leader.ack.is_set())
+        self.assertFalse(self.leader.completed)
+        self.assertEqual(exited_leader.poll(), 1)
+
     def test_live_listener_from_another_formation_source_or_model_is_rejected(self):
         self.worker.phase = "ready"
         original = dict(self.worker.identity)
@@ -147,7 +162,7 @@ class ExecuteTests(unittest.TestCase):
                     overrides = {
                         "authority": lambda _: (SHA, "GB10", None),
                         "plan": lambda *_: {"rows": [{"id": "fixture-split"}]},
-                        "record": Mock(), "available_memory": lambda _: 10**15,
+                        "record": Mock(), "wait_until_ready": Mock(), "reset_memory": Mock(),
                         "fixture": lambda _: {"files": [{"size": 1}], "repo": "Fixture/Model", "revision": "b" * 40},
                         "admit": Mock(return_value=Path("fixture.gguf")),
                         "prepare_split": Mock(return_value=[]), "start": start,
@@ -178,7 +193,7 @@ class ExecuteTests(unittest.TestCase):
                      patch.dict(execute.__globals__, {
                          "authority": lambda _: (SHA, "GB10", None),
                          "plan": lambda *_: {"rows": [{"id": "fixture-split"}]},
-                         "record": Mock(), "available_memory": lambda _: 10**15,
+                         "record": Mock(), "wait_until_ready": Mock(), "reset_memory": Mock(),
                          "fixture": lambda _: {"files": [{"size": 1}], "repo": "Fixture/Model", "revision": "b" * 40},
                          "admit": Mock(), "prepare_split": Mock(return_value=[]), "numerical": numerical,
                          "PeerControl": Mock(from_environment=Mock(return_value=leader)),
@@ -199,12 +214,12 @@ class ExecuteTests(unittest.TestCase):
              patch.dict(execute.__globals__, {
                  "authority": lambda _: (SHA, "GB10", None),
                  "plan": lambda *_: {"rows": [{"id": "fixture-split"}], "performance_claim": "smoke-only"},
-                 "record": Mock(), "available_memory": lambda _: 10**15,
+                 "record": Mock(), "wait_until_ready": Mock(), "reset_memory": Mock(),
                  "fixture": lambda _: {"files": [{"size": 1}], "repo": "Fixture/Model", "revision": "b" * 40, "layers": 2},
                  "admit": Mock(), "prepare_split": Mock(return_value=[]), "port_available": Mock(),
                  "PeerControl": Mock(from_environment=Mock(return_value=peer)),
                  "start": Mock(return_value=native), "stop": stop, "wait_for": Mock(), "offload": Mock(),
-                 "score": Mock(), "streaming": Mock(), "measure": Mock(),
+                 "score": Mock(), "responses": Mock(), "streaming": Mock(), "measure": Mock(),
              }):
             with self.assertRaisesRegex(RuntimeError, "missing acknowledgement"):
                 execute("pr", "fixture", "split")

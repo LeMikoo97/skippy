@@ -6,23 +6,11 @@
 //! the probe's prompt hashes, cases, and fingerprint stay in Skippy's
 //! diagnostics and never appear on the wire.
 //!
-//! What it can say: whether a thinking toggle visibly changed the rendered
-//! prompt, and which tested effort values visibly changed it. What it cannot
-//! say: whether the model obeys those controls during generation — the probe
+//! This records which effort values change the rendered prompt. The probe
 //! never runs a forward pass.
 
+use crate::ReasoningEffort;
 use serde::{Deserialize, Serialize};
-
-/// Observed effect of the on/off request on the selected template, not whether
-/// the model is currently thinking or obeys the request during generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ThinkingToggle {
-    Observed,
-    NotObserved,
-    #[default]
-    Unknown,
-}
 
 /// Reasoning controls a client can offer for one served model.
 ///
@@ -30,19 +18,13 @@ pub enum ThinkingToggle {
 /// unknown, not off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ThinkingControls {
-    /// Whether both renders succeeded and the on/off control changed the prompt.
-    pub toggle: ThinkingToggle,
     /// Whether the native parser recognizes reasoning in the default render.
     /// This does not imply that reasoning can be disabled, or that it will occur.
     /// `None` means the renderer did not supply this evidence.
     pub reasoning_parser: Option<bool>,
-    /// Effort values that visibly changed the rendered prompt relative to a
-    /// plain thinking-on render, in probe order.
-    ///
-    /// Empty when the template does not distinguish effort. The probe tries
-    /// every accepted effort value (`none`, `minimal`, `low`, `medium`, `high`,
-    /// `xhigh`, `max`); values matching plain thinking-on stay unreported.
-    pub efforts: Vec<String>,
+    /// Open Responses effort values that produced a distinct render. For a
+    /// binary model, the probe prefers `none` for Off and `high` for On.
+    pub efforts: Vec<ReasoningEffort>,
 }
 
 #[cfg(test)]
@@ -52,14 +34,13 @@ mod tests {
     #[test]
     fn the_wire_shape_is_the_client_summary_and_nothing_else() {
         let controls = ThinkingControls {
-            toggle: ThinkingToggle::Observed,
             reasoning_parser: Some(true),
-            efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+            efforts: vec![ReasoningEffort::None, ReasoningEffort::High],
         };
         let serialized = serde_json::to_value(&controls).expect("serialize thinking controls");
         assert_eq!(
             serialized,
-            serde_json::json!({ "toggle": "observed", "reasoning_parser": true, "efforts": ["low", "medium", "high"] })
+            serde_json::json!({ "reasoning_parser": true, "efforts": ["none", "high"] })
         );
         let restored: ThinkingControls =
             serde_json::from_value(serialized).expect("deserialize thinking controls");
@@ -72,7 +53,7 @@ mod tests {
             serde_json::to_value(ThinkingControls::default()).expect("serialize thinking controls");
         assert_eq!(
             serialized,
-            serde_json::json!({ "toggle": "unknown", "reasoning_parser": null, "efforts": [] })
+            serde_json::json!({ "reasoning_parser": null, "efforts": [] })
         );
     }
 }

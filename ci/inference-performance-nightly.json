@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "rounds": 3,
+  "lanes": [
+    {"id": "metal-mini", "backend": "metal", "node": "macmini-g2hg9f", "model": "qwen35-9b"},
+    {"id": "metal-studio", "backend": "metal", "node": "macstudio-2l0352", "model": "qwen36-35b-a3b"},
+    {"id": "cuda-spark", "backend": "cuda", "node": "spark-001272", "model": "qwen35-9b"},
+    {"id": "cuda-x86", "backend": "cuda-x86", "node": "lab-a33338", "model": "qwen35-4b"}
+  ]
+}

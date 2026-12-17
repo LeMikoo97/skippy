@@ -291,7 +291,10 @@ impl SearchFormatter for ConsoleFormatter {
             if !stats.is_empty() {
                 writeln!(&mut output, "   {}", stats.join("  "))?;
             }
-            let mut caps = vec!["💬 text".to_string()];
+            let mut caps = Vec::new();
+            if filter == SearchArtifactFilter::Gguf {
+                caps.push("💬 text".to_string());
+            }
             if result.capabilities.multimodal_label().is_some() {
                 caps.push("🎛️ multimodal".to_string());
             }
@@ -307,7 +310,9 @@ impl SearchFormatter for ConsoleFormatter {
             if let Some(label) = result.capabilities.tool_use_label() {
                 caps.push(format!("🛠️ tool use ({label})"));
             }
-            writeln!(&mut output, "   capabilities: {}", caps.join("  "))?;
+            if !caps.is_empty() {
+                writeln!(&mut output, "   capabilities: {}", caps.join("  "))?;
+            }
             writeln!(
                 &mut output,
                 "   repo: {}",
@@ -399,7 +404,7 @@ impl ModelsFormatter for ConsoleFormatter {
         writeln!(&mut output)?;
         for row in rows {
             writeln!(&mut output, "📦 {}", row.name)?;
-            writeln!(&mut output, "   type: {}", installed_model_kind())?;
+            writeln!(&mut output, "   type: {}", installed_model_kind(row.format))?;
             if let Some(layer_count) = row.layer_count {
                 writeln!(&mut output, "   layers: {} 🧩", layer_count)?;
             }
@@ -420,7 +425,10 @@ impl ModelsFormatter for ConsoleFormatter {
             {
                 writeln!(&mut output, "   last used: {}", label)?;
             }
-            let mut caps = vec!["💬 text".to_string()];
+            let mut caps = Vec::new();
+            if row.format == skippy_model_artifact::ModelFormat::Gguf {
+                caps.push("💬 text".to_string());
+            }
             if row.capabilities.multimodal_label().is_some() {
                 caps.push("🎛️ multimodal".to_string());
             }
@@ -436,7 +444,9 @@ impl ModelsFormatter for ConsoleFormatter {
             if let Some(label) = row.capabilities.tool_use_label() {
                 caps.push(format!("🛠️ tool use ({label})"));
             }
-            writeln!(&mut output, "   capabilities: {}", caps.join("  "))?;
+            if !caps.is_empty() {
+                writeln!(&mut output, "   capabilities: {}", caps.join("  "))?;
+            }
             writeln!(&mut output, "   ref: {}", row.model_ref)?;
             if let Some(command) = row.show_command.as_deref() {
                 writeln!(&mut output, "   show: {command}")?;
@@ -488,19 +498,34 @@ impl ModelsFormatter for ConsoleFormatter {
         if let Some(draft) = details.draft.as_deref() {
             writeln!(out, "🧠 Draft: {draft}")?;
         }
-        writeln!(out, "Capabilities:")?;
-        writeln!(out, "  💬 text")?;
-        if details.capabilities.multimodal_label().is_some() {
-            writeln!(out, "  🎛️ multimodal")?;
-        }
-        if let Some(label) = details.capabilities.vision_label() {
-            writeln!(out, "  👁️ vision ({label})")?;
-        }
-        if let Some(label) = details.capabilities.audio_label() {
-            writeln!(out, "  🔊 audio ({label})")?;
-        }
-        if let Some(label) = details.capabilities.reasoning_label() {
-            writeln!(out, "  🧠 reasoning ({label})")?;
+        if let Some(bundle) = details.onnx_bundle {
+            writeln!(
+                out,
+                "Task: {}",
+                serde_json::json!(bundle.task).as_str().unwrap_or_default()
+            )?;
+            writeln!(
+                out,
+                "Variant: {}",
+                serde_json::json!(bundle.variant)
+                    .as_str()
+                    .unwrap_or_default()
+            )?;
+        } else {
+            writeln!(out, "Capabilities:")?;
+            writeln!(out, "  💬 text")?;
+            if details.capabilities.multimodal_label().is_some() {
+                writeln!(out, "  🎛️ multimodal")?;
+            }
+            if let Some(label) = details.capabilities.vision_label() {
+                writeln!(out, "  👁️ vision ({label})")?;
+            }
+            if let Some(label) = details.capabilities.audio_label() {
+                writeln!(out, "  🔊 audio ({label})")?;
+            }
+            if let Some(label) = details.capabilities.reasoning_label() {
+                writeln!(out, "  🧠 reasoning ({label})")?;
+            }
         }
         writeln!(out, "📥 Download:")?;
         writeln!(out, "   {}", details.download_url)?;

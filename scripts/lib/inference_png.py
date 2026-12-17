@@ -4,12 +4,13 @@ from datetime import timedelta, timezone
 from math import ceil
 from pathlib import Path
 
-from .inference_baselines import TOLERANCE, classify
+from .inference_baselines import classify
 from .inference_charts import COLORS, image_path
 
 INK, MUTED = "#192c38", "#526571"
-MARKERS = {None: "s", "passed": "o", "improved": "^", "regressed": "v"}
-LABELS = {None: "New series", "passed": "within tolerance", "improved": "improved", "regressed": "regressed"}
+MARKERS = {None: "s", "passed": "o", "improved": "^", "regressed": "v", "inconclusive": "s", "noise": "o", "unconfirmed": "v"}
+LABELS = {None: "New series", "passed": "within tolerance", "improved": "improved", "regressed": "regressed",
+          "inconclusive": "inconclusive", "noise": "within noise", "unconfirmed": "unconfirmed"}
 
 
 def panel_axes(ax, panel, chart, mdates):
@@ -36,13 +37,14 @@ def panel_axes(ax, panel, chart, mdates):
                   for _, value in panel.points]
         limit = max(4.5, max(abs(value) for value in values if value == value) * 1.25)
         ax.set_ylim(-limit, limit)
-        tolerance = float(TOLERANCE * 100)
+        tolerance = float(chart.tolerance * 100)
         ax.axhspan(-tolerance, tolerance, color="#edf3fa")
         ax.axhline(0, color="#7d8b94", linewidth=1, linestyle=(0, (4, 3)))
         ax.plot(dates, values, color="#536574", linewidth=1.5)
         for (date, measured), value in zip(panel.points, values):
             if measured is not None:
-                verdict = classify(chart.metric, measured, panel.reference)
+                verdict = (panel.verdict if date == dates[-1]
+                           else classify(chart.metric, measured, panel.reference, tolerance=chart.tolerance))
                 ax.scatter([date], [value], marker=MARKERS[verdict], color=COLORS[verdict],
                            s=38, edgecolor="white", linewidth=.7, zorder=3)
         ax.set_yticks([-tolerance, 0, tolerance], [f"−{tolerance:g}%", "0%", f"+{tolerance:g}%"])

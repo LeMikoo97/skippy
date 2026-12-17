@@ -33,7 +33,14 @@ pub struct Flip {
 /// The values of a block of a profile's activation that share a scale.
 fn block_len(profile: Profile) -> usize {
     match profile {
-        Profile::Raw | Profile::F16 | Profile::Bf16 => 1,
+        Profile::Raw
+        | Profile::F16
+        | Profile::Bf16
+        | Profile::Tf32Rtz
+        | Profile::MetalMmaRaw
+        | Profile::MetalF16
+        | Profile::MetalF16Raw
+        | Profile::MetalTf32Rtz => 1,
         Profile::Q8Mul64F32 => 64,
         Profile::CpuQ8K => 256,
         Profile::Q8DivHalf
@@ -181,5 +188,18 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].changes.len(), 1);
         assert_eq!(found[0].changes[0].0, 0);
+    }
+
+    #[test]
+    fn a_tf32_rtz_boundary_flips() {
+        // 1 ulp below 1.0 + 2^-10 truncates to 1.0, and moving by SLACK crosses to 1.0 + 2^-10;
+        // 0.6 sits well inside its TF32 interval and does not flip
+        let x = [f32::from_bits(0x3f80_1fff), 0.6];
+        let applied = Profile::MetalTf32Rtz.apply(&x);
+        let found = flips(Profile::MetalTf32Rtz, &x, &applied);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].changes.len(), 1);
+        assert_eq!(found[0].changes[0].0, 0);
+        assert!((found[0].changes[0].1 - 2f64.powi(-10)).abs() < 1e-12);
     }
 }

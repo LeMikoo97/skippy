@@ -61,11 +61,28 @@ impl MultiModelServer {
         definitions: Vec<LocalModelDefinition>,
         http_policy: Option<Arc<dyn HttpExchangePolicy>>,
     ) -> Result<Self> {
+        Self::load_with_backends(definitions, Vec::new(), http_policy)
+    }
+
+    /// Load native models and compose them with other local task backends.
+    pub fn load_with_backends(
+        definitions: Vec<LocalModelDefinition>,
+        mut entries: Vec<(ModelObject, BackendLease)>,
+        http_policy: Option<Arc<dyn HttpExchangePolicy>>,
+    ) -> Result<Self> {
         let mut ids = std::collections::BTreeSet::new();
+        for (model, _) in &entries {
+            ModelId::new(&model.id)?;
+            ensure!(
+                ids.insert(model.id.clone()),
+                "duplicate served model ID {:?}",
+                model.id
+            );
+        }
         for definition in &definitions {
             ModelId::new(&definition.id)?;
             ensure!(
-                ids.insert(&definition.id),
+                ids.insert(definition.id.clone()),
                 "duplicate served model ID {:?}",
                 definition.id
             );
@@ -79,26 +96,18 @@ impl MultiModelServer {
             );
         }
 
-        let mut entries = Vec::with_capacity(definitions.len());
+        entries.reserve(definitions.len());
         for LocalModelDefinition { id, mut request } in definitions {
             request.openai.model_id = Some(id.clone());
-            if let Some(backend) =
-                super::decision_model::open(&request).with_context(|| format!("load model {id}"))?
-            {
-                // The decision backend itself owns the native model.
-                entries.push((
-                    ModelObject::try_new(id)?,
-                    BackendLease::new(backend, Arc::new(())),
-                ));
-                continue;
-            }
-            let loaded = Arc::new(request.load().with_context(|| format!("load model {id}"))?);
+            let served = request
+                .load_served(None)
+                .with_context(|| format!("load model {id}"))?;
             ensure!(
-                loaded.backend.http_exchange_policy().is_none() || http_policy.is_some(),
+                served.backend().http_exchange_policy().is_none() || http_policy.is_some(),
                 "model {id} requested HTTP exchange admission; supply a public-listener policy"
             );
-            let model = ModelObject::try_new(id)?.with_thinking(loaded.thinking.clone());
-            entries.push((model, BackendLease::new(loaded.backend.clone(), loaded)));
+            let model = served.model_object(id)?;
+            entries.push((model, served.into_lease()));
         }
         Self::from_backends(entries, http_policy)
     }

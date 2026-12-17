@@ -1,5 +1,5 @@
 //! Shared-segment accounting: fractional credit so physical bytes are never
-//! double-counted across entries (#1650 first slice).
+//! double-counted across entries.
 
 use std::collections::{BTreeMap, BTreeSet};
 
