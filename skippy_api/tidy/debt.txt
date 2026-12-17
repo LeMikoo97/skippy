@@ -1,6 +1,6 @@
 # Outstanding clang-tidy debt for Wave 1 (enforced by just skippy-llama-api-tidy).
 skippy-const-native-mutation 1
-skippy-explicit-narrowing 65
+skippy-explicit-narrowing 64
 skippy-no-failure-optional 2
 skippy-no-process-wide-state 2
 skippy-no-raw-loops 28

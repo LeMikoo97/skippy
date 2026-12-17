@@ -21,6 +21,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -47,8 +48,7 @@ inline std::string file_stamp(const std::string& path) {
     const auto modified = std::filesystem::last_write_time(path, error);
     const auto bytes = std::to_string(static_cast<std::uintmax_t>(size));
     if (error) return path + ":" + bytes;
-    const auto ticks =
-        std::to_string(static_cast<std::int64_t>(modified.time_since_epoch().count()));
+    const auto ticks = std::format("{}", modified.time_since_epoch().count());
     return path + ":" + bytes + ":" + ticks;
 }
 
