@@ -42,3 +42,4 @@
 0042-ggml-metal-compute-receipt-blake3-digests-on-gpu.patch
 0043-skippy-validate-loop-model-checkpoint-ranges.patch
 0044-skippy-test-loop-model-checkpoints-over-file-layer-range.patch
+0045-skippy-test-checkpoint-file-range-for-every-family.patch

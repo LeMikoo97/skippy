@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Thu, 17 Dec 2026 14:45:00 +1100
+Subject: [PATCH] skippy: test checkpoint file-range round trips for every
+ serving family
+
+Run the client-range checkpoint round trip on the Gemma, Qwen 3.5, Granite hybrid, Qwen4exp and Inkling 2 fixtures too, so a cache/file layer mismatch in any family fails CI instead of silently disabling prefix reuse.
+---
+ src/CMakeLists.txt | 16 ++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index dc1a1008e..360ee1bd7 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -663,6 +663,23 @@ if (LLAMA_STAGE_BUILD_TESTS)
+         COMMAND skippy-sampling-history client-range "${SKIPPY_MODEL_FIXTURE_DIR}/inkling2_loop-moe.gguf")
+     set_tests_properties(skippy_checkpoint_client_range_inkling2_loop PROPERTIES
+         FIXTURES_REQUIRED skippy-inkling2-loop-fixture)
++    # Same round trip for every family serving checkpoints, so a cache/file
++    # layer mismatch in any of them fails here rather than silently in serving.
++    foreach(entry
++            "gemma:gemma-dense:skippy-model-loader-fixtures"
++            "qwen35:qwen35-dense:skippy-noalloc-qwen35-fixture"
++            "granitehybrid:granitehybrid-dense:skippy-noalloc-granite-hybrid-fixture"
++            "qwen4exp:qwen4exp-moe:skippy-noalloc-qwen4exp-fixture"
++            "inkling2:inkling2-moe:skippy-inkling2-fixture")
++        string(REPLACE ":" ";" entry "${entry}")
++        list(GET entry 0 name)
++        list(GET entry 1 file)
++        list(GET entry 2 fixture)
++        add_test(NAME skippy_checkpoint_client_range_${name}
++            COMMAND skippy-sampling-history client-range "${SKIPPY_MODEL_FIXTURE_DIR}/${file}.gguf")
++        set_tests_properties(skippy_checkpoint_client_range_${name} PROPERTIES
++            FIXTURES_REQUIRED ${fixture})
++    endforeach()
+     add_test(NAME skippy_async_host_input COMMAND skippy-sampling-history async-host-input)
+     add_test(NAME skippy_async_host_input_no_pinned COMMAND skippy-sampling-history async-host-input)
+     set_tests_properties(skippy_async_host_input_no_pinned PROPERTIES
