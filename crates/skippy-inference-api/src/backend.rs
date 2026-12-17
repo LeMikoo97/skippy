@@ -56,6 +56,10 @@ impl CancellationToken {
         self.state.cancelled.load(Ordering::Acquire)
     }
 
+    pub fn as_atomic(&self) -> &AtomicBool {
+        &self.state.cancelled
+    }
+
     pub async fn cancelled(&self) {
         loop {
             let notified = self.state.notify.notified();

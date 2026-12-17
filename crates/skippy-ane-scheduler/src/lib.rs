@@ -5,4 +5,4 @@ pub mod ane_plan;
 pub mod ane_scheduler;
 
 pub use ane_plan::AppleNeuralEngine;
-pub use ane_scheduler::{AnePool, AnePoolError, AnePoolOutcome, AnePoolRunError};
+pub use ane_scheduler::{AnePool, AnePoolError, AnePoolOutcome, AnePoolRunError, OffloadQueueEta};

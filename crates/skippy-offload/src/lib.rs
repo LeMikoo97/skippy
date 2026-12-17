@@ -20,6 +20,6 @@ pub use plan::{
 };
 pub use pool::{OffloadPool, OffloadPoolError, OffloadPoolOutcome, OffloadPoolRunError};
 pub use scheduler::{
-    OffloadAssignment, OffloadGrant, OffloadHintGuard, OffloadRequest, OffloadScheduleError,
-    OffloadScheduler, OffloadSchedulerConfig, OffloadSchedulerSnapshot,
+    OffloadAssignment, OffloadGrant, OffloadHintGuard, OffloadQueueEta, OffloadRequest,
+    OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig, OffloadSchedulerSnapshot,
 };

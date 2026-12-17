@@ -84,7 +84,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -348,6 +348,16 @@ pub struct OffloadSchedulerSnapshot {
     pub telemetry: Vec<(&'static str, f64)>,
 }
 
+/// Lock-free point-in-time queue occupancy and ETA snapshot for an offload device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OffloadQueueEta {
+    pub device_slots: Option<NonZeroUsize>,
+    pub active_dispatches: usize,
+    pub queued_dispatches: usize,
+    pub earliest_remaining: Option<Duration>,
+    pub ewma_service_time: Option<Duration>,
+}
+
 struct ActiveEntry<D: OffloadDevice> {
     model: OffloadModelKey,
     workload: D::Workload,
@@ -413,6 +423,7 @@ struct SchedulerState<D: OffloadDevice> {
     host_metrics: Box<dyn HostMetrics>,
     last_host_sample: HostSample,
     last_background_complete: Option<Instant>,
+    ewma_service_ns: Option<f64>,
     next_id: u64,
     active: BTreeMap<u64, ActiveEntry<D>>,
     waiting: BTreeMap<u64, WaitingEntry<D>>,
@@ -423,6 +434,12 @@ struct SchedulerState<D: OffloadDevice> {
 
 pub(crate) struct SchedulerInner<D: OffloadDevice> {
     state: Mutex<SchedulerState<D>>,
+    epoch: Instant,
+    device_slots: AtomicUsize,
+    active_dispatches: AtomicUsize,
+    queued_dispatches: AtomicUsize,
+    earliest_finish_offset_ns: AtomicU64,
+    ewma_service_ns: AtomicU64,
     has_waiters: AtomicBool,
     condvar: Condvar,
     #[cfg(feature = "async")]
@@ -434,6 +451,48 @@ impl<D: OffloadDevice> SchedulerInner<D> {
         self.state
             .lock()
             .map_err(|_| OffloadScheduleError::LockPoisoned)
+    }
+
+    fn refresh_queue_eta(&self, state: &SchedulerState<D>) {
+        self.device_slots
+            .store(state.limits.max_in_flight.get(), Ordering::Release);
+        let earliest_ns = state.earliest_finish_offset_ns(self.epoch);
+        let ewma_ns = state
+            .ewma_service_ns
+            .filter(|ns| ns.is_finite() && *ns > 0.0)
+            .map_or(0, |ns| ns.round().clamp(1.0, u64::MAX as f64) as u64);
+        self.earliest_finish_offset_ns
+            .store(earliest_ns, Ordering::Release);
+        self.ewma_service_ns.store(ewma_ns, Ordering::Release);
+        self.active_dispatches
+            .store(state.active.len(), Ordering::Release);
+        self.queued_dispatches
+            .store(state.waiting.len(), Ordering::Release);
+    }
+
+    pub(crate) fn queue_eta_snapshot(&self) -> OffloadQueueEta {
+        let device_slots = NonZeroUsize::new(self.device_slots.load(Ordering::Acquire));
+        let active_dispatches = self.active_dispatches.load(Ordering::Acquire);
+        let queued_dispatches = self.queued_dispatches.load(Ordering::Acquire);
+        let earliest_ns = self.earliest_finish_offset_ns.load(Ordering::Acquire);
+        let ewma_ns = self.ewma_service_ns.load(Ordering::Acquire);
+        let earliest_remaining = (earliest_ns != 0).then(|| {
+            let now_ns = u64::try_from(
+                Instant::now()
+                    .saturating_duration_since(self.epoch)
+                    .as_nanos(),
+            )
+            .unwrap_or(u64::MAX);
+            Duration::from_nanos(earliest_ns.saturating_sub(now_ns))
+        });
+        let ewma_service_time = (ewma_ns != 0).then(|| Duration::from_nanos(ewma_ns));
+        OffloadQueueEta {
+            device_slots,
+            active_dispatches,
+            queued_dispatches,
+            earliest_remaining,
+            ewma_service_time,
+        }
     }
 
     pub(crate) fn register_pool(
@@ -469,7 +528,9 @@ impl<D: OffloadDevice> SchedulerInner<D> {
             {
                 entry.residency = residency;
             }
-            state.plan_tick()
+            let woke = state.plan_tick();
+            self.refresh_queue_eta(&state);
+            woke
         };
         if woke {
             self.notify_waiters();
@@ -488,7 +549,9 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                     state.model_pools.remove(&model);
                 }
             }
-            state.plan_tick()
+            let woke = state.plan_tick();
+            self.refresh_queue_eta(&state);
+            woke
         };
         if woke {
             self.notify_waiters();
@@ -513,6 +576,7 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                 return grant.into_assignment(self);
             }
             let woke = state.plan_tick();
+            self.refresh_queue_eta(&state);
             if let Some(grant) = state.resolved.remove(&guard.order) {
                 guard.completed = true;
                 let wake_others = woke && !state.resolved.is_empty();
@@ -553,8 +617,11 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                 }
                 state.cost.observe(&shape, elapsed);
                 state.policy.observe(&shape, elapsed);
+                state.record_service_ewma(&shape);
             }
-            state.plan_tick()
+            let woke = state.plan_tick();
+            self.refresh_queue_eta(&state);
+            woke
         };
         if woke {
             self.notify_waiters();
@@ -567,7 +634,9 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                 return;
             };
             if state.hints.remove(&id).is_some() {
-                state.plan_tick()
+                let woke = state.plan_tick();
+                self.refresh_queue_eta(&state);
+                woke
             } else {
                 false
             }
@@ -585,6 +654,8 @@ pub struct OffloadScheduler<D: OffloadDevice> {
 
 impl<D: OffloadDevice> OffloadScheduler<D> {
     pub fn new(config: OffloadSchedulerConfig<D>) -> Arc<Self> {
+        let epoch = Instant::now();
+        let max_in_flight = config.limits.max_in_flight.get();
         Arc::new(Self {
             inner: Arc::new(SchedulerInner {
                 state: Mutex::new(SchedulerState {
@@ -596,6 +667,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                     host_metrics: config.host_metrics,
                     last_host_sample: HostSample::default(),
                     last_background_complete: None,
+                    ewma_service_ns: None,
                     next_id: 1,
                     active: BTreeMap::new(),
                     waiting: BTreeMap::new(),
@@ -603,6 +675,12 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                     model_pools: HashMap::new(),
                     resolved: HashMap::new(),
                 }),
+                epoch,
+                device_slots: AtomicUsize::new(max_in_flight),
+                active_dispatches: AtomicUsize::new(0),
+                queued_dispatches: AtomicUsize::new(0),
+                earliest_finish_offset_ns: AtomicU64::new(0),
+                ewma_service_ns: AtomicU64::new(0),
                 has_waiters: AtomicBool::new(false),
                 condvar: Condvar::new(),
                 #[cfg(feature = "async")]
@@ -680,6 +758,11 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         state.predicted_eta_for(None, Instant::now())
     }
 
+    /// Lock-free point-in-time queue occupancy and ETA snapshot.
+    pub fn queue_eta_snapshot(&self) -> OffloadQueueEta {
+        self.inner.queue_eta_snapshot()
+    }
+
     /// Replace the live [`HostMetrics`] source at runtime and immediately
     /// re-evaluate waiting dispatches.
     pub fn set_host_metrics(
@@ -690,7 +773,9 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             let mut state = self.inner.lock_state()?;
             state.host_metrics = host_metrics;
             state.refresh_external_sources();
-            state.plan_tick()
+            let woke = state.plan_tick();
+            self.inner.refresh_queue_eta(&state);
+            woke
         };
         if woke {
             self.inner.notify_waiters();
@@ -727,6 +812,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             if state.waiting.is_empty() {
                 self.inner.has_waiters.store(false, Ordering::Relaxed);
             }
+            self.inner.refresh_queue_eta(&state);
             woke
         };
         if woke {
@@ -750,6 +836,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             if resolved.is_none() {
                 state.waiting.remove(&order);
             }
+            self.inner.refresh_queue_eta(&state);
             let wake_others = woke && !state.resolved.is_empty();
             (resolved, wake_others)
         };
@@ -827,6 +914,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             max_workers.saturating_sub(1),
             resident_warm,
         );
+        self.inner.refresh_queue_eta(&state);
         drop(state);
         if wake_others {
             self.inner.notify_waiters();
@@ -888,6 +976,7 @@ impl<D: OffloadDevice> WaiterGuard<D> {
             let mut state = inner.lock_state()?;
             let order = state.enqueue(request, Instant::now());
             inner.has_waiters.store(true, Ordering::SeqCst);
+            inner.refresh_queue_eta(&state);
             order
         };
         Ok(Self {
@@ -907,6 +996,7 @@ impl<D: OffloadDevice> WaiterGuard<D> {
                 (Some(grant), false, WAIT_POLL_INTERVAL)
             } else {
                 let woke = state.plan_tick();
+                self.inner.refresh_queue_eta(&state);
                 let resolved = state.resolved.remove(&self.order);
                 let wake_others = woke && !state.resolved.is_empty();
                 let wait_timeout = state.next_wake_timeout(Instant::now());
@@ -941,7 +1031,9 @@ impl<D: OffloadDevice> Drop for WaiterGuard<D> {
             {
                 state.active.remove(&active_id);
             }
-            state.plan_tick()
+            let woke = state.plan_tick();
+            self.inner.refresh_queue_eta(&state);
+            woke
         };
         if woke {
             self.inner.notify_waiters();
@@ -1016,25 +1108,71 @@ impl<D: OffloadDevice> SchedulerState<D> {
         timeout
     }
 
-    fn predicted_eta_for(&self, model: Option<OffloadModelKey>, now: Instant) -> Option<Duration> {
+    fn record_service_ewma(&mut self, shape: &OffloadShape<D>) {
+        const EWMA_ALPHA: f64 = 0.25;
+        let predicted_ns = self.cost.predict(shape).as_secs_f64() * 1_000_000_000.0;
+        if !predicted_ns.is_finite() || predicted_ns <= 0.0 {
+            return;
+        }
+        self.ewma_service_ns = Some(match self.ewma_service_ns {
+            Some(prev) => prev * (1.0 - EWMA_ALPHA) + predicted_ns * EWMA_ALPHA,
+            None => predicted_ns,
+        });
+    }
+
+    fn predict_active_duration(
+        &self,
+        entry: &ActiveEntry<D>,
+        total_conc: NonZeroUsize,
+    ) -> Duration {
+        let shape = OffloadShape::at_concurrency(
+            entry.workload,
+            entry.units,
+            total_conc,
+            !entry.resident_warm,
+        )
+        .with_model(entry.model)
+        .with_transfer_bytes(entry.transfer_bytes)
+        .with_residency(entry.residency);
+        self.cost.predict(&shape)
+    }
+
+    fn earliest_finish_offset_ns(&self, epoch: Instant) -> u64 {
+        if self.active.is_empty() {
+            return 0;
+        }
         let total_conc = NonZeroUsize::new(self.active.len().max(1)).unwrap();
         self.active
             .values()
+            .map(|entry| {
+                let predicted = self.predict_active_duration(entry, total_conc);
+                let finish_at = entry
+                    .started
+                    .checked_add(predicted)
+                    .unwrap_or(entry.started);
+                finish_at.saturating_duration_since(epoch)
+            })
+            .min()
+            .map_or(0, |offset| {
+                u64::try_from(offset.as_nanos()).unwrap_or(u64::MAX).max(1)
+            })
+    }
+
+    fn predicted_eta_for(&self, model: Option<OffloadModelKey>, now: Instant) -> Option<Duration> {
+        let total_conc = NonZeroUsize::new(self.active.len().max(1)).unwrap();
+        let etas = self
+            .active
+            .values()
             .filter(|entry| model.is_none_or(|target| entry.model == target))
             .map(|entry| {
-                let shape = OffloadShape::at_concurrency(
-                    entry.workload,
-                    entry.units,
-                    total_conc,
-                    !entry.resident_warm,
-                )
-                .with_model(entry.model)
-                .with_transfer_bytes(entry.transfer_bytes)
-                .with_residency(entry.residency);
-                let predicted = self.cost.predict(&shape);
+                let predicted = self.predict_active_duration(entry, total_conc);
                 predicted.saturating_sub(now.saturating_duration_since(entry.started))
-            })
-            .max()
+            });
+        if model.is_some() {
+            etas.min()
+        } else {
+            etas.max()
+        }
     }
 
     fn predict_batch_costs(
@@ -1999,6 +2137,108 @@ mod tests {
         drop(g2);
         drop(g1);
         assert!(scheduler.predicted_device_drain_eta().is_none());
+    }
+
+    #[test]
+    fn predicted_model_eta_uses_earliest_while_drain_uses_latest_and_queue_snapshot_is_lock_free() {
+        let fixed_terms = OffloadCostTerms {
+            fixed_ms: 0.0,
+            per_unit_ms: 1.0,
+            per_concurrent_ms: 0.0,
+            concurrent_per_unit_ms: 0.0,
+            cold_ms: 0.0,
+            sequence_overhead_ms: 0.0,
+            per_mib_ms: 0.0,
+        };
+        let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            limits: OffloadLimits {
+                max_in_flight: OffloadSlots::new(NonZeroUsize::new(2).unwrap()),
+                max_batch_pick: NonZeroUsize::new(2).unwrap(),
+                max_per_model: NonZeroUsize::new(2).unwrap(),
+            },
+            cost: Box::new(FixedOffloadCost::new(fixed_terms)),
+            ..OffloadSchedulerConfig::default()
+        });
+        let m1 = OffloadModelKey::from_name("shared-model");
+        assert_eq!(
+            scheduler.queue_eta_snapshot(),
+            OffloadQueueEta {
+                device_slots: NonZeroUsize::new(2),
+                active_dispatches: 0,
+                queued_dispatches: 0,
+                earliest_remaining: None,
+                ewma_service_time: None,
+            }
+        );
+
+        let slow = match scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(m1, MockWorkload::Graph)
+                    .with_units(OffloadCostUnits::new(20.0).unwrap())
+                    .with_exclusive_model(false),
+            )
+            .unwrap()
+        {
+            Some(OffloadAssignment::Device(grant)) => grant,
+            _ => panic!("expected slow grant"),
+        };
+        let fast = match scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(m1, MockWorkload::Graph)
+                    .with_units(OffloadCostUnits::new(4.0).unwrap())
+                    .with_exclusive_model(false),
+            )
+            .unwrap()
+        {
+            Some(OffloadAssignment::Device(grant)) => grant,
+            _ => panic!("expected fast grant"),
+        };
+
+        let model_eta = scheduler.predicted_completion_eta(m1).unwrap();
+        let drain_eta = scheduler.predicted_device_drain_eta().unwrap();
+        assert!(
+            model_eta <= Duration::from_millis(4) && drain_eta >= Duration::from_millis(15),
+            "expected model_eta ({model_eta:?}) to track earliest and drain_eta ({drain_eta:?}) to track latest"
+        );
+
+        let wait_sched = Arc::clone(&scheduler);
+        let waiter = thread::spawn(move || {
+            wait_sched
+                .schedule_blocking(
+                    OffloadRequest::new(m1, MockWorkload::Graph)
+                        .with_units(OffloadCostUnits::new(6.0).unwrap())
+                        .with_exclusive_model(false),
+                    None,
+                )
+                .unwrap()
+        });
+        while scheduler.queue_eta_snapshot().queued_dispatches == 0 {
+            thread::yield_now();
+        }
+
+        // Hold the state mutex while reading queue_eta_snapshot to prove it is lock-free.
+        let _guard = scheduler.inner.state.lock().unwrap();
+        let locked_snap = scheduler.queue_eta_snapshot();
+        assert_eq!(locked_snap.device_slots, NonZeroUsize::new(2));
+        assert_eq!(locked_snap.active_dispatches, 2);
+        assert_eq!(locked_snap.queued_dispatches, 1);
+        assert!(locked_snap.earliest_remaining.is_some());
+        assert!(locked_snap.earliest_remaining.unwrap() <= Duration::from_millis(4));
+        assert!(locked_snap.ewma_service_time.is_none());
+        drop(_guard);
+
+        drop(fast);
+        let third = waiter.join().unwrap();
+        let after_one = scheduler.queue_eta_snapshot();
+        assert_eq!(after_one.ewma_service_time, Some(Duration::from_millis(4)));
+
+        drop(slow);
+        drop(third);
+        let drained = scheduler.queue_eta_snapshot();
+        assert_eq!(drained.active_dispatches, 0);
+        assert_eq!(drained.queued_dispatches, 0);
+        assert!(drained.earliest_remaining.is_none());
+        assert!(drained.ewma_service_time.is_some());
     }
 
     #[test]

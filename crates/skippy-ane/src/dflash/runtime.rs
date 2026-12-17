@@ -31,6 +31,21 @@ use coreml::{
     CoreMlExecScratch, CoreMlLaneState, CoreMlModels, OutputKind, PredictOutput, ProposeBucketSpec,
 };
 
+#[cfg(feature = "ane-scheduler")]
+fn ane_model_key_for_package(
+    model: &Path,
+    layers: usize,
+    width: usize,
+    context: usize,
+    max_bucket_rows: usize,
+) -> AneModelKey {
+    let canonical = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
+    AneModelKey::from_name(&format!(
+        "dflash-l{layers}-w{width}-c{context}-r{max_bucket_rows}-{}",
+        canonical.display()
+    ))
+}
+
 struct FeatureRow {
     position: i32,
     values: Vec<u16>,
@@ -242,16 +257,9 @@ impl LaneSlot {
         let clear = self.pending_clear.swap(false, Ordering::AcqRel);
         let truncate_pos = self.pending_truncate.swap(i32::MAX, Ordering::AcqRel);
         if clear {
-            lane.coreml_state = coreml.new_lane_state();
-            lane.pending.clear();
-            lane.slots.fill(None);
+            clear_lane(lane, coreml);
         } else if truncate_pos < i32::MAX {
-            lane.pending.retain(|row| row.position < truncate_pos);
-            for slot in &mut lane.slots {
-                if slot.is_some_and(|value| value >= truncate_pos) {
-                    *slot = None;
-                }
-            }
+            truncate_lane(lane, truncate_pos);
         }
     }
 
@@ -318,6 +326,21 @@ impl LaneSlot {
         self.pending_clear.store(true, Ordering::SeqCst);
         std::sync::atomic::fence(Ordering::SeqCst);
         drop(self.try_checkout(coreml));
+    }
+
+    fn clear_if_generation(&self, expected: u64, coreml: &CoreMlModels) {
+        if self.generation() != expected {
+            return;
+        }
+        let mut lane = self.checkout_blocking(coreml);
+        if self
+            .generation
+            .compare_exchange(expected, expected + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        clear_lane(&mut lane, coreml);
     }
 
     fn reclaim(&mut self) {
@@ -439,6 +462,21 @@ impl PendingAneProposal {
             tokens,
             ingest_elapsed: self.ingest_elapsed,
         })
+    }
+}
+
+fn clear_lane(lane: &mut AneLane, coreml: &CoreMlModels) {
+    lane.coreml_state = coreml.new_lane_state();
+    lane.pending.clear();
+    lane.slots.fill(None);
+}
+
+fn truncate_lane(lane: &mut AneLane, truncate_pos: i32) {
+    lane.pending.retain(|row| row.position < truncate_pos);
+    for slot in &mut lane.slots {
+        if slot.is_some_and(|value| value >= truncate_pos) {
+            *slot = None;
+        }
     }
 }
 
@@ -1027,13 +1065,13 @@ impl AneDraft {
         };
         let max_proposals = coreml.max_proposals();
         #[cfg(feature = "ane-scheduler")]
-        let model_key = AneModelKey::from_name(&format!(
-            "dflash-l{}-w{}-c{}-r{}",
+        let model_key = ane_model_key_for_package(
+            model,
             profile.layers(),
             profile.width,
             context,
-            max_bucket_rows
-        ));
+            max_bucket_rows,
+        );
         #[cfg(feature = "ane-scheduler")]
         let exec_pool = scheduler
             .pool(model_key, vec![exec_scratch])
@@ -1110,6 +1148,13 @@ impl AneDraft {
         {
             None
         }
+    }
+
+    /// Lock-free point-in-time queue occupancy and ETA snapshot from the ANE
+    /// scheduler.
+    #[cfg(feature = "ane-scheduler")]
+    pub fn queue_eta_snapshot(&self) -> Option<skippy_ane_scheduler::OffloadQueueEta> {
+        Some(self.scheduler.queue_eta_snapshot())
     }
 
     #[cfg(feature = "ane-scheduler")]
@@ -1239,6 +1284,126 @@ impl AneDraft {
             .context("check out ANE DFlash execution scratch")?
     }
 
+    /// Executes optional pre-ingest truncation, pending feature ingest,
+    /// optional pre-propose truncation, and Core ML body proposal under one
+    /// `CheckedOutLane` checkout fenced by `expected_generation`.
+    /// Returns `Ok(None)` without mutating the lane when the lane is absent or
+    /// `generation != expected_generation`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-checkout fenced ANE body transaction across optional truncate, ingest, and propose"
+    )]
+    pub fn ingest_and_propose_body(
+        &self,
+        seq_id: i32,
+        expected_generation: u64,
+        clear_before_ingest: Option<u64>,
+        pending_ingest: Option<(u64, &[i32], &[f32])>,
+        clear_before_propose: Option<u64>,
+        anchor: i32,
+        anchor_position: u64,
+        max_drafts: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<PendingAneOutput>> {
+        let Ok(lane_idx) = self.lane_index(seq_id) else {
+            return Ok(None);
+        };
+        if self.lanes[lane_idx].generation() != expected_generation {
+            return Ok(None);
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("ANE DFlash body proposal cancelled");
+        }
+        let anchor_position = i32::try_from(anchor_position)
+            .context("ANE DFlash anchor position exceeds i32::MAX")?;
+        self.validate_propose_inputs(seq_id, anchor_position, max_drafts)?;
+        let ingest_rows = match pending_ingest {
+            Some((_, positions, features)) if !positions.is_empty() => {
+                let width = self
+                    .profile
+                    .feature_width()
+                    .context("invalid DFlash feature width")?;
+                validate_pending_rows(width, features, positions)?;
+                Some((width, positions, features))
+            }
+            _ => None,
+        };
+        #[cfg(feature = "ane-scheduler")]
+        {
+            let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), cancel)?;
+            self.exec_pool
+                .run_with(grant, |scratch, _grant| {
+                    self.ingest_and_propose_body_inner(
+                        scratch,
+                        lane_idx,
+                        expected_generation,
+                        clear_before_ingest,
+                        ingest_rows,
+                        clear_before_propose,
+                        anchor,
+                        anchor_position,
+                        max_drafts,
+                        cancel,
+                    )
+                })
+                .context("check out ANE DFlash execution scratch")?
+        }
+        #[cfg(not(feature = "ane-scheduler"))]
+        {
+            let mut scratch = self.exec_slot.checkout();
+            self.ingest_and_propose_body_inner(
+                &mut scratch,
+                lane_idx,
+                expected_generation,
+                clear_before_ingest,
+                ingest_rows,
+                clear_before_propose,
+                anchor,
+                anchor_position,
+                max_drafts,
+                cancel,
+            )
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "runs fenced truncate, ingest, and Core ML body proposal under one lane checkout"
+    )]
+    fn ingest_and_propose_body_inner(
+        &self,
+        scratch: &mut DraftExecScratch,
+        lane_idx: usize,
+        expected_generation: u64,
+        clear_before_ingest: Option<u64>,
+        pending_ingest: Option<(usize, &[i32], &[f32])>,
+        clear_before_propose: Option<u64>,
+        anchor: i32,
+        anchor_position: i32,
+        max_drafts: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<PendingAneOutput>> {
+        let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
+        if self.lanes[lane_idx].generation() != expected_generation {
+            return Ok(None);
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("ANE DFlash body proposal cancelled");
+        }
+        if let Some(from) = clear_before_ingest {
+            truncate_lane(&mut lane, i32::try_from(from).unwrap_or(i32::MAX));
+        }
+        if let Some((width, positions, features)) = pending_ingest {
+            buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
+        }
+        if let Some(from) = clear_before_propose {
+            truncate_lane(&mut lane, i32::try_from(from).unwrap_or(i32::MAX));
+        }
+        let pending =
+            self.propose_checked_out_lane(scratch, &mut lane, anchor_position, anchor, max_drafts)?;
+        pending.into_output().map(Some)
+    }
+
     fn propose_ane_inner(
         &self,
         scratch: &mut DraftExecScratch,
@@ -1254,6 +1419,18 @@ impl AneDraft {
         {
             return Ok(None);
         }
+        self.propose_checked_out_lane(scratch, &mut lane, anchor_position, anchor, max_tokens)
+            .map(Some)
+    }
+
+    fn propose_checked_out_lane(
+        &self,
+        scratch: &mut DraftExecScratch,
+        lane: &mut AneLane,
+        anchor_position: i32,
+        anchor: i32,
+        max_tokens: usize,
+    ) -> Result<PendingAneProposal> {
         let bucket_index = self.coreml.bucket_index_for(max_tokens);
         let bucket_rows = scratch.host.propose[bucket_index].rows;
         let mut pending_rows = std::mem::take(&mut scratch.host.pending_rows);
@@ -1265,7 +1442,7 @@ impl AneDraft {
                         let take = lane.pending.len().min(chunk_rows);
                         pending_rows.clear();
                         pending_rows.extend(lane.pending.drain(..take));
-                        self.run_ingest_chunk(scratch, &mut lane, &pending_rows)?;
+                        self.run_ingest_chunk(scratch, lane, &pending_rows)?;
                     }
                 } else {
                     while lane.pending.len() > bucket_rows {
@@ -1274,7 +1451,7 @@ impl AneDraft {
                         let after = pending_rows.last().expect("nonempty chunk").position + 1;
                         let _ = self.run_predict(
                             scratch,
-                            &mut lane,
+                            lane,
                             bucket_index,
                             after,
                             self.profile.mask_token as i32,
@@ -1297,7 +1474,7 @@ impl AneDraft {
         pending_rows.extend(lane.pending.drain(..));
         let outcome = self.run_predict(
             scratch,
-            &mut lane,
+            lane,
             bucket_index,
             anchor_position,
             anchor,
@@ -1306,13 +1483,13 @@ impl AneDraft {
         pending_rows.clear();
         scratch.host.pending_rows = pending_rows;
         let raw = outcome?;
-        Ok(Some(PendingAneProposal {
+        Ok(PendingAneProposal {
             raw,
             output_projector: self.output_projector.clone(),
             max_tokens,
             vocabulary: self.profile.vocabulary,
             ingest_elapsed,
-        }))
+        })
     }
 
     fn validate_propose_inputs(
@@ -1474,6 +1651,14 @@ impl AneDraft {
     pub fn clear(&self, seq_id: i32) {
         if let Ok(lane) = self.lane_index(seq_id) {
             self.lanes[lane].clear(&self.coreml);
+        }
+    }
+
+    /// Clears the lane only if `seq_id` exists and its current generation
+    /// matches `expected`, incrementing its generation on clear.
+    pub fn clear_if_generation(&self, seq_id: i32, expected: u64) {
+        if let Ok(lane) = self.lane_index(seq_id) {
+            self.lanes[lane].clear_if_generation(expected, &self.coreml);
         }
     }
 
@@ -1742,6 +1927,33 @@ mod runtime_tests {
         drop(grant);
         assert_eq!(scheduler.snapshot().active, 0);
         let _ = LatencyBoundedAnePolicy::name;
+        Ok(())
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    #[test]
+    fn ane_model_key_distinguishes_same_shape_packages_and_canonicalises_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pkg_a = dir.path().join("a.mlmodelc");
+        let pkg_b = dir.path().join("b.mlmodelc");
+        std::fs::create_dir(&pkg_a)?;
+        std::fs::create_dir(&pkg_b)?;
+        let alias_a = dir.path().join(".").join("a.mlmodelc");
+
+        let cases = [
+            (
+                &pkg_a,
+                &pkg_b,
+                false,
+                "distinct packages with identical shapes",
+            ),
+            (&pkg_a, &alias_a, true, "canonical alias to same package"),
+        ];
+        for (lhs, rhs, expect_equal, label) in cases {
+            let key_lhs = ane_model_key_for_package(lhs, 5, 2048, 256, 16);
+            let key_rhs = ane_model_key_for_package(rhs, 5, 2048, 256, 16);
+            assert_eq!(key_lhs == key_rhs, expect_equal, "{label}");
+        }
         Ok(())
     }
 
@@ -2304,6 +2516,147 @@ mod runtime_tests {
             .finish_with_cancel(Some(&cancel))
             .expect_err("pre-cancelled finish should fail before calling projector");
         assert!(err.to_string().contains("cancelled"));
+        Ok(())
+    }
+
+    #[test]
+    fn clear_if_generation_ignores_stale_and_clears_matching_generation() -> Result<()> {
+        struct DummyProjector;
+        impl OutputHeadProjector for DummyProjector {
+            fn project_argmax(
+                &self,
+                _hidden: &[f32],
+                rows: usize,
+                _width: usize,
+            ) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        #[cfg(feature = "ane-scheduler")]
+        let (_dir, draft) =
+            build_mock_draft(None, Some(Arc::new(DummyProjector)), test_scheduler())?;
+        #[cfg(not(feature = "ane-scheduler"))]
+        let (_dir, draft) = build_mock_draft(None, Some(Arc::new(DummyProjector)))?;
+
+        draft.ingest(0, &[0.1, 0.2, 0.3, 0.4], &[0, 1])?;
+        assert_eq!(draft.lane_generation(0)?, 0);
+
+        // Stale generation and missing lane must be no-ops.
+        draft.clear_if_generation(0, 1);
+        draft.clear_if_generation(99, 0);
+        assert_eq!(draft.lane_generation(0)?, 0);
+        {
+            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            assert_eq!(lane.pending.len(), 2);
+        }
+
+        // Matching generation clears pending/slots and increments generation.
+        draft.clear_if_generation(0, 0);
+        assert_eq!(draft.lane_generation(0)?, 1);
+        {
+            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            assert!(lane.pending.is_empty());
+            assert!(lane.slots.iter().all(Option::is_none));
+        }
+
+        // Repeated clear with now-stale generation 0 must remain a no-op.
+        draft.ingest(0, &[0.5, 0.6], &[0])?;
+        draft.clear_if_generation(0, 0);
+        assert_eq!(draft.lane_generation(0)?, 1);
+        {
+            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            assert_eq!(lane.pending.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ingest_and_propose_body_fences_generation_in_single_checkout() -> Result<()> {
+        struct DummyProjector;
+        impl OutputHeadProjector for DummyProjector {
+            fn project_argmax(
+                &self,
+                _hidden: &[f32],
+                rows: usize,
+                _width: usize,
+            ) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        #[cfg(feature = "ane-scheduler")]
+        let (_dir, draft) =
+            build_mock_draft(None, Some(Arc::new(DummyProjector)), test_scheduler())?;
+        #[cfg(not(feature = "ane-scheduler"))]
+        let (_dir, draft) = build_mock_draft(None, Some(Arc::new(DummyProjector)))?;
+
+        draft.ingest(0, &[0.1, 0.2, 0.3, 0.4], &[0, 1])?;
+        let gen0 = draft.lane_generation(0)?;
+
+        // Absent lane and stale generation return Ok(None) without mutating the lane.
+        assert!(
+            draft
+                .ingest_and_propose_body(99, gen0, None, None, None, 0, 2, 1, None)?
+                .is_none()
+        );
+        assert!(
+            draft
+                .ingest_and_propose_body(
+                    0,
+                    gen0 + 1,
+                    Some(0),
+                    Some((3, &[2], &[0.5, 0.6])),
+                    None,
+                    0,
+                    3,
+                    1,
+                    None,
+                )?
+                .is_none()
+        );
+        {
+            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            assert_eq!(
+                lane.pending
+                    .iter()
+                    .map(|row| row.position)
+                    .collect::<Vec<_>>(),
+                vec![0, 1]
+            );
+        }
+
+        // Matching generation executes truncate + ingest + truncate + propose in one checkout.
+        let output = draft
+            .ingest_and_propose_body(
+                0,
+                gen0,
+                Some(1),
+                Some((4, &[1, 2, 3], &[0.5, 0.6, 0.7, 0.8, 0.9, 1.0])),
+                Some(3),
+                0,
+                3,
+                2,
+                None,
+            )?
+            .expect("matching generation should produce body output");
+        assert!(matches!(
+            output,
+            PendingAneOutput::HiddenStates {
+                rows: 2,
+                width: 2,
+                ..
+            }
+        ));
+        assert_eq!(draft.lane_generation(0)?, gen0);
+        {
+            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            assert!(lane.pending.is_empty());
+            assert_eq!(
+                lane.slots,
+                vec![Some(0), Some(1), Some(2), None, None, None, None, None]
+            );
+        }
         Ok(())
     }
 }

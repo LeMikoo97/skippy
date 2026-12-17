@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+pub use skippy_offload::OffloadQueueEta;
 use skippy_offload::{
     OffloadAssignment, OffloadCostModel, OffloadDecision, OffloadGrant, OffloadHintGuard,
     OffloadPolicy, OffloadPool, OffloadPoolError, OffloadPoolOutcome, OffloadPoolRunError,
@@ -381,6 +382,11 @@ impl AneScheduler {
     /// finish, or `None` if the ANE is idle.
     pub fn predicted_device_drain_eta(&self) -> Option<Duration> {
         self.inner.predicted_device_drain_eta()
+    }
+
+    /// Lock-free point-in-time queue occupancy and ETA snapshot.
+    pub fn queue_eta_snapshot(&self) -> OffloadQueueEta {
+        self.inner.queue_eta_snapshot()
     }
 
     /// Replace the live [`AneHostMetrics`] source at runtime and immediately
