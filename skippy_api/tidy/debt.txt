@@ -1,4 +1,7 @@
 # Outstanding clang-tidy debt for Wave 1 (enforced by just skippy-llama-api-tidy).
+# Counts are ceilings, not exact matches: clang-tidy versions emit slightly
+# different finding counts (CI pins LLVM 22, which reports 64
+# skippy-explicit-narrowing, while Homebrew LLVM 23 reports 65).
 skippy-const-native-mutation 1
 skippy-explicit-narrowing 64
 skippy-no-failure-optional 2
