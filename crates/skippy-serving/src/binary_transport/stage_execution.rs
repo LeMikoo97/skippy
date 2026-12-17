@@ -1210,6 +1210,7 @@ pub(in crate::binary_transport) fn first_decode_message_with_full_prompt_sideban
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     }
 }
 
@@ -1583,6 +1584,7 @@ mod tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         }
     }
 

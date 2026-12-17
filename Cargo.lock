@@ -6161,6 +6161,7 @@ dependencies = [
  "sha2 0.10.9",
  "skippy-events",
  "skippy-guardrails",
+ "skippy-trace",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tower",
@@ -6375,6 +6376,7 @@ dependencies = [
  "serde",
  "serde_json",
  "skippy-tokenizer",
+ "skippy-trace",
 ]
 
 [[package]]
@@ -6518,13 +6520,13 @@ dependencies = [
  "skippy-runtime",
  "skippy-scheduler",
  "skippy-tokenizer",
+ "skippy-trace",
  "socket2",
  "tempfile",
  "tokio",
  "tonic",
  "tower",
  "tracing",
- "tracy-client",
  "uuid",
  "windows-sys 0.101.0",
 ]
@@ -6563,6 +6565,23 @@ version = "0.80.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "skippy-trace"
+version = "0.80.0"
+dependencies = [
+ "opentelemetry-proto",
+ "prost",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tracy-client",
+ "uuid",
 ]
 
 [[package]]

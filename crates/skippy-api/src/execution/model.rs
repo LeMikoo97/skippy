@@ -201,6 +201,7 @@ pub(super) fn model_request(
             mtp_source: MtpSource::Disabled,
             recurrent_rollback_tokens: 0,
             metrics_otlp_grpc: None,
+            trace: Default::default(),
             telemetry_queue_capacity: 0,
             telemetry_level: telemetry.level,
             session_lifecycle_observer: None,

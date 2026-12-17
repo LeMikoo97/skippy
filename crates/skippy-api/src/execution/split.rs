@@ -176,6 +176,7 @@ fn worker_options(
         bind_addr,
         tuning: Default::default(),
         metrics_otlp_grpc: None,
+        trace: Default::default(),
         telemetry_queue_capacity: 0,
         telemetry_level: skippy_serving::telemetry::TelemetryLevel::Off,
         reply_credit_limit: None,

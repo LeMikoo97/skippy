@@ -416,6 +416,7 @@ pub(super) fn restore_prefill_decode_as_decode_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: message.trace_context,
     }
 }
 
@@ -476,6 +477,7 @@ mod tests {
             activation: vec![1, 2, 3, 4],
             readout_tokens: Vec::new(),
             raw_bytes: vec![5, 6, 7, 8],
+            trace_context: None,
         };
 
         let original = message.clone();

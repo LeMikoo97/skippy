@@ -236,6 +236,7 @@ mod tests {
 
     use super::*;
     use crate::binary_transport::stage_execution::prefix_cache_test_config;
+    #[cfg(feature = "trace")]
     use crate::binary_transport::stage_execution::{
         binary_message_attrs, binary_message_session_id,
     };
@@ -261,6 +262,7 @@ mod tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         }
     }
 
@@ -421,6 +423,7 @@ mod tests {
         assert!(error.to_string().contains("timed out"));
     }
 
+    #[cfg(feature = "trace")]
     fn failing_write_pair() -> TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -452,6 +455,7 @@ mod tests {
         client
     }
 
+    #[cfg(feature = "trace")]
     fn forward_error_peer() -> PeerConfig {
         PeerConfig {
             persistent_lane_marker: false,
@@ -461,6 +465,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "trace")]
     fn run_forward_job(
         client: &mut TcpStream,
         telemetry: &Telemetry,
@@ -488,6 +493,7 @@ mod tests {
     /// span (same name and timing semantics) and additively emit the
     /// normal-level failure event carrying the frame's request/session
     /// identity, the intended downstream identity and the error chain.
+    #[cfg(feature = "trace")]
     #[test]
     fn forward_failure_preserves_write_span_and_emits_identity_error_event() {
         let mut client = failing_write_pair();
@@ -540,6 +546,7 @@ mod tests {
     /// At `Summary` telemetry the failure event still fires with full
     /// identity, while the debug-only write span stays suppressed — that is
     /// the documented level contract for downstream forward failures.
+    #[cfg(feature = "trace")]
     #[test]
     fn forward_failure_event_fires_at_summary_level_without_debug_span() {
         let mut client = failing_write_pair();
