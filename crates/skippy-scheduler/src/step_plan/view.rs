@@ -334,6 +334,8 @@ pub enum ViewError {
     InvalidCaptureDelta,
     /// An offer reaches past what is left of its prompt.
     OfferPastPrompt,
+    /// The generating requests need more target rows than `usize` can count.
+    RowsOverflow,
 }
 
 impl<'a> StepView<'a> {
@@ -357,6 +359,14 @@ impl<'a> StepView<'a> {
         {
             return Err(ViewError::NoWork);
         }
+        // The row totals are summed unchecked by every accessor and planner,
+        // so the view refuses a total that cannot be represented.
+        generating
+            .iter()
+            .try_fold(0usize, |total, request| {
+                total.checked_add(request.step_rows())
+            })
+            .ok_or(ViewError::RowsOverflow)?;
         if waiting.iter().any(|prompt| {
             prompt
                 .offer

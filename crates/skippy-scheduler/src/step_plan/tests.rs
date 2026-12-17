@@ -86,6 +86,26 @@ fn a_view_with_nothing_to_run_is_refused() {
 }
 
 #[test]
+fn a_view_whose_row_total_overflows_is_refused() {
+    let window = |tokens| GeneratingRequest {
+        mode: GenerationMode::VerifyWindow(VerifyWindow {
+            window_tokens: NonZeroUsize::new(tokens).unwrap(),
+            align_group: 0,
+        }),
+        ..generating(1, 0)[0]
+    };
+    let overflowing = [window(usize::MAX), window(2)];
+    assert_eq!(
+        StepView::new(&overflowing, &[], limits()).err(),
+        Some(ViewError::RowsOverflow)
+    );
+    let fitting = [window(32), window(32)];
+    let view = StepView::new(&fitting, &[], limits()).unwrap();
+    assert_eq!(view.generation_rows(), 64);
+    assert_eq!(view.verify_rows(), 64);
+}
+
+#[test]
 fn an_offer_floor_cannot_exceed_the_offer() {
     assert_eq!(ChunkOffer::at_least(n(10), n(11)), Err(OfferBelowFloor));
     assert_eq!(ChunkOffer::at_least(n(10), n(10)).unwrap().floor(), 10);
