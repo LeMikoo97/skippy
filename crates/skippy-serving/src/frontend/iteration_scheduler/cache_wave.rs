@@ -88,6 +88,8 @@ mod tests {
             direct_iterations: VecDeque::new(),
             verifications: VecDeque::new(),
             drafts: VecDeque::new(),
+            deferred_commands: VecDeque::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
             max_verify_iteration_tokens: 512,
             skipped_singleton_verify: false,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -145,7 +147,7 @@ mod tests {
                 control: None,
                 run: Box::new(move |_| {
                     observed.store(true, Ordering::Release);
-                    Duration::ZERO
+                    RuntimeOperationMetrics::from_compute(Duration::ZERO)
                 }),
             },
         );
@@ -177,7 +179,7 @@ mod tests {
                 control: None,
                 run: Box::new(move |_| {
                     observed.store(true, Ordering::Release);
-                    Duration::ZERO
+                    RuntimeOperationMetrics::from_compute(Duration::ZERO)
                 }),
             },
         );
@@ -207,7 +209,7 @@ mod tests {
                 control: None,
                 run: Box::new(move |_| {
                     observed.store(true, Ordering::Release);
-                    Duration::ZERO
+                    RuntimeOperationMetrics::from_compute(Duration::ZERO)
                 }),
             },
             skippy_scheduler::CacheAffinity::default(),

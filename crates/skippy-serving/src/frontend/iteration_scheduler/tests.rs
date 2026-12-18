@@ -109,6 +109,8 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
             direct_iterations: VecDeque::new(),
             verifications: VecDeque::new(),
             drafts: VecDeque::new(),
+            deferred_commands: VecDeque::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
             max_verify_iteration_tokens: 512,
             skipped_singleton_verify: false,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -144,7 +146,7 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
             run: Box::new(move |_| {
                 worker_blocked.send(()).unwrap();
                 release_worker_rx.recv().unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         }))
         .unwrap();
@@ -296,6 +298,8 @@ fn server_scheduler_worker_batches_and_completes_default_generations() {
         direct_iterations: VecDeque::new(),
         verifications: VecDeque::new(),
         drafts: VecDeque::new(),
+        deferred_commands: VecDeque::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
         max_verify_iteration_tokens: 512,
         skipped_singleton_verify: false,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -416,6 +420,8 @@ fn token_control_is_applied_without_blocking_the_scheduler_iteration() {
         direct_iterations: VecDeque::new(),
         verifications: VecDeque::new(),
         drafts: VecDeque::new(),
+        deferred_commands: VecDeque::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
         max_verify_iteration_tokens: 512,
         skipped_singleton_verify: false,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -540,6 +546,8 @@ fn resumed_request_cancellation_leaves_runtime_for_caller_cleanup() {
         direct_iterations: VecDeque::new(),
         verifications: VecDeque::new(),
         drafts: VecDeque::new(),
+        deferred_commands: VecDeque::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
         max_verify_iteration_tokens: 512,
         skipped_singleton_verify: false,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -607,6 +615,8 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             direct_iterations: VecDeque::new(),
             verifications: VecDeque::new(),
             drafts: VecDeque::new(),
+            deferred_commands: VecDeque::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
             max_verify_iteration_tokens: 512,
             skipped_singleton_verify: false,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -665,6 +675,8 @@ fn detached_runtime_operation_returns_before_work_completes() {
             direct_iterations: VecDeque::new(),
             verifications: VecDeque::new(),
             drafts: VecDeque::new(),
+            deferred_commands: VecDeque::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
             max_verify_iteration_tokens: 512,
             skipped_singleton_verify: false,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -820,6 +832,8 @@ fn full_direct_wave_suppresses_cache_runtime_while_direct_queue_is_temporarily_e
         direct_iterations: VecDeque::new(),
         verifications: VecDeque::new(),
         drafts: VecDeque::new(),
+        deferred_commands: VecDeque::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
         max_verify_iteration_tokens: 512,
         skipped_singleton_verify: false,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -850,7 +864,7 @@ fn full_direct_wave_suppresses_cache_runtime_while_direct_queue_is_temporarily_e
             control: None,
             run: Box::new(move |_| {
                 selected.send(()).unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         },
         skippy_scheduler::CacheAffinity::default(),
@@ -879,6 +893,8 @@ fn resident_kv_does_not_engage_direct_wave_gate() {
         direct_iterations: VecDeque::new(),
         verifications: VecDeque::new(),
         drafts: VecDeque::new(),
+        deferred_commands: VecDeque::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
         max_verify_iteration_tokens: 512,
         skipped_singleton_verify: false,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -909,7 +925,7 @@ fn resident_kv_does_not_engage_direct_wave_gate() {
             control: None,
             run: Box::new(move |_| {
                 selected.send(()).unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         },
         skippy_scheduler::CacheAffinity::default(),
@@ -1079,6 +1095,8 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             direct_iterations: VecDeque::new(),
             verifications: VecDeque::new(),
             drafts: VecDeque::new(),
+            deferred_commands: VecDeque::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
             max_verify_iteration_tokens: 512,
             skipped_singleton_verify: false,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -1114,7 +1132,7 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             run: Box::new(move |_| {
                 worker_blocked.send(()).unwrap();
                 release_worker_rx.recv().unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         }))
         .unwrap();
@@ -1140,7 +1158,9 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             kind: RuntimeOperationKind::Mutation,
             label: "panic-test",
             control: None,
-            run: Box::new(|_| -> Duration { panic!("injected scheduler worker panic") }),
+            run: Box::new(|_| -> RuntimeOperationMetrics {
+                panic!("injected scheduler worker panic")
+            }),
         }))
         .unwrap();
     release_worker.send(()).unwrap();
@@ -1212,6 +1232,8 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
             direct_iterations: VecDeque::new(),
             verifications: VecDeque::new(),
             drafts: VecDeque::new(),
+            deferred_commands: VecDeque::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
             max_verify_iteration_tokens: 512,
             skipped_singleton_verify: false,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -1248,7 +1270,7 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
             run: Box::new(move |_| {
                 let _guard = run_guard;
                 ran.send(()).unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         }))
         .unwrap();
@@ -1270,7 +1292,7 @@ fn capture_operation(counter: &Arc<AtomicUsize>, label: &'static str) -> Runtime
         control: None,
         run: Box::new(move |_| {
             let _guard = guard;
-            Duration::ZERO
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
         }),
     }
 }
@@ -1318,6 +1340,8 @@ fn scheduler_worker_keeps_serving_after_an_operation_panics() {
             direct_iterations: VecDeque::new(),
             verifications: VecDeque::new(),
             drafts: VecDeque::new(),
+            deferred_commands: VecDeque::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
             max_verify_iteration_tokens: 512,
             skipped_singleton_verify: false,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -1390,6 +1414,8 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
             direct_iterations: VecDeque::new(),
             verifications: VecDeque::new(),
             drafts: VecDeque::new(),
+            deferred_commands: VecDeque::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
             max_verify_iteration_tokens: 512,
             skipped_singleton_verify: false,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),

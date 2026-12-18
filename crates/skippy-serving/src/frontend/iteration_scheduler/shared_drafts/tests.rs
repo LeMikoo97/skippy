@@ -155,7 +155,7 @@ fn mutations_respect_draft_session_barriers_and_shutdown_returns_errors() {
             control: None,
             run: Box::new(move |_| {
                 sender.send("b").unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         },
     ));
@@ -167,7 +167,7 @@ fn mutations_respect_draft_session_barriers_and_shutdown_returns_errors() {
         control: None,
         run: Box::new(move |_| {
             send.send("global").unwrap();
-            Duration::ZERO
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
         }),
     }));
     assert_eq!(receive.recv().unwrap(), "global");

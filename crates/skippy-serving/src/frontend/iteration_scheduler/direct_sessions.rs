@@ -5,35 +5,86 @@
 //! the generated tokens that will share its step.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, RwLock};
+#[cfg(test)]
 use std::time::Duration;
 
+use super::SchedulerCommand;
 use skippy_runtime::{OffPrimaryQueueEta, OffPrimaryTelemetry};
 
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 #[derive(Default)]
-pub(crate) struct DirectSessions {
+pub(crate) struct CacheAligned<T>(pub(crate) T);
+
+#[derive(Default)]
+struct AdmissionCounters {
     prefilling: AtomicUsize,
     generating: AtomicUsize,
     speculating: AtomicUsize,
     off_primary_speculating: AtomicUsize,
+}
+
+#[derive(Default)]
+pub(super) struct InFlightWaveState {
     off_primary_drafting: AtomicUsize,
-    off_primary_telemetry: RwLock<Option<OffPrimaryTelemetry>>,
+    off_primary_cycling: AtomicUsize,
+    gather_parked: AtomicBool,
+}
+
+#[derive(Default)]
+struct TelemetrySlot {
+    has_provider: AtomicBool,
+    provider: RwLock<Option<OffPrimaryTelemetry>>,
+}
+
+#[derive(Default)]
+pub(crate) struct DirectSessions {
+    counters: CacheAligned<AdmissionCounters>,
+    in_flight: CacheAligned<InFlightWaveState>,
+    off_primary_telemetry: CacheAligned<TelemetrySlot>,
 }
 
 impl fmt::Debug for DirectSessions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DirectSessions")
-            .field("prefilling", &self.prefilling.load(Ordering::Relaxed))
-            .field("generating", &self.generating.load(Ordering::Relaxed))
-            .field("speculating", &self.speculating.load(Ordering::Relaxed))
+            .field(
+                "prefilling",
+                &self.counters.0.prefilling.load(Ordering::Relaxed),
+            )
+            .field(
+                "generating",
+                &self.counters.0.generating.load(Ordering::Relaxed),
+            )
+            .field(
+                "speculating",
+                &self.counters.0.speculating.load(Ordering::Relaxed),
+            )
             .field(
                 "off_primary_speculating",
-                &self.off_primary_speculating.load(Ordering::Relaxed),
+                &self
+                    .counters
+                    .0
+                    .off_primary_speculating
+                    .load(Ordering::Relaxed),
             )
             .field(
                 "off_primary_drafting",
-                &self.off_primary_drafting.load(Ordering::Relaxed),
+                &self
+                    .in_flight
+                    .0
+                    .off_primary_drafting
+                    .load(Ordering::Relaxed),
+            )
+            .field(
+                "off_primary_cycling",
+                &self.in_flight.0.off_primary_cycling.load(Ordering::Relaxed),
+            )
+            .field(
+                "gather_parked",
+                &self.in_flight.0.gather_parked.load(Ordering::Relaxed),
             )
             .finish()
     }
@@ -42,53 +93,93 @@ impl fmt::Debug for DirectSessions {
 impl DirectSessions {
     /// Sessions whose next direct iteration is on its way.
     pub(super) fn expected(&self) -> usize {
-        self.prefilling
+        self.counters
+            .0
+            .prefilling
             .load(Ordering::Relaxed)
-            .saturating_add(self.generating.load(Ordering::Relaxed))
+            .saturating_add(self.counters.0.generating.load(Ordering::Relaxed))
     }
 
     /// Sessions generating tokens.
     pub(super) fn generating(&self) -> usize {
-        self.generating.load(Ordering::Relaxed)
+        self.counters.0.generating.load(Ordering::Relaxed)
     }
 
     /// Sessions actively running speculative draft/verify windows.
     pub(super) fn speculating(&self) -> usize {
-        self.speculating.load(Ordering::Relaxed)
+        self.counters.0.speculating.load(Ordering::Relaxed)
     }
 
     /// Speculative sessions whose draft backend executes off the primary GPU.
     pub(super) fn off_primary_speculating(&self) -> usize {
-        self.off_primary_speculating.load(Ordering::Relaxed)
+        self.counters
+            .0
+            .off_primary_speculating
+            .load(Ordering::Relaxed)
     }
 
     /// Sessions currently executing an off-primary draft call.
     pub(super) fn off_primary_drafting(&self) -> usize {
-        self.off_primary_drafting.load(Ordering::Relaxed)
+        self.in_flight.0.off_primary_drafting.load(Ordering::SeqCst)
+    }
+
+    /// Active off-primary peers carrying a wave lease across draft and verify.
+    pub(super) fn off_primary_cycling(&self) -> usize {
+        self.in_flight.0.off_primary_cycling.load(Ordering::SeqCst)
+    }
+
+    /// Total off-primary peers in flight (explicit drafting guards plus wave leases).
+    pub(super) fn in_flight_off_primary(&self) -> usize {
+        self.off_primary_drafting()
+            .saturating_add(self.off_primary_cycling())
+    }
+
+    /// Records whether the scheduler worker is parked gathering a verify cohort.
+    pub(super) fn set_gather_parked(&self, parked: bool) {
+        self.in_flight
+            .0
+            .gather_parked
+            .store(parked, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_gather_parked(&self) -> bool {
+        self.in_flight.0.gather_parked.load(Ordering::SeqCst)
     }
 
     /// Whether an off-primary draft telemetry provider is currently installed.
     pub(super) fn has_off_primary_telemetry(&self) -> bool {
         self.off_primary_telemetry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+            .0
+            .has_provider
+            .load(Ordering::Acquire)
     }
 
     /// Installs or clears the optional off-primary draft telemetry provider.
     pub(super) fn set_off_primary_telemetry(&self, provider: Option<OffPrimaryTelemetry>) {
         let mut slot = self
             .off_primary_telemetry
+            .0
+            .provider
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.off_primary_telemetry
+            .0
+            .has_provider
+            .store(provider.is_some(), Ordering::Release);
         *slot = provider;
     }
 
     /// Queries the optional off-primary queue ETA snapshot, if any.
     pub(super) fn off_primary_queue_eta(&self) -> Option<OffPrimaryQueueEta> {
+        if !self.has_off_primary_telemetry() {
+            return None;
+        }
         let provider = {
             let slot = self
                 .off_primary_telemetry
+                .0
+                .provider
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.clone()
@@ -97,6 +188,7 @@ impl DirectSessions {
     }
 
     /// Queries the optional off-primary draft completion ETA provider, if any.
+    #[cfg(test)]
     pub(super) fn predicted_off_primary_draft_eta(&self) -> Option<Duration> {
         self.off_primary_queue_eta()
             .and_then(|eta| eta.earliest_remaining.or(eta.ewma_service_time))
@@ -104,11 +196,116 @@ impl DirectSessions {
 
     fn counter(&self, role: DirectRole) -> &AtomicUsize {
         match role {
-            DirectRole::Prefilling => &self.prefilling,
-            DirectRole::Generating => &self.generating,
-            DirectRole::Speculating => &self.speculating,
-            DirectRole::OffPrimarySpeculating => &self.off_primary_speculating,
-            DirectRole::OffPrimaryDrafting => &self.off_primary_drafting,
+            DirectRole::Prefilling => &self.counters.0.prefilling,
+            DirectRole::Generating => &self.counters.0.generating,
+            DirectRole::Speculating => &self.counters.0.speculating,
+            DirectRole::OffPrimarySpeculating => &self.counters.0.off_primary_speculating,
+            DirectRole::OffPrimaryDrafting => &self.in_flight.0.off_primary_drafting,
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn release_cycling_peer(
+    sessions: &DirectSessions,
+    wake_tx: &std_mpsc::SyncSender<SchedulerCommand>,
+) {
+    sessions
+        .in_flight
+        .0
+        .off_primary_cycling
+        .fetch_sub(1, Ordering::SeqCst);
+    if sessions.in_flight.0.gather_parked.load(Ordering::SeqCst) {
+        let _ = wake_tx.try_send(SchedulerCommand::OffPrimaryPeerExited);
+    }
+}
+
+/// RAII lease keeping an off-primary peer counted in `off_primary_cycling`
+/// across prepare, execution, and verify submission.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct OffPrimaryWaveLease {
+    sessions: Arc<DirectSessions>,
+    wake_tx: std_mpsc::SyncSender<SchedulerCommand>,
+    armed: bool,
+}
+
+impl fmt::Debug for OffPrimaryWaveLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OffPrimaryWaveLease")
+            .field("armed", &self.armed)
+            .finish()
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl OffPrimaryWaveLease {
+    pub(crate) fn mint(
+        sessions: &Arc<DirectSessions>,
+        wake_tx: std_mpsc::SyncSender<SchedulerCommand>,
+    ) -> Self {
+        sessions
+            .in_flight
+            .0
+            .off_primary_cycling
+            .fetch_add(1, Ordering::SeqCst);
+        Self {
+            sessions: Arc::clone(sessions),
+            wake_tx,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn into_verify_submission(mut self) -> ConsumedWaveLease {
+        self.armed = false;
+        ConsumedWaveLease {
+            sessions: Arc::clone(&self.sessions),
+            wake_tx: self.wake_tx.clone(),
+            armed: true,
+        }
+    }
+}
+
+impl Drop for OffPrimaryWaveLease {
+    fn drop(&mut self) {
+        if self.armed {
+            release_cycling_peer(&self.sessions, &self.wake_tx);
+        }
+    }
+}
+
+/// Verification-owned portion of [`OffPrimaryWaveLease`] that keeps
+/// `off_primary_cycling` elevated while a verify waits in the queue.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct ConsumedWaveLease {
+    sessions: Arc<DirectSessions>,
+    wake_tx: std_mpsc::SyncSender<SchedulerCommand>,
+    armed: bool,
+}
+
+impl fmt::Debug for ConsumedWaveLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsumedWaveLease")
+            .field("armed", &self.armed)
+            .finish()
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ConsumedWaveLease {
+    pub(crate) fn into_next_wave(mut self) -> OffPrimaryWaveLease {
+        self.armed = false;
+        OffPrimaryWaveLease {
+            sessions: Arc::clone(&self.sessions),
+            wake_tx: self.wake_tx.clone(),
+            armed: true,
+        }
+    }
+}
+
+impl Drop for ConsumedWaveLease {
+    fn drop(&mut self) {
+        if self.armed {
+            release_cycling_peer(&self.sessions, &self.wake_tx);
         }
     }
 }
@@ -156,9 +353,13 @@ impl Drop for DirectSession {
 #[cfg(test)]
 mod tests {
     use super::{
-        DirectRole, DirectSession, DirectSessions, OffPrimaryQueueEta, OffPrimaryTelemetry,
+        AdmissionCounters, CacheAligned, DirectRole, DirectSession, DirectSessions,
+        InFlightWaveState, OffPrimaryQueueEta, OffPrimaryTelemetry, OffPrimaryWaveLease,
+        SchedulerCommand,
     };
+    use std::mem::align_of;
     use std::sync::Arc;
+    use std::sync::mpsc as std_mpsc;
 
     #[test]
     fn sessions_count_while_their_guards_live() {
@@ -214,5 +415,50 @@ mod tests {
             ),
             (0, 0, 0, None)
         );
+    }
+
+    #[test]
+    fn cache_aligned_uses_target_cache_line_alignment() {
+        let expected = if cfg!(target_arch = "aarch64") {
+            128
+        } else {
+            64
+        };
+        assert_eq!(align_of::<CacheAligned<AdmissionCounters>>(), expected);
+        assert_eq!(align_of::<CacheAligned<InFlightWaveState>>(), expected);
+    }
+
+    #[test]
+    fn off_primary_wave_lease_stays_elevated_and_wakes_parked_gather_on_exit() {
+        let sessions = Arc::new(DirectSessions::default());
+        let (tx, rx) = std_mpsc::sync_channel(4);
+        let lease = OffPrimaryWaveLease::mint(&sessions, tx.clone());
+        assert_eq!(sessions.off_primary_cycling(), 1);
+        assert_eq!(sessions.in_flight_off_primary(), 1);
+
+        let consumed = lease.into_verify_submission();
+        assert_eq!(sessions.off_primary_cycling(), 1);
+        assert!(rx.try_recv().is_err());
+
+        sessions.set_gather_parked(true);
+        let next_wave = consumed.into_next_wave();
+        assert_eq!(sessions.off_primary_cycling(), 1);
+        assert!(rx.try_recv().is_err());
+
+        drop(next_wave);
+        assert_eq!(sessions.off_primary_cycling(), 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SchedulerCommand::OffPrimaryPeerExited)
+        ));
+
+        let lease2 = OffPrimaryWaveLease::mint(&sessions, tx);
+        let consumed2 = lease2.into_verify_submission();
+        drop(consumed2);
+        assert_eq!(sessions.off_primary_cycling(), 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SchedulerCommand::OffPrimaryPeerExited)
+        ));
     }
 }

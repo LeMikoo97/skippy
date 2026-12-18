@@ -11,6 +11,8 @@ fn worker(commands: std_mpsc::Receiver<SchedulerCommand>) -> SchedulerWorker {
         direct_iterations: VecDeque::new(),
         verifications: VecDeque::new(),
         drafts: VecDeque::new(),
+        deferred_commands: VecDeque::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
         max_verify_iteration_tokens: 512,
         skipped_singleton_verify: false,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),

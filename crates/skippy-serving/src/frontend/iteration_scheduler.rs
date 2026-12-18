@@ -14,7 +14,7 @@ pub(crate) mod shared_drafts;
 pub(crate) mod shared_verification;
 mod step_planner;
 use shared_drafts::DraftOperation;
-use shared_verification::VerificationOperation;
+use shared_verification::{VerificationOperation, VerifyCostEstimator};
 mod step_telemetry;
 
 use self::batch_policy::{
@@ -235,7 +235,23 @@ fn ensure_direct_iteration_active(
     Ok(())
 }
 
-type RuntimeOperationFn = Box<dyn FnOnce(&Arc<Mutex<RuntimeState>>) -> Duration + Send>;
+struct RuntimeOperationMetrics {
+    compute: Duration,
+    session_counts: Option<(usize, usize)>,
+}
+
+impl RuntimeOperationMetrics {
+    #[cfg(test)]
+    fn from_compute(compute: Duration) -> Self {
+        Self {
+            compute,
+            session_counts: None,
+        }
+    }
+}
+
+type RuntimeOperationFn =
+    Box<dyn FnOnce(&Arc<Mutex<RuntimeState>>) -> RuntimeOperationMetrics + Send>;
 type RuntimeSetupOutcome = (Vec<String>, Vec<(String, InferenceError)>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,7 +354,7 @@ where
             // The compute meter covers lock-held work only: from guard
             // acquisition to the end of the runtime operation, so
             // scheduler-thread lock contention does not count as model time.
-            let (outcome, metered) = {
+            let (outcome, metered, session_counts) = {
                 let mut runtime = lock_runtime(runtime);
                 let runtime_lock_wait_ms = lock_started.elapsed().as_secs_f64() * 1_000.0;
                 let hold_started = Instant::now();
@@ -351,10 +367,17 @@ where
                         runtime_lock_hold_ms,
                     }
                 });
-                (result, hold_started.elapsed())
+                let counts = (
+                    runtime.active_session_count(),
+                    runtime.nonempty_active_session_count(),
+                );
+                (result, hold_started.elapsed(), Some(counts))
             };
             let _ = reply.send(outcome);
-            metered
+            RuntimeOperationMetrics {
+                compute: metered,
+                session_counts,
+            }
         }),
     };
     (operation, result)
@@ -391,11 +414,18 @@ where
             let lock_started = Instant::now();
             // Compute meter: lock-held work only, as in `runtime_operation`.
             let mut metered = Duration::ZERO;
+            let mut session_counts = None;
             let outcome = worker_control
                 .ensure_active()
                 .map(|()| lock_runtime(runtime));
             let outcome = outcome.and_then(|mut runtime| {
-                worker_control.ensure_active()?;
+                if let Err(error) = worker_control.ensure_active() {
+                    session_counts = Some((
+                        runtime.active_session_count(),
+                        runtime.nonempty_active_session_count(),
+                    ));
+                    return Err(error);
+                }
                 let runtime_lock_wait_ms = lock_started.elapsed().as_secs_f64() * 1_000.0;
                 let hold_started = Instant::now();
                 let result = operation(&mut runtime, &worker_control).map(|value| {
@@ -408,10 +438,17 @@ where
                     }
                 });
                 metered = hold_started.elapsed();
+                session_counts = Some((
+                    runtime.active_session_count(),
+                    runtime.nonempty_active_session_count(),
+                ));
                 result
             });
             let _ = reply.send(outcome);
-            metered
+            RuntimeOperationMetrics {
+                compute: metered,
+                session_counts,
+            }
         }),
     };
     (runtime_operation, result, control)
@@ -420,6 +457,8 @@ where
 enum SchedulerCommand {
     Draft(DraftOperation),
     Verify(VerificationOperation),
+    #[cfg_attr(not(test), allow(dead_code))]
+    OffPrimaryPeerExited,
     ExecuteLaneRuntime(String, RuntimeOperation),
     Submit(ScheduledRequest),
     ExecuteIteration(Box<DirectIteration>),
@@ -462,6 +501,8 @@ struct SchedulerWorker {
     direct_iterations: VecDeque<DirectIteration>,
     verifications: VecDeque<VerificationOperation>,
     drafts: VecDeque<DraftOperation>,
+    deferred_commands: VecDeque<SchedulerCommand>,
+    verify_cost_estimator: VerifyCostEstimator,
     max_verify_iteration_tokens: usize,
     skipped_singleton_verify: bool,
     cache_runtime_queue: CacheRuntimeQueue,
@@ -726,6 +767,8 @@ impl IterationScheduler {
                     direct_iterations: VecDeque::new(),
                     verifications: VecDeque::new(),
                     drafts: VecDeque::new(),
+                    deferred_commands: VecDeque::new(),
+                    verify_cost_estimator: VerifyCostEstimator::default(),
                     max_verify_iteration_tokens,
                     skipped_singleton_verify: false,
                     cache_runtime_queue,
@@ -1401,11 +1444,13 @@ impl SchedulerWorker {
                 && self.direct_iterations.is_empty()
                 && self.verifications.is_empty()
                 && self.drafts.is_empty()
+                && self.deferred_commands.is_empty()
                 && self.cache_runtime_queue.is_empty()
                 && !self.wait_idle()
             {
                 break;
             }
+            self.drain_deferred_commands();
             for _ in 0..self.max_commands_per_turn {
                 match self.commands.try_recv() {
                     Ok(SchedulerCommand::Shutdown) => {
@@ -1431,6 +1476,7 @@ impl SchedulerWorker {
                     return;
                 }
                 self.run_verification_batch();
+                self.drain_deferred_commands();
                 ran_speculative = true;
             }
             if ran_speculative && !self.run_prefix_capture_after_work() {
@@ -1440,6 +1486,7 @@ impl SchedulerWorker {
                 && self.direct_iterations.is_empty()
                 && self.verifications.is_empty()
                 && self.drafts.is_empty()
+                && self.deferred_commands.is_empty()
                 && self.cache_runtime_queue.is_empty()
             {
                 continue;
@@ -1479,9 +1526,21 @@ impl SchedulerWorker {
                 continue;
             }
             self.run_work_turn();
-            if !self.run_prefix_capture_after_work() || !self.wait_iteration_interval() {
+            if !self.run_prefix_capture_after_work() {
                 return;
             }
+            if self.verifications.is_empty()
+                && self.drafts.is_empty()
+                && !self.wait_iteration_interval()
+            {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn drain_deferred_commands(&mut self) {
+        while let Some(command) = self.deferred_commands.pop_front() {
+            self.handle_command(command);
         }
     }
 
@@ -1497,6 +1556,7 @@ impl SchedulerWorker {
                 self.run_runtime_operation(operation, None);
             }
             SchedulerCommand::Verify(operation) => self.verifications.push_back(operation),
+            SchedulerCommand::OffPrimaryPeerExited => {}
             SchedulerCommand::Draft(operation) => self.drafts.push_back(operation),
             SchedulerCommand::Submit(request) => self.submit(request),
             SchedulerCommand::ExecuteIteration(request) => {
@@ -1565,13 +1625,12 @@ impl SchedulerWorker {
         let entered = span.enter();
         // Only lock-held runtime work counts as compute time; scheduler-side
         // waits, including lock contention, are excluded from the meter.
-        let compute = (operation.run)(&self.runtime);
+        let metrics = (operation.run)(&self.runtime);
         drop(entered);
-        self.record_compute(compute);
-        {
-            let runtime = lock_runtime(&self.runtime);
-            self.active_runtime_sessions = runtime.active_session_count();
-            self.cache_wave_sessions = runtime.nonempty_active_session_count();
+        self.record_compute(metrics.compute);
+        if let Some((active, nonempty)) = metrics.session_counts {
+            self.active_runtime_sessions = active;
+            self.cache_wave_sessions = nonempty;
         }
         if self.cache_wave_sessions < self.max_direct_batch_size {
             self.direct_wave_full = false;
@@ -2051,6 +2110,7 @@ impl SchedulerWorker {
     fn fail_all(&mut self, error: InferenceError) {
         self.fail_verifications(&error);
         self.fail_drafts(&error);
+        self.deferred_commands.clear();
         let ids = self.requests.keys().cloned().collect::<Vec<_>>();
         for id in &ids {
             self.scheduler.cancel(id);

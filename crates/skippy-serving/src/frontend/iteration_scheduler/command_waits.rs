@@ -211,6 +211,7 @@ impl SchedulerWorker {
         if self.iteration_interval.is_zero()
             || !self.drafts.is_empty()
             || !self.verifications.is_empty()
+            || !self.deferred_commands.is_empty()
         {
             return true;
         }

@@ -21,7 +21,7 @@ pub(in crate::frontend::iteration_scheduler) fn operation(
         },
         pending_projection: None,
         cancellation: None,
-        complete: Box::new(|_, _, _| {}),
+        complete: Box::new(|_, _, _| Box::new(|| {})),
     }
 }
 
@@ -35,6 +35,8 @@ pub(in crate::frontend::iteration_scheduler) fn worker() -> SchedulerWorker {
         direct_iterations: VecDeque::new(),
         verifications: VecDeque::new(),
         drafts: VecDeque::new(),
+        deferred_commands: VecDeque::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
         max_verify_iteration_tokens: 512,
         skipped_singleton_verify: false,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
@@ -115,9 +117,15 @@ fn cancelled_and_stale_windows_never_activate_a_runtime_lane() {
     cancellation.cancel();
     cancelled.cancellation = Some(cancellation);
     let sender = send.clone();
-    cancelled.complete = Box::new(move |_, result, _| sender.send(result.is_err()).unwrap());
+    cancelled.complete = Box::new(move |_, result, _| {
+        let failed = result.is_err();
+        Box::new(move || sender.send(failed).unwrap())
+    });
     let mut stale = operation("stale", 4);
-    stale.complete = Box::new(move |_, result, _| send.send(matches!(result, Ok(None))).unwrap());
+    stale.complete = Box::new(move |_, result, _| {
+        let is_none = matches!(result, Ok(None));
+        Box::new(move || send.send(is_none).unwrap())
+    });
     worker.verifications.extend([cancelled, stale]);
     worker.run_verification_batch();
     assert!(receive.recv().unwrap());
@@ -131,7 +139,7 @@ fn runtime_mutation_is_a_barrier_after_queued_verification() {
     let (send, receive) = std_mpsc::channel();
     let mut stale = operation("stale", 4);
     let sender = send.clone();
-    stale.complete = Box::new(move |_, _, _| sender.send("verify").unwrap());
+    stale.complete = Box::new(move |_, _, _| Box::new(move || sender.send("verify").unwrap()));
     worker.verifications.push_back(stale);
     worker.handle_command(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
         kind: RuntimeOperationKind::Mutation,
@@ -139,7 +147,7 @@ fn runtime_mutation_is_a_barrier_after_queued_verification() {
         control: None,
         run: Box::new(move |_| {
             send.send("repair").unwrap();
-            Duration::ZERO
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
         }),
     }));
     assert_eq!(
@@ -153,7 +161,10 @@ fn shutdown_completes_waiting_verification_with_an_error() {
     let mut worker = worker();
     let (send, receive) = std_mpsc::channel();
     let mut operation = operation("waiting", 4);
-    operation.complete = Box::new(move |_, result, _| send.send(result.is_err()).unwrap());
+    operation.complete = Box::new(move |_, result, _| {
+        let failed = result.is_err();
+        Box::new(move || send.send(failed).unwrap())
+    });
     worker.verifications.push_back(operation);
     worker.fail_all(InferenceError::backend("stopped"));
     assert!(receive.recv().unwrap());
@@ -203,7 +214,7 @@ fn repairs_on_other_lanes_do_not_flush_waiting_verification() {
     let (send, receive) = std_mpsc::channel();
     let mut waiting = operation("a", 4);
     let sender = send.clone();
-    waiting.complete = Box::new(move |_, _, _| sender.send("verify-a").unwrap());
+    waiting.complete = Box::new(move |_, _, _| Box::new(move || sender.send("verify-a").unwrap()));
     worker.verifications.push_back(waiting);
     let sender = send.clone();
     worker.handle_command(SchedulerCommand::ExecuteLaneRuntime(
@@ -214,7 +225,7 @@ fn repairs_on_other_lanes_do_not_flush_waiting_verification() {
             control: None,
             run: Box::new(move |_| {
                 sender.send("repair-b").unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         },
     ));
@@ -228,7 +239,7 @@ fn repairs_on_other_lanes_do_not_flush_waiting_verification() {
             control: None,
             run: Box::new(move |_| {
                 send.send("repair-a").unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         },
     ));
@@ -247,10 +258,20 @@ fn drained_verification_queue_does_not_consume_the_next_command() {
         DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating),
         DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating),
     ];
-    worker.verifications.push_back(operation("stale", 4));
-    let (mutation, _result) = runtime_operation("drain", |_| Ok(()));
-    send.send(SchedulerCommand::ExecuteRuntime(mutation))
-        .unwrap();
+    let cancellation = skippy_inference_api::CancellationToken::new();
+    let mut stale = operation("stale", 4);
+    stale.cancellation = Some(cancellation.clone());
+    worker.verifications.push_back(stale);
+    send.send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+        kind: RuntimeOperationKind::Draft,
+        label: "cancel-stale",
+        control: None,
+        run: Box::new(move |_| {
+            cancellation.cancel();
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
+        }),
+    }))
+    .unwrap();
     send.send(SchedulerCommand::Shutdown).unwrap();
     assert!(worker.coalesce_verifications());
     assert!(worker.verifications.is_empty());
@@ -296,29 +317,33 @@ fn shared_verification_timing_isolates_each_lanes_finish_duration() {
     };
     let (reply_fast, rx_fast) = std_mpsc::sync_channel(1);
     let (reply_slow, rx_slow) = std_mpsc::sync_channel(1);
-    let make_op = |reply: std_mpsc::SyncSender<SchedulerRuntimeOutcome<()>>, sleep: Duration| {
-        Box::new(
-            move |_runtime: Option<&mut RuntimeState>,
-                  _verified: Verified,
-                  timing: VerificationTiming| {
-                let finish_started = Instant::now();
-                if !sleep.is_zero() {
-                    std::thread::sleep(sleep);
-                }
-                let own_finish_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
-                let _ = reply.send(SchedulerRuntimeOutcome {
-                    value: (),
-                    queue_wait_ms: 0.0,
-                    runtime_lock_wait_ms: 0.0,
-                    runtime_lock_hold_ms: timing.verify_share_ms + own_finish_ms,
-                });
-            },
-        )
-    };
+    let make_op =
+        |reply: std_mpsc::SyncSender<SchedulerRuntimeOutcome<()>>, sleep: Duration| -> Completion {
+            Box::new(
+                move |_runtime: Option<&mut RuntimeState>,
+                      _verified: Verified,
+                      timing: VerificationTiming| {
+                    let finish_started = Instant::now();
+                    if !sleep.is_zero() {
+                        std::thread::sleep(sleep);
+                    }
+                    let own_finish_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
+                    let outcome = SchedulerRuntimeOutcome {
+                        value: (),
+                        queue_wait_ms: 0.0,
+                        runtime_lock_wait_ms: 0.0,
+                        runtime_lock_hold_ms: timing.verify_share_ms + own_finish_ms,
+                    };
+                    Box::new(move || {
+                        let _ = reply.send(outcome);
+                    })
+                },
+            )
+        };
     let slow = make_op(reply_slow, Duration::from_millis(8));
     let fast = make_op(reply_fast, Duration::ZERO);
-    slow(None, Ok(None), timing);
-    fast(None, Ok(None), timing);
+    slow(None, Ok(None), timing)();
+    fast(None, Ok(None), timing)();
     let slow_outcome = rx_slow.recv().unwrap();
     let fast_outcome = rx_fast.recv().unwrap();
     assert!(slow_outcome.runtime_lock_hold_ms >= 9.0);
@@ -391,7 +416,7 @@ fn coalesce_verifications_expands_wait_when_eta_transitions_none_to_some() {
         control: None,
         run: Box::new(move |_| {
             eta_flip.store(true, Ordering::Release);
-            Duration::ZERO
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
         }),
     }))
     .unwrap();
@@ -422,7 +447,7 @@ fn yield_to_direct_predicate_triggers_for_cache_runtime_or_requests_under_verifi
             kind: RuntimeOperationKind::Mutation,
             label: "cache-restore",
             control: None,
-            run: Box::new(|_| Duration::ZERO),
+            run: Box::new(|_| RuntimeOperationMetrics::from_compute(Duration::ZERO)),
         },
         skippy_scheduler::CacheAffinity::default(),
         Arc::from([1, 2, 3]),
@@ -454,4 +479,166 @@ fn yield_to_direct_predicate_triggers_for_cache_runtime_or_requests_under_verifi
     );
     assert!(!worker.should_yield_speculative_to_work_turn(false));
     assert!(worker.should_yield_speculative_to_work_turn(true));
+}
+
+#[test]
+fn width_aware_gather_excludes_queued_incompatible_lanes_from_cohort_target() {
+    let mut worker = worker();
+    let _s1 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s2 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _op1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op2 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    worker.verifications.push_back(operation("lane-w3", 3));
+    worker.verifications.push_back(operation("lane-w5", 5));
+
+    let (plan, ready) = worker.verify_gather_plan_with_ready();
+    assert_eq!(ready, 1);
+    assert_eq!(plan.verify_target.get(), 1);
+    assert_eq!(plan.gather_window, Duration::ZERO);
+}
+
+#[test]
+fn off_primary_peer_exited_wakes_parked_gather_before_timeout() {
+    use crate::frontend::iteration_scheduler::direct_sessions::OffPrimaryWaveLease;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut worker = worker();
+    let (send, receive) = std_mpsc::sync_channel(4);
+    worker.commands = receive;
+    let _s1 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s2 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s3 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s4 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _op1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op2 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op3 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op4 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    worker.direct_sessions.set_off_primary_telemetry(Some(
+        skippy_runtime::OffPrimaryTelemetry::new(Arc::new(|| {
+            Some(skippy_scheduler::OffPrimaryQueueEta {
+                earliest_remaining: Some(Duration::from_millis(8)),
+                ..Default::default()
+            })
+        })),
+    ));
+    let lease = OffPrimaryWaveLease::mint(&worker.direct_sessions, send);
+    worker.verifications.push_back(operation("lane-1", 3));
+    assert_eq!(worker.verify_gather_plan().verify_target.get(), 2);
+
+    let sessions = Arc::clone(&worker.direct_sessions);
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_flag = Arc::clone(&exited);
+    let peer = std::thread::spawn(move || {
+        let park_deadline = Instant::now() + Duration::from_secs(1);
+        while !sessions.is_gather_parked() && Instant::now() < park_deadline {
+            std::thread::yield_now();
+        }
+        assert!(sessions.is_gather_parked(), "gather should have parked");
+        drop(lease);
+        exited_flag.store(true, Ordering::Release);
+    });
+
+    let started = Instant::now();
+    assert!(worker.coalesce_verifications());
+    let elapsed = started.elapsed();
+    peer.join().unwrap();
+
+    assert!(exited.load(Ordering::Acquire));
+    assert!(!worker.direct_sessions.is_gather_parked());
+    assert!(
+        elapsed < Duration::from_millis(6),
+        "expected OffPrimaryPeerExited to wake gather before 8ms timeout, elapsed={elapsed:?}"
+    );
+}
+
+#[test]
+fn deferred_execute_runtime_does_not_flush_half_gathered_cohort() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut worker = worker();
+    let (send, receive) = std_mpsc::channel();
+    worker.commands = receive;
+    let _s1 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s2 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s3 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _s4 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _op1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op2 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op3 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _op4 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let _d1 = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimaryDrafting);
+    worker.direct_sessions.set_off_primary_telemetry(Some(
+        skippy_runtime::OffPrimaryTelemetry::new(Arc::new(|| {
+            Some(skippy_scheduler::OffPrimaryQueueEta {
+                earliest_remaining: Some(Duration::from_millis(5)),
+                ..Default::default()
+            })
+        })),
+    ));
+    worker.verifications.push_back(operation("lane-1", 4));
+
+    let mutation_ran = Arc::new(AtomicBool::new(false));
+    let lane_ran = Arc::new(AtomicBool::new(false));
+    let m_flag = Arc::clone(&mutation_ran);
+    let l_flag = Arc::clone(&lane_ran);
+
+    send.send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+        kind: RuntimeOperationKind::Mutation,
+        label: "control-query",
+        control: None,
+        run: Box::new(move |_| {
+            m_flag.store(true, Ordering::Release);
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
+        }),
+    }))
+    .unwrap();
+    send.send(SchedulerCommand::ExecuteLaneRuntime(
+        "lane-1".to_string(),
+        RuntimeOperation {
+            kind: RuntimeOperationKind::Mutation,
+            label: "lane-control",
+            control: None,
+            run: Box::new(move |_| {
+                l_flag.store(true, Ordering::Release);
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
+            }),
+        },
+    ))
+    .unwrap();
+    send.send(SchedulerCommand::Verify(operation("lane-2", 4)))
+        .unwrap();
+
+    assert!(worker.coalesce_verifications());
+    assert_eq!(worker.verifications.len(), 2);
+    assert_eq!(worker.deferred_commands.len(), 2);
+    assert!(!mutation_ran.load(Ordering::Acquire));
+    assert!(!lane_ran.load(Ordering::Acquire));
+
+    worker.run_verification_batch();
+    assert!(worker.verifications.is_empty());
+    worker.drain_deferred_commands();
+    assert!(worker.deferred_commands.is_empty());
+    assert!(mutation_ran.load(Ordering::Acquire));
+    assert!(lane_ran.load(Ordering::Acquire));
+}
+
+#[test]
+fn verification_reply_runs_after_runtime_state_unlock() {
+    let mut worker = worker();
+    let runtime = Arc::clone(&worker.runtime);
+    let (tx, rx) = std_mpsc::channel();
+    let mut op = operation("lane-1", 4);
+    op.complete = Box::new(move |_, _, _| {
+        let rt = Arc::clone(&runtime);
+        Box::new(move || {
+            let unlocked = rt.try_lock().is_ok();
+            tx.send(unlocked).unwrap();
+        })
+    });
+    worker.verifications.push_back(op);
+    worker.run_verification_batch();
+    assert!(
+        rx.recv().unwrap(),
+        "verification reply must execute after RuntimeState mutex is dropped"
+    );
 }

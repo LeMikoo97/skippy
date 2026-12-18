@@ -44,7 +44,157 @@ impl VerificationTiming {
     }
 }
 
-type Completion = Box<dyn FnOnce(Option<&mut RuntimeState>, Verified, VerificationTiming) + Send>;
+type DeferredReply = Box<dyn FnOnce() + Send>;
+type Completion = Box<
+    dyn FnOnce(Option<&mut RuntimeState>, Verified, VerificationTiming) -> DeferredReply + Send,
+>;
+
+const COST_EWMA_ALPHA: f64 = 0.25;
+
+fn ewma(prev: Option<f64>, sample: f64) -> Option<f64> {
+    Some(match prev {
+        Some(old) => old * (1.0 - COST_EWMA_ALPHA) + sample * COST_EWMA_ALPHA,
+        None => sample,
+    })
+}
+
+/// Online EWMA estimator of primary-GPU verification and output-head projection costs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct VerifyCostEstimator {
+    verify_single: Option<(f64, f64)>,
+    verify_multi: Option<(f64, f64, f64)>,
+    proj_single: Option<f64>,
+    proj_multi: Option<(f64, f64)>,
+}
+
+impl VerifyCostEstimator {
+    fn record_verify(&mut self, lanes: usize, total_rows: usize, elapsed: Duration) {
+        if lanes == 0 || total_rows == 0 {
+            return;
+        }
+        let us = elapsed.as_secs_f64() * 1_000_000.0;
+        if !us.is_finite() {
+            return;
+        }
+        if lanes == 1 {
+            let (prev_rows, prev_us) = match self.verify_single {
+                Some((r, t)) => (Some(r), Some(t)),
+                None => (None, None),
+            };
+            self.verify_single = Some((
+                ewma(prev_rows, total_rows as f64).unwrap_or(total_rows as f64),
+                ewma(prev_us, us).unwrap_or(us),
+            ));
+        } else {
+            let (prev_lanes, prev_rows, prev_us) = match self.verify_multi {
+                Some((k, r, t)) => (Some(k), Some(r), Some(t)),
+                None => (None, None, None),
+            };
+            self.verify_multi = Some((
+                ewma(prev_lanes, lanes as f64).unwrap_or(lanes as f64),
+                ewma(prev_rows, total_rows as f64).unwrap_or(total_rows as f64),
+                ewma(prev_us, us).unwrap_or(us),
+            ));
+        }
+    }
+
+    fn record_head_project(&mut self, lanes: usize, elapsed: Duration) {
+        if lanes == 0 {
+            return;
+        }
+        let us = elapsed.as_secs_f64() * 1_000_000.0;
+        if !us.is_finite() {
+            return;
+        }
+        if lanes == 1 {
+            self.proj_single = ewma(self.proj_single, us);
+        } else {
+            let (prev_lanes, prev_us) = match self.proj_multi {
+                Some((k, t)) => (Some(k), Some(t)),
+                None => (None, None),
+            };
+            self.proj_multi = Some((
+                ewma(prev_lanes, lanes as f64).unwrap_or(lanes as f64),
+                ewma(prev_us, us).unwrap_or(us),
+            ));
+        }
+    }
+
+    pub(super) fn profile(&self) -> PrimaryVerifyCostProfile {
+        let (verify_base_us, verify_per_lane_us, verify_per_row_us) =
+            match (self.verify_single, self.verify_multi) {
+                (Some((r1, t1)), Some((k2, r2, t2))) if k2 > 1.0 => {
+                    let delta_t = (t2 - t1).max(0.0);
+                    let delta_lanes = (k2 - 1.0).max(1.0);
+                    let delta_rows = r2 - r1;
+                    if delta_rows > 0.5 {
+                        let per_row = (delta_t * 0.75) / delta_rows;
+                        let per_lane = (delta_t * 0.25) / delta_lanes;
+                        let base = (t1 - per_lane - r1 * per_row).max(0.0);
+                        (base, per_lane, per_row)
+                    } else {
+                        let per_lane = delta_t / delta_lanes;
+                        let base = (t1 - per_lane).max(0.0);
+                        (base, per_lane, 0.0)
+                    }
+                }
+                (Some((r1, t1)), _) => {
+                    let per_row = (t1 * 0.1) / r1.max(1.0);
+                    let base = (t1 - r1 * per_row).max(0.0);
+                    (base, 0.0, per_row)
+                }
+                (None, Some((k2, r2, t2))) => {
+                    let per_row = (t2 * 0.1) / r2.max(1.0);
+                    let per_lane = (t2 * 0.05) / k2.max(1.0);
+                    let base = (t2 - k2 * per_lane - r2 * per_row).max(0.0);
+                    (base, per_lane, per_row)
+                }
+                (None, None) => (0.0, 0.0, 0.0),
+            };
+        let (head_project_base_us, head_project_per_lane_us) =
+            match (self.proj_single, self.proj_multi) {
+                (Some(p1), Some((kp, p2))) if kp > 1.0 => {
+                    let per_lane = (p2 - p1).max(0.0) / (kp - 1.0);
+                    let base = (p1 - per_lane).max(0.0);
+                    (base, per_lane)
+                }
+                (Some(p1), _) => (p1, 0.0),
+                (None, Some((kp, p2))) => {
+                    let per_lane = (p2 * 0.15) / kp.max(1.0);
+                    let base = (p2 - kp * per_lane).max(0.0);
+                    (base, per_lane)
+                }
+                (None, None) => (0.0, 0.0),
+            };
+        let us_to_dur = |us: f64| Duration::from_secs_f64((us.max(0.0)) / 1_000_000.0);
+        PrimaryVerifyCostProfile {
+            verify_base: us_to_dur(verify_base_us),
+            verify_per_row: us_to_dur(verify_per_row_us),
+            verify_per_lane: us_to_dur(verify_per_lane_us),
+            head_project_base: us_to_dur(head_project_base_us),
+            head_project_per_lane: us_to_dur(head_project_per_lane_us),
+        }
+    }
+}
+
+struct GatherParkedGuard {
+    sessions: Arc<DirectSessions>,
+}
+
+impl GatherParkedGuard {
+    fn enter(sessions: &Arc<DirectSessions>) -> Self {
+        sessions.set_gather_parked(true);
+        Self {
+            sessions: Arc::clone(sessions),
+        }
+    }
+}
+
+impl Drop for GatherParkedGuard {
+    fn drop(&mut self) {
+        self.sessions.set_gather_parked(false);
+    }
+}
 
 pub(super) struct VerificationOperation {
     request: RuntimeVerificationRequest,
@@ -119,7 +269,9 @@ impl IterationScheduler {
                         * 1000.0,
                     runtime_lock_hold_ms: timing.verify_share_ms + own_finish_ms,
                 });
-                let _ = reply.send(outcome);
+                Box::new(move || {
+                    let _ = reply.send(outcome);
+                })
             }),
         };
         self.enqueue_command(
@@ -246,6 +398,7 @@ impl SchedulerWorker {
         let now = Instant::now();
         let mut live = VecDeque::with_capacity(self.verifications.len());
         let mut runtime = None;
+        let mut deferred_replies = Vec::new();
         for mut operation in std::mem::take(&mut self.verifications) {
             if let Err(error) =
                 ensure_direct_iteration_active(None, operation.cancellation.as_ref())
@@ -257,18 +410,35 @@ impl SchedulerWorker {
                         pending.draft,
                     );
                 }
-                (operation.complete)(None, Err(error), VerificationTiming::zero(now));
+                deferred_replies.push((operation.complete)(
+                    None,
+                    Err(error),
+                    VerificationTiming::zero(now),
+                ));
             } else {
                 live.push_back(operation);
             }
         }
+        drop(runtime);
         self.verifications = live;
+        for send_reply in deferred_replies {
+            send_reply();
+        }
     }
 
+    #[cfg(test)]
     fn verify_gather_plan(&self) -> SpeculativeWavePlan {
+        self.verify_gather_plan_with_ready().0
+    }
+
+    fn verify_gather_plan_with_ready(&self) -> (SpeculativeWavePlan, usize) {
         let queued = self.verifications.len();
-        let speculating_lanes = self.direct_sessions.speculating().max(queued);
-        let in_flight_off_primary = self.direct_sessions.off_primary_drafting();
+        let speculating_lanes = self
+            .direct_sessions
+            .speculating()
+            .max(self.direct_sessions.off_primary_speculating())
+            .max(queued);
+        let in_flight_off_primary = self.direct_sessions.in_flight_off_primary();
         let mode =
             if self.direct_sessions.off_primary_speculating() > 0 || in_flight_off_primary > 0 {
                 DraftExecutionMode::OffPrimary
@@ -278,9 +448,8 @@ impl SchedulerWorker {
         let queue_eta = (mode == DraftExecutionMode::OffPrimary)
             .then(|| self.direct_sessions.off_primary_queue_eta())
             .flatten();
-        let next_completion_eta = (mode == DraftExecutionMode::OffPrimary)
-            .then(|| self.direct_sessions.predicted_off_primary_draft_eta())
-            .flatten();
+        let next_completion_eta =
+            queue_eta.and_then(|eta| eta.earliest_remaining.or(eta.ewma_service_time));
         let max_verify_lanes =
             NonZeroUsize::new(self.max_direct_batch_size.max(1)).expect("at least one verify lane");
         let capability = VerifyBatchCapability {
@@ -288,6 +457,7 @@ impl SchedulerWorker {
             max_tokens: NonZeroUsize::new(self.max_verify_iteration_tokens.max(1))
                 .expect("at least one verify token"),
         };
+        let mut ready_compatible = queued;
         let cohort = self.verifications.front().and_then(|op| {
             let head_width = NonZeroUsize::new(op.verify_width())?;
             let mut candidates = Vec::with_capacity(self.verifications.len());
@@ -306,22 +476,31 @@ impl SchedulerWorker {
                 !self.skipped_singleton_verify,
             );
             let effective_head_width = selection.width().unwrap_or(head_width);
+            let compatible_queued = selection.selected().len();
+            ready_compatible = compatible_queued;
             let max_compatible_queued =
                 NonZeroUsize::new(capability.max_lanes_for_width(effective_head_width));
+            let incompatible_queued = queued.saturating_sub(compatible_queued);
+            let compatible_speculating_count = speculating_lanes
+                .saturating_sub(incompatible_queued)
+                .max(compatible_queued);
+            let compatible_in_flight = in_flight_off_primary
+                .min(compatible_speculating_count.saturating_sub(compatible_queued));
             let primary_otherwise_idle = self.direct_iterations.is_empty()
                 && self.requests.is_empty()
                 && self.drafts.is_empty()
-                && self.cache_runtime_queue.is_empty();
+                && self.cache_runtime_queue.is_empty()
+                && self.deferred_commands.is_empty();
             Some(VerifyCohortSnapshot {
                 head_width: Some(effective_head_width),
-                compatible_queued: selection.selected().len(),
+                compatible_queued,
                 max_compatible_queued,
-                compatible_in_flight: in_flight_off_primary,
-                compatible_speculating: None,
+                compatible_in_flight,
+                compatible_speculating: Some(compatible_speculating_count),
                 primary_otherwise_idle,
             })
         });
-        plan_verify_gather(
+        let plan = plan_verify_gather(
             mode,
             OffPrimaryDraftSnapshot {
                 speculating_lanes,
@@ -334,9 +513,10 @@ impl SchedulerWorker {
                 max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
                 wave_config: SpeculativeWaveConfig::default(),
                 cohort,
-                verify_cost: PrimaryVerifyCostProfile::default(),
+                verify_cost: self.verify_cost_estimator.profile(),
             },
-        )
+        );
+        (plan, ready_compatible)
     }
 
     pub(super) fn coalesce_verifications(&mut self) -> bool {
@@ -344,31 +524,62 @@ impl SchedulerWorker {
         if self.verifications.is_empty() {
             return true;
         }
-        let mut idle_waited = Duration::ZERO;
-        for _ in 0..self.max_commands_per_turn {
-            let plan = self.verify_gather_plan();
-            let remaining = plan.gather_window.saturating_sub(idle_waited);
+        let _parked = GatherParkedGuard::enter(&self.direct_sessions);
+        let _span = self
+            .telemetry
+            .as_ref()
+            .filter(|telemetry| telemetry.is_debug_enabled())
+            .map(|telemetry| {
+                ActiveSpan::start(
+                    Some(telemetry),
+                    "stage.scheduler_verifications_coalesce",
+                    SpanLevel::Debug,
+                )
+            });
+        let gather_started = Instant::now();
+        let max_gather_deadline = gather_started
+            + DEFAULT_OFF_PRIMARY_GATHER_CAP.max(self.batch_policy.tuning().decode_window);
+        let (mut plan, mut compatible_queued) = self.verify_gather_plan_with_ready();
+        let mut current_window = plan.gather_window;
+        let mut gather_deadline = (gather_started + current_window).min(max_gather_deadline);
+        loop {
             if self.verifications.is_empty()
-                || self.verifications.len() >= plan.verify_target.get()
-                || remaining.is_zero()
+                || compatible_queued >= plan.verify_target.get()
+                || plan.gather_window.is_zero()
             {
                 break;
             }
-            let started = Instant::now();
-            let span = ActiveSpan::start(
-                self.telemetry.as_ref(),
-                "stage.scheduler_verifications_coalesce",
-                SpanLevel::Debug,
-            );
-            let received = self.commands.recv_timeout(remaining);
-            span.end();
-            idle_waited = idle_waited.saturating_add(started.elapsed());
-            // Useful draft/repair work may execute here. Charge only idle
-            // waiting to this budget, not model work on another lane.
-            match received {
+            let remaining = gather_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.commands.recv_timeout(remaining) {
                 Ok(SchedulerCommand::Shutdown) => {
                     self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                     return false;
+                }
+                Ok(SchedulerCommand::Verify(operation)) => {
+                    self.verifications.push_back(operation);
+                    self.prune_cancelled_verifications();
+                    (plan, compatible_queued) = self.verify_gather_plan_with_ready();
+                    current_window = plan.gather_window;
+                    gather_deadline =
+                        (gather_started + plan.gather_window).min(max_gather_deadline);
+                }
+                Ok(SchedulerCommand::OffPrimaryPeerExited) => {
+                    (plan, compatible_queued) = self.verify_gather_plan_with_ready();
+                    current_window = plan.gather_window;
+                    gather_deadline =
+                        (gather_started + plan.gather_window).min(max_gather_deadline);
+                }
+                Ok(SchedulerCommand::ExecuteRuntime(operation))
+                    if operation.kind == RuntimeOperationKind::Mutation =>
+                {
+                    self.deferred_commands
+                        .push_back(SchedulerCommand::ExecuteRuntime(operation));
+                }
+                Ok(command @ SchedulerCommand::ExecuteLaneRuntime(..)) => {
+                    self.deferred_commands.push_back(command);
                 }
                 Ok(command) => {
                     self.handle_command(command);
@@ -376,6 +587,12 @@ impl SchedulerWorker {
                     // A peer waiting on its draft cannot enqueue verification
                     // until the draft completes. Let it join this verify wave.
                     self.run_draft_batch();
+                    (plan, compatible_queued) = self.verify_gather_plan_with_ready();
+                    if plan.gather_window != current_window {
+                        current_window = plan.gather_window;
+                        gather_deadline =
+                            (gather_started + plan.gather_window).min(max_gather_deadline);
+                    }
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => break,
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => return false,
@@ -391,6 +608,7 @@ impl SchedulerWorker {
         let lock_started = Instant::now();
         let mut runtime = lock_runtime(&self.runtime);
         let hold_started = Instant::now();
+        let mut deferred_replies = Vec::with_capacity(self.verifications.len());
         let mut live = VecDeque::with_capacity(self.verifications.len());
         for mut operation in std::mem::take(&mut self.verifications) {
             if let Err(error) =
@@ -402,7 +620,7 @@ impl SchedulerWorker {
                         pending.draft,
                     );
                 }
-                (operation.complete)(
+                deferred_replies.push((operation.complete)(
                     None,
                     Err(error),
                     VerificationTiming {
@@ -410,7 +628,7 @@ impl SchedulerWorker {
                         hold_started,
                         verify_share_ms: 0.0,
                     },
-                );
+                ));
             } else if runtime.session_token_count(&operation.request.session_id)
                 != Some(operation.request.base_position)
             {
@@ -420,7 +638,7 @@ impl SchedulerWorker {
                         pending.draft,
                     );
                 }
-                (operation.complete)(
+                deferred_replies.push((operation.complete)(
                     None,
                     Ok(None),
                     VerificationTiming {
@@ -428,7 +646,7 @@ impl SchedulerWorker {
                         hold_started,
                         verify_share_ms: 0.0,
                     },
-                );
+                ));
             } else {
                 live.push_back(operation);
             }
@@ -534,9 +752,12 @@ impl SchedulerWorker {
                     &mut self.projection_tokens_scratch[..total_rows],
                 );
                 span.end();
-                let head_project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
+                let head_project_elapsed = project_started.elapsed();
+                let head_project_ms = head_project_elapsed.as_secs_f64() * 1000.0;
                 match projected {
                     Ok(()) => {
+                        self.verify_cost_estimator
+                            .record_head_project(hidden_slices.len(), head_project_elapsed);
                         let mut offset = 0usize;
                         for slice in &hidden_slices {
                             let rows = slice.batch.rows().get();
@@ -584,9 +805,9 @@ impl SchedulerWorker {
                     ready.push(operation);
                     ready_project_ms.push(lane_head_project_ms[index]);
                 } else if let Some(error) = lane_errors[index].take() {
-                    (operation.complete)(None, Err(error), fallback_timing);
+                    deferred_replies.push((operation.complete)(None, Err(error), fallback_timing));
                 } else {
-                    (operation.complete)(None, Ok(None), fallback_timing);
+                    deferred_replies.push((operation.complete)(None, Ok(None), fallback_timing));
                 }
             }
             valid = ready;
@@ -604,12 +825,19 @@ impl SchedulerWorker {
             let batch_size = valid.len();
             if shared {
                 let requests: Vec<_> = valid.iter().map(|operation| &operation.request).collect();
+                let total_rows: usize = requests.iter().map(|r| r.token_ids.len()).sum();
                 let verify_started = Instant::now();
                 let result = runtime.verify_batch_sampled(&requests);
+                let verify_elapsed = verify_started.elapsed();
                 let verify_share_ms =
-                    verify_started.elapsed().as_secs_f64() * 1000.0 / batch_size.max(1) as f64;
+                    verify_elapsed.as_secs_f64() * 1000.0 / batch_size.max(1) as f64;
                 match result {
                     Ok(outputs) => {
+                        self.verify_cost_estimator.record_verify(
+                            batch_size,
+                            total_rows,
+                            verify_elapsed,
+                        );
                         shared_batch_size = batch_size;
                         for (index, (operation, output)) in
                             valid.into_iter().zip(outputs).enumerate()
@@ -623,7 +851,7 @@ impl SchedulerWorker {
                             };
                             let proposal_tokens =
                                 operation.request.token_ids.get(1..).unwrap_or(&[]).to_vec();
-                            (operation.complete)(
+                            deferred_replies.push((operation.complete)(
                                 Some(&mut runtime),
                                 Ok(Some(VerifiedWindow {
                                     proposal_tokens,
@@ -631,7 +859,7 @@ impl SchedulerWorker {
                                     batch_size,
                                 })),
                                 timing,
-                            );
+                            ));
                         }
                     }
                     Err(error) => {
@@ -642,13 +870,18 @@ impl SchedulerWorker {
                             verify_share_ms: 0.0,
                         };
                         for operation in valid {
-                            (operation.complete)(None, Err(error.clone()), timing);
+                            deferred_replies.push((operation.complete)(
+                                None,
+                                Err(error.clone()),
+                                timing,
+                            ));
                         }
                     }
                 }
             } else {
                 for (index, operation) in valid.into_iter().enumerate() {
                     let request = &operation.request;
+                    let total_rows = request.token_ids.len();
                     let lane_started = Instant::now();
                     let proposal_tokens = request.token_ids.get(1..).unwrap_or(&[]).to_vec();
                     let output = runtime
@@ -665,11 +898,16 @@ impl SchedulerWorker {
                             })
                         })
                         .map_err(openai_backend_error);
+                    let verify_elapsed = lane_started.elapsed();
+                    if output.is_ok() {
+                        self.verify_cost_estimator
+                            .record_verify(1, total_rows, verify_elapsed);
+                    }
                     let head_project_share =
                         lane_head_project_ms.get(index).copied().unwrap_or(0.0);
                     let verify_share_ms =
-                        lane_started.elapsed().as_secs_f64() * 1000.0 + head_project_share;
-                    (operation.complete)(
+                        verify_elapsed.as_secs_f64() * 1000.0 + head_project_share;
+                    deferred_replies.push((operation.complete)(
                         Some(&mut runtime),
                         output,
                         VerificationTiming {
@@ -677,7 +915,7 @@ impl SchedulerWorker {
                             hold_started,
                             verify_share_ms,
                         },
-                    );
+                    ));
                 }
             }
         }
@@ -685,6 +923,9 @@ impl SchedulerWorker {
         drop(runtime);
         self.active_runtime_sessions = active;
         self.record_compute(hold_started.elapsed());
+        for send_reply in deferred_replies {
+            send_reply();
+        }
         if batched_projection_lanes > 0
             && let Some(telemetry) = &self.telemetry
         {
@@ -727,7 +968,7 @@ impl SchedulerWorker {
     pub(super) fn fail_verifications(&mut self, error: &InferenceError) {
         let now = Instant::now();
         for operation in self.verifications.drain(..) {
-            (operation.complete)(None, Err(error.clone()), VerificationTiming::zero(now));
+            (operation.complete)(None, Err(error.clone()), VerificationTiming::zero(now))();
         }
     }
 }
