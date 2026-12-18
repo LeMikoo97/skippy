@@ -373,7 +373,9 @@ impl StageSession {
         token_count: u64,
     ) -> Result<()> {
         self.import_state(layer_start, layer_end, input)?;
-        self.set_position(token_count)
+        self.set_position(token_count)?;
+        self.dflash_on_prefix_restore(usize::try_from(token_count).unwrap_or(usize::MAX));
+        Ok(())
     }
 
     pub fn export_full_state(&mut self, layer_start: i32, layer_end: i32) -> Result<Vec<u8>> {

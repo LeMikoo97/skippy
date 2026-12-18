@@ -530,6 +530,15 @@ impl StageOpenAiBackend {
         state: &mut DecodeState,
         emit_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
     ) -> InferenceResult<DFlashSpanProgress> {
+        if state.dflash.is_none() {
+            return Ok(DFlashSpanProgress::NotUsed);
+        }
+        if let Some(before_headroom) = self.take_pending_decode_headroom(session_id, state) {
+            self.iteration_scheduler
+                .execute_runtime("dflash-decode-headroom", move |runtime| {
+                    before_headroom(runtime)
+                })?;
+        }
         let Some(dflash) = state.dflash.as_mut() else {
             return Ok(DFlashSpanProgress::NotUsed);
         };

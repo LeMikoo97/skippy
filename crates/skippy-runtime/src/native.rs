@@ -813,6 +813,7 @@ impl StageModel {
             _model_owner: Some(Arc::clone(&self.inner)),
         };
         self.link_session_dflash(&mut session)?;
+        session.dflash_on_prefix_restore(token_ids.len());
         Ok(session)
     }
 

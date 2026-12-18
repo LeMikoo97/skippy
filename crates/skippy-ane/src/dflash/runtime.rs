@@ -16,7 +16,7 @@ use serde::Deserialize;
 #[cfg(feature = "ane-scheduler")]
 use skippy_ane_scheduler::ane_scheduler::{
     AneAssignment, AneCostUnits, AneGrant, AneModelKey, AnePool, AnePriority, AneRequest,
-    AneScheduler, AneWorkload,
+    AneScheduleError, AneScheduler, AneWorkload,
 };
 
 use super::gguf_rows::{GgufOutputHeadProjector, GgufRowMatrix, OutputHeadProjector};
@@ -595,6 +595,19 @@ impl AneBodyOutcome {
         u64::try_from(self.compute_elapsed.as_micros()).unwrap_or(u64::MAX)
     }
 }
+
+/// Marker error returned when a request is cancelled before mutating any ANE
+/// lane state (`lane.slots`, `lane.pending`, or Core ML `MLState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AneCancelledBeforeMutation;
+
+impl std::fmt::Display for AneCancelledBeforeMutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ANE DFlash body proposal cancelled")
+    }
+}
+
+impl std::error::Error for AneCancelledBeforeMutation {}
 
 /// Type alias matching batched body proposal API naming.
 pub type AneBodyProposal = AneBodyOutcome;
@@ -1886,7 +1899,7 @@ impl AneDraft {
             return Ok(None);
         }
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            bail!("ANE DFlash body proposal cancelled");
+            return Err(AneCancelledBeforeMutation.into());
         }
         let anchor_position = i32::try_from(anchor_position)
             .context("ANE DFlash anchor position exceeds i32::MAX")?;
@@ -1962,7 +1975,7 @@ impl AneDraft {
             return Ok(None);
         }
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            bail!("ANE DFlash body proposal cancelled");
+            return Err(AneCancelledBeforeMutation.into());
         }
         let compute_started = Instant::now();
         if let Some(from) = clear_before_ingest {
@@ -2059,7 +2072,7 @@ impl AneDraft {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
             {
-                results[idx] = Some(Err(anyhow!("ANE DFlash body proposal cancelled")));
+                results[idx] = Some(Err(AneCancelledBeforeMutation.into()));
                 continue;
             }
             let anchor_position = match i32::try_from(req.anchor_position)
@@ -2166,7 +2179,7 @@ impl AneDraft {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
             {
-                results[item.idx] = Some(Err(anyhow!("ANE DFlash body proposal cancelled")));
+                results[item.idx] = Some(Err(AneCancelledBeforeMutation.into()));
                 continue;
             }
             active.push((item, lane));
@@ -2495,7 +2508,7 @@ impl AneDraft {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
         {
-            bail!("ANE DFlash body proposal cancelled");
+            return Err(AneCancelledBeforeMutation.into());
         }
         let compute_started = Instant::now();
         if let Some(from) = item.req.clear_before_ingest {
@@ -3150,9 +3163,11 @@ pub fn schedule_ane_grant(
     cancel: Option<&AtomicBool>,
 ) -> Result<AneGrant> {
     crate::trace_span("ane.dflash.schedule_wait", || {
-        match scheduler.schedule_blocking(request, cancel)? {
-            AneAssignment::Ane(grant) => Ok(grant),
-            AneAssignment::CpuFallback => bail!("ANE DFlash dispatch routed to CPU fallback"),
+        match scheduler.schedule_blocking(request, cancel) {
+            Ok(AneAssignment::Ane(grant)) => Ok(grant),
+            Ok(AneAssignment::CpuFallback) => bail!("ANE DFlash dispatch routed to CPU fallback"),
+            Err(AneScheduleError::Cancelled) => Err(AneCancelledBeforeMutation.into()),
+            Err(err) => Err(err.into()),
         }
     })
 }

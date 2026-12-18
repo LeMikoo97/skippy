@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use skippy_ane::dflash::{
-    AneBodyOutcome, AneCancellationToken, AneDraft, BatchedBodyRequest, PairedGguf,
-    PendingAneOutput, PendingAneProposal,
+    AneBodyOutcome, AneCancellationToken, AneCancelledBeforeMutation, AneDraft, BatchedBodyRequest,
+    PairedGguf, PendingAneOutput, PendingAneProposal,
 };
 use skippy_ffi::Opaque;
 use skippy_ffi::llama_draft::LlamaDraftApi;
 
 use super::off_primary::{
     DraftExecutionMode, DraftHiddenBatch, OffPrimaryDraftBackend, OffPrimaryDraftJob,
-    OffPrimaryDraftOutput, OffPrimaryIngestReceipt, OffPrimaryLaneAbort, OffPrimaryTelemetry,
-    PreparedOffPrimaryDraft, UncommittedOffPrimaryDraft,
+    OffPrimaryDraftOutput, OffPrimaryExecutionDisposition, OffPrimaryIngestReceipt,
+    OffPrimaryLaneAbort, OffPrimaryTelemetry, PreparedOffPrimaryDraft, UncommittedOffPrimaryDraft,
 };
 use super::{
     BlockLayout, DEFAULT_BLOCK_SIZE, DFlashDraft, DFlashDraftInfo, DFlashDraftOptions,
@@ -269,7 +269,9 @@ pub(super) struct PreparedAneDraft {
     pub(super) max_drafts: usize,
     pub(super) pending: Option<PendingIngest>,
     pub(super) pending_clear_from: Option<u64>,
+    pub(super) context_can_propose: bool,
     pub(super) can_propose: bool,
+    pub(super) initial_propose_clear_from: Option<u64>,
     pub(super) propose_clear_from: Option<u64>,
     pub(super) consumed_pending: bool,
     pub(super) consumed_clear: bool,
@@ -278,19 +280,27 @@ pub(super) struct PreparedAneDraft {
 impl PreparedAneDraft {
     fn stale_uncommitted(self) -> UncommittedOffPrimaryDraft {
         let abort: Arc<dyn OffPrimaryLaneAbort> = self.ane;
-        UncommittedOffPrimaryDraft::new(
+        UncommittedOffPrimaryDraft::new_disarmed(
             self.link_id,
             self.expected_link_generation,
             self.seq_id,
             self.ane_lane_generation,
             abort,
             self.anchor_position,
-            false,
-            false,
-            false,
-            None,
-            Ok(None),
-            0,
+            OffPrimaryExecutionDisposition::StaleBeforeExecution,
+        )
+    }
+
+    fn cancelled_clean_uncommitted(self) -> UncommittedOffPrimaryDraft {
+        let abort: Arc<dyn OffPrimaryLaneAbort> = self.ane;
+        UncommittedOffPrimaryDraft::new_disarmed(
+            self.link_id,
+            self.expected_link_generation,
+            self.seq_id,
+            self.ane_lane_generation,
+            abort,
+            self.anchor_position,
+            OffPrimaryExecutionDisposition::CancelledBeforeMutation,
         )
     }
 
@@ -300,6 +310,11 @@ impl PreparedAneDraft {
         raw: Result<Option<AneBodyOutcome>>,
         cancel: Option<&AtomicBool>,
     ) -> UncommittedOffPrimaryDraft {
+        if let Err(ref err) = raw
+            && err.downcast_ref::<AneCancelledBeforeMutation>().is_some()
+        {
+            return self.cancelled_clean_uncommitted();
+        }
         let mut ingest_receipt = None;
         let mut compute_us = 0;
         let output = raw.and_then(|maybe_outcome| match maybe_outcome {
@@ -389,6 +404,20 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
 
     fn set_max_drafts(&mut self, max_drafts: usize) {
         self.max_drafts = max_drafts;
+        if max_drafts == 0 {
+            self.can_propose = false;
+            self.propose_clear_from = None;
+            self.consumed_clear = self.pending_clear_from.is_some();
+        } else {
+            self.can_propose = self.context_can_propose;
+            self.propose_clear_from = if self.can_propose {
+                self.initial_propose_clear_from
+            } else {
+                None
+            };
+            self.consumed_clear =
+                self.pending_clear_from.is_some() || self.propose_clear_from.is_some();
+        }
     }
 
     fn supported_batch_lanes(&self) -> &[usize] {
@@ -411,31 +440,42 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
         if self.live_link_generation.load(Ordering::Acquire) != self.expected_link_generation {
             return (*self).stale_uncommitted();
         }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return (*self).cancelled_clean_uncommitted();
+        }
         if !self.can_propose {
-            let mut ingest_receipt = None;
-            let mut compute_us = 0;
-            let output = if let Some(pending) = self.pending.as_ref() {
-                match self.ane.ingest_fenced(
+            let Some(pending) = self.pending.as_ref() else {
+                let abort: Arc<dyn OffPrimaryLaneAbort> = self.ane;
+                return UncommittedOffPrimaryDraft::new_disarmed(
+                    self.link_id,
+                    self.expected_link_generation,
                     self.seq_id,
                     self.ane_lane_generation,
-                    self.pending_clear_from,
-                    &pending.features,
-                    &pending.positions,
-                ) {
-                    Ok(Some(elapsed)) => {
-                        let ingest_us = duration_to_us(elapsed);
-                        ingest_receipt = Some(OffPrimaryIngestReceipt {
-                            next_position: pending.end,
-                            ingest_us,
-                        });
-                        compute_us = ingest_us;
-                        Ok(None)
-                    }
-                    Ok(None) => Ok(None),
-                    Err(error) => Err(error),
+                    abort,
+                    self.anchor_position,
+                    OffPrimaryExecutionDisposition::Executed,
+                );
+            };
+            let mut ingest_receipt = None;
+            let mut compute_us = 0;
+            let output = match self.ane.ingest_fenced(
+                self.seq_id,
+                self.ane_lane_generation,
+                self.pending_clear_from,
+                &pending.features,
+                &pending.positions,
+            ) {
+                Ok(Some(elapsed)) => {
+                    let ingest_us = duration_to_us(elapsed);
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position: pending.end,
+                        ingest_us,
+                    });
+                    compute_us = ingest_us;
+                    Ok(None)
                 }
-            } else {
-                Ok(None)
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
             };
             let abort: Arc<dyn OffPrimaryLaneAbort> = self.ane;
             return UncommittedOffPrimaryDraft::new(
@@ -458,7 +498,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
         let pending_arg = self
             .pending
             .as_ref()
-            .map(|p| (p.end, p.positions.as_slice(), p.features.as_slice()));
+            .map(|p| (p.end, p.positions.as_ref(), p.features.as_ref()));
         let raw = self.ane.ingest_and_propose_body(
             self.seq_id,
             self.ane_lane_generation,
@@ -517,6 +557,13 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
                 slots[idx] = Some((*draft).stale_uncommitted());
                 continue;
             }
+            if item_cancel
+                .as_deref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                slots[idx] = Some((*draft).cancelled_clean_uncommitted());
+                continue;
+            }
             if !draft.can_propose || !ptr::eq(Arc::as_ptr(&draft.ane), ane_ptr) {
                 solo_fallback.push((idx, OffPrimaryDraftJob::new(draft), item_cancel));
                 continue;
@@ -525,7 +572,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             let pending_ingest = draft
                 .pending
                 .take()
-                .map(|p| (p.end, p.positions, p.features));
+                .map(|p| (p.end, p.positions.to_vec(), p.features.to_vec()));
             requests.push(BatchedBodyRequest {
                 seq_id: draft.seq_id,
                 expected_generation: draft.ane_lane_generation,

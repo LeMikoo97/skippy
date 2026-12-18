@@ -83,6 +83,17 @@ impl DraftContext {
         anchor_position > self.from && self.fed.is_some_and(|fed| fed >= anchor_position)
     }
 
+    /// Whether the draft will be able to propose at `anchor_position` once a
+    /// pending contiguous ingest reaching `pending_end` is applied.
+    pub(crate) fn can_propose_with_pending(&self, anchor_position: u64, pending_end: u64) -> bool {
+        anchor_position > self.from && self.fed.is_some() && pending_end >= anchor_position
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_anchor_base(&self) -> u64 {
+        self.from
+    }
+
     /// Plans the injection of target positions `start..end`. A gap after the
     /// rows the draft holds makes the context incomplete.
     pub(crate) fn plan_ingest(&mut self, start: u64, end: u64) -> IngestPlan {
@@ -192,14 +203,22 @@ impl DraftContext {
         self.dirty_from = None;
     }
 
+    /// Re-anchors the draft's local sliding context at `restored_tokens` after
+    /// a prefix cache restore or state import. Proposals stand down until
+    /// suffix prefill or decode steps supply tokens starting at
+    /// `restored_tokens`, without counting the restored prefix as a loss.
+    pub(crate) fn reanchor_at(&mut self, restored_tokens: u64) {
+        self.from = restored_tokens;
+        self.fed = Some(restored_tokens);
+        self.dirty_from = None;
+    }
+
     /// The target was deliberately replaced without a decode (a reset, a
     /// cache restore, or imported state) and holds `0..target_position`; the
     /// draft, cleared with it, starts a new run there. Not a loss: the
     /// restored rows were never sent to this draft.
     pub(crate) fn restarted_at(&mut self, target_position: u64) {
-        self.from = target_position;
-        self.fed = Some(target_position);
-        self.dirty_from = None;
+        self.reanchor_at(target_position);
     }
 
     /// The draft dropped its rows at and after `position`, with the target.

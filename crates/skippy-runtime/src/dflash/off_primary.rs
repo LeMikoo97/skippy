@@ -86,6 +86,16 @@ pub(crate) struct OffPrimaryIngestReceipt {
     pub(crate) ingest_us: u64,
 }
 
+/// Whether an off-primary draft touched backend lane state before returning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OffPrimaryExecutionDisposition {
+    Executed,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    StaleBeforeExecution,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    CancelledBeforeMutation,
+}
+
 /// Disarmed payload extracted when committing an [`UncommittedOffPrimaryDraft`].
 pub(crate) struct DisarmedOffPrimaryDraft {
     pub(crate) seq_id: i32,
@@ -98,6 +108,7 @@ pub(crate) struct DisarmedOffPrimaryDraft {
     pub(crate) ingest_receipt: Option<OffPrimaryIngestReceipt>,
     pub(crate) output: Result<Option<OffPrimaryDraftOutput>>,
     pub(crate) compute_us: u64,
+    pub(crate) disposition: OffPrimaryExecutionDisposition,
 }
 
 /// Outcome of an off-primary draft execution that must be committed back to
@@ -118,6 +129,7 @@ pub struct UncommittedOffPrimaryDraft {
     output: Result<Option<OffPrimaryDraftOutput>>,
     compute_us: u64,
     draft_row_count: usize,
+    disposition: OffPrimaryExecutionDisposition,
     committed: bool,
 }
 
@@ -160,8 +172,42 @@ impl UncommittedOffPrimaryDraft {
             output,
             compute_us,
             draft_row_count,
+            disposition: OffPrimaryExecutionDisposition::Executed,
             committed: false,
         }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn new_disarmed(
+        link_id: u64,
+        link_generation: u64,
+        seq_id: i32,
+        ane_lane_generation: u64,
+        abort: Arc<dyn OffPrimaryLaneAbort>,
+        anchor_position: u64,
+        disposition: OffPrimaryExecutionDisposition,
+    ) -> Self {
+        Self {
+            link_id,
+            link_generation,
+            seq_id,
+            ane_lane_generation,
+            abort: Some(abort),
+            anchor_position,
+            can_propose: false,
+            consumed_pending: false,
+            consumed_clear: false,
+            ingest_receipt: None,
+            output: Ok(None),
+            compute_us: 0,
+            draft_row_count: 0,
+            disposition,
+            committed: true,
+        }
+    }
+
+    pub(crate) fn disposition(&self) -> OffPrimaryExecutionDisposition {
+        self.disposition
     }
 
     pub(crate) fn link_id(&self) -> u64 {
@@ -243,6 +289,7 @@ impl UncommittedOffPrimaryDraft {
             ingest_receipt,
             output,
             compute_us: self.compute_us,
+            disposition: self.disposition,
         }
     }
 }

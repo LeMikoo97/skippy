@@ -426,7 +426,7 @@ impl StageSession {
         };
         ensure_ok(status, error)?;
         self.token_count = u64::try_from(token_ids.len()).context("token count exceeds u64")?;
-        self.dflash_after_replace();
+        self.dflash_on_prefix_restore(token_ids.len());
         Ok(())
     }
 

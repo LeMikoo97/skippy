@@ -16,6 +16,7 @@ pub use runtime::PairedGguf;
 pub use runtime::schedule_ane_grant;
 #[cfg(target_os = "macos")]
 pub use runtime::{
-    AneBodyOutcome, AneBodyProposal, AneDraft, AneProposal, BatchedBodyRequest,
-    CancellationToken as AneCancellationToken, PendingAneOutput, PendingAneProposal,
+    AneBodyOutcome, AneBodyProposal, AneCancelledBeforeMutation, AneDraft, AneProposal,
+    BatchedBodyRequest, CancellationToken as AneCancellationToken, PendingAneOutput,
+    PendingAneProposal,
 };

@@ -637,6 +637,8 @@ impl RuntimeState {
         };
         let mut idle = self.idle_sessions.swap_remove(index);
         idle.resident_prefix = None;
+        idle.session
+            .dflash_on_prefix_restore(usize::try_from(token_count).unwrap_or(usize::MAX));
         self.abandon_session_end_kv_exports(session_id);
         self.sessions.insert(session_id.to_string(), idle);
         self.note_receipt_sequence(session_id);
@@ -782,6 +784,7 @@ impl RuntimeState {
         let session = self.session(session_id)?;
         session.restore_prefix(cache_seq_id, token_ids)?;
         session.restore_token_history(token_ids)?;
+        session.dflash_on_prefix_restore(token_ids.len());
         self.session_token_counts
             .insert(session_id.to_string(), token_ids.len() as u64);
         Ok(())
@@ -799,12 +802,13 @@ impl RuntimeState {
         }
         self.ensure_not_reset_by_panic(session_id)?;
         let model = &self.model;
-        let (index, session) = create_indexed_lane_resource(
+        let (index, mut session) = create_indexed_lane_resource(
             &mut self.next_lane_index,
             &mut self.free_lane_indices,
             self.lane_count,
             || model.create_session_from_resident_prefix(cache_seq_id, token_ids),
         )?;
+        session.dflash_on_prefix_restore(token_ids.len());
         let lane_session = RuntimeLaneSession {
             index,
             session,

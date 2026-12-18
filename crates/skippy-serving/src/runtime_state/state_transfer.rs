@@ -54,6 +54,14 @@ impl RuntimeState {
         let layer_end = i32::try_from(self.model_layer_end())?;
         let session = self.session(session_id)?;
         let result = session.import_state(layer_start, layer_end, bytes);
+        if result.is_ok() {
+            let restored_tokens = session
+                .native_position()
+                .ok()
+                .and_then(|pos| usize::try_from(pos).ok())
+                .unwrap_or(0);
+            session.dflash_on_prefix_restore(restored_tokens);
+        }
         self.notify_import_outcome(&result);
         result
     }
@@ -71,6 +79,7 @@ impl RuntimeState {
         let import_result =
             session.import_state_for_token_count(layer_start, layer_end, bytes, token_count);
         if import_result.is_ok() {
+            session.dflash_on_prefix_restore(usize::try_from(token_count).unwrap_or(usize::MAX));
             record_restored_session_token_count(
                 &mut self.session_token_counts,
                 session_id,
@@ -192,6 +201,14 @@ impl RuntimeState {
         let layer_end = i32::try_from(self.model_layer_end())?;
         let session = self.session(session_id)?;
         let result = session.import_full_state(layer_start, layer_end, bytes);
+        if result.is_ok() {
+            let restored_tokens = session
+                .native_position()
+                .ok()
+                .and_then(|pos| usize::try_from(pos).ok())
+                .unwrap_or(0);
+            session.dflash_on_prefix_restore(restored_tokens);
+        }
         self.notify_import_outcome(&result);
         result
     }
@@ -209,6 +226,7 @@ impl RuntimeState {
         let import_result =
             session.import_full_state_for_token_count(layer_start, layer_end, bytes, token_count);
         if import_result.is_ok() {
+            session.dflash_on_prefix_restore(usize::try_from(token_count).unwrap_or(usize::MAX));
             record_restored_session_token_count(
                 &mut self.session_token_counts,
                 session_id,
@@ -249,6 +267,7 @@ impl RuntimeState {
         let session = self.session(session_id)?;
         let import_result = session.import_recurrent_state_for_token_count(bytes, token_count);
         if import_result.is_ok() {
+            session.dflash_on_prefix_restore(usize::try_from(token_count).unwrap_or(usize::MAX));
             record_restored_session_token_count(
                 &mut self.session_token_counts,
                 session_id,
@@ -263,8 +282,10 @@ impl RuntimeState {
     /// recurrent memory. Pure-attention state has no recurrent snapshot, so
     /// the tracked token count follows the native position directly.
     pub fn set_session_position(&mut self, session_id: &str, token_count: u64) -> Result<()> {
-        let result = self.session(session_id)?.set_position(token_count);
+        let session = self.session(session_id)?;
+        let result = session.set_position(token_count);
         if result.is_ok() {
+            session.dflash_on_prefix_restore(usize::try_from(token_count).unwrap_or(usize::MAX));
             record_restored_session_token_count(
                 &mut self.session_token_counts,
                 session_id,
