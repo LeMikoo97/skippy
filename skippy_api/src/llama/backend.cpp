@@ -347,8 +347,21 @@ LlamaSession::score_many(std::span<const std::span<const Token>> inputs) {
 
 std::expected<void, std::string> LlamaSession::run_pass(Pass pass) {
     try {
+        // This session owns a legacy llama_batch, which the legacy entry points consume.
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         const int status = pass == Pass::Decode ? llama_decode(context_.get(), *batch_)
                                                 : llama_encode(context_.get(), *batch_);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#elifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
         if (status != 0) return std::unexpected("native status " + std::to_string(status));
         return {};
     } catch (const std::exception& failure) {

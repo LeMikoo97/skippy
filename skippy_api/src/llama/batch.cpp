@@ -18,7 +18,20 @@ std::expected<EmbeddingBatchPtr, WorkloadFailure> allocate_embedding_batch(std::
     if (!batch) {
         return std::unexpected(WorkloadFailure::code_only(WorkloadError::AllocationFailed));
     }
+    // The replacement allocator needs a context, but this batch can be created before one.
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
     *batch = llama_batch_init(capacity, /*embd=*/0, sequences);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#elifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
     return batch;
 }
 
