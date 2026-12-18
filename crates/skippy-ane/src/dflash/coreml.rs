@@ -1,7 +1,7 @@
 //! Rust bindings for the stateful Core ML draft model.
 
 use std::path::Path;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -86,9 +86,9 @@ unsafe impl Send for CoreMlExecScratch {}
 
 /// Per-lane mutable Core ML recurrent state (`MLState`).
 pub(super) struct CoreMlLaneState {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     state: Retained<MLState>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     state: Option<Retained<MLState>>,
 }
 
@@ -98,12 +98,12 @@ pub(super) struct CoreMlLaneState {
 unsafe impl Send for CoreMlLaneState {}
 
 impl CoreMlLaneState {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn live_state(&self) -> Result<&MLState> {
         Ok(&self.state)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn live_state(&self) -> Result<&MLState> {
         self.state
             .as_deref()
@@ -117,7 +117,7 @@ pub(super) struct LiveCoreMlModels {
     ingest: Option<Retained<MLModel>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) struct MockCoreMlModels {
     pub output_kind: OutputKind,
     pub bucket_rows: Vec<usize>,
@@ -131,7 +131,7 @@ pub(super) struct MockCoreMlModels {
 /// Immutable compiled Core ML draft models shared across lanes and predictions.
 pub(super) enum CoreMlModels {
     Live(LiveCoreMlModels),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Mock(MockCoreMlModels),
 }
 
@@ -204,7 +204,7 @@ impl CoreMlModels {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn from_mock(
         mock: MockCoreMlModels,
         lanes: usize,
@@ -221,7 +221,7 @@ impl CoreMlModels {
     pub(super) fn bucket_rows(&self) -> Vec<usize> {
         match self {
             Self::Live(live) => live.buckets.iter().map(|b| b.rows).collect(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock.bucket_rows.clone(),
         }
     }
@@ -233,7 +233,7 @@ impl CoreMlModels {
                 .last()
                 .map(|b| b.rows.saturating_sub(1))
                 .unwrap_or(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock
                 .bucket_rows
                 .last()
@@ -249,7 +249,7 @@ impl CoreMlModels {
                 .iter()
                 .position(|b| b.rows.saturating_sub(1) >= max_tokens)
                 .unwrap_or_else(|| live.buckets.len() - 1),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock
                 .bucket_rows
                 .iter()
@@ -261,7 +261,7 @@ impl CoreMlModels {
     pub(super) fn is_body_only(&self) -> bool {
         let kind = match self {
             Self::Live(live) => live.output_kind,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock.output_kind,
         };
         kind == OutputKind::HiddenStates
@@ -272,13 +272,13 @@ impl CoreMlModels {
             Self::Live(live) => {
                 let state = unsafe { live.buckets[0].model.newState() };
                 CoreMlLaneState {
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, feature = "test-support")))]
                     state,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     state: Some(state),
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => {
                 if let Some(hook) = &mock.on_new_state {
                     hook();
@@ -326,7 +326,7 @@ impl CoreMlModels {
                     Ok(())
                 })
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => {
                 if mock.ingest_rows.is_none() {
                     bail!("ANE draft package does not contain an ingest function");
@@ -422,7 +422,7 @@ impl CoreMlModels {
                     }
                 })
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => {
                 if bucket_index >= mock.bucket_rows.len() {
                     bail!("ANE draft bucket index is invalid");

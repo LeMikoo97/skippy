@@ -136,7 +136,7 @@ pub(crate) struct StageModelInner {
     bighead_lora: Option<LlamaLoraAdapter>,
     /// External DFlash draft that borrows this model's context. Freed before
     /// the native model.
-    dflash: Option<SharedDFlashDraft>,
+    dflash: Option<crate::dflash::DFlashAttachment>,
     /// Target-layer capture for a split DFlash draft on a later stage.
     dflash_capture: Option<SharedDFlashCapture>,
     /// Native target output-head projector borrowing `raw`'s model weights.
@@ -820,7 +820,7 @@ impl StageModel {
             session.dflash_split = Some(Box::new(DFlashSplitSession::capturing(capture)));
         }
         match &self.inner.dflash {
-            Some(draft) => session.link_dflash(draft),
+            Some(attachment) => session.link_dflash(&attachment.draft),
             None => Ok(()),
         }
     }
@@ -875,11 +875,18 @@ impl StageModel {
             .map_err(|error| anyhow!("clear BigHead LoRA adapter: {error}"))
     }
 
-    pub(crate) fn dflash_draft(&self) -> Option<&SharedDFlashDraft> {
+    pub(crate) fn dflash_attachment(&self) -> Option<&crate::dflash::DFlashAttachment> {
         self.inner.dflash.as_ref()
     }
 
-    pub(crate) fn install_dflash_draft(&mut self, draft: SharedDFlashDraft) -> Result<()> {
+    pub(crate) fn dflash_draft(&self) -> Option<&SharedDFlashDraft> {
+        self.inner.dflash.as_ref().map(|d| &d.draft)
+    }
+
+    pub(crate) fn install_dflash_draft(
+        &mut self,
+        draft: crate::dflash::DFlashAttachment,
+    ) -> Result<()> {
         let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
             anyhow!("cannot attach a DFlash draft while model readers are active")
         })?;

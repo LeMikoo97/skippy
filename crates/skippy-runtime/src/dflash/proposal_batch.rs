@@ -160,6 +160,14 @@ impl StageSession {
             }
         };
 
+        for (index, request) in requests.iter_mut().enumerate() {
+            if !order.contains(&index)
+                && let Some(link) = request.session.dflash.as_mut()
+            {
+                link.flush_pending(Some(positions[index] as u64));
+            }
+        }
+
         let started = Instant::now();
         let model_owner = requests
             .first()
@@ -231,6 +239,11 @@ impl StageSession {
                     link.context.cleared(positions[index] as u64);
                     link.stats.propose_us = link.stats.propose_us.saturating_add(compute_share);
                 }
+            }
+        }
+        for request in requests.iter_mut() {
+            if let Some(link) = request.session.dflash.as_mut() {
+                link.bump_generation();
             }
         }
         Ok(outputs)

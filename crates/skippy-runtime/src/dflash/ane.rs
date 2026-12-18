@@ -4,11 +4,13 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use skippy_ane::dflash::{AneDraft, PairedGguf, PendingAneOutput, PendingAneProposal};
+use skippy_ane::dflash::{
+    AneBodyOutcome, AneDraft, PairedGguf, PendingAneOutput, PendingAneProposal,
+};
 use skippy_ffi::Opaque;
 use skippy_ffi::llama_draft::LlamaDraftApi;
 
@@ -19,8 +21,8 @@ use super::off_primary::{
 };
 use super::{
     BlockLayout, DEFAULT_BLOCK_SIZE, DFlashDraft, DFlashDraftInfo, DFlashDraftOptions,
-    DFlashVariant, DraftBatch, PendingIngest, RuntimeConfig, check_head_input, elapsed_us,
-    positive_usize, split,
+    DFlashVariant, DraftBatch, PendingIngest, RuntimeConfig, check_head_input, positive_usize,
+    split,
 };
 use crate::native::StageModelInner;
 use crate::write_native_log_note;
@@ -245,11 +247,18 @@ pub(super) fn telemetry_from_arc(ane: &Arc<AneDraft>) -> OffPrimaryTelemetry {
     }))
 }
 
+fn duration_to_us(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 pub(super) struct PreparedAneDraft {
     pub(super) ane: Arc<AneDraft>,
     pub(super) native_head_projection: bool,
+    pub(super) link_id: u64,
+    pub(super) expected_link_generation: u64,
+    pub(super) live_link_generation: Arc<AtomicU64>,
     pub(super) seq_id: i32,
-    pub(super) lane_generation: u64,
+    pub(super) ane_lane_generation: u64,
     pub(super) anchor: i32,
     pub(super) anchor_position: u64,
     pub(super) max_drafts: usize,
@@ -257,6 +266,8 @@ pub(super) struct PreparedAneDraft {
     pub(super) pending_clear_from: Option<u64>,
     pub(super) can_propose: bool,
     pub(super) propose_clear_from: Option<u64>,
+    pub(super) consumed_pending: bool,
+    pub(super) consumed_clear: bool,
 }
 
 impl PreparedOffPrimaryDraft for PreparedAneDraft {
@@ -265,43 +276,63 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
     }
 
     fn execute(self: Box<Self>, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft {
-        let total_started = Instant::now();
         let abort: Arc<dyn OffPrimaryLaneAbort> =
             Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
-        let had_pending_ingest = self.pending.is_some();
+        if self.live_link_generation.load(Ordering::Acquire) != self.expected_link_generation {
+            return UncommittedOffPrimaryDraft::new(
+                self.link_id,
+                self.expected_link_generation,
+                self.seq_id,
+                self.ane_lane_generation,
+                abort,
+                self.anchor_position,
+                false,
+                false,
+                false,
+                None,
+                Ok(None),
+                0,
+            );
+        }
         if !self.can_propose {
             let mut ingest_receipt = None;
+            let mut compute_us = 0;
             let output = if let Some(pending) = self.pending.as_ref() {
-                let ingest_started = Instant::now();
                 match self.ane.ingest_fenced(
                     self.seq_id,
-                    self.lane_generation,
+                    self.ane_lane_generation,
                     self.pending_clear_from,
                     &pending.features,
                     &pending.positions,
                 ) {
-                    Ok(true) => {
+                    Ok(Some(elapsed)) => {
+                        let ingest_us = duration_to_us(elapsed);
                         ingest_receipt = Some(OffPrimaryIngestReceipt {
                             next_position: pending.end,
-                            ingest_us: elapsed_us(ingest_started),
+                            ingest_us,
                         });
+                        compute_us = ingest_us;
                         Ok(None)
                     }
-                    Ok(false) => Ok(None),
+                    Ok(None) => Ok(None),
                     Err(error) => Err(error),
                 }
             } else {
                 Ok(None)
             };
             return UncommittedOffPrimaryDraft::new(
+                self.link_id,
+                self.expected_link_generation,
                 self.seq_id,
-                self.lane_generation,
+                self.ane_lane_generation,
                 abort,
                 self.anchor_position,
-                had_pending_ingest,
+                false,
+                self.consumed_pending,
+                self.consumed_clear,
                 ingest_receipt,
                 output,
-                elapsed_us(total_started),
+                compute_us,
             );
         }
 
@@ -311,7 +342,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             .map(|p| (p.end, p.positions.as_slice(), p.features.as_slice()));
         let raw = self.ane.ingest_and_propose_body(
             self.seq_id,
-            self.lane_generation,
+            self.ane_lane_generation,
             self.pending_clear_from,
             pending_arg,
             self.propose_clear_from,
@@ -321,41 +352,52 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             cancel,
         );
         let mut ingest_receipt = None;
-        let output = raw.and_then(|maybe_output| match maybe_output {
-            Some(PendingAneOutput::Tokens(proposal)) => {
-                if let Some(pending) = self.pending.as_ref() {
-                    ingest_receipt = Some(OffPrimaryIngestReceipt {
-                        next_position: pending.end,
-                        ingest_us: u64::try_from(proposal.ingest_elapsed.as_micros())
-                            .unwrap_or(u64::MAX),
-                    });
-                }
-                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
-            }
-            Some(hidden @ PendingAneOutput::HiddenStates { .. })
-                if !self.native_head_projection =>
-            {
-                let proposal = self.ane.finish_pending_output(hidden, cancel)?;
-                if let Some(pending) = self.pending.as_ref() {
-                    ingest_receipt = Some(OffPrimaryIngestReceipt {
-                        next_position: pending.end,
-                        ingest_us: u64::try_from(proposal.ingest_elapsed.as_micros())
-                            .unwrap_or(u64::MAX),
-                    });
-                }
-                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
-            }
-            Some(PendingAneOutput::HiddenStates {
-                rows,
-                width,
-                data,
-                vocabulary,
-                ingest_elapsed,
+        let mut compute_us = 0;
+        let output = raw.and_then(|maybe_outcome| match maybe_outcome {
+            Some(AneBodyOutcome {
+                output: PendingAneOutput::Tokens(proposal),
+                compute_elapsed,
             }) => {
+                compute_us = duration_to_us(compute_elapsed);
                 if let Some(pending) = self.pending.as_ref() {
                     ingest_receipt = Some(OffPrimaryIngestReceipt {
                         next_position: pending.end,
-                        ingest_us: u64::try_from(ingest_elapsed.as_micros()).unwrap_or(u64::MAX),
+                        ingest_us: duration_to_us(proposal.ingest_elapsed),
+                    });
+                }
+                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
+            }
+            Some(AneBodyOutcome {
+                output: hidden @ PendingAneOutput::HiddenStates { .. },
+                compute_elapsed,
+            }) if !self.native_head_projection => {
+                let proj_started = Instant::now();
+                let proposal = self.ane.finish_pending_output(hidden, cancel)?;
+                compute_us = duration_to_us(compute_elapsed.saturating_add(proj_started.elapsed()));
+                if let Some(pending) = self.pending.as_ref() {
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position: pending.end,
+                        ingest_us: duration_to_us(proposal.ingest_elapsed),
+                    });
+                }
+                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
+            }
+            Some(AneBodyOutcome {
+                output:
+                    PendingAneOutput::HiddenStates {
+                        rows,
+                        width,
+                        data,
+                        vocabulary,
+                        ingest_elapsed,
+                    },
+                compute_elapsed,
+            }) => {
+                compute_us = duration_to_us(compute_elapsed);
+                if let Some(pending) = self.pending.as_ref() {
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position: pending.end,
+                        ingest_us: duration_to_us(ingest_elapsed),
                     });
                 }
                 if rows == 0 {
@@ -374,14 +416,18 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             None => Ok(None),
         });
         UncommittedOffPrimaryDraft::new(
+            self.link_id,
+            self.expected_link_generation,
             self.seq_id,
-            self.lane_generation,
+            self.ane_lane_generation,
             abort,
             self.anchor_position,
-            had_pending_ingest,
+            self.can_propose,
+            self.consumed_pending,
+            self.consumed_clear,
             ingest_receipt,
             output,
-            elapsed_us(total_started),
+            compute_us,
         )
     }
 }

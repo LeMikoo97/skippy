@@ -95,16 +95,34 @@ pub(crate) struct OffPrimaryIngestReceipt {
     pub(crate) ingest_us: u64,
 }
 
+/// Disarmed payload extracted when committing an [`UncommittedOffPrimaryDraft`].
+pub(crate) struct DisarmedOffPrimaryDraft {
+    pub(crate) seq_id: i32,
+    pub(crate) ane_lane_generation: u64,
+    pub(crate) abort: Arc<dyn OffPrimaryLaneAbort>,
+    pub(crate) anchor_position: u64,
+    pub(crate) can_propose: bool,
+    pub(crate) consumed_pending: bool,
+    pub(crate) consumed_clear: bool,
+    pub(crate) ingest_receipt: Option<OffPrimaryIngestReceipt>,
+    pub(crate) output: Result<Option<OffPrimaryDraftOutput>>,
+    pub(crate) compute_us: u64,
+}
+
 /// Outcome of an off-primary draft execution that must be committed back to
 /// its owning session; dropping it uncommitted aborts the backend lane for
-/// `(seq_id, generation)`.
+/// `(seq_id, ane_lane_generation)`.
 #[must_use = "off-primary draft outcome must be committed back to the session"]
 pub struct UncommittedOffPrimaryDraft {
+    link_id: u64,
+    link_generation: u64,
     seq_id: i32,
-    generation: u64,
+    ane_lane_generation: u64,
     abort: Arc<dyn OffPrimaryLaneAbort>,
     anchor_position: u64,
-    had_pending_ingest: bool,
+    can_propose: bool,
+    consumed_pending: bool,
+    consumed_clear: bool,
     ingest_receipt: Option<OffPrimaryIngestReceipt>,
     output: Result<Option<OffPrimaryDraftOutput>>,
     compute_us: u64,
@@ -119,11 +137,15 @@ impl UncommittedOffPrimaryDraft {
         reason = "crate-internal constructor capturing all RAII-guarded off-primary outcome fields"
     )]
     pub(crate) fn new(
+        link_id: u64,
+        link_generation: u64,
         seq_id: i32,
-        generation: u64,
+        ane_lane_generation: u64,
         abort: Arc<dyn OffPrimaryLaneAbort>,
         anchor_position: u64,
-        had_pending_ingest: bool,
+        can_propose: bool,
+        consumed_pending: bool,
+        consumed_clear: bool,
         ingest_receipt: Option<OffPrimaryIngestReceipt>,
         output: Result<Option<OffPrimaryDraftOutput>>,
         compute_us: u64,
@@ -134,17 +156,33 @@ impl UncommittedOffPrimaryDraft {
             _ => 0,
         };
         Self {
+            link_id,
+            link_generation,
             seq_id,
-            generation,
+            ane_lane_generation,
             abort,
             anchor_position,
-            had_pending_ingest,
+            can_propose,
+            consumed_pending,
+            consumed_clear,
             ingest_receipt,
             output,
             compute_us,
             draft_row_count,
             committed: false,
         }
+    }
+
+    pub(crate) fn link_id(&self) -> u64 {
+        self.link_id
+    }
+
+    pub(crate) fn seq_id(&self) -> i32 {
+        self.seq_id
+    }
+
+    pub(crate) fn link_generation(&self) -> u64 {
+        self.link_generation
     }
 
     pub fn draft_row_count(&self) -> usize {
@@ -161,43 +199,30 @@ impl UncommittedOffPrimaryDraft {
 
     /// Marks the draft committed so `Drop` will not abort the lane, and
     /// extracts its commit payload and abort handle.
-    #[expect(
-        clippy::type_complexity,
-        reason = "crate-internal extraction of all RAII-guarded commit fields"
-    )]
-    pub(crate) fn disarm_and_take(
-        mut self,
-    ) -> (
-        i32,
-        u64,
-        Arc<dyn OffPrimaryLaneAbort>,
-        u64,
-        bool,
-        Option<OffPrimaryIngestReceipt>,
-        Result<Option<OffPrimaryDraftOutput>>,
-        u64,
-    ) {
+    pub(crate) fn disarm_and_take(mut self) -> DisarmedOffPrimaryDraft {
         self.committed = true;
         let abort = Arc::clone(&self.abort);
         let ingest_receipt = self.ingest_receipt.take();
         let output = std::mem::replace(&mut self.output, Ok(None));
-        (
-            self.seq_id,
-            self.generation,
+        DisarmedOffPrimaryDraft {
+            seq_id: self.seq_id,
+            ane_lane_generation: self.ane_lane_generation,
             abort,
-            self.anchor_position,
-            self.had_pending_ingest,
+            anchor_position: self.anchor_position,
+            can_propose: self.can_propose,
+            consumed_pending: self.consumed_pending,
+            consumed_clear: self.consumed_clear,
             ingest_receipt,
             output,
-            self.compute_us,
-        )
+            compute_us: self.compute_us,
+        }
     }
 }
 
 impl Drop for UncommittedOffPrimaryDraft {
     fn drop(&mut self) {
         if !self.committed {
-            self.abort.abort_lane(self.seq_id, self.generation);
+            self.abort.abort_lane(self.seq_id, self.ane_lane_generation);
         }
     }
 }
@@ -282,15 +307,22 @@ mod tests {
     fn uncommitted_draft_aborts_on_drop_and_not_after_disarm() {
         let abort = Arc::new(CountingAbort::new());
         let draft = UncommittedOffPrimaryDraft::new(
+            11,
+            22,
             3,
             42,
             abort.clone(),
             10,
+            true,
+            false,
             false,
             None,
             Ok(Some(OffPrimaryDraftOutput::Tokens(vec![1, 2]))),
             150,
         );
+        assert_eq!(draft.link_id(), 11);
+        assert_eq!(draft.link_generation(), 22);
+        assert_eq!(draft.seq_id(), 3);
         assert_eq!(draft.draft_row_count(), 2);
         assert_eq!(draft.anchor_position(), 10);
         assert_eq!(draft.compute_us(), 150);
@@ -300,26 +332,31 @@ mod tests {
 
         let abort2 = Arc::new(CountingAbort::new());
         let draft2 = UncommittedOffPrimaryDraft::new(
+            12,
+            23,
             5,
             99,
             abort2.clone(),
             20,
+            false,
+            true,
             true,
             None,
             Ok(Some(OffPrimaryDraftOutput::Tokens(vec![7]))),
             80,
         );
-        let (seq_id, generation, _, anchor_pos, had_pending_ingest, _, _, compute_us) =
-            draft2.disarm_and_take();
+        let disarmed = draft2.disarm_and_take();
         assert_eq!(
             (
-                seq_id,
-                generation,
-                anchor_pos,
-                had_pending_ingest,
-                compute_us
+                disarmed.seq_id,
+                disarmed.ane_lane_generation,
+                disarmed.anchor_position,
+                disarmed.can_propose,
+                disarmed.consumed_pending,
+                disarmed.consumed_clear,
+                disarmed.compute_us,
             ),
-            (5, 99, 20, true, 80)
+            (5, 99, 20, false, true, true, 80)
         );
         assert_eq!(abort2.calls.load(Ordering::Relaxed), 0);
     }

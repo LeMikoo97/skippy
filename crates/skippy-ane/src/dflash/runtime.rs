@@ -25,7 +25,7 @@ use super::profile::DFlashProfile;
 #[path = "coreml.rs"]
 mod coreml;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use coreml::MockCoreMlModels;
 use coreml::{
     CoreMlExecScratch, CoreMlLaneState, CoreMlModels, OutputKind, PredictOutput, ProposeBucketSpec,
@@ -402,6 +402,13 @@ pub enum PendingAneOutput {
         vocabulary: usize,
         ingest_elapsed: Duration,
     },
+}
+
+/// Output and pure Core ML execution duration (excluding scheduler/pool/lane
+/// wait) returned by [`AneDraft::ingest_and_propose_body`].
+pub struct AneBodyOutcome {
+    pub output: PendingAneOutput,
+    pub compute_elapsed: Duration,
 }
 
 /// Completed Core ML prediction ready for host-side head projection and token validation
@@ -1252,8 +1259,9 @@ impl AneDraft {
 
     /// Runs optional pre-ingest truncation and feature buffering under one
     /// `CheckedOutLane` checkout fenced on `expected_generation` without bumping
-    /// the lane generation. Returns `Ok(false)` if the lane is absent or its
-    /// generation no longer matches `expected_generation`.
+    /// the lane generation. Returns `Ok(None)` if the lane is absent or its
+    /// generation no longer matches `expected_generation`, or `Ok(Some(elapsed))`
+    /// measuring only post-checkout ingest work.
     pub fn ingest_fenced(
         &self,
         seq_id: i32,
@@ -1261,12 +1269,12 @@ impl AneDraft {
         clear_before_ingest: Option<u64>,
         features: &[f32],
         positions: &[i32],
-    ) -> Result<bool> {
+    ) -> Result<Option<Duration>> {
         let Ok(lane_idx) = self.lane_index(seq_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         if self.lanes[lane_idx].generation() != expected_generation {
-            return Ok(false);
+            return Ok(None);
         }
         let width = self
             .profile
@@ -1275,15 +1283,16 @@ impl AneDraft {
         validate_pending_rows(width, features, positions)?;
         let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
         if self.lanes[lane_idx].generation() != expected_generation {
-            return Ok(false);
+            return Ok(None);
         }
+        let compute_started = Instant::now();
         if let Some(from) = clear_before_ingest {
             truncate_lane(&mut lane, i32::try_from(from).unwrap_or(i32::MAX));
         }
         if !positions.is_empty() {
             buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
         }
-        Ok(true)
+        Ok(Some(compute_started.elapsed()))
     }
 
     /// Projects raw body hidden states through this draft's `OutputHeadProjector`
@@ -1440,7 +1449,7 @@ impl AneDraft {
         anchor_position: u64,
         max_drafts: usize,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<PendingAneOutput>> {
+    ) -> Result<Option<AneBodyOutcome>> {
         let Ok(lane_idx) = self.lane_index(seq_id) else {
             return Ok(None);
         };
@@ -1518,7 +1527,7 @@ impl AneDraft {
         anchor_position: i32,
         max_drafts: usize,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<PendingAneOutput>> {
+    ) -> Result<Option<AneBodyOutcome>> {
         let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
         if self.lanes[lane_idx].generation() != expected_generation {
             return Ok(None);
@@ -1526,6 +1535,7 @@ impl AneDraft {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             bail!("ANE DFlash body proposal cancelled");
         }
+        let compute_started = Instant::now();
         if let Some(from) = clear_before_ingest {
             truncate_lane(&mut lane, i32::try_from(from).unwrap_or(i32::MAX));
         }
@@ -1537,7 +1547,11 @@ impl AneDraft {
         }
         let pending =
             self.propose_checked_out_lane(scratch, &mut lane, anchor_position, anchor, max_drafts)?;
-        pending.into_output().map(Some)
+        let output = pending.into_output()?;
+        Ok(Some(AneBodyOutcome {
+            output,
+            compute_elapsed: compute_started.elapsed(),
+        }))
     }
 
     fn propose_ane_inner(
@@ -1803,6 +1817,158 @@ impl AneDraft {
             lane.clear(&self.coreml);
         }
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mock_for_test(
+        lanes: usize,
+        output_projector: Option<Arc<dyn OutputHeadProjector>>,
+    ) -> Result<(tempfile::TempDir, Self)> {
+        #[cfg(feature = "ane-scheduler")]
+        let scheduler = test_scheduler_for_mock();
+        build_mock_draft_with_lanes(
+            lanes,
+            None,
+            output_projector,
+            #[cfg(feature = "ane-scheduler")]
+            scheduler,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lock_lane_for_test(&self, seq_id: i32) -> Result<impl Drop + '_> {
+        let lane_idx = self.lane_index(seq_id)?;
+        Ok(self.lanes[lane_idx].checkout_blocking(&self.coreml))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn test_profile_for_mock(width: usize, vocab: usize, block_size: usize) -> Result<DFlashProfile> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "width": width,
+        "vocabulary": vocab,
+        "mask_token": 1,
+        "target_layers": [0],
+        "query_heads": [1],
+        "kv_heads": [1],
+        "head_width": width,
+        "rotary_width": width,
+        "ffn_width": [2],
+        "block_size": block_size,
+        "decoder": "standard",
+        "causal": false,
+        "rope_base": 10000.0,
+        "rms_epsilon": 1e-5,
+        "embedding_scale": 1.0,
+        "value_scale": 1.0,
+        "attention_scale": 1.0,
+        "activation": "silu"
+    }))?)
+}
+
+#[cfg(all(feature = "ane-scheduler", any(test, feature = "test-support")))]
+fn test_scheduler_for_mock() -> Arc<AneScheduler> {
+    use skippy_ane_scheduler::ane_plan::{
+        AneLimits, AneSlots, ContentionCap, FallbackWait, LatencyBoundedAnePolicy,
+        LatencyBoundedParams, MaxWait,
+    };
+    use skippy_ane_scheduler::ane_scheduler::AneSchedulerConfig;
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    AneScheduler::new(AneSchedulerConfig {
+        limits: AneLimits {
+            max_in_flight: AneSlots::new(NonZeroUsize::new(1).unwrap()),
+            max_batch_pick: NonZeroUsize::new(1).unwrap(),
+            max_per_model: NonZeroUsize::new(1).unwrap(),
+        },
+        policy: Box::new(LatencyBoundedAnePolicy::new(LatencyBoundedParams {
+            contention_cap: ContentionCap::from_millis(NonZeroU32::new(50).unwrap()),
+            max_wait: MaxWait::DEFAULT,
+            fallback_wait: FallbackWait::IMMEDIATE,
+            ..LatencyBoundedParams::default()
+        })),
+        ..AneSchedulerConfig::default()
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn build_mock_draft_with_lanes(
+    lanes: usize,
+    on_predict: Option<Arc<dyn Fn() + Send + Sync>>,
+    output_projector: Option<Arc<dyn OutputHeadProjector>>,
+    #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
+) -> Result<(tempfile::TempDir, AneDraft)> {
+    let (context, rows, width, vocab) = (8, 3, 2, 4);
+    let dir = tempfile::tempdir()?;
+    let embeddings_path = dir.path().join("embeddings.f16");
+    std::fs::write(&embeddings_path, vec![0u8; vocab * width * 2])?;
+    let embeddings = EmbeddingTable::open(&embeddings_path, vocab, width)?;
+    let profile = test_profile_for_mock(width, vocab, rows)?;
+    let (coreml, coreml_scratch, coreml_states) = CoreMlModels::from_mock(
+        MockCoreMlModels {
+            output_kind: OutputKind::HiddenStates,
+            bucket_rows: vec![rows],
+            ingest_rows: None,
+            canned_output: PredictOutput::HiddenStates {
+                rows: rows - 1,
+                width,
+                data: vec![0.25; (rows - 1) * width],
+            },
+            on_predict,
+            on_ingest: None,
+            on_new_state: None,
+        },
+        lanes,
+    );
+    let host_scratch = ScratchBuffers::new(context, &[rows], None, &profile)?;
+    let exec_scratch = DraftExecScratch {
+        host: host_scratch,
+        coreml: coreml_scratch,
+    };
+    let max_proposals = coreml.max_proposals();
+    #[cfg(feature = "ane-scheduler")]
+    let model_key = AneModelKey::from_name("mock-dflash");
+    #[cfg(feature = "ane-scheduler")]
+    let exec_pool = scheduler
+        .pool(model_key, vec![exec_scratch])
+        .context("register mock ANE DFlash execution pool")?;
+    #[cfg(not(feature = "ane-scheduler"))]
+    let exec_slot = DirectExecSlot::new(exec_scratch);
+    let lanes = coreml_states
+        .into_iter()
+        .map(|coreml_state| {
+            LaneSlot::new(AneLane {
+                pending: VecDeque::new(),
+                slots: vec![None; context],
+                coreml_state,
+            })
+        })
+        .collect();
+    Ok((
+        dir,
+        AneDraft {
+            coreml,
+            embeddings,
+            output_projector,
+            #[cfg(feature = "ane-scheduler")]
+            scheduler,
+            #[cfg(feature = "ane-scheduler")]
+            model_key,
+            #[cfg(feature = "ane-scheduler")]
+            cost_units: AneCostUnits::ONE,
+            #[cfg(feature = "ane-scheduler")]
+            resident_warm: AtomicBool::new(false),
+            #[cfg(feature = "ane-scheduler")]
+            exec_pool,
+            #[cfg(not(feature = "ane-scheduler"))]
+            exec_slot,
+            #[cfg(feature = "conversion")]
+            _package_dir: None,
+            context,
+            profile,
+            max_proposals,
+            lanes,
+        },
+    ))
 }
 
 #[expect(
@@ -2295,26 +2461,7 @@ mod runtime_tests {
     }
 
     fn test_profile(width: usize, vocab: usize, block_size: usize) -> Result<DFlashProfile> {
-        Ok(serde_json::from_value(serde_json::json!({
-            "width": width,
-            "vocabulary": vocab,
-            "mask_token": 1,
-            "target_layers": [0],
-            "query_heads": [1],
-            "kv_heads": [1],
-            "head_width": width,
-            "rotary_width": width,
-            "ffn_width": [2],
-            "block_size": block_size,
-            "decoder": "standard",
-            "causal": false,
-            "rope_base": 10000.0,
-            "rms_epsilon": 1e-5,
-            "embedding_scale": 1.0,
-            "value_scale": 1.0,
-            "attention_scale": 1.0,
-            "activation": "silu"
-        }))?)
+        test_profile_for_mock(width, vocab, block_size)
     }
 
     fn build_mock_draft(
@@ -2322,96 +2469,18 @@ mod runtime_tests {
         output_projector: Option<Arc<dyn OutputHeadProjector>>,
         #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
     ) -> Result<(tempfile::TempDir, AneDraft)> {
-        let (lanes, context, rows, width, vocab) = (1, 8, 3, 2, 4);
-        let dir = tempfile::tempdir()?;
-        let embeddings_path = dir.path().join("embeddings.f16");
-        std::fs::write(&embeddings_path, vec![0u8; vocab * width * 2])?;
-        let embeddings = EmbeddingTable::open(&embeddings_path, vocab, width)?;
-        let profile = test_profile(width, vocab, rows)?;
-        let (coreml, coreml_scratch, coreml_states) = CoreMlModels::from_mock(
-            MockCoreMlModels {
-                output_kind: OutputKind::HiddenStates,
-                bucket_rows: vec![rows],
-                ingest_rows: None,
-                canned_output: PredictOutput::HiddenStates {
-                    rows: rows - 1,
-                    width,
-                    data: vec![0.25; (rows - 1) * width],
-                },
-                on_predict,
-                on_ingest: None,
-                on_new_state: None,
-            },
-            lanes,
-        );
-        let host_scratch = ScratchBuffers::new(context, &[rows], None, &profile)?;
-        let exec_scratch = DraftExecScratch {
-            host: host_scratch,
-            coreml: coreml_scratch,
-        };
-        let max_proposals = coreml.max_proposals();
-        #[cfg(feature = "ane-scheduler")]
-        let model_key = AneModelKey::from_name("mock-dflash");
-        #[cfg(feature = "ane-scheduler")]
-        let exec_pool = scheduler
-            .pool(model_key, vec![exec_scratch])
-            .context("register mock ANE DFlash execution pool")?;
-        #[cfg(not(feature = "ane-scheduler"))]
-        let exec_slot = DirectExecSlot::new(exec_scratch);
-        let lanes = coreml_states
-            .into_iter()
-            .map(|coreml_state| {
-                LaneSlot::new(AneLane {
-                    pending: VecDeque::new(),
-                    slots: vec![None; context],
-                    coreml_state,
-                })
-            })
-            .collect();
-        Ok((
-            dir,
-            AneDraft {
-                coreml,
-                embeddings,
-                output_projector,
-                #[cfg(feature = "ane-scheduler")]
-                scheduler,
-                #[cfg(feature = "ane-scheduler")]
-                model_key,
-                #[cfg(feature = "ane-scheduler")]
-                cost_units: AneCostUnits::ONE,
-                #[cfg(feature = "ane-scheduler")]
-                resident_warm: AtomicBool::new(false),
-                #[cfg(feature = "ane-scheduler")]
-                exec_pool,
-                #[cfg(not(feature = "ane-scheduler"))]
-                exec_slot,
-                #[cfg(feature = "conversion")]
-                _package_dir: None,
-                context,
-                profile,
-                max_proposals,
-                lanes,
-            },
-        ))
+        build_mock_draft_with_lanes(
+            1,
+            on_predict,
+            output_projector,
+            #[cfg(feature = "ane-scheduler")]
+            scheduler,
+        )
     }
 
     #[cfg(feature = "ane-scheduler")]
     fn test_scheduler() -> Arc<AneScheduler> {
-        AneScheduler::new(AneSchedulerConfig {
-            limits: AneLimits {
-                max_in_flight: AneSlots::new(NonZeroUsize::new(1).unwrap()),
-                max_batch_pick: NonZeroUsize::new(1).unwrap(),
-                max_per_model: NonZeroUsize::new(1).unwrap(),
-            },
-            policy: Box::new(LatencyBoundedAnePolicy::new(LatencyBoundedParams {
-                contention_cap: ContentionCap::from_millis(NonZeroU32::new(50).unwrap()),
-                max_wait: MaxWait::DEFAULT,
-                fallback_wait: FallbackWait::IMMEDIATE,
-                ..LatencyBoundedParams::default()
-            })),
-            ..AneSchedulerConfig::default()
-        })
+        test_scheduler_for_mock()
     }
 
     #[cfg(feature = "ane-scheduler")]
@@ -2764,7 +2833,7 @@ mod runtime_tests {
         }
 
         // Matching generation executes truncate + ingest + truncate + propose in one checkout.
-        let output = draft
+        let outcome = draft
             .ingest_and_propose_body(
                 0,
                 gen0,
@@ -2778,7 +2847,7 @@ mod runtime_tests {
             )?
             .expect("matching generation should produce body output");
         assert!(matches!(
-            output,
+            outcome.output,
             PendingAneOutput::HiddenStates {
                 rows: 2,
                 width: 2,
@@ -2807,9 +2876,21 @@ mod runtime_tests {
         draft.ingest(0, &[0.1, 0.2, 0.3, 0.4], &[0, 1])?;
         let gen0 = draft.lane_generation(0)?;
 
-        assert!(!draft.ingest_fenced(99, gen0, None, &[0.5, 0.6], &[2])?);
-        assert!(!draft.ingest_fenced(0, gen0 + 1, Some(0), &[0.5, 0.6], &[2])?);
-        assert!(draft.ingest_fenced(0, gen0, Some(1), &[0.5, 0.6], &[1])?);
+        assert!(
+            draft
+                .ingest_fenced(99, gen0, None, &[0.5, 0.6], &[2])?
+                .is_none()
+        );
+        assert!(
+            draft
+                .ingest_fenced(0, gen0 + 1, Some(0), &[0.5, 0.6], &[2])?
+                .is_none()
+        );
+        assert!(
+            draft
+                .ingest_fenced(0, gen0, Some(1), &[0.5, 0.6], &[1])?
+                .is_some()
+        );
         assert_eq!(draft.lane_generation(0)?, gen0);
         {
             let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
@@ -2989,6 +3070,50 @@ mod runtime_tests {
         assert!(dropper.join().is_err());
         panic_off.store(false, Ordering::SeqCst);
         waiter.join().expect("waiter must not deadlock");
+        Ok(())
+    }
+
+    #[test]
+    fn ingest_and_propose_body_excludes_lane_wait_from_compute_elapsed() -> Result<()> {
+        struct DummyProjector;
+        impl OutputHeadProjector for DummyProjector {
+            fn project_argmax(
+                &self,
+                _hidden: &[f32],
+                rows: usize,
+                _width: usize,
+            ) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        let (_dir, draft) = AneDraft::mock_for_test(1, Some(Arc::new(DummyProjector)))?;
+        draft.ingest(0, &[0.1, 0.2, 0.3, 0.4], &[0, 1])?;
+        let gen0 = draft.lane_generation(0)?;
+
+        let draft = Arc::new(draft);
+        let holder_draft = Arc::clone(&draft);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_draft.lock_lane_for_test(0).unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        rx.recv().unwrap();
+
+        let started = Instant::now();
+        let outcome = draft
+            .ingest_and_propose_body(0, gen0, None, None, None, 0, 2, 1, None)?
+            .expect("propose should succeed after lane release");
+        let wall = started.elapsed();
+        holder.join().unwrap();
+
+        assert!(wall >= Duration::from_millis(25), "wall={wall:?}");
+        assert!(
+            outcome.compute_elapsed < Duration::from_millis(15),
+            "compute_elapsed={:?} should exclude wait (wall={wall:?})",
+            outcome.compute_elapsed
+        );
         Ok(())
     }
 }

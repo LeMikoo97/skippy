@@ -119,24 +119,44 @@ impl DraftContext {
         );
     }
 
-    /// Returns the single truncation position needed before ingesting rows,
-    /// collapsing any uncleaned noise rows and `truncate_from` into one clear.
-    pub(crate) fn take_clear_for_ingest(&mut self, truncate_from: Option<u64>) -> Option<u64> {
-        match (self.dirty_from.take(), truncate_from) {
+    /// Clears the dirty scratch-row mark after an off-primary proposal commits.
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty_from = None;
+    }
+
+    /// Returns the single truncation position needed before ingesting rows
+    /// without consuming the dirty scratch-row mark.
+    pub(crate) fn peek_clear_for_ingest(&self, truncate_from: Option<u64>) -> Option<u64> {
+        match (self.dirty_from, truncate_from) {
             (Some(dirty), Some(truncate)) => Some(dirty.min(truncate)),
             (dirty, truncate) => dirty.or(truncate),
         }
     }
 
     /// Returns the single truncation position needed before decoding a noise
-    /// block at `position`, or `None` when draft KV is already clean there.
-    pub(crate) fn take_clear_for_propose(&mut self, position: u64) -> Option<u64> {
-        let dirty = self.dirty_from.take();
-        if dirty.is_some() || self.fed.is_some_and(|fed| fed > position) {
-            Some(dirty.map_or(position, |d| d.min(position)))
+    /// block at `position` without consuming the dirty scratch-row mark.
+    pub(crate) fn peek_clear_for_propose(&self, position: u64) -> Option<u64> {
+        if self.dirty_from.is_some() || self.fed.is_some_and(|fed| fed > position) {
+            Some(self.dirty_from.map_or(position, |d| d.min(position)))
         } else {
             None
         }
+    }
+
+    /// Returns the single truncation position needed before ingesting rows,
+    /// collapsing any uncleaned noise rows and `truncate_from` into one clear.
+    pub(crate) fn take_clear_for_ingest(&mut self, truncate_from: Option<u64>) -> Option<u64> {
+        let clear = self.peek_clear_for_ingest(truncate_from);
+        self.dirty_from = None;
+        clear
+    }
+
+    /// Returns the single truncation position needed before decoding a noise
+    /// block at `position`, or `None` when draft KV is already clean there.
+    pub(crate) fn take_clear_for_propose(&mut self, position: u64) -> Option<u64> {
+        let clear = self.peek_clear_for_propose(position);
+        self.dirty_from = None;
+        clear
     }
 
     /// Returns the single truncation position needed when rewinding to
@@ -400,5 +420,18 @@ mod tests {
         assert_eq!(context.take_clear_for_rewind(9), Some(9));
         context.truncated(9);
         assert_eq!(context.take_clear_for_rewind(9), None);
+    }
+
+    #[test]
+    fn peek_clear_points_leave_dirty_mark_intact_until_taken() {
+        let mut context = fed_through(10);
+        context.mark_dirty_from(10);
+
+        assert_eq!(context.peek_clear_for_propose(10), Some(10));
+        assert_eq!(context.peek_clear_for_ingest(Some(8)), Some(8));
+        assert_eq!(context.peek_clear_for_propose(10), Some(10));
+
+        assert_eq!(context.take_clear_for_propose(10), Some(10));
+        assert_eq!(context.peek_clear_for_propose(10), None);
     }
 }

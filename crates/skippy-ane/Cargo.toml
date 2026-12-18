@@ -12,6 +12,7 @@ readme = "README.md"
 default = ["conversion", "ane-scheduler"]
 conversion = ["dep:clap", "dep:mil_spec", "dep:tempfile"]
 ane-scheduler = ["dep:skippy-ane-scheduler"]
+test-support = ["dep:tempfile"]
 
 [[bin]]
 name = "skippy-ane-convert"
