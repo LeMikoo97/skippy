@@ -437,6 +437,7 @@ fn run_binary_stage(
         topology,
         bind_addr,
         metrics_otlp_grpc,
+        trace,
         telemetry_queue_capacity,
         telemetry_level,
         max_inflight,
@@ -479,8 +480,16 @@ fn run_binary_stage(
         None => false,
     };
     validate_config(&config, topology.as_ref())?;
-    let telemetry = Telemetry::new(
-        metrics_otlp_grpc,
+    #[cfg(not(feature = "trace"))]
+    let _ = trace;
+    let telemetry = Telemetry::new_with_options(
+        crate::telemetry::TelemetryOptions {
+            metrics_otlp_grpc,
+            #[cfg(feature = "trace")]
+            metrics_otlp_http: trace.otlp_http,
+            #[cfg(feature = "trace")]
+            extra_trace_sinks: trace.extra_sinks,
+        },
         telemetry_queue_capacity,
         config.clone(),
         telemetry_level,
@@ -1202,6 +1211,7 @@ mod shutdown_tests {
 mod downstream_error_telemetry_tests {
     use super::super::stage_execution::prefix_cache_test_config;
     use super::*;
+    #[cfg(feature = "trace")]
     use crate::telemetry::{Telemetry, TelemetryLevel};
     use skippy_protocol::binary::{StageStateHeader, WireMessageKind};
 
@@ -1221,6 +1231,7 @@ mod downstream_error_telemetry_tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         }
     }
 
@@ -1307,6 +1318,7 @@ mod downstream_error_telemetry_tests {
     /// The production acquisition boundary emits exactly one connect event on
     /// failure, with the first message's identity, and propagates the error
     /// unchanged.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_boundary_emits_once_on_acquisition_failure_and_propagates() {
         let config = config_with_downstream();
@@ -1340,6 +1352,7 @@ mod downstream_error_telemetry_tests {
 
     /// Success through the same boundary emits nothing and returns the
     /// acquisition result unchanged.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_boundary_emits_nothing_on_acquisition_success() {
         let config = config_with_downstream();
@@ -1356,6 +1369,7 @@ mod downstream_error_telemetry_tests {
 
     /// The production sync-forward boundary emits the failure event with the
     /// frame's identity when the write fails against a reset peer.
+    #[cfg(feature = "trace")]
     #[test]
     fn sync_forward_boundary_emits_error_event_on_write_failure() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1424,6 +1438,7 @@ mod downstream_error_telemetry_tests {
 
     /// Success through the same boundary emits nothing and delivers the frame
     /// to the peer.
+    #[cfg(feature = "trace")]
     #[test]
     fn sync_forward_boundary_emits_nothing_on_success() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1477,6 +1492,7 @@ mod downstream_error_telemetry_tests {
 
     /// Emission at normal level: the connect event is observable at
     /// `Summary` telemetry and lands exactly once with its attributes.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_error_event_emits_once_at_summary_level() {
         let config = config_with_downstream();

@@ -18,6 +18,11 @@ CUDA error: out of memory
   current device: 0, in function ggml_cuda_init at ggml/src/ggml-cuda/ggml-cuda.cu:497
   cudaSetDevice(physical_id)
 """
+# The current llama.cpp formatter puts the source location and call on one line.
+INLINE_INIT_OOM = (
+    "ggml/src/ggml-cuda/ggml-cuda.cu:128: CUDA error: out of memory "
+    "(device 0; ggml_cuda_init at ggml/src/ggml-cuda/ggml-cuda.cu:498; cudaSetDevice(physical_id))"
+)
 # A candidate allocating too much fails later, outside CUDA initialisation.
 LOAD_OOM = """ggml_cuda_init: found 1 CUDA devices (Total VRAM: 124608 MiB):
 load_tensors: offloading 48 repeating layers to GPU
@@ -88,10 +93,18 @@ class ResetTests(unittest.TestCase):
 class CudaInitTests(unittest.TestCase):
     def test_only_cuda_initialisation_running_out_of_memory_is_the_host(self):
         with TemporaryDirectory() as tmp:
-            for text, expected in ((INIT_OOM, True), (LOAD_OOM, False), ("", False)):
+            cases = (
+                (INIT_OOM, True),
+                (INLINE_INIT_OOM, True),
+                (LOAD_OOM, False),
+                (INLINE_INIT_OOM.replace("ggml_cuda_init", "ggml_backend_cuda_buffer_alloc"), False),
+                (INLINE_INIT_OOM.replace("out of memory", "invalid device ordinal"), False),
+                ("", False),
+            )
+            for text, expected in cases:
                 log = Path(tmp) / "server.log"
                 log.write_text(text)
-                with self.subTest(expected=expected):
+                with self.subTest(text=text):
                     self.assertEqual(cuda_init_failed(log), expected)
             self.assertFalse(cuda_init_failed(Path(tmp) / "missing.log"))
 

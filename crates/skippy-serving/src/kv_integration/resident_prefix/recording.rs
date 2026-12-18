@@ -1,4 +1,5 @@
 use super::*;
+use skippy_scheduler::step_plan::CacheCaptureUrgency;
 
 impl KvStageIntegration {
     pub fn record_resident_prefix(
@@ -37,8 +38,14 @@ impl KvStageIntegration {
             let mut identity = identity.clone();
             identity.token_ids.truncate(record.token_count);
             identity.identity.token_count = record.token_count as u64;
-            let preferred = prefer_full_prompt && record.token_count == token_ids.len();
-            self.offer_prefix_capture(runtime, session_id, identity, preferred);
+            // A record of the whole prompt a request just prefilled is worth
+            // its turn's end; a shorter or later record is background work.
+            let urgency = if prefer_full_prompt && record.token_count == token_ids.len() {
+                CacheCaptureUrgency::TurnEnd
+            } else {
+                CacheCaptureUrgency::Background
+            };
+            self.offer_prefix_capture(runtime, session_id, identity, urgency);
         }
         Ok(record)
     }

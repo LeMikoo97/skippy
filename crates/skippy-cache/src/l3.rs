@@ -16,15 +16,16 @@
 //! - **Idempotency**: putting a segment that already exists is a no-op;
 //!   concurrent writers of the same bytes converge on one object via
 //!   temp-file + atomic rename.
-//! - **Capped budget**: `enforce_budget` evicts oldest manifests first (the
-//!   newest is never evicted) and garbage-collects unreferenced segments.
+//! - **Capped budget**: `enforce_budget` evicts inactive manifests in
+//!   [`L3EvictionRanker`] order (defaulting to [`LruEvictionRanker`], oldest
+//!   first) and garbage-collects unreferenced segments.
 
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Mutex, RwLock,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -34,8 +35,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsinfo;
 
+mod chain;
+mod model_budget;
 mod packed;
 mod pressure;
+pub use chain::{CHAIN_DIGEST_DOMAIN, HandoffChain, chained_payload_digest};
+use chain::{evict_chains_from_their_tips, load_chain_parent};
+use model_budget::{ModelBudgetState, ObjectRef};
+pub use model_budget::{ModelCharge, ModelLimits};
 use packed::{PACK_DIR, PACK_INDEX_DIR, PackedReadRequest, PackedSegmentStore};
 pub use pressure::StorePressure;
 
@@ -57,9 +64,22 @@ const EVICTION_LOW_WATER_PERCENT: u64 = 85;
 /// On-disk format version stamped into every manifest. A released change to
 /// the layout bumps this and makes older entries misses, never migrations.
 ///
-/// Version 4 requires explicit per-segment codec identity; a manifest at this
-/// version whose segment lacks it is rejected rather than reinterpreted.
-pub const MANIFEST_VERSION: u32 = 4;
+/// Version 5 requires explicit per-segment codec identity and may carry a
+/// [`HandoffChain`], which lets a record inherit the segments of a durable
+/// ancestor instead of rewriting bytes the store already holds. A manifest at
+/// this version whose segment lacks its identity is rejected rather than
+/// reinterpreted. Only chained records stamp it: a chain-less record is
+/// byte-for-byte the version-4 layout, so it stamps
+/// [`LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION`] and a released binary
+/// that reads only through version 4 validates it on open instead of
+/// quarantining it and collecting its segments — which is what lets a
+/// rollback keep every record that carries its own bytes.
+pub const MANIFEST_VERSION: u32 = 5;
+
+/// The per-segment codec identity format without chained records. Read for
+/// compatibility, never written: every segment it lists was written by its
+/// own spill and its key is the BLAKE3 of its assembled payload.
+pub const LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION: u32 = 4;
 
 /// The pre-codec-identity manifest format. These entries predate codec
 /// identity, are always raw by construction, and are decoded as raw through
@@ -173,7 +193,7 @@ impl CodecClass {
 ///
 /// The identity is namespaced per segment rather than per payload so one
 /// payload can mix raw and compressed segments (e.g. a grown prefix whose
-/// leading windows are compressed and whose new tail is raw), and so a v4
+/// leading windows are compressed and whose new tail is raw), and so a current
 /// manifest with the identity stripped from a segment is detectable and
 /// rejected instead of silently inheriting the payload codec or raw.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,7 +305,7 @@ pub struct HandoffSegmentRef {
     /// Per-segment codec identity: what the stored bytes are, what decoding
     /// them promises, and (for lossy codecs) which calibration applies.
     /// Required on a current-version manifest; the `Option` exists only so a
-    /// v4 manifest with the identity stripped is *detectable* and rejected —
+    /// current-version manifest with the identity stripped is *detectable* and rejected —
     /// it never falls back to the payload codec or to raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec_identity: Option<SegmentCodecIdentity>,
@@ -316,6 +336,14 @@ pub struct HandoffManifest {
     /// BLAKE3 of the assembled payload; also the manifest's key.
     pub payload_digest: String,
     pub segments: Vec<HandoffSegmentRef>,
+    /// Inheritance record of a record written as a delta of a durable
+    /// ancestor. `segments` always lists every segment of the assembled
+    /// payload, so lookup, assembly and refcounting never consult the chain;
+    /// it only names which segments this record wrote and which ancestor
+    /// supplied the rest. Absent on a legacy manifest and on any record whose
+    /// key is the BLAKE3 of its assembled payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<HandoffChain>,
     pub kv_bytes: u64,
     /// Decoded native KV length. Equal to `kv_bytes` for native pages; for a
     /// CacheGen envelope `kv_bytes` is the archive boundary.
@@ -345,7 +373,11 @@ impl HandoffManifest {
         payload_kind: String,
     ) -> Self {
         Self {
-            version: MANIFEST_VERSION,
+            // A fresh manifest is the version-4 layout — per-segment codec
+            // identity, its own segments, BLAKE3 payload key. Only a record
+            // that chains to an ancestor stamps the chained format; see
+            // `ChainedSpill`.
+            version: LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION,
             model_identity,
             state_identity,
             payload_kind,
@@ -353,6 +385,7 @@ impl HandoffManifest {
             total_bytes: 0,
             payload_digest: String::new(),
             segments: Vec::new(),
+            chain: None,
             kv_bytes: 0,
             kv_decoded_bytes: 0,
             recurrent_bytes: 0,
@@ -502,6 +535,36 @@ impl PayloadGeometry {
         }
         cuts
     }
+
+    /// Largest window, in rows, a geometry is cut to. A larger window makes
+    /// one segment cover more of one column, so a delta that re-exports the
+    /// closing partial window of its ancestor copies more bytes that are
+    /// already durable; 64 rows keeps that below one segment per column.
+    pub const MAX_WINDOW_ROWS: u64 = 64;
+
+    /// The window height, in rows, that [`Self::plan`] cuts a page to when
+    /// `segment_bytes` is the largest segment a window may become: the
+    /// largest power of two of at most [`Self::MAX_WINDOW_ROWS`] rows whose
+    /// widest row fits in one segment. Rows a segment cannot hold whole round
+    /// down to the power of two below, so a window never becomes longer than
+    /// its segment. The capture side sizes a delta with the same function, so
+    /// the range it re-exports ends exactly on a window boundary of the full
+    /// page.
+    pub fn window_tokens(widest_row_bytes: u64, segment_bytes: u64) -> u64 {
+        let rows_that_fit =
+            (segment_bytes / widest_row_bytes.max(1)).clamp(1, Self::MAX_WINDOW_ROWS);
+        // The largest power of two that does not exceed `rows_that_fit`, and with it a
+        // window whose widest row still fits one segment.
+        1 << (u64::BITS - 1 - rows_that_fit.leading_zeros())
+    }
+
+    /// Bytes one token adds across every block: the sum of the row strides.
+    pub fn bytes_per_row(&self) -> u64 {
+        self.blocks
+            .iter()
+            .map(|block| block.stride)
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 /// What the store is allowed to occupy. Both bounds are hard: the budget caps
@@ -561,10 +624,22 @@ impl WriteRefusal {
 /// Capacity held for bytes that are being written but not yet committed.
 /// Counted against the budget for as long as it lives, so two concurrent
 /// writers cannot each pass an admission check and together overflow the cap.
+/// A write that names a model is charged to that model's cap as well.
 #[derive(Debug)]
 pub struct Reservation<'store> {
     store: &'store HandoffSegmentStore,
     bytes: u64,
+    model: Option<String>,
+}
+
+impl<'store> Reservation<'store> {
+    /// Hand the per-model charge to the pack this reservation admitted, so
+    /// it outlives the reservation: the bytes stay on disk unattributed until
+    /// a manifest commits. The node-wide reservation is released as before.
+    /// The charge is `None` for a write that names no model.
+    fn into_model_charge(mut self, objects: Vec<ObjectRef>) -> ModelCharge<'store> {
+        ModelCharge::new(self.store, self.model.take(), self.bytes, objects)
+    }
 }
 
 impl Drop for Reservation<'_> {
@@ -572,6 +647,9 @@ impl Drop for Reservation<'_> {
         self.store
             .reserved_inflight
             .fetch_sub(self.bytes, Ordering::AcqRel);
+        if let Some(model) = &self.model {
+            self.store.release_model_inflight(model, self.bytes);
+        }
     }
 }
 
@@ -659,6 +737,34 @@ pub struct StoreReconciliation {
     pub removed_orphan_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3EvictionCandidate {
+    pub payload_digest: String,
+    pub model_identity: String,
+    pub payload_bytes: u64,
+    pub token_count: u64,
+    /// Zero is least-recently-used; higher values were used more recently.
+    pub recency_rank: u64,
+    /// How many records precede this one in its chain; zero for a complete
+    /// write. Eviction places a record after every descendant of it among
+    /// the candidates whatever the ranker decides.
+    pub chain_depth: u16,
+}
+
+/// Orders L3 manifests for eviction; index 0 is evicted first.
+pub trait L3EvictionRanker: Send + Sync + std::fmt::Debug {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]);
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LruEvictionRanker;
+
+impl L3EvictionRanker for LruEvictionRanker {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]) {
+        candidates.sort_by_key(|candidate| candidate.recency_rank);
+    }
+}
+
 #[derive(Debug)]
 pub struct HandoffSegmentStore {
     root: PathBuf,
@@ -700,7 +806,13 @@ pub struct HandoffSegmentStore {
     /// them. Left unprotected this fails as "manifest references missing
     /// segment" under exactly the pressure the cache is for.
     inflight_segments: Mutex<std::collections::BTreeMap<String, usize>>,
+    /// Per-model caps and each model's share of the root; see
+    /// [`ModelLimits`]. Kept beside `limits` rather than inside it: a second
+    /// model joins this root only when the node-wide pair compares equal,
+    /// and each model registers its own cap after joining.
+    model_budget: ModelBudgetState,
     packed: PackedSegmentStore,
+    eviction_ranker: Arc<dyn L3EvictionRanker>,
 }
 
 pub fn segment_digest(bytes: &[u8]) -> String {
@@ -827,8 +939,15 @@ impl HandoffSegmentStore {
             evicted_manifests: AtomicU64::new(0),
             quarantined_objects: AtomicU64::new(0),
             inflight_segments: Mutex::new(std::collections::BTreeMap::new()),
+            model_budget: ModelBudgetState::new(),
             packed,
+            eviction_ranker: Arc::new(LruEvictionRanker),
         }))
+    }
+
+    pub fn with_eviction_ranker(mut self, ranker: Arc<dyn L3EvictionRanker>) -> Self {
+        self.eviction_ranker = ranker;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -842,15 +961,22 @@ impl HandoffSegmentStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The admission lock. Every usage figure, budget ledger change, manifest
+    /// scan and eviction pass runs under it, so a writer never reads a
+    /// half-applied commit or has its own in-flight reservation counted
+    /// twice by a pass beside it.
+    fn lock_admission(&self) -> MutexGuard<'_, ()> {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Replace the live hard cap and filesystem reserve. Admission is paused
     /// while the pair changes, so a writer can never observe half of the new
     /// policy. Shrinking evicts inactive entries immediately; pinned entries
     /// remain valid and subsequent writes stay refused until usage fits.
     pub fn update_limits(&self, limits: StoreLimits) -> Result<StoreLimits> {
-        let _admission = self
-            .admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _admission = self.lock_admission();
         let mut current = self
             .limits
             .write()
@@ -1024,7 +1150,9 @@ impl HandoffSegmentStore {
                     }
                 })?;
         let growth_bytes = (bytes.len() as u64).saturating_sub(replaced_bytes);
-        let reservation = match self.reserve_write(bytes.len() as u64, growth_bytes)? {
+        // A prefix link belongs to no model's records: it is counted by the
+        // node-wide budget alone.
+        let reservation = match self.reserve_write(bytes.len() as u64, growth_bytes, None)? {
             Ok(reservation) => reservation,
             Err(refusal) => bail!("cannot store prefix link: {}", refusal.reason()),
         };
@@ -1158,6 +1286,7 @@ impl HandoffSegmentStore {
             // A failed cleanup or a permissions failure may leave physical
             // bytes behind. Force the next admission to reconcile with disk.
             self.invalidate_usage();
+            self.invalidate_model_usage();
             return Err(error);
         }
         self.add_usage_bytes(bytes.len() as u64);
@@ -1172,11 +1301,39 @@ impl HandoffSegmentStore {
         }))
     }
 
-    /// Store one spill's logical segments in one immutable physical pack.
+    /// Store one spill's logical segments in one immutable physical pack. The
+    /// bytes count against the node-wide budget only; a write made on a
+    /// model's behalf goes through [`Self::try_put_segments_for_model`] so
+    /// its own cap applies as well.
     pub fn try_put_segments<'store>(
         &'store self,
         segments: &[&[u8]],
     ) -> Result<Result<Vec<StoredSegment<'store>>, WriteRefusal>> {
+        Ok(self
+            .try_put_segments_scoped(segments, None)?
+            .map(|(stored, _charge)| stored))
+    }
+
+    /// As [`Self::try_put_segments`], on behalf of the model named by
+    /// `model_identity`: the pack is admitted against that model's cap as
+    /// well as the node-wide budget. The returned [`ModelCharge`] holds the
+    /// pack against that cap until the manifest naming it is committed
+    /// through [`Self::try_commit_with_model_charge`]; dropped without a
+    /// commit, it releases the bytes and the model's usage is unchanged. A
+    /// model without a budget is charged but never refused.
+    pub fn try_put_segments_for_model<'store>(
+        &'store self,
+        segments: &[&[u8]],
+        model_identity: &str,
+    ) -> Result<Result<(Vec<StoredSegment<'store>>, ModelCharge<'store>), WriteRefusal>> {
+        self.try_put_segments_scoped(segments, Some(model_identity))
+    }
+
+    fn try_put_segments_scoped<'store>(
+        &'store self,
+        segments: &[&[u8]],
+        model: Option<&str>,
+    ) -> Result<Result<(Vec<StoredSegment<'store>>, ModelCharge<'store>), WriteRefusal>> {
         let digests = segments
             .iter()
             .map(|bytes| segment_digest(bytes))
@@ -1191,7 +1348,7 @@ impl HandoffSegmentStore {
             .map(|(digest, bytes)| (digest.as_str(), *bytes))
             .collect::<Vec<_>>();
         let estimated = self.packed.estimated_new_bytes(&inputs);
-        let reservation = match self.reserve(estimated)? {
+        let reservation = match self.reserve_write(estimated, estimated, model)? {
             Ok(reservation) => reservation,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1199,12 +1356,20 @@ impl HandoffSegmentStore {
             Ok(result) => result,
             Err(error) => {
                 self.invalidate_usage();
+                self.invalidate_model_usage();
                 return Err(error);
             }
         };
         self.add_usage_bytes(new_bytes);
-        drop(reservation);
-        Ok(Ok(digests
+        // No manifest attributes the pack to the model until the caller's
+        // commit, so the charge outlives the reservation: the pack stays
+        // in flight against the model's cap until that commit settles it or
+        // the charge is dropped. Only the pack this write published is the
+        // charge's object; segments the store already held are not.
+        let fresh: Vec<bool> = packed.iter().map(|stored| stored.new).collect();
+        let charge_objects = self.charge_objects(&digests, &fresh, new_bytes);
+        let charge = reservation.into_model_charge(charge_objects);
+        let stored = digests
             .into_iter()
             .zip(holds)
             .zip(packed)
@@ -1217,7 +1382,8 @@ impl HandoffSegmentStore {
                 },
                 _hold: hold,
             })
-            .collect()))
+            .collect();
+        Ok(Ok((stored, charge)))
     }
 
     pub fn has_segment(&self, digest: &str) -> bool {
@@ -1263,6 +1429,7 @@ impl HandoffSegmentStore {
     fn quarantine(&self, path: &Path) -> Result<()> {
         // Files are about to be removed or rewritten in bulk.
         self.invalidate_usage();
+        self.invalidate_model_usage();
         let directory = self.root.join(QUARANTINE_DIR);
         fs::create_dir_all(&directory).with_context(|| {
             format!(
@@ -1301,12 +1468,96 @@ impl HandoffSegmentStore {
     /// As [`Self::commit`], preserving an admission refusal as structured
     /// state for the manager's effective-state contract.
     pub fn try_commit(&self, manifest: &HandoffManifest) -> Result<Result<(), WriteRefusal>> {
+        self.commit_inner(manifest, true, None)
+    }
+
+    /// Commit a manifest transferred from a peer. As [`Self::try_commit`],
+    /// except a chained record may land without its parent: the record is
+    /// complete — it names every segment — and its key binds the whole
+    /// segment list, so it loads without the parent, and the source may have
+    /// evicted that parent. A parent the destination does hold is still
+    /// verified against the chain.
+    pub fn try_commit_transferred(
+        &self,
+        manifest: &HandoffManifest,
+    ) -> Result<Result<(), WriteRefusal>> {
+        self.commit_inner(manifest, false, None)
+    }
+
+    /// Commit a fetched manifest, failing on an admission refusal.
+    pub fn commit_transferred(&self, manifest: &HandoffManifest) -> Result<()> {
+        match self.try_commit_transferred(manifest)? {
+            Ok(()) => Ok(()),
+            Err(refusal) => bail!(
+                "cannot commit manifest {}: {}",
+                manifest.payload_digest,
+                refusal.reason()
+            ),
+        }
+    }
+
+    /// As [`Self::try_commit`] for a write that holds the [`ModelCharge`]
+    /// of the pack the manifest names. Once the manifest is durable the
+    /// charge becomes the model's own bytes, settled under the same
+    /// admission lock as the commit, so the pack is never both in flight and
+    /// recorded, nor neither. Every other outcome leaves the charge with the
+    /// caller, whose drop releases it: a write that does not commit counts
+    /// no bytes against its model.
+    pub fn try_commit_with_model_charge(
+        &self,
+        manifest: &HandoffManifest,
+        charge: &mut ModelCharge<'_>,
+    ) -> Result<Result<(), WriteRefusal>> {
+        if let Some(model) = charge
+            .model_identity()
+            .filter(|model| *model != manifest.model_identity)
+        {
+            bail!(
+                "model charge belongs to {model}, not to the manifest's {}",
+                manifest.model_identity
+            );
+        }
+        self.commit_inner(manifest, true, Some(charge))
+    }
+
+    fn commit_inner(
+        &self,
+        manifest: &HandoffManifest,
+        require_parent: bool,
+        mut charge: Option<&mut ModelCharge<'_>>,
+    ) -> Result<Result<(), WriteRefusal>> {
+        // Admission is held from the oversize checks through the eviction the
+        // commit may trigger: every usage figure these steps read describes
+        // one instant, and no scan beside this commit can count its
+        // reservation both as reserved and as bytes on disk.
+        let _admission = self.lock_admission();
         // The manifest and its prefix index are new files on disk.
         self.invalidate_usage();
         if manifest.payload_digest.is_empty() {
             bail!("manifest has no payload digest");
         }
         validate_manifest_compatibility(manifest)?;
+        // A chained record inherits segments from its parent. The parent is
+        // pinned before it is read and stays pinned until this manifest lands,
+        // so eviction cannot remove the inherited segments mid-commit; only
+        // the segments this record wrote are checked for presence. The pin is
+        // taken on the key the chain names, since reading the parent first
+        // would leave a window in which eviction removes it before the pin.
+        let chained_parent = match manifest.chain.as_ref() {
+            Some(chain) => {
+                let parent_stored = self.manifest_path(&chain.parent_payload_digest).exists();
+                if require_parent || parent_stored {
+                    let pin = self.pin(&chain.parent_payload_digest);
+                    Some((load_chain_parent(self, manifest)?, pin))
+                } else {
+                    // A transferred record may land without its parent; see
+                    // [`Self::try_commit_transferred`].
+                    None
+                }
+            }
+            None => None,
+        };
+        let _parent_pin = chained_parent.as_ref().map(|(_, pin)| pin);
         let mut expected_offset = 0u64;
         let locations = manifest
             .segments
@@ -1328,6 +1579,8 @@ impl HandoffSegmentStore {
                     segment.offset
                 );
             }
+            // Inherited segments are checked for presence like any other;
+            // their bytes are never re-hashed here, assembly verifies them.
             self.validate_segment_ref(segment, location.as_ref())
                 .with_context(|| {
                     format!(
@@ -1348,6 +1601,11 @@ impl HandoffSegmentStore {
         let limits = self.limits();
         if limits.budget_bytes > 0 && manifest.total_bytes > limits.budget_bytes {
             return Ok(Err(WriteRefusal::SkippedOversize));
+        }
+        if let Some(refusal) =
+            self.model_refuses_oversize(Some(&manifest.model_identity), manifest.total_bytes)
+        {
+            return Ok(Err(refusal));
         }
         // Compact, not pretty: a 64-row window turns a long prefix into
         // thousands of segment refs, and eviction parses every manifest to
@@ -1385,21 +1643,53 @@ impl HandoffSegmentStore {
         let write_bytes = (serialized.len() as u64).saturating_add(index_bytes);
         let total_growth =
             growth_bytes.saturating_add(index_bytes.saturating_sub(replaced_index_bytes));
-        match self.reserve_write(write_bytes, total_growth)? {
-            Ok(_reservation) => {
-                if let Some(index) = &packed_index {
-                    self.packed
-                        .publish_manifest_index(&manifest.payload_digest, index)?;
-                } else {
-                    self.packed
-                        .remove_manifest_index(&manifest.payload_digest)?;
-                }
-                write_atomically(&manifest_path, &serialized)?;
-                fsinfo::restrict_to_owner(&manifest_path, 0o600)?;
-            }
+        // A manifest rewritten in place gives up its previous references for
+        // its new ones. The model ledger prices that as the old record
+        // leaving and the new one landing; a previous file it cannot parse
+        // drops the ledger for the next model-capped write to reseed.
+        let replaced_parses =
+            replaced_bytes == 0 || self.load_manifest(&manifest.payload_digest).is_ok();
+        let reservation = match self.reserve_write_locked(
+            write_bytes,
+            total_growth,
+            Some(&manifest.model_identity),
+        )? {
+            Ok(reservation) => reservation,
             Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Some(index) = &packed_index {
+            self.packed
+                .publish_manifest_index(&manifest.payload_digest, index)?;
+        } else {
+            self.packed
+                .remove_manifest_index(&manifest.payload_digest)?;
         }
-        self.enforce_budget()?;
+        write_atomically(&manifest_path, &serialized)?;
+        fsinfo::restrict_to_owner(&manifest_path, 0o600)?;
+        drop(reservation);
+        // The manifest and its index are now the model's own bytes, and the
+        // pack a charge held in flight becomes the model's in the same step.
+        let settled = charge.as_mut().and_then(|charge| charge.take());
+        let references = self.manifest_references(manifest);
+        if !replaced_parses {
+            self.invalidate_model_usage();
+            if let Some((model, bytes, objects)) = &settled {
+                self.settle_model_charge(model, *bytes, false, objects);
+            }
+        } else {
+            if replaced_bytes > 0 {
+                self.record_eviction(&manifest.payload_digest);
+            }
+            self.record_model_commit(
+                manifest,
+                total_growth,
+                &references,
+                settled
+                    .as_ref()
+                    .map(|(_, bytes, objects)| (*bytes, objects.as_slice())),
+            );
+        }
+        self.enforce_budget_locked()?;
         Ok(Ok(()))
     }
 
@@ -1440,12 +1730,17 @@ impl HandoffSegmentStore {
     }
 
     /// Assemble the full payload for a manifest, verifying every segment
-    /// digest, the tiling, and the whole-payload digest.
+    /// digest and the tiling, then the whole-payload digest — or, for a
+    /// chained record, its chain digest, which is recomputed from the new
+    /// segments without reading the parent.
     pub fn assemble(&self, manifest: &HandoffManifest) -> Result<Vec<u8>> {
         validate_manifest_compatibility(manifest)?;
         let total = usize::try_from(manifest.total_bytes).context("payload exceeds usize")?;
         let mut payload = Vec::with_capacity(total);
-        let mut payload_hasher = blake3::Hasher::new();
+        // A chained record is keyed by the digest of its chain, not by the
+        // BLAKE3 of the assembled bytes, so only an unchained record is
+        // hashed whole.
+        let mut payload_hasher = manifest.chain.is_none().then(blake3::Hasher::new);
         let locations = self
             .packed
             .load_manifest_index(&manifest.payload_digest, manifest.segments.len())?;
@@ -1478,22 +1773,29 @@ impl HandoffSegmentStore {
                     output_offset: segment.offset,
                 });
             } else {
-                self.append_packed(&packed_requests, &mut payload, &mut payload_hasher)?;
+                self.append_packed(&packed_requests, &mut payload, payload_hasher.as_mut())?;
                 packed_requests.clear();
                 let bytes = self.read_segment(&segment.digest)?;
-                payload_hasher.update(&bytes);
+                if let Some(hasher) = payload_hasher.as_mut() {
+                    hasher.update(&bytes);
+                }
                 payload.extend_from_slice(&bytes);
             }
         }
-        self.append_packed(&packed_requests, &mut payload, &mut payload_hasher)?;
+        self.append_packed(&packed_requests, &mut payload, payload_hasher.as_mut())?;
         if payload.len() != total {
             bail!(
                 "assembled {} bytes but manifest records {total}",
                 payload.len()
             );
         }
-        if payload_hasher.finalize().to_hex().as_str() != manifest.payload_digest {
-            bail!("assembled payload failed manifest digest verification");
+        match payload_hasher {
+            Some(hasher) => {
+                if hasher.finalize().to_hex().as_str() != manifest.payload_digest {
+                    bail!("assembled payload failed manifest digest verification");
+                }
+            }
+            None => manifest.validate_chain()?,
         }
         Ok(payload)
     }
@@ -1502,12 +1804,9 @@ impl HandoffSegmentStore {
         &self,
         requests: &[PackedReadRequest<'_>],
         payload: &mut Vec<u8>,
-        payload_hasher: &mut blake3::Hasher,
+        payload_hasher: Option<&mut blake3::Hasher>,
     ) -> Result<()> {
-        match self
-            .packed
-            .append_many(requests, payload, Some(payload_hasher))
-        {
+        match self.packed.append_many(requests, payload, payload_hasher) {
             Ok(()) => Ok(()),
             Err(failure) => {
                 let path = self.packed.pack_path(&failure.pack_digest);
@@ -1575,29 +1874,53 @@ impl HandoffSegmentStore {
     /// are mid-write. The returned guard releases the reservation on drop,
     /// including on the error paths.
     pub fn reserve(&self, bytes: u64) -> Result<Result<Reservation<'_>, WriteRefusal>> {
-        self.reserve_write(bytes, bytes)
+        self.reserve_write(bytes, bytes, None)
     }
 
     /// Reserve free space for the temporary write and budget capacity only
     /// for its projected net growth. Replacements need room for a complete
     /// temporary file, but charging their full size against the cache cap
     /// would evict healthy entries even when the final file has the same size.
+    ///
+    /// `model` names the model the bytes are written for, when the caller
+    /// knows it: the write is then admitted against that model's cap too,
+    /// evicting only that model's own records. A write that names no model is
+    /// subject to the node-wide budget alone.
     fn reserve_write(
         &self,
         write_bytes: u64,
         growth_bytes: u64,
+        model: Option<&str>,
     ) -> Result<Result<Reservation<'_>, WriteRefusal>> {
-        let _admission = self
-            .admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _admission = self.lock_admission();
+        self.reserve_write_locked(write_bytes, growth_bytes, model)
+    }
+
+    /// As [`Self::reserve_write`], for a caller that holds `admission` across
+    /// a longer sequence, such as a manifest commit that keeps its
+    /// reservation until the file is durable.
+    fn reserve_write_locked(
+        &self,
+        write_bytes: u64,
+        growth_bytes: u64,
+        model: Option<&str>,
+    ) -> Result<Result<Reservation<'_>, WriteRefusal>> {
         let limits = self.limits();
         if limits.budget_bytes > 0 && growth_bytes > limits.budget_bytes {
             return Ok(Err(WriteRefusal::SkippedOversize));
         }
+        if let Some(refusal) = self.model_refuses_oversize(model, growth_bytes) {
+            return Ok(Err(refusal));
+        }
         let available = fsinfo::available_bytes(&self.root)?;
         if available.saturating_sub(write_bytes) < limits.minimum_free_bytes {
             return Ok(Err(WriteRefusal::ReadOnlyLowSpace));
+        }
+        // Before the node-wide pass, so a model over its own cap gives up its
+        // own least recently used records first and the others' only when the
+        // node as a whole is over budget.
+        if let Err(refusal) = self.admit_model_write(model, growth_bytes)? {
+            return Ok(Err(refusal));
         }
         if limits.budget_bytes > 0 {
             let used = self.managed_usage_bytes()?;
@@ -1622,9 +1945,14 @@ impl HandoffSegmentStore {
         }
         self.reserved_inflight
             .fetch_add(growth_bytes, Ordering::AcqRel);
+        let model = model.map(str::to_owned);
+        if let Some(model) = &model {
+            self.charge_model_inflight(model, growth_bytes);
+        }
         Ok(Ok(Reservation {
             store: self,
             bytes: growth_bytes,
+            model,
         }))
     }
 
@@ -1651,6 +1979,47 @@ impl HandoffSegmentStore {
             .is_some_and(|count| *count > 0)
     }
 
+    /// Remove one manifest unless it is pinned. The pin check and the file
+    /// removal share the pin map's lock, so a commit cannot pin the manifest
+    /// between the check and the unlink: a chained commit pins its parent for
+    /// its own write, and eviction that raced that pin would otherwise collect
+    /// the inherited segments the child is about to publish against. Returns
+    /// the manifest and packed-index bytes removed, or `None` for a pinned or
+    /// already-absent manifest. `count_eviction` moves the removal counter
+    /// that telemetry publishes as budget evictions; an operator clear passes
+    /// false because nothing about pool pressure selected the record.
+    fn remove_manifest_if_unpinned(
+        &self,
+        key: &str,
+        context: &str,
+        count_eviction: bool,
+    ) -> Result<Option<(u64, u64)>> {
+        let pins = self
+            .pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pins.get(key).is_some_and(|count| *count > 0) {
+            return Ok(None);
+        }
+        let path = self.manifest_path(key);
+        let manifest_bytes = fs::metadata(&path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        self.invalidate_usage();
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("{context} {key}"));
+            }
+        }
+        let index_bytes = self.packed.remove_manifest_index(key)?;
+        if count_eviction {
+            self.evicted_manifests.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some((manifest_bytes, index_bytes)))
+    }
+
     /// Remove the requested inactive manifests and collect physical objects
     /// that become unreferenced. Missing and pinned keys are skipped. This is
     /// the commit side of an external eviction policy; the store's own LRU
@@ -1660,23 +2029,14 @@ impl HandoffSegmentStore {
             return Ok(Vec::new());
         }
         self.invalidate_usage();
+        self.invalidate_model_usage();
         let mut removed = Vec::new();
         for key in keys {
-            if self.is_pinned(key) {
-                continue;
-            }
-            let path = self.manifest_path(key);
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    self.packed.remove_manifest_index(key)?;
-                    self.evicted_manifests.fetch_add(1, Ordering::Relaxed);
-                    removed.push(key.clone());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to evict selected manifest {key}"));
-                }
+            if self
+                .remove_manifest_if_unpinned(key, "failed to evict selected manifest", true)?
+                .is_some()
+            {
+                removed.push(key.clone());
             }
         }
         if !removed.is_empty() {
@@ -1736,6 +2096,12 @@ impl HandoffSegmentStore {
     /// prefix that is hit constantly but never re-recorded is the last thing
     /// evicted rather than the first.
     pub fn enforce_budget(&self) -> Result<u64> {
+        let _admission = self.lock_admission();
+        self.enforce_budget_locked()
+    }
+
+    /// As [`Self::enforce_budget`] for a caller that holds `admission`.
+    fn enforce_budget_locked(&self) -> Result<u64> {
         let limits = self.limits();
         if limits.budget_bytes == 0 {
             return Ok(0);
@@ -1753,13 +2119,19 @@ impl HandoffSegmentStore {
         self.limits().low_water_bytes().unwrap_or_default()
     }
 
-    /// Evict until managed usage is at or below `target_bytes`.
+    /// Evict until managed usage is at or below `target_bytes`. Callers hold
+    /// `admission` unless they prune on the operator's behalf, which no
+    /// writer races.
     ///
     /// Single pass regardless of how many manifests evict: usage, the manifest
     /// list and the reference map are each scanned once, eviction runs against
     /// the in-memory model, and one final GC removes what became unreferenced.
     /// Pinned manifests are never evicted, so an in-flight read or write keeps
-    /// its state loadable even under pressure.
+    /// its state loadable even under pressure. The injected ranker orders the
+    /// victims, LRU follows for anything it left out, and a chain leaves from
+    /// its tip: a record whose descendant is not a victim stays. Each
+    /// manifest removed is priced against its model's ledger, so the
+    /// per-model figures stay exact without a rescan.
     pub fn enforce_budget_to(&self, target_bytes: u64) -> Result<u64> {
         self.enforce_budget_to_model(target_bytes, None)
     }
@@ -1773,15 +2145,23 @@ impl HandoffSegmentStore {
         if usage_before <= target_bytes {
             return Ok(0);
         }
-        // Least-recently-used last, so eviction pops from the back.
         let keys = self.list_manifests()?;
         let mut manifests = Vec::with_capacity(keys.len());
         let mut reference_counts: std::collections::HashMap<String, (usize, u64)> =
+            std::collections::HashMap::new();
+        // Which records extend which, over every record in the root.
+        let mut children: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         for key in &keys {
             let manifest = self.load_manifest(key).with_context(|| {
                 format!("failed to build eviction reference map from manifest {key}")
             })?;
+            if let Some(chain) = &manifest.chain {
+                children
+                    .entry(chain.parent_payload_digest.clone())
+                    .or_default()
+                    .push(manifest.payload_digest.clone());
+            }
             let locations = self
                 .packed
                 .load_manifest_index(key, manifest.segments.len())?;
@@ -1802,30 +2182,68 @@ impl HandoffSegmentStore {
             }
             manifests.push((manifest, locations));
         }
+        let manifest_count = manifests.len();
+        let mut candidates = Vec::new();
+        let mut eligible_lru = Vec::new();
+        let mut by_digest = std::collections::HashMap::with_capacity(manifest_count);
+        for (idx, (manifest, locations)) in manifests.into_iter().enumerate() {
+            let eligible = !self.is_pinned(&manifest.payload_digest)
+                && model_identity.is_none_or(|identity| manifest.model_identity == identity);
+            if eligible {
+                let digest = manifest.payload_digest.clone();
+                candidates.push(L3EvictionCandidate {
+                    payload_digest: digest.clone(),
+                    model_identity: manifest.model_identity.clone(),
+                    payload_bytes: manifest.total_bytes,
+                    token_count: manifest.token_count,
+                    // `list_manifests` returns newest first, oldest last; rank 0 is oldest.
+                    recency_rank: (manifest_count - 1 - idx) as u64,
+                    chain_depth: manifest.chain_depth(),
+                });
+                eligible_lru.push(digest.clone());
+                by_digest.insert(digest, (manifest, locations));
+            }
+        }
+        // `manifests` is newest-first; reversing gives oldest-first LRU fallback order.
+        eligible_lru.reverse();
+        self.eviction_ranker.rank_victims(&mut candidates);
+        // The ranked order first, then LRU for anything a faulty ranker left
+        // out; a chain leaves from its tip, and a record whose descendant is
+        // not a victim stays.
+        let mut victim_order: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.payload_digest.clone())
+            .collect();
+        for digest in &eligible_lru {
+            if !victim_order.contains(digest) {
+                victim_order.push(digest.clone());
+            }
+        }
+        let order: Vec<&str> = victim_order.iter().map(String::as_str).collect();
+        let (order, _held) = evict_chains_from_their_tips(&order, &|digest| {
+            children.get(digest).cloned().unwrap_or_default()
+        });
         let mut freeable = usage_before;
         let mut evicted_any = false;
-        while freeable > target_bytes {
-            let Some(position) = manifests.iter().rposition(|(manifest, _)| {
-                !self.is_pinned(&manifest.payload_digest)
-                    && model_identity.is_none_or(|identity| manifest.model_identity == identity)
-            }) else {
-                // Everything left is in use. Refusing the write is correct;
-                // tearing state out from under a live operation is not.
+        for digest in order {
+            if freeable <= target_bytes {
                 break;
+            }
+            let Some((evicted, locations)) = by_digest.remove(digest) else {
+                continue;
             };
-            let (evicted, locations) = manifests.remove(position);
-            let manifest_path = self.manifest_path(&evicted.payload_digest);
-            let manifest_bytes = fs::metadata(&manifest_path)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            self.invalidate_usage();
-            fs::remove_file(&manifest_path)
-                .with_context(|| format!("failed to evict manifest {}", evicted.payload_digest))?;
-            let index_bytes = self.packed.remove_manifest_index(&evicted.payload_digest)?;
-            self.evicted_manifests.fetch_add(1, Ordering::Relaxed);
+            let Some((manifest_bytes, index_bytes)) =
+                self.remove_manifest_if_unpinned(digest, "failed to evict manifest", true)?
+            else {
+                continue;
+            };
             freeable = freeable
                 .saturating_sub(manifest_bytes)
                 .saturating_sub(index_bytes);
+            // The record and its references left the root: the model ledger
+            // carries that exactly, an object leaving a model's share only
+            // when this was its last reference.
+            self.record_eviction(&evicted.payload_digest);
             for (segment, location) in evicted.segments.iter().zip(locations) {
                 let object = location.map_or_else(
                     || segment.digest.clone(),
@@ -1854,10 +2272,12 @@ impl HandoffSegmentStore {
     /// entry, and it reports what it actually freed rather than what it
     /// intended to.
     pub fn prune_to(&self, target_bytes: u64) -> Result<u64> {
-        self.enforce_budget_to(target_bytes)
+        let _admission = self.lock_admission();
+        self.enforce_budget_to_model(target_bytes, None)
     }
 
     pub(crate) fn prune_model_to(&self, model_identity: &str, target_bytes: u64) -> Result<u64> {
+        let _admission = self.lock_admission();
         self.enforce_budget_to_model(target_bytes, Some(model_identity))
     }
 
@@ -1877,6 +2297,7 @@ impl HandoffSegmentStore {
     fn clear_model_inner(&self, model_identity: Option<&str>) -> Result<u64> {
         // Files are about to be removed or rewritten in bulk.
         self.invalidate_usage();
+        self.invalidate_model_usage();
         let before = self.managed_usage_bytes()?;
         for key in self.list_manifests()? {
             if self.is_pinned(&key) {
@@ -1890,15 +2311,7 @@ impl HandoffSegmentStore {
                     continue;
                 }
             }
-            let path = self.manifest_path(&key);
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).with_context(|| format!("failed to clear manifest {key}"));
-                }
-            }
-            self.packed.remove_manifest_index(&key)?;
+            self.remove_manifest_if_unpinned(&key, "failed to clear manifest", false)?;
         }
         self.remove_dangling_prefix_links()?;
         self.collect_unreferenced_segments()?;
@@ -1995,12 +2408,20 @@ fn reject_unsupported_codec(manifest: &HandoffManifest) -> Result<()> {
     }
 }
 
-/// Versions this build can read and write: the current per-segment format
-/// and the two legacy formats (pre-codec and payload-level-codec).
+/// Versions this build can read and write: the current chained format, the
+/// per-segment format it extended, and the two legacy formats (pre-codec and
+/// payload-level-codec).
 fn manifest_version_is_supported(version: u32) -> bool {
     version == MANIFEST_VERSION
+        || version == LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION
         || version == LEGACY_MANIFEST_VERSION
         || version == LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION
+}
+
+/// Whether a format version stamps codec identity on every segment. Native KV
+/// and CacheGen segments exist only at these versions.
+fn per_segment_identity_version(version: u32) -> bool {
+    version == MANIFEST_VERSION || version == LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION
 }
 
 /// Reject a manifest whose segment codec identities this build cannot decode,
@@ -2036,7 +2457,7 @@ fn reject_unsupported_segment_codecs(manifest: &HandoffManifest) -> Result<()> {
         .as_deref()
         .is_some_and(|descriptor| serde_json::from_str::<serde_json::Value>(descriptor).is_ok());
     if has_native_kv
-        && (manifest.version != MANIFEST_VERSION
+        && (!per_segment_identity_version(manifest.version)
             || manifest.payload_kind != "kv-recurrent"
             || manifest.kv_bytes == 0
             || !has_runtime_descriptor
@@ -2049,7 +2470,7 @@ fn reject_unsupported_segment_codecs(manifest: &HandoffManifest) -> Result<()> {
         );
     }
     if has_cachegen_kv
-        && (manifest.version != MANIFEST_VERSION
+        && (!per_segment_identity_version(manifest.version)
             || manifest.payload_kind != "kv-recurrent"
             || manifest.kv_bytes == 0
             || manifest.kv_decoded_bytes == 0
@@ -2150,16 +2571,17 @@ fn reject_unsupported_segment_codecs(manifest: &HandoffManifest) -> Result<()> {
     Ok(())
 }
 
-/// The current format requires explicit per-segment codec identity. Shared
-/// by `decode_manifest` (on-disk reads) and
+/// The per-segment formats require explicit per-segment codec identity.
+/// Shared by `decode_manifest` (on-disk reads) and
 /// `validate_manifest_compatibility` (commit and assembly), so neither path
-/// can persist or partially read a v4 manifest whose segment identity was
+/// can persist or partially read a manifest whose segment identity was
 /// stripped — there is no fallback to the payload codec or to raw.
-fn require_v4_segment_identities(manifest: &HandoffManifest) -> Result<()> {
+fn require_per_segment_identities(manifest: &HandoffManifest) -> Result<()> {
     for segment in &manifest.segments {
         if segment.codec_identity.is_none() {
             bail!(
-                "manifest {digest} at version {MANIFEST_VERSION} is missing per-segment codec identity on segment {index}",
+                "manifest {digest} at version {} is missing per-segment codec identity on segment {index}",
+                manifest.version,
                 digest = manifest.payload_digest,
                 index = segment.index
             );
@@ -2178,14 +2600,15 @@ fn require_v4_segment_identities(manifest: &HandoffManifest) -> Result<()> {
 fn validate_manifest_compatibility(manifest: &HandoffManifest) -> Result<()> {
     if !manifest_version_is_supported(manifest.version) {
         bail!(
-            "manifest {} has version {} but this build reads {MANIFEST_VERSION} or legacy {LEGACY_MANIFEST_VERSION}/{LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION}",
+            "manifest {} has version {} but this build reads {MANIFEST_VERSION} or legacy {LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION}/{LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION}/{LEGACY_MANIFEST_VERSION}",
             manifest.payload_digest,
             manifest.version
         );
     }
-    if manifest.version == MANIFEST_VERSION {
-        require_v4_segment_identities(manifest)?;
+    if per_segment_identity_version(manifest.version) {
+        require_per_segment_identities(manifest)?;
     }
+    manifest.validate_chain()?;
     reject_unsupported_codec(manifest)?;
     reject_unsupported_segment_codecs(manifest)
 }
@@ -2205,7 +2628,19 @@ fn decode_manifest(payload_digest: &str, bytes: &[u8]) -> Result<HandoffManifest
                     "manifest {payload_digest} at version {MANIFEST_VERSION} is missing its required codec identity"
                 );
             }
-            require_v4_segment_identities(&manifest)?;
+            require_per_segment_identities(&manifest)?;
+        }
+        LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION => {
+            // The per-segment format without chains is read-only. It carries
+            // the same explicit codec identities as the current format, so a
+            // stripped payload codec or segment identity is rejected the same
+            // way rather than reinterpreted.
+            if manifest.codec.is_none() {
+                bail!(
+                    "manifest {payload_digest} at version {LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION} is missing its required codec identity"
+                );
+            }
+            require_per_segment_identities(&manifest)?;
         }
         LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION => {
             // Payload-level codec format: codec identity is carried once at the payload
@@ -2234,9 +2669,12 @@ fn decode_manifest(payload_digest: &str, bytes: &[u8]) -> Result<HandoffManifest
             }
         }
         other => bail!(
-            "manifest {payload_digest} has version {other} but this build reads {MANIFEST_VERSION} or legacy {LEGACY_MANIFEST_VERSION}/{LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION}"
+            "manifest {payload_digest} has version {other} but this build reads {MANIFEST_VERSION} or legacy {LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION}/{LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION}/{LEGACY_MANIFEST_VERSION}"
         ),
     }
+    // Only the current version may carry a chain; a chain on a legacy
+    // version is a record this format never wrote.
+    manifest.validate_chain()?;
     // Central capability gate: no load entry point returns a manifest whose
     // codecs this build cannot decode. Startup reconciliation quarantines it,
     // manifest_for_prefix prunes the link and falls back to a shorter prefix,

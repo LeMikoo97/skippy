@@ -130,12 +130,77 @@ runtime is idle and hand its owned payload to the disk writer. A prefix can
 be evicted before capture or skipped when the export or writer queue exceeds
 its byte limit. L3 verifies payload integrity on restore.
 
+With `prefix_cache_record_format = "append-only-delta"` (the default), a capture that extends a
+shorter durable record of the same prefix exports only the attention rows
+beyond that record's last whole segment window, plus the whole recurrent
+checkpoint, and L3 writes them as a chained manifest (format v5) that lists
+the parent's segments ahead of the new ones. The chained record loads on its
+own, so evicting the parent does not invalidate it; a write whose parent is
+missing or changed is refused. Records written before chaining (format v4)
+remain readable. Pages with a sliding-window attention component are always
+captured whole, because their rows do not stay position-stable. Set
+`prefix_cache_record_format = "full-snapshot"` to re-export whole prefixes.
+
+By default a prefix is captured only while the runtime is idle between
+requests (`prefix_cache_turn_persistence = "idle-only"`). A busy server can
+evict a hot conversation's prefix before that capture runs. Set
+`prefix_cache_turn_persistence = "turn-end"` to also offer the resident prefix
+of each finished assistant turn at once, as work the step policy runs ahead of
+idle captures and behind waiting prompts, so the next turn of the same
+conversation can restore from disk. A standalone stage looks the record up
+over the whole next prompt, however few tokens the next turn adds. A split
+pipeline reopens every stage at the prompt's shared checkpoint, as described
+under *Shared attention and recurrent checkpoints* above, so there a turn-end
+record is restored once the next prompt's checkpoint covers it. The offer reads
+nothing from disk: the capture's own ancestor probe finds whether a durable
+record already covers the prefix (then nothing is written) or whether the new
+tokens extend a shorter record as a delta. A prefix shorter than
+`prefix_cache_min_tokens` is not offered. Only a turn that completed normally is offered; a turn the client
+cancelled is left to the idle capture. Set
+`prefix_cache_turn_persistence = "off"` to never capture a resident prefix,
+the shutdown flush included; restore from existing records continues to work.
+Each offer or refusal reaches the KV lifecycle observer as
+`KvLifecycleEvent::TurnPersistOffered` or `KvLifecycleEvent::TurnPersistSkipped`.
+
 An L3 fill restores the complete state after a resident miss and can warm the
-native radix cache again. Completed durable records survive a process restart.
+native radix cache again. A fill is skipped when the scheduler's step cost
+model predicts the restore slower than prefilling the tokens the record
+covers; the record stays in place for a request it does help. Completed
+durable records survive a process restart.
 Entries still held only in native memory, and writes interrupted before their
-manifest commits, do not. Model unload and shutdown do not promise to flush
-every hot prefix. A refused or failed best-effort offload becomes a cache miss
-and cold prefill, rather than an inference failure.
+manifest commits, do not. A refused or failed best-effort offload becomes a
+cache miss and cold prefill, rather than an inference failure.
+
+When the model unloads or the server stops, the scheduler flushes the retained
+prefixes that are still hot before it releases the runtime. It first drops the
+prefixes a durable record already covers and those shorter than the record
+policy's minimum, then orders the rest the way the scheduler decides what to
+evict, inverted: the highest retention priority first, then the most recompute
+cost per token, then the most recently used. Only then does it measure each
+candidate's export size, in that order, and it offers at most
+`prefix_cache_flush_budget` (default 1 GiB) of those bytes; a smaller prefix
+behind one that does not fit still may. The flush is bounded. Each capture
+step runs under one hold of the runtime lock, offered to the step policy as
+shutdown work ahead of any prompt still waiting, and the lock is released
+between steps: nothing holds it across a disk read or while the writer's
+queue is full. One deadline, `prefix_cache_flush_timeout` (default 5000 ms)
+from the start of the stop, bounds the whole stop: the flush's steps, the
+durable writer's drain of the queued records and the wait for the scheduler
+to exit all end when it does, so a step already running finishes before the
+flush stops and a write still running when the bound passes is left behind
+with only its committed manifests surviving. The flush counts what it
+captured, skipped as durable, too short, or over budget, and what failed.
+The flush is on by default and inert without the disk tier;
+`--prefix-cache-flush-on-shutdown=false` turns it off, and a prefix evicted or
+superseded before its turn is still a cache miss.
+
+Every model served from one cache root shares the node-wide
+`--kv-cache-disk` budget. `--prefix-cache-disk-budget` additionally caps what
+one model's own records occupy, and `--prefix-cache-disk-low-water` (default
+75 percent) sets how far that model evicts its own records, cheapest to
+recompute per byte first and a chain from its tip, once it reaches the cap. A
+per-model cap never evicts another model's records, is inert without the disk
+tier, and does not apply to writes that name no model.
 
 Durable identity includes the native ABI and state layout. Older serialized
 entries are not imported into the new runtime; they miss and are recomputed.

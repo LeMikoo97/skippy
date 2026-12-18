@@ -70,6 +70,12 @@ changes unified-cache recency.
   per-session FIFO ordering, and `speculative_gather_window` caps speculative
   coalescing waits at 300 microseconds.
 
+## ANE work-unit planning and coordinator (`ane_plan`, `ane_scheduler`)
+
+Re-exported from `skippy-ane-scheduler` (built on the generic `skippy-offload`
+crate) so callers depending on `skippy-scheduler::ane_plan` or
+`skippy-scheduler::ane_scheduler` share the single offload implementation.
+
 ## License
 
 Licensed under Apache-2.0.

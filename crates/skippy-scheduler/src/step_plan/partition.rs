@@ -5,11 +5,12 @@
 //! under a cap on what it adds to any generating request's gap.
 
 use super::StepPolicy;
-use super::cost::{MixOrSplit, StepCostModel, StepShape};
+use super::cost::{CacheCaptureShape, MixOrSplit, StepCostModel, StepShape};
 use super::plan::{
-    DecodeRows, Held, HoldReason, PlanError, PlannedChunk, StepClass, StepDecision, StepPlan,
+    CaptureHeld, DecodeRows, Held, HoldReason, PlanError, PlannedCapture, PlannedChunk, StepClass,
+    StepDecision, StepPlan,
 };
-use super::view::{StepMixing, StepView, WaitingPrompt};
+use super::view::{CacheCaptureUrgency, StepMixing, StepView, WaitingPrompt};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
@@ -218,6 +219,7 @@ pub struct SetupAwarePartition {
     stall_cap_decodes: u32,
     cadence_steps: u64,
     last_effective_stall_cap: Duration,
+    last_step_stalled_decode: bool,
 }
 
 /// Prompts held while they could have finished, by their order, with how
@@ -277,11 +279,77 @@ impl SetupAwarePartition {
             stall_cap_decodes: 0,
             cadence_steps: 0,
             last_effective_stall_cap: params.stall_cap.get(),
+            last_step_stalled_decode: false,
         }
     }
 
     pub const fn params(&self) -> PartitionParams {
         self.params
+    }
+
+    fn maybe_plan_capture(
+        &self,
+        view: &StepView<'_>,
+        cost: &dyn StepCostModel,
+    ) -> Result<Option<StepDecision>, PlanError> {
+        let captures = view.captures();
+        if captures.is_empty() {
+            return Ok(None);
+        }
+        let mut ranked: Vec<usize> = (0..captures.len()).collect();
+        ranked.sort_by(|&a, &b| {
+            captures[b]
+                .urgency
+                .cmp(&captures[a].urgency)
+                .then_with(|| captures[a].order.cmp(&captures[b].order))
+        });
+        let no_prompt_offers = view.waiting().iter().all(|prompt| prompt.offer.is_none());
+        let generating_active = !view.generating().is_empty();
+        let selected = ranked.iter().enumerate().find_map(|(pos, &idx)| {
+            let offer = captures[idx];
+            let is_shutdown = offer.urgency == CacheCaptureUrgency::Shutdown;
+            if !is_shutdown
+                && (!no_prompt_offers || (generating_active && self.last_step_stalled_decode))
+            {
+                return None;
+            }
+            let predicted = cost.predict_capture(&CacheCaptureShape {
+                bytes: offer.bytes.get(),
+            });
+            let admit =
+                is_shutdown || !generating_active || predicted <= self.last_effective_stall_cap;
+            admit.then_some((pos, idx, predicted))
+        });
+        let Some((selected_pos, selected_idx, predicted)) = selected else {
+            return Ok(None);
+        };
+        let held = ranked
+            .iter()
+            .enumerate()
+            .filter(|&(pos, _)| pos != selected_pos)
+            .map(|(_, &capture)| CaptureHeld {
+                capture,
+                reason: HoldReason::StepFull,
+            })
+            .collect();
+        let plan = StepPlan::capture(
+            view,
+            vec![PlannedCapture {
+                capture: selected_idx,
+            }],
+            held,
+        )?;
+        Ok(Some(StepDecision {
+            class: StepClass::CacheCapture,
+            plan,
+            predicted,
+            predicted_stall: if generating_active {
+                predicted
+            } else {
+                Duration::ZERO
+            },
+            shrunk: false,
+        }))
     }
 }
 
@@ -326,7 +394,16 @@ impl StepPolicy for SetupAwarePartition {
             self.cadence_steps,
         );
         self.last_effective_stall_cap = planner.step_cap_for(view.generating().len());
+        if let Some(decision) = self.maybe_plan_capture(view, cost)? {
+            self.last_step_stalled_decode = !view.generating().is_empty();
+            if let Some(max_hold) = self.params.max_hold {
+                self.holds.update(view, &decision.plan, max_hold);
+            }
+            return Ok(decision);
+        }
         let (decision, cadence) = planner.decide()?;
+        self.last_step_stalled_decode =
+            !view.generating().is_empty() && decision.plan.decode() == DecodeRows::None;
         match cadence {
             CadenceUpdate::Reset => self.stall_cap_decodes = 0,
             CadenceUpdate::HeldInfeasible => {
@@ -599,7 +676,7 @@ impl<'v, 'c> Planner<'v, 'c> {
                     && self
                         .cadence_steps
                         .is_multiple_of(REPROBE_EVERY_CADENCE_STEPS)
-                    && price.mixed <= price.prompt_step + price.decode_step + REPROBE_TOLERANCE))
+                    && price.mixed <= price.split_cost().saturating_add(REPROBE_TOLERANCE)))
     }
 
     fn effective_stall(&self, price: &MixOrSplit) -> Duration {

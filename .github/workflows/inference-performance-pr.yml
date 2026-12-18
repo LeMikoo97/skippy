@@ -1,0 +1,80 @@
+name: Inference performance (PR trigger)
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+concurrency:
+  group: inference-performance-pr-${{ github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  admit:
+    if: >-
+      github.repository == 'Mesh-LLM/skippy' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/perf')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.parse.outputs.run }}
+      candidate: ${{ steps.parse.outputs.candidate }}
+      baseline: ${{ steps.parse.outputs.baseline }}
+      reference: ${{ steps.parse.outputs.reference }}
+      backend: ${{ steps.parse.outputs.backend }}
+      models: ${{ steps.parse.outputs.models }}
+      nodes: ${{ steps.parse.outputs.nodes }}
+      servers: ${{ steps.parse.outputs.servers }}
+      rounds: ${{ steps.parse.outputs.rounds }}
+      trace: ${{ steps.parse.outputs.trace }}
+      label: ${{ steps.parse.outputs.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - id: parse
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { admitPerfTrigger } = require('./.github/scripts/inference-perf-trigger.cjs');
+            await admitPerfTrigger({ github, context, core });
+  measure:
+    needs: admit
+    if: needs.admit.outputs.run == 'true'
+    uses: ./.github/workflows/inference-performance.yml
+    with:
+      candidate: ${{ needs.admit.outputs.candidate }}
+      baseline: ${{ needs.admit.outputs.baseline }}
+      reference: ${{ needs.admit.outputs.reference == 'true' }}
+      backend: ${{ needs.admit.outputs.backend }}
+      models: ${{ needs.admit.outputs.models }}
+      nodes: ${{ needs.admit.outputs.nodes }}
+      servers: ${{ needs.admit.outputs.servers }}
+      rounds: ${{ fromJSON(needs.admit.outputs.rounds) }}
+      trace: ${{ needs.admit.outputs.trace == 'true' }}
+      label: ${{ needs.admit.outputs.label }}
+    secrets:
+      JIANYANG_INFERENCE_SSH_KEY: ${{ secrets.JIANYANG_INFERENCE_SSH_KEY }}
+  report:
+    needs: [admit, measure]
+    if: always() && needs.admit.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MEASURE_RESULT: ${{ needs.measure.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        with:
+          script: |
+            const result = process.env.MEASURE_RESULT;
+            const url = process.env.RUN_URL;
+            const prNumber = Number(process.env.PR_NUMBER);
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: prNumber,
+              body: `Controlled A/B perf run finished (${result}): [summary and artifacts](${url}).`,
+            });

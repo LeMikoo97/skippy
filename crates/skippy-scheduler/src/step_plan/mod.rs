@@ -16,21 +16,23 @@ mod view;
 mod tests;
 
 pub use cost::{
-    FixedStepCost, MixGainTable, MixOrSplit, OnlineStepCost, StepCostModel, StepCostSource,
-    StepCostTerms, StepShape, Ubatch,
+    CacheCaptureShape, CacheIoCostTerms, CacheRestoreShape, FixedStepCost, MixGainTable,
+    MixOrSplit, OnlineStepCost, StepCostModel, StepCostSource, StepCostTerms, StepShape, Ubatch,
 };
 pub use partition::{
     DynamicStallConfig, Exchange, FinishOrder, MaxHold, OutputBoundHint, PLANNED_PROMPTS,
     PartitionParams, SetupAwarePartition, StallCap,
 };
 pub use plan::{
-    DecodeRows, Held, HoldReason, PlanError, PlannedChunk, StepClass, StepDecision, StepPlan,
+    CaptureHeld, DecodeRows, Held, HoldReason, PlanError, PlannedCapture, PlannedChunk, StepClass,
+    StepDecision, StepPlan,
 };
 pub use sources::{HostMetrics, HostSample, NoHostMetrics, PublishedTerms, SharedCostTerms};
 pub use view::{
-    CaptureMode, ChunkGrid, ChunkOffer, EngineFacts, GeneratingRequest, GenerationMode, MinChunk,
-    OfferBelowFloor, PrefixKey, PrefixReuse, Share, StepLimits, StepMixing, StepTokens, StepView,
-    VerifyBatchCapability, VerifyWindow, ViewError, WaitingPrompt,
+    CacheCaptureKind, CacheCaptureOffer, CacheCaptureUrgency, CaptureMode, ChunkGrid, ChunkOffer,
+    EngineFacts, GeneratingRequest, GenerationMode, MinChunk, OfferBelowFloor, PrefixKey,
+    PrefixReuse, Share, StepLimits, StepMixing, StepTokens, StepView, VerifyBatchCapability,
+    VerifyWindow, ViewError, WaitingPrompt,
 };
 
 /// Chooses each step's rows. A policy may keep state, but only state that

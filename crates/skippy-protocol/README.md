@@ -74,7 +74,9 @@ selects its own listening address.
 
 Generation 19 adds `issue_receipts` to the stage load: a later stage of a
 binary split records its part of the inference receipts that stage 0 issues.
-All participants must advertise `stage-generation-19`; older peers fail closed.
+
+Generation 21 carries optional W3C trace context in binary stage version 19.
+All participants must advertise `stage-generation-21` before loading a stage.
 
 Admission requires mesh-subprotocol control, list-valued status responses,
 strict local-content identity, canonical stage-admission descriptors, and stale

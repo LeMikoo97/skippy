@@ -60,6 +60,9 @@ pub(in crate::frontend::iteration_scheduler) fn worker() -> SchedulerWorker {
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
         projection_scratch: Vec::new(),
         projection_tokens_scratch: Vec::new(),
+        shutdown_flush: Arc::default(),
+        shutdown_deadline: Arc::default(),
+        stopping: false,
     }
 }
 

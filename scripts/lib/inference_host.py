@@ -27,7 +27,10 @@ READY_BUDGET = 300
 POLL = 5
 # CUDA context creation failing for lack of memory happens before any model
 # allocation, so a candidate cannot cause it.
-CUDA_INIT_OOM = re.compile(r"CUDA error: out of memory\s*\n[^\n]*in function ggml_cuda_init\b")
+CUDA_INIT_OOM = re.compile(
+    r"CUDA error: out of memory(?:[ \t]*\r?\n[ \t]*current device: \d+, in function "
+    r"| \(device \d+; )ggml_cuda_init at "
+)
 
 
 class HostUnavailable(RuntimeError):

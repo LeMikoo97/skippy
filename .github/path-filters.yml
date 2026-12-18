@@ -144,6 +144,7 @@ inference:
   - 'ci/inference-ladder.json'
   - 'ci/inference-artifacts.json'
   - 'ci/inference-quality.json'
+  - 'ci/inference-pr-trace.jsonl'
   - 'Cargo.toml'
   - 'Cargo.lock'
   - '.cargo/**'

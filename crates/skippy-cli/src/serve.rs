@@ -175,17 +175,13 @@ async fn serve_public(args: ServeCommandArgs) -> Result<()> {
 }
 
 async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
-    let disk_cache = crate::disk_cache::from_public_settings(
-        args.public.kv_cache_disk.as_deref(),
-        args.public.kv_cache_disk_dir.clone(),
-        args.public.kv_cache_min_free.as_deref(),
-    )?;
     apply_public_frontend_tuning(&args.public, &mut args.stage);
     args.stage.settings = args.public.settings.clone();
     let startup_timeout = Duration::from_secs(args.public.startup_timeout_secs.max(1));
     args.stage.config = args.public.config.clone().context("--config is required")?;
     args.stage.topology = args.public.topology.clone();
     args.stage.metrics_otlp_grpc = args.public.metrics_otlp_grpc.clone();
+    args.stage.metrics_otlp_http = args.public.metrics_otlp_http.clone();
     args.stage.telemetry_queue_capacity = args.public.telemetry_queue_capacity;
     args.stage.telemetry_level = args.public.telemetry_level;
     args.stage.worker_only = args.worker_only;
@@ -198,6 +194,16 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
             .unwrap_or_else(default_public_bind_addr),
     );
     let mut options = conversion::binary_stage_options(args.stage)?;
+    // After the stage overrides: a per-model disk budget is a stage setting.
+    let disk_cache = crate::disk_cache::from_public_settings_for_model(
+        args.public.kv_cache_disk.as_deref(),
+        args.public.kv_cache_disk_dir.clone(),
+        args.public.kv_cache_min_free.as_deref(),
+        Some(&options.config),
+    )?;
+    args.public
+        .settings
+        .apply_default_shutdown_flush(&mut options.config, disk_cache.is_some());
     args.public
         .settings
         .validate_cache_dependencies(&options.config)?;

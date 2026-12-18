@@ -1,3 +1,4 @@
+#include "stage_load.h"
 #include "verify_rollback.h"
 
 #include <gtest/gtest.h>
@@ -6,6 +7,7 @@
 
 namespace {
 
+using skippy::StageLoadConfig;
 using skippy::VerifyRollback;
 
 TEST(VerifyRollback, NoneAndInPlaceAreDistinctStates) {
@@ -37,6 +39,13 @@ TEST(VerifyRollback, NativeDefaultMatchesTheNativeLoader) {
     ASSERT_TRUE(two.has_value());
     EXPECT_EQ(VerifyRollback::native_default().tokens(), 2U);
     EXPECT_EQ(VerifyRollback::native_default(), *two);
+}
+
+TEST(VerifyRollback, StageSpecHasNoDefaultPolicy) {
+    // The spec must not default: a session cannot pick up snapshots - or a
+    // native default - by omission; the caller states the policy.
+    const StageLoadConfig::Spec spec{};
+    EXPECT_FALSE(spec.verify_rollback.has_value());
 }
 
 TEST(VerifyRollback, OmittedPolicyIsRejectedWithAReason) {

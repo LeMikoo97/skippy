@@ -671,7 +671,7 @@ template <bool UseFfi> void Normalize(benchmark::State& state) {
         if constexpr (UseFfi) {
             normalize_legacy(source.data(), output.data(), dimensions);
         } else {
-            skippy::detail::normalize_embedding(source.data(), output.data(), dimensions);
+            skippy::detail::normalize_embedding(source, std::span<float>{output}.first(dimensions));
         }
         benchmark::DoNotOptimize(output.data());
         benchmark::ClobberMemory();

@@ -153,6 +153,12 @@ native build-cache identity. Public Just command names are unchanged. Add new
 reporting recipes to `ci/automation.just` and qualification recipes to
 `ci/inference.just` instead of editing the root file.
 `.gi/templates.yaml` selects qualification, while `.gi/agents/**` is excluded.
+The `skippy-cache-tests` template there is not a qualification ladder: it builds
+the branch with `just inference-build` on the GB10 Spark and runs the offline KV
+cache suites (`skippy-cache`, the `kv_integration` unit tests of `skippy-serving`
+and the `skippy-cli` `kv_cache` integration test) with no model input, keeping
+its artifacts only on failure. Validate a template edit with
+`jy repos validate skippy .gi/templates.yaml`.
 
 PR package routing changes take effect after the filters reach the PR's base commit.
 The inference controller starts on every same-repository PR target event and

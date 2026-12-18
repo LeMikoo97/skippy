@@ -140,11 +140,29 @@ struct PermitRetirement {
     state: Mutex<PermitRetirementState>,
 }
 
+pub(in crate::frontend) struct LocalStreamObserver {
+    link: Arc<crate::local_stream_link::LocalStreamLink>,
+    active_lanes: AtomicUsize,
+    queue_depth: Arc<AtomicUsize>,
+}
+
+impl LocalStreamObserver {
+    pub(in crate::frontend) fn publish(&self) {
+        self.link.publish_from(|| {
+            (
+                self.active_lanes.load(Ordering::Acquire),
+                self.queue_depth.load(Ordering::Acquire),
+            )
+        });
+    }
+}
+
 /// A generation lane whose release can satisfy a pending controller rollback.
 pub(in crate::frontend) struct GenerationConcurrencyPermit {
     permit: Option<OwnedSemaphorePermit>,
     retirement: Arc<PermitRetirement>,
     admission_queue: Arc<GenerationAdmissionQueue>,
+    local_stream_observer: Option<Arc<LocalStreamObserver>>,
 }
 
 impl Drop for GenerationConcurrencyPermit {
@@ -152,6 +170,11 @@ impl Drop for GenerationConcurrencyPermit {
         let Some(permit) = self.permit.take() else {
             return;
         };
+        // A new owner can publish as soon as the semaphore permit is released.
+        // Stop counting this owner before that handoff.
+        if let Some(observer) = &self.local_stream_observer {
+            observer.active_lanes.fetch_sub(1, Ordering::AcqRel);
+        }
         let mut retirement = self
             .retirement
             .state
@@ -163,12 +186,14 @@ impl Drop for GenerationConcurrencyPermit {
             retirement.pending -= 1;
             permit.forget();
             drop(retirement);
-            self.admission_queue.notify_lane_available();
-            return;
+        } else {
+            drop(retirement);
+            drop(permit);
         }
-        drop(retirement);
-        drop(permit);
         self.admission_queue.notify_lane_available();
+        if let Some(observer) = &self.local_stream_observer {
+            observer.publish();
+        }
     }
 }
 
@@ -213,6 +238,7 @@ pub(in crate::frontend) struct GenerationConcurrencyController {
     current_limit: AtomicUsize,
     demand_epoch: AtomicU64,
     adaptive: Mutex<Option<AdaptiveGenerationConcurrencyState>>,
+    local_stream_observer: Option<Arc<LocalStreamObserver>>,
 }
 
 impl GenerationConcurrencyController {
@@ -248,7 +274,25 @@ impl GenerationConcurrencyController {
                     window: GenerationConcurrencyWindow::new(),
                 }),
             ),
+            local_stream_observer: None,
         }
+    }
+
+    pub(in crate::frontend) fn with_local_stream_observer(
+        mut self,
+        link: Option<Arc<crate::local_stream_link::LocalStreamLink>>,
+        queue_depth: Arc<AtomicUsize>,
+    ) -> Self {
+        self.local_stream_observer = link.map(|link| {
+            Arc::new(LocalStreamObserver {
+                link,
+                active_lanes: AtomicUsize::new(0),
+                queue_depth,
+            })
+        });
+        self.admission_queue
+            .set_local_stream_observer(self.local_stream_observer.clone());
+        self
     }
 
     #[cfg(test)]
@@ -282,10 +326,15 @@ impl GenerationConcurrencyController {
             state.active += 1;
             state.load_epoch = state.load_epoch.wrapping_add(1);
         }
+        if let Some(observer) = &self.local_stream_observer {
+            observer.active_lanes.fetch_add(1, Ordering::AcqRel);
+            observer.publish();
+        }
         GenerationConcurrencyPermit {
             permit: Some(permit),
             retirement: Arc::clone(&self.retirement),
             admission_queue: Arc::clone(&self.admission_queue),
+            local_stream_observer: self.local_stream_observer.clone(),
         }
     }
 
@@ -322,6 +371,9 @@ impl GenerationConcurrencyController {
 
     pub(in crate::frontend) fn note_queued_demand(&self) {
         self.demand_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(observer) = &self.local_stream_observer {
+            observer.publish();
+        }
     }
 
     pub(in crate::frontend) fn was_saturated_since(
@@ -978,5 +1030,49 @@ mod tests {
         assert_eq!(decision.observed_requests, Some(ADAPTIVE_WINDOW_REQUESTS));
         assert_eq!(decision.saturated_requests, Some(0));
         assert_eq!(controller.current_limit(), 1);
+    }
+
+    #[test]
+    fn local_stream_observer_tracks_draining_lanes_and_queue_exit() {
+        use crate::frontend::admission::{GenerationTokenBudget, GenerationTokenBudgetRequest};
+        use crate::frontend::generation::queue::{
+            GenerationAdmissionClaim, GenerationAdmissionScheduling,
+        };
+
+        let link = Arc::new(crate::local_stream_link::LocalStreamLink::new());
+        let queue_depth = Arc::new(AtomicUsize::new(0));
+        let controller = GenerationConcurrencyController::fixed(2)
+            .with_local_stream_observer(Some(Arc::clone(&link)), Arc::clone(&queue_depth));
+
+        let p1 = controller.try_acquire_owned().expect("permit 1");
+        let p2 = controller.try_acquire_owned().expect("permit 2");
+        assert_eq!(link.latest_pressure().active_lanes, 2);
+
+        controller.reduce_limit(2, 1);
+        assert_eq!(controller.pending_retirements(), 1);
+        assert_eq!(link.latest_pressure().active_lanes, 2);
+
+        let claim = controller
+            .admission_queue()
+            .claim_or_enqueue(
+                controller.semaphore(),
+                Arc::new(GenerationTokenBudget::new(128)),
+                GenerationTokenBudgetRequest::new(1, 1),
+                GenerationAdmissionScheduling::default(),
+                queue_depth,
+                4,
+            )
+            .expect("queue reservation");
+        assert!(matches!(claim, GenerationAdmissionClaim::Queued(_)));
+        controller.note_queued_demand();
+        assert_eq!(link.latest_pressure().queued_requests, 1);
+
+        drop(claim);
+        assert_eq!(link.latest_pressure().queued_requests, 0);
+
+        drop(p1);
+        assert_eq!(link.latest_pressure().active_lanes, 1);
+        drop(p2);
+        assert_eq!(link.latest_pressure().active_lanes, 0);
     }
 }

@@ -929,6 +929,145 @@ pub struct StageKvCacheConfig {
     /// What finished requests may keep resident in the KV pool for reuse.
     #[serde(default)]
     pub retention: StageKvRetention,
+    /// How durable captures of this model's prefixes are written to the L3
+    /// disk tier. An unset policy uses the default record format; whether
+    /// durable prefixes reach the L3 tier at all is decided when the cache
+    /// tiers are admitted, so unset does not keep prefixes in process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<CachePersistencePolicy>,
+}
+
+impl StageKvCacheConfig {
+    /// The format durable captures of this model's prefixes are written in:
+    /// the policy's record format, or the default when no policy is set.
+    pub fn record_format(&self) -> L3RecordFormat {
+        self.persistence
+            .map_or(L3RecordFormat::default(), |policy| policy.record_format)
+    }
+
+    /// When finished requests' resident prefixes are captured into the disk
+    /// tier: the policy's trigger, or the default when no policy is set.
+    pub fn turn_persistence(&self) -> TurnPersistenceTrigger {
+        self.persistence
+            .map_or(TurnPersistenceTrigger::default(), |policy| {
+                policy.turn_persistence
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum L3RecordFormat {
+    /// Every capture writes the whole prefix as one complete record.
+    FullSnapshot,
+    /// A capture of a prefix a durable record already covers in part writes
+    /// only the tokens beyond that ancestor, as a record chained onto it.
+    #[default]
+    AppendOnlyDelta,
+}
+
+/// When a finished request's resident prefix is captured into the disk tier.
+/// Restoring from the disk tier works the same under every trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnPersistenceTrigger {
+    /// Never capture a resident prefix: resident offers and the shutdown
+    /// flush are off. A runtime without resident capability still writes
+    /// its exact-state checkpoint through to the tier.
+    Off,
+    /// Capture only while the runtime is idle, between requests.
+    #[default]
+    IdleOnly,
+    /// Also offer the prefix a finished turn leaves at once. The step policy
+    /// runs it ahead of idle work, so the next turn of the same conversation
+    /// can restore from disk even when the resident entry is evicted first.
+    TurnEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct LowWaterPercent(u8);
+
+impl LowWaterPercent {
+    pub const DEFAULT: Self = Self(75);
+
+    pub const fn new(percent: u8) -> Option<Self> {
+        if percent >= 1 && percent <= 99 {
+            Some(Self(percent))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    pub const fn target_bytes(self, budget_bytes: u64) -> u64 {
+        ((budget_bytes as u128 * self.0 as u128) / 100) as u64
+    }
+}
+
+impl Default for LowWaterPercent {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<u8> for LowWaterPercent {
+    type Error = String;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        Self::new(percent)
+            .ok_or_else(|| format!("low_water percent must be in 1..=99, got {percent}"))
+    }
+}
+
+impl From<LowWaterPercent> for u8 {
+    fn from(percent: LowWaterPercent) -> Self {
+        percent.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDiskBudget {
+    /// Byte cap this model's own records may occupy inside the node's disk
+    /// cache root. Only the bytes no other model references count, and the
+    /// node-wide disk budget stays the hard cap over every model. Inert
+    /// unless the node-wide disk tier is active.
+    pub budget_bytes: NonZeroU64,
+    /// How far this model's own records are evicted once they reach
+    /// `budget_bytes`, as a percentage of that budget, so a full model does
+    /// not pay the eviction pass on every write.
+    #[serde(default)]
+    pub low_water: LowWaterPercent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ShutdownFlushPolicy {
+    #[default]
+    Disabled,
+    Bounded {
+        budget_bytes: NonZeroU64,
+        timeout_ms: NonZeroU64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachePersistencePolicy {
+    #[serde(default)]
+    pub record_format: L3RecordFormat,
+    #[serde(default)]
+    pub turn_persistence: TurnPersistenceTrigger,
+    /// Cap on this model's own records inside the node's disk cache root;
+    /// `None` leaves only the node-wide disk budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_disk_budget: Option<ModelDiskBudget>,
+    #[serde(default)]
+    pub shutdown_flush: ShutdownFlushPolicy,
 }
 
 /// How many KV pool cells finished requests may keep resident, beyond what
@@ -1236,5 +1375,111 @@ mod operator_cache_config_tests {
             "mode": "lookup-record", "max_entries": 32, "max_bytes": 1024,
         });
         assert!(serde_json::from_value::<StageConfig>(resources).is_ok());
+    }
+
+    #[test]
+    fn shutdown_flush_policy_is_off_by_default_and_bounded_on_the_wire() {
+        let default: StageKvCacheConfig =
+            serde_json::from_str(r#"{"mode":"lookup-record"}"#).unwrap();
+        assert_eq!(default.persistence, None);
+        let disabled: StageKvCacheConfig = serde_json::from_value(serde_json::json!({
+            "mode": "lookup-record",
+            "persistence": {"shutdown_flush": {"mode": "disabled"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            disabled.persistence.unwrap().shutdown_flush,
+            ShutdownFlushPolicy::Disabled
+        );
+        let bounded: StageKvCacheConfig = serde_json::from_value(serde_json::json!({
+            "mode": "lookup-record",
+            "persistence": {
+                "shutdown_flush": {
+                    "mode": "bounded",
+                    "budget_bytes": 1 << 30,
+                    "timeout_ms": 5_000
+                }
+            }
+        }))
+        .unwrap();
+        let policy = bounded.persistence.unwrap();
+        assert_eq!(
+            policy.shutdown_flush,
+            ShutdownFlushPolicy::Bounded {
+                budget_bytes: NonZeroU64::new(1 << 30).unwrap(),
+                timeout_ms: NonZeroU64::new(5_000).unwrap(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(policy).unwrap()["shutdown_flush"],
+            serde_json::json!({"mode": "bounded", "budget_bytes": 1 << 30, "timeout_ms": 5_000})
+        );
+    }
+}
+
+#[cfg(test)]
+mod cache_persistence_policy_tests {
+    use super::{
+        CachePersistencePolicy, L3RecordFormat, LowWaterPercent, ModelDiskBudget,
+        ShutdownFlushPolicy, StageKvCacheConfig, TurnPersistenceTrigger,
+    };
+    use serde_json::json;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn low_water_percent_validates_range_on_serde_and_computes_target() {
+        for valid in [1u8, 75, 99] {
+            let parsed: LowWaterPercent = serde_json::from_value(json!(valid)).unwrap();
+            assert_eq!(parsed.get(), valid);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), json!(valid));
+        }
+        for invalid in [0u8, 100, 255] {
+            assert!(serde_json::from_value::<LowWaterPercent>(json!(invalid)).is_err());
+        }
+        assert_eq!(
+            LowWaterPercent::DEFAULT.target_bytes(u64::MAX),
+            ((u64::MAX as u128 * 75) / 100) as u64
+        );
+    }
+
+    #[test]
+    fn stage_kv_cache_config_omits_unset_persistence_on_wire() {
+        let parsed: StageKvCacheConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(parsed.persistence, None);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized.get("persistence").is_none());
+    }
+
+    #[test]
+    fn cache_persistence_policy_roundtrips_all_variants() {
+        let variants = [
+            CachePersistencePolicy::default(),
+            CachePersistencePolicy {
+                record_format: L3RecordFormat::FullSnapshot,
+                turn_persistence: TurnPersistenceTrigger::Off,
+                model_disk_budget: Some(ModelDiskBudget {
+                    budget_bytes: NonZeroU64::new(4096).unwrap(),
+                    low_water: LowWaterPercent::default(),
+                }),
+                shutdown_flush: ShutdownFlushPolicy::Disabled,
+            },
+            CachePersistencePolicy {
+                record_format: L3RecordFormat::AppendOnlyDelta,
+                turn_persistence: TurnPersistenceTrigger::TurnEnd,
+                model_disk_budget: Some(ModelDiskBudget {
+                    budget_bytes: NonZeroU64::new(8192).unwrap(),
+                    low_water: LowWaterPercent::new(60).unwrap(),
+                }),
+                shutdown_flush: ShutdownFlushPolicy::Bounded {
+                    budget_bytes: NonZeroU64::new(1024).unwrap(),
+                    timeout_ms: NonZeroU64::new(500).unwrap(),
+                },
+            },
+        ];
+        for policy in variants {
+            let encoded = serde_json::to_value(policy).unwrap();
+            let decoded: CachePersistencePolicy = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, policy);
+        }
     }
 }

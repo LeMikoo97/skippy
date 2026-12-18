@@ -75,6 +75,10 @@ rate() {
   if [[ $value == Unavailable ]]; then printf '%s' "$value"; else printf '%.1f' "$value"; fi
 }
 
+advisory_warning=false
+pr_trace_row='qwen35-4b-standalone'
+pr_trace_passed=false
+
 jq -r '.[]' "$temporary/rows.json" > "$temporary/rows.txt"
 while IFS= read -r row; do
   job=$(jq -c --arg name "qualification ($row)" '[.[] | select(.name == $name)][0] // {}' "$temporary/jobs.json")
@@ -97,6 +101,9 @@ while IFS= read -r row; do
   prefill_delta=Unavailable
   decode_delta=Unavailable
   rates="$directory/$row-throughput.json"
+  if [[ $state == Passed && $row == "$pr_trace_row" ]]; then
+    pr_trace_passed=true
+  fi
   if [[ $state == Passed && -f $rates ]]; then
     # Invalid current evidence remains a reporting failure, not an unavailable baseline.
     validate_rates "$rates" "$receipt" "$SOURCE_SHA" "$row" || fail 'Comment throughput evidence identity mismatch'
@@ -107,17 +114,65 @@ while IFS= read -r row; do
       if baseline=$(baseline_for_row "$row" 2> /dev/null); then
         prefill_delta=$(delta "$rates" "$baseline/$row-throughput.json" prefill "$receipt" "$baseline/$row-job.json")
         decode_delta=$(delta "$rates" "$baseline/$row-throughput.json" decode "$receipt" "$baseline/$row-job.json")
+        if [[ $prefill_delta == *" ⚠️" || $decode_delta == *" ⚠️" ]]; then
+          advisory_warning=true
+        fi
       fi
     fi
   fi
   printf "| \`%s\` | %s | %s | %s | %s | %s | %s |\n" "$row" "$state" "$prefill" "$prefill_delta" "$decode" "$decode_delta" "$action" >> "$temporary/body.md"
 done < "$temporary/rows.txt"
 
+if [[ $pr_trace_passed == true ]]; then
+  pr_trace_file="$directory/$pr_trace_row-pr-trace.json"
+  pr_trace_receipt="$directory/$pr_trace_row-job.json"
+  out_tok_s=Unavailable
+  out_delta=Unavailable
+  ttft_p50=Unavailable
+  ttft_delta=Unavailable
+  itl_p50=Unavailable
+  itl_delta=Unavailable
+  if [[ -f $pr_trace_file ]]; then
+    validate_pr_trace "$pr_trace_file" "$pr_trace_receipt" "$SOURCE_SHA" "$pr_trace_row" || fail 'Comment PR trace evidence identity mismatch'
+    out_tok_s=$(printf '%.1f' "$(jq -r '.output_tok_s' "$pr_trace_file")")
+    ttft_p50=$(printf '%.1f' "$(jq -r '.ttft_ms_p50' "$pr_trace_file")")
+    itl_p50=$(printf '%.1f' "$(jq -r '.itl_ms_p50' "$pr_trace_file")")
+    if trace_base=$(pr_trace_baseline "$pr_trace_row" 2> /dev/null); then
+      base_trace="$trace_base/$pr_trace_row-pr-trace.json"
+      base_job="$trace_base/$pr_trace_row-job.json"
+      out_delta=$(pr_trace_delta "$pr_trace_file" "$base_trace" output_tok_s higher "$pr_trace_receipt" "$base_job")
+      ttft_delta=$(pr_trace_delta "$pr_trace_file" "$base_trace" ttft_ms_p50 lower "$pr_trace_receipt" "$base_job")
+      itl_delta=$(pr_trace_delta "$pr_trace_file" "$base_trace" itl_ms_p50 lower "$pr_trace_receipt" "$base_job")
+      if [[ $out_delta == *" ⚠️" || $ttft_delta == *" ⚠️" || $itl_delta == *" ⚠️" ]]; then
+        advisory_warning=true
+      fi
+    fi
+  fi
+  cat >> "$temporary/body.md" <<EOF
+
+#### Coarse PR trace sanity (\`c=4\`, 20-req Mooncake multi-turn)
+
+| Configuration | Output tok/s | Output vs main | TTFT p50 ms | TTFT vs main | ITL p50 ms | ITL vs main |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| \`$pr_trace_row\` | $out_tok_s | $out_delta | $ttft_p50 | $ttft_delta | $itl_p50 | $itl_delta |
+EOF
+fi
+
+if [[ $advisory_warning == true ]]; then
+  cat >> "$temporary/body.md" <<'EOF'
+
+> [!WARNING]
+> Advisory performance check: one or more coarse metrics moved >10% worse than `main` (⚠️). Comment `/perf` (Spark CUDA) or `/perf metal` (Mac Studio) to run a full controlled same-host A/B comparison.
+EOF
+fi
+
 cat >> "$temporary/body.md" <<'EOF'
 
 TPS comes from three separate warmed, uncached probes at concurrency 1, each generating exactly 128 tokens. The scored correctness answers and each probe's 64-token warmup are excluded. Each rate is total tokens / total server-reported phase time, not an average of request rates. Client elapsed times and raw responses are retained in throughput-probe.json. These bounded samples are not sustained benchmarks or controlled speedup comparisons. Legacy short-answer receipts and missing or invalid probe evidence show as Unavailable.
 
-Deltas use unrounded rates from matching PR-profile smoke receipts on the latest successful main run, including the nightly smoke evidence. Positive means faster. Changed workload inputs, different serving host classes, unequal phase token counts or missing evidence show Unavailable. Physical Spark placement and runtime conditions can differ; deltas are descriptive, not controlled speedup claims.
+Deltas use unrounded rates from matching PR-profile smoke receipts on the latest successful main run, including the nightly smoke evidence. Positive means faster for throughput (and higher latency is positive for TTFT/ITL); `⚠️` marks advisory >10% regressions. Changed workload inputs, different serving host classes, unequal phase token counts or missing evidence show Unavailable. Physical Spark placement and runtime conditions can differ; deltas are descriptive, not controlled speedup claims.
+
+To run a controlled same-host A/B benchmark on this PR, comment `/perf` (Spark CUDA), `/perf metal` (Mac Studio Metal), or `/perf key=value ...`.
 
 Smoke checks cover GPU startup, deterministic endpoint repeats and bounded streaming. They do not establish an AgentX performance score. [Nightly history and saved performance baselines](https://huggingface.co/datasets/meshllm/skippy-inference-qualification) are published separately; a saved baseline can be older than the latest successful main run used here. Native build and qualification output streams into each configuration’s Actions log, with per-attempt copies in Saved evidence. Any capture gaps are reported in the log and saved diagnostics. GitHub evidence copies expire after 30 days.
 EOF

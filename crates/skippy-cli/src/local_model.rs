@@ -100,30 +100,6 @@ pub(crate) fn prepare_openai_stage(args: &ServeOpenAiArgs) -> Result<StageConfig
                 cache_type_k: &options.cache_type_k,
                 cache_type_v: &options.cache_type_v,
             })?;
-            if let Some(id) = &args.gpu_id {
-                let breakdown = plan
-                    .breakdown
-                    .context("no capacity estimate for explicit GPU pin")?;
-                let budget = options
-                    .selected_device
-                    .as_ref()
-                    .and_then(|device| device.vram_bytes)
-                    .unwrap_or(0);
-                let required = breakdown
-                    .model_bytes
-                    .saturating_add(breakdown.projector_bytes)
-                    .saturating_add(breakdown.speculative_bytes)
-                    .saturating_add(breakdown.planned_kv_bytes)
-                    .saturating_add(breakdown.compute_charge_bytes);
-                if !plan.fits() || required > budget {
-                    return Err(skippy_api::placement::PlacementError::Exhausted {
-                        device: Some(id.clone()),
-                        requested: required,
-                        available: budget,
-                    }
-                    .into());
-                }
-            }
             options.ctx_size = plan.context_length;
             options.generation_concurrency = plan.slots;
             options.validate()?;
@@ -136,10 +112,64 @@ pub(crate) fn prepare_openai_stage(args: &ServeOpenAiArgs) -> Result<StageConfig
                 format!("skippy-{}", uuid::Uuid::new_v4()),
             )?;
             args.settings.apply_stage(&mut config)?;
+            if let Some(id) = &args.gpu_id {
+                check_pinned_device_capacity(
+                    id,
+                    options
+                        .selected_device
+                        .as_ref()
+                        .and_then(|device| device.vram_bytes)
+                        .unwrap_or(0),
+                    &plan,
+                    &config,
+                )?;
+            }
             Ok(config)
         }
         _ => anyhow::bail!("provide exactly one of --config or --model-path"),
     }
+}
+
+/// A load pinned to one device has no placement to fall back on, so it is
+/// checked against that device before anything is allocated: the resident
+/// parts and everything the stage allocates beside them — its KV at the pool
+/// the resolved config holds, not the per-lane default — must fit the device,
+/// and stay within the budget the plan's cost model reserves for them. The
+/// CLI plans without a measurement, so for an explicit context the static
+/// estimate's reserve is all the check has; a planner-chosen context satisfies
+/// it by construction.
+fn check_pinned_device_capacity(
+    id: &str,
+    budget: u64,
+    plan: &skippy_coordinator::resource_planning::RuntimeResourcePlan,
+    config: &StageConfig,
+) -> Result<()> {
+    let breakdown = plan
+        .breakdown
+        .context("no capacity estimate for explicit GPU pin")?;
+    let resident = breakdown
+        .model_bytes
+        .saturating_add(breakdown.projector_bytes)
+        .saturating_add(breakdown.speculative_bytes);
+    let post_weight = breakdown
+        .kv_bytes_per_token
+        .saturating_mul(skippy_api::family_policy::stage_kv_pool_cells(config))
+        .saturating_add(breakdown.recurrent_bytes)
+        .saturating_add(breakdown.compute_charge_bytes);
+    let required = resident.saturating_add(post_weight);
+    let exhausted = |available: u64| skippy_api::placement::PlacementError::Exhausted {
+        device: Some(id.to_string()),
+        requested: required,
+        available,
+    };
+    if !plan.fits() || required > budget {
+        return Err(exhausted(budget).into());
+    }
+    if post_weight > breakdown.usable_post_weight_budget_bytes {
+        let available = resident.saturating_add(breakdown.usable_post_weight_budget_bytes);
+        return Err(exhausted(available).into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -147,6 +177,13 @@ mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
     use clap::Parser;
+    use skippy_api::placement::PlacementError;
+    use skippy_coordinator::resource_planning::{
+        RuntimeResourcePlan, RuntimeResourcePlanFit, RuntimeResourcePlanInput,
+        RuntimeResourcePlanningProfile, plan_runtime_resources,
+    };
+    use skippy_model_artifact::gguf::{GgufCompactMeta, GgufKvCacheQuant};
+    use std::num::NonZeroU32;
 
     fn args(values: &[&str]) -> ServeOpenAiArgs {
         let cli = Cli::try_parse_from(values).unwrap();
@@ -196,6 +233,139 @@ mod tests {
                 .to_string()
                 .contains("ctx_size")
         );
+    }
+
+    /// A header whose KV the static estimate prices, for the pin check.
+    fn priced_metadata() -> GgufCompactMeta {
+        GgufCompactMeta {
+            context_length: 32_768,
+            head_count: 32,
+            kv_head_count: 8,
+            layer_count: 32,
+            key_length: 128,
+            value_length: 128,
+            ..Default::default()
+        }
+    }
+
+    /// A plan for four lanes of a 1 GB model on a device of `vram_bytes`, on
+    /// the CLI's own terms: no measurement.
+    fn pinned_plan(
+        metadata: &GgufCompactMeta,
+        ctx_size_override: Option<u32>,
+        vram_bytes: u64,
+    ) -> RuntimeResourcePlan {
+        plan_runtime_resources(RuntimeResourcePlanInput {
+            ctx_size_override,
+            parallel_override: Some(4),
+            model_bytes: 1_000_000_000,
+            projector_bytes: 0,
+            vram_bytes,
+            metadata: Some(metadata),
+            kv_cache_quant: GgufKvCacheQuant::Q8_0,
+            local_layer_fraction: None,
+            planning_profile: RuntimeResourcePlanningProfile::DedicatedLocal,
+            measured_buffers: None,
+        })
+    }
+
+    fn pinned_stage_config(ctx_size: u32, kv_pool_tokens: Option<NonZeroU32>) -> StageConfig {
+        StageConfig {
+            ctx_size,
+            lane_count: 4,
+            kv_pool_tokens,
+            ..Default::default()
+        }
+    }
+
+    fn exhausted(error: anyhow::Error) -> PlacementError {
+        error.downcast().expect("a placement error")
+    }
+
+    /// The pin check charges the KV pool the resolved config allocates. With
+    /// the default pool every lane holds the full context (context x lanes
+    /// cells); a configured shared pool holds fewer cells, and a pinned load
+    /// the default pool could not fit is admitted.
+    #[test]
+    fn a_pinned_load_is_charged_the_configured_shared_pool() {
+        let metadata = priced_metadata();
+        let device = 2_000_000_000;
+        let plan = pinned_plan(&metadata, Some(8_192), device);
+        let breakdown = plan.breakdown.unwrap();
+        assert!(matches!(
+            breakdown.fit,
+            RuntimeResourcePlanFit::UnverifiedOverride(_)
+        ));
+        // 32 layers of 8 q8_0 heads of 128: 2176 B a layer.
+        let per_cell = breakdown.kv_bytes_per_token;
+        assert_eq!(per_cell, 32 * 2176);
+
+        let error = exhausted(
+            check_pinned_device_capacity("gpu-0", device, &plan, &pinned_stage_config(8_192, None))
+                .unwrap_err(),
+        );
+        assert!(matches!(
+            error,
+            PlacementError::Exhausted {
+                requested,
+                available,
+                ..
+            } if requested == 1_000_000_000 + per_cell * 8_192 * 4 && available == device
+        ));
+
+        check_pinned_device_capacity(
+            "gpu-0",
+            device,
+            &plan,
+            &pinned_stage_config(8_192, NonZeroU32::new(8_192)),
+        )
+        .unwrap();
+    }
+
+    /// An explicit context only the static estimate priced is kept as asked by
+    /// the planner, but a pinned load has nothing else to confirm it: the
+    /// estimate's reserve is the check's limit too, and an override whose KV
+    /// exceeds it is refused on a device with the raw bytes to hold it. A
+    /// context the planner chose sits within the reserve and is admitted.
+    #[test]
+    fn a_pinned_override_the_static_reserve_cannot_afford_is_refused() {
+        let metadata = priced_metadata();
+        let device = 3_500_000_000;
+        let plan = pinned_plan(&metadata, Some(8_192), device);
+        let breakdown = plan.breakdown.unwrap();
+        assert!(plan.fits());
+        let required = 1_000_000_000 + breakdown.kv_bytes_per_token * 8_192 * 4;
+        assert!(required <= device);
+        assert!(
+            breakdown.kv_bytes_per_token * 8_192 * 4 > breakdown.usable_post_weight_budget_bytes
+        );
+
+        let error = exhausted(
+            check_pinned_device_capacity("gpu-0", device, &plan, &pinned_stage_config(8_192, None))
+                .unwrap_err(),
+        );
+        assert!(matches!(
+            error,
+            PlacementError::Exhausted {
+                requested,
+                available,
+                ..
+            } if requested == required
+                && available == 1_000_000_000 + breakdown.usable_post_weight_budget_bytes
+        ));
+
+        let auto = pinned_plan(&metadata, None, device);
+        assert!(matches!(
+            auto.breakdown.unwrap().fit,
+            RuntimeResourcePlanFit::VerifiedFit(_)
+        ));
+        check_pinned_device_capacity(
+            "gpu-0",
+            device,
+            &auto,
+            &pinned_stage_config(auto.context_length, None),
+        )
+        .unwrap();
     }
 
     #[test]

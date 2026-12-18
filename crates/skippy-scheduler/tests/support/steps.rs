@@ -68,6 +68,7 @@ impl StepRecord {
             StepClass::Mixed => format!("M{}", self.decode_rows),
             StepClass::PromptOnly => "P".to_string(),
             StepClass::Separate => "S".to_string(),
+            StepClass::CacheCapture => "C".to_string(),
         };
         self.chunks
             .iter()
