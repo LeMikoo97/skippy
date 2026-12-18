@@ -32,6 +32,7 @@ pub struct ConversionOptions {
     pub context: usize,
     pub rows: usize,
     pub extra_propose_rows: Vec<usize>,
+    pub batch_lanes: Vec<usize>,
     pub head_mode: DFlashHeadMode,
     pub body_quant: WeightQuant,
     pub keep_package: bool,
@@ -59,6 +60,11 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
                 args.rows,
                 args.context
             );
+        }
+    }
+    for &lanes in &args.batch_lanes {
+        if lanes < 2 {
+            bail!("batch_lanes entries ({lanes}) must be at least 2 (B=1 is always exported)");
         }
     }
     let compiled = args.out.with_extension("mlmodelc");
@@ -103,6 +109,7 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
         args.context,
         args.rows,
         &args.extra_propose_rows,
+        &args.batch_lanes,
         ingest_rows,
         args.head_mode,
         args.body_quant,
@@ -138,11 +145,103 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
         .first()
         .map(|(_, report)| report.clone())
         .unwrap_or_default();
+    let manifest = build_manifest(
+        args,
+        &pair.profile,
+        compiled
+            .file_name()
+            .context("compiled model has no name")?
+            .to_string_lossy()
+            .as_ref(),
+        embeddings_sha256.as_deref(),
+        ingest_rows,
+        &bucket_placements,
+        &main_placement,
+        ingest_placement.as_ref(),
+    )?;
+    let staged_metadata = staging.path().join("draft.json");
+    std::fs::write(&staged_metadata, serde_json::to_vec_pretty(&manifest)?)?;
+    let mut installs: Vec<(&std::path::Path, &std::path::Path)> =
+        vec![(&compiled_temp, &compiled), (&staged_metadata, &metadata)];
+    if args.keep_package {
+        installs.push((&package, &package_out));
+    }
+    if let Some(embeddings_out) = &args.embeddings_out {
+        installs.push((&staged_embeddings, embeddings_out));
+    }
+    install_artifacts(&installs)?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "manifest builder serialises conversion options, profile, and placement reports"
+)]
+fn build_manifest(
+    args: &ConversionOptions,
+    profile: &crate::dflash::profile::DFlashProfile,
+    compiled_model: &str,
+    embeddings_sha256: Option<&str>,
+    ingest_rows: Option<usize>,
+    bucket_placements: &[(
+        &graph::ProposeBucketSpec,
+        crate::mil_common::PlacementReport,
+    )],
+    main_placement: &crate::mil_common::PlacementReport,
+    ingest_placement: Option<&crate::mil_common::PlacementReport>,
+) -> Result<serde_json::Value> {
+    build_manifest_with_hashes(
+        sha256_file(&args.draft)?,
+        crate::gguf_structural_fingerprint(&args.target)?,
+        args,
+        profile,
+        compiled_model,
+        embeddings_sha256,
+        ingest_rows,
+        bucket_placements,
+        main_placement,
+        ingest_placement,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "testable manifest assembly separated from file hashing"
+)]
+fn build_manifest_with_hashes(
+    draft_sha256: String,
+    target_fingerprint: String,
+    args: &ConversionOptions,
+    profile: &crate::dflash::profile::DFlashProfile,
+    compiled_model: &str,
+    embeddings_sha256: Option<&str>,
+    ingest_rows: Option<usize>,
+    bucket_placements: &[(
+        &graph::ProposeBucketSpec,
+        crate::mil_common::PlacementReport,
+    )],
+    main_placement: &crate::mil_common::PlacementReport,
+    ingest_placement: Option<&crate::mil_common::PlacementReport>,
+) -> Result<serde_json::Value> {
     let bucket_manifest: Vec<_> = bucket_placements
         .iter()
+        .filter(|(bucket, _)| bucket.batch_lanes == 1)
         .map(|(bucket, report)| {
             json!({
                 "function": bucket.function_name,
+                "rows": bucket.rows,
+                "neural_operations": report.neural_operations,
+                "neural_operations_on_ane": report.neural_operations_on_ane,
+            })
+        })
+        .collect();
+    let batched_bucket_manifest: Vec<_> = bucket_placements
+        .iter()
+        .filter(|(bucket, _)| bucket.batch_lanes > 1)
+        .map(|(bucket, report)| {
+            json!({
+                "function": bucket.function_name,
+                "batch_lanes": bucket.batch_lanes,
                 "rows": bucket.rows,
                 "neural_operations": report.neural_operations,
                 "neural_operations_on_ane": report.neural_operations_on_ane,
@@ -158,8 +257,8 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
         && args.body_quant == WeightQuant::Int8PerChannel;
     let mut manifest = json!({
         "format_version": 4,
-        "draft_sha256": sha256_file(&args.draft)?,
-        "target_fingerprint": crate::gguf_structural_fingerprint(&args.target)?,
+        "draft_sha256": draft_sha256,
+        "target_fingerprint": target_fingerprint,
         "embeddings_source": if embeddings_sha256.is_some() { "f16" } else { "gguf" },
         "context": args.context,
         "rows": args.rows,
@@ -171,20 +270,19 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
         "body_only": body_only,
         "int8": int8_all,
         "token_output": !body_only,
-        "taps": pair.profile.target_layers,
-        "profile": pair.profile,
-        "compiled_model": compiled.file_name().context("compiled model has no name")?.to_string_lossy(),
+        "taps": profile.target_layers,
+        "profile": profile,
+        "compiled_model": compiled_model,
     });
+    let fields = manifest.as_object_mut().expect("manifest is an object");
+    if !batched_bucket_manifest.is_empty() {
+        fields.insert("batched_buckets".into(), json!(batched_bucket_manifest));
+    }
     if let Some(sha) = embeddings_sha256 {
-        manifest
-            .as_object_mut()
-            .expect("manifest is an object")
-            .insert("embeddings_sha256".into(), json!(sha));
+        fields.insert("embeddings_sha256".into(), json!(sha));
     }
     #[cfg(target_os = "macos")]
-    let manifest = {
-        let mut manifest = manifest;
-        let fields = manifest.as_object_mut().expect("manifest is an object");
+    {
         fields.insert(
             "neural_operations".into(),
             json!(main_placement.neural_operations),
@@ -203,20 +301,10 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
                 json!(ingest.neural_operations_on_ane),
             );
         }
-        manifest
-    };
-    let staged_metadata = staging.path().join("draft.json");
-    std::fs::write(&staged_metadata, serde_json::to_vec_pretty(&manifest)?)?;
-    let mut installs: Vec<(&std::path::Path, &std::path::Path)> =
-        vec![(&compiled_temp, &compiled), (&staged_metadata, &metadata)];
-    if args.keep_package {
-        installs.push((&package, &package_out));
     }
-    if let Some(embeddings_out) = &args.embeddings_out {
-        installs.push((&staged_embeddings, embeddings_out));
-    }
-    install_artifacts(&installs)?;
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    let _ = (main_placement, ingest_placement);
+    Ok(manifest)
 }
 
 #[cfg(test)]

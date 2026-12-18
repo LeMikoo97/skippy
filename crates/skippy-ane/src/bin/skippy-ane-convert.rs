@@ -25,6 +25,8 @@ struct Args {
     rows: usize,
     #[arg(long = "extra-rows", value_delimiter = ',')]
     extra_rows: Vec<usize>,
+    #[arg(long = "batch-lanes", value_delimiter = ',')]
+    batch_lanes: Vec<usize>,
     #[arg(long, default_value = "int8")]
     head_quant: WeightQuant,
     #[arg(long, default_value = "int8")]
@@ -50,6 +52,7 @@ fn main() -> Result<()> {
         context: args.context,
         rows: args.rows,
         extra_propose_rows: args.extra_rows,
+        batch_lanes: args.batch_lanes,
         head_mode,
         body_quant: args.body_quant,
         keep_package: args.keep_package,

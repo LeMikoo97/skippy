@@ -852,6 +852,7 @@ impl AneDraft {
             context: pair.context,
             rows: pair.rows,
             extra_propose_rows: Vec::new(),
+            batch_lanes: Vec::new(),
             head_mode: crate::DFlashHeadMode::Baked(crate::WeightQuant::Int8PerChannel),
             body_quant: crate::WeightQuant::Int8PerChannel,
             keep_package: false,
