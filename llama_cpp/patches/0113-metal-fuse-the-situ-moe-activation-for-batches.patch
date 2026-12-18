@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 19 Dec 2026 09:07:23 +1100
+Subject: [PATCH] metal: fuse the SiTU MoE activation for batches too
+
+The SITU and SITU_TAIL fusions required ne2 == 1, which only a decode step has: a
+prefill MoE activation is [n_ff, n_used, n_tokens], so the nine-op chain ran unfused
+(about 5% of an inkling2 prefill on Metal). The fused kernels already walk flat rows
+with the dim-1 stride, so they take any batch whose rows are evenly strided across
+dims 1 and 2, as the gate/up halves of the merged gate_up output are. Batches run a
+float4 kernel; a single token keeps the scalar one.
+
+Fusing the elementwise chain changes rounding under fast math (prefill PPL on a
+synthetic text 1.2300 -> 1.2303); GGML_METAL_SITU_BATCH_OFF=1 keeps the fusions to
+ne2 == 1.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  4 +--
+ ggml/src/ggml-metal/ggml-metal-device.h   |  2 +-
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 18 +++++++++--
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 14 +++++---
+ ggml/src/ggml-metal/kernels/misc.metal    | 39 +++++++++++++++++++++++
+ tests/test-backend-ops.cpp                |  4 ++-
+ 6 files changed, 70 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 8e2bde79b..d439746a1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2746,11 +2746,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_m
+     return res;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib) {
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib, bool vec4) {
+     char base[256];
+     char name[256];
+ 
+-    snprintf(base, 256, "%s", "kernel_situ_f32");
++    snprintf(base, 256, "%s", vec4 ? "kernel_situ_f32_4" : "kernel_situ_f32");
+     snprintf(name, 256, "%s", base);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 9f5c2f251..61f4e002f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -178,7 +178,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_prep
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2clip            (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_scale           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ_tail          (ggml_metal_library_t lib);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ                (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib, bool vec4);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_blend          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 1770d14d7..be4420ce4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -501,6 +501,17 @@ static bool ggml_metal_fusion_check_mul_sqr(
+ // MUL + SCALE + MUL: the SiTU epilogue, out = (act*sig) * (lb*tanh_up). all muls and one
+ // scale (no transcendental, no mul feeding an add), so the op order matches the unfused
+ // chain bit-identically
++// rows of t are evenly strided across dims 1 and 2, so the fused SiTU kernels can walk
++// ne1*ne2 rows with the dim-1 stride (a prefill MoE activation is [n_ff, n_used, n_tokens])
++// GGML_METAL_SITU_BATCH_OFF=1 keeps the fusions to ne2 == 1 (decode) as before
++static bool ggml_metal_fusion_situ_flat_rows(const ggml_tensor * t) {
++    static const bool batch_off = getenv("GGML_METAL_SITU_BATCH_OFF") != nullptr;
++    if (t->ne[3] != 1) {
++        return false;
++    }
++    return t->ne[2] == 1 || (!batch_off && t->nb[2] == (size_t) t->ne[1]*t->nb[1]);
++}
++
+ static bool ggml_metal_fusion_check_situ_tail(
+         const ggml_metal_fusion       * fusion,
+         const ggml_tensor * const     * nodes,
+@@ -527,12 +538,12 @@ static bool ggml_metal_fusion_check_situ_tail(
+     }
+ 
+     for (const ggml_tensor * t : {m1, sc, m2}) {
+-        if (t->type != GGML_TYPE_F32 || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t)) {
++        if (t->type != GGML_TYPE_F32 || !ggml_metal_fusion_situ_flat_rows(t) || !ggml_is_contiguous(t)) {
+             return false;
+         }
+         for (int k = 0; k < 2; ++k) {
+             if (!t->src[k] || t->src[k]->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(t->src[k]) ||
+-                !ggml_are_same_shape(t->src[k], t)) {
++                !ggml_metal_fusion_situ_flat_rows(t->src[k]) || !ggml_are_same_shape(t->src[k], t)) {
+                 return false;
+             }
+         }
+@@ -630,7 +641,7 @@ static bool ggml_metal_fusion_check_situ(
+     }
+ 
+     for (const ggml_tensor * t : {n_a, beta_s, up_s, n6, n7, n8}) {
+-        if (t->type != GGML_TYPE_F32 || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t)) {
++        if (t->type != GGML_TYPE_F32 || !ggml_metal_fusion_situ_flat_rows(t) || !ggml_is_contiguous(t)) {
+             return false;
+         }
+     }
+@@ -640,6 +651,7 @@ static bool ggml_metal_fusion_check_situ(
+ 
+     if (gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+         !ggml_is_contiguous_rows(gate) || !ggml_is_contiguous_rows(up) ||
++        !ggml_metal_fusion_situ_flat_rows(gate) || !ggml_metal_fusion_situ_flat_rows(up) ||
+         !ggml_are_same_shape(gate, n_a) || !ggml_are_same_shape(up, up_s)) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 8badc69c4..ead739237 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -6065,7 +6065,7 @@ int ggml_metal_op_situ_tail_fused(ggml_metal_op_t ctx, int idx) {
+ 
+     ggml_metal_kargs_situ_tail args = {
+         /*.ne00  =*/ (int32_t) m2->ne[0],
+-        /*.ne01  =*/ (int32_t) m2->ne[1],
++        /*.ne01  =*/ (int32_t) (m2->ne[1]*m2->ne[2]), // rows evenly strided across dims 1 and 2
+         /*.nb01a =*/ act->nb[1],
+         /*.nb01s =*/ sig->nb[1],
+         /*.nb01u =*/ up->nb[1],
+@@ -6120,7 +6120,7 @@ int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
+ 
+     ggml_metal_kargs_situ args = {
+         /*.ne00  =*/ (int32_t) n8->ne[0],
+-        /*.ne01  =*/ (int32_t) n8->ne[1],
++        /*.ne01  =*/ (int32_t) (n8->ne[1]*n8->ne[2]), // rows evenly strided across dims 1 and 2
+         /*.nb01g =*/ gate->nb[1],
+         /*.nb01u =*/ up->nb[1],
+         /*.dst01 =*/ n8->nb[1],
+@@ -6130,7 +6130,13 @@ int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
+         /*.b1    =*/ ggml_get_op_params_f32(n7, 0),
+     };
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_situ(lib);
++    // a batch runs the float4 kernel, rounding like the unfused float4 chain it replaces;
++    // a single token keeps the scalar kernel decode has always used
++    const bool vec4 = n8->ne[2] > 1 && n8->ne[0] % 4 == 0 &&
++        gate->nb[1] % 16 == 0 && up->nb[1] % 16 == 0 && n8->nb[1] % 16 == 0 &&
++        ggml_metal_get_buffer_id(gate).offs % 16 == 0 && ggml_metal_get_buffer_id(up).offs % 16 == 0;
++
++    auto pipeline = ggml_metal_library_get_pipeline_situ(lib, vec4);
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+@@ -6138,7 +6144,7 @@ int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(up),   2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(n8),    3);
+ 
+-    const int total = (int) ggml_nelements(n8);
++    const int total = (int) ggml_nelements(n8) / (vec4 ? 4 : 1);
+     const int nth = 256;
+     const int ntg = (total + nth - 1) / nth;
+     ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nth, 1, 1);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 68b7b155c..798178a24 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -803,6 +803,45 @@ kernel void kernel_situ_f32(
+     d[i0] = m * v;
+ }
+ 
++// the same activation over float4 lanes, for batches (ne2 > 1): the unfused chain runs the
++// float4 unary/scale kernels there, and vector exp/tanh may round differently from scalar,
++// so this mirrors them lane for lane (scale as s*x + 0, like kernel_unary SCALE)
++kernel void kernel_situ_f32_4(
++        constant ggml_metal_kargs_situ & args,
++        device const char * src_gate,
++        device const char * src_up,
++        device       char * dst,
++        uint tgpig [[threadgroup_position_in_grid]],
++        uint tpitg [[thread_position_in_threadgroup]],
++        uint ntg   [[threads_per_threadgroup]]) {
++
++    const int ne00_4 = args.ne00/4;
++
++    const int idx = tgpig * ntg + tpitg;
++    if (idx >= ne00_4 * args.ne01) {
++        return;
++    }
++
++    const int i0 = idx % ne00_4;
++    const int i1 = idx / ne00_4;
++
++    device const float4 * g = (device const float4 *) (src_gate + i1*args.nb01g);
++    device const float4 * u = (device const float4 *) (src_up   + i1*args.nb01u);
++    device       float4 * d = (device       float4 *) (dst      + i1*args.dst01);
++
++    const float4 gv = g[i0];
++    const float4 uv = u[i0];
++
++    const float4 t = args.s0 * gv + 0.0f;
++    const float4 a = args.b0 * precise::tanh(t) + 0.0f;
++    const float4 s = 1 / (1 + exp(-gv));
++    const float4 m = a * s;
++    const float4 w = args.s1 * uv + 0.0f;
++    const float4 v = args.b1 * precise::tanh(w) + 0.0f;
++
++    d[i0] = m * v;
++}
++
+ // SiTU epilogue (inkling2): out = (act*sig) * (lb*tanh_up), the exact MUL + SCALE + MUL
+ // chain in one pass; all muls, no transcendental, so the op order matches the unfused
+ // chain bit-identically
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index af8553800..637e05754 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12806,7 +12806,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // full SiTU MoE activation: 48 per token
+     test_cases.emplace_back(new test_situ_fuse({1152, 8, 1}));
+     test_cases.emplace_back(new test_situ_fuse({1152, 24, 1}));
+-    test_cases.emplace_back(new test_situ_fuse({1152, 1, 2}));   // ne[2] > 1: must not fuse
++    test_cases.emplace_back(new test_situ_fuse({1152, 1, 2}));
++    test_cases.emplace_back(new test_situ_fuse({1152, 8, 4}));   // a prefill MoE activation: [n_ff, n_used, n_tokens]
++    test_cases.emplace_back(new test_situ_fuse({1152, 8, 512}));
+     // attention output gate (inkling2): one per layer visit
+     test_cases.emplace_back(new test_gate_mul_fuse({2304, 1, 1}));   // c1 gate
+     test_cases.emplace_back(new test_gate_mul_fuse({2304, 7, 1}));   // multi-row
+-- 
+2.54.0 (Apple Git-157)
+
