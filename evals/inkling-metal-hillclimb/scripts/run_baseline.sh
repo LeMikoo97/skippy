@@ -30,9 +30,13 @@ for d in 0 4096 16384; do
 done
 # Raw prefill: one uncached prompt of N tokens at llama-bench's default batch 2048 / ubatch 512
 # (INKLING_UBATCH overrides the ubatch).
+# (INKLING_UBATCHES overrides the ubatches; batch is 2048, so a 2048 ubatch is one pass per 2048).
 UB="${INKLING_UBATCH:-512}"
-for p in 512 2048 8192; do
-  "$LB" -m "$M" -ngl 999 -fa 1 -p "$p" -n 0 -ub "$UB" -r 3 -o csv 2>>"$OUT/llama-bench-pp.err" | tail -n 1 | awk -F, -v p="$p" -v ub="$UB" '{gsub(/"/,""); print "INKLING_PP n=" p " ubatch=" ub " tok_s=" $(NF-1) " sd=" $NF}'
+for ub in ${INKLING_UBATCHES:-512 2048}; do
+  for p in 512 2048 8192; do
+    [[ $p -lt $ub ]] && continue
+    "$LB" -m "$M" -ngl 999 -fa 1 -p "$p" -n 0 -b 2048 -ub "$ub" -r 3 -o csv 2>>"$OUT/llama-bench-pp.err" | tail -n 1 | awk -F, -v p="$p" -v ub="$ub" '{gsub(/"/,""); print "INKLING_PP n=" p " ubatch=" ub " tok_s=" $(NF-1) " sd=" $NF}'
+  done
 done
 # Same-binary A/B: INKLING_AB_ENV="NAME=value ...;NAME=value ..." reruns tg128, a 2-row verify and pp2048
 # once per ';'-separated arm with those variables set, alternating with the default build twice.
@@ -44,7 +48,8 @@ if [[ -n "${INKLING_AB_ENV:-}" ]]; then
       tg=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
       v2=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 2 -n 0 -d 1024 -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
       pp=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 2048 -n 0 -ub "$UB" -r 3 -o csv 2>>"$OUT/llama-bench-pp.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
-      echo "INKLING_TG_AB round=$r env=[$arm] tg128_tok_s=$tg verify2_tok_s=$v2 pp2048_tok_s=$pp"
+      pq=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 2048 -n 0 -ub 2048 -r 3 -o csv 2>>"$OUT/llama-bench-pp.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
+      echo "INKLING_TG_AB round=$r env=[$arm] tg128_tok_s=$tg verify2_tok_s=$v2 pp2048_tok_s=$pp pp2048_ub2048_tok_s=$pq"
     done
   done
 fi
