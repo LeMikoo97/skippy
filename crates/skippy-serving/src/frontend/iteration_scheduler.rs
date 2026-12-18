@@ -2185,6 +2185,9 @@ fn stage_recurrent_bytes_per_native_sequence(config: &StageConfig) -> u64 {
     };
     let start = usize::try_from(config.layer_start).unwrap_or(usize::MAX);
     let end = usize::try_from(config.layer_end).unwrap_or(usize::MAX);
+    // Indexed by stored layer, each entry counting every execution of that
+    // layer, so this range is the stage's whole recurrent state: a looped
+    // model's core blocks keep state at each of their passes.
     meta.recurrent_bytes_per_native_sequence_by_layer()
         .get(start..end)
         .unwrap_or_default()
