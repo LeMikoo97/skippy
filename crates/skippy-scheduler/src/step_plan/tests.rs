@@ -1327,6 +1327,125 @@ fn verify_window_scales_auto_stall_cap_and_reserves_step_tokens() {
 }
 
 #[test]
+fn group_forecast_drops_departing_verify_window_and_prices_promoted_serial_lane() {
+    struct RecordingStepCost {
+        inner: FixedStepCost,
+        shapes: std::cell::RefCell<Vec<StepShape>>,
+    }
+
+    impl StepCostModel for RecordingStepCost {
+        fn predict(&self, shape: &StepShape) -> Duration {
+            self.shapes.borrow_mut().push(*shape);
+            self.inner.predict(shape)
+        }
+
+        fn observe(&mut self, _shape: &StepShape, _actual: Duration) {}
+
+        fn terms(&self) -> Option<StepCostTerms> {
+            self.inner.terms()
+        }
+
+        fn set_terms(&mut self, _terms: StepCostTerms) {}
+
+        fn note_host(&mut self, _host: &HostSample) {}
+
+        fn ubatch(&self) -> Option<Ubatch> {
+            self.inner.ubatch()
+        }
+    }
+
+    let base_cost = FixedStepCost::linear(
+        StepCostTerms {
+            fixed: 10.0,
+            per_decode_row: 1.0,
+            per_prompt_token: 2.0,
+            per_prompt: 0.0,
+            mixed: -11.0,
+            mixed_per_decode_row: 4.0,
+            mixed_per_prompt_token: 0.0,
+            depth_per_decode_row: 0.0,
+            depth_per_prompt_token: 0.0,
+            per_ubatch: 0.0,
+            per_verify_row: 20.0,
+        },
+        Ubatch::DEFAULT,
+    );
+    let departing_verify = [GeneratingRequest {
+        produced: 10,
+        since_last_token: Duration::from_millis(1),
+        output_bound: NonZeroU32::new(11),
+        context_tokens: 100,
+        mode: GenerationMode::VerifyWindow(VerifyWindow {
+            window_tokens: n(5),
+            align_group: 1,
+        }),
+    }];
+    let budget_limits = StepLimits {
+        lanes: n(16),
+        step_tokens: StepTokens::new(n(10)),
+        grid: ChunkGrid::new(n(1)),
+        min_chunk: MinChunk::new(n(1)),
+        pool_room_tokens: None,
+        max_prompts: None,
+        verify_batch: Some(VerifyBatchCapability {
+            max_lanes: n(4),
+            max_tokens: n(16),
+        }),
+    };
+    let params = PartitionParams {
+        output_bound: OutputBoundHint::MaxTokens,
+        stall_cap: StallCap::from_millis(NonZeroU32::new(11).unwrap()),
+        ..PartitionParams::shortest_first()
+    };
+
+    for second_prompt_len in [8usize, 9] {
+        let waiting = [
+            prompt(0, 1, 1),
+            prompt(1, second_prompt_len, second_prompt_len),
+        ];
+        let view = StepView::new(&departing_verify, &waiting, budget_limits).unwrap();
+        let recorder = RecordingStepCost {
+            inner: base_cost,
+            shapes: std::cell::RefCell::new(Vec::new()),
+        };
+        let decision = SetupAwarePartition::new(params)
+            .plan(&view, &recorder)
+            .unwrap();
+
+        assert_eq!(decision.class, StepClass::Mixed);
+        assert_eq!(
+            decision.plan.chunks(),
+            &[PlannedChunk {
+                prompt: 0,
+                tokens: n(1),
+            }]
+        );
+        assert_eq!(
+            decision.plan.held(),
+            &[Held {
+                prompt: 1,
+                reason: HoldReason::StallCap,
+            }]
+        );
+
+        let shapes = recorder.shapes.borrow();
+        assert!(shapes.contains(&StepShape {
+            decode_rows: 1,
+            verify_requests: 0,
+            verify_rows: 0,
+            prompt_tokens: second_prompt_len,
+            prompts: 1,
+            deepest_context: 100,
+        }));
+        assert!(
+            shapes
+                .iter()
+                .all(|shape| shape.verify_requests != 0 || shape.verify_rows == 0)
+        );
+    }
+}
+
+#[test]
 fn only_serial_steps_warm_the_stall_cap() {
     let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
     let verify = StepShape::decode_only(0, 2048).with_verify(2, 16);
