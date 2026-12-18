@@ -191,7 +191,7 @@ jobs:
       # same-repository PR that changes native paths, and for an approved fork
       # PR that changes code: fork routes carry no native decision. The full
       # native contract job stays on main and full profiles.
-      native_tests: ${{ steps.release.outputs.verified != 'true' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && steps.paths.outputs.native == 'true') || (github.event_name == 'workflow_run' && steps.fork.outputs.code == 'true')) }}
+      native_tests: ${{ steps.release.outputs.verified != 'true' && ((github.event_name == 'pull_request_target' && steps.paths.outputs.native == 'true') || (github.event_name == 'workflow_run' && steps.fork.outputs.code == 'true')) }}
       native: ${{ steps.release.outputs.verified != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.main_base.outputs.force == 'true' || steps.paths.outputs.native == 'true') }}
     steps:
       - name: Verify the approved-fork caller and current source
