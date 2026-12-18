@@ -513,7 +513,8 @@ impl CoreMlModels {
     pub(super) fn new_lane_state(&self) -> CoreMlLaneState {
         match self {
             Self::Live(live) => {
-                let state = unsafe { live.buckets[0].model.newState() };
+                let state =
+                    objc2::rc::autoreleasepool(|_| unsafe { live.buckets[0].model.newState() });
                 CoreMlLaneState {
                     #[cfg(not(any(test, feature = "test-support")))]
                     state,

@@ -293,30 +293,35 @@ impl ReusableArray {
         }
         let expected = self.count;
         let shape = &self.shape;
-        let strides = &self.strides;
-        let contiguous = self.contiguous;
         let ok = RefCell::new(false);
         {
             let ok_ref = &ok;
             let copy = StackBlock::new(
-                move |destination: std::ptr::NonNull<std::ffi::c_void>, size: isize, _| {
+                move |destination: std::ptr::NonNull<std::ffi::c_void>,
+                      size: isize,
+                      strides_arr: std::ptr::NonNull<NSArray<NSNumber>>| {
                     let Ok(size) = usize::try_from(size) else {
                         return;
                     };
                     if !destination.as_ptr().cast::<u16>().is_aligned() {
                         return;
                     }
+                    let Some(strides) =
+                        read_strides_from_nsarray(unsafe { strides_arr.as_ref() }, shape.len())
+                    else {
+                        return;
+                    };
                     let elem_cap = size / std::mem::size_of::<u16>();
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(destination.as_ptr().cast::<u16>(), elem_cap)
                     };
-                    if contiguous && elem_cap >= expected {
+                    if is_row_major_contiguous(shape, &strides) && elem_cap >= expected {
                         for (slot, &val) in dst[..expected].iter_mut().zip(src.iter()) {
                             *slot = f16::from_f32(val).to_bits();
                         }
                         ok_ref.replace(true);
                     } else {
-                        *ok_ref.borrow_mut() = write_strided_f32_as_fp16(dst, src, shape, strides);
+                        *ok_ref.borrow_mut() = write_strided_f32_as_fp16(dst, src, shape, &strides);
                     }
                 },
             );
@@ -341,28 +346,33 @@ impl ReusableArray {
         }
         let expected = self.count;
         let shape = &self.shape;
-        let strides = &self.strides;
-        let contiguous = self.contiguous;
         let ok = RefCell::new(false);
         {
             let ok_ref = &ok;
             let copy = StackBlock::new(
-                move |destination: std::ptr::NonNull<std::ffi::c_void>, size: isize, _| {
+                move |destination: std::ptr::NonNull<std::ffi::c_void>,
+                      size: isize,
+                      strides_arr: std::ptr::NonNull<NSArray<NSNumber>>| {
                     let Ok(size) = usize::try_from(size) else {
                         return;
                     };
                     if !destination.as_ptr().cast::<u16>().is_aligned() {
                         return;
                     }
+                    let Some(strides) =
+                        read_strides_from_nsarray(unsafe { strides_arr.as_ref() }, shape.len())
+                    else {
+                        return;
+                    };
                     let elem_cap = size / std::mem::size_of::<u16>();
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(destination.as_ptr().cast::<u16>(), elem_cap)
                     };
-                    if contiguous && elem_cap >= expected {
+                    if is_row_major_contiguous(shape, &strides) && elem_cap >= expected {
                         dst[..expected].copy_from_slice(src);
                         ok_ref.replace(true);
                     } else {
-                        *ok_ref.borrow_mut() = write_strided_u16(dst, src, shape, strides);
+                        *ok_ref.borrow_mut() = write_strided_u16(dst, src, shape, &strides);
                     }
                 },
             );
@@ -384,10 +394,9 @@ impl ReusableArray {
             .with_context(|| format!("{label} omitted {name} output"))?;
         let array = unsafe { value.multiArrayValue() }
             .with_context(|| format!("{label} {name} output is not an array"))?;
-        if std::ptr::eq::<MLMultiArray>(&*array, &*self.array) {
-            return Ok((array, Cow::Borrowed(&self.strides)));
+        if !std::ptr::eq::<MLMultiArray>(&*array, &*self.array) {
+            validate_output_array(&array, &self.shape, self.count, self.dtype, name, label)?;
         }
-        validate_output_array(&array, &self.shape, self.count, self.dtype, name, label)?;
         let strides = read_strides(&array, self.shape.len())?;
         Ok((array, Cow::Owned(strides)))
     }
@@ -745,14 +754,19 @@ fn extract_output_array(
     Ok(array)
 }
 
-fn read_strides(array: &MLMultiArray, rank: usize) -> Result<Vec<usize>> {
-    let strides = unsafe { array.strides() };
+fn read_strides_from_nsarray(strides: &NSArray<NSNumber>, rank: usize) -> Option<Vec<usize>> {
     if strides.len() != rank {
-        bail!("Core ML array stride rank mismatch");
+        return None;
     }
     (0..rank)
-        .map(|i| usize::try_from(strides.objectAtIndex(i).integerValue()).map_err(Into::into))
+        .map(|i| usize::try_from(strides.objectAtIndex(i).integerValue()).ok())
         .collect()
+}
+
+fn read_strides(array: &MLMultiArray, rank: usize) -> Result<Vec<usize>> {
+    let strides = unsafe { array.strides() };
+    read_strides_from_nsarray(&strides, rank)
+        .ok_or_else(|| anyhow!("Core ML array stride rank mismatch"))
 }
 
 fn is_tail_only_strided(shape: &[usize]) -> bool {

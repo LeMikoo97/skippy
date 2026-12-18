@@ -356,17 +356,26 @@ pub(crate) fn rms_norm(
 ) -> String {
     let mut reduced = shape.to_vec();
     reduced[axis as usize] = 1;
-    let square = b.square(x, shape, &format!("{name}_square"));
+    // Prescale by an exact power-of-two (`2^-5 = 1/32`) in FP16 before squaring:
+    // keeps `rms_norm` single-pass and 100% native FP16 on ANE (Core ML falls back
+    // to CPU on FP32 casts) while raising the `x^2` overflow ceiling from 256 to 8190.
+    const PRESCALE: f32 = 1.0 / 32.0;
+    let prescale = b.konst_f16(&format!("{name}_prescale"), PRESCALE);
+    let x_scaled = b.mul(x, &prescale, shape, &format!("{name}_x_scaled"));
+    let square = b.square(&x_scaled, shape, &format!("{name}_square"));
     let mean = b.reduce_mean(&square, &[axis], true, &reduced, &format!("{name}_mean"));
-    let epsilon = b.konst_f16(&format!("{name}_epsilon"), epsilon_value);
+    let epsilon = b.konst_f16(
+        &format!("{name}_epsilon"),
+        epsilon_value * PRESCALE * PRESCALE,
+    );
     let denominator = b.add(&mean, &epsilon, &reduced, &format!("{name}_denominator"));
     let reciprocal = b.rsqrt(&denominator, 1e-7, &reduced, &format!("{name}_reciprocal"));
     match weight {
         Some(w) => {
-            let normalized = b.mul(x, &reciprocal, shape, &format!("{name}_normalized"));
+            let normalized = b.mul(&x_scaled, &reciprocal, shape, &format!("{name}_normalized"));
             b.mul(&normalized, w, shape, name)
         }
-        None => b.mul(x, &reciprocal, shape, name),
+        None => b.mul(&x_scaled, &reciprocal, shape, name),
     }
 }
 
@@ -969,7 +978,7 @@ fn fit_global_q4_lut(values: &[f32]) -> [f16; 16] {
     let mut sample: Vec<f32> = if values.len() <= MAX_SAMPLE {
         values.to_vec()
     } else {
-        let stride = values.len() / MAX_SAMPLE;
+        let stride = (values.len() / MAX_SAMPLE) | 1;
         values
             .iter()
             .step_by(stride)
@@ -1024,8 +1033,9 @@ fn encode_q4_lut_tensor(
     input: usize,
     values: &[f32],
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let mut scale_bytes = Vec::with_capacity(output * 2);
+    let mut row_scales = Vec::with_capacity(output);
     let mut normalized = Vec::with_capacity(values.len());
+    let mut s_max = 0.0f32;
     for row in values.chunks_exact(input) {
         let mut maximum = 0.0f32;
         for &value in row {
@@ -1034,18 +1044,38 @@ fn encode_q4_lut_tensor(
             }
             maximum = maximum.max(value.abs());
         }
-        let scale_f16 = f16::from_f32(if maximum == 0.0 { 1.0 } else { maximum });
-        let scale = scale_f16.to_f32();
-        scale_bytes.extend_from_slice(&scale_f16.to_bits().to_le_bytes());
-        let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+        let scale = if maximum == 0.0 { 1.0 } else { maximum };
+        s_max = s_max.max(scale);
+        row_scales.push(scale);
+        let inv = 1.0 / scale;
         normalized.extend(row.iter().map(|&value| (value * inv).clamp(-1.0, 1.0)));
+    }
+
+    // Scale the 16 global LUT entries by the matrix's typical row scale so
+    // `conv1x1` runs near true weight magnitude instead of inflating sums by
+    // `1 / row_scale` (10-50x) into FP16 overflow before `output_scale`.
+    let lut_scale = if row_scales.is_empty() || s_max == 0.0 {
+        1.0f32
+    } else {
+        let mut sorted = row_scales.clone();
+        sorted.sort_unstable_by(f32::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        let floor_for_fp16_output_scale = s_max / 16_384.0;
+        f16::from_f32(median.max(floor_for_fp16_output_scale).clamp(1e-3, 1.0)).to_f32()
+    };
+
+    let mut scale_bytes = Vec::with_capacity(output * 2);
+    for &row_scale in &row_scales {
+        let out_scale = f16::from_f32(row_scale / lut_scale);
+        scale_bytes.extend_from_slice(&out_scale.to_bits().to_le_bytes());
     }
 
     let lut = fit_global_q4_lut(&normalized);
     let lut_f32: [f32; 16] = std::array::from_fn(|i| lut[i].to_f32());
     let mut lut_bytes = Vec::with_capacity(16 * 2);
-    for entry in lut {
-        lut_bytes.extend_from_slice(&entry.to_bits().to_le_bytes());
+    for &entry in &lut_f32 {
+        let scaled = f16::from_f32(entry * lut_scale);
+        lut_bytes.extend_from_slice(&scaled.to_bits().to_le_bytes());
     }
 
     let workers = if normalized.len() >= 16_384 {
@@ -1425,6 +1455,161 @@ mod tests {
                 max_quant_err < 0.15,
                 "konst_q4 quantisation error too large: {max_quant_err}"
             );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rms_norm_handles_large_activations_on_ane() {
+        use objc2::rc::autoreleasepool;
+
+        use crate::coreml_common::{
+            ReusableArray, build_input_provider, build_output_options, load_ane_model,
+            provider_ref, read_fp16_output_as_f32,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("rms_norm_large.mlpackage");
+        let channels = 64usize;
+        let rows = 2usize;
+
+        let mut b = Block::new();
+        let y = super::rms_norm(
+            &mut b,
+            "x",
+            None,
+            &[1, channels as i64, 1, rows as i64],
+            1,
+            "normed",
+            1e-6,
+        );
+        b.outputs = vec![y];
+
+        let shape = [1, channels as i64, 1, rows as i64];
+        let inputs = [feature("x", &shape, DType::Fp16, false)];
+        let outputs = [feature("normed", &shape, DType::Fp16, false)];
+        let fn_inputs = [NVT {
+            name: "x".into(),
+            ty: ValueType::Tensor(TensorType::f16(&shape)),
+        }];
+        let meta = ModelMeta::new(9, "CoreML8");
+        let spec = encode_model(&inputs, &outputs, &[], &b, &fn_inputs, &meta);
+        mil_spec::write_mlpackage_stream(&pkg, &spec, None).unwrap();
+        let compiled = super::compile_package(&pkg).unwrap();
+
+        let mut x_arr = vec![0.0f32; channels * rows];
+        for c in 0..channels {
+            let sign = if c.is_multiple_of(2) { 1.0 } else { -1.0 };
+            x_arr[c * rows] = sign * 1000.0;
+            x_arr[c * rows + 1] = sign * 4096.0;
+        }
+        autoreleasepool(|_| {
+            let model = load_ane_model(&compiled, "rms-norm-large").unwrap();
+            let in_x = ReusableArray::new_fp16(&[1, channels, 1, rows], "x").unwrap();
+            in_x.write_f32_as_fp16(&x_arr).unwrap();
+            let out_y = ReusableArray::new_fp16(&[1, channels, 1, rows], "normed").unwrap();
+            let provider =
+                build_input_provider(&[("x", in_x.feature_value())], "rms-norm-large").unwrap();
+            let options = build_output_options(&[("normed", out_y.array())]);
+            let output = unsafe {
+                model.predictionFromFeatures_options_error(provider_ref(&provider), &options)
+            }
+            .unwrap();
+            let mut got = vec![0.0f32; channels * rows];
+            read_fp16_output_as_f32(
+                output.as_ref(),
+                "normed",
+                &[1, channels, 1, rows],
+                &mut got,
+                "rms-norm-large",
+            )
+            .unwrap();
+            for (idx, &val) in got.iter().enumerate() {
+                assert!(
+                    val.is_finite(),
+                    "non-finite rms_norm output at {idx}: {val}"
+                );
+                let expected = if (idx / rows).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                assert!(
+                    (val - expected).abs() < 0.02,
+                    "rms_norm mismatch at {idx}: got {val}, expected {expected}"
+                );
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lut4_scaled_avoids_conv1x1_overflow_with_small_row_scales() {
+        use objc2::rc::autoreleasepool;
+
+        use crate::coreml_common::{
+            ReusableArray, build_input_provider, build_output_options, load_ane_model,
+            provider_ref, read_fp16_output_as_f32,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("q4_small_scale.mlpackage");
+        let weight_path = pkg.join("Data/com.apple.CoreML/weights/weight.bin");
+        std::fs::create_dir_all(weight_path.parent().unwrap()).unwrap();
+
+        let cout = 16usize;
+        let cin = 512usize;
+        let weights: Vec<f32> = vec![0.02; cout * cin];
+        let mut blob = super::BlobWeights::create(&weight_path).unwrap();
+        let w_ref = blob.write_q4_lut_matrix("w", cout, cin, &weights).unwrap();
+        blob.finish().unwrap();
+
+        let mut b = Block::new();
+        let bound = w_ref.bind(&mut b, "w");
+        let y = super::conv1x1_weighted(&mut b, "x", &bound, cout as i64, 1, "proj");
+        b.outputs = vec![y];
+
+        let inputs = [feature("x", &[1, cin as i64, 1, 1], DType::Fp16, false)];
+        let outputs = [feature("proj", &[1, cout as i64, 1, 1], DType::Fp16, false)];
+        let fn_inputs = [NVT {
+            name: "x".into(),
+            ty: ValueType::Tensor(TensorType::f16(&[1, cin as i64, 1, 1])),
+        }];
+        let meta = ModelMeta::new(9, "CoreML8");
+        let spec = encode_model(&inputs, &outputs, &[], &b, &fn_inputs, &meta);
+        mil_spec::write_mlpackage_stream(&pkg, &spec, Some(&weight_path)).unwrap();
+        let compiled = super::compile_package(&pkg).unwrap();
+
+        // sum(x * 0.02) = 512 * 200 * 0.02 = 2048 (fits easily in FP16), whereas
+        // an unscaled [-1, 1] LUT would produce 512 * 200 * 1.0 = 102,400 -> +Inf!
+        let x_arr = vec![200.0f32; cin];
+        autoreleasepool(|_| {
+            let model = load_ane_model(&compiled, "q4-small-scale").unwrap();
+            let in_x = ReusableArray::new_fp16(&[1, cin, 1, 1], "x").unwrap();
+            in_x.write_f32_as_fp16(&x_arr).unwrap();
+            let out_proj = ReusableArray::new_fp16(&[1, cout, 1, 1], "proj").unwrap();
+            let provider =
+                build_input_provider(&[("x", in_x.feature_value())], "q4-small-scale").unwrap();
+            let options = build_output_options(&[("proj", out_proj.array())]);
+            let output = unsafe {
+                model.predictionFromFeatures_options_error(provider_ref(&provider), &options)
+            }
+            .unwrap();
+            let mut got = vec![0.0f32; cout];
+            read_fp16_output_as_f32(
+                output.as_ref(),
+                "proj",
+                &[1, cout, 1, 1],
+                &mut got,
+                "q4-small-scale",
+            )
+            .unwrap();
+            for (c, &val) in got.iter().enumerate() {
+                assert!(
+                    val.is_finite() && (val - 2048.0).abs() < 32.0,
+                    "row {c} expected ~2048.0 without FP16 overflow, got {val}"
+                );
+            }
         });
     }
 
