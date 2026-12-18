@@ -10,7 +10,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
 OUT="${JIANYANG_ARTIFACT_DIR:-$REPO/target/inkling-hillclimb}"; mkdir -p "$OUT"
 MODELS="${INKLING_MODEL_DIR:-/Users/Shared/inkling-hillclimb/models}"
-M="$MODELS/Inkling-2-Mini-IQ4_NL.gguf"; D="$MODELS/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf"
+M="$MODELS/Inkling-2-Mini-${INKLING_QUANT:-UD-Q4_K_M}.gguf"; D="$MODELS/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf"
 SKIPPY="$REPO/target/debug/skippy"; BUNDLE="$REPO/target/debug/native-runtimes"
 PORT=19417; BASE="http://127.0.0.1:$PORT"; MODEL_ID=inkling-2-mini
 EXTRA='{"chat_template_kwargs":{"reasoning_effort":"low"}}'
@@ -28,7 +28,13 @@ LB="$W/build/bin/llama-bench"
 for d in 0 4096 16384; do
   "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -d "$d" -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, -v d="$d" '{gsub(/"/,""); print "INKLING_TG depth=" d " tok_s=" $(NF-1)}'
 done
-# Same-binary A/B: INKLING_AB_ENV="NAME=value ...;NAME=value ..." reruns tg128 and a 2-row verify
+# Raw prefill: one uncached prompt of N tokens at llama-bench's default batch 2048 / ubatch 512
+# (INKLING_UBATCH overrides the ubatch).
+UB="${INKLING_UBATCH:-512}"
+for p in 512 2048 8192; do
+  "$LB" -m "$M" -ngl 999 -fa 1 -p "$p" -n 0 -ub "$UB" -r 3 -o csv 2>>"$OUT/llama-bench-pp.err" | tail -n 1 | awk -F, -v p="$p" -v ub="$UB" '{gsub(/"/,""); print "INKLING_PP n=" p " ubatch=" ub " tok_s=" $(NF-1) " sd=" $NF}'
+done
+# Same-binary A/B: INKLING_AB_ENV="NAME=value ...;NAME=value ..." reruns tg128, a 2-row verify and pp2048
 # once per ';'-separated arm with those variables set, alternating with the default build twice.
 if [[ -n "${INKLING_AB_ENV:-}" ]]; then
   ab_arms=()
@@ -37,7 +43,8 @@ if [[ -n "${INKLING_AB_ENV:-}" ]]; then
     for arm in "DEFAULT=1" "${ab_arms[@]}"; do
       tg=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
       v2=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 2 -n 0 -d 1024 -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
-      echo "INKLING_TG_AB round=$r env=[$arm] tg128_tok_s=$tg verify2_tok_s=$v2"
+      pp=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 2048 -n 0 -ub "$UB" -r 3 -o csv 2>>"$OUT/llama-bench-pp.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
+      echo "INKLING_TG_AB round=$r env=[$arm] tg128_tok_s=$tg verify2_tok_s=$v2 pp2048_tok_s=$pp"
     done
   done
 fi

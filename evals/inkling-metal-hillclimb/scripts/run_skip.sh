@@ -11,7 +11,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
 OUT="${JIANYANG_ARTIFACT_DIR:-$REPO/target/inkling-hillclimb}"; mkdir -p "$OUT"
 MODELS="${INKLING_MODEL_DIR:-/Users/Shared/inkling-hillclimb/models}"
-M="$MODELS/Inkling-2-Mini-IQ4_NL.gguf"
+M="$MODELS/Inkling-2-Mini-${INKLING_QUANT:-UD-Q4_K_M}.gguf"
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 INKLING_MODEL_DIR="$MODELS" bash "$HERE/stage_model.sh" || exit 1
 L="$REPO/.deps/llama.cpp"; W="$REPO/target/inkling-skip"; mkdir -p "$REPO/target"; rm -rf "$W"; cp -R "$L" "$W"; rm -rf "$W"/build*
