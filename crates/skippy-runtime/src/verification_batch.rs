@@ -9,7 +9,20 @@ use skippy_ffi::bindings::skippy::skippy_verify_request;
 
 use crate::dflash::VerifyIngestEntry;
 use crate::native_timing::native_call;
-use crate::{SamplingConfig, StageSession, error::ensure_ok};
+use crate::{
+    SamplingConfig, StageSession, Status,
+    error::{ensure_ok, free_error},
+};
+
+struct LaneErrors(Vec<*mut skippy_ffi::Error>);
+
+impl Drop for LaneErrors {
+    fn drop(&mut self) {
+        for error in self.0.drain(..) {
+            free_error(error);
+        }
+    }
+}
 
 /// Non-zero verification window width shared by every lane in a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,9 +116,11 @@ impl StageSession {
     /// Shares one target forward across compatible speculative windows.
     /// Each result stops at that lane's first rejection. The caller must trim
     /// or retire each window, as with single-session sampled verification.
-    /// Only accepted rows (`counts[i]`) are ingested into DFlash in a single
-    /// batched draft forward.
-    pub fn verify_batch_sampled(requests: &mut [VerifyBatchRequest<'_>]) -> Result<Vec<Vec<i32>>> {
+    /// Post-decode sampling failures are isolated per lane so healthy lanes
+    /// retain their outputs and DFlash ingestion (`first_row: index * width`).
+    pub fn verify_batch_sampled(
+        requests: &mut [VerifyBatchRequest<'_>],
+    ) -> Result<Vec<Result<Vec<i32>>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -133,19 +148,26 @@ impl StageSession {
             .collect::<Result<Vec<_>>>()?;
         let mut outputs = vec![vec![0; width]; requests.len()];
         let mut counts = vec![0; requests.len()];
+        let mut statuses = vec![Status::Error; requests.len()];
+        let mut lane_errors = LaneErrors(vec![ptr::null_mut(); requests.len()]);
         let raw: Vec<_> = requests
             .iter()
             .zip(&sampling)
             .zip(outputs.iter_mut().zip(&mut counts))
+            .zip(statuses.iter_mut().zip(lane_errors.0.iter_mut()))
             .map(
-                |((request, sampling), (output, count))| skippy_verify_request {
-                    session: request.session.raw,
-                    token_ids: request.token_ids.as_ptr(),
-                    token_count: width,
-                    sampling: sampling.as_ref().map_or(ptr::null(), ptr::from_ref),
-                    output_tokens: output.as_mut_ptr(),
-                    output_capacity: output.len(),
-                    out_token_count: count,
+                |(((request, sampling), (output, count)), (lane_status, lane_error))| {
+                    skippy_verify_request {
+                        session: request.session.raw,
+                        token_ids: request.token_ids.as_ptr(),
+                        token_count: width,
+                        sampling: sampling.as_ref().map_or(ptr::null(), ptr::from_ref),
+                        output_tokens: output.as_mut_ptr(),
+                        output_capacity: output.len(),
+                        out_token_count: count,
+                        out_status: lane_status,
+                        out_error: lane_error,
+                    }
                 },
             )
             .collect();
@@ -158,24 +180,33 @@ impl StageSession {
             ))
         };
         ensure_ok(status, error)?;
+        let mut lane_results = Vec::with_capacity(requests.len());
         let mut ingest_entries = Vec::with_capacity(requests.len());
         for (index, request) in requests.iter_mut().enumerate() {
-            let accepted = counts[index];
-            ensure!(
-                accepted > 0 && accepted <= width,
-                "invalid native verification output count"
-            );
-            request.session.token_count = bases[index] + width as u64;
-            outputs[index].truncate(accepted);
-            ingest_entries.push(VerifyIngestEntry {
-                session: &mut *request.session,
-                base: bases[index],
-                first_row: index * width,
-                accepted_rows: accepted,
+            let lane_error = std::mem::replace(&mut lane_errors.0[index], ptr::null_mut());
+            let lane_result = ensure_ok(statuses[index], lane_error).and_then(|()| {
+                let accepted = counts[index];
+                ensure!(
+                    accepted > 0 && accepted <= width,
+                    "invalid native verification output count"
+                );
+                request.session.token_count = bases[index] + width as u64;
+                let mut predicted = std::mem::take(&mut outputs[index]);
+                predicted.truncate(accepted);
+                ingest_entries.push(VerifyIngestEntry {
+                    session: &mut *request.session,
+                    base: bases[index],
+                    first_row: index * width,
+                    accepted_rows: accepted,
+                });
+                Ok(predicted)
             });
+            lane_results.push(lane_result);
         }
-        StageSession::dflash_after_verify_batch(&mut ingest_entries);
-        Ok(outputs)
+        if !ingest_entries.is_empty() {
+            StageSession::dflash_after_verify_batch(&mut ingest_entries);
+        }
+        Ok(lane_results)
     }
 }
 

@@ -218,7 +218,7 @@ fn verify(
                 .collect();
             let outputs = StageSession::verify_batch_sampled(&mut requests)?;
             for (index, output) in indexes.into_iter().zip(outputs) {
-                predictions[index] = output;
+                predictions[index] = output?;
             }
             shared_forwards += 1;
         } else {

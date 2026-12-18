@@ -1234,9 +1234,11 @@ pub struct skippy_verify_request {
     pub output_tokens: *mut llama_token,
     pub output_capacity: usize,
     pub out_token_count: *mut usize,
+    pub out_status: *mut skippy_status,
+    pub out_error: *mut *mut skippy_error,
 }
 unsafe extern "C" {
-    #[doc = " @brief Verify equal-length windows on independent lanes of one terminal model.\n\n Every window retains its own rollback checkpoint and sampler history. Sampling\n stops at the first rejected proposal in each lane. The caller must trim or\n retire every window before reusing that lane. The combined windows must fit\n one native microbatch. Activation-frontier stages are not supported here."]
+    #[doc = " @brief Verify equal-length windows on independent lanes of one terminal model.\n\n Every window retains its own rollback checkpoint and sampler history. Sampling\n stops at the first rejected proposal in each lane. The caller must trim or\n retire every window before reusing that lane. The combined windows must fit\n one native microbatch. Activation-frontier stages are not supported here.\n\n Post-decode sampling failures are reported per lane via `out_status` and\n `out_error` and mark only the failing lane `reset_required`, while healthy\n lanes retain their sampled tokens and checkpoints and the call returns\n `SKIPPY_STATUS_OK`. Pre-decode and decode failures return a batch error."]
     pub fn skippy_verify_batch_sampled(
         requests: *const skippy_verify_request,
         request_count: usize,

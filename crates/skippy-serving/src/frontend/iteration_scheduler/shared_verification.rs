@@ -291,37 +291,14 @@ impl SchedulerWorker {
                 let result = runtime.verify_batch_sampled(&requests);
                 let verify_share_ms =
                     verify_started.elapsed().as_secs_f64() * 1000.0 / batch_size.max(1) as f64;
-                match result {
-                    Ok(outputs) => {
-                        shared_batch_size = batch_size;
-                        let timing = VerificationTiming {
-                            lock_started,
-                            hold_started,
-                            verify_share_ms,
-                        };
-                        for (operation, output) in valid.into_iter().zip(outputs) {
-                            (operation.complete)(
-                                Some(&mut runtime),
-                                Ok(Some(VerifiedWindow {
-                                    predictions: output,
-                                    batch_size,
-                                })),
-                                timing,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        let error = openai_backend_error(error);
-                        let timing = VerificationTiming {
-                            lock_started,
-                            hold_started,
-                            verify_share_ms: 0.0,
-                        };
-                        for operation in valid {
-                            (operation.complete)(None, Err(error.clone()), timing);
-                        }
-                    }
-                }
+                shared_batch_size = complete_shared_verification_batch(
+                    &mut runtime,
+                    valid,
+                    result,
+                    lock_started,
+                    hold_started,
+                    verify_share_ms,
+                );
             } else {
                 for operation in valid {
                     let request = &operation.request;
@@ -382,6 +359,50 @@ impl SchedulerWorker {
         let now = Instant::now();
         for operation in self.verifications.drain(..) {
             (operation.complete)(None, Err(error.clone()), VerificationTiming::zero(now));
+        }
+    }
+}
+
+fn complete_shared_verification_batch(
+    runtime: &mut RuntimeState,
+    valid: Vec<VerificationOperation>,
+    result: anyhow::Result<Vec<anyhow::Result<Vec<i32>>>>,
+    lock_started: Instant,
+    hold_started: Instant,
+    verify_share_ms: f64,
+) -> usize {
+    let batch_size = valid.len();
+    match result {
+        Ok(outputs) => {
+            let timing = VerificationTiming {
+                lock_started,
+                hold_started,
+                verify_share_ms,
+            };
+            for (operation, output) in valid.into_iter().zip(outputs) {
+                let verified = output
+                    .map(|predictions| {
+                        Some(VerifiedWindow {
+                            predictions,
+                            batch_size,
+                        })
+                    })
+                    .map_err(openai_backend_error);
+                (operation.complete)(Some(runtime), verified, timing);
+            }
+            batch_size
+        }
+        Err(error) => {
+            let error = openai_backend_error(error);
+            let timing = VerificationTiming {
+                lock_started,
+                hold_started,
+                verify_share_ms: 0.0,
+            };
+            for operation in valid {
+                (operation.complete)(None, Err(error.clone()), timing);
+            }
+            0
         }
     }
 }

@@ -310,3 +310,70 @@ fn shared_verification_telemetry_is_not_emitted_when_batch_does_not_succeed() {
         "shared verification telemetry must not be emitted without a successful shared forward"
     );
 }
+
+#[test]
+fn shared_verification_isolates_per_lane_sampling_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for fail_first in [false, true] {
+        let mut runtime = RuntimeState::new_modelless_for_test(4);
+        let healthy_finished = Arc::new(AtomicBool::new(false));
+        let failing_finished = Arc::new(AtomicBool::new(false));
+        let (send_healthy, rx_healthy) = std_mpsc::sync_channel(1);
+        let (send_failing, rx_failing) = std_mpsc::sync_channel(1);
+
+        let mut healthy = operation("healthy", 3);
+        let healthy_flag = Arc::clone(&healthy_finished);
+        healthy.complete = Box::new(move |runtime, verified, _timing| {
+            let outcome = verified.map(|window| {
+                let window = window.expect("healthy lane receives verified window");
+                let _runtime = runtime.expect("healthy lane completion requires runtime");
+                healthy_flag.store(true, Ordering::SeqCst);
+                (window.predictions, window.batch_size)
+            });
+            send_healthy.send(outcome).unwrap();
+        });
+
+        let mut failing = operation("failing", 3);
+        let failing_flag = Arc::clone(&failing_finished);
+        failing.complete = Box::new(move |_runtime, verified, _timing| {
+            let outcome = verified.map(|window| {
+                let window = window.expect("failing lane should not receive a window");
+                failing_flag.store(true, Ordering::SeqCst);
+                (window.predictions, window.batch_size)
+            });
+            send_failing.send(outcome).unwrap();
+        });
+
+        let now = Instant::now();
+        let (ops, outcomes) = if fail_first {
+            (
+                vec![failing, healthy],
+                vec![
+                    Err(anyhow::anyhow!("sampling produced no allowed token")),
+                    Ok(vec![42, 43]),
+                ],
+            )
+        } else {
+            (
+                vec![healthy, failing],
+                vec![
+                    Ok(vec![42, 43]),
+                    Err(anyhow::anyhow!("sampling produced no allowed token")),
+                ],
+            )
+        };
+        let batch_size =
+            complete_shared_verification_batch(&mut runtime, ops, Ok(outcomes), now, now, 1.5);
+        assert_eq!(batch_size, 2);
+        assert!(healthy_finished.load(Ordering::SeqCst));
+        assert!(!failing_finished.load(Ordering::SeqCst));
+        assert_eq!(rx_healthy.recv().unwrap().unwrap(), (vec![42, 43], 2));
+        let err = rx_failing.recv().unwrap().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("sampling produced no allowed token"),
+            "unexpected failing-lane error: {err}"
+        );
+    }
+}

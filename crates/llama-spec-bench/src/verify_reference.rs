@@ -191,7 +191,9 @@ fn trace_shared(
                     sampling: Some(&sampling),
                 })
                 .collect();
-            StageSession::verify_batch_sampled(&mut requests)?;
+            for output in StageSession::verify_batch_sampled(&mut requests)? {
+                output?;
+            }
             forwards += 1;
             for (request, base) in requests.into_iter().zip(bases) {
                 request

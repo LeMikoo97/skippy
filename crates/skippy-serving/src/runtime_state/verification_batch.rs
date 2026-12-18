@@ -37,7 +37,7 @@ impl RuntimeState {
     pub(crate) fn verify_batch_sampled(
         &mut self,
         requests: &[&RuntimeVerificationRequest],
-    ) -> Result<Vec<Vec<i32>>> {
+    ) -> Result<Vec<Result<Vec<i32>>>> {
         self.complete_parked_session_ends();
         anyhow::ensure!(
             self.supports_shared_verification(),
@@ -72,14 +72,21 @@ impl RuntimeState {
             "verification session is not active"
         );
         let outputs = StageSession::verify_batch_sampled(&mut native)?;
-        let mut predictions = vec![Vec::new(); requests.len()];
+        let mut predictions: Vec<Option<Result<Vec<i32>>>> = std::iter::repeat_with(|| None)
+            .take(requests.len())
+            .collect();
         for (index, output) in order.into_iter().zip(outputs) {
-            predictions[index] = output;
-            self.add_session_tokens(
-                &requests[index].session_id,
-                requests[index].token_ids.len() as u64,
-            );
+            if output.is_ok() {
+                self.add_session_tokens(
+                    &requests[index].session_id,
+                    requests[index].token_ids.len() as u64,
+                );
+            }
+            predictions[index] = Some(output);
         }
-        Ok(predictions)
+        Ok(predictions
+            .into_iter()
+            .map(|entry| entry.expect("every verification lane has a result"))
+            .collect())
     }
 }
