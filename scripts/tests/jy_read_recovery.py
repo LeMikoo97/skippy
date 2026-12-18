@@ -175,6 +175,40 @@ class ReadRecoveryTests(unittest.TestCase):
         self.sleep.side_effect = advance
         self.enterContext(patch.object(jy_qualification.time, "monotonic", side_effect=lambda: clock[0]))
         self.enterContext(patch.object(jy_qualification.random, "uniform", return_value=0))
+        return advance
+
+    def test_pollers_honour_retry_after_across_the_inner_burst_boundary(self):
+        scripts = Path(__file__).resolve().parents[1]
+        qualification_wait = run_path(str(scripts / "inference-dispatch.py"))["wait"]
+        performance_wait = run_path(str(scripts / "inference-performance.py"))["wait"]
+        sha = "a" * 40
+        succeeded = {"status": "succeeded", "repo_rev": sha}
+        for kind, wait in (
+            ("qualification", lambda path, deadline: qualification_wait(
+                self.pilot, "job_test", "model-standalone", sha, path, deadline)),
+            ("performance", lambda path, deadline: performance_wait(self.pilot, "job_test", path, deadline)),
+        ):
+            for deadline in (310, 400):
+                with self.subTest(kind=kind, deadline=deadline), TemporaryDirectory() as tmp:
+                    advance = self.use_fake_clock()
+                    requests = []
+
+                    def respond(*args, **kwargs):
+                        requests.append(jy_qualification.time.monotonic())
+                        if len(requests) == 1:
+                            advance(280)
+                            raise PilotHTTPError(self.path, 503, "Overloaded", retry_after=45)
+                        return succeeded
+
+                    with patch.object(self.pilot, "request", side_effect=respond):
+                        if deadline == 310:
+                            with self.assertRaisesRegex(RuntimeError, "deadline|timed out"):
+                                wait(Path(tmp), deadline)
+                            self.assertEqual(requests, [0])
+                            self.assertEqual(jy_qualification.time.monotonic(), deadline)
+                        else:
+                            self.assertEqual(wait(Path(tmp), deadline), succeeded)
+                            self.assertEqual(requests, [0, 325])
 
     def test_polling_tls_eof_does_not_cancel_or_relaunch_native_formation(self):
         sha = "a" * 40

@@ -162,7 +162,8 @@ def wait(pilot, handle, row, sha, output, deadline, execution_seconds=None):
             if not transient(error):
                 raise
             print(f"{row}: JY status unavailable; still waiting: {error}", flush=True)
-            time.sleep(15)
+            delay = max(15, getattr(error, "retry_after", None) or 0)
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
             continue
         status = job["status"]
         members = (formation or {}).get("members", [])

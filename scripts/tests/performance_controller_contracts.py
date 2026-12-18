@@ -410,8 +410,10 @@ class ControllerTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 pilot = Mock()
                 pilot.api.side_effect = [URLError(ssl.SSLEOFError()), terminal]
-                with patch.dict(wait.__globals__, time=Mock(monotonic=Mock(return_value=10))):
+                clock = Mock(monotonic=Mock(return_value=10))
+                with patch.dict(wait.__globals__, time=clock):
                     wait(pilot, identifier, self.root, 100, kind=kind)
+                clock.sleep.assert_called_once_with(30)
                 self.assertEqual(pilot.api.call_count, 2)
                 for request in pilot.api.call_args_list:
                     self.assertEqual(request.args, ("GET", path))

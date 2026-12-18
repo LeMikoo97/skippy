@@ -228,6 +228,7 @@ def cancel(pilot, ledger, observed=None, evidence=None):
 def wait(pilot, identifier, evidence, deadline, *, kind="job"):
     kind = "formation" if kind == "formation" or identifier.startswith("frm_") else "job"
     while time.monotonic() < deadline:
+        delay = 30
         try:
             resource = pilot.api("GET", f"/v1/{kind}s/{identifier}", status_deadline=deadline)
             write_json(evidence / f"{identifier}-{kind}.json", resource)
@@ -240,7 +241,8 @@ def wait(pilot, identifier, evidence, deadline, *, kind="job"):
             if not transient(error):
                 raise
             print(f"{identifier}: JY status unavailable; still waiting: {error}", flush=True)
-        time.sleep(min(30, max(0, deadline - time.monotonic())))
+            delay = max(delay, getattr(error, "retry_after", None) or 0)
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
     raise RuntimeError(f"{identifier} did not finish before the controller deadline")
 
 
