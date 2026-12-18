@@ -126,15 +126,7 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     let bucket_placements: Vec<_> = buckets
         .iter()
-        .map(|bucket| {
-            (
-                bucket,
-                crate::mil_common::PlacementReport {
-                    neural_operations: 0,
-                    neural_operations_on_ane: 0,
-                },
-            )
-        })
+        .map(|bucket| (bucket, crate::mil_common::PlacementReport::default()))
         .collect();
     #[cfg(target_os = "macos")]
     let ingest_placement = ingest_rows
@@ -144,11 +136,8 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
     let ingest_placement: Option<crate::mil_common::PlacementReport> = None;
     let main_placement = bucket_placements
         .first()
-        .map(|(_, report)| *report)
-        .unwrap_or(crate::mil_common::PlacementReport {
-            neural_operations: 0,
-            neural_operations_on_ane: 0,
-        });
+        .map(|(_, report)| report.clone())
+        .unwrap_or_default();
     let bucket_manifest: Vec<_> = bucket_placements
         .iter()
         .map(|(bucket, report)| {

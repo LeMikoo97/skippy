@@ -15,10 +15,21 @@ pub(crate) use crate::sha256_file;
 
 pub(crate) const WEIGHT_BLOB_PATH: &str = "@model_path/weights/weight.bin";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NonAneOperation {
+    pub index: usize,
+    pub operator: String,
+    pub preferred_device: &'static str,
+    pub estimated_cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct PlacementReport {
     pub neural_operations: usize,
     pub neural_operations_on_ane: usize,
+    pub audited_operations: usize,
+    pub audited_operations_on_ane: usize,
+    pub non_ane_operations: Vec<NonAneOperation>,
 }
 
 #[cfg(target_os = "macos")]
@@ -28,6 +39,48 @@ pub(crate) fn inspect_ane_placement(compiled: &Path, label: &str) -> Result<Plac
 
 #[cfg(target_os = "macos")]
 pub(crate) fn inspect_function_ane_placement(
+    compiled: &Path,
+    function_name: Option<&str>,
+    label: &str,
+) -> Result<PlacementReport> {
+    let report = inspect_function_placement_report(compiled, function_name, label)?;
+    validate_placement_report(&report, label)?;
+    Ok(report)
+}
+
+pub(crate) fn validate_placement_report(report: &PlacementReport, label: &str) -> Result<()> {
+    let unexpected: Vec<String> = report
+        .non_ane_operations
+        .iter()
+        .filter(|op| !is_allowed_non_ane(&op.operator))
+        .map(|op| {
+            let cost = op
+                .estimated_cost
+                .map_or_else(|| "n/a".to_owned(), |w| format!("{w:.4}"));
+            format!(
+                "#{} {} ({}, cost={cost})",
+                op.index, op.operator, op.preferred_device
+            )
+        })
+        .collect();
+    if report.neural_operations == 0
+        || report.neural_operations != report.neural_operations_on_ane
+        || !unexpected.is_empty()
+    {
+        bail!(
+            "Core ML placed only {}/{} costly ({}/{} audited) {label} operations on ANE; unexpected non-ANE ops: [{}]",
+            report.neural_operations_on_ane,
+            report.neural_operations,
+            report.audited_operations_on_ane,
+            report.audited_operations,
+            unexpected.join(", "),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_function_placement_report(
     compiled: &Path,
     function_name: Option<&str>,
     label: &str,
@@ -64,16 +117,7 @@ pub(crate) fn inspect_function_ane_placement(
             &callback,
         );
     }
-    let result = rx.recv().context("Core ML compute plan did not return")??;
-    if result.neural_operations == 0 || result.neural_operations != result.neural_operations_on_ane
-    {
-        bail!(
-            "Core ML placed only {}/{} costly {label} operations on ANE",
-            result.neural_operations_on_ane,
-            result.neural_operations
-        );
-    }
-    Ok(result)
+    rx.recv().context("Core ML compute plan did not return")?
 }
 
 #[cfg(target_os = "macos")]
@@ -82,9 +126,7 @@ fn count_placement(
     function_name: &str,
     label: &str,
 ) -> Result<PlacementReport> {
-    use objc2::ClassType;
-    use objc2_core_ml::MLNeuralEngineComputeDevice;
-    use objc2_foundation::{NSObjectProtocol, NSString};
+    use objc2_foundation::NSString;
 
     let structure = unsafe { plan.modelStructure() };
     let program =
@@ -94,26 +136,94 @@ fn count_placement(
         .objectForKey(&NSString::from_str(function_name))
         .with_context(|| format!("{label} ML Program has no {function_name} function"))?;
     let block = unsafe { func.block() };
+    let mut result = PlacementReport::default();
+    let mut next_index = 0usize;
+    collect_block_placement(plan, &block, &mut result, &mut next_index)?;
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+fn collect_block_placement(
+    plan: &objc2_core_ml::MLComputePlan,
+    block: &objc2_core_ml::MLModelStructureProgramBlock,
+    result: &mut PlacementReport,
+    next_index: &mut usize,
+) -> Result<()> {
+    use objc2::ClassType;
+    use objc2_core_ml::{MLCPUComputeDevice, MLGPUComputeDevice, MLNeuralEngineComputeDevice};
+    use objc2_foundation::NSObjectProtocol;
+
     let operations = unsafe { block.operations() };
-    let mut result = PlacementReport {
-        neural_operations: 0,
-        neural_operations_on_ane: 0,
-    };
     for index in 0..operations.len() {
         let operation = operations.objectAtIndex(index);
         let name = unsafe { operation.operatorName() }.to_string();
-        if !requires_neural_engine(&name) {
-            continue;
+        let short = name.rsplit('.').next().unwrap_or(&name);
+        if short != "const" {
+            let op_index = *next_index;
+            *next_index += 1;
+            let costly = requires_neural_engine(&name);
+            if costly {
+                result.neural_operations += 1;
+            }
+            let usage = unsafe { plan.computeDeviceUsageForMLProgramOperation(&operation) };
+            let estimated_cost = unsafe { plan.estimatedCostOfMLProgramOperation(&operation) }
+                .map(|cost| unsafe { cost.weight() });
+            match usage {
+                Some(usage) => {
+                    result.audited_operations += 1;
+                    let preferred = unsafe { usage.preferredComputeDevice() };
+                    let preferred_device =
+                        if preferred.isKindOfClass(MLNeuralEngineComputeDevice::class()) {
+                            if costly {
+                                result.neural_operations_on_ane += 1;
+                            }
+                            result.audited_operations_on_ane += 1;
+                            "ane"
+                        } else if preferred.isKindOfClass(MLGPUComputeDevice::class()) {
+                            "gpu"
+                        } else if preferred.isKindOfClass(MLCPUComputeDevice::class()) {
+                            "cpu"
+                        } else {
+                            "other"
+                        };
+                    if preferred_device != "ane" {
+                        result.non_ane_operations.push(NonAneOperation {
+                            index: op_index,
+                            operator: name,
+                            preferred_device,
+                            estimated_cost,
+                        });
+                    }
+                }
+                None => {
+                    if short.starts_with("constexpr_") {
+                        continue;
+                    }
+                    if costly {
+                        bail!("Core ML omitted {name} placement");
+                    }
+                    result.audited_operations += 1;
+                    result.non_ane_operations.push(NonAneOperation {
+                        index: op_index,
+                        operator: name,
+                        preferred_device: "none",
+                        estimated_cost,
+                    });
+                }
+            }
         }
-        result.neural_operations += 1;
-        let usage = unsafe { plan.computeDeviceUsageForMLProgramOperation(&operation) }
-            .with_context(|| format!("Core ML omitted {name} placement"))?;
-        let preferred = unsafe { usage.preferredComputeDevice() };
-        if preferred.isKindOfClass(MLNeuralEngineComputeDevice::class()) {
-            result.neural_operations_on_ane += 1;
+        let subblocks = unsafe { operation.blocks() };
+        for sub_idx in 0..subblocks.len() {
+            let subblock = subblocks.objectAtIndex(sub_idx);
+            collect_block_placement(plan, &subblock, result, next_index)?;
         }
     }
-    Ok(result)
+    Ok(())
+}
+
+pub(crate) fn is_allowed_non_ane(name: &str) -> bool {
+    let operator = name.rsplit('.').next().unwrap_or(name);
+    matches!(operator, "reduce_argmax" | "argmax")
 }
 
 pub(crate) fn requires_neural_engine(name: &str) -> bool {
@@ -238,7 +348,7 @@ fn remove_installed_output(path: &Path) -> Result<()> {
 pub(crate) fn rms_norm(
     b: &mut Block,
     x: &str,
-    weight: &str,
+    weight: Option<&str>,
     shape: &[i64],
     axis: i32,
     name: &str,
@@ -246,29 +356,18 @@ pub(crate) fn rms_norm(
 ) -> String {
     let mut reduced = shape.to_vec();
     reduced[axis as usize] = 1;
-    let absolute = b.abs(x, shape, &format!("{name}_abs"));
-    let maximum = b.reduce_max(&absolute, &[axis], true, &reduced, &format!("{name}_max"));
-    let inverse = b.inverse(&maximum, 1e-4, &reduced, &format!("{name}_inverse"));
-    let scaled = b.mul(x, &inverse, shape, &format!("{name}_scaled"));
-    let square = b.mul(&scaled, &scaled, shape, &format!("{name}_square"));
+    let square = b.square(x, shape, &format!("{name}_square"));
     let mean = b.reduce_mean(&square, &[axis], true, &reduced, &format!("{name}_mean"));
     let epsilon = b.konst_f16(&format!("{name}_epsilon"), epsilon_value);
-    let scaled_inverse = b.mul(
-        &inverse,
-        &epsilon,
-        &reduced,
-        &format!("{name}_scaled_inverse"),
-    );
-    let epsilon = b.mul(
-        &inverse,
-        &scaled_inverse,
-        &reduced,
-        &format!("{name}_scaled_epsilon"),
-    );
     let denominator = b.add(&mean, &epsilon, &reduced, &format!("{name}_denominator"));
     let reciprocal = b.rsqrt(&denominator, 1e-7, &reduced, &format!("{name}_reciprocal"));
-    let normalized = b.mul(&scaled, &reciprocal, shape, &format!("{name}_normalized"));
-    b.mul(&normalized, weight, shape, name)
+    match weight {
+        Some(w) => {
+            let normalized = b.mul(x, &reciprocal, shape, &format!("{name}_normalized"));
+            b.mul(&normalized, w, shape, name)
+        }
+        None => b.mul(x, &reciprocal, shape, name),
+    }
 }
 
 pub(crate) fn conv1x1(
@@ -291,6 +390,21 @@ pub(crate) fn conv1x1(
         &[1, output, 1, rows],
         name,
     )
+}
+
+pub(crate) fn conv1x1_weighted(
+    b: &mut Block,
+    x: &str,
+    weight: &BoundWeight,
+    output: i64,
+    rows: i64,
+    name: &str,
+) -> String {
+    let Some(scale) = weight.output_scale.as_deref() else {
+        return conv1x1(b, x, &weight.weight, output, rows, name);
+    };
+    let raw = conv1x1(b, x, &weight.weight, output, rows, &format!("{name}_raw"));
+    b.mul(&raw, scale, &[1, output, 1, rows], name)
 }
 
 pub(crate) fn heads(
@@ -406,6 +520,13 @@ pub(crate) fn feature(name: &str, shape: &[i64], dtype: DType, is_state: bool) -
     }
 }
 
+/// Bound MIL weight tensor plus optional per-output-channel post-conv scale (`[1, Cout, 1, 1]`).
+#[derive(Clone, Debug)]
+pub(crate) struct BoundWeight {
+    pub weight: String,
+    pub output_scale: Option<String>,
+}
+
 /// Handle to an INT8 per-channel weight matrix written into `weight.bin`.
 #[derive(Clone, Debug)]
 pub(crate) struct BlobQ8Ref {
@@ -426,46 +547,97 @@ impl BlobQ8Ref {
     }
 }
 
-/// Handle to a 4-bit per-output-channel LUT weight matrix written into `weight.bin`.
+/// Handle to a 4-bit per-tensor LUT weight matrix plus per-output-channel scale written into `weight.bin`.
 #[derive(Clone, Debug)]
 pub(crate) struct BlobQ4LutRef {
     pub data_offset: u64,
     pub lut_offset: u64,
+    pub scale_offset: u64,
     pub shape: [i64; 4],
 }
 
 impl BlobQ4LutRef {
-    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> String {
-        graph.konst_q4(
-            &name.replace('.', "_"),
+    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> BoundWeight {
+        use mil_spec::{TensorType, ValueType, bind};
+
+        let base = name.replace('.', "_");
+        let indices = graph.konst_blob(
+            &format!("{base}_q4"),
             WEIGHT_BLOB_PATH,
             self.data_offset,
-            self.lut_offset,
+            DType::Uint4,
             &self.shape,
-        )
+        );
+        let lut = graph.konst_blob(
+            &format!("{base}_lut"),
+            WEIGHT_BLOB_PATH,
+            self.lut_offset,
+            DType::Fp16,
+            &[1, 1, 1, 1, 16, 1],
+        );
+        let weight_ty = ValueType::Tensor(TensorType::f16(&self.shape));
+        let weight = graph.o1(
+            "constexpr_lut_to_dense",
+            vec![
+                ("indices".into(), bind(&indices).1),
+                ("lut".into(), bind(&lut).1),
+            ],
+            &base,
+            weight_ty,
+        );
+        let scale = graph.konst_blob(
+            &format!("{base}_scale"),
+            WEIGHT_BLOB_PATH,
+            self.scale_offset,
+            DType::Fp16,
+            &[1, self.shape[0], 1, 1],
+        );
+        BoundWeight {
+            weight,
+            output_scale: Some(scale),
+        }
     }
 }
 
-/// Handle to a blockwise 4-bit affine weight matrix written into `weight.bin`.
+/// Handle to a symmetric signed blockwise 4-bit weight matrix written into `weight.bin`.
 #[derive(Clone, Debug)]
 pub(crate) struct BlobQ4BlocksRef {
     pub data_offset: u64,
     pub scale_offset: u64,
-    pub offset_offset: u64,
     pub shape: [i64; 4],
     pub block: i64,
 }
 
 impl BlobQ4BlocksRef {
     pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> String {
-        graph.konst_q4_blocks(
-            &name.replace('.', "_"),
+        use mil_spec::{TensorType, ValueType, bind};
+
+        let base = name.replace('.', "_");
+        let mut scale_shape = self.shape;
+        scale_shape[1] /= self.block;
+        let data = graph.konst_blob(
+            &format!("{base}_q4"),
             WEIGHT_BLOB_PATH,
             self.data_offset,
-            self.scale_offset,
-            self.offset_offset,
+            DType::Int4,
             &self.shape,
-            self.block,
+        );
+        let scale = graph.konst_blob(
+            &format!("{base}_scale"),
+            WEIGHT_BLOB_PATH,
+            self.scale_offset,
+            DType::Fp16,
+            &scale_shape,
+        );
+        let weight_ty = ValueType::Tensor(TensorType::f16(&self.shape));
+        graph.o1(
+            "constexpr_blockwise_shift_scale",
+            vec![
+                ("data".into(), bind(&data).1),
+                ("scale".into(), bind(&scale).1),
+            ],
+            &base,
+            weight_ty,
         )
     }
 }
@@ -479,11 +651,17 @@ pub(crate) enum BlobWeightRef {
 }
 
 impl BlobWeightRef {
-    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> String {
+    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> BoundWeight {
         match self {
-            Self::Q8(inner) => inner.bind(graph, name),
+            Self::Q8(inner) => BoundWeight {
+                weight: inner.bind(graph, name),
+                output_scale: None,
+            },
             Self::Q4Lut(inner) => inner.bind(graph, name),
-            Self::Q4Blocks(inner) => inner.bind(graph, name),
+            Self::Q4Blocks(inner) => BoundWeight {
+                weight: inner.bind(graph, name),
+                output_scale: None,
+            },
         }
     }
 }
@@ -645,12 +823,14 @@ impl BlobWeights {
         if values.len() != output * input {
             bail!("{name} matrix has the wrong number of elements");
         }
-        let (packed, lut_bytes) = encode_q4_lut_rows(name, output, input, values)?;
+        let (packed, lut_bytes, scale_bytes) = encode_q4_lut_tensor(name, output, input, values)?;
         let data_offset = self.writer.append(DType::Uint4, &packed)?;
         let lut_offset = self.writer.append(DType::Fp16, &lut_bytes)?;
+        let scale_offset = self.writer.append(DType::Fp16, &scale_bytes)?;
         Ok(BlobQ4LutRef {
             data_offset,
             lut_offset,
+            scale_offset,
             shape: [output as i64, input as i64, 1, 1],
         })
     }
@@ -675,7 +855,6 @@ impl BlobWeights {
         let groups_per_row = input / group;
         let mut nibbles = Vec::with_capacity(values.len());
         let mut scales = Vec::with_capacity(output * groups_per_row * 2);
-        let zero_offsets_count = output * groups_per_row;
         for row in values.chunks_exact(input) {
             for block in row.chunks_exact(group) {
                 let maximum = block.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
@@ -683,22 +862,21 @@ impl BlobWeights {
                     bail!("{name} contains nonfinite weights");
                 }
                 let scale = if maximum == 0.0 { 1.0 } else { maximum / 7.0 };
-                scales.extend_from_slice(&f16::from_f32(scale).to_bits().to_le_bytes());
+                let scale_f16 = f16::from_f32(scale);
+                let scale_val = scale_f16.to_f32();
+                scales.extend_from_slice(&scale_f16.to_bits().to_le_bytes());
                 for &value in block {
-                    let q = (value / scale).round_ties_even().clamp(-8.0, 7.0) as i32 + 8;
-                    nibbles.push(q as u8);
+                    let q = (value / scale_val).round_ties_even().clamp(-8.0, 7.0) as i8;
+                    nibbles.push((q as u8) & 0x0f);
                 }
             }
         }
         let packed_data = pack_nibbles_le(&nibbles);
-        let packed_offsets = pack_nibbles_le(&vec![8u8; zero_offsets_count]);
-        let data_offset = self.writer.append(DType::Uint4, &packed_data)?;
+        let data_offset = self.writer.append(DType::Int4, &packed_data)?;
         let scale_offset = self.writer.append(DType::Fp16, &scales)?;
-        let offset_offset = self.writer.append(DType::Uint4, &packed_offsets)?;
         Ok(BlobQ4BlocksRef {
             data_offset,
             scale_offset,
-            offset_offset,
             shape: [output as i64, input as i64, 1, 1],
             block: group as i64,
         })
@@ -783,30 +961,36 @@ fn pack_nibbles_le(nibbles: &[u8]) -> Vec<u8> {
     packed
 }
 
-type Lut4Row = ([f16; 16], Vec<u8>);
-
-fn fit_row_q4_lut(row: &[f32]) -> Result<Lut4Row> {
-    if row.iter().any(|v| !v.is_finite()) {
-        bail!("matrix row contains nonfinite weights");
+fn fit_global_q4_lut(values: &[f32]) -> [f16; 16] {
+    if values.is_empty() {
+        return [f16::ZERO; 16];
     }
-    if row.is_empty() {
-        return Ok(([f16::ZERO; 16], Vec::new()));
-    }
-    let mut sorted = row.to_vec();
-    sorted.sort_unstable_by(f32::total_cmp);
+    const MAX_SAMPLE: usize = 262_144;
+    let mut sample: Vec<f32> = if values.len() <= MAX_SAMPLE {
+        values.to_vec()
+    } else {
+        let stride = values.len() / MAX_SAMPLE;
+        values
+            .iter()
+            .step_by(stride)
+            .take(MAX_SAMPLE)
+            .copied()
+            .collect()
+    };
+    sample.sort_unstable_by(f32::total_cmp);
     let mut centroids = [0.0f32; 16];
-    let last = sorted.len() - 1;
+    let last = sample.len() - 1;
     for (bucket, centroid) in centroids.iter_mut().enumerate() {
         let pos = (bucket * last + 7) / 15;
-        *centroid = sorted[pos];
+        *centroid = sample[pos];
     }
 
     let mut sums = [0.0f64; 16];
     let mut counts = [0usize; 16];
-    for _ in 0..6 {
+    for _ in 0..8 {
         sums.fill(0.0);
         counts.fill(0);
-        for &value in row {
+        for &value in &sample {
             let best = nearest_centroid(&centroids, value);
             sums[best] += f64::from(value);
             counts[best] += 1;
@@ -817,14 +1001,7 @@ fn fit_row_q4_lut(row: &[f32]) -> Result<Lut4Row> {
             }
         }
     }
-
-    let lut: [f16; 16] = std::array::from_fn(|i| f16::from_f32(centroids[i]));
-    let lut_f32: [f32; 16] = std::array::from_fn(|i| lut[i].to_f32());
-    let mut indices = Vec::with_capacity(row.len());
-    for &value in row {
-        indices.push(nearest_centroid(&lut_f32, value) as u8);
-    }
-    Ok((lut, indices))
+    std::array::from_fn(|i| f16::from_f32(centroids[i]))
 }
 
 #[inline]
@@ -841,13 +1018,37 @@ fn nearest_centroid(centroids: &[f32; 16], value: f32) -> usize {
     best_idx
 }
 
-fn encode_q4_lut_rows(
+fn encode_q4_lut_tensor(
     name: &str,
     output: usize,
     input: usize,
     values: &[f32],
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let workers = if output >= 256 {
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let mut scale_bytes = Vec::with_capacity(output * 2);
+    let mut normalized = Vec::with_capacity(values.len());
+    for row in values.chunks_exact(input) {
+        let mut maximum = 0.0f32;
+        for &value in row {
+            if !value.is_finite() {
+                bail!("fit q4 LUT for {name}: matrix contains nonfinite weights");
+            }
+            maximum = maximum.max(value.abs());
+        }
+        let scale_f16 = f16::from_f32(if maximum == 0.0 { 1.0 } else { maximum });
+        let scale = scale_f16.to_f32();
+        scale_bytes.extend_from_slice(&scale_f16.to_bits().to_le_bytes());
+        let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+        normalized.extend(row.iter().map(|&value| (value * inv).clamp(-1.0, 1.0)));
+    }
+
+    let lut = fit_global_q4_lut(&normalized);
+    let lut_f32: [f32; 16] = std::array::from_fn(|i| lut[i].to_f32());
+    let mut lut_bytes = Vec::with_capacity(16 * 2);
+    for entry in lut {
+        lut_bytes.extend_from_slice(&entry.to_bits().to_le_bytes());
+    }
+
+    let workers = if normalized.len() >= 16_384 {
         std::thread::available_parallelism()
             .map(|n| n.get().min(8))
             .unwrap_or(1)
@@ -855,26 +1056,24 @@ fn encode_q4_lut_rows(
         1
     };
 
-    let row_results: Vec<Lut4Row> = if workers <= 1 {
-        values
-            .chunks_exact(input)
-            .map(fit_row_q4_lut)
-            .collect::<Result<_>>()
-            .with_context(|| format!("fit q4 LUT for {name}"))?
+    let indices: Vec<u8> = if workers <= 1 {
+        normalized
+            .iter()
+            .map(|&value| nearest_centroid(&lut_f32, value) as u8)
+            .collect()
     } else {
-        let rows_per_worker = output.div_ceil(workers);
-        let chunk_elems = rows_per_worker * input;
-        let chunks: Vec<&[f32]> = values.chunks(chunk_elems).collect();
-        let mut partial: Vec<Result<Vec<Lut4Row>>> = Vec::with_capacity(chunks.len());
+        let chunk_len = normalized.len().div_ceil(workers);
+        let chunks: Vec<&[f32]> = normalized.chunks(chunk_len).collect();
+        let mut partial: Vec<Vec<u8>> = Vec::with_capacity(chunks.len());
         std::thread::scope(|scope| {
             let handles: Vec<_> = chunks
                 .into_iter()
                 .map(|chunk| {
                     scope.spawn(move || {
                         chunk
-                            .chunks_exact(input)
-                            .map(fit_row_q4_lut)
-                            .collect::<Result<Vec<_>>>()
+                            .iter()
+                            .map(|&value| nearest_centroid(&lut_f32, value) as u8)
+                            .collect::<Vec<u8>>()
                     })
                 })
                 .collect();
@@ -887,23 +1086,15 @@ fn encode_q4_lut_rows(
             }
             Result::<()>::Ok(())
         })?;
-        let mut combined = Vec::with_capacity(output);
+        let mut combined = Vec::with_capacity(normalized.len());
         for part in partial {
-            combined.extend(part.with_context(|| format!("fit q4 LUT for {name}"))?);
+            combined.extend(part);
         }
         combined
     };
 
-    let mut lut_bytes = Vec::with_capacity(output * 16 * 2);
-    let mut flat_indices = Vec::with_capacity(values.len());
-    for (lut, indices) in row_results {
-        for entry in lut {
-            lut_bytes.extend_from_slice(&entry.to_bits().to_le_bytes());
-        }
-        flat_indices.extend_from_slice(&indices);
-    }
-    let packed = pack_nibbles_le(&flat_indices);
-    Ok((packed, lut_bytes))
+    let packed = pack_nibbles_le(&indices);
+    Ok((packed, lut_bytes, scale_bytes))
 }
 
 pub(crate) fn load_gguf_tensor(file: &GgufFile, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
@@ -999,6 +1190,51 @@ mod tests {
         assert!(!requires_neural_engine("ios18.argmax"));
     }
 
+    #[test]
+    fn placement_audit_rejects_non_ane_ops_while_allowing_argmax() {
+        use super::{NonAneOperation, PlacementReport, validate_placement_report};
+
+        let baked_ok = PlacementReport {
+            neural_operations: 4,
+            neural_operations_on_ane: 4,
+            audited_operations: 20,
+            audited_operations_on_ane: 19,
+            non_ane_operations: vec![NonAneOperation {
+                index: 19,
+                operator: "ios18.reduce_argmax".into(),
+                preferred_device: "cpu",
+                estimated_cost: Some(0.001),
+            }],
+        };
+        validate_placement_report(&baked_ok, "baked").unwrap();
+
+        let fallback = PlacementReport {
+            neural_operations: 4,
+            neural_operations_on_ane: 4,
+            audited_operations: 20,
+            audited_operations_on_ane: 18,
+            non_ane_operations: vec![
+                NonAneOperation {
+                    index: 7,
+                    operator: "ios18.rsqrt".into(),
+                    preferred_device: "cpu",
+                    estimated_cost: Some(0.025),
+                },
+                NonAneOperation {
+                    index: 19,
+                    operator: "ios18.reduce_argmax".into(),
+                    preferred_device: "cpu",
+                    estimated_cost: Some(0.001),
+                },
+            ],
+        };
+        let err = validate_placement_report(&fallback, "draft")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("#7 ios18.rsqrt (cpu, cost=0.0250)"), "{err}");
+        assert!(!err.contains("reduce_argmax"), "{err}");
+    }
+
     fn trivial_spec(mul: bool) -> Vec<u8> {
         let shape = [1i64, 4, 1, 4];
         let mut b = Block::new();
@@ -1044,24 +1280,33 @@ mod tests {
         let output = 4usize;
         let input = 31usize;
         let values: Vec<f32> = (0..(output * input))
-            .map(|idx| ((idx as f32 * 0.37).sin()) * 0.5)
+            .map(|idx| {
+                let c = idx / input;
+                ((idx as f32 * 0.37).sin()) * (0.2 + c as f32 * 0.5)
+            })
             .collect();
-        let (packed, lut_bytes) =
-            super::encode_q4_lut_rows("synthetic", output, input, &values).unwrap();
+        let (packed, lut_bytes, scale_bytes) =
+            super::encode_q4_lut_tensor("synthetic", output, input, &values).unwrap();
         assert_eq!(packed.len(), (output * input).div_ceil(2));
-        assert_eq!(lut_bytes.len(), output * 16 * 2);
+        assert_eq!(lut_bytes.len(), 16 * 2);
+        assert_eq!(scale_bytes.len(), output * 2);
 
+        let mut lut = [0.0f32; 16];
+        for (k, entry) in lut.iter_mut().enumerate() {
+            let off = k * 2;
+            *entry = half::f16::from_bits(u16::from_le_bytes([lut_bytes[off], lut_bytes[off + 1]]))
+                .to_f32();
+        }
         let mut dot = 0.0f64;
         let mut norm_a = 0.0f64;
         let mut norm_b = 0.0f64;
         for c in 0..output {
-            let mut lut = [0.0f32; 16];
-            for (k, entry) in lut.iter_mut().enumerate() {
-                let off = (c * 16 + k) * 2;
-                *entry =
-                    half::f16::from_bits(u16::from_le_bytes([lut_bytes[off], lut_bytes[off + 1]]))
-                        .to_f32();
-            }
+            let soff = c * 2;
+            let scale = half::f16::from_bits(u16::from_le_bytes([
+                scale_bytes[soff],
+                scale_bytes[soff + 1],
+            ]))
+            .to_f32();
             for i in 0..input {
                 let elem = c * input + i;
                 let byte = packed[elem / 2];
@@ -1070,7 +1315,7 @@ mod tests {
                 } else {
                     (byte >> 4) & 0x0f
                 } as usize;
-                let recon = f64::from(lut[idx]);
+                let recon = f64::from(lut[idx] * scale);
                 let orig = f64::from(values[elem]);
                 dot += recon * orig;
                 norm_a += recon * recon;
@@ -1106,9 +1351,9 @@ mod tests {
         blob.finish().unwrap();
 
         let mut b = Block::new();
-        let w_var = w_ref.bind(&mut b, "w");
+        let bound = w_ref.bind(&mut b, "w");
         let x_arr: Vec<f32> = (0..cin).map(|i| ((i as f32) * 0.05) - 0.8).collect();
-        let y = super::conv1x1(&mut b, "x", &w_var, cout as i64, 1, "proj");
+        let y = super::conv1x1_weighted(&mut b, "x", &bound, cout as i64, 1, "proj");
         b.outputs = vec![y];
 
         let inputs = [feature("x", &[1, cin as i64, 1, 1], DType::Fp16, false)];
@@ -1138,13 +1383,24 @@ mod tests {
             read_fp16_output_as_f32(output.as_ref(), "proj", &[1, cout, 1, 1], &mut got, "q4")
                 .unwrap();
 
-            // Check both quantisation error against float32 and exact match against
-            // our own decoded low-nibble-first LUT reconstruction.
-            let (packed, lut_bytes) =
-                super::encode_q4_lut_rows("verify", cout, cin, &weights).unwrap();
+            let (packed, lut_bytes, scale_bytes) =
+                super::encode_q4_lut_tensor("verify", cout, cin, &weights).unwrap();
+            let mut lut = [0.0f32; 16];
+            for (k, entry) in lut.iter_mut().enumerate() {
+                let off = k * 2;
+                *entry =
+                    half::f16::from_bits(u16::from_le_bytes([lut_bytes[off], lut_bytes[off + 1]]))
+                        .to_f32();
+            }
             let mut max_quant_err = 0.0f32;
             let mut max_coreml_err = 0.0f32;
             for c in 0..cout {
+                let soff = c * 2;
+                let scale = half::f16::from_bits(u16::from_le_bytes([
+                    scale_bytes[soff],
+                    scale_bytes[soff + 1],
+                ]))
+                .to_f32();
                 let exact: f32 = (0..cin).map(|k| weights[c * cin + k] * x_arr[k]).sum();
                 let recon: f32 = (0..cin)
                     .map(|k| {
@@ -1155,13 +1411,7 @@ mod tests {
                         } else {
                             (byte >> 4) & 0x0f
                         } as usize;
-                        let off = (c * 16 + nibble) * 2;
-                        let w = half::f16::from_bits(u16::from_le_bytes([
-                            lut_bytes[off],
-                            lut_bytes[off + 1],
-                        ]))
-                        .to_f32();
-                        w * x_arr[k]
+                        lut[nibble] * scale * x_arr[k]
                     })
                     .sum();
                 max_quant_err = max_quant_err.max((got[c] - exact).abs());
@@ -1174,6 +1424,100 @@ mod tests {
             assert!(
                 max_quant_err < 0.15,
                 "konst_q4 quantisation error too large: {max_quant_err}"
+            );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rms_norm_single_pass_matches_reference_on_coreml() {
+        use objc2::rc::autoreleasepool;
+
+        use crate::coreml_common::{
+            ReusableArray, build_input_provider, build_output_options, load_ane_model,
+            provider_ref, read_fp16_output_as_f32,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("rms_probe.mlpackage");
+        let weight_path = pkg.join("Data/com.apple.CoreML/weights/weight.bin");
+        std::fs::create_dir_all(weight_path.parent().unwrap()).unwrap();
+
+        let (c, r) = (64usize, 4usize);
+        let weight_vals: Vec<f32> = (0..c).map(|i| 0.5 + (i as f32) * 0.02).collect();
+        let mut blob = super::BlobWeights::create(&weight_path).unwrap();
+        let w_ref = blob
+            .write_f16_tensor("rms_w", &weight_vals, &[1, c as i64, 1, 1])
+            .unwrap();
+        blob.finish().unwrap();
+
+        let mut b = Block::new();
+        let w = w_ref.bind(&mut b, "rms_w");
+        let y = super::rms_norm(
+            &mut b,
+            "x",
+            Some(&w),
+            &[1, c as i64, 1, r as i64],
+            1,
+            "normed",
+            1e-5,
+        );
+        b.outputs = vec![y];
+        let shape = [1, c as i64, 1, r as i64];
+        let inputs = [feature("x", &shape, DType::Fp16, false)];
+        let outputs = [feature("normed", &shape, DType::Fp16, false)];
+        let fn_inputs = [NVT {
+            name: "x".into(),
+            ty: ValueType::Tensor(TensorType::f16(&shape)),
+        }];
+        let spec = encode_model(
+            &inputs,
+            &outputs,
+            &[],
+            &b,
+            &fn_inputs,
+            &ModelMeta::new(9, "CoreML8"),
+        );
+        mil_spec::write_mlpackage_stream(&pkg, &spec, Some(&weight_path)).unwrap();
+        let compiled = super::compile_package(&pkg).unwrap();
+
+        let x_arr: Vec<f32> = (0..(c * r))
+            .map(|i| ((i as f32 * 0.29).sin()) * 3.0)
+            .collect();
+        autoreleasepool(|_| {
+            let model = load_ane_model(&compiled, "rms-probe").unwrap();
+            let in_x = ReusableArray::new_fp16(&[1, c, 1, r], "x").unwrap();
+            in_x.write_f32_as_fp16(&x_arr).unwrap();
+            let out_y = ReusableArray::new_fp16(&[1, c, 1, r], "normed").unwrap();
+            let provider =
+                build_input_provider(&[("x", in_x.feature_value())], "rms-probe").unwrap();
+            let options = build_output_options(&[("normed", out_y.array())]);
+            let output = unsafe {
+                model.predictionFromFeatures_options_error(provider_ref(&provider), &options)
+            }
+            .unwrap();
+            let mut got = vec![0.0f32; c * r];
+            read_fp16_output_as_f32(output.as_ref(), "normed", &[1, c, 1, r], &mut got, "rms")
+                .unwrap();
+
+            let mut max_err = 0.0f32;
+            for row in 0..r {
+                let sq_mean: f32 = (0..c)
+                    .map(|ch| {
+                        let v = x_arr[ch * r + row];
+                        v * v
+                    })
+                    .sum::<f32>()
+                    / c as f32;
+                let inv_rms = 1.0 / (sq_mean + 1e-5).sqrt();
+                for ch in 0..c {
+                    let expected = x_arr[ch * r + row] * inv_rms * weight_vals[ch];
+                    max_err = max_err.max((got[ch * r + row] - expected).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-2,
+                "1-pass rms_norm FP16 err too high: {max_err}"
             );
         });
     }

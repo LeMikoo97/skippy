@@ -5,7 +5,7 @@ use mil_spec::Block;
 pub(super) fn rms(
     b: &mut Block,
     x: &str,
-    weight: &str,
+    weight: Option<&str>,
     shape: &[i64],
     axis: i32,
     name: &str,

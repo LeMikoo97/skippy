@@ -32,11 +32,26 @@ impl<'a> Weights<'a> {
             .write_matrix(tensor, output, input, &values, quant)
     }
 
-    pub(super) fn write_optional_draft_matrix(
+    pub(super) fn write_folded_draft_matrix(
+        &mut self,
+        tensor: &str,
+        output: usize,
+        input: usize,
+        input_scale: &[f32],
+        quant: WeightQuant,
+    ) -> Result<BlobWeightRef> {
+        let mut values = self.pair.draft_tensor(tensor, &[output, input])?;
+        fold_input_scale(tensor, &mut values, input, input_scale)?;
+        self.blob
+            .write_matrix(tensor, output, input, &values, quant)
+    }
+
+    pub(super) fn write_folded_optional_draft_matrix(
         &mut self,
         tensor: &str,
         input: usize,
         allowed_outputs: &[usize],
+        input_scale: &[f32],
         quant: WeightQuant,
     ) -> Result<Option<(BlobWeightRef, usize)>> {
         let Some(info) = self.pair.draft.tensor(tensor) else {
@@ -46,7 +61,7 @@ impl<'a> Weights<'a> {
         if !allowed_outputs.contains(&output) {
             bail!("{tensor} output width {output} does not match the draft attention layout");
         }
-        let value = self.write_draft_matrix(tensor, output, input, quant)?;
+        let value = self.write_folded_draft_matrix(tensor, output, input, input_scale, quant)?;
         Ok(Some((value, output)))
     }
 
@@ -54,11 +69,15 @@ impl<'a> Weights<'a> {
         &mut self,
         output: usize,
         input: usize,
+        input_scale: Option<&[f32]>,
         quant: WeightQuant,
     ) -> Result<Vec<(BlobWeightRef, usize)>> {
-        let values = self.pair.output_tensor()?;
+        let mut values = self.pair.output_tensor()?;
         if values.len() != output * input {
             bail!("DFlash output head does not match the paired vocabulary and hidden width");
+        }
+        if let Some(scale) = input_scale {
+            fold_input_scale("output.weight", &mut values, input, scale)?;
         }
         let chunk = output.div_ceil(8);
         (0..output.div_ceil(chunk))
@@ -75,6 +94,14 @@ impl<'a> Weights<'a> {
                 Ok((weight, count))
             })
             .collect()
+    }
+
+    pub(super) fn draft_vector(&self, tensor: &str, width: usize) -> Result<Vec<f32>> {
+        self.pair.draft_tensor(tensor, &[width])
+    }
+
+    pub(super) fn draft_array(&self, tensor: &str, dims: &[usize]) -> Result<Vec<f32>> {
+        self.pair.draft_tensor(tensor, dims)
     }
 
     pub(super) fn write_draft_vector(
@@ -100,16 +127,6 @@ impl<'a> Weights<'a> {
         }
     }
 
-    pub(super) fn write_draft_array(
-        &mut self,
-        tensor: &str,
-        dims: &[usize],
-        shape: &[i64],
-    ) -> Result<BlobF16Ref> {
-        let values = self.pair.draft_tensor(tensor, dims)?;
-        self.blob.write_f16_tensor(tensor, &values, shape)
-    }
-
     pub(super) fn write_vector(
         &mut self,
         name: &str,
@@ -122,4 +139,16 @@ impl<'a> Weights<'a> {
     pub(super) fn finish(self) -> Result<()> {
         self.blob.finish()
     }
+}
+
+fn fold_input_scale(tensor: &str, values: &mut [f32], input: usize, scale: &[f32]) -> Result<()> {
+    if scale.len() != input {
+        bail!("{tensor} input scale width {} != {input}", scale.len());
+    }
+    for row in values.chunks_exact_mut(input) {
+        for (w, &s) in row.iter_mut().zip(scale) {
+            *w *= s;
+        }
+    }
+    Ok(())
 }

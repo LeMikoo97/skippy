@@ -1581,7 +1581,10 @@ impl AneDraft {
         anchor: i32,
         max_tokens: usize,
     ) -> Result<PendingAneProposal> {
-        let bucket_index = self.coreml.bucket_index_for(max_tokens);
+        let needed_tokens = max_tokens
+            .max(lane.pending.len().saturating_sub(1))
+            .min(self.max_proposals);
+        let bucket_index = self.coreml.bucket_index_for(needed_tokens);
         let bucket_rows = scratch.host.propose[bucket_index].rows;
         let mut pending_rows = std::mem::take(&mut scratch.host.pending_rows);
         let ingest_elapsed = if lane.pending.len() > bucket_rows {
@@ -3114,6 +3117,97 @@ mod runtime_tests {
             "compute_elapsed={:?} should exclude wait (wall={wall:?})",
             outcome.compute_elapsed
         );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_bucket_selects_larger_bucket_for_pending_rows_without_ingest() -> Result<()> {
+        let (context, width, vocab) = (64, 2, 4);
+        let bucket_rows = vec![3, 7];
+        let ingest_rows = Some(64);
+        let dir = tempfile::tempdir()?;
+        let embeddings_path = dir.path().join("embeddings.f16");
+        std::fs::write(&embeddings_path, vec![0u8; vocab * width * 2])?;
+        let embeddings = EmbeddingTable::open(&embeddings_path, vocab, width)?;
+        let profile = test_profile_for_mock(width, vocab, 7)?;
+        let ingest_calls = Arc::new(AtomicUsize::new(0));
+        let predict_calls = Arc::new(AtomicUsize::new(0));
+        let ingest_counter = Arc::clone(&ingest_calls);
+        let predict_counter = Arc::clone(&predict_calls);
+        let (coreml, coreml_scratch, coreml_states) = CoreMlModels::from_mock(
+            MockCoreMlModels {
+                output_kind: OutputKind::Tokens,
+                bucket_rows: bucket_rows.clone(),
+                ingest_rows,
+                canned_output: PredictOutput::Tokens(vec![1, 2, 1, 2, 1, 2]),
+                on_predict: Some(Arc::new(move || {
+                    predict_counter.fetch_add(1, Ordering::SeqCst);
+                })),
+                on_ingest: Some(Arc::new(move || {
+                    ingest_counter.fetch_add(1, Ordering::SeqCst);
+                })),
+                on_new_state: None,
+            },
+            1,
+        );
+        let host_scratch = ScratchBuffers::new(context, &bucket_rows, ingest_rows, &profile)?;
+        let exec_scratch = DraftExecScratch {
+            host: host_scratch,
+            coreml: coreml_scratch,
+        };
+        #[cfg(feature = "ane-scheduler")]
+        let scheduler = test_scheduler();
+        #[cfg(feature = "ane-scheduler")]
+        let model_key = AneModelKey::from_name("mock-multi-bucket");
+        #[cfg(feature = "ane-scheduler")]
+        let exec_pool = scheduler.pool(model_key, vec![exec_scratch])?;
+        let lanes = coreml_states
+            .into_iter()
+            .map(|coreml_state| {
+                LaneSlot::new(AneLane {
+                    pending: VecDeque::new(),
+                    slots: vec![None; context],
+                    coreml_state,
+                })
+            })
+            .collect();
+        let draft = AneDraft {
+            coreml,
+            embeddings,
+            output_projector: None,
+            #[cfg(feature = "ane-scheduler")]
+            scheduler,
+            #[cfg(feature = "ane-scheduler")]
+            model_key,
+            #[cfg(feature = "ane-scheduler")]
+            cost_units: AneCostUnits::ONE,
+            #[cfg(feature = "ane-scheduler")]
+            resident_warm: AtomicBool::new(false),
+            #[cfg(feature = "ane-scheduler")]
+            exec_pool,
+            #[cfg(not(feature = "ane-scheduler"))]
+            exec_slot: DirectExecSlot::new(exec_scratch),
+            #[cfg(feature = "conversion")]
+            _package_dir: None,
+            context,
+            profile,
+            max_proposals: 6,
+            lanes,
+        };
+
+        // 5 pending rows exceed bucket 0 (rows=3), but fit in bucket 1 (rows=7) even when max_tokens=2.
+        draft.ingest(0, &[0.1; 10], &[0, 1, 2, 3, 4])?;
+        let tokens = draft.propose(0, 5, 1, 2)?;
+        assert_eq!(tokens, vec![1, 2]);
+        assert_eq!(ingest_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(predict_calls.load(Ordering::SeqCst), 1);
+
+        // True overflow beyond the largest bucket (8 > 7) still drains via ingest.
+        draft.ingest(0, &[0.1; 16], &[5, 6, 7, 8, 9, 10, 11, 12])?;
+        let tokens = draft.propose(0, 13, 1, 2)?;
+        assert_eq!(tokens, vec![1, 2]);
+        assert_eq!(ingest_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(predict_calls.load(Ordering::SeqCst), 2);
         Ok(())
     }
 }
