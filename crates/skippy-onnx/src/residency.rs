@@ -31,8 +31,8 @@ struct RequestLease {
 }
 
 pub struct EngineLease<E> {
-    // Drop the ANE grant first so the slot is observed and released before the
-    // per-model mutex unlocks for the next queued caller.
+    // Drop the ANE grant first so the slot is released before the per-model
+    // mutex unlocks for the next queued caller.
     ane_grant: Option<AneGrant>,
     engine: OwnedMutexGuard<Option<E>>,
     _request: RequestLease,
@@ -100,10 +100,14 @@ impl<E> Residency<E> {
 
 impl<E> EngineLease<E> {
     pub fn engine(&mut self) -> &mut Option<E> {
+        if let Some(grant) = &mut self.ane_grant {
+            grant.start_observation();
+        }
         &mut self.engine
     }
 
-    pub(crate) fn attach_ane_grant(&mut self, grant: AneGrant) {
+    pub(crate) fn attach_ane_grant(&mut self, mut grant: AneGrant) {
+        grant.defer_observation();
         self.ane_grant = Some(grant);
     }
 }

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::{
-    ane_scheduler::{AneAssignment, AneRequest, AneScheduler, AneSchedulerConfig},
+    ane_scheduler::{AneAssignment, AneScheduler, AneSchedulerConfig, request_for_task},
     execution::{Device, SessionOptions},
     model::{Model as Engine, ModelBundle, OnnxTask},
     residency::{EngineLease, Residency},
@@ -213,7 +213,7 @@ impl Model {
         let (mut lease, resident_warm) = self.acquire_loaded().await?;
         if self.config.options.device == Device::Ane {
             let request =
-                AneRequest::for_task(&self.config.model, self.config.bundle.task(), resident_warm);
+                request_for_task(&self.config.model, self.config.bundle.task(), resident_warm);
             if let AneAssignment::Ane(grant) =
                 self.ane_scheduler.schedule_async(request, None).await?
             {

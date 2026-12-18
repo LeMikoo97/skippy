@@ -60,7 +60,8 @@ pools:
 
 - `AneView` / `AnePlan`: checked constructors that enforce slot capacity,
   per-model exclusivity, per-model concurrency caps, and CPU fallback
-  eligibility by construction.
+  eligibility for new dispatches. The active snapshot is supplied by the
+  caller; the view checks its total slot count and duplicate exclusive claims.
 - `AneCostModel`: `FixedAneCost` and `OnlineAneCost` (recursive least squares
   with directional forgetting and per-direction covariance bounds), plus
   lock-free `SharedAneCostTerms` and `AneHostMetrics`.
@@ -78,8 +79,9 @@ Consumers that need only `ane_plan` can depend on `skippy-scheduler` with
 coordinator built on `ane_plan`:
 
 - Coordinates ANE slots across independent callers and models via RAII
-  `AneGrant` leases (`Drop` observes elapsed wall time into `AneCostModel` and
-  `AnePolicy` and wakes waiting callers, even on cancellation or unwind).
+  `AneGrant` leases. Dropping releases the slot and wakes waiting callers,
+  including on cancellation or unwind. Workers can defer observation until
+  execution starts so setup or abandoned work does not train the cost model.
 - Supports synchronous non-blocking ticks (`try_schedule_sync`), synchronous
   blocking waits (`schedule_blocking`), async waits (`schedule_async` under the
   `ane-async` feature), and multi-worker batch partitioning (`plan_batches`).

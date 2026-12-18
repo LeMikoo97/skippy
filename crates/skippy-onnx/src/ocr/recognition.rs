@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::adapters::pixels::{inverted_padded_gray, resize_gray_triangle};
-use crate::ane_scheduler::{AneModelKey, AneScheduler};
+use crate::ane_scheduler::{AneModelKey, AneScheduler, AneWorkload};
 use crate::execution::Graph as Session;
 use anyhow::{Context, Result, bail};
 use image::GrayImage;
@@ -135,8 +135,9 @@ impl Recognizers {
             .iter()
             .map(|&[left, top, right, bottom]| (right - left).max(1.0) / (bottom - top).max(1.0))
             .collect::<Vec<_>>();
-        let (extra_grants, batches) = parallel.ane_scheduler.plan_ocr_batches(
+        let (extra_grants, batches) = parallel.ane_scheduler.plan_batches(
             parallel.model_key,
+            AneWorkload::OcrLineBatch,
             &costs,
             max_workers,
             !parallel.workers.is_empty(),
@@ -161,11 +162,14 @@ impl Recognizers {
             .zip(batches)
             .collect();
         let batches = parallel.pool.try_map(jobs, |((worker, grant), indices)| {
-            let _ane_grant = grant;
+            let mut grant = grant;
             let assigned = indices
                 .iter()
                 .map(|&index| boxes[index])
                 .collect::<Vec<_>>();
+            if let Some(grant) = &mut grant {
+                grant.start_observation();
+            }
             let lines = worker.recognize_lines(page, &assigned)?;
             Ok::<_, anyhow::Error>(indices.into_iter().zip(lines))
         })?;

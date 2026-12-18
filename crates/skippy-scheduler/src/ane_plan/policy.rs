@@ -212,8 +212,6 @@ impl AnePolicy for LatencyBoundedAnePolicy {
         let mut dispatches = Vec::new();
         let mut held = Vec::new();
         let mut ane_picks = 0usize;
-        let mut predicted = Duration::ZERO;
-        let mut predicted_contention = Duration::ZERO;
 
         for (index, solo) in ranked {
             let item = &waiting[index];
@@ -265,12 +263,6 @@ impl AnePolicy for LatencyBoundedAnePolicy {
                 continue;
             }
 
-            let next_conc = NonZeroUsize::new(occupancy.in_flight + 1).unwrap();
-            let shape =
-                AneShape::at_concurrency(item.workload, item.units, next_conc, !item.resident_warm);
-            let at_conc = cost.predict(&shape);
-            predicted = predicted.max(at_conc);
-            predicted_contention = predicted_contention.max(at_conc.saturating_sub(solo));
             occupancy.admit(item);
             ane_picks += 1;
             self.admitted_ane += 1;
@@ -282,11 +274,7 @@ impl AnePolicy for LatencyBoundedAnePolicy {
 
         self.decisions += 1;
         let plan = AnePlan::new(view, dispatches, held)?;
-        Ok(AneDecision {
-            plan,
-            predicted,
-            predicted_contention,
-        })
+        Ok(price_plan(view, cost, plan))
     }
 
     fn observe(&mut self, _shape: &AneShape, _took: Duration) {}
@@ -308,6 +296,36 @@ impl AnePolicy for LatencyBoundedAnePolicy {
             ("held_model_busy", self.held_model_busy as f64),
             ("held_latency_cap", self.held_latency_cap as f64),
         ]
+    }
+}
+
+fn price_plan(view: &AneView<'_>, cost: &dyn AneCostModel, plan: AnePlan) -> AneDecision {
+    let concurrency =
+        NonZeroUsize::new(view.active().len() + plan.ane_count()).unwrap_or(NonZeroUsize::MIN);
+    let mut predicted = Duration::ZERO;
+    let mut predicted_contention = Duration::ZERO;
+    for dispatch in plan
+        .dispatches()
+        .iter()
+        .filter(|item| item.target == AneTarget::Ane)
+    {
+        let request = &view.waiting()[dispatch.waiting];
+        let solo = AneShape::solo(request.workload, request.units, !request.resident_warm);
+        let parallel = AneShape::at_concurrency(
+            request.workload,
+            request.units,
+            concurrency,
+            !request.resident_warm,
+        );
+        let latency = cost.predict(&parallel);
+        predicted = predicted.max(latency);
+        predicted_contention =
+            predicted_contention.max(latency.saturating_sub(cost.predict(&solo)));
+    }
+    AneDecision {
+        plan,
+        predicted,
+        predicted_contention,
     }
 }
 
@@ -377,10 +395,8 @@ impl AnePolicy for WorkBalancedAnePolicy {
         let mut dispatches = Vec::new();
         let mut held = Vec::new();
         let mut ane_picks = 0usize;
-        let mut predicted = Duration::ZERO;
-        let mut predicted_contention = Duration::ZERO;
 
-        for (index, solo) in ranked {
+        for (index, _) in ranked {
             let item = &waiting[index];
             let reason = if occupancy.in_flight >= limits.max_in_flight.get() {
                 Some(AneHoldReason::SlotsFull)
@@ -398,12 +414,6 @@ impl AnePolicy for WorkBalancedAnePolicy {
                 });
                 continue;
             }
-            let next_conc = NonZeroUsize::new(occupancy.in_flight + 1).unwrap();
-            let shape =
-                AneShape::at_concurrency(item.workload, item.units, next_conc, !item.resident_warm);
-            let at_conc = cost.predict(&shape);
-            predicted = predicted.max(at_conc);
-            predicted_contention = predicted_contention.max(at_conc.saturating_sub(solo));
             occupancy.admit(item);
             ane_picks += 1;
             self.admitted_ane += 1;
@@ -415,11 +425,7 @@ impl AnePolicy for WorkBalancedAnePolicy {
 
         self.decisions += 1;
         let plan = AnePlan::new(view, dispatches, held)?;
-        Ok(AneDecision {
-            plan,
-            predicted,
-            predicted_contention,
-        })
+        Ok(price_plan(view, cost, plan))
     }
 
     fn observe(&mut self, _shape: &AneShape, _took: Duration) {}

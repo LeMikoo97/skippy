@@ -85,6 +85,12 @@ impl AnePlan {
         dispatches: Vec<PlannedDispatch>,
         held: Vec<AneHeld>,
     ) -> Result<Self, AnePlanError> {
+        let plan = Self { dispatches, held };
+        plan.validate_for(view)?;
+        Ok(plan)
+    }
+
+    pub(crate) fn validate_for(&self, view: &AneView<'_>) -> Result<(), AnePlanError> {
         let waiting = view.waiting();
         let limits = view.limits();
         let mut seen = vec![false; waiting.len()];
@@ -97,7 +103,7 @@ impl AnePlan {
             }
         }
         let mut ane_picks = 0usize;
-        for planned in &dispatches {
+        for planned in &self.dispatches {
             let item = waiting
                 .get(planned.waiting)
                 .ok_or(AnePlanError::NoSuchWaiting)?;
@@ -134,7 +140,7 @@ impl AnePlan {
             }
         }
         let mut held_seen = vec![false; waiting.len()];
-        for entry in &held {
+        for entry in &self.held {
             if entry.waiting >= waiting.len() {
                 return Err(AnePlanError::NoSuchWaiting);
             }
@@ -152,7 +158,7 @@ impl AnePlan {
         {
             return Err(AnePlanError::UnaccountedWaiting);
         }
-        Ok(Self { dispatches, held })
+        Ok(())
     }
 
     pub fn dispatches(&self) -> &[PlannedDispatch] {

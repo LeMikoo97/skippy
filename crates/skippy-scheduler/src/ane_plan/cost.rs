@@ -101,6 +101,12 @@ impl AneCostTerms {
         std::array::from_fn(|i| (NAMES[i], values[i]))
     }
 
+    pub(crate) fn durations_representable(&self) -> bool {
+        self.as_array()
+            .into_iter()
+            .all(|value| Duration::try_from_secs_f64(value.abs() / 1_000.0).is_ok())
+    }
+
     pub(super) fn as_array(&self) -> [f64; Self::COUNT] {
         [
             self.fixed_ms,

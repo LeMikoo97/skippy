@@ -102,6 +102,7 @@ impl ModelBundle {
                     options,
                     math,
                     ane_scheduler,
+                    model_managed_ane,
                 )?)));
             }
             OnnxTask::TextEmbedding => {
