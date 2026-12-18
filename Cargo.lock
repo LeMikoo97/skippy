@@ -6295,7 +6295,7 @@ dependencies = [
  "block2",
  "cc",
  "clap",
- "dirs 6.0.0",
+ "dirs 7.0.0",
  "half",
  "image",
  "libc",

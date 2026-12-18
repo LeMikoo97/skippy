@@ -1,4 +1,4 @@
-From 4ebf09de5f02aab3c2af98f152c9ebac9845b36d Mon Sep 17 00:00:00 2001
+From 790be5ffb44991075086e88969636dfff373fe02 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 14 Dec 2026 18:06:23 +1100
 Subject: [PATCH] skippy: reorder sampling outputs by buffer lifetime
@@ -7,13 +7,13 @@ Subject: [PATCH] skippy: reorder sampling outputs by buffer lifetime
  src/CMakeLists.txt                          |  2 +
  src/llama-context.cpp                       |  4 +-
  src/llama-context.h                         |  3 +
- src/skippy/tests/output_reorder_fixture.cpp | 61 +++++++++++++++++++++
+ src/skippy/tests/output_reorder_fixture.cpp | 74 +++++++++++++++++++++
  src/skippy/tests/sampling_history.cpp       |  1 +
- 5 files changed, 70 insertions(+), 1 deletion(-)
+ 5 files changed, 83 insertions(+), 1 deletion(-)
  create mode 100644 src/skippy/tests/output_reorder_fixture.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index c613854ea..36222d856 100644
+index c613854eac4edf77cd4aa5cc508aa90f9d850a2f..36222d8569b3c3ba959a3cc42990cba292fdf58b 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -642,6 +642,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
@@ -33,10 +33,10 @@ index c613854ea..36222d856 100644
      target_link_libraries(skippy-sampling-history PRIVATE llama)
      add_test(NAME skippy_resident_checkpoint_gpu_long COMMAND skippy-sampling-history resident-gpu-long)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index a8d2d5abf..94e537554 100644
+index 22781b682495d847db19a7bbde5191a87752c91b..77b05f78c3e0ecb895c9ecfadc277e40c62652c1 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3177,7 +3177,9 @@ void llama_context::output_reorder() {
+@@ -3204,7 +3204,9 @@ void llama_context::output_reorder() {
              }
          }
  
@@ -44,14 +44,14 @@ index a8d2d5abf..94e537554 100644
 +        // Samplers may attach or detach after this forward. Permute the
 +        // buffers it produced, independently of the current sampler map.
 +        if (sampling.sampled.has_data()) {
-             assert(sampling.logits.size > 0);
-             assert(sampling.probs.size > 0);
-             assert(sampling.candidates.size > 0);
+             assert(sampling.sampled.size > 0);
+             std::swap(sampling.sampled.data[i0], sampling.sampled.data[i1]);
+ 
 diff --git a/src/llama-context.h b/src/llama-context.h
-index c05c516d3..f76ffcd0f 100644
+index 4f9b5558c0777a57f3fd7a1f150208b290be1d2d..36263069b9a42459dbcca405b31f77883a9837f0 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -124,6 +124,9 @@ struct llama_context {
+@@ -130,6 +130,9 @@ struct llama_context {
      const llama_cparams & get_cparams() const;
      const skippy_graph_build_inputs & get_graph_build_inputs() const;
      uint64_t get_sched_reserve_count() const;
@@ -63,10 +63,10 @@ index c05c516d3..f76ffcd0f 100644
  
 diff --git a/src/skippy/tests/output_reorder_fixture.cpp b/src/skippy/tests/output_reorder_fixture.cpp
 new file mode 100644
-index 000000000..1477df701
+index 0000000000000000000000000000000000000000..c4b8731ec4b269e2064129815d52ad1a9546a7b2
 --- /dev/null
 +++ b/src/skippy/tests/output_reorder_fixture.cpp
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,74 @@
 +#include "llama-context.h"
 +#include "llama-model.h"
 +
@@ -120,6 +120,19 @@ index 000000000..1477df701
 +            sampling.logits_count[0] == 2 && sampling.probs_count[0] == 4 &&
 +            sampling.candidates_count[0] == 6;
 +
++    // Greedy backend sampling can return token IDs without auxiliary rows.
++    sampling.logits = {};
++    sampling.probs = {};
++    sampling.candidates = {};
++    sampling.logits_count.clear();
++    sampling.probs_count.clear();
++    sampling.candidates_count.clear();
++    sampled[0] = 1;
++    sampled[1] = 2;
++    output_swaps.push_back({0, 1});
++    output_reorder();
++    valid = valid && sampled[0] == 2 && sampled[1] == 1;
++
 +    sampling = std::move(previous_sampling);
 +    output_swaps = std::move(previous_swaps);
 +    embd_batch_idxs = std::move(previous_idxs);
@@ -129,7 +142,7 @@ index 000000000..1477df701
 +    return valid;
 +}
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 746810e9e..9a404e742 100644
+index 746810e9ecbaaa9b70787d01b20a0d556ef0abdc..9a404e742e89ecfb4e688b934f14bc51c9eb458b 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -1521,6 +1521,7 @@ int main(int argc, char ** argv) {
@@ -140,6 +153,3 @@ index 746810e9e..9a404e742 100644
      if (automatic) {
          const auto capabilities = skippy_model_memory_cache_capabilities(model);
          CHECK(capabilities & SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION);
--- 
-2.54.0 (Apple Git-157)
-

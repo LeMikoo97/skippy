@@ -1,4 +1,4 @@
-From ed4b7db53f85e0ca5b86de781021d79bb233fe78 Mon Sep 17 00:00:00 2001
+From 24daecfee02eb8f49f2d408ceb6efa3309acbed3 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 14 Dec 2026 18:07:22 +1100
 Subject: [PATCH] skippy: topological recurrent peer rollback copy
@@ -18,7 +18,7 @@ Subject: [PATCH] skippy: topological recurrent peer rollback copy
  create mode 100644 src/skippy/tests/recurrent_copy.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 36222d856..7fd2a645e 100644
+index 36222d8569b3c3ba959a3cc42990cba292fdf58b..7fd2a645e8087dd7756c8d260063549fcc9c0f40 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -34,6 +34,7 @@ set(LLAMA_CORE_SOURCES
@@ -43,7 +43,7 @@ index 36222d856..7fd2a645e 100644
      target_include_directories(skippy-verify-rollback PRIVATE .)
      target_compile_features(skippy-verify-rollback PRIVATE cxx_std_17)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 94e537554..9760c273d 100644
+index 77b05f78c3e0ecb895c9ecfadc277e40c62652c1..8ba3eeb960f7ad74d8457dbf16d7353c265874ae 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -7,6 +7,7 @@
@@ -54,7 +54,7 @@ index 94e537554..9760c273d 100644
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -2623,13 +2624,29 @@ int llama_context::decode(
+@@ -2635,13 +2636,29 @@ int llama_context::decode(
      // a graph still running when decode() returns would race the caller's next use of the context
      struct ubatch_sync_guard {
          ggml_backend_sched_t sched;
@@ -87,7 +87,7 @@ index 94e537554..9760c273d 100644
      do {
 diff --git a/src/llama-memory-recurrent-copy.cpp b/src/llama-memory-recurrent-copy.cpp
 new file mode 100644
-index 000000000..f6d2aa104
+index 0000000000000000000000000000000000000000..f6d2aa1044b6634b0895475ebf8ed7188d88d2f2
 --- /dev/null
 +++ b/src/llama-memory-recurrent-copy.cpp
 @@ -0,0 +1,264 @@
@@ -357,7 +357,7 @@ index 000000000..f6d2aa104
 +}
 diff --git a/src/llama-memory-recurrent-copy.h b/src/llama-memory-recurrent-copy.h
 new file mode 100644
-index 000000000..4716c06e0
+index 0000000000000000000000000000000000000000..4716c06e0dbbbef4d258407a19dd38ed8a9ba61b
 --- /dev/null
 +++ b/src/llama-memory-recurrent-copy.h
 @@ -0,0 +1,27 @@
@@ -389,7 +389,7 @@ index 000000000..4716c06e0
 +        const std::vector<std::vector<llama_recurrent_copy_row>> & groups,
 +        std::vector<uint8_t> & scratch);
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 09a2e4583..abcf590bd 100644
+index 09a2e4583e5182e0ad77cd4c880f1917c895631c..abcf590bda97dca1619b1cd1e8583d0c876bd461 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -1,4 +1,5 @@
@@ -441,7 +441,7 @@ index 09a2e4583..abcf590bd 100644
      head = min;
      n    = max - min + 1;
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index 7660107e9..ec18ebc47 100644
+index 7660107e9ba9db6418a0669e33bd20c5cf0236fd..ec18ebc47dd6c3b92d0ce29272af90a0cb413714 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
 @@ -4,6 +4,7 @@
@@ -481,7 +481,7 @@ index 7660107e9..ec18ebc47 100644
  
 diff --git a/src/skippy/tests/recurrent_copy.cpp b/src/skippy/tests/recurrent_copy.cpp
 new file mode 100644
-index 000000000..2aaf109e1
+index 0000000000000000000000000000000000000000..2aaf109e147139405671a1d5c74413c339beac68
 --- /dev/null
 +++ b/src/skippy/tests/recurrent_copy.cpp
 @@ -0,0 +1,75 @@
@@ -561,7 +561,7 @@ index 000000000..2aaf109e1
 +    return 0;
 +}
 diff --git a/src/skippy/tests/ubatch_sync_guard.cpp b/src/skippy/tests/ubatch_sync_guard.cpp
-index 0fac5b585..e482c9598 100644
+index 0fac5b58560e0dafe32542c0dce8b30b6d7cf93e..e482c9598c372a08939e65511427d41c4d13f543 100644
 --- a/src/skippy/tests/ubatch_sync_guard.cpp
 +++ b/src/skippy/tests/ubatch_sync_guard.cpp
 @@ -1,7 +1,9 @@
@@ -680,6 +680,3 @@ index 0fac5b585..e482c9598 100644
      verify_abort_on_ubatch1(model_path);
      std::printf("ubatch sync guard: ok (gpu=%s splits=%d)\n",
              gpu_dev != nullptr ? ggml_backend_dev_name(gpu_dev) : "none", gpu_splits);
--- 
-2.54.0 (Apple Git-157)
-

@@ -1,24 +1,25 @@
-From 5593983194520f5bd05dcd0f34005c224a3458ee Mon Sep 17 00:00:00 2001
+From 5300a1348f8b31cfcdb8de0ee0bc5ca3f55b3bd5 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 14 Dec 2026 18:12:04 +1100
 Subject: [PATCH] skippy: share target forwards across speculative lanes
 
 ---
- include/skippy/common.h               |   2 +-
- include/skippy/execution.h            |  31 ++
- src/skippy/activation.cpp             |  31 ++
- src/skippy/activation_internal.h      |   4 +
- src/skippy/batch_sampling.cpp         | 126 ++++++--
- src/skippy/batch_sampling.h           |  22 ++
- src/skippy/execution-batch.cpp        | 278 ++++++++++++++++--
- src/skippy/runtime_support.h          |   4 +
- src/skippy/tests/sampling_history.cpp | 109 +++++++
- src/skippy/tests/verify_rollback.cpp  | 401 +++++++++++++++++++++++++-
- src/skippy/verify_window.cpp          |  71 +++--
- 11 files changed, 1000 insertions(+), 79 deletions(-)
+ include/skippy/common.h                      |   2 +-
+ include/skippy/execution.h                   |  31 ++
+ src/skippy/activation.cpp                    |  31 ++
+ src/skippy/activation_internal.h             |   4 +
+ src/skippy/batch_sampling.cpp                | 126 ++++--
+ src/skippy/batch_sampling.h                  |  22 +
+ src/skippy/execution-batch.cpp               | 291 ++++++++++++--
+ src/skippy/runtime_support.h                 |   4 +
+ src/skippy/tests/backend_sample_capacity.cpp |  49 +++
+ src/skippy/tests/sampling_history.cpp        | 109 +++++
+ src/skippy/tests/verify_rollback.cpp         | 401 ++++++++++++++++++-
+ src/skippy/verify_window.cpp                 |  71 +++-
+ 12 files changed, 1056 insertions(+), 85 deletions(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 837d41ff4..239b0ca9c 100644
+index 837d41ff447bcf458045851a622133bc165d6704..239b0ca9c19d1b8a17bc9c121aa707cf66efefa9 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -31,7 +32,7 @@ index 837d41ff4..239b0ca9c 100644
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/execution.h b/include/skippy/execution.h
-index bf9fb497c..b93bc1c2d 100644
+index bf9fb497cfc4a9c78d9e6f7af065cf8ca0303641..b93bc1c2d2d5e13ec9f6867224312fdccab5a7af 100644
 --- a/include/skippy/execution.h
 +++ b/include/skippy/execution.h
 @@ -100,6 +100,37 @@ struct skippy_iteration_request {
@@ -73,7 +74,7 @@ index bf9fb497c..b93bc1c2d 100644
   * @brief Executes mixed prefill chunks and decode tokens in one model iteration.
   *
 diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
-index 885b602e9..371c84001 100644
+index 885b602e99b087b474437767e086e536f819a2a5..371c84001c86063dcbaed6fb3e67d91124c506cf 100644
 --- a/src/skippy/activation.cpp
 +++ b/src/skippy/activation.cpp
 @@ -108,6 +108,37 @@ bool skippy_verify_window_can_roll_back_in_place(
@@ -115,7 +116,7 @@ index 885b602e9..371c84001 100644
          skippy_session * session,
          const llama_token * token_ids,
 diff --git a/src/skippy/activation_internal.h b/src/skippy/activation_internal.h
-index 29674ebda..898d57487 100644
+index 29674ebda7c23f0c136cc3b5b58a4ea1d5caf4f9..898d57487baf2bb837bdeaf32ad62843844ab633 100644
 --- a/src/skippy/activation_internal.h
 +++ b/src/skippy/activation_internal.h
 @@ -36,6 +36,10 @@ void * skippy_activation_part_payload(
@@ -130,7 +131,7 @@ index 29674ebda..898d57487 100644
          skippy_session * session,
          const llama_token * token_ids,
 diff --git a/src/skippy/batch_sampling.cpp b/src/skippy/batch_sampling.cpp
-index 0b01db542..9ff0ecc40 100644
+index 0b01db542d9f6485db56ca4bfbe50951c15da7b2..9ff0ecc409f67629b94ade885c2a8b860998b609 100644
 --- a/src/skippy/batch_sampling.cpp
 +++ b/src/skippy/batch_sampling.cpp
 @@ -1,6 +1,7 @@
@@ -302,7 +303,7 @@ index 0b01db542..9ff0ecc40 100644
 +    return skippy_success(out_error);
 +}
 diff --git a/src/skippy/batch_sampling.h b/src/skippy/batch_sampling.h
-index 0c253ca71..cc3081db0 100644
+index 0c253ca71c614dffa4e31d6665c3d14336f7535e..cc3081db07a1df97875a81f78be08fcb4a0b9fa7 100644
 --- a/src/skippy/batch_sampling.h
 +++ b/src/skippy/batch_sampling.h
 @@ -1,10 +1,13 @@
@@ -347,7 +348,7 @@ index 0c253ca71..cc3081db0 100644
 +        const std::vector<skippy_verify_sample_lane> & lanes,
 +        struct skippy_error ** out_error);
 diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
-index ef02f3c04..a73e00a8a 100644
+index 5007e26097d6fce02faa4db429d2650338e6e2bd..0e4ca8f77cb28b17b2e2f0e618c163d6eca0312e 100644
 --- a/src/skippy/execution-batch.cpp
 +++ b/src/skippy/execution-batch.cpp
 @@ -8,6 +8,7 @@
@@ -396,7 +397,7 @@ index ef02f3c04..a73e00a8a 100644
      }
      // Batched exports are sliced by request offset, which is the microbatch row
      // order only when llama decodes the batch with split_simple, so a stage that
-@@ -376,41 +384,156 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -376,47 +384,163 @@ enum skippy_status skippy_iteration_batch_sampled(
                  "iteration batch exceeds the native microbatch on an exporting stage");
          return SKIPPY_STATUS_INVALID_ARGUMENT;
      }
@@ -419,6 +420,12 @@ index ef02f3c04..a73e00a8a 100644
 -        if (requests[index].readout != nullptr && session->sampling_backend_enabled) {
 -            if (!skippy_retire_backend_sampling(session, out_error)) {
 -                return SKIPPY_STATUS_RUNTIME_ERROR;
+-            }
+-        } else if (requests[index].sample_last) {
+-            const enum skippy_status logprobs_status = skippy_retire_backend_sampling_for_logprobs(
+-                    session, requests[index].sampling, out_error);
+-            if (logprobs_status != SKIPPY_STATUS_OK) {
+-                return logprobs_status;
 -            }
 +        const auto & request = requests[index];
 +        const enum skippy_status usable_status = skippy_require_usable_session(request.session, out_error);
@@ -545,24 +552,31 @@ index ef02f3c04..a73e00a8a 100644
 +        if (settle_status != SKIPPY_STATUS_OK) return settle_status;
 +    }
 +
-+    // A reused lane may still have an in-graph sampler. Readouts need the
-+    // unmodified vocabulary row, without executing that sampler; multi-row
-+    // verification retires backend sampling only when the context cannot hold
-+    // every row of a sequence (otherwise backend sampling stays attached).
-+    const uint32_t max_outputs_per_seq = first->ctx->get_cparams().n_outputs_max_per_seq;
++    // Readouts and requested log probabilities need the unmodified vocabulary row.
++    // Verification can keep backend sampling when every row fits in one sequence.
++    const auto & cparams = first->ctx->get_cparams();
++    const uint32_t max_backend_rows = std::min(cparams.n_outputs_max_per_seq, cparams.n_ubatch);
 +    for (size_t index = 0; index < request_count; ++index) {
-+        auto * session = requests[index].session;
++        const auto & request = requests[index];
++        auto * session = request.session;
 +        auto & snap = predecode_guard.lanes[index];
 +        snap.session = session;
 +        snap.prev_sampling_backend_verifying = session->sampling_backend_verifying;
 +        snap.sampler_touched = true;
 +        const bool was_backend_enabled = session->sampling_backend_enabled;
-+        const bool retire_for_verify = verify_all && max_outputs_per_seq < requests[index].token_count;
-+        if (retire_for_verify || (requests[index].readout != nullptr && session->sampling_backend_enabled)) {
++        const bool retire_for_verify = verify_all && max_backend_rows < request.token_count;
++        enum skippy_status sampler_status = SKIPPY_STATUS_OK;
++        if (retire_for_verify || (request.readout != nullptr && was_backend_enabled)) {
 +            if (!skippy_retire_backend_sampling(session, out_error)) {
-+                return SKIPPY_STATUS_RUNTIME_ERROR;
++                sampler_status = SKIPPY_STATUS_RUNTIME_ERROR;
 +            }
-+            snap.retired_backend_sampler = was_backend_enabled && !session->sampling_backend_enabled;
++        } else if (request.sample_last) {
++            sampler_status = skippy_retire_backend_sampling_for_logprobs(
++                    session, request.sampling, out_error);
++        }
++        snap.retired_backend_sampler = was_backend_enabled && !session->sampling_backend_enabled;
++        if (sampler_status != SKIPPY_STATUS_OK) {
++            return sampler_status;
 +        }
 +        if (retire_for_verify) {
 +            session->sampling_backend_verifying = true;
@@ -572,7 +586,7 @@ index ef02f3c04..a73e00a8a 100644
      const size_t total_tokens = offsets.back();
      std::vector<llama_token> tokens(total_tokens);
      std::vector<llama_pos> positions(total_tokens*static_cast<size_t>(n_pos_per_embd));
-@@ -428,7 +551,7 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -434,7 +558,7 @@ enum skippy_status skippy_iteration_batch_sampled(
              seq_ids[flat] = &seq_values[flat];
              logits[flat] = request_exports ||
                      (request_logits && (request.sample_last || request.readout != nullptr) &&
@@ -581,7 +595,7 @@ index ef02f3c04..a73e00a8a 100644
              for (int32_t axis = 0; axis < n_pos_per_embd; ++axis) {
                  const size_t destination = static_cast<size_t>(axis)*total_tokens + flat;
                  if (request.positions != nullptr) {
-@@ -453,7 +576,12 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -459,7 +583,12 @@ enum skippy_status skippy_iteration_batch_sampled(
          logits.data(),
      };
      prepare_trace.end();
@@ -594,7 +608,7 @@ index ef02f3c04..a73e00a8a 100644
      if (!skippy_contain_native_failure(
                  out_error, [&] { decode_rc = first->ctx->decode(batch, graph_inputs); })) {
          return SKIPPY_STATUS_RUNTIME_ERROR;
-@@ -472,6 +600,10 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -478,6 +607,10 @@ enum skippy_status skippy_iteration_batch_sampled(
      // once every request's outputs are recorded
      std::vector<skippy_sample_request> samples;
      std::vector<size_t> sample_request_indexes;
@@ -605,7 +619,7 @@ index ef02f3c04..a73e00a8a 100644
      for (size_t request_index = 0; request_index < request_count; ++request_index) {
          const auto & request = requests[request_index];
          status = skippy_copy_batched_exports(
-@@ -485,7 +617,9 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -491,7 +624,9 @@ enum skippy_status skippy_iteration_batch_sampled(
          }
          request.session->sampling_backend_row_invalid = false;
          request.session->n_past += static_cast<int32_t>(request.token_count);
@@ -616,7 +630,7 @@ index ef02f3c04..a73e00a8a 100644
          if (request.readout != nullptr && request_logits) {
              const auto & readout = *request.readout;
              const int32_t row = static_cast<int32_t>(offsets[request_index + 1] - 1);
-@@ -496,7 +630,19 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -502,7 +637,19 @@ enum skippy_status skippy_iteration_batch_sampled(
                  return SKIPPY_STATUS_RUNTIME_ERROR;
              }
          }
@@ -637,7 +651,7 @@ index ef02f3c04..a73e00a8a 100644
              // Logits are indexed by the original batch row; llama.cpp handles
              // sparse output-row translation internally.
              samples.push_back({ request.session, request.sampling,
-@@ -504,6 +650,9 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -510,6 +657,9 @@ enum skippy_status skippy_iteration_batch_sampled(
              sample_request_indexes.push_back(request_index);
          }
      }
@@ -647,7 +661,7 @@ index ef02f3c04..a73e00a8a 100644
      const std::vector<llama_token> sampled = skippy_sample_requests(samples);
      const auto exhausted = std::find_if(sampled.begin(), sampled.end(), [](llama_token token) { return token < 0; });
      if (exhausted != sampled.end()) {
-@@ -520,6 +669,83 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -526,6 +676,83 @@ enum skippy_status skippy_iteration_batch_sampled(
      return skippy_success(out_error);
  }
  
@@ -732,7 +746,7 @@ index ef02f3c04..a73e00a8a 100644
          struct skippy_session * const * sessions,
          const llama_token * token_ids,
 diff --git a/src/skippy/runtime_support.h b/src/skippy/runtime_support.h
-index 1d0a807cd..939566c46 100644
+index 1d0a807cdcb4433f6e0c74eb21e6aac23f8ea1f0..939566c46df465eb4b8d6d76d455ad65c81bbc88 100644
 --- a/src/skippy/runtime_support.h
 +++ b/src/skippy/runtime_support.h
 @@ -50,6 +50,10 @@ bool skippy_verify_window_can_roll_back_in_place(
@@ -746,8 +760,82 @@ index 1d0a807cd..939566c46 100644
  enum skippy_status skippy_settle_inplace_verify_window(
          skippy_session * session,
          skippy_error ** out_error);
+diff --git a/src/skippy/tests/backend_sample_capacity.cpp b/src/skippy/tests/backend_sample_capacity.cpp
+index 91bc3181c64df58dc385578b30571850f2a83bef..3bd5c95bcd1116e535f6a647ccf956d97ff8990c 100644
+--- a/src/skippy/tests/backend_sample_capacity.cpp
++++ b/src/skippy/tests/backend_sample_capacity.cpp
+@@ -3,6 +3,7 @@
+ #include "llama-context.h"
+ #include "llama-vocab.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstdio>
+@@ -284,6 +285,52 @@ std::string json_escape(const std::string & input) {
+     return out;
+ }
+ 
++void shared_verify_retires_backend_sampling_only_for_logprobs(skippy_model * model) {
++    auto * with_logprobs = create(model);
++    auto * without_logprobs = create(model);
++    const auto plain = greedy();
++    auto recording = plain;
++    recording.flags |= SKIPPY_SAMPLING_FLAG_LOGPROBS;
++    recording.top_logprobs = 3;
++    skippy_error * error = nullptr;
++    for (auto * session : {with_logprobs, without_logprobs}) {
++        ok(skippy_session_configure_chat_sampling(session, &plain, "{\"grammar\":\"\"}", 0, &error), error);
++        CHECK(session->sampling_backend_enabled);
++        prefill(session);
++    }
++
++    const std::array<llama_token, 4> tokens = {7, 8, 9, 10};
++    std::array<llama_token, 4> output[2] = {};
++    size_t counts[2] = {};
++    skippy_status statuses[2] = {};
++    skippy_error * lane_errors[2] = {};
++    const skippy_verify_request requests[] = {
++        {with_logprobs, tokens.data(), tokens.size(), &recording,
++                output[0].data(), output[0].size(), &counts[0], &statuses[0], &lane_errors[0]},
++        {without_logprobs, tokens.data(), tokens.size(), &plain,
++                output[1].data(), output[1].size(), &counts[1], &statuses[1], &lane_errors[1]},
++    };
++    ok(skippy_verify_batch_sampled(requests, 2, &error), error);
++    ok(statuses[0], lane_errors[0]);
++    ok(statuses[1], lane_errors[1]);
++    CHECK(!with_logprobs->sampling_backend_enabled && with_logprobs->sampling_backend_retired);
++    CHECK(without_logprobs->sampling_backend_enabled && !without_logprobs->sampling_backend_retired);
++    CHECK(counts[0] > 0 && counts[0] <= output[0].size() && counts[0] == counts[1]);
++    CHECK(std::equal(output[0].begin(), output[0].begin() + counts[0], output[1].begin()));
++
++    std::array<skippy_token_logprobs, 4> entries{};
++    size_t logprob_count = 0;
++    ok(skippy_session_take_token_logprobs(with_logprobs, entries.data(), entries.size(),
++            &logprob_count, &error), error);
++    CHECK(logprob_count == counts[0]);
++    for (size_t index = 0; index < logprob_count; ++index) {
++        CHECK(entries[index].token == output[0][index]);
++        CHECK(entries[index].top_count == 3 && std::isfinite(entries[index].logprob));
++    }
++    ok(skippy_session_free(with_logprobs, &error), error);
++    ok(skippy_session_free(without_logprobs, &error), error);
++}
++
+ void verify_multi_row_backend_sampling(const char * fixture_path) {
+     auto config = skippy_runtime_config_default();
+     config.selected_backend_device = "CPU";
+@@ -566,6 +613,8 @@ void verify_multi_row_backend_sampling(const char * fixture_path) {
+         ok(skippy_session_free(session, &error), error);
+     }
+ 
++    shared_verify_retires_backend_sampling_only_for_logprobs(model);
++
+     // 6. Out-of-range/duplicate logit_bias, non-finite/boundary floats, and
+     //    partial backend chains must stay cleanly on CPU without aborting or
+     //    triggering spurious scheduler reserves.
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 9a404e742..a2bcad0fd 100644
+index 9a404e742e89ecfb4e688b934f14bc51c9eb458b..a2bcad0fd2d9e69bd42a3508548c479e2d34be51 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -1456,6 +1456,111 @@ void dense_resident_configuration(const char * path, skippy_runtime_config confi
@@ -873,7 +961,7 @@ index 9a404e742..a2bcad0fd 100644
      return 0;
  }
 diff --git a/src/skippy/tests/verify_rollback.cpp b/src/skippy/tests/verify_rollback.cpp
-index f479a8e4e..6b0d9b9ec 100644
+index f479a8e4ec0bb387d0f17c96d9319b7ec2976892..6b0d9b9ec169e46e27e13af886f7aa0970c24443 100644
 --- a/src/skippy/tests/verify_rollback.cpp
 +++ b/src/skippy/tests/verify_rollback.cpp
 @@ -7,6 +7,10 @@
@@ -1336,7 +1424,7 @@ index f479a8e4e..6b0d9b9ec 100644
      return 0;
  }
 diff --git a/src/skippy/verify_window.cpp b/src/skippy/verify_window.cpp
-index 1082344aa..030b5b262 100644
+index 1082344aa9d202ce96fbea156e89cc15a18658c9..030b5b26240aa6851a01536c1eefe1192719d083 100644
 --- a/src/skippy/verify_window.cpp
 +++ b/src/skippy/verify_window.cpp
 @@ -113,38 +113,31 @@ enum skippy_status skippy_reject_verify_checkpoint_depth(skippy_error ** out_err
@@ -1450,6 +1538,3 @@ index 1082344aa..030b5b262 100644
      try {
          session->verify_checkpoints.reserve(session->verify_checkpoints.size() + 1);
          status = skippy_copy_verify_state(session, checkpoint.state, out_error);
--- 
-2.54.0 (Apple Git-157)
-
