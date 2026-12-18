@@ -8,10 +8,10 @@ use crate::runtime_state::RuntimeState;
 use skippy_protocol::{BatchMixing, BatchPolicyKind, PrefillPrompts};
 use skippy_scheduler::step_plan::{
     CacheCaptureOffer, CacheCaptureShape, CaptureMode, ChunkGrid, ChunkOffer, DecodeRows,
-    GeneratingRequest, GenerationMode, HoldReason, MinChunk, OnlineStepCost, OutputBoundHint,
-    PartitionParams, PrefixKey, PrefixReuse, SetupAwarePartition, StallCap, StepClass,
-    StepCostModel, StepCostTerms, StepDecision, StepLimits, StepMixing, StepPolicy, StepShape,
-    StepTokens, StepView, Ubatch, WaitingPrompt,
+    EngineFacts, GeneratingRequest, GenerationMode, HoldReason, MinChunk, OnlineStepCost,
+    OutputBoundHint, PartitionParams, PrefixKey, PrefixReuse, SetupAwarePartition, StallCap,
+    StepClass, StepCostModel, StepCostTerms, StepDecision, StepLimits, StepMixing, StepPolicy,
+    StepShape, StepTokens, StepView, Ubatch, WaitingPrompt,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -298,16 +298,17 @@ impl StepPlannerState {
     }
 
     /// Whether the policy runs the pending prefix capture's next step now,
-    /// given the queued iterations it would displace.
+    /// given the queued iterations it would displace and off-primary wave facts.
     fn plan_capture_step(
         &mut self,
         queue: &VecDeque<DirectIteration>,
         limits: BatchLimits,
         offer: CacheCaptureOffer,
+        engine: EngineFacts,
     ) -> Option<StepDecision> {
         let queued = self.queued_view(queue, limits)?;
         let captures = [offer];
-        let view = queued.view(&captures)?;
+        let view = queued.view(&captures)?.with_engine(engine);
         let decision = self.policy.plan(&view, &self.cost).ok()?;
         (decision.class == StepClass::CacheCapture).then_some(decision)
     }
@@ -324,25 +325,31 @@ impl StepPlannerState {
         }
     }
 
-    /// Run the pending capture's next step when the policy admits it, and let
-    /// the cost model learn from the restores finished since the last step
-    /// and from the step itself. Returns the bytes the step copied; `None`
-    /// when nothing ran: queued prompt work comes before a background
-    /// capture, and the policy may hold the step to keep a generating
-    /// request's gap under the stall cap. A step that ran without copying is
-    /// bookkeeping — an ancestor probe pending on its thread — and its zero
-    /// tells the idle loop to wait instead of spinning.
+    /// Run the pending capture's next step when the policy admits it.
+    #[cfg(test)]
     pub(super) fn run_capture_step(
         &mut self,
         runtime: &mut RuntimeState,
         queue: &VecDeque<DirectIteration>,
         limits: BatchLimits,
     ) -> Option<u64> {
+        self.run_capture_step_with_engine(runtime, queue, limits, EngineFacts::default())
+    }
+
+    /// Run the pending capture's next step when the policy admits it, carrying
+    /// live engine facts (including active off-primary speculative cycling).
+    pub(super) fn run_capture_step_with_engine(
+        &mut self,
+        runtime: &mut RuntimeState,
+        queue: &VecDeque<DirectIteration>,
+        limits: BatchLimits,
+        engine: EngineFacts,
+    ) -> Option<u64> {
         self.observe_restores(runtime);
         let Some(offer) = runtime.prefix_capture_offer() else {
             return runtime.run_prefix_capture_step();
         };
-        self.plan_capture_step(queue, limits, offer)?;
+        self.plan_capture_step(queue, limits, offer, engine)?;
         let started = Instant::now();
         let copied = runtime.run_prefix_capture_step();
         let took = started.elapsed();

@@ -223,6 +223,12 @@ impl Share {
 pub struct EngineFacts {
     /// Rolling share of prompt tokens restored from the prefix cache.
     pub prefix_hit_ratio: Option<Share>,
+    /// Sessions currently cycling off-primary speculative drafting whose next
+    /// verify wave will arrive on the primary device even while
+    /// `view.generating()` is transiently empty.
+    pub off_primary_cycling: bool,
+    /// Predicted time until the next off-primary verify wave arrives, when known.
+    pub next_verify_wave_eta: Option<Duration>,
 }
 
 impl WaitingPrompt {

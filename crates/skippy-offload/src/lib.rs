@@ -6,7 +6,7 @@ pub mod plan;
 pub mod pool;
 pub mod scheduler;
 
-pub use device::{OffloadDevice, OffloadWorkload};
+pub use device::{DraftExecutionMode, OffloadDevice, OffloadWorkload};
 pub use plan::{
     ActiveDispatch, BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedOffloadCost,
     HintEta, HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy,

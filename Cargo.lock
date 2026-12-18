@@ -6504,7 +6504,9 @@ version = "0.80.0"
 dependencies = [
  "serde",
  "serde_json",
+ "skippy-ane-scheduler",
  "skippy-cache",
+ "skippy-offload",
  "skippy-runtime",
  "thiserror 2.0.21",
  "tokio",

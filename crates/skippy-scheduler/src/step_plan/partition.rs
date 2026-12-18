@@ -304,7 +304,9 @@ impl SetupAwarePartition {
                 .then_with(|| captures[a].order.cmp(&captures[b].order))
         });
         let no_prompt_offers = view.waiting().iter().all(|prompt| prompt.offer.is_none());
-        let generating_active = !view.generating().is_empty();
+        let direct_generating = !view.generating().is_empty();
+        let off_primary_cycling = view.engine().off_primary_cycling;
+        let generating_active = direct_generating || off_primary_cycling;
         let selected = ranked.iter().enumerate().find_map(|(pos, &idx)| {
             let offer = captures[idx];
             let is_shutdown = offer.urgency == CacheCaptureUrgency::Shutdown;
@@ -316,8 +318,17 @@ impl SetupAwarePartition {
             let predicted = cost.predict_capture(&CacheCaptureShape {
                 bytes: offer.bytes.get(),
             });
-            let admit =
-                is_shutdown || !generating_active || predicted <= self.last_effective_stall_cap;
+            let admit = if is_shutdown {
+                true
+            } else if direct_generating {
+                predicted <= self.last_effective_stall_cap
+            } else if off_primary_cycling {
+                view.engine()
+                    .next_verify_wave_eta
+                    .is_some_and(|eta| predicted <= eta)
+            } else {
+                true
+            };
             admit.then_some((pos, idx, predicted))
         });
         let Some((selected_pos, selected_idx, predicted)) = selected else {

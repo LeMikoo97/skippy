@@ -12,13 +12,14 @@ categories = ["concurrency", "artificial-intelligence"]
 [features]
 default = ["runtime"]
 runtime = ["dep:skippy-runtime"]
-ane-async = ["dep:tokio"]
+ane-async = ["skippy-ane-scheduler/ane-async"]
 scheduler-lab = ["runtime", "skippy-runtime/dynamic-native-runtime"]
 
 [dependencies]
+skippy-ane-scheduler = { path = "../skippy-ane-scheduler", version = "0.80.0" }
+skippy-offload = { path = "../skippy-offload", version = "0.80.0" }
 skippy-runtime = { path = "../skippy-runtime", version = "0.80.0", optional = true }
 thiserror = "2"
-tokio = { version = "1", features = ["sync", "time"], optional = true }
 
 [dev-dependencies]
 serde = { workspace = true }

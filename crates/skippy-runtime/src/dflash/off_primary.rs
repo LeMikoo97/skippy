@@ -8,19 +8,9 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
 
-/// Lock-free off-primary queue occupancy and service-time telemetry shared
-/// with the speculative wave scheduler.
-pub use skippy_offload::OffloadQueueEta as OffPrimaryQueueEta;
-
-/// Where draft proposals execute relative to the primary target device.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum DraftExecutionMode {
-    /// Draft runs on the primary target device, serialised with verification.
-    #[default]
-    InBand,
-    /// Draft executes concurrently on a separate device (2nd GPU, NPU, ANE).
-    OffPrimary,
-}
+/// Lock-free off-primary queue occupancy, service-time telemetry, and draft
+/// execution mode shared with the speculative wave scheduler.
+pub use skippy_offload::{DraftExecutionMode, OffloadQueueEta as OffPrimaryQueueEta};
 
 /// Checked `[rows, width]` hidden-state batch emitted by a body-only
 /// off-primary draft prior to primary-device output-head projection.

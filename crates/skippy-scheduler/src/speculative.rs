@@ -44,7 +44,7 @@ pub const DEFAULT_OFF_PRIMARY_GATHER_CAP: Duration = Duration::from_millis(10);
 /// singleton verify right before a peer arrives.
 pub const OFF_PRIMARY_ETA_JITTER_MARGIN: Duration = Duration::from_millis(1);
 
-pub use skippy_runtime::{DraftExecutionMode, OffPrimaryQueueEta};
+pub use skippy_offload::{DraftExecutionMode, OffloadQueueEta as OffPrimaryQueueEta};
 
 /// Execution domain separating independent speculative cost models.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

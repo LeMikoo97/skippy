@@ -4,8 +4,7 @@
 //! the same [`IterationPlan`], while `skippy-serving` translates work items into
 //! native ABI requests.
 
-pub mod ane_plan;
-pub mod ane_scheduler;
+pub use skippy_ane_scheduler::{ane_plan, ane_scheduler};
 mod cache_policy;
 mod capacity;
 mod config;

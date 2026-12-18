@@ -23,14 +23,31 @@ pub(super) fn step_prefix_capture(
     runtime: &mut RuntimeState,
     queue: &VecDeque<DirectIteration>,
     limits: BatchLimits,
+    engine: skippy_scheduler::step_plan::EngineFacts,
 ) -> Option<u64> {
     match planner {
-        Some(planner) => planner.run_capture_step(runtime, queue, limits),
+        Some(planner) => planner.run_capture_step_with_engine(runtime, queue, limits, engine),
         None => runtime.run_prefix_capture_step(),
     }
 }
 
 impl SchedulerWorker {
+    pub(super) fn capture_engine_facts(&self) -> skippy_scheduler::step_plan::EngineFacts {
+        let has_waiting_verify = !self.verifications.is_empty();
+        let off_primary_cycling =
+            has_waiting_verify || self.direct_sessions.off_primary_speculating() > 0;
+        let next_verify_wave_eta = if has_waiting_verify {
+            Some(Duration::ZERO)
+        } else {
+            None
+        };
+        skippy_scheduler::step_plan::EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling,
+            next_verify_wave_eta,
+        }
+    }
+
     /// Give already-queued requests priority over the next checkpoint copy:
     /// a command is handled first, and a queued prompt runs before a capture
     /// step, as the step policy would hold a background capture for it anyway.
@@ -47,34 +64,39 @@ impl SchedulerWorker {
         if !runtime.has_prefix_capture_work() {
             return true;
         }
-        match self.commands.try_recv() {
-            Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
-                drop(runtime);
-                self.begin_shutdown();
-                self.fail_all(InferenceError::backend("iteration scheduler stopped"));
-                false
-            }
-            Ok(command) => {
-                drop(runtime);
-                self.handle_command(command);
-                true
-            }
-            Err(std_mpsc::TryRecvError::Empty) => {
-                if self
-                    .direct_iterations
-                    .iter()
-                    .any(|request| matches!(request.work, IterationWork::Prompt(_)))
-                {
+        loop {
+            match self.commands.try_recv() {
+                Ok(SchedulerCommand::OffPrimaryPeerExited) => continue,
+                Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
+                    drop(runtime);
+                    self.begin_shutdown();
+                    self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+                    return false;
+                }
+                Ok(command) => {
+                    drop(runtime);
+                    self.handle_command(command);
                     return true;
                 }
-                let limits = self.batch_limits();
-                let _ = step_prefix_capture(
-                    self.step_planner.as_mut(),
-                    &mut runtime,
-                    &self.direct_iterations,
-                    limits,
-                );
-                true
+                Err(std_mpsc::TryRecvError::Empty) => {
+                    if self
+                        .direct_iterations
+                        .iter()
+                        .any(|request| matches!(request.work, IterationWork::Prompt(_)))
+                    {
+                        return true;
+                    }
+                    let limits = self.batch_limits();
+                    let engine = self.capture_engine_facts();
+                    let _ = step_prefix_capture(
+                        self.step_planner.as_mut(),
+                        &mut runtime,
+                        &self.direct_iterations,
+                        limits,
+                        engine,
+                    );
+                    return true;
+                }
             }
         }
     }
@@ -82,11 +104,13 @@ impl SchedulerWorker {
     fn advance_prefix_capture(&mut self) -> Option<u64> {
         let mut runtime = try_lock_runtime(&self.runtime)?;
         let limits = self.batch_limits();
+        let engine = self.capture_engine_facts();
         step_prefix_capture(
             self.step_planner.as_mut(),
             &mut runtime,
             &self.direct_iterations,
             limits,
+            engine,
         )
     }
 
@@ -100,6 +124,7 @@ impl SchedulerWorker {
     pub(super) fn wait_idle(&mut self) -> bool {
         loop {
             match self.commands.try_recv() {
+                Ok(SchedulerCommand::OffPrimaryPeerExited) => continue,
                 Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
                     self.begin_shutdown();
                     return false;

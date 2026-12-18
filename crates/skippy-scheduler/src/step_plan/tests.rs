@@ -1722,3 +1722,64 @@ fn online_step_cost_learns_cache_io_and_compares_restore_against_prefill() {
     assert!(!fixed.restore_beats_prefill(&slow_restore, 512, 512));
     assert!(!fixed.restore_beats_prefill(&fast_restore, 0, 0));
 }
+
+#[test]
+fn off_primary_cycling_gates_non_shutdown_cache_captures_by_wave_eta() {
+    let cost = FixedStepCost::GB10_QWEN35_4B;
+    let background = [capture_offer(
+        1,
+        16,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let shutdown = [capture_offer(
+        1,
+        16,
+        CacheCaptureUrgency::Shutdown,
+        CacheCaptureKind::Full,
+    )];
+
+    let mut policy = SetupAwarePartition::new(PartitionParams::shortest_first());
+
+    // Without an ETA budget, active off-primary waves hold background captures.
+    let no_eta_view = StepView::new_with_captures(&[], &[], &background, limits())
+        .unwrap()
+        .with_engine(EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling: true,
+            next_verify_wave_eta: None,
+        });
+    assert!(policy.plan(&no_eta_view, &cost).is_err());
+
+    // Tight ETA holds a capture that exceeds the remaining overlap gap.
+    let tight_eta_view = StepView::new_with_captures(&[], &[], &background, limits())
+        .unwrap()
+        .with_engine(EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling: true,
+            next_verify_wave_eta: Some(Duration::from_micros(100)),
+        });
+    assert!(policy.plan(&tight_eta_view, &cost).is_err());
+
+    // Generous ETA admits a capture that fits cleanly inside the gap.
+    let fit_eta_view = StepView::new_with_captures(&[], &[], &background, limits())
+        .unwrap()
+        .with_engine(EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling: true,
+            next_verify_wave_eta: Some(Duration::from_secs(1)),
+        });
+    let admitted = policy.plan(&fit_eta_view, &cost).unwrap();
+    assert_eq!(admitted.class, StepClass::CacheCapture);
+
+    // Shutdown captures are always admitted even while off-primary waves cycle.
+    let shutdown_view = StepView::new_with_captures(&[], &[], &shutdown, limits())
+        .unwrap()
+        .with_engine(EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling: true,
+            next_verify_wave_eta: None,
+        });
+    let shutdown_decision = policy.plan(&shutdown_view, &cost).unwrap();
+    assert_eq!(shutdown_decision.class, StepClass::CacheCapture);
+}
