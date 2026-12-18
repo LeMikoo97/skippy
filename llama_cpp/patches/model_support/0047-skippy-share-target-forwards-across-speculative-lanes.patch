@@ -1,17 +1,21 @@
-From 000c7c8d67b45b61d125161547a253dbf3286da4 Mon Sep 17 00:00:00 2001
+From a4e7de011913a45507b7fc57feb0be971c7c6460 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 14 Dec 2026 18:12:04 +1100
 Subject: [PATCH] skippy: share target forwards across speculative lanes
 
 ---
  include/skippy/common.h               |   2 +-
- include/skippy/execution.h            |  24 +++
- src/skippy/batch_sampling.cpp         | 116 +++++++++---
- src/skippy/batch_sampling.h           |  20 +++
- src/skippy/execution-batch.cpp        | 143 +++++++++++++--
- src/skippy/tests/sampling_history.cpp |  43 +++++
- src/skippy/tests/verify_rollback.cpp  | 245 +++++++++++++++++++++++++-
- 7 files changed, 545 insertions(+), 48 deletions(-)
+ include/skippy/execution.h            |  24 ++
+ src/skippy/activation.cpp             |  31 +++
+ src/skippy/activation_internal.h      |   4 +
+ src/skippy/batch_sampling.cpp         | 116 ++++++--
+ src/skippy/batch_sampling.h           |  20 ++
+ src/skippy/execution-batch.cpp        | 271 ++++++++++++++++--
+ src/skippy/runtime_support.h          |   4 +
+ src/skippy/tests/sampling_history.cpp |  43 +++
+ src/skippy/tests/verify_rollback.cpp  | 384 +++++++++++++++++++++++++-
+ src/skippy/verify_window.cpp          |  71 +++--
+ 11 files changed, 891 insertions(+), 79 deletions(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
 index 837d41ff4..239b0ca9c 100644
@@ -61,6 +65,63 @@ index bf9fb497c..5acc63909 100644
  /**
   * @brief Executes mixed prefill chunks and decode tokens in one model iteration.
   *
+diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
+index 885b602e9..371c84001 100644
+--- a/src/skippy/activation.cpp
++++ b/src/skippy/activation.cpp
+@@ -108,6 +108,37 @@ bool skippy_verify_window_can_roll_back_in_place(
+     return llm_arch_supports_rs_rollback(session->ctx->get_model().arch);
+ }
+ 
++enum skippy_status skippy_validate_checkpoint_verify_window(
++        const skippy_session * session,
++        size_t token_count,
++        skippy_error ** out_error) {
++    const enum skippy_status usable_status = skippy_require_usable_session(session, out_error);
++    if (usable_status != SKIPPY_STATUS_OK) {
++        return usable_status;
++    }
++    if (!skippy_memory_needs_verify_checkpoint(session->ctx->get_memory())) {
++        return SKIPPY_STATUS_OK;
++    }
++    const bool has_live_inplace = session->inplace_verify_window.valid &&
++            session->n_past != session->inplace_verify_window.token_start;
++    const bool quiescent = !has_live_inplace && session->verify_checkpoints.empty();
++    bool settle_pushes_checkpoint = false;
++    const enum skippy_status settle_status =
++            skippy_validate_settle_inplace_verify_window(session, out_error, &settle_pushes_checkpoint);
++    if (settle_status != SKIPPY_STATUS_OK) {
++        return settle_status;
++    }
++    if (quiescent && skippy_verify_window_can_roll_back_in_place(session, token_count)) {
++        return SKIPPY_STATUS_OK;
++    }
++    const size_t projected_checkpoints =
++            session->verify_checkpoints.size() + (settle_pushes_checkpoint ? 1 : 0);
++    if (projected_checkpoints >= skippy_max_verify_checkpoints) {
++        return skippy_reject_verify_checkpoint_depth(out_error);
++    }
++    return SKIPPY_STATUS_OK;
++}
++
+ enum skippy_status skippy_checkpoint_verify_window(
+         skippy_session * session,
+         const llama_token * token_ids,
+diff --git a/src/skippy/activation_internal.h b/src/skippy/activation_internal.h
+index 29674ebda..898d57487 100644
+--- a/src/skippy/activation_internal.h
++++ b/src/skippy/activation_internal.h
+@@ -36,6 +36,10 @@ void * skippy_activation_part_payload(
+         const skippy_activation_desc * desc,
+         void * payload,
+         const skippy_activation_part_desc * part);
++enum skippy_status skippy_validate_checkpoint_verify_window(
++        const skippy_session * session,
++        size_t token_count,
++        skippy_error ** out_error);
+ enum skippy_status skippy_checkpoint_verify_window(
+         skippy_session * session,
+         const llama_token * token_ids,
 diff --git a/src/skippy/batch_sampling.cpp b/src/skippy/batch_sampling.cpp
 index 0b01db542..1da5f1dd8 100644
 --- a/src/skippy/batch_sampling.cpp
@@ -267,10 +328,18 @@ index 0c253ca71..75b697d3f 100644
 +        const std::vector<skippy_verify_sample_lane> & lanes,
 +        struct skippy_error ** out_error);
 diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
-index ef02f3c04..a5aabd3fa 100644
+index ef02f3c04..3774cb3d3 100644
 --- a/src/skippy/execution-batch.cpp
 +++ b/src/skippy/execution-batch.cpp
-@@ -244,7 +244,7 @@ bool skippy_model_supports_causal_readout(const struct skippy_model * model) {
+@@ -8,6 +8,7 @@
+ #include "skippy/sampling_internal.h"
+ #include "skippy/selected_logits.h"
+ #include "skippy/trace_scope.h"
++#include "skippy/verify_window.h"
+ 
+ #include "llama-arch.h"
+ #include "llama-context.h"
+@@ -244,7 +245,7 @@ bool skippy_model_supports_causal_readout(const struct skippy_model * model) {
              model->model->hparams.causal_attn && !llama_model_is_diffusion(model->model);
  }
  
@@ -279,7 +348,7 @@ index ef02f3c04..a5aabd3fa 100644
          const struct skippy_iteration_request * requests,
          size_t request_count,
          struct skippy_activation_desc * output_descs,
-@@ -255,10 +255,13 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -255,10 +256,13 @@ enum skippy_status skippy_iteration_batch_sampled(
          llama_token * out_predicted_tokens,
          size_t sampled_output_capacity,
          size_t * out_sampled_output_count,
@@ -295,7 +364,7 @@ index ef02f3c04..a5aabd3fa 100644
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
                  "requests, request_count, and out_sampled_output_count are required");
          return SKIPPY_STATUS_INVALID_ARGUMENT;
-@@ -345,7 +348,11 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -345,7 +349,11 @@ enum skippy_status skippy_iteration_batch_sampled(
              return SKIPPY_STATUS_INVALID_ARGUMENT;
          }
          offsets[index + 1] = offsets[index] + request.token_count;
@@ -308,7 +377,7 @@ index ef02f3c04..a5aabd3fa 100644
      }
      // Batched exports are sliced by request offset, which is the microbatch row
      // order only when llama decodes the batch with split_simple, so a stage that
-@@ -376,36 +383,48 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -376,41 +384,156 @@ enum skippy_status skippy_iteration_batch_sampled(
                  "iteration batch exceeds the native microbatch on an exporting stage");
          return SKIPPY_STATUS_INVALID_ARGUMENT;
      }
@@ -322,41 +391,34 @@ index ef02f3c04..a5aabd3fa 100644
          return SKIPPY_STATUS_BUFFER_TOO_SMALL;
      }
 -    *out_sampled_output_count = sampled_count;
-+    if (out_sampled_output_count != nullptr) {
-+        *out_sampled_output_count = sampled_count;
-+    }
  
-     // A reused lane may still have an in-graph sampler. Readouts need the
+-    // A reused lane may still have an in-graph sampler. Readouts need the
 -    // unmodified vocabulary row, without executing that sampler. Detaching
 -    // preserves sampler history and does not accept or generate a token.
-+    // unmodified vocabulary row, without executing that sampler; multi-row
-+    // verification retires backend sampling only when the context cannot hold
-+    // every row of a sequence (otherwise backend sampling stays attached).
-+    const uint32_t max_outputs_per_seq = first->ctx->get_cparams().n_outputs_max_per_seq;
      for (size_t index = 0; index < request_count; ++index) {
-         auto * session = requests[index].session;
+-        auto * session = requests[index].session;
 -        if (requests[index].readout != nullptr && session->sampling_backend_enabled) {
-+        const bool retire_for_verify = verify_all && max_outputs_per_seq < requests[index].token_count;
-+        if (retire_for_verify || (requests[index].readout != nullptr && session->sampling_backend_enabled)) {
-             if (!skippy_retire_backend_sampling(session, out_error)) {
-                 return SKIPPY_STATUS_RUNTIME_ERROR;
-             }
-         }
-+        if (retire_for_verify) {
-+            session->sampling_backend_verifying = true;
+-            if (!skippy_retire_backend_sampling(session, out_error)) {
+-                return SKIPPY_STATUS_RUNTIME_ERROR;
+-            }
++        const auto & request = requests[index];
++        const enum skippy_status usable_status = skippy_require_usable_session(request.session, out_error);
++        if (usable_status != SKIPPY_STATUS_OK) {
++            return usable_status;
 +        }
-     }
- 
-     // This decode overwrites any pending verify window's rollback snapshots.
-     for (size_t index = 0; index < request_count; ++index) {
++        const enum skippy_status preflight_status = verify_all
++                ? skippy_validate_checkpoint_verify_window(request.session, request.token_count, out_error)
++                : skippy_validate_settle_inplace_verify_window(request.session, out_error);
++        if (preflight_status != SKIPPY_STATUS_OK) {
++            return preflight_status;
+         }
+-    }
+-
+-    // This decode overwrites any pending verify window's rollback snapshots.
+-    for (size_t index = 0; index < request_count; ++index) {
 -        const enum skippy_status settle_status =
 -                skippy_settle_inplace_verify_window(requests[index].session, out_error);
-+        const auto & request = requests[index];
-+        const enum skippy_status settle_status = verify_all
-+                ? skippy_checkpoint_verify_window(request.session, request.token_ids,
-+                        request.token_count, nullptr, nullptr, out_error)
-+                : skippy_settle_inplace_verify_window(request.session, out_error);
-         if (settle_status != SKIPPY_STATUS_OK) return settle_status;
+-        if (settle_status != SKIPPY_STATUS_OK) return settle_status;
      }
  
      skippy_graph_build_inputs graph_inputs = skippy_graph_build_inputs_from_config(
@@ -366,7 +428,132 @@ index ef02f3c04..a5aabd3fa 100644
      std::vector<std::vector<uint8_t>> frontier_storage;
      enum skippy_status status = skippy_build_batched_frontier(
              requests, request_count, offsets, graph_inputs, frontier_storage, out_error);
-@@ -428,7 +447,7 @@ enum skippy_status skippy_iteration_batch_sampled(
+     if (status != SKIPPY_STATUS_OK) return status;
+ 
++    struct lane_predecode_snapshot {
++        skippy_session * session = nullptr;
++        bool checkpoint_touched = false;
++        size_t prev_checkpoint_count = 0;
++        bool prev_inplace_valid = false;
++        bool has_saved_unstarted_inplace = false;
++        skippy_verify_checkpoint saved_unstarted_inplace;
++        uint64_t prev_in_place_count = 0;
++        uint64_t prev_checkpointed_count = 0;
++
++        bool sampler_touched = false;
++        bool prev_sampling_backend_verifying = false;
++        bool retired_backend_sampler = false;
++    };
++
++    struct predecode_transaction_guard {
++        std::vector<lane_predecode_snapshot> lanes;
++        bool committed = false;
++
++        explicit predecode_transaction_guard(size_t count) : lanes(count) {}
++
++        void commit() { committed = true; }
++
++        ~predecode_transaction_guard() {
++            if (committed) {
++                return;
++            }
++            for (auto it = lanes.rbegin(); it != lanes.rend(); ++it) {
++                auto * session = it->session;
++                if (session == nullptr) {
++                    continue;
++                }
++                if (it->checkpoint_touched) {
++                    while (session->verify_checkpoints.size() > it->prev_checkpoint_count) {
++                        auto cp = std::move(session->verify_checkpoints.back());
++                        session->verify_checkpoints.pop_back();
++                        if (it->prev_inplace_valid &&
++                                !it->has_saved_unstarted_inplace &&
++                                session->verify_checkpoints.size() == it->prev_checkpoint_count &&
++                                cp.state_offset == 1) {
++                            std::swap(session->inplace_verify_window.token_ids, cp.token_ids);
++                            std::swap(session->inplace_verify_window.input_payload, cp.input_payload);
++                            session->inplace_verify_window.has_activation_input = cp.has_activation_input;
++                            session->inplace_verify_window.input_desc = cp.input_desc;
++                            session->inplace_verify_window.token_start = cp.token_start;
++                            session->inplace_verify_window.token_count = cp.token_count;
++                            session->inplace_verify_window.state_offset = 0;
++                            session->inplace_verify_window.valid = true;
++                        }
++                        skippy_recycle_verify_checkpoint(session, std::move(cp));
++                    }
++                    if (it->has_saved_unstarted_inplace) {
++                        session->inplace_verify_window = std::move(it->saved_unstarted_inplace);
++                    } else if (!it->prev_inplace_valid) {
++                        session->inplace_verify_window.valid = false;
++                    } else if (session->verify_checkpoints.size() == it->prev_checkpoint_count &&
++                               !session->inplace_verify_window.valid) {
++                        session->inplace_verify_window.valid = true;
++                    }
++                    session->verify_windows_in_place = it->prev_in_place_count;
++                    session->verify_windows_checkpointed = it->prev_checkpointed_count;
++                }
++                if (it->sampler_touched) {
++                    session->sampling_backend_verifying = it->prev_sampling_backend_verifying;
++                    if (it->retired_backend_sampler) {
++                        session->reset_required = true;
++                    }
++                }
++            }
++        }
++    } predecode_guard(request_count);
++
++    // Settle or checkpoint verify windows before retiring backend sampling so
++    // checkpoint errors leave every lane's sampler untouched.
++    for (size_t index = 0; index < request_count; ++index) {
++        const auto & request = requests[index];
++        auto & snap = predecode_guard.lanes[index];
++        snap.session = request.session;
++        snap.prev_checkpoint_count = request.session->verify_checkpoints.size();
++        snap.prev_inplace_valid = request.session->inplace_verify_window.valid;
++        snap.prev_in_place_count = request.session->verify_windows_in_place;
++        snap.prev_checkpointed_count = request.session->verify_windows_checkpointed;
++        if (snap.prev_inplace_valid &&
++                request.session->n_past == request.session->inplace_verify_window.token_start) {
++            snap.saved_unstarted_inplace = std::move(request.session->inplace_verify_window);
++            request.session->inplace_verify_window.valid = false;
++            snap.has_saved_unstarted_inplace = true;
++        }
++        snap.checkpoint_touched = true;
++        const enum skippy_status settle_status = verify_all
++                ? skippy_checkpoint_verify_window(request.session, request.token_ids,
++                        request.token_count, nullptr, nullptr, out_error)
++                : skippy_settle_inplace_verify_window(request.session, out_error);
++        if (settle_status != SKIPPY_STATUS_OK) return settle_status;
++    }
++
++    // A reused lane may still have an in-graph sampler. Readouts need the
++    // unmodified vocabulary row, without executing that sampler; multi-row
++    // verification retires backend sampling only when the context cannot hold
++    // every row of a sequence (otherwise backend sampling stays attached).
++    const uint32_t max_outputs_per_seq = first->ctx->get_cparams().n_outputs_max_per_seq;
++    for (size_t index = 0; index < request_count; ++index) {
++        auto * session = requests[index].session;
++        auto & snap = predecode_guard.lanes[index];
++        snap.session = session;
++        snap.prev_sampling_backend_verifying = session->sampling_backend_verifying;
++        snap.sampler_touched = true;
++        const bool was_backend_enabled = session->sampling_backend_enabled;
++        const bool retire_for_verify = verify_all && max_outputs_per_seq < requests[index].token_count;
++        if (retire_for_verify || (requests[index].readout != nullptr && session->sampling_backend_enabled)) {
++            if (!skippy_retire_backend_sampling(session, out_error)) {
++                return SKIPPY_STATUS_RUNTIME_ERROR;
++            }
++            snap.retired_backend_sampler = was_backend_enabled && !session->sampling_backend_enabled;
++        }
++        if (retire_for_verify) {
++            session->sampling_backend_verifying = true;
++        }
++    }
++
+     const size_t total_tokens = offsets.back();
+     std::vector<llama_token> tokens(total_tokens);
+     std::vector<llama_pos> positions(total_tokens*static_cast<size_t>(n_pos_per_embd));
+@@ -428,7 +551,7 @@ enum skippy_status skippy_iteration_batch_sampled(
              seq_ids[flat] = &seq_values[flat];
              logits[flat] = request_exports ||
                      (request_logits && (request.sample_last || request.readout != nullptr) &&
@@ -375,15 +562,20 @@ index ef02f3c04..a5aabd3fa 100644
              for (int32_t axis = 0; axis < n_pos_per_embd; ++axis) {
                  const size_t destination = static_cast<size_t>(axis)*total_tokens + flat;
                  if (request.positions != nullptr) {
-@@ -454,6 +473,7 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -453,7 +576,12 @@ enum skippy_status skippy_iteration_batch_sampled(
+         logits.data(),
      };
      prepare_trace.end();
++    if (out_sampled_output_count != nullptr) {
++        *out_sampled_output_count = sampled_count;
++    }
++    predecode_guard.commit();
      int32_t decode_rc = 0;
 +    if (execution_started != nullptr) *execution_started = true;
      if (!skippy_contain_native_failure(
                  out_error, [&] { decode_rc = first->ctx->decode(batch, graph_inputs); })) {
          return SKIPPY_STATUS_RUNTIME_ERROR;
-@@ -472,6 +492,10 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -472,6 +600,10 @@ enum skippy_status skippy_iteration_batch_sampled(
      // once every request's outputs are recorded
      std::vector<skippy_sample_request> samples;
      std::vector<size_t> sample_request_indexes;
@@ -394,7 +586,7 @@ index ef02f3c04..a5aabd3fa 100644
      for (size_t request_index = 0; request_index < request_count; ++request_index) {
          const auto & request = requests[request_index];
          status = skippy_copy_batched_exports(
-@@ -485,7 +509,9 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -485,7 +617,9 @@ enum skippy_status skippy_iteration_batch_sampled(
          }
          request.session->sampling_backend_row_invalid = false;
          request.session->n_past += static_cast<int32_t>(request.token_count);
@@ -405,7 +597,7 @@ index ef02f3c04..a5aabd3fa 100644
          if (request.readout != nullptr && request_logits) {
              const auto & readout = *request.readout;
              const int32_t row = static_cast<int32_t>(offsets[request_index + 1] - 1);
-@@ -496,7 +522,17 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -496,7 +630,17 @@ enum skippy_status skippy_iteration_batch_sampled(
                  return SKIPPY_STATUS_RUNTIME_ERROR;
              }
          }
@@ -424,7 +616,7 @@ index ef02f3c04..a5aabd3fa 100644
              // Logits are indexed by the original batch row; llama.cpp handles
              // sparse output-row translation internally.
              samples.push_back({ request.session, request.sampling,
-@@ -504,6 +540,9 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -504,6 +648,9 @@ enum skippy_status skippy_iteration_batch_sampled(
              sample_request_indexes.push_back(request_index);
          }
      }
@@ -434,7 +626,7 @@ index ef02f3c04..a5aabd3fa 100644
      const std::vector<llama_token> sampled = skippy_sample_requests(samples);
      const auto exhausted = std::find_if(sampled.begin(), sampled.end(), [](llama_token token) { return token < 0; });
      if (exhausted != sampled.end()) {
-@@ -520,6 +559,78 @@ enum skippy_status skippy_iteration_batch_sampled(
+@@ -520,6 +667,78 @@ enum skippy_status skippy_iteration_batch_sampled(
      return skippy_success(out_error);
  }
  
@@ -513,6 +705,21 @@ index ef02f3c04..a5aabd3fa 100644
  enum skippy_status skippy_decode_step_frame_batch_sampled(
          struct skippy_session * const * sessions,
          const llama_token * token_ids,
+diff --git a/src/skippy/runtime_support.h b/src/skippy/runtime_support.h
+index 1d0a807cd..939566c46 100644
+--- a/src/skippy/runtime_support.h
++++ b/src/skippy/runtime_support.h
+@@ -50,6 +50,10 @@ bool skippy_verify_window_can_roll_back_in_place(
+ void skippy_clear_verify_windows(skippy_session * session);
+ // Turns a decoded in-place verify window into a host checkpoint before
+ // another decode overwrites its rollback snapshots. A no-op otherwise.
++enum skippy_status skippy_validate_settle_inplace_verify_window(
++        const skippy_session * session,
++        skippy_error ** out_error,
++        bool * out_will_checkpoint = nullptr);
+ enum skippy_status skippy_settle_inplace_verify_window(
+         skippy_session * session,
+         skippy_error ** out_error);
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
 index 9a404e742..2b240a83c 100644
 --- a/src/skippy/tests/sampling_history.cpp
@@ -574,20 +781,21 @@ index 9a404e742..2b240a83c 100644
      return 0;
  }
 diff --git a/src/skippy/tests/verify_rollback.cpp b/src/skippy/tests/verify_rollback.cpp
-index f479a8e4e..2b3a3f855 100644
+index f479a8e4e..ad28a0b28 100644
 --- a/src/skippy/tests/verify_rollback.cpp
 +++ b/src/skippy/tests/verify_rollback.cpp
-@@ -7,6 +7,9 @@
+@@ -7,6 +7,10 @@
  #include "log_gate.h"
  static const skippy::log_gate::installer skippy_log_gate_installer{};
  #include "../runtime_types.h"
 +#include "../state_memory.h"
++#include "../verify_window.h"
 +#include "llama-memory-recurrent.h"
 +#include "ggml-backend.h"
  
  #include <cstdio>
  #include <cstdlib>
-@@ -23,6 +26,7 @@ constexpr size_t WINDOW = 5;
+@@ -23,6 +27,7 @@ constexpr size_t WINDOW = 5;
  constexpr size_t GENERATED = 48;
  // Proposal index rejected in successive windows; -1 accepts every row.
  constexpr int REJECTIONS[] = {-1, 0, 3, 1, -1, 2};
@@ -595,7 +803,7 @@ index f479a8e4e..2b3a3f855 100644
  
  void ok(skippy_status status, skippy_error * error) {
      if (status != SKIPPY_STATUS_OK) {
-@@ -32,11 +36,13 @@ void ok(skippy_status status, skippy_error * error) {
+@@ -32,11 +37,13 @@ void ok(skippy_status status, skippy_error * error) {
      skippy_error_free(error);
  }
  
@@ -611,7 +819,7 @@ index f479a8e4e..2b3a3f855 100644
      skippy_model * model = nullptr;
      skippy_error * error = nullptr;
      ok(skippy_model_open(path, &config, &model, &error), error);
-@@ -52,6 +58,7 @@ skippy_session * create(skippy_model * model) {
+@@ -51,6 +58,7 @@ skippy_session * create(skippy_model * model) {
  }
  
  void prefill(skippy_session * session, const std::vector<llama_token> & tokens) {
@@ -619,7 +827,7 @@ index f479a8e4e..2b3a3f855 100644
      size_t bytes = 0;
      skippy_error * error = nullptr;
      ok(skippy_prefill_chunk(session, tokens.data(), tokens.size(), nullptr, 0, nullptr, 0, &bytes, &error), error);
-@@ -78,13 +85,13 @@ struct Reference {
+@@ -78,13 +86,13 @@ struct Reference {
      std::vector<size_t> state_sizes;
  };
  
@@ -636,7 +844,7 @@ index f479a8e4e..2b3a3f855 100644
      while (result.tokens.size() < GENERATED + 2 * WINDOW) {
          current = decode(session, current);
          result.tokens.push_back(current);
-@@ -354,9 +360,233 @@ void release(skippy_model * model) {
+@@ -354,9 +362,369 @@ void release(skippy_model * model) {
      ok(skippy_model_free(model, &error), error);
  }
  
@@ -856,6 +1064,142 @@ index f479a8e4e..2b3a3f855 100644
 +    std::fprintf(stderr, "delayed peer repair: mode=%u independent recurrent rollback preserved\n", mode);
 +}
 +
++// A late lane failure during pre-decode setup must leave earlier lanes with
++// unchanged checkpoints, in-place windows, and intact samplers.
++void late_predecode_failure_preserves_prior_lanes(const char * path, bool sliding_window) {
++    skippy_sampling_config sampling{};
++    sampling.version = 1;
++    sampling.flags = SKIPPY_SAMPLING_FLAG_ENABLED;
++    sampling.temperature = 0.0f;
++    sampling.repeat_penalty = 1.0f;
++    sampling.reasoning_budget_tokens = -1;
++    sampling.seed = 42;
++
++    // Case 1: Host-checkpointed mode, clean lane 0 paired with saturated lane 1.
++    {
++        auto * model = open(path, 1, 2);
++        const std::vector<llama_token> prompts[2] = {PROMPT, {1, 6, 10, 2, 8, 11, 3, 13}};
++        const Reference expected[2] = {reference(model, prompts[0]), reference(model, prompts[1])};
++        skippy_session * sessions[2] = {create(model), create(model)};
++        for (size_t lane = 0; lane < 2; ++lane) {
++            prefill(sessions[lane], std::vector<llama_token>(prompts[lane].begin(), prompts[lane].end() - 1));
++        }
++        llama_token predicted0 = -1;
++        size_t bytes = 0;
++        skippy_error * error = nullptr;
++        ok(skippy_decode_step_sampled(sessions[0], prompts[0].back(), &sampling, nullptr, 0, nullptr, 0,
++                &bytes, &predicted0, &error), error);
++        CHECK(predicted0 == expected[0].tokens[0]);
++
++        sessions[1]->verify_checkpoints.resize(skippy_max_verify_checkpoints);
++        auto * const sampler_before = sessions[0]->sampler;
++        const bool backend_before = sessions[0]->sampling_backend_enabled;
++        const bool retired_before = sessions[0]->sampling_backend_retired;
++        const bool verifying_before = sessions[0]->sampling_backend_verifying;
++        const int32_t npast_before = sessions[0]->n_past;
++
++        const auto win0 = window_of(predicted0, expected[0].tokens, 1, WINDOW - 1, -1);
++        const auto win1 = window_of(prompts[1].back(), expected[1].tokens, 0, WINDOW - 1, -1);
++        std::vector<llama_token> out0(WINDOW), out1(WINDOW);
++        size_t counts[2] = {99, 99};
++        const skippy_verify_request requests[2] = {
++            {sessions[0], win0.data(), WINDOW, &sampling, out0.data(), WINDOW, &counts[0]},
++            {sessions[1], win1.data(), WINDOW, &sampling, out1.data(), WINDOW, &counts[1]},
++        };
++        error = nullptr;
++        CHECK(skippy_verify_batch_sampled(requests, 2, &error) == SKIPPY_STATUS_UNSUPPORTED);
++        skippy_error_free(error);
++        CHECK(counts[0] == 0 && counts[1] == 0);
++        CHECK(sessions[0]->verify_checkpoints.empty());
++        CHECK(!sessions[0]->inplace_verify_window.valid);
++        CHECK(sessions[0]->verify_windows_in_place == 0 && sessions[0]->verify_windows_checkpointed == 0);
++        CHECK(!sessions[0]->reset_required && sessions[0]->n_past == npast_before);
++        CHECK(sessions[0]->sampler == sampler_before);
++        CHECK(sessions[0]->sampling_backend_enabled == backend_before);
++        CHECK(sessions[0]->sampling_backend_retired == retired_before);
++        CHECK(sessions[0]->sampling_backend_verifying == verifying_before);
++
++        // Lane 0 remains healthy for subsequent shared verify after lane 1 is cleared.
++        sessions[1]->verify_checkpoints.clear();
++        error = nullptr;
++        ok(skippy_verify_batch_sampled(requests, 2, &error), error);
++        CHECK(counts[0] == WINDOW && counts[1] == WINDOW);
++        for (size_t row = 0; row < WINDOW; ++row) {
++            CHECK(out0[row] == expected[0].tokens[1 + row]);
++            CHECK(out1[row] == expected[1].tokens[row]);
++        }
++        for (auto * s : sessions) {
++            error = nullptr;
++            ok(skippy_session_free(s, &error), error);
++        }
++        release(model);
++    }
++
++    // Case 2: Lane 0 holds a live decoded in-place verify window while settling
++    // lane 1's in-place window would exceed skippy_max_verify_checkpoints.
++    if (!sliding_window) {
++        auto * model = open(path, WINDOW + 2, 2);
++        const std::vector<llama_token> prompts[2] = {PROMPT, {1, 6, 10, 2, 8, 11, 3, 13}};
++        const Reference expected[2] = {reference(model, prompts[0]), reference(model, prompts[1])};
++        skippy_session * sessions[2] = {create(model), create(model)};
++        for (size_t lane = 0; lane < 2; ++lane) {
++            prefill(sessions[lane], std::vector<llama_token>(prompts[lane].begin(), prompts[lane].end() - 1));
++        }
++        const auto w0 = window_of(prompts[0].back(), expected[0].tokens, 0, WINDOW - 1, 2);
++        const auto w1 = window_of(prompts[1].back(), expected[1].tokens, 0, WINDOW - 1, 2);
++        std::vector<llama_token> out0(WINDOW), out1(WINDOW);
++        size_t counts[2] = {};
++        skippy_verify_request requests[2] = {
++            {sessions[0], w0.data(), WINDOW, &sampling, out0.data(), WINDOW, &counts[0]},
++            {sessions[1], w1.data(), WINDOW, &sampling, out1.data(), WINDOW, &counts[1]},
++        };
++        skippy_error * error = nullptr;
++        ok(skippy_verify_batch_sampled(requests, 2, &error), error);
++        CHECK(sessions[0]->inplace_verify_window.valid && sessions[1]->inplace_verify_window.valid);
++        CHECK(sessions[0]->verify_checkpoints.empty());
++        const size_t first_count0 = counts[0];
++        const llama_token first_last0 = out0[first_count0 - 1];
++
++        sessions[1]->verify_checkpoints.resize(skippy_max_verify_checkpoints - 1);
++        auto * const sampler_before = sessions[0]->sampler;
++        const bool backend_before = sessions[0]->sampling_backend_enabled;
++        const bool retired_before = sessions[0]->sampling_backend_retired;
++        const bool verifying_before = sessions[0]->sampling_backend_verifying;
++        const uint64_t inplace_before = sessions[0]->verify_windows_in_place;
++        const uint64_t checkpointed_before = sessions[0]->verify_windows_checkpointed;
++
++        const auto next0 = window_of(first_last0, expected[0].tokens, first_count0, WINDOW - 1, -1);
++        const auto next1 = window_of(out1[counts[1] - 1], expected[1].tokens, counts[1], WINDOW - 1, -1);
++        requests[0].token_ids = next0.data();
++        requests[1].token_ids = next1.data();
++        error = nullptr;
++        CHECK(skippy_verify_batch_sampled(requests, 2, &error) == SKIPPY_STATUS_UNSUPPORTED);
++        skippy_error_free(error);
++        CHECK(counts[0] == 0 && counts[1] == 0);
++        CHECK(sessions[0]->inplace_verify_window.valid);
++        CHECK(sessions[0]->verify_checkpoints.empty());
++        CHECK(sessions[0]->verify_windows_in_place == inplace_before);
++        CHECK(sessions[0]->verify_windows_checkpointed == checkpointed_before);
++        CHECK(!sessions[0]->reset_required);
++        CHECK(sessions[0]->sampler == sampler_before);
++        CHECK(sessions[0]->sampling_backend_enabled == backend_before);
++        CHECK(sessions[0]->sampling_backend_retired == retired_before);
++        CHECK(sessions[0]->sampling_backend_verifying == verifying_before);
++
++        // Trimming lane 0 using its preserved in-place window continues accurately.
++        error = nullptr;
++        ok(skippy_trim_session(sessions[0], prompts[0].size() - 1 + first_count0, &error), error);
++        CHECK(decode(sessions[0], first_last0) == expected[0].tokens[first_count0]);
++
++        sessions[1]->verify_checkpoints.clear();
++        for (auto * s : sessions) {
++            error = nullptr;
++            ok(skippy_session_free(s, &error), error);
++        }
++        release(model);
++    }
++}
++
  } // namespace
  
  int main(int argc, char ** argv) {
@@ -870,7 +1214,7 @@ index f479a8e4e..2b3a3f855 100644
      // `sliding-window`: the fixture's attention slides, so no window may roll
      // back in place and every one takes a host checkpoint.
      // `native-rollback`: the memory rewinds through its own seq_rm.
-@@ -388,5 +618,10 @@ int main(int argc, char ** argv) {
+@@ -388,5 +756,11 @@ int main(int argc, char ** argv) {
          speculate_pipelined(shallow, shallow_reference);
      }
      release(shallow);
@@ -878,9 +1222,125 @@ index f479a8e4e..2b3a3f855 100644
 +        speculate_shared(argv[1], WINDOW + 2);
 +        speculate_shared(argv[1], 1);
 +        for (unsigned mode : {0u, 1u, 2u, 7u}) delayed_peer_repair(argv[1], mode);
++        late_predecode_failure_preserves_prior_lanes(argv[1], sliding_window);
 +    }
      return 0;
  }
+diff --git a/src/skippy/verify_window.cpp b/src/skippy/verify_window.cpp
+index 1082344aa..030b5b262 100644
+--- a/src/skippy/verify_window.cpp
++++ b/src/skippy/verify_window.cpp
+@@ -113,38 +113,31 @@ enum skippy_status skippy_reject_verify_checkpoint_depth(skippy_error ** out_err
+     return SKIPPY_STATUS_UNSUPPORTED;
+ }
+ 
+-enum skippy_status skippy_settle_inplace_verify_window(
+-        skippy_session * session,
+-        skippy_error ** out_error) {
+-    if (session == nullptr || !session->inplace_verify_window.valid) {
++enum skippy_status skippy_validate_settle_inplace_verify_window(
++        const skippy_session * session,
++        skippy_error ** out_error,
++        bool * out_will_checkpoint) {
++    if (out_will_checkpoint != nullptr) {
++        *out_will_checkpoint = false;
++    }
++    if (session == nullptr || session->ctx == nullptr || !session->inplace_verify_window.valid) {
+         return SKIPPY_STATUS_OK;
+     }
+-    skippy_verify_checkpoint & window = session->inplace_verify_window;
++    const skippy_verify_checkpoint & window = session->inplace_verify_window;
+     const int64_t window_end = static_cast<int64_t>(window.token_start) + static_cast<int64_t>(window.token_count);
+     if (session->n_past == window.token_start) {
+         // The window itself has not been decoded yet.
+         return SKIPPY_STATUS_OK;
+     }
+     if (session->n_past != window_end || window.token_count < 2) {
+-        window.valid = false;
+-        // Either the window no longer ends the sequence, or it holds no row
+-        // that a trim could return to: it stays in place.
+-        ++session->verify_windows_in_place;
+         return SKIPPY_STATUS_OK;
+     }
+     if (session->verify_checkpoints.size() >= skippy_max_verify_checkpoints) {
+         return skippy_reject_verify_checkpoint_depth(out_error);
+     }
+ 
+-    // The next decode overwrites the snapshots. Keep the state after the
+-    // window's first row, read from the snapshot that rolls back to it. The
+-    // first row is the committed token the window started from, so every
+-    // trim inside the window lands at or after it.
+     llama_memory_recurrent * recurrent = skippy_memory_recurrent_adapter(session->ctx->get_memory());
+     const uint32_t rollback = static_cast<uint32_t>(window.token_count - 1);
+-    // Only a window the snapshots can roll back was held in place; fail
+-    // closed rather than keep the end-of-window state as the state after the
+-    // first row.
+     if (recurrent == nullptr || recurrent->n_rs_seq == 0 || rollback > recurrent->n_rs_seq) {
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "verify-window rollback snapshot is unavailable");
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+@@ -159,13 +152,50 @@ enum skippy_status skippy_settle_inplace_verify_window(
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "verify-window rollback snapshot is unavailable");
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
+-    llama_memory_recurrent::mem_cell * tail = &recurrent->cells[static_cast<size_t>(tail_id)];
+-    // rs_replay defers the commit into the cell's pending tokens instead of
+-    // writing snapshot planes, so the rollback depth is capped by that count.
+-    if (recurrent->rs_replay && rollback > tail->rs_pend) {
++    const llama_memory_recurrent::mem_cell & tail = recurrent->cells[static_cast<size_t>(tail_id)];
++    if (recurrent->rs_replay && rollback > tail.rs_pend) {
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "verify-window rollback snapshot is unavailable");
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
++    if (out_will_checkpoint != nullptr) {
++        *out_will_checkpoint = true;
++    }
++    return SKIPPY_STATUS_OK;
++}
++
++enum skippy_status skippy_settle_inplace_verify_window(
++        skippy_session * session,
++        skippy_error ** out_error) {
++    bool will_checkpoint = false;
++    enum skippy_status status = skippy_validate_settle_inplace_verify_window(
++            session, out_error, &will_checkpoint);
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
++    }
++    if (!will_checkpoint) {
++        if (session != nullptr && session->inplace_verify_window.valid) {
++            skippy_verify_checkpoint & window = session->inplace_verify_window;
++            const int64_t window_end = static_cast<int64_t>(window.token_start) + static_cast<int64_t>(window.token_count);
++            if (session->n_past != window.token_start && (session->n_past != window_end || window.token_count < 2)) {
++                window.valid = false;
++                // Either the window no longer ends the sequence, or it holds no row
++                // that a trim could return to: it stays in place.
++                ++session->verify_windows_in_place;
++            }
++        }
++        return SKIPPY_STATUS_OK;
++    }
++
++    skippy_verify_checkpoint & window = session->inplace_verify_window;
++    // The next decode overwrites the snapshots. Keep the state after the
++    // window's first row, read from the snapshot that rolls back to it. The
++    // first row is the committed token the window started from, so every
++    // trim inside the window lands at or after it.
++    llama_memory_recurrent * recurrent = skippy_memory_recurrent_adapter(session->ctx->get_memory());
++    const uint32_t rollback = static_cast<uint32_t>(window.token_count - 1);
++    const auto seq = static_cast<size_t>(session->seq_id);
++    const int32_t tail_id = recurrent->tails[seq];
++    llama_memory_recurrent::mem_cell * tail = &recurrent->cells[static_cast<size_t>(tail_id)];
+ 
+     skippy_verify_checkpoint checkpoint = skippy_acquire_verify_checkpoint(session);
+     session->ctx->synchronize();
+@@ -180,7 +210,6 @@ enum skippy_status skippy_settle_inplace_verify_window(
+     } else {
+         recurrent->rs_idx[seq] = rollback;
+     }
+-    enum skippy_status status = SKIPPY_STATUS_OK;
+     try {
+         session->verify_checkpoints.reserve(session->verify_checkpoints.size() + 1);
+         status = skippy_copy_verify_state(session, checkpoint.state, out_error);
 -- 
 2.54.0 (Apple Git-157)
 
