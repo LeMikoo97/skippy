@@ -26,14 +26,15 @@ pub use l2::{
     l2_cache_key,
 };
 pub use l3::{
-    CODEC_CACHEGEN_KV_ENVELOPE, CODEC_CACHEGEN_KV_ENVELOPE_VERSION, CODEC_NATIVE_KV_PAGE,
-    CODEC_NATIVE_KV_PAGE_VERSION, CODEC_RAW, CODEC_RAW_VERSION, CacheRootInUse, CodecClass,
-    GeometryBlock, GeometryKind, HandoffManifest, HandoffSegmentRef, HandoffSegmentStore,
-    L3EvictionCandidate, L3EvictionRanker, LEGACY_MANIFEST_VERSION,
-    LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION, LruEvictionRanker, MANIFEST_VERSION, ManifestPin,
+    CHAIN_DIGEST_DOMAIN, CODEC_CACHEGEN_KV_ENVELOPE, CODEC_CACHEGEN_KV_ENVELOPE_VERSION,
+    CODEC_NATIVE_KV_PAGE, CODEC_NATIVE_KV_PAGE_VERSION, CODEC_RAW, CODEC_RAW_VERSION,
+    CacheRootInUse, CodecClass, GeometryBlock, GeometryKind, HandoffChain, HandoffManifest,
+    HandoffSegmentRef, HandoffSegmentStore, L3EvictionCandidate, L3EvictionRanker,
+    LEGACY_MANIFEST_VERSION, LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION,
+    LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION, LruEvictionRanker, MANIFEST_VERSION, ManifestPin,
     PayloadCodec, PayloadGeometry, Reservation, SegmentCodecIdentity, SegmentHold, SegmentPut,
     StoreLimits, StorePressure, StoreReconciliation, StoreUsage, StoredSegment, WriteRefusal,
-    segment_digest,
+    chained_payload_digest, segment_digest,
 };
 pub use l3_remote::{
     FetchStats, KvFetchClient, serve_connection, serve_store, serve_store_with_timeout,
@@ -56,7 +57,8 @@ pub use resident::{
 pub use source::{ManifestSource, SegmentSource};
 
 pub use tier::{
-    CacheGenKvPayload, L3Fill, L3Location, L3Status, L3Tier, l3_namespace_key, l3_prefix_key,
+    CacheGenKvPayload, ChainRef, ChainedDelta, L3Fill, L3Location, L3Status, L3Tier,
+    l3_namespace_key, l3_prefix_key,
 };
 
 /// llama.cpp's hard sequence-id capacity for one context.

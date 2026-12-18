@@ -295,6 +295,13 @@ pub const OPTIONS: &[OptionSpec] = &[
         "How a prompt's uncached suffix is prefilled: cooperative or serialized",
     ),
     option(
+        "prefix-cache-record-format",
+        "cache",
+        "kv_cache.persistence.record_format",
+        Kind::Text,
+        "How a prefix is written to the disk tier: append-only-delta chains a capture onto its longest durable ancestor, full-snapshot re-exports the whole prefix",
+    ),
+    option(
         "continuous-batching",
         "scheduling",
         "tuning.continuous_batching",

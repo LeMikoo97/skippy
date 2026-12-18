@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use skippy_protocol::{StageConfig, StageKvCacheMode, StagePrefillAdmission};
+use skippy_protocol::{L3RecordFormat, StageConfig, StageKvCacheMode, StagePrefillAdmission};
 use std::path::Path;
 
 use skippy_serving::{
@@ -190,6 +190,16 @@ impl ServeSettings {
                     "prefix-cache-checkpoint-ram requires auto or a positive fixed IEC budget"
                 );
                 budget
+            } else if spec.name == "prefix-cache-record-format" {
+                let format = value
+                    .as_str()
+                    .and_then(|text| {
+                        serde_json::from_value::<L3RecordFormat>(Value::String(text.into())).ok()
+                    })
+                    .context(
+                        "prefix-cache-record-format must be append-only-delta or full-snapshot",
+                    )?;
+                serde_json::to_value(format).expect("a record format serializes")
             } else if spec.name == "prefix-cache-retention-tokens" {
                 retention(value)?
             } else if spec.name == "batch-prefill-prompts" {

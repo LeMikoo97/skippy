@@ -857,6 +857,58 @@ fn invalid_controls_fail_before_loading_models() {
 }
 
 #[test]
+fn prefix_cache_record_format_defaults_to_delta_and_routes_through_the_persistence_policy() {
+    let default_cache: skippy_protocol::StageKvCacheConfig =
+        serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(
+        default_cache.record_format(),
+        skippy_protocol::L3RecordFormat::AppendOnlyDelta,
+        "delta capture is the default record format"
+    );
+    assert_eq!(
+        skippy_protocol::CachePersistencePolicy::default().record_format,
+        skippy_protocol::L3RecordFormat::AppendOnlyDelta
+    );
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-record-format=full-snapshot",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    args.public.settings.apply_stage(&mut stage).unwrap();
+    let cache = stage.kv_cache.as_ref().unwrap();
+    assert_eq!(
+        cache.record_format(),
+        skippy_protocol::L3RecordFormat::FullSnapshot
+    );
+    let policy = cache
+        .persistence
+        .as_ref()
+        .expect("the flag sets the policy");
+    assert_eq!(
+        policy.record_format,
+        skippy_protocol::L3RecordFormat::FullSnapshot
+    );
+    assert_eq!(
+        policy.turn_persistence,
+        skippy_protocol::TurnPersistenceTrigger::default()
+    );
+    assert_eq!(
+        policy.shutdown_flush,
+        skippy_protocol::ShutdownFlushPolicy::Disabled
+    );
+}
+
+#[test]
 fn checkpoint_ram_budget_does_not_require_disk() {
     let Command::Serve(args) = parse_test(&[
         "skippy",

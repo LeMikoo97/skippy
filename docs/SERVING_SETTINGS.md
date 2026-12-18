@@ -72,6 +72,7 @@ prefix_cache = "auto"
 prefix_cache_budget = "auto"
 prefix_cache_ram = "off"
 kv_cache_disk = "off"
+prefix_cache_record_format = "append-only-delta"
 
 [scheduling]
 generation_concurrency = 2
@@ -447,6 +448,7 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--prefix-cache-record-limit` | `prefix_cache_record_limit` | Maximum shared-prefix checkpoints per recording |
 | `--prefix-cache-retention-tokens` | `prefix_cache_retention_tokens` | KV cells finished requests keep resident for reuse: a token count or unbounded |
 | `--prefill-admission` | `prefill_admission` | How a prompt's uncached suffix is prefilled: cooperative or serialized |
+| `--prefix-cache-record-format` | `prefix_cache_record_format` | How a prefix is written to the disk tier: `append-only-delta` (default) chains a capture onto its longest durable ancestor and writes only the tokens beyond it; `full-snapshot` re-exports the whole prefix. |
 | `--prefix-cache-exact-budget` | `prefix_cache_exact_budget` | Exact-state retention ceiling: auto, unbounded, or IEC size; one snapshot may exceed it |
 | `--kv-cache-disk` | `kv_cache_disk` | `off` (default), `auto` (up to 64 GiB), or a fixed IEC size. |
 | `--kv-cache-disk-dir` | `kv_cache_disk_dir` | See `skippy serve --help` for values and defaults. |

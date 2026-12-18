@@ -1,6 +1,6 @@
 //! Capture resident prefixes for optional persistence between scheduler work turns.
 use super::*;
-use crate::runtime_state::RuntimeState;
+use crate::runtime_state::{CaptureStep, RuntimeState};
 
 mod kv_chunks;
 mod work;
@@ -121,14 +121,17 @@ impl KvStageIntegration {
         let mut capture = None;
         runtime.offer_prefix_capture(session_id, preferred, move |runtime, session| {
             let Some(cache) = cache.upgrade() else {
-                return std::ops::ControlFlow::Break(());
+                return CaptureStep::Break { copied: 0 };
             };
             match cache.advance_prefix_capture(runtime, session, &identity, &mut capture) {
-                Ok(std::ops::ControlFlow::Continue(())) => std::ops::ControlFlow::Continue(()),
-                Ok(std::ops::ControlFlow::Break(_)) => std::ops::ControlFlow::Break(()),
+                Ok(std::ops::ControlFlow::Continue(progress)) => CaptureStep::Continue {
+                    copied: progress.copied,
+                    next: progress.next,
+                },
+                Ok(std::ops::ControlFlow::Break(_)) => CaptureStep::Break { copied: 0 },
                 Err(error) => {
                     tracing::debug!(%error, "durable prefix capture abandoned");
-                    std::ops::ControlFlow::Break(())
+                    CaptureStep::Break { copied: 0 }
                 }
             }
         });
@@ -152,7 +155,7 @@ impl KvStageIntegration {
         };
         let result = loop {
             match self.advance_prefix_capture(runtime, session, identity, &mut capture) {
-                Ok(std::ops::ControlFlow::Continue(())) => {}
+                Ok(std::ops::ControlFlow::Continue(_)) => {}
                 Ok(std::ops::ControlFlow::Break(committed)) => break Ok(committed),
                 Err(error) => break Err(error),
             }

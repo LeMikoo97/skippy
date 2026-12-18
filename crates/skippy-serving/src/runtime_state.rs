@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -28,6 +28,7 @@ pub mod panic_recovery;
 mod receipt_turns;
 mod resident_prefix;
 pub use receipt_turns::SessionTurn;
+pub(crate) use resident_prefix::{CaptureStep, PrefixCaptureShape};
 mod restore_transaction;
 mod session_end_exports;
 mod state_transfer;
@@ -104,6 +105,10 @@ pub struct RuntimeState {
     receipts: Option<Arc<crate::receipts::StageReceipts>>,
     prefix_capture: Option<resident_prefix::PrefixCaptureJob>,
     next_prefix_capture: Option<resident_prefix::PrefixCaptureJob>,
+    /// The next capture's place in the order captures were offered.
+    prefix_capture_order: u64,
+    /// Restores finished since the step planner last read their timings.
+    restore_samples: VecDeque<resident_prefix::RestoreSample>,
     #[cfg(test)]
     modelless_for_test: bool,
     /// Lets modelless tests exercise a split DFlash final stage.
@@ -340,6 +345,8 @@ impl RuntimeState {
             receipts: None,
             prefix_capture: None,
             next_prefix_capture: None,
+            prefix_capture_order: 0,
+            restore_samples: VecDeque::new(),
             session_resident_prefixes: BTreeMap::new(),
             session_lifecycle_observer: None,
             local_stream_link: None,
@@ -508,6 +515,8 @@ fn runtime_from_loaded_model(
         receipts: None,
         prefix_capture: None,
         next_prefix_capture: None,
+        prefix_capture_order: 0,
+        restore_samples: VecDeque::new(),
         session_resident_prefixes: BTreeMap::new(),
         session_lifecycle_observer,
         local_stream_link: None,

@@ -173,3 +173,11 @@ publish, integrity verification, quota/eviction, async backup/load, restart
 recovery, and explicit write/prefetch policies behind the component interface.
 It benchmarks L1 hits, file-L3 hits, and true cold recompute separately. The
 file format must not prevent a later host-memory L2 or remote storage backend.
+
+2026-12-17: append-only records are implemented on `feat/kv-append-only-records`.
+L3 manifests chain onto a durable ancestor (format v5; v4 records stay
+readable), the idle capture exports only the attention rows beyond the longest
+ancestor when `kv_cache.persistence.record_format` is `append-only-delta`
+(the default), and a chained
+record skips L2 promotion because L2 admits fills under a whole-payload
+digest. Pages with a sliding-window component are captured whole.

@@ -835,9 +835,14 @@ fn stripping_codec_from_current_version_rejects_but_legacy_v2_reads_as_raw() {
     let path = store.manifest_path(&manifest.payload_digest);
     let original: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("read manifest")).expect("parse manifest");
-    assert_eq!(original["version"], MANIFEST_VERSION);
+    // A chain-less record stamps the version-4 layout it is byte-for-byte.
+    assert_eq!(
+        original["version"],
+        serde_json::json!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION)
+    );
 
-    // Current version with the codec stripped: reject, never default to raw.
+    // The stored manifest with the codec stripped: reject, never default to
+    // raw — the version-4 reader requires the codec just as v5 does.
     let mut stripped = original.clone();
     stripped.as_object_mut().expect("object").remove("codec");
     fs::write(&path, serde_json::to_vec(&stripped).expect("serialize")).expect("write stripped");
@@ -974,16 +979,19 @@ fn rewrite_on_disk_as_v3(store: &HandoffSegmentStore, digest: &str) {
 }
 
 #[test]
-fn v4_manifest_stamps_per_segment_identity_and_round_trips() {
-    let root = temp_root("codec-v4-roundtrip");
+fn a_chain_less_manifest_stamps_per_segment_identity_and_round_trips() {
+    let root = temp_root("codec-v5-roundtrip");
     let store = store(&root, 0);
     let payload: Vec<u8> = (0..50_000u32).map(|value| value as u8).collect();
     let manifest = commit_payload(&store, &payload, 4096);
-    assert_eq!(manifest.version, MANIFEST_VERSION);
+    assert_eq!(
+        manifest.version,
+        LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION
+    );
     assert!(
         manifest.segments.iter().all(|segment| segment.codec_identity
             == Some(SegmentCodecIdentity::raw(segment.bytes))),
-        "every v4 segment carries its raw identity"
+        "every segment carries its raw identity"
     );
 
     // The identity is written explicitly per segment, not inferred at read.
@@ -1035,17 +1043,23 @@ fn v3_manifest_reads_and_assembles_through_payload_codec() {
 }
 
 #[test]
-fn stripping_identity_from_a_v4_segment_rejects_everywhere() {
-    let root = temp_root("codec-v4-stripped");
+fn stripping_identity_from_a_v5_segment_rejects_everywhere() {
+    let root = temp_root("codec-v5-stripped");
     let store = store(&root, 0);
     let payload = vec![12u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
     let path = store.manifest_path(&manifest.payload_digest);
-    let original: serde_json::Value =
+    let mut original: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("read manifest")).expect("parse manifest");
+    // The chain-less store stamps version 4 on disk; force the current
+    // version here so the test exercises the v5 arm itself.
+    original
+        .as_object_mut()
+        .expect("object")
+        .insert("version".to_string(), serde_json::json!(MANIFEST_VERSION));
     assert_eq!(original["version"], MANIFEST_VERSION);
 
-    // On-disk: a v4 manifest with one segment's identity stripped must never
+    // On-disk: a v5 manifest with one segment's identity stripped must never
     // load — it cannot fall back to the payload codec or to raw.
     let mut stripped = original.clone();
     stripped["segments"][1]
@@ -1055,7 +1069,7 @@ fn stripping_identity_from_a_v4_segment_rejects_everywhere() {
     fs::write(&path, serde_json::to_vec(&stripped).expect("serialize")).expect("write stripped");
     let error = store
         .load_manifest(&manifest.payload_digest)
-        .expect_err("a stripped v4 segment identity must not load");
+        .expect_err("a stripped v5 segment identity must not load");
     assert!(
         error.to_string().contains("per-segment codec identity"),
         "load error should name the missing per-segment identity: {error}"
@@ -1067,11 +1081,11 @@ fn stripping_identity_from_a_v4_segment_rejects_everywhere() {
     memory.segments[0].codec_identity = None;
     assert!(
         store.commit(&memory).is_err(),
-        "a v4 commit with a stripped segment identity must be refused"
+        "a v5 commit with a stripped segment identity must be refused"
     );
     assert!(
         store.assemble(&memory).is_err(),
-        "a v4 assembly with a stripped segment identity must be refused"
+        "a v5 assembly with a stripped segment identity must be refused"
     );
 
     // Restore the on-disk manifest and strip ALL identities: still rejected,
@@ -1092,13 +1106,13 @@ fn stripping_identity_from_a_v4_segment_rejects_everywhere() {
         .expect("write all-stripped");
     assert!(
         store.load_manifest(&manifest.payload_digest).is_err(),
-        "stripping every v4 segment identity must not enable a payload-codec fallback"
+        "stripping every v5 segment identity must not enable a payload-codec fallback"
     );
 }
 
 #[test]
-fn v4_rejects_unsupported_segment_codecs_naming_the_segment() {
-    let root = temp_root("codec-v4-unsupported");
+fn v5_rejects_unsupported_segment_codecs_naming_the_segment() {
+    let root = temp_root("codec-v5-unsupported");
     let store = store(&root, 0);
     let payload = vec![13u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
@@ -1148,8 +1162,8 @@ fn v4_rejects_unsupported_segment_codecs_naming_the_segment() {
 }
 
 #[test]
-fn v4_rejects_unknown_native_kv_version_before_assembly() {
-    let root = temp_root("codec-v4-native-future");
+fn v5_rejects_unknown_native_kv_version_before_assembly() {
+    let root = temp_root("codec-v5-native-future");
     let store = store(&root, 0);
     let payload = vec![15u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
@@ -1178,8 +1192,8 @@ fn v4_rejects_unknown_native_kv_version_before_assembly() {
 }
 
 #[test]
-fn v4_native_kv_segments_must_tile_exactly_to_the_kv_boundary() {
-    let root = temp_root("codec-v4-native-boundary");
+fn v5_native_kv_segments_must_tile_exactly_to_the_kv_boundary() {
+    let root = temp_root("codec-v5-native-boundary");
     let store = store(&root, 0);
     let payload = vec![16u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
@@ -1211,8 +1225,8 @@ fn v4_native_kv_segments_must_tile_exactly_to_the_kv_boundary() {
 }
 
 #[test]
-fn v4_segment_identity_length_mismatch_is_refused() {
-    let root = temp_root("codec-v4-length");
+fn v5_segment_identity_length_mismatch_is_refused() {
+    let root = temp_root("codec-v5-length");
     let store = store(&root, 0);
     let payload = vec![14u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
@@ -1357,4 +1371,554 @@ fn faulty_eviction_ranker_falls_back_to_lru_and_preserves_pinned_manifests() {
         "LRU fallback should evict oldest unpinned manifest first: {remaining:?}"
     );
     assert!(remaining.contains(&newest.payload_digest));
+}
+
+/// Bytes with no short period, so equal-sized chunks never dedup.
+fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        })
+        .collect()
+}
+
+/// Objects the store physically holds: loose segments and packs.
+fn stored_objects(store: &HandoffSegmentStore) -> usize {
+    ["segments", "packs"]
+        .iter()
+        .map(|directory| {
+            fs::read_dir(store.root().join(directory))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
+/// A chained child of `parent`: the parent's refs at `inherited` positions
+/// copied first, then one new segment per `delta` chunk, keyed by the chain
+/// digest over the new segments. Returns the write-side holds with it.
+fn chained_child<'store>(
+    store: &'store HandoffSegmentStore,
+    parent: &HandoffManifest,
+    inherited: &[usize],
+    delta: &[u8],
+    segment_bytes: usize,
+) -> (HandoffManifest, Vec<StoredSegment<'store>>) {
+    let mut child = parent.clone();
+    child.segments = inherited
+        .iter()
+        .map(|&position| parent.segments[position].clone())
+        .collect();
+    let mut held = Vec::new();
+    for chunk in delta.chunks(segment_bytes) {
+        let stored = store.put_segment(chunk).expect("put delta segment");
+        child.segments.push(HandoffSegmentRef {
+            index: 0,
+            offset: 0,
+            bytes: chunk.len() as u64,
+            digest: stored.digest.clone(),
+            codec_identity: Some(SegmentCodecIdentity::raw(chunk.len() as u64)),
+            meta_json: None,
+        });
+        held.push(stored);
+    }
+    let new_segments = (inherited.len()..child.segments.len())
+        .map(|position| position as u32)
+        .collect::<Vec<_>>();
+    let mut offset = 0u64;
+    for (position, segment) in child.segments.iter_mut().enumerate() {
+        segment.index = position as u32;
+        segment.offset = offset;
+        offset += segment.bytes;
+    }
+    child.total_bytes = offset;
+    child.token_count = 200;
+    child.payload_digest = chained_payload_digest(
+        &parent.payload_digest,
+        child.token_count,
+        child
+            .segments
+            .iter()
+            .map(|segment| (segment.index, segment.digest.as_str())),
+    )
+    .expect("chain digest");
+    child.chain = Some(HandoffChain {
+        parent_payload_digest: parent.payload_digest.clone(),
+        parent_token_count: parent.token_count,
+        parent_version: parent.version,
+        new_segments,
+        depth: 1,
+    });
+    // The chain is what only the chained format defines, as the store's own
+    // attach does; a chain-less parent keeps the version-4 layout it stamps.
+    child.version = MANIFEST_VERSION;
+    (child, held)
+}
+
+#[test]
+fn manifest_version_pins_the_chained_format_and_its_predecessors() {
+    assert_eq!(MANIFEST_VERSION, 5);
+    assert_eq!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION, 4);
+    assert_eq!(LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION, 3);
+    assert_eq!(LEGACY_MANIFEST_VERSION, 2);
+    assert!(
+        HandoffManifest::new("blake3:state".to_string(), "full-state".to_string())
+            .chain
+            .is_none(),
+        "a fresh manifest is keyed by its assembled bytes until it is chained"
+    );
+    assert_eq!(
+        HandoffManifest::new("blake3:state".to_string(), "full-state".to_string()).version,
+        LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION,
+        "a fresh manifest stamps the version-4 layout a released binary validates"
+    );
+}
+
+#[test]
+fn a_chain_less_record_stamps_the_version_a_rollback_validates_and_a_child_stamps_five() {
+    // The released binary reads manifests through version 4 and, on open,
+    // quarantines what it cannot validate and collects the segments nothing
+    // references. A chain-less record is exactly the version-4 layout, so
+    // stamping 4 keeps every record that carries its own bytes across a
+    // rollback; only a chained child needs the chained format.
+    let root = temp_root("rollback-version-stamp");
+    let store = store(&root, 0);
+    let payload = vec![3u8; 8192];
+    let parent = commit_payload(&store, &payload, 4096);
+    let path = store.manifest_path(&parent.payload_digest);
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("read manifest")).expect("parse manifest");
+    assert_eq!(
+        on_disk["version"],
+        serde_json::json!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION)
+    );
+    let loaded = store
+        .load_manifest(&parent.payload_digest)
+        .expect("load the version-4 record");
+    assert_eq!(store.assemble(&loaded).expect("assemble"), payload);
+
+    // The child records the version it found on its parent and stamps the
+    // chained format itself, so extending a version-4 ancestor still works.
+    let (child, _held) = chained_child(&store, &loaded, &[], b"delta-bytes", 4096);
+    store.commit(&child).expect("commit chained record");
+    let child_on_disk: serde_json::Value = serde_json::from_slice(
+        &fs::read(store.manifest_path(&child.payload_digest)).expect("read child manifest"),
+    )
+    .expect("parse child manifest");
+    assert_eq!(
+        child_on_disk["version"],
+        serde_json::json!(MANIFEST_VERSION)
+    );
+    assert_eq!(
+        child_on_disk["chain"]["parent_version"],
+        serde_json::json!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_clear_is_not_a_budget_eviction() {
+    let root = temp_root("clear-eviction-counter");
+    let store = store(&root, 0);
+    let manifest = commit_payload(&store, &vec![5u8; 8192], 4096);
+    assert_eq!(store.usage().unwrap().evicted_manifests, 0);
+    // A removal the budget policy selected counts: telemetry publishes the
+    // counter as entries removed to stay within budget.
+    store
+        .evict_manifest_keys(std::slice::from_ref(&manifest.payload_digest))
+        .expect("evict");
+    assert_eq!(store.usage().unwrap().evicted_manifests, 1);
+    // An operator clear does not: nothing about pool pressure chose the
+    // record, and counting it would read as eviction the cache never paid.
+    commit_payload(&store, &vec![6u8; 8192], 4096);
+    store.clear_model("blake3:test").expect("clear");
+    assert_eq!(store.usage().unwrap().evicted_manifests, 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chained_payload_digest_is_the_domain_parent_count_and_every_segment_ref() {
+    let parent = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let first = segment_digest(b"first");
+    let second = segment_digest(b"second");
+    let mut expected = blake3::Hasher::new();
+    expected.update(b"skippy-l3-chain-v2");
+    expected.update(blake3::Hash::from_hex(parent).unwrap().as_bytes());
+    expected.update(&7u64.to_le_bytes());
+    for index in 0u32..2 {
+        let digest = [first.as_str(), second.as_str()][index as usize];
+        expected.update(&index.to_le_bytes());
+        expected.update(blake3::Hash::from_hex(digest).unwrap().as_bytes());
+    }
+    let expected = expected.finalize().to_hex().to_string();
+    assert_eq!(
+        chained_payload_digest(parent, 7, [(0, first.as_str()), (1, second.as_str())]).unwrap(),
+        expected
+    );
+    assert_ne!(
+        chained_payload_digest(parent, 7, [(0, second.as_str()), (1, first.as_str())]).unwrap(),
+        expected,
+        "segment order is load-bearing"
+    );
+    assert_ne!(
+        chained_payload_digest(parent, 7, [(0, first.as_str()), (1, first.as_str())]).unwrap(),
+        expected,
+        "an inherited ref's digest is load-bearing"
+    );
+    assert_ne!(
+        chained_payload_digest(parent, 8, [(0, first.as_str()), (1, second.as_str())]).unwrap(),
+        expected,
+        "the token count is load-bearing"
+    );
+    assert!(
+        chained_payload_digest("not-hex", 7, [(0, first.as_str())]).is_err(),
+        "a parent key must be BLAKE3 hex"
+    );
+}
+
+#[test]
+fn chained_record_commits_from_its_new_segments_and_assembles_the_whole_payload() {
+    let root = temp_root("chain-commit");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let delta = pseudo_random(8192, 2);
+
+    let before = stored_objects(&store);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    assert_eq!(child.chain.as_ref().unwrap().new_segments, vec![2, 3]);
+    assert_eq!(child.chain_depth(), 1);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    assert_eq!(
+        stored_objects(&store) - before,
+        2,
+        "only the delta's segments are new objects"
+    );
+
+    let loaded = store
+        .load_manifest(&child.payload_digest)
+        .expect("load chained record");
+    assert_eq!(loaded.version, MANIFEST_VERSION);
+    assert_eq!(
+        loaded.chain.as_ref().unwrap().parent_payload_digest,
+        parent.payload_digest
+    );
+    assert_eq!(
+        loaded.segments[..2]
+            .iter()
+            .map(|segment| &segment.digest)
+            .collect::<Vec<_>>(),
+        parent
+            .segments
+            .iter()
+            .map(|segment| &segment.digest)
+            .collect::<Vec<_>>(),
+        "the parent's refs are inherited in its order"
+    );
+    let assembled = store.assemble(&loaded).expect("assemble chained record");
+    assert_eq!(assembled, [prefix.as_slice(), delta.as_slice()].concat());
+    assert_ne!(
+        loaded.payload_digest,
+        segment_digest(&assembled),
+        "a chained record is keyed by its chain, not by its bytes"
+    );
+}
+
+#[test]
+fn chained_record_fails_closed_without_its_parent() {
+    let root = temp_root("chain-missing-parent");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let delta = pseudo_random(8192, 2);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    let evicted = store
+        .evict_manifest_keys(std::slice::from_ref(&parent.payload_digest))
+        .expect("evict parent");
+    assert_eq!(evicted, [parent.payload_digest.as_str()]);
+    let error = store
+        .commit(&child)
+        .expect_err("a chained record whose parent is gone must not commit");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot be written without its parent"),
+        "{error}"
+    );
+    assert!(
+        store.load_manifest(&child.payload_digest).is_err(),
+        "no manifest landed"
+    );
+    drop(held);
+}
+
+#[test]
+fn chained_record_fails_closed_when_its_parent_disagrees() {
+    let root = temp_root("chain-disagreeing-parent");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let parent_path = store.manifest_path(&parent.payload_digest);
+    let parent_bytes = fs::read(&parent_path).expect("read parent");
+    let delta = pseudo_random(8192, 2);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+
+    let mut other: serde_json::Value = serde_json::from_slice(&parent_bytes).unwrap();
+    other["state_identity"] = serde_json::json!("blake3:other");
+    fs::write(&parent_path, serde_json::to_vec(&other).unwrap()).unwrap();
+    let error = store
+        .commit(&child)
+        .expect_err("a parent under another state identity must not be extended");
+    assert!(
+        error
+            .to_string()
+            .contains("another model, state or payload kind"),
+        "{error}"
+    );
+    let mut shorter = child.clone();
+    shorter.chain.as_mut().unwrap().parent_token_count += 1;
+    let error = store
+        .commit(&shorter)
+        .expect_err("a parent of another length must not be extended");
+    assert!(error.to_string().contains("as 1 tokens"), "{error}");
+
+    // A ref the chain calls inherited must be the parent's, in its order.
+    // The swapped child is rekeyed to its own chain digest first, so the key
+    // check passes and the parent-order check is what refuses the commit.
+    fs::write(&parent_path, &parent_bytes).unwrap();
+    let mut swapped = child.clone();
+    swapped.segments[0].digest = child.segments[3].digest.clone();
+    swapped.payload_digest = chained_payload_digest(
+        &parent.payload_digest,
+        swapped.token_count,
+        swapped
+            .segments
+            .iter()
+            .map(|segment| (segment.index, segment.digest.as_str())),
+    )
+    .expect("chain digest");
+    let error = store
+        .commit(&swapped)
+        .expect_err("an inherited ref the parent does not hold must not commit");
+    assert!(
+        error.to_string().contains("does not hold in that order"),
+        "{error}"
+    );
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+}
+
+#[test]
+fn tampered_new_segment_fails_chain_or_digest_verification() {
+    let root = temp_root("chain-tamper");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let delta = pseudo_random(8192, 2);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    let child_path = store.manifest_path(&child.payload_digest);
+    let child_bytes = fs::read(&child_path).expect("read chained manifest");
+
+    // Bytes that no longer match their ref fail the per-segment digest. A
+    // failed verification quarantines the corrupt bytes, so the restore
+    // writes a pristine copy back rather than re-reading the victim.
+    fs::write(&child_path, &child_bytes).unwrap();
+    let victim = store.segment_path(&child.segments[2].digest);
+    let pristine = fs::read(&victim).expect("read new segment");
+    let mut bytes = pristine.clone();
+    bytes[0] ^= 0xFF;
+    fs::write(&victim, bytes).expect("corrupt new segment");
+    assert!(store.assemble(&child).is_err());
+    fs::write(&victim, &pristine).expect("restore new segment");
+    assert!(
+        store.assemble(&child).is_ok(),
+        "the restored record must assemble before the inherited segment is corrupted"
+    );
+
+    // An inherited ref is verified the same way, without reading the parent.
+    let inherited = child.clone();
+    let victim = store.segment_path(&parent.segments[0].digest);
+    let mut bytes = fs::read(&victim).expect("read inherited segment");
+    bytes[0] ^= 0xFF;
+    fs::write(&victim, bytes).expect("corrupt inherited segment");
+    assert!(store.assemble(&inherited).is_err());
+
+    // A ref swapped for another stored segment of the same size is still a
+    // present, digest-verified segment, but it no longer chains to the key.
+    // These cases run last so the assemble cases above see intact bytes.
+    let mut swapped: serde_json::Value = serde_json::from_slice(&child_bytes).unwrap();
+    swapped["segments"][2]["digest"] = serde_json::json!(parent.segments[1].digest);
+    fs::write(&child_path, serde_json::to_vec(&swapped).unwrap()).unwrap();
+    let error = store
+        .load_manifest(&child.payload_digest)
+        .expect_err("a swapped new segment must not load");
+    assert!(error.to_string().contains("chains to"), "{error}");
+
+    // An inherited ref swapped for another stored segment breaks the key the
+    // same way, before the parent is ever consulted: the key binds every ref.
+    fs::write(&child_path, &child_bytes).unwrap();
+    let mut swapped: serde_json::Value = serde_json::from_slice(&child_bytes).unwrap();
+    swapped["segments"][0]["digest"] = serde_json::json!(child.segments[3].digest);
+    fs::write(&child_path, serde_json::to_vec(&swapped).unwrap()).unwrap();
+    let error = store
+        .load_manifest(&child.payload_digest)
+        .expect_err("a swapped inherited ref must not load");
+    assert!(error.to_string().contains("chains to"), "{error}");
+}
+
+#[test]
+fn evicting_either_record_keeps_the_other_loadable() {
+    let root = temp_root("chain-evict");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let delta = pseudo_random(8192, 2);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    let whole = [prefix.as_slice(), delta.as_slice()].concat();
+
+    store
+        .evict_manifest_keys(std::slice::from_ref(&parent.payload_digest))
+        .expect("evict parent");
+    assert!(store.load_manifest(&parent.payload_digest).is_err());
+    assert_eq!(
+        store
+            .assemble(
+                &store
+                    .load_manifest(&child.payload_digest)
+                    .expect("child survives")
+            )
+            .expect("child assembles"),
+        whole,
+        "a chained record never needs its parent to load"
+    );
+
+    let root = temp_root("chain-evict-child");
+    let store = HandoffSegmentStore::open(&root, 0).expect("open store");
+    let parent = commit_payload(&store, &prefix, 4096);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    store
+        .evict_manifest_keys(std::slice::from_ref(&child.payload_digest))
+        .expect("evict child");
+    assert!(store.load_manifest(&child.payload_digest).is_err());
+    assert_eq!(
+        store
+            .assemble(
+                &store
+                    .load_manifest(&parent.payload_digest)
+                    .expect("parent survives")
+            )
+            .expect("parent assembles"),
+        prefix
+    );
+}
+
+#[test]
+fn v4_record_reads_and_assembles_and_a_chain_less_write_stamps_the_same_version() {
+    let root = temp_root("codec-v4-read");
+    let store = store(&root, 0);
+    let payload: Vec<u8> = (0..50_000u32).map(|value| value as u8).collect();
+    let (mut manifest, held) = manifest_for(&store, &payload, 4096);
+    manifest.version = LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION;
+    store
+        .commit(&manifest)
+        .expect("a version-4 record stays readable");
+    drop(held);
+    let loaded = store
+        .load_manifest(&manifest.payload_digest)
+        .expect("load version-4 record");
+    assert_eq!(loaded.version, 4);
+    assert!(loaded.chain.is_none());
+    assert_eq!(
+        store.assemble(&loaded).expect("assemble version-4 record"),
+        payload
+    );
+    // A chain-less record is the version-4 layout, so a fresh write of the
+    // same bytes stamps what a released binary validates; only a chained
+    // child stamps the chained format.
+    let fresh = commit_payload(&store, &payload, 4096);
+    assert_eq!(fresh.version, LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION);
+    assert!(fresh.chain.is_none());
+}
+
+#[test]
+fn v4_native_kv_record_still_loads() {
+    let root = temp_root("codec-v4-native-read");
+    let store = store(&root, 0);
+    let payload = vec![16u8; 8192];
+    let (mut manifest, held) = manifest_for(&store, &payload, 4096);
+    manifest.version = LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION;
+    manifest.payload_kind = "kv-recurrent".to_string();
+    manifest.kv_bytes = 4096;
+    manifest.recurrent_bytes = 4096;
+    manifest.kv_desc_json = Some("{\"runtime\":\"native\"}".to_string());
+    manifest.segments[0].codec_identity = Some(SegmentCodecIdentity::native_kv_page(4096));
+    store
+        .commit(&manifest)
+        .expect("commit version-4 native KV record");
+    drop(held);
+    let loaded = store
+        .load_manifest(&manifest.payload_digest)
+        .expect("version-4 native KV record loads");
+    assert!(loaded.uses_native_kv_passthrough());
+    assert_eq!(store.assemble(&loaded).expect("assemble"), payload);
+}
+
+#[test]
+fn v4_record_with_a_chain_or_a_stripped_identity_is_rejected() {
+    let root = temp_root("codec-v4-chain");
+    let store = store(&root, 0);
+    let payload = vec![3u8; 4096];
+    let parent = commit_payload(&store, &payload, 4096);
+    let delta = vec![4u8; 4096];
+    let (mut child, held) = chained_child(&store, &parent, &[0], &delta, 4096);
+    child.version = LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION;
+    let error = store
+        .commit(&child)
+        .expect_err("no legacy version carries a chain");
+    assert!(error.to_string().contains("carries a chain"), "{error}");
+    drop(held);
+
+    let path = store.manifest_path(&parent.payload_digest);
+    let original = fs::read(&path).expect("read parent");
+    let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    value["version"] = serde_json::json!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION);
+    value["chain"] = serde_json::json!({
+        "parent_payload_digest": parent.payload_digest,
+        "parent_token_count": 0,
+        "parent_version": 4,
+        "new_segments": [0],
+        "depth": 1
+    });
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let error = store
+        .load_manifest(&parent.payload_digest)
+        .expect_err("a version-4 manifest with a chain must not load");
+    assert!(error.to_string().contains("carries a chain"), "{error}");
+
+    value.as_object_mut().unwrap().remove("chain");
+    value["segments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("codec_identity");
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let error = store
+        .load_manifest(&parent.payload_digest)
+        .expect_err("a version-4 manifest with a stripped identity must not load");
+    assert!(
+        error
+            .to_string()
+            .contains("missing per-segment codec identity"),
+        "{error}"
+    );
 }

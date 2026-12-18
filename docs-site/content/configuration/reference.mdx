@@ -95,6 +95,7 @@ The environment overrides are `SKIPPY_SERVE_ON_DEMAND`,
 | `prefix_cache_checkpoint_ram` | Set the L1 recurrent-checkpoint RAM budget, which defaults to 1 GiB |
 | `prefix_cache_retention_tokens` | Bound attention cells retained after requests finish. Defaults to 16,384 tokens. Use `0` to release all finished-request cells or `unbounded` to retain as much as the shared pool allows. |
 | `prefill_admission` | Select `cooperative` (default) or `serialized` suffix prefill |
+| `prefix_cache_record_format` | How a prefix is written to the disk tier: `append-only-delta` (default) chains a capture onto its longest durable ancestor and writes only the tokens beyond it; `full-snapshot` re-exports the whole prefix. |
 | `kv_cache_disk`, `kv_cache_disk_dir` | Set the disk cache budget and location. The default is `off`. The `auto` budget is capped at 64 GiB. |
 | `kv_cache_min_free` | Reserve free space on the cache volume. Defaults to `16GiB` and accepts IEC sizes of at least `1GiB`. |
 

@@ -2,11 +2,19 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use skippy_cache::{L3CacheManager, StoreLimits};
-use skippy_protocol::MessageBase;
+use skippy_protocol::{CachePersistencePolicy, L3RecordFormat, MessageBase};
 use std::fmt::Write as _;
 use std::{path::Path, time::Instant};
 
 fn backend_with_disk(root: &Path, disk_bytes: u64) -> Result<StageOpenAiBackend> {
+    backend_with_delta_capture(root, disk_bytes, true)
+}
+
+fn backend_with_delta_capture(
+    root: &Path,
+    disk_bytes: u64,
+    delta_capture: bool,
+) -> Result<StageOpenAiBackend> {
     let (mut backend, _) = recurrent_test_backend(
         "native-durable-prefix",
         "native-durable-prefix",
@@ -15,6 +23,20 @@ fn backend_with_disk(root: &Path, disk_bytes: u64) -> Result<StageOpenAiBackend>
         8,
         512,
     )?;
+    let record_format = if delta_capture {
+        L3RecordFormat::AppendOnlyDelta
+    } else {
+        L3RecordFormat::FullSnapshot
+    };
+    backend
+        .config
+        .kv_cache
+        .as_mut()
+        .expect("prefix cache configured")
+        .persistence = Some(CachePersistencePolicy {
+        record_format,
+        ..Default::default()
+    });
     let manager = L3CacheManager::acquire(root, StoreLimits::new(disk_bytes, 0))?;
     backend.kv = KvStageIntegration::from_runtime_with_l3_manager(
         &backend.config,
@@ -332,6 +354,219 @@ fn capture_and_commit(root: &Path) -> Result<PrefixReference> {
         }
     }; // Drop the model, runtime, cache and joined writer before reopening L3.
     Ok(reference)
+}
+
+struct ExtensionCapture {
+    attention_sha256: String,
+    recurrent_sha256: String,
+    predictions: Vec<i32>,
+    /// Whether the longer record chains onto its durable ancestor.
+    chained: bool,
+    /// Segment bytes the longer record contributed: every segment of a
+    /// whole record, the new segments of a chained one.
+    written_bytes: u64,
+    /// Pack bytes the store grew by for the longer record.
+    grown_bytes: u64,
+}
+
+fn pack_bytes(root: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                pack_bytes(&path)
+            } else if path.extension().is_some_and(|ext| ext == "pack") {
+                entry.metadata().map_or(0, |meta| meta.len())
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+/// Records `ancestor` tokens as a whole record, then all of `tokens` through
+/// the idle capture, and restores the longer prefix into a fresh session.
+fn capture_extension(
+    root: &Path,
+    delta_capture: bool,
+    ancestor: usize,
+    tokens: &[i32],
+) -> Result<ExtensionCapture> {
+    let backend = backend_with_delta_capture(root, 1 << 30, delta_capture)?;
+    let kv = backend.kv.as_ref().expect("disk cache enabled");
+    let l3 = kv.l3.as_ref().expect("persistent tier enabled");
+    let inputs = [11, 12, 13, 14];
+    let wait_for = |tokens: &[i32]| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(location) =
+                l3.locate_longest(&identity(&backend, tokens).namespace, tokens, 1)?
+                && location.token_count == tokens.len() as u64
+            {
+                return Ok(());
+            }
+            anyhow::ensure!(Instant::now() < deadline, "offload did not commit to L3");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let record = |runtime: &mut RuntimeState, session: &str, tokens: &[i32]| -> Result<()> {
+        let stored = identity(&backend, tokens);
+        let record = kv
+            .record_resident_prefix_for_idle_capture(runtime, session, &stored, tokens)?
+            .expect("native checkpoint captured");
+        assert!(record.stored);
+        Ok(())
+    };
+    {
+        let mut runtime = backend.runtime.lock().unwrap();
+        runtime.prefill("source", &tokens[..ancestor])?;
+        record(&mut runtime, "source", &tokens[..ancestor])?;
+    }
+    backend
+        .iteration_scheduler
+        .execute_runtime("finish-source", |runtime| {
+            runtime
+                .drop_session_timed("source")
+                .map_err(crate::frontend::util::openai_backend_error)
+        })?;
+    wait_for(&tokens[..ancestor])?;
+
+    let before = pack_bytes(root);
+    let (attention, recurrent, output) = {
+        let mut runtime = backend.runtime.lock().unwrap();
+        runtime.prefill("longer", tokens)?;
+        let attention = runtime
+            .export_kv_page("longer", 0, tokens.len() as u64)?
+            .payload;
+        let recurrent = runtime.export_recurrent_state("longer")?;
+        record(&mut runtime, "longer", tokens)?;
+        let output = inputs
+            .iter()
+            .map(|&token| runtime.decode("longer", token))
+            .collect::<Result<Vec<_>>>()?;
+        (attention, recurrent, output)
+    };
+    backend
+        .iteration_scheduler
+        .execute_runtime("finish-longer", |runtime| {
+            runtime
+                .drop_session_timed("longer")
+                .map_err(crate::frontend::util::openai_backend_error)
+        })?;
+    wait_for(tokens)?;
+    let grown_bytes = pack_bytes(root) - before;
+    let longer = l3
+        .locate_longest(&identity(&backend, tokens).namespace, tokens, 1)?
+        .filter(|location| location.token_count == tokens.len() as u64)
+        .expect("the longer prefix is durable");
+    let manifest = l3.store().load_manifest(&longer.manifest_key)?;
+    let contributed = manifest.chain.as_ref().map_or_else(
+        || (0..manifest.segments.len()).collect::<Vec<_>>(),
+        |chain| {
+            chain
+                .new_segments
+                .iter()
+                .map(|&index| index as usize)
+                .collect()
+        },
+    );
+    let written_bytes = contributed
+        .iter()
+        .map(|&index| manifest.segments[index].bytes)
+        .sum::<u64>();
+
+    {
+        let mut runtime = backend.runtime.lock().unwrap();
+        runtime.ensure_session_active("eviction")?;
+        // The ancestor's record and the longer prefix's are both resident.
+        assert_eq!(
+            kv.evict_resident_prefix_for_tokens(&mut runtime, "eviction", u64::MAX)?
+                .evicted_entries,
+            2
+        );
+        // The fixture has one lane; the restored session takes it.
+        runtime.drop_session_timed("eviction")?;
+    }
+    let mut runtime = backend.runtime.lock().unwrap();
+    let restored = kv
+        .restore_exact_state(&mut runtime, "restored", &[identity(&backend, tokens)])?
+        .expect("fresh runtime must restore from persistent cache");
+    assert_eq!(restored.source, "l3");
+    assert_eq!(restored.token_count, tokens.len());
+    let restored_attention = runtime
+        .export_kv_page("restored", 0, tokens.len() as u64)?
+        .payload;
+    let restored_recurrent = runtime.export_recurrent_state("restored")?;
+    assert_eq!(
+        digest(&restored_attention),
+        digest(&attention),
+        "attention bytes changed after L3 restore"
+    );
+    assert_eq!(
+        digest(&restored_recurrent),
+        digest(&recurrent),
+        "recurrent bytes changed after L3 restore"
+    );
+    let actual = inputs
+        .iter()
+        .map(|&token| runtime.decode("restored", token))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        actual, output,
+        "fixed-input continuation changed after L3 restore"
+    );
+    Ok(ExtensionCapture {
+        attention_sha256: digest(&attention),
+        recurrent_sha256: digest(&recurrent),
+        predictions: output,
+        chained: manifest.chain.is_some(),
+        written_bytes,
+        grown_bytes,
+    })
+}
+
+#[test]
+#[ignore = "requires SKIPPY_RECURRENT_CACHE_TEST_MODEL and _LAYERS; run explicitly with --ignored"]
+fn delta_capture_restores_the_bytes_of_a_whole_capture() -> Result<()> {
+    // The ancestor is cut off a window boundary, so the delta re-exports the
+    // rows of its closing partial window as well as the new tokens.
+    let tokens = [1, 2, 3, 4, 5, 6, 7, 8].repeat(24);
+    let ancestor = 150;
+    let whole_root = tempfile::tempdir()?;
+    let whole = capture_extension(whole_root.path(), false, ancestor, &tokens)?;
+    let delta_root = tempfile::tempdir()?;
+    let delta = capture_extension(delta_root.path(), true, ancestor, &tokens)?;
+    eprintln!(
+        "prefix of {} tokens beyond a {}-token ancestor: whole capture contributed {} segment bytes and grew the store by {} pack bytes, chained = {}; delta capture contributed {} segment bytes and grew the store by {} pack bytes, chained = {}",
+        tokens.len(),
+        ancestor,
+        whole.written_bytes,
+        whole.grown_bytes,
+        whole.chained,
+        delta.written_bytes,
+        delta.grown_bytes,
+        delta.chained,
+    );
+    assert!(
+        !whole.chained,
+        "with the delta capture off the record is whole"
+    );
+    assert!(
+        delta.chained,
+        "with the delta capture on the record chains onto its ancestor"
+    );
+    assert!(
+        delta.written_bytes < whole.written_bytes,
+        "a delta capture must contribute fewer segment bytes than a whole capture"
+    );
+    assert_eq!(delta.attention_sha256, whole.attention_sha256);
+    assert_eq!(delta.recurrent_sha256, whole.recurrent_sha256);
+    assert_eq!(delta.predictions, whole.predictions);
+    Ok(())
 }
 
 fn require_restored_prefix(root: &Path, expected: &PrefixReference) -> Result<()> {

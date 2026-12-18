@@ -929,17 +929,31 @@ pub struct StageKvCacheConfig {
     /// What finished requests may keep resident in the KV pool for reuse.
     #[serde(default)]
     pub retention: StageKvRetention,
-    /// Reserved for L3 persistence. Serving rejects a configured policy at
-    /// cache admission until the runtime can enforce it.
+    /// How durable captures of this model's prefixes are written to the L3
+    /// disk tier. An unset policy uses the default record format; whether
+    /// durable prefixes reach the L3 tier at all is decided when the cache
+    /// tiers are admitted, so unset does not keep prefixes in process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistence: Option<CachePersistencePolicy>,
+}
+
+impl StageKvCacheConfig {
+    /// The format durable captures of this model's prefixes are written in:
+    /// the policy's record format, or the default when no policy is set.
+    pub fn record_format(&self) -> L3RecordFormat {
+        self.persistence
+            .map_or(L3RecordFormat::default(), |policy| policy.record_format)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum L3RecordFormat {
-    #[default]
+    /// Every capture writes the whole prefix as one complete record.
     FullSnapshot,
+    /// A capture of a prefix a durable record already covers in part writes
+    /// only the tokens beyond that ancestor, as a record chained onto it.
+    #[default]
     AppendOnlyDelta,
 }
 

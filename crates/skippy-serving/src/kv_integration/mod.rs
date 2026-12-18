@@ -17,7 +17,7 @@ use skippy_cache::{
     SparseCheckpointPolicy, UnifiedRadixCache,
 };
 use skippy_metrics::attr as attr_key;
-use skippy_protocol::StageKvRetention;
+use skippy_protocol::{L3RecordFormat, StageKvRetention};
 use skippy_runtime::{ActivationFrame, MemoryCacheCapabilities, ModelStateKind, RuntimeKvPageDesc};
 
 use crate::kv_proto::{
@@ -188,6 +188,8 @@ pub struct KvStageIntegration {
     /// on the stride grid.
     pub(crate) shared_checkpoint_align: NonZeroU64,
     pub(crate) prefill_admission: scheduling::CacheSchedulingPolicy,
+    /// The format durable captures of this model's prefixes are written in.
+    pub(crate) record_format: L3RecordFormat,
     pub(crate) inflight_records: Arc<Mutex<BTreeSet<String>>>,
     pub(crate) resident_config: ResidentCacheConfig,
     /// What finished requests may keep resident beyond the active sessions.

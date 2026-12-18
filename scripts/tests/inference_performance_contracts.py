@@ -257,6 +257,33 @@ class ConversationTests(unittest.TestCase):
                          ["sharegpt", "32", "4", "ignore_eos:true"])
         self.assertFalse([arg for arg in chat if arg.startswith("--synthetic") or arg == "--scenario"])
 
+    def test_a_warmup_of_zero_omits_the_warmup_flag_instead_of_passing_zero(self):
+        # Aiperf rejects a zero warmup count and runs no warmup phase when the flag is
+        # absent, so the restart points ask for their cold server by dropping the flag.
+        sharegpt = {"id": "c1", "dataset": "sharegpt", "concurrency": 4, "requests": 8}
+        chat = conversation_args("http://e", sharegpt, "m@r", "/t", 0, Path("/a"), 16384, {"alias": "sharegpt"})
+        self.assertNotIn("--warmup-request-count", chat)
+        warm = conversation_args("http://e", sharegpt, "m@r", "/t", 2, Path("/a"), 16384, {"alias": "sharegpt"})
+        self.assertEqual(warm[warm.index("--warmup-request-count") + 1], "2")
+        generated = {"id": "p1", "concurrency": 4, "depth": 2048, "input_tokens": 512,
+                     "output_tokens": 128, "requests": 8}
+        cold = profile_args("http://e", generated, "m@r", "/t", 0, Path("/a"))
+        self.assertNotIn("--warmup-request-count", cold)
+        heated = profile_args("http://e", generated, "m@r", "/t", 2, Path("/a"))
+        self.assertEqual(heated[heated.index("--warmup-request-count") + 1], "2")
+        # Every restart point in the shipped scenario asks for no warmup, so the flag is
+        # what carries the restart's cold-server intent on every builder. The restart servers
+        # are named-only variants scenario() filters out by default, so name every manifest
+        # server to cover them, and resolve a point's warmup the way the runner does: an
+        # omitted count falls back to the scenario default, which would heat a server the
+        # restart meant cold.
+        every = performance_plan.read_json(performance_plan.SCENARIO)["servers"]
+        shaped = performance_plan.scenario([server["id"] for server in every])
+        for server in shaped["servers"]:
+            for point in server["points"]:
+                if point.get("restart_before"):
+                    self.assertEqual(point.get("warmup_requests", shaped["warmup_requests"]), 0)
+
     def test_a_conversation_point_checks_its_pin_before_and_after_even_when_aiperf_fails(self):
         from subprocess import CalledProcessError
         from tempfile import TemporaryDirectory
