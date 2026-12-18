@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
-from lib.ci_process import command, command_logs, force_stop, graceful_stop, group_alive
+from lib.ci_process import command, command_logs, force_stop, graceful_stop, group_alive, stop
 
 
 class CommandCleanupContract(unittest.TestCase):
@@ -64,6 +64,13 @@ class CommandCleanupContract(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "Unix process-group behavior")
 class ProcessGroupContract(unittest.TestCase):
+    def test_stop_reaps_child_when_group_disappears_after_poll(self):
+        child = Mock(pid=1234)
+        child.poll.return_value = None
+        with patch("lib.ci_process.os.killpg", side_effect=[None, None, ProcessLookupError]):
+            stop(child)
+        child.wait.assert_called_once_with(timeout=10)
+
     def test_exit_during_permission_probe_allows_an_empty_or_zombie_group(self):
         for rows in ("", f"1234 {os.getuid()} Z\n"):
             with self.subTest(rows=rows):

@@ -127,7 +127,13 @@ jobs:
         with:
           ref: ${{ github.event_name == 'schedule' && github.sha || 'main' }}
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - name: Set up command runner
+        id: setup
+        uses: ./.github/actions/setup
+        continue-on-error: ${{ matrix.profile == 'release' }}
+      - name: Retry release command runner setup
+        if: matrix.profile == 'release' && steps.setup.outcome == 'failure'
+        uses: ./.github/actions/setup
       - name: Dispatch and await native Spark qualification
         env:
           SOURCE_SHA: ${{ needs.plan.outputs.source }}

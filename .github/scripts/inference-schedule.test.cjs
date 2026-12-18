@@ -21,6 +21,20 @@ test('scheduled Release calls do not select nightly smoke expansion or public me
   }
 });
 
+test('release qualification can retry failed command runner setup once before dispatch', () => {
+  const qualification = workflow.split('\n  qualification:\n')[1].split('\n  nightly_publish:\n')[0];
+  assert.match(qualification, /id: setup\n +uses: .\/\.github\/actions\/setup\n +continue-on-error: \$\{\{ matrix.profile == 'release' \}\}/);
+  const condition = qualification.match(/- name: Retry release command runner setup\n +if: (.+)\n/)[1];
+  const retry = new Function('matrix', 'steps', `return (${condition});`);
+  for (const profile of ['release', 'nightly', 'pr']) {
+    for (const outcome of ['success', 'failure', 'cancelled']) {
+      assert.equal(retry({ profile }, { setup: { outcome } }), profile === 'release' && outcome === 'failure');
+    }
+  }
+  assert.ok(qualification.indexOf('Retry release command runner setup') <
+    qualification.indexOf('Dispatch and await native Spark qualification'));
+});
+
 test('public report publication belongs only to admitted scheduled nightly runs', () => {
   const section = workflow.split('\n  nightly_publish:\n')[1].split('\n  summary:\n')[0];
   const condition = section.match(/    if: >-\n([\s\S]+?)\n    runs-on:/)[1];
