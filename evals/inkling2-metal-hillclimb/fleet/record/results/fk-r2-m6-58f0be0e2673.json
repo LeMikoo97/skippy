@@ -1,0 +1,799 @@
+{
+ "arms": {
+  "ctrl_d0": {
+   "mean_tps": 33.571,
+   "n": 6,
+   "robust_mean_tps": 33.571,
+   "runs": {
+    "new-ctrl-d0": 33.68634483909156,
+    "new-ctrl-d0-r2": 33.47467083240348,
+    "new-ctrl-d0-r3": 33.56963514602259,
+    "new-ctrl-d0-r4": 33.46432225186205,
+    "new-ctrl-d0-r5": 33.624101756138806,
+    "new-ctrl-d0-r6": 33.604713621163924
+   }
+  },
+  "fx_d0": {
+   "mean_tps": 33.56,
+   "n": 6,
+   "robust_mean_tps": 33.56,
+   "runs": {
+    "new-c8-d0": 33.453340555006854,
+    "new-c8-d0-r2": 33.594965234543515,
+    "new-c8-d0-r3": 33.59337090814079,
+    "new-c8-d0-r4": 33.57981629175424,
+    "new-c8-d0-r5": 33.467664392636266,
+    "new-c8-d0-r6": 33.673327036955676
+   }
+  },
+  "old_d0": {
+   "mean_tps": 30.656,
+   "n": 6,
+   "robust_mean_tps": 30.656,
+   "runs": {
+    "old-d0": 30.643633031307097,
+    "old-d0-r2": 30.647672893008973,
+    "old-d0-r3": 30.62367297417112,
+    "old-d0-r4": 30.660201744127477,
+    "old-d0-r5": 30.68893741746259,
+    "old-d0-r6": 30.673890773683162
+   }
+  }
+ },
+ "bar_pct": 1.0,
+ "bound": {
+  "cmd_per_step": 384,
+  "dispatches_removed_per_step": 101,
+  "kind": "CONT",
+  "note": "instrumented = upper bound; net of the uniform 2.703 us per-command-buffer instrumentation cost the covered CONT time is ~0.01 ms, so the measurable gain is the host/dispatch time of 101 dispatches and their gaps, not GPU bytes",
+  "pct_of_T_instrumented": 1.07,
+  "pct_of_T_net_of_command_buffer_overhead": 0.03,
+  "share_of_T_pct": 4.06,
+  "us_covered_instrumented": 307.1,
+  "us_per_step_instrumented": 1167.2
+ },
+ "candidate": "round 2: the CONT class through INKLING2_C8_LAYOUT=1 on the standing bundle (one binary, control = the kept env, candidate = the kept env + the switch)",
+ "created_at": "2026-12-17T10:27:14.774Z",
+ "ctrl_vs_old_d0": {
+  "mean_pct": 9.506,
+  "n": 6,
+  "pair_gains_pct": [
+   9.929,
+   9.224,
+   9.62,
+   9.146,
+   9.564,
+   9.555
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 9.506,
+  "se_limit_pct": 1.901,
+  "se_pct": 0.116
+ },
+ "decision": "REJECT",
+ "decision_pair": "new-c8-d0 vs new-ctrl-d0",
+ "ended_at": "2026-12-17T11:28:13.330Z",
+ "explicit_log": false,
+ "fx_vs_old_d0": {
+  "mean_pct": 9.473,
+  "n": 6,
+  "pair_gains_pct": [
+   9.169,
+   9.617,
+   9.697,
+   9.522,
+   9.054,
+   9.778
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 9.473,
+  "se_limit_pct": 1.895,
+  "se_pct": 0.12
+ },
+ "gain_d0": {
+  "mean_pct": -0.03,
+  "n": 6,
+  "pair_gains_pct": [
+   -0.692,
+   0.359,
+   0.071,
+   0.345,
+   -0.465,
+   0.204
+  ],
+  "pairs_in_favour": 4,
+  "robust_gain_pct": -0.03,
+  "se_limit_pct": 0.3,
+  "se_pct": 0.181
+ },
+ "gain_d7_reported_only": {
+  "mean_pct": -0.127,
+  "n": 6,
+  "pair_gains_pct": [
+   0.433,
+   -0.193,
+   -0.198,
+   -0.307,
+   -0.074,
+   -0.421
+  ],
+  "pairs_in_favour": 1,
+  "robust_gain_pct": -0.127,
+  "se_limit_pct": 0.3,
+  "se_pct": 0.122
+ },
+ "hypothesis": "the top fusion-addressable kernel kind of the round-1 budget after the three weight-bound kinds is CONT (384 command buffers, 1167.2 us instrumented per step = 4.06 pct of T 28.780 ms); INKLING2_C8_LAYOUT removes 101 of the 3577 dispatches of a depth-0 step (gate host and M3 Ultra: 3577 -> 3476); on the M3 Ultra (host-bound) it measured +0.954 pct (se 0.152, 6 of 6 pairs, ids identical in all six arms); never measured on the M6",
+ "invalid_because": [],
+ "is_rerun": false,
+ "job": "job_90bqgjn9rrfzfm9",
+ "job_name": "skippy-inkling2-fk-r2-m6-58f0be0e2673",
+ "kept": {
+  "ctrl_d0": {
+   "": 33.68634483909156,
+   "-r2": 33.47467083240348,
+   "-r3": 33.56963514602259,
+   "-r4": 33.46432225186205,
+   "-r5": 33.624101756138806,
+   "-r6": 33.604713621163924
+  },
+  "fx_d0": {
+   "": 33.453340555006854,
+   "-r2": 33.594965234543515,
+   "-r3": 33.59337090814079,
+   "-r4": 33.57981629175424,
+   "-r5": 33.467664392636266,
+   "-r6": 33.673327036955676
+  },
+  "old_d0": {
+   "": 30.643633031307097,
+   "-r2": 30.647672893008973,
+   "-r3": 30.62367297417112,
+   "-r4": 30.660201744127477,
+   "-r5": 30.68893741746259,
+   "-r6": 30.673890773683162
+  }
+ },
+ "kind": "fk-ab",
+ "label": "measured",
+ "label_note": null,
+ "log_bytes": 87634,
+ "log_sha256": "8a88b6ad1243156eddb5f33200ec6be125d4071c79006ce935ca63fe6f32db22",
+ "machine": "macmini-gq7vhw",
+ "means": {
+  "ctrl_d0": 33.571,
+  "fx_d0": 33.56,
+  "old_d0": 30.656
+ },
+ "mechanism": "CONT class: the mix() per-expert slice copies of the CONCAT cascade of normed states are not built (a1 = 117 copies not built per graph); the channel-major mix result (states_t x scores) serves the slices (a2 = 24); one switch, every site it covers",
+ "n_kept": {
+  "ctrl_d0": 6,
+  "fx_d0": 6,
+  "old_d0": 6
+ },
+ "node": "macmini-gq7vhw",
+ "patch": "none new: dspark-c8-layout.patch is a member of the standing bundle 58f0be0e2673 (sha256 78f70838e8746a95f368eee6db64aa504e52a8eb7a2833ba5f7c2b58481f7928), dormant without INKLING2_C8_LAYOUT",
+ "patch_sha256": "78f70838e8746a95f368eee6db64aa504e52a8eb7a2833ba5f7c2b58481f7928",
+ "proof": {
+  "new-c8-d0": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": {
+    "step_dispatches": 3476,
+    "step_elided": 2760,
+    "step_nodes": 11370
+   }
+  },
+  "new-c8-d0-r2": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": {
+    "step_dispatches": 3476,
+    "step_elided": 2760,
+    "step_nodes": 11370
+   }
+  },
+  "new-c8-d0-r3": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": {
+    "step_dispatches": 3476,
+    "step_elided": 2760,
+    "step_nodes": 11370
+   }
+  },
+  "new-c8-d0-r4": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": {
+    "step_dispatches": 3476,
+    "step_elided": 2760,
+    "step_nodes": 11370
+   }
+  },
+  "new-c8-d0-r5": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": {
+    "step_dispatches": 3476,
+    "step_elided": 2760,
+    "step_nodes": 11370
+   }
+  },
+  "new-c8-d0-r6": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": {
+    "step_dispatches": 3476,
+    "step_elided": 2760,
+    "step_nodes": 11370
+   }
+  },
+  "new-c8-d7": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": null
+  },
+  "new-c8-d7-r2": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": null
+  },
+  "new-c8-d7-r3": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": null
+  },
+  "new-c8-d7-r4": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": null
+  },
+  "new-c8-d7-r5": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": null
+  },
+  "new-c8-d7-r6": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": null
+  },
+  "new-ctrl-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-c8": {
+   "proof_distinct": [
+    "C8PROOF a1=117 a2=24 n_tokens=1"
+   ],
+   "proof_lines": 1,
+   "step": null
+  },
+  "warmup-ctrl": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  }
+ },
+ "proof_bad": [],
+ "proof_missing": [],
+ "proof_ok": true,
+ "rebuilt": "from the job log copied from the lab control plane; written 2026-12-17T11:32:29Z",
+ "reduction": [
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3476,
+   "removed": 101
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3476,
+   "removed": 101
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3476,
+   "removed": 101
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3476,
+   "removed": 101
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3476,
+   "removed": 101
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3476,
+   "removed": 101
+  }
+ ],
+ "rerun_of": null,
+ "result_file": "fk-r2-m6-58f0be0e2673.json",
+ "robust_means": {
+  "ctrl_d0": 33.571,
+  "fx_d0": 33.56,
+  "old_d0": 30.656
+ },
+ "round": "r2",
+ "run_tags": [
+  "new-c8-d0-r2",
+  "new-c8-d0-r3",
+  "new-c8-d0-r4",
+  "new-c8-d0-r5",
+  "new-c8-d0-r6",
+  "new-c8-d0",
+  "new-c8-d7-r2",
+  "new-c8-d7-r3",
+  "new-c8-d7-r4",
+  "new-c8-d7-r5",
+  "new-c8-d7-r6",
+  "new-c8-d7",
+  "new-ctrl-d0-r2",
+  "new-ctrl-d0-r3",
+  "new-ctrl-d0-r4",
+  "new-ctrl-d0-r5",
+  "new-ctrl-d0-r6",
+  "new-ctrl-d0",
+  "new-ctrl-d7-r2",
+  "new-ctrl-d7-r3",
+  "new-ctrl-d7-r4",
+  "new-ctrl-d7-r5",
+  "new-ctrl-d7-r6",
+  "new-ctrl-d7",
+  "old-d0-r2",
+  "old-d0-r3",
+  "old-d0-r4",
+  "old-d0-r5",
+  "old-d0-r6",
+  "old-d0",
+  "old-d7-r2",
+  "old-d7-r3",
+  "old-d7-r4",
+  "old-d7-r5",
+  "old-d7-r6",
+  "old-d7",
+  "warmup-c8",
+  "warmup-ctrl"
+ ],
+ "runs": {
+  "ctrl_d0": {
+   "": 33.68634483909156,
+   "-r2": 33.47467083240348,
+   "-r3": 33.56963514602259,
+   "-r4": 33.46432225186205,
+   "-r5": 33.624101756138806,
+   "-r6": 33.604713621163924
+  },
+  "ctrl_d7": {
+   "": 61.25490890033826,
+   "-r2": 60.70141935334682,
+   "-r3": 60.82883634436074,
+   "-r4": 60.87197657105257,
+   "-r5": 61.07213588647175,
+   "-r6": 60.85263231100911
+  },
+  "fx_d0": {
+   "": 33.453340555006854,
+   "-r2": 33.594965234543515,
+   "-r3": 33.59337090814079,
+   "-r4": 33.57981629175424,
+   "-r5": 33.467664392636266,
+   "-r6": 33.673327036955676
+  },
+  "fx_d7": {
+   "": 60.99072166545331,
+   "-r2": 60.81897088508979,
+   "-r3": 60.949535719330285,
+   "-r4": 61.05952819399484,
+   "-r5": 61.11757857974389,
+   "-r6": 61.10975311659741
+  },
+  "old_d0": {
+   "": 30.643633031307097,
+   "-r2": 30.647672893008973,
+   "-r3": 30.62367297417112,
+   "-r4": 30.660201744127477,
+   "-r5": 30.68893741746259,
+   "-r6": 30.673890773683162
+  },
+  "old_d7": {
+   "": 58.05354748641962,
+   "-r2": 57.37495901788642,
+   "-r3": 57.42364705785843,
+   "-r4": 57.725399358973185,
+   "-r5": 57.77261797993915,
+   "-r6": 57.80410464194487
+  }
+ },
+ "source_log": "job-logs/job_90bqgjn9rrfzfm9.log",
+ "started_at": "2026-12-17T10:29:36.605Z",
+ "switch": "INKLING2_C8_LAYOUT=1",
+ "v1": [
+  [
+   "ab rc=0",
+   true
+  ],
+  [
+   "done (failed arms: 0)",
+   true
+  ],
+  [
+   "no FATAL line",
+   true
+  ],
+  [
+   "6 timed records per depth-0 arm",
+   true
+  ],
+  [
+   "3 repetitions per run",
+   true
+  ],
+  [
+   "every run served by its binary at its depth",
+   true
+  ],
+  [
+   "the kept env in every new run",
+   true
+  ],
+  [
+   "the switch in the candidate runs only",
+   true
+  ]
+ ],
+ "v2": {
+  "ids_per_run": {
+   "new-c8-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-c8-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-c8": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-ctrl": [
+    "280359ac9279c7e0"
+   ]
+  },
+  "reference_in_every_run": true,
+  "runs_present": [
+   "new-c8-d0",
+   "new-c8-d0-r2",
+   "new-c8-d0-r3",
+   "new-c8-d0-r4",
+   "new-c8-d0-r5",
+   "new-c8-d0-r6",
+   "new-c8-d7",
+   "new-c8-d7-r2",
+   "new-c8-d7-r3",
+   "new-c8-d7-r4",
+   "new-c8-d7-r5",
+   "new-c8-d7-r6",
+   "new-ctrl-d0",
+   "new-ctrl-d0-r2",
+   "new-ctrl-d0-r3",
+   "new-ctrl-d0-r4",
+   "new-ctrl-d0-r5",
+   "new-ctrl-d0-r6",
+   "new-ctrl-d7",
+   "new-ctrl-d7-r2",
+   "new-ctrl-d7-r3",
+   "new-ctrl-d7-r4",
+   "new-ctrl-d7-r5",
+   "new-ctrl-d7-r6",
+   "old-d0",
+   "old-d0-r2",
+   "old-d0-r3",
+   "old-d0-r4",
+   "old-d0-r5",
+   "old-d0-r6",
+   "old-d7",
+   "old-d7-r2",
+   "old-d7-r3",
+   "old-d7-r4",
+   "old-d7-r5",
+   "old-d7-r6",
+   "warmup-c8",
+   "warmup-ctrl"
+  ]
+ },
+ "v3": {
+  "gave_up": false,
+  "load_at_end": 0.86,
+  "load_limit": 1.5,
+  "records_clean": true,
+  "settle": "[10:57:55] settle: 1543s after the build (>= 1500s, 1-min load 1.41 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "settled_after_s": 1543,
+  "thermal_at_end": "No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "thermal_at_start": "No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;"
+ },
+ "v4": {
+  "dipped_runs": {
+   "ctrl_d0": [],
+   "fx_d0": [],
+   "old_d0": []
+  },
+  "excluded_repetition": null,
+  "ok": true,
+  "spread_after_exclusion_pct": null,
+  "spread_pct": {
+   "ctrl_d0": 0.7,
+   "fx_d0": 0.7,
+   "old_d0": 0.2
+  }
+ },
+ "valid": true,
+ "why": "the paired mean -0.03 % is below +1.0 %; 4 of 6 pairs in favour (5 required)"
+}

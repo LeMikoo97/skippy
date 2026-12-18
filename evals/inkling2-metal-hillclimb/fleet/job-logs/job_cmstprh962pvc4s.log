@@ -1,0 +1,76 @@
+[out] PRESTAGE: models directory = /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/artifacts/models, cache = /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged Inkling-2-Mini-AD-IQ2_M.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged dspark-Inkling-2-Mini-Q8_0.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] total 17908112
+[out] drwxr-xr-x  4 gi  staff         128 Dec 17 17:17 .
+[out] drwxr-xr-x  3 gi  staff          96 Dec 17 17:17 ..
+[out] -rw-r--r--  1 gi  staff   503857696 Dec  8 12:36 dspark-Inkling-2-Mini-Q8_0.gguf
+[out] -rw-r--r--  1 gi  staff  8665091680 Dec  8 12:36 Inkling-2-Mini-AD-IQ2_M.gguf
+[out] bootstrap: just present (/opt/homebrew/bin/just)
+[out] bootstrap: cmake present (/opt/homebrew/bin/cmake)
+[out] bootstrap: ninja present (/opt/homebrew/bin/ninja)
+[err] info: using existing install for 1.99.1-aarch64-apple-darwin
+[err] info: the active toolchain `1.99.1-aarch64-apple-darwin` has been installed
+[err] info: it's active because: overridden by '/Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/workspace/skippy/rust-toolchain.toml'
+[out] cargo 1.99.1 (5f94df478 2026-08-27)
+[out] rustc 1.99.1 (58cf8f9c3 2026-10-13)
+[out] just 1.59.0
+[out] cmake version 4.5.0
+[out] Xcode 27.1
+[out] Build version 27A9275
+[out] [01:17:45] preparing the pinned llama.cpp tree
+[out] [01:18:22] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[out] [01:18:22] building the kept-stack server
+[out] [01:20:20] rpath check bin-old: dyld[85523]: <59D5B2A1-A134-3709-A133-D1E95BFB4A5E> /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/artifacts/bin-old/libggml-metal.1.dylib
+[out] [01:20:20] applying the candidate patch dspark-opprofile.patch
+[out] [01:20:20] applying the candidate patch dspark-fusionstats.patch
+[out] [01:20:20] applying the candidate patch dspark-chunking.patch
+[out] [01:20:20] applying the candidate patch dspark-unfused.patch
+[out] [01:20:20] applying the candidate patch dspark-classrun.patch
+[out] [01:20:20] applying the candidate patch dspark-fusion3d.patch
+[out] [01:20:20] applying the candidate patch dspark-widebin.patch
+[out] [01:20:20] applying the candidate patch dspark-ctltanh.patch
+[out] [01:20:20] applying the candidate patch dspark-relbias.patch
+[out] [01:20:20] applying the candidate patch dspark-mixtail.patch
+[out] [01:20:20] applying the candidate patch dspark-convstore.patch
+[out] [01:20:20] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[out] [01:20:21] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[out] [01:20:21] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[out] [01:20:21] applying the candidate patch dspark-c6-dispatch.patch
+[out] [01:20:21] applying the candidate patch dspark-c8-layout.patch
+[out] [01:20:21] applying the candidate patch dspark-mulmv-shape.patch
+[out] [01:20:21] applying the candidate patch dspark-favec-decode-split.patch
+[out] [01:20:21] applying the candidate patch dspark-mix-depth.patch
+[out] [01:20:21] building the candidate server (incremental: same build tree)
+[out] [01:20:23] FATAL: build failed
+[out] /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/workspace/skippy/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-ops.cpp:185:18: error: member access into incomplete type 'skippy_kind_tally'
+[out]   185 |                 e->nodes += 1;
+[out]       |                  ^
+[out] /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/workspace/skippy/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-ops.h:39:8: note: forward declaration of 'skippy_kind_tally'
+[out]    39 | struct skippy_kind_tally;
+[out]       |        ^
+[out] /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/workspace/skippy/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-ops.cpp:186:18: error: member access into incomplete type 'skippy_kind_tally'
+[out]   186 |                 e->bytes += ggml_metal_timing_node_bytes(n);
+[out]       |                  ^
+[out] /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/workspace/skippy/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-ops.h:39:8: note: forward declaration of 'skippy_kind_tally'
+[out]    39 | struct skippy_kind_tally;
+[out]       |        ^
+[out] [ 19%] Building CXX object ggml/src/ggml-metal/CMakeFiles/ggml-metal.dir/ggml-metal-tuning.cpp.o
+[out] /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/workspace/skippy/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-ops.cpp:186:29: error: use of undeclared identifier 'ggml_metal_timing_node_bytes'
+[out]   186 |                 e->bytes += ggml_metal_timing_node_bytes(n);
+[out]       |                             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+[out] /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/workspace/skippy/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-ops.cpp:712:17: warning: no previous prototype for function 'skippy_metal_unfused_dump' [-Wmissing-prototypes]
+[out]   712 | extern "C" void skippy_metal_unfused_dump(FILE * fh) { // cumulative; the caller (Obj-C) diffs consecutive dumps
+[out]       |                 ^
+[out] /Users/gi/Library/Application Support/jianyang/work/run_c5ev5m6e2jmzpmd/workspace/skippy/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-ops.cpp:712:12: note: declare 'static' if the function is not intended to be used outside of this translation unit
+[out]   712 | extern "C" void skippy_metal_unfused_dump(FILE * fh) { // cumulative; the caller (Obj-C) diffs consecutive dumps
+[out]       |            ^
+[out]       |            static 
+[out] 1 warning and 15 errors generated.
+[out] make[3]: *** [ggml/src/ggml-metal/CMakeFiles/ggml-metal.dir/ggml-metal-ops.cpp.o] Error 1
+[out] make[3]: *** Waiting for unfinished jobs....
+[out] 2 warnings generated.
+[out] make[2]: *** [ggml/src/ggml-metal/CMakeFiles/ggml-metal.dir/all] Error 2
+[out] make[1]: *** [tools/server/CMakeFiles/llama-server.dir/rule] Error 2
+[out] make: *** [llama-server] Error 2
+[out] ab rc=1

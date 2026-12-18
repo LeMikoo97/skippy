@@ -1,0 +1,51 @@
+fused-kernel climb round 1 - job job_hvdyae77ca6r65p - node macmini-2x4jx1 - the depth-0 STEP BUDGET (a profile: no verdict; the standing number stays 33.51)
+STATE: MEASURED
+T: 34.747 tok/s over 6 un-instrumented runs -> 28.780 ms per token (spread 1.611 %; baseline 31.106 = 11.704 %)
+instrumented runs (tok/s): {'sweep-x-cls-d0': 31.963, 'sweep-x-cls-d0-r2': 31.75, 'sweep-x-kind-d0': 26.182, 'sweep-x-kind-d0-r2': 25.955}
+overhead: kind arm 38.361 ms per token (9.581 ms, 33.290 % over T; 2.703 us per command buffer), class arm 31.391 ms (9.072 %); serialized GPU time per step: kind 31.618 ms = 1.099 of T, class 30.064 ms = 1.045 of T
+kind table, per step (window w4 dumps = 32 computes after compute 168, the mean of the kind runs; MEASURED under instrumentation):
+  kind                     cmd    disp   nodes        MB        us    GB/s share % floor ms   head ms    gain %
+  MUL_MAT                977.0   977.0   977.0  1908.750   15026.9 127.000  47.526   11.907     3.120   109.264
+  MUL_MAT_ID              96.0    96.0    96.0   905.088    8228.4 110.000  26.024    5.646     2.583    40.038
+  FLASH_ATTN_EXT          48.0    48.0    48.0   138.810    2210.5  62.800   6.991    0.866     1.345     8.320
+  CONT                   384.0   384.0   384.0    16.678    1167.2  14.300   3.692    0.104     1.063     4.227
+  f:conv_store_plain     192.0   192.0   576.0    34.504     610.9  56.500   1.932    0.215     0.396     2.169
+  CONCAT                 221.0   221.0   221.0    10.820     508.9  21.300   1.610    0.067     0.441     1.800
+  RMS_NORM               246.0   246.0   246.0     5.812     427.4  13.600   1.352    0.036     0.391     1.507
+  f:norm_mul             154.0   154.0   308.0     7.096     388.1  18.300   1.227    0.044     0.344     1.367
+  SET_ROWS                96.0    96.0    96.0   132.515     367.1 361.000   1.161    0.827     0.000     1.292  (bytes over C)
+  SOFT_MAX               120.0   120.0   120.0     0.005     307.4   0.000   0.972    0.000     0.307     1.080
+  f:add_scale            192.0   192.0   384.0     6.390     281.8  22.700   0.891    0.040     0.242     0.989
+  u:SUB                    8.0    36.0    36.0    19.075     269.4  70.800   0.852    0.119     0.150     0.945
+  f:rel_bias_mask         40.0    40.0   240.0    79.318     209.6 378.400   0.663    0.495     0.000     0.734  (bytes over C)
+  f:ctl_tanh              96.0    96.0   576.0    14.156     208.8  67.800   0.660    0.088     0.120     0.731
+  ADD                    152.0   152.0   152.0     3.219     190.6  16.900   0.603    0.020     0.171     0.667
+  f:mul_l2_scale          96.0    96.0   288.0     4.645     189.5  24.500   0.599    0.029     0.161     0.663
+  f:topk_moe              48.0    48.0   384.0     0.185     175.1   1.100   0.554    0.001     0.174     0.612
+  CPY                     49.0    49.0    49.0     1.147     160.1   7.200   0.506    0.007     0.153     0.559
+  MUL                     80.0    80.0    80.0     0.753     155.9   4.800   0.493    0.005     0.151     0.545
+  PAD                     48.0    48.0    48.0     6.295     146.3  43.000   0.463    0.039     0.107     0.511
+  f:situ                  48.0    48.0   432.0    40.034     127.4 314.200   0.403    0.250     0.000     0.445  (bytes over C)
+  f:l2_scale              48.0    48.0    96.0     0.786      83.4   9.400   0.264    0.005     0.078     0.291
+  f:moe_reduce            48.0    48.0   384.0    16.369      80.0 204.600   0.253    0.102     0.000     0.279  (bytes over C)
+  f:sigmoid_mul           48.0    48.0    96.0     2.949      72.0  41.000   0.228    0.018     0.054     0.251
+  SCALE                    5.0     5.0     5.0     3.216      13.1 245.400   0.041    0.020     0.000     0.046  (bytes over C)
+  UNARY                    1.0     1.0     1.0     1.608       6.4 252.300   0.020    0.010     0.000     0.022  (bytes over C)
+  GET_ROWS                 1.0     1.0     1.0     0.018       1.8  10.400   0.006    0.000     0.002     0.006
+  CLAMP                    1.0     1.0     1.0     0.000       1.3   0.000   0.004    0.000     0.001     0.005
+  FILL                     1.0     1.0     1.0     0.000       1.3   0.100   0.004    0.000     0.001     0.005
+  LOG                      1.0     1.0     1.0     0.000       1.2   0.000   0.004    0.000     0.001     0.004
+  REPEAT                   0.0     0.0     0.0     0.000       0.0       -   0.000    0.000     0.000     0.000
+  SSM_CONV                 0.0     0.0     0.0     0.000       0.0       -   0.000    0.000     0.000     0.000
+  f:rel_bias_tail          0.0     4.0    12.0     9.503       0.0       -   0.000    0.059     0.000     0.000
+  TOTAL 33 kinds: 3545.0 command buffers, 3577.0 dispatches (C6PROOF 3577), 3.37 GB, 31.618 ms GPU, 4.0 mixed per step
+  window w4: ['32 computes, clean True', '32 computes, clean True']
+  window w8: ['64 computes, clean False', '64 computes, clean False']
+  window w16: ['128 computes, clean False', '128 computes, clean False']
+class table per step (the cls arm, cross-check): matmul 23.095 ms / 892.0 cmd, other 4.534 ms / 916.0 cmd, attention 2.222 ms / 48.0 cmd, kv_write 0.212 ms / 51.0 cmd, recurrent 0.001 ms / 94.0 cmd
+DERIVED (net of the uniform per-command-buffer overhead 2.703 us): big kinds {'MUL_MAT': 12.386, 'MUL_MAT_ID': 7.969, 'FLASH_ATTN_EXT': 2.081} ms, all other kinds together 0.771 ms over 2456.0 dispatches; sum 23.207 ms, residual of T 5.573 ms; net GB/s of the big kinds {'MUL_MAT': 154.105, 'MUL_MAT_ID': 113.577, 'FLASH_ATTN_EXT': 66.711}; kinds under 1 us: ADD, CLAMP, CONCAT, FILL, GET_ROWS, LOG, MUL, REPEAT, RMS_NORM, SCALE, SOFT_MAX, SSM_CONV, f:add_scale, f:ctl_tanh, ...
+ceiling (C = 160 GB/s): host 0.000 ms + floors 21.019 ms = T_min 21.019 ms -> tok/s_max 47.576; the byte count of SCALE, SET_ROWS, UNARY, f:moe_reduce, f:rel_bias_mask, f:situ is above C: it is an upper bound, so its floor is no floor
+target 49.77 tok/s = a 20.092 ms step: a cut of 8.687 ms per step; by headroom it takes ['MUL_MAT', 'MUL_MAT_ID', 'FLASH_ATTN_EXT', 'CONT', 'CONCAT', 'f:conv_store_plain'] (8.948 ms of headroom); the budget does NOT reach the target
+V1: ab rc=0=ok; done (failed arms: 0)=ok; no FATAL line=ok
+V2: the reference ids in every run (6 plain + 2 cls + 2 kind + the warm-up)=ok; 3 repetitions per run=ok; every run served by the candidate binary at its depth=ok; RECORDS: OPPROFILE_KIND > 0 and >= 3 dumps in each kind run=ok; RECORDS: OPPROFILE > 0 in each cls run=ok; a clean decode window of >= 4 dumps in each kind run=ok; the KNOBPROOF MUL_MV_TUNING line of every plain run, one distinct tune=ok; C6PROOF step_dispatches read and equal to the kind table (+-1 %)=ok; the instrumented runs reproduce the plain ids=ok
+V3: 1514s after the build (>= 1500s, 1-min load 1.29 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;

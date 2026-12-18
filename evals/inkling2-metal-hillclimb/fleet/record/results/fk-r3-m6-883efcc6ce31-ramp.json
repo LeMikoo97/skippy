@@ -1,0 +1,939 @@
+{
+ "arms": {
+  "ctrl_d0": {
+   "mean_tps": 33.896,
+   "n": 6,
+   "robust_mean_tps": 33.896,
+   "runs": {
+    "new-ctrl-d0": 34.03413029021389,
+    "new-ctrl-d0-r2": 33.882043162496124,
+    "new-ctrl-d0-r3": 33.93597520411412,
+    "new-ctrl-d0-r4": 33.79016202114513,
+    "new-ctrl-d0-r5": 33.91677362114856,
+    "new-ctrl-d0-r6": 33.817241962366246
+   }
+  },
+  "fx_d0": {
+   "mean_tps": 33.958,
+   "n": 6,
+   "robust_mean_tps": 33.958,
+   "runs": {
+    "new-ramp-d0": 33.997269425662004,
+    "new-ramp-d0-r2": 34.03642870340656,
+    "new-ramp-d0-r3": 33.99451770952494,
+    "new-ramp-d0-r4": 34.00279254680377,
+    "new-ramp-d0-r5": 33.909489651415825,
+    "new-ramp-d0-r6": 33.809166040571
+   }
+  },
+  "old_d0": {
+   "mean_tps": 30.866,
+   "n": 6,
+   "robust_mean_tps": 30.866,
+   "runs": {
+    "old-d0": 30.869233516931775,
+    "old-d0-r2": 30.894104816341905,
+    "old-d0-r3": 30.86280649706167,
+    "old-d0-r4": 30.907184743036193,
+    "old-d0-r5": 30.81956563002041,
+    "old-d0-r6": 30.84100482930973
+   }
+  }
+ },
+ "bar_pct": 1.0,
+ "bound": {
+  "bound_kind": "the residual is an upper bound of what boundaries can cost: 45 boundaries at 50 us = 2.25 ms (7.8 pct), at 20 us = 0.9 ms (3.1 pct); the dispatch count of the step does not change (3577)",
+  "pct_of_T": 19.4,
+  "residual_ms_of_R1": 5.573
+ },
+ "candidate": "round 3, ramp arm: geometric chunks 256, 512, 1024, 2048, 4096, rest nodes (each chunk's encode stays shorter than the previous chunk's GPU run, so the host keeps its lead): 45 boundaries -> 6 per step; control = the kept env on the same binary",
+ "created_at": "2026-12-17T18:18:54.670Z",
+ "ctrl_vs_old_d0": {
+  "mean_pct": 9.818,
+  "n": 6,
+  "pair_gains_pct": [
+   10.253,
+   9.672,
+   9.958,
+   9.328,
+   10.049,
+   9.65
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 9.818,
+  "se_limit_pct": 1.964,
+  "se_pct": 0.136
+ },
+ "decision": "REJECT",
+ "decision_pair": "new-ramp-d0 vs new-ctrl-d0",
+ "ended_at": "2026-12-17T19:26:06.375Z",
+ "explicit_log": false,
+ "fx_vs_old_d0": {
+  "mean_pct": 10.02,
+  "n": 6,
+  "pair_gains_pct": [
+   10.133,
+   10.171,
+   10.147,
+   10.016,
+   10.026,
+   9.624
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 10.02,
+  "se_limit_pct": 2.004,
+  "se_pct": 0.083
+ },
+ "gain_d0": {
+  "mean_pct": 0.184,
+  "n": 6,
+  "pair_gains_pct": [
+   -0.108,
+   0.456,
+   0.173,
+   0.629,
+   -0.021,
+   -0.024
+  ],
+  "pairs_in_favour": 3,
+  "robust_gain_pct": 0.184,
+  "se_limit_pct": 0.3,
+  "se_pct": 0.122
+ },
+ "gain_d7_reported_only": {
+  "mean_pct": -0.035,
+  "n": 6,
+  "pair_gains_pct": [
+   0.358,
+   -0.182,
+   0.026,
+   -0.291,
+   -0.046,
+   -0.075
+  ],
+  "pairs_in_favour": 2,
+  "robust_gain_pct": -0.035,
+  "se_limit_pct": 0.3,
+  "se_pct": 0.091
+ },
+ "hypothesis": "the R1 budget leaves 5.57 ms of the 28.78 ms step (19 pct) outside the net time of the big three kernel kinds; if that time is GPU idle at the 45 command-buffer boundaries of the step, fewer boundaries cut it; if the round-39 timeline reading (host outside computes 0.5 pct) holds and the time is inside the kernels, the round measures 0",
+ "invalid_because": [],
+ "is_rerun": false,
+ "job": "job_67ez9740s0akvkh",
+ "job_name": "skippy-inkling2-fk-r3-m6-883efcc6ce31",
+ "kept": {
+  "ctrl_d0": {
+   "": 34.03413029021389,
+   "-r2": 33.882043162496124,
+   "-r3": 33.93597520411412,
+   "-r4": 33.79016202114513,
+   "-r5": 33.91677362114856,
+   "-r6": 33.817241962366246
+  },
+  "fx_d0": {
+   "": 33.997269425662004,
+   "-r2": 34.03642870340656,
+   "-r3": 33.99451770952494,
+   "-r4": 34.00279254680377,
+   "-r5": 33.909489651415825,
+   "-r6": 33.809166040571
+  },
+  "old_d0": {
+   "": 30.869233516931775,
+   "-r2": 30.894104816341905,
+   "-r3": 30.86280649706167,
+   "-r4": 30.907184743036193,
+   "-r5": 30.81956563002041,
+   "-r6": 30.84100482930973
+  }
+ },
+ "kind": "fk-ab",
+ "label": "measured",
+ "label_note": null,
+ "log_bytes": 119735,
+ "log_sha256": "727888ec24e7e30259fb0ceabde31f4b57ae917a2f200b04bc1e29ae1f983da0",
+ "machine": "macmini-gq7vhw",
+ "means": {
+  "ctrl_d0": 33.896,
+  "fx_d0": 33.958,
+  "old_d0": 30.866
+ },
+ "mechanism": "the command-buffer boundaries of a decode step (a sync that disappears): one chunk of the graph is one command buffer, committed as soon as it is encoded, and the default cap of 256 nodes makes 45 boundaries per step - each a commit and a serial-queue ordering point the GPU pays whether or not the host is ahead; the round raises the cap behind one switch so the boundaries in between disappear",
+ "n_kept": {
+  "ctrl_d0": 6,
+  "fx_d0": 6,
+  "old_d0": 6
+ },
+ "node": "macmini-gq7vhw",
+ "patch": "dspark-chunkramp.patch (new, LAST on the standing bundle 58f0be0e2673, bundle 883efcc6ce31): ggml-metal-context.m, the cap of ggml_metal_chunk_end behind GGML_METAL_CHUNK_RAMP=1 / GGML_METAL_CHUNK_NODES=<n>, read once per process; dormant without a switch",
+ "patch_sha256": "24342497c2a41aa98c2ca2653a298617a1a22902c0ef2d92031dc4be19e03681",
+ "proof": {
+  "new-ctrl-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-n1024-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 12,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-n1024-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 12,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-n1024-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 12,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-n1024-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 12,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-n1024-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 12,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-n1024-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 12,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-n1024-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-n1024-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-n1024-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-n1024-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-n1024-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-n1024-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-ctrl": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-n1024": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-ramp": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  }
+ },
+ "proof_bad": [],
+ "proof_missing": [],
+ "proof_ok": true,
+ "rebuilt": "from the job log copied from the lab control plane; written 2026-12-17T19:31:16Z",
+ "reduction": [
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3577,
+   "removed": 0
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3577,
+   "removed": 0
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3577,
+   "removed": 0
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3577,
+   "removed": 0
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3577,
+   "removed": 0
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3577,
+   "removed": 0
+  }
+ ],
+ "rerun_of": null,
+ "result_file": "fk-r3-m6-883efcc6ce31-ramp.json",
+ "robust_means": {
+  "ctrl_d0": 33.896,
+  "fx_d0": 33.958,
+  "old_d0": 30.866
+ },
+ "round": "r3-ramp",
+ "run_tags": [
+  "new-ctrl-d0-r2",
+  "new-ctrl-d0-r3",
+  "new-ctrl-d0-r4",
+  "new-ctrl-d0-r5",
+  "new-ctrl-d0-r6",
+  "new-ctrl-d0",
+  "new-ctrl-d7-r2",
+  "new-ctrl-d7-r3",
+  "new-ctrl-d7-r4",
+  "new-ctrl-d7-r5",
+  "new-ctrl-d7-r6",
+  "new-ctrl-d7",
+  "new-n1024-d0-r2",
+  "new-n1024-d0-r3",
+  "new-n1024-d0-r4",
+  "new-n1024-d0-r5",
+  "new-n1024-d0-r6",
+  "new-n1024-d0",
+  "new-n1024-d7-r2",
+  "new-n1024-d7-r3",
+  "new-n1024-d7-r4",
+  "new-n1024-d7-r5",
+  "new-n1024-d7-r6",
+  "new-n1024-d7",
+  "new-ramp-d0-r2",
+  "new-ramp-d0-r3",
+  "new-ramp-d0-r4",
+  "new-ramp-d0-r5",
+  "new-ramp-d0-r6",
+  "new-ramp-d0",
+  "new-ramp-d7-r2",
+  "new-ramp-d7-r3",
+  "new-ramp-d7-r4",
+  "new-ramp-d7-r5",
+  "new-ramp-d7-r6",
+  "new-ramp-d7",
+  "old-d0-r2",
+  "old-d0-r3",
+  "old-d0-r4",
+  "old-d0-r5",
+  "old-d0-r6",
+  "old-d0",
+  "old-d7-r2",
+  "old-d7-r3",
+  "old-d7-r4",
+  "old-d7-r5",
+  "old-d7-r6",
+  "old-d7",
+  "warmup-ctrl",
+  "warmup-n1024",
+  "warmup-ramp"
+ ],
+ "runs": {
+  "ctrl_d0": {
+   "": 34.03413029021389,
+   "-r2": 33.882043162496124,
+   "-r3": 33.93597520411412,
+   "-r4": 33.79016202114513,
+   "-r5": 33.91677362114856,
+   "-r6": 33.817241962366246
+  },
+  "ctrl_d7": {
+   "": 61.74914751871343,
+   "-r2": 61.30784224616363,
+   "-r3": 61.37174620152728,
+   "-r4": 61.327118851956335,
+   "-r5": 61.35847667355245,
+   "-r6": 61.313271890297905
+  },
+  "fx_d0": {
+   "": 33.997269425662004,
+   "-r2": 34.03642870340656,
+   "-r3": 33.99451770952494,
+   "-r4": 34.00279254680377,
+   "-r5": 33.909489651415825,
+   "-r6": 33.809166040571
+  },
+  "fx_d7": {
+   "": 61.529145770359555,
+   "-r2": 61.41961196454041,
+   "-r3": 61.35566809505259,
+   "-r4": 61.50631904206348,
+   "-r5": 61.38675605098024,
+   "-r6": 61.35925355981067
+  },
+  "old_d0": {
+   "": 30.869233516931775,
+   "-r2": 30.894104816341905,
+   "-r3": 30.86280649706167,
+   "-r4": 30.907184743036193,
+   "-r5": 30.81956563002041,
+   "-r6": 30.84100482930973
+  },
+  "old_d7": {
+   "": 58.47046823707825,
+   "-r2": 57.9324728062214,
+   "-r3": 57.950324613802486,
+   "-r4": 58.05135425516426,
+   "-r5": 58.09214336034465,
+   "-r6": 58.073454623891415
+  }
+ },
+ "source_log": "job-logs/job_67ez9740s0akvkh.log",
+ "started_at": "2026-12-17T18:19:03.148Z",
+ "switch": "GGML_METAL_CHUNK_RAMP=1",
+ "v1": [
+  [
+   "ab rc=0",
+   true
+  ],
+  [
+   "done (failed arms: 0)",
+   true
+  ],
+  [
+   "no FATAL line",
+   true
+  ],
+  [
+   "6 timed records per depth-0 arm",
+   true
+  ],
+  [
+   "3 repetitions per run",
+   true
+  ],
+  [
+   "every run served by its binary at its depth",
+   true
+  ],
+  [
+   "the kept env in every new run",
+   true
+  ],
+  [
+   "the switch in the candidate runs only",
+   true
+  ]
+ ],
+ "v2": {
+  "ids_per_run": {
+   "new-ctrl-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-n1024-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-ctrl": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-n1024": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-ramp": [
+    "280359ac9279c7e0"
+   ]
+  },
+  "reference_in_every_run": true,
+  "runs_present": [
+   "new-ctrl-d0",
+   "new-ctrl-d0-r2",
+   "new-ctrl-d0-r3",
+   "new-ctrl-d0-r4",
+   "new-ctrl-d0-r5",
+   "new-ctrl-d0-r6",
+   "new-ctrl-d7",
+   "new-ctrl-d7-r2",
+   "new-ctrl-d7-r3",
+   "new-ctrl-d7-r4",
+   "new-ctrl-d7-r5",
+   "new-ctrl-d7-r6",
+   "new-n1024-d0",
+   "new-n1024-d0-r2",
+   "new-n1024-d0-r3",
+   "new-n1024-d0-r4",
+   "new-n1024-d0-r5",
+   "new-n1024-d0-r6",
+   "new-n1024-d7",
+   "new-n1024-d7-r2",
+   "new-n1024-d7-r3",
+   "new-n1024-d7-r4",
+   "new-n1024-d7-r5",
+   "new-n1024-d7-r6",
+   "new-ramp-d0",
+   "new-ramp-d0-r2",
+   "new-ramp-d0-r3",
+   "new-ramp-d0-r4",
+   "new-ramp-d0-r5",
+   "new-ramp-d0-r6",
+   "new-ramp-d7",
+   "new-ramp-d7-r2",
+   "new-ramp-d7-r3",
+   "new-ramp-d7-r4",
+   "new-ramp-d7-r5",
+   "new-ramp-d7-r6",
+   "old-d0",
+   "old-d0-r2",
+   "old-d0-r3",
+   "old-d0-r4",
+   "old-d0-r5",
+   "old-d0-r6",
+   "old-d7",
+   "old-d7-r2",
+   "old-d7-r3",
+   "old-d7-r4",
+   "old-d7-r5",
+   "old-d7-r6",
+   "warmup-ctrl",
+   "warmup-n1024",
+   "warmup-ramp"
+  ]
+ },
+ "v3": {
+  "gave_up": false,
+  "load_at_end": 0.6,
+  "load_limit": 1.5,
+  "records_clean": true,
+  "settle": "[18:46:27] settle: 1513s after the build (>= 1500s, 1-min load 1.18 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "settled_after_s": 1513,
+  "thermal_at_end": "No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "thermal_at_start": "No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;"
+ },
+ "v4": {
+  "dipped_runs": {
+   "ctrl_d0": [],
+   "fx_d0": [],
+   "old_d0": []
+  },
+  "excluded_repetition": null,
+  "ok": true,
+  "spread_after_exclusion_pct": null,
+  "spread_pct": {
+   "ctrl_d0": 0.7,
+   "fx_d0": 0.7,
+   "old_d0": 0.3
+  }
+ },
+ "valid": true,
+ "why": "the paired mean 0.184 % is below +1.0 %; 3 of 6 pairs in favour (5 required)"
+}

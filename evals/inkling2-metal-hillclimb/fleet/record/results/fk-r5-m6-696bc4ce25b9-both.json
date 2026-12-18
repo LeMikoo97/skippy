@@ -1,0 +1,1104 @@
+{
+ "arms": {
+  "ctrl_d0": {
+   "mean_tps": 34.002,
+   "n": 6,
+   "robust_mean_tps": 34.002,
+   "runs": {
+    "new-ctrl-d0": 33.96896638366384,
+    "new-ctrl-d0-r2": 33.98936402662824,
+    "new-ctrl-d0-r3": 34.02429658817315,
+    "new-ctrl-d0-r4": 34.0693207929391,
+    "new-ctrl-d0-r5": 34.00167309820007,
+    "new-ctrl-d0-r6": 33.95653455778081
+   }
+  },
+  "fx_d0": {
+   "mean_tps": 34.171,
+   "n": 6,
+   "robust_mean_tps": 34.171,
+   "runs": {
+    "new-both-d0": 34.19610652901377,
+    "new-both-d0-r2": 34.21956577000542,
+    "new-both-d0-r3": 34.22265148412232,
+    "new-both-d0-r4": 34.00246221004131,
+    "new-both-d0-r5": 34.215904530022826,
+    "new-both-d0-r6": 34.17165997788063
+   }
+  },
+  "old_d0": {
+   "mean_tps": 30.944,
+   "n": 6,
+   "robust_mean_tps": 30.944,
+   "runs": {
+    "old-d0": 30.906866328293713,
+    "old-d0-r2": 30.950459123040847,
+    "old-d0-r3": 30.905350157617285,
+    "old-d0-r4": 30.96007182736664,
+    "old-d0-r5": 30.95973710760376,
+    "old-d0-r6": 30.982301237472452
+   }
+  }
+ },
+ "bar_pct": 1.0,
+ "bound": {
+  "cmd_per_step": 384,
+  "dispatches_removed_per_step_local": 82,
+  "kind": "CONT (contiguous source: identity copies)",
+  "nodes_removed_per_step_local": 80,
+  "note": "instrumented = 82 removed dispatches x the 3.04 us mean CONT command of round 1 = 0.25 ms = 0.9 pct of T, an upper bound; the round-2 calibration says a small dispatch costs <= 0.5 us at 1 sigma beyond its instrumented time, so the realisable gain is about 0",
+  "pct_of_T_instrumented": 0.87,
+  "sites_called_per_graph": 117,
+  "us_covered_instrumented": 249.28
+ },
+ "candidate": "round 5, both arm: the kept env + GGML_CONT_ELIDE=1 + GGML_METAL_CHUNK_RAMP=1 on the same binary as the control; proof = C6PROOF step_dispatches 3577 -> 3495 and step_chunks 45 -> 6",
+ "created_at": "2026-12-17T21:23:13.728Z",
+ "ctrl_vs_old_d0": {
+  "mean_pct": 9.881,
+  "n": 6,
+  "pair_gains_pct": [
+   9.908,
+   9.819,
+   10.092,
+   10.043,
+   9.825,
+   9.6
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 9.881,
+  "se_limit_pct": 1.976,
+  "se_pct": 0.072
+ },
+ "decision": "REJECT",
+ "decision_pair": "new-both-d0 vs new-ctrl-d0",
+ "ended_at": "2026-12-17T22:40:20.892Z",
+ "explicit_log": false,
+ "fx_vs_old_d0": {
+  "mean_pct": 10.429,
+  "n": 6,
+  "pair_gains_pct": [
+   10.642,
+   10.562,
+   10.734,
+   9.827,
+   10.517,
+   10.294
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 10.429,
+  "se_limit_pct": 2.086,
+  "se_pct": 0.135
+ },
+ "gain_d0": {
+  "mean_pct": 0.499,
+  "n": 6,
+  "pair_gains_pct": [
+   0.669,
+   0.677,
+   0.583,
+   -0.196,
+   0.63,
+   0.634
+  ],
+  "pairs_in_favour": 5,
+  "robust_gain_pct": 0.499,
+  "se_limit_pct": 0.3,
+  "se_pct": 0.14
+ },
+ "gain_d7_reported_only": {
+  "mean_pct": -0.528,
+  "n": 6,
+  "pair_gains_pct": [
+   -0.137,
+   -0.752,
+   -0.554,
+   -0.393,
+   -0.623,
+   -0.71
+  ],
+  "pairs_in_favour": 0,
+  "robust_gain_pct": -0.528,
+  "se_limit_pct": 0.3,
+  "se_pct": 0.094
+ },
+ "hypothesis": "round 5, a pack round: the two mechanisms measured positive on their own in rounds 3 and 4 (+0.184 %% se 0.122, 3 of 6; +0.425 %% se 0.084, 6 of 6), each behind its own switch, plus a both arm - the brief's bundle of the top few when no single mechanism reaches the bar - the both arm is the pack as one candidate: the two gains should add (expected about +0.6 %, below the bar; the round measures whether they stack cleanly)",
+ "invalid_because": [],
+ "is_rerun": false,
+ "job": "job_kty4qnpz9my9zar",
+ "job_name": "skippy-inkling2-fk-r5-m6-696bc4ce25b9",
+ "kept": {
+  "ctrl_d0": {
+   "": 33.96896638366384,
+   "-r2": 33.98936402662824,
+   "-r3": 34.02429658817315,
+   "-r4": 34.0693207929391,
+   "-r5": 34.00167309820007,
+   "-r6": 33.95653455778081
+  },
+  "fx_d0": {
+   "": 34.19610652901377,
+   "-r2": 34.21956577000542,
+   "-r3": 34.22265148412232,
+   "-r4": 34.00246221004131,
+   "-r5": 34.215904530022826,
+   "-r6": 34.17165997788063
+  },
+  "old_d0": {
+   "": 30.906866328293713,
+   "-r2": 30.950459123040847,
+   "-r3": 30.905350157617285,
+   "-r4": 30.96007182736664,
+   "-r5": 30.95973710760376,
+   "-r6": 30.982301237472452
+  }
+ },
+ "kind": "fk-ab",
+ "label": "measured",
+ "label_note": null,
+ "log_bytes": 151897,
+ "log_sha256": "11c030a3bd28f5470d5a69fe8ccbaf5ab4fb915e3d087e9c5548d82ccd7a02fb",
+ "machine": "macmini-gq7vhw",
+ "means": {
+  "ctrl_d0": 34.002,
+  "fx_d0": 34.171,
+  "old_d0": 30.944
+ },
+ "mechanism": "both mechanisms of the pack at once: the identity copies of the step are not built (80 nodes, 82 dispatches fewer) and the remaining graph runs in 6 command buffers instead of 45",
+ "n_kept": {
+  "ctrl_d0": 6,
+  "fx_d0": 6,
+  "old_d0": 6
+ },
+ "node": "macmini-gq7vhw",
+ "patch": "a pack of two patches on the standing bundle: dspark-chunkramp.patch (ggml-metal-context.m; GGML_METAL_CHUNK_RAMP=1: geometric chunks, 45 -> 6 boundaries per step; sha256 24342497c2a41aa98c2ca2653a298617a1a22902c0ef2d92031dc4be19e03681) and dspark-cont-elide.patch (ggml.c; GGML_CONT_ELIDE=1: ggml_cont of a contiguous source returns it, 3577 -> 3495 dispatches; sha256 abafd5cfb6a9920b729d84e16a4fd834a489ee56a52fafbeeb18eb12a9feb51b); both dormant otherwise",
+ "patch_sha256": "abafd5cfb6a9920b729d84e16a4fd834a489ee56a52fafbeeb18eb12a9feb51b",
+ "proof": {
+  "new-both-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-both-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-both-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-both-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-both-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-both-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-both-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-both-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-both-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-both-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-both-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-both-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-elide-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 44,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-elide-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 44,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-elide-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 44,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-elide-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 44,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-elide-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 44,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-elide-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 44,
+    "step_dispatches": 3495,
+    "step_elided": 2764,
+    "step_nodes": 11393
+   }
+  },
+  "new-elide-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-elide-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-elide-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-elide-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-elide-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-elide-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 6,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ramp-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ramp-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-both": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-ctrl": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-elide": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-ramp": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  }
+ },
+ "proof_bad": [],
+ "proof_missing": [],
+ "proof_ok": true,
+ "rebuilt": "from the job log copied from the lab control plane; written 2026-12-17T22:47:04Z",
+ "reduction": [
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3495,
+   "removed": 82
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3495,
+   "removed": 82
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3495,
+   "removed": 82
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3495,
+   "removed": 82
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3495,
+   "removed": 82
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3495,
+   "removed": 82
+  }
+ ],
+ "rerun_of": null,
+ "result_file": "fk-r5-m6-696bc4ce25b9-both.json",
+ "robust_means": {
+  "ctrl_d0": 34.002,
+  "fx_d0": 34.171,
+  "old_d0": 30.944
+ },
+ "round": "r5-both",
+ "run_tags": [
+  "new-both-d0-r2",
+  "new-both-d0-r3",
+  "new-both-d0-r4",
+  "new-both-d0-r5",
+  "new-both-d0-r6",
+  "new-both-d0",
+  "new-both-d7-r2",
+  "new-both-d7-r3",
+  "new-both-d7-r4",
+  "new-both-d7-r5",
+  "new-both-d7-r6",
+  "new-both-d7",
+  "new-ctrl-d0-r2",
+  "new-ctrl-d0-r3",
+  "new-ctrl-d0-r4",
+  "new-ctrl-d0-r5",
+  "new-ctrl-d0-r6",
+  "new-ctrl-d0",
+  "new-ctrl-d7-r2",
+  "new-ctrl-d7-r3",
+  "new-ctrl-d7-r4",
+  "new-ctrl-d7-r5",
+  "new-ctrl-d7-r6",
+  "new-ctrl-d7",
+  "new-elide-d0-r2",
+  "new-elide-d0-r3",
+  "new-elide-d0-r4",
+  "new-elide-d0-r5",
+  "new-elide-d0-r6",
+  "new-elide-d0",
+  "new-elide-d7-r2",
+  "new-elide-d7-r3",
+  "new-elide-d7-r4",
+  "new-elide-d7-r5",
+  "new-elide-d7-r6",
+  "new-elide-d7",
+  "new-ramp-d0-r2",
+  "new-ramp-d0-r3",
+  "new-ramp-d0-r4",
+  "new-ramp-d0-r5",
+  "new-ramp-d0-r6",
+  "new-ramp-d0",
+  "new-ramp-d7-r2",
+  "new-ramp-d7-r3",
+  "new-ramp-d7-r4",
+  "new-ramp-d7-r5",
+  "new-ramp-d7-r6",
+  "new-ramp-d7",
+  "old-d0-r2",
+  "old-d0-r3",
+  "old-d0-r4",
+  "old-d0-r5",
+  "old-d0-r6",
+  "old-d0",
+  "old-d7-r2",
+  "old-d7-r3",
+  "old-d7-r4",
+  "old-d7-r5",
+  "old-d7-r6",
+  "old-d7",
+  "warmup-both",
+  "warmup-ctrl",
+  "warmup-elide",
+  "warmup-ramp"
+ ],
+ "runs": {
+  "ctrl_d0": {
+   "": 33.96896638366384,
+   "-r2": 33.98936402662824,
+   "-r3": 34.02429658817315,
+   "-r4": 34.0693207929391,
+   "-r5": 34.00167309820007,
+   "-r6": 33.95653455778081
+  },
+  "ctrl_d7": {
+   "": 61.460116774221866,
+   "-r2": 61.273973442109224,
+   "-r3": 61.332372784002956,
+   "-r4": 61.4807492063616,
+   "-r5": 61.26062701710338,
+   "-r6": 61.27784737730813
+  },
+  "fx_d0": {
+   "": 34.19610652901377,
+   "-r2": 34.21956577000542,
+   "-r3": 34.22265148412232,
+   "-r4": 34.00246221004131,
+   "-r5": 34.215904530022826,
+   "-r6": 34.17165997788063
+  },
+  "fx_d7": {
+   "": 61.54423271925866,
+   "-r2": 61.738134273582254,
+   "-r3": 61.67388805895632,
+   "-r4": 61.723194008735305,
+   "-r5": 61.6448610201931,
+   "-r6": 61.71624048173934
+  },
+  "old_d0": {
+   "": 30.906866328293713,
+   "-r2": 30.950459123040847,
+   "-r3": 30.905350157617285,
+   "-r4": 30.96007182736664,
+   "-r5": 30.95973710760376,
+   "-r6": 30.982301237472452
+  },
+  "old_d7": {
+   "": 58.2386416160391,
+   "-r2": 57.89728103340214,
+   "-r3": 57.88142943243124,
+   "-r4": 58.041620448339266,
+   "-r5": 57.91835901660142,
+   "-r6": 57.94931182892628
+  }
+ },
+ "source_log": "job-logs/job_kty4qnpz9my9zar.log",
+ "started_at": "2026-12-17T21:23:22.804Z",
+ "switch": "GGML_CONT_ELIDE=1 GGML_METAL_CHUNK_RAMP=1",
+ "v1": [
+  [
+   "ab rc=0",
+   true
+  ],
+  [
+   "done (failed arms: 0)",
+   true
+  ],
+  [
+   "no FATAL line",
+   true
+  ],
+  [
+   "6 timed records per depth-0 arm",
+   true
+  ],
+  [
+   "3 repetitions per run",
+   true
+  ],
+  [
+   "every run served by its binary at its depth",
+   true
+  ],
+  [
+   "the kept env in every new run",
+   true
+  ],
+  [
+   "the switch in the candidate runs only",
+   true
+  ]
+ ],
+ "v2": {
+  "ids_per_run": {
+   "new-both-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-both-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-elide-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ramp-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-both": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-ctrl": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-elide": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-ramp": [
+    "280359ac9279c7e0"
+   ]
+  },
+  "reference_in_every_run": true,
+  "runs_present": [
+   "new-both-d0",
+   "new-both-d0-r2",
+   "new-both-d0-r3",
+   "new-both-d0-r4",
+   "new-both-d0-r5",
+   "new-both-d0-r6",
+   "new-both-d7",
+   "new-both-d7-r2",
+   "new-both-d7-r3",
+   "new-both-d7-r4",
+   "new-both-d7-r5",
+   "new-both-d7-r6",
+   "new-ctrl-d0",
+   "new-ctrl-d0-r2",
+   "new-ctrl-d0-r3",
+   "new-ctrl-d0-r4",
+   "new-ctrl-d0-r5",
+   "new-ctrl-d0-r6",
+   "new-ctrl-d7",
+   "new-ctrl-d7-r2",
+   "new-ctrl-d7-r3",
+   "new-ctrl-d7-r4",
+   "new-ctrl-d7-r5",
+   "new-ctrl-d7-r6",
+   "new-elide-d0",
+   "new-elide-d0-r2",
+   "new-elide-d0-r3",
+   "new-elide-d0-r4",
+   "new-elide-d0-r5",
+   "new-elide-d0-r6",
+   "new-elide-d7",
+   "new-elide-d7-r2",
+   "new-elide-d7-r3",
+   "new-elide-d7-r4",
+   "new-elide-d7-r5",
+   "new-elide-d7-r6",
+   "new-ramp-d0",
+   "new-ramp-d0-r2",
+   "new-ramp-d0-r3",
+   "new-ramp-d0-r4",
+   "new-ramp-d0-r5",
+   "new-ramp-d0-r6",
+   "new-ramp-d7",
+   "new-ramp-d7-r2",
+   "new-ramp-d7-r3",
+   "new-ramp-d7-r4",
+   "new-ramp-d7-r5",
+   "new-ramp-d7-r6",
+   "old-d0",
+   "old-d0-r2",
+   "old-d0-r3",
+   "old-d0-r4",
+   "old-d0-r5",
+   "old-d0-r6",
+   "old-d7",
+   "old-d7-r2",
+   "old-d7-r3",
+   "old-d7-r4",
+   "old-d7-r5",
+   "old-d7-r6",
+   "warmup-both",
+   "warmup-ctrl",
+   "warmup-elide",
+   "warmup-ramp"
+  ]
+ },
+ "v3": {
+  "gave_up": false,
+  "load_at_end": 0.64,
+  "load_limit": 1.5,
+  "records_clean": true,
+  "settle": "[21:51:09] settle: 1514s after the build (>= 1500s, 1-min load 1.07 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "settled_after_s": 1514,
+  "thermal_at_end": "No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "thermal_at_start": "No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;"
+ },
+ "v4": {
+  "dipped_runs": {
+   "ctrl_d0": [],
+   "fx_d0": [],
+   "old_d0": []
+  },
+  "excluded_repetition": null,
+  "ok": true,
+  "spread_after_exclusion_pct": null,
+  "spread_pct": {
+   "ctrl_d0": 0.3,
+   "fx_d0": 0.6,
+   "old_d0": 0.2
+  }
+ },
+ "valid": true,
+ "why": "the paired mean 0.499 % is below +1.0 %"
+}

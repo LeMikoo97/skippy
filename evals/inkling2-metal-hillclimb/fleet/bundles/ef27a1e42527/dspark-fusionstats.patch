@@ -1,0 +1,136 @@
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 9295f98fe..8c5f5734a 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -917,6 +917,107 @@ int skippy_opprofile_class_index(const char * op_class) {
+     return 5;
+ }
+ 
++// ---------------------------------------------------------------------------
++// Skippy: fusion counter stats, next to the op-class profile.
++//
++// The Metal backend ships a fusion engine (ggml-metal-fusion) whose patterns
++// (TOPK_MOE, MOE_REDUCE, SITU, L2CLIP, MIX_PREP, ...) collapse whole op
++// chains into single kernels. Its counters accumulate on the device only
++// after stats_init, and only the unit tests ever read them, so "which
++// patterns actually fire on this graph" was unobservable from the server.
++// The ad-hoc proc-address API (ggml_backend_fusion_*, see ggml-metal.cpp)
++// is resolved at install time on the first device that exports it; every
++// OPPROFILE dump then prints the counters that changed since the previous
++// dump as one OPFUSION line. Consecutive dumps bracket a single graph
++// compute of one context, so a delta attributes those firings to that
++// compute (the target and draft contexts alternate).
++// ---------------------------------------------------------------------------
++
++typedef void * skippy_opfusion_handle_t;
++
++typedef skippy_opfusion_handle_t (*skippy_opfusion_get_fn)(ggml_backend_dev_t);
++typedef void                     (*skippy_opfusion_stats_init_fn)(skippy_opfusion_handle_t);
++typedef int                      (*skippy_opfusion_stats_get_fn)(skippy_opfusion_handle_t, const char **, uint64_t *, int);
++
++struct skippy_opfusion_state {
++    skippy_opfusion_get_fn        get    = nullptr;
++    skippy_opfusion_stats_init_fn init   = nullptr;
++    skippy_opfusion_stats_get_fn  stats  = nullptr;
++    skippy_opfusion_handle_t      handle = nullptr;
++    std::vector<const char *>     labels;
++    std::vector<uint64_t>         counts;
++    std::vector<uint64_t>         last;
++    bool                          ok = false;
++};
++
++skippy_opfusion_state g_skippy_opfusion;
++
++bool skippy_opfusion_init() {
++    if (g_skippy_opfusion.ok) {
++        return true;
++    }
++    const size_t n_dev = ggml_backend_dev_count();
++    for (size_t i = 0; i < n_dev; ++i) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        ggml_backend_reg_t  reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        if (reg == nullptr) {
++            continue;
++        }
++        const auto get = reinterpret_cast<skippy_opfusion_get_fn>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_get"));
++        const auto init = reinterpret_cast<skippy_opfusion_stats_init_fn>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_init"));
++        const auto stats = reinterpret_cast<skippy_opfusion_stats_get_fn>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_get"));
++        if (get == nullptr || init == nullptr || stats == nullptr) {
++            continue;
++        }
++        const skippy_opfusion_handle_t handle = get(dev);
++        if (handle == nullptr) {
++            continue;
++        }
++        // the counters only accumulate after this
++        init(handle);
++        const int n_total = stats(handle, nullptr, nullptr, 0);
++        if (n_total <= 0) {
++            continue;
++        }
++        g_skippy_opfusion.labels.assign(n_total, nullptr);
++        g_skippy_opfusion.counts.assign(n_total, 0);
++        g_skippy_opfusion.last.assign(n_total, 0);
++        g_skippy_opfusion.get    = get;
++        g_skippy_opfusion.init   = init;
++        g_skippy_opfusion.stats  = stats;
++        g_skippy_opfusion.handle = handle;
++        g_skippy_opfusion.ok     = true;
++        return true;
++    }
++    return false;
++}
++
++void skippy_opfusion_dump_locked() {
++    if (!g_skippy_opfusion.ok) {
++        return;
++    }
++    const int n = g_skippy_opfusion.stats(g_skippy_opfusion.handle,
++            g_skippy_opfusion.labels.data(), g_skippy_opfusion.counts.data(),
++            (int) g_skippy_opfusion.labels.size());
++    if (n <= 0) {
++        return;
++    }
++    fprintf(stderr, "OPFUSION");
++    for (int i = 0; i < n; ++i) {
++        const uint64_t delta = g_skippy_opfusion.counts[i] - g_skippy_opfusion.last[i];
++        if (delta != 0) {
++            fprintf(stderr, " %s+%llu",
++                    g_skippy_opfusion.labels[i] != nullptr ? g_skippy_opfusion.labels[i] : "?",
++                    (unsigned long long) delta);
++        }
++        g_skippy_opfusion.last[i] = g_skippy_opfusion.counts[i];
++    }
++    fprintf(stderr, "\n");
++}
++
+ void skippy_opprofile_dump_locked() {
+     for (const auto & [ctx_id, ctx] : g_skippy_opprofile) {
+         int64_t total_exec_ns = 0;
+@@ -959,6 +1060,10 @@ void skippy_opprofile_dump_locked() {
+                     layer, rows[i].second / 1e6);
+         }
+     }
++
++    // fusion firings since the previous dump: the deltas between consecutive
++    // dumps attribute them to the graph compute(s) that ran in between
++    skippy_opfusion_dump_locked();
+ }
+ 
+ void skippy_opprofile_receive(const skippy_gpu_command_timing_v1 * timing, void * /*user_data*/) {
+@@ -1019,6 +1124,12 @@ void skippy_opprofile_install() {
+     fprintf(stderr, "OPPROFILE install status=%d cadence=%llu metal_split=%s\n",
+             (int) status, (unsigned long long) g_skippy_opprofile_cadence,
+             std::getenv("GGML_METAL_OP_PROFILE") != nullptr ? "env" : "off");
++
++    // fusion counters: enabled here (stats_init), dumped with each profile
++    const bool fusion_ok = skippy_opfusion_init();
++    fprintf(stderr, "OPFUSION install status=%d patterns=%zu fusion_disable_env=%s\n",
++            fusion_ok ? 1 : 0, g_skippy_opfusion.labels.size(),
++            std::getenv("GGML_METAL_FUSION_DISABLE") != nullptr ? "set" : "unset");
+ }
+ 
+ } // namespace

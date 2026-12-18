@@ -9,6 +9,7 @@ The tracking URI and credentials come from the environment; this script never pr
 """
 import json
 import os
+import re
 import sys
 import time
 
@@ -482,6 +483,78 @@ def rounds(o):
         m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
         m['valid'] = 1.0 if o.get('valid') else 0.0
         m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_arms') else 0.0
+    elif k == 'fk-step-budget':
+        # fused-kernel climb round 1 (CAMPAIGN.md): the depth-0 STEP BUDGET on the M6 - per kernel kind commands, dispatches, bytes, GPU us
+        # and GB/s per step under the per-kind instrumentation (tools/fk_step_budget.py writes the file); a profile: no verdict
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        t, ov, tot, b = o.get('tok_s') or {}, o.get('overhead') or {}, o.get('totals') or {}, o.get('bounds') or {}
+        m['tps/mean'] = f(t.get('uninstrumented_mean'))
+        m['T_ms_per_token'] = f(o.get('T_ms_per_token'))
+        m['tps_spread_pct/plain_runs'] = f(t.get('uninstrumented_spread_pct'))
+        m['overhead_ms/kind_arm'] = f(ov.get('kind_ms_per_step'))
+        m['overhead_ms/cls_arm'] = f(ov.get('cls_ms_per_step'))
+        m['overhead_pct/kind_arm'] = f(ov.get('kind_pct'))
+        m['overhead_pct/cls_arm'] = f(ov.get('cls_pct'))
+        m['overhead_us/command_buffer'] = f(ov.get('per_command_buffer_us'))
+        m['E_ms/kind_table'] = f(tot.get('E_ms'))
+        m['E_ms/class_table'] = f(ov.get('class_E_ms'))
+        m['E_over_T/kind'] = f(ov.get('E_over_T'))
+        m['cmd_per_step'] = f(tot.get('cmd_per_step'))
+        m['disp_per_step'] = f(tot.get('disp_per_step'))
+        m['nodes_per_step'] = f(tot.get('nodes_per_step'))
+        m['GB_per_step'] = f(tot.get('GB_per_step'))
+        m['C_GBps'] = f(b.get('C_GBps'))
+        m['host_ms'] = f(b.get('host_ms'))
+        m['T_min_ms'] = f(b.get('T_min_ms'))
+        m['tok_s_max'] = f(b.get('tok_s_max'))
+        tg = b.get('target') or {}
+        m['cut_ms_needed'] = f(tg.get('cut_ms_needed'))
+        m['reaches_target_at_C'] = (1.0 if tg['reaches_the_target_at_C'] else 0.0) if tg.get('reaches_the_target_at_C') is not None else 0.0
+        tab = o.get('kind_table') or {}
+        for k in sorted(tab, key=lambda q: -(tab[q].get('us_per_step') or 0))[:12]:
+            s = re.sub(r'[^A-Za-z0-9]+', '_', k).strip('_')
+            m['us_per_step/' + s] = f(tab[k].get('us_per_step'))
+            m['MB_per_step/' + s] = f(tab[k].get('MB_per_step'))
+            m['disp_per_step/' + s] = f(tab[k].get('disp_per_step'))
+            m['gbs/' + s] = f(tab[k].get('gbs'))
+            m['headroom_ms/' + s] = f((b.get('headroom_ms') or {}).get(k))
+        m['delta_from_baseline_pct'] = f(o.get('delta_from_baseline_pct'))
+        m['valid'] = 1.0 if o.get('valid') else 0.0
+        m['ids_identical'] = 1.0 if all(v == ['280359ac9279c7e0'] for v in (o.get('v2') or {}).get('ids_per_run', {}).values()) and (o.get('v2') or {}).get('ids_per_run') else 0.0
+    elif k == 'fk-ab':
+        # fused-kernel climb, a fusion round (CAMPAIGN.md; tools/fk_ab.py writes the file): one binary = the standing bundle, six interleaved
+        # A/B pairs at depth 0, control = new-ctrl-d0 (the kept env), candidate = new-<label>-d0 (the kept env + the round's switch);
+        # KEEP at the +1.0 pct bar with se <= max(0.3, mean / 5), >= 5 of 6 pairs, ids identical; else REJECT; INVALID = the measurement broke
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        lab = str(o.get('decision_pair') or 'new-fx-d0 vs new-ctrl-d0').split(' ')[0][len('new-'):-len('-d0')] or 'fx'   # the arm label (c8, ...)
+        for name, arm in (o.get('arms') or {}).items():
+            m['tps/' + name] = f(arm.get('mean_tps'))
+            m['tps_robust/' + name] = f(arm.get('robust_mean_tps'))
+            m['n/' + name] = f(arm.get('n'))
+        g = o.get('gain_d0') or {}
+        m['gain_pct/' + lab + '_vs_ctrl'] = f(g.get('mean_pct'))
+        m['se_pct/' + lab + '_vs_ctrl'] = f(g.get('se_pct'))
+        m['se_limit_pct'] = f(g.get('se_limit_pct'))
+        m['robust_gain_pct/' + lab + '_vs_ctrl'] = f(g.get('robust_gain_pct'))
+        m['pairs_in_favour'] = f(g.get('pairs_in_favour'))
+        m['n_pairs'] = f(g.get('n'))
+        for key, name in (('fx_vs_old_d0', 'fx_vs_old'), ('ctrl_vs_old_d0', 'ctrl_vs_old'), ('gain_d7_reported_only', 'd7_' + lab + '_vs_ctrl')):
+            gg = o.get(key) or {}
+            m['gain_pct/' + name] = f(gg.get('mean_pct'))
+            m['se_pct/' + name] = f(gg.get('se_pct'))
+        red = (o.get('reduction') or [{}])[0] if o.get('reduction') else {}
+        m['step_dispatches/ctrl'] = f(red.get('ctrl_step_dispatches'))
+        m['step_dispatches/' + lab] = f(red.get('fx_step_dispatches'))
+        m['dispatches_removed_per_step'] = f(red.get('removed'))
+        m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
+        m['valid'] = 1.0 if o.get('valid') else 0.0
+        m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_every_run') else 0.0
+        m['kept'] = 1.0 if o.get('decision') == 'KEEP' else 0.0
+        m['rejected'] = 1.0 if o.get('decision') == 'REJECT' else 0.0
+        m['invalid'] = 1.0 if o.get('decision') == 'INVALID' else 0.0
+        m['load_at_end'] = f((o.get('v3') or {}).get('load_at_end'))
+        for c, v in ((o.get('v4') or {}).get('spread_pct') or {}).items():
+            m['spread_pct/' + c] = f(v)
     elif k == 'm3uns-c12':
         # round 34 c12: the tuning-log A/B of the M3 Ultra climb (tools/m3uns_c12.py writes the file): the c6 A/B metrics plus the proof
         # of this round (the MUL_MV_ID_TUNING lines per decode run: 0 with the switch set, above 0 in the kept runs; identical step numbers)
@@ -565,7 +638,15 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
                               'the candidate = the larger paired mean; KEPT at the +1.0 pct bar as written, else REVERT',
              'm3uns-c12': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, six arms x 6 '
                           '(old-d7 | new-kept-d7 | new-kept-d0 | new-c12-d7 | new-c12-d0 | old-d0), decision new-c12-d0 vs new-kept-d0, '
-                          'the per-lookup MUL_MV_ID_TUNING stderr write behind GGML_METAL_C12_NO_TUNING_LOG, ids 280359ac9279c7e0'}
+                          'the per-lookup MUL_MV_ID_TUNING stderr write behind GGML_METAL_C12_NO_TUNING_LOG, ids 280359ac9279c7e0',
+             'fk-ab': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, six arms x 6 '
+                      '(old-d7 | new-ctrl-d7 | new-ctrl-d0 | new-<label>-d7 | new-<label>-d0 | old-d0), one binary = the standing bundle, '
+                      'control = new-ctrl-d0 (the kept env), candidate = new-<label>-d0 (the kept env + the round switch), decision candidate vs '
+                      'control at +1.0 pct (se <= max(0.3, mean/5), >= 5 of 6 pairs, ids 280359ac9279c7e0 in every run): KEEP, else REJECT',
+             'fk-step-budget': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), reps 3, 6 un-instrumented runs + 2 class-instrumented '
+                               '(SKIPPY_OPPROFILE=1 GGML_METAL_OP_PROFILE=1) + 2 kind-instrumented runs (SKIPPY_OPPROFILE=8 GGML_METAL_OP_PROFILE=2: one '
+                               'command buffer per fusion pattern), the standing bundle 58f0be0e2673 + dspark-opkind.patch, ids 280359ac9279c7e0; '
+                               'a profile (no verdict): per kernel kind commands, dispatches, bytes, GPU us and GB/s per step, the ceiling at C'}
 
 
 def parse_time(s):

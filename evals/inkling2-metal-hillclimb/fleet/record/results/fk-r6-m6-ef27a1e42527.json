@@ -1,0 +1,784 @@
+{
+ "arms": {
+  "ctrl_d0": {
+   "mean_tps": 33.612,
+   "n": 6,
+   "robust_mean_tps": 33.612,
+   "runs": {
+    "new-ctrl-d0": 33.644967620724024,
+    "new-ctrl-d0-r2": 33.515219899741616,
+    "new-ctrl-d0-r3": 33.556564383062565,
+    "new-ctrl-d0-r4": 33.66060704500477,
+    "new-ctrl-d0-r5": 33.69522720477766,
+    "new-ctrl-d0-r6": 33.59883524037833
+   }
+  },
+  "fx_d0": {
+   "mean_tps": 34.217,
+   "n": 6,
+   "robust_mean_tps": 34.217,
+   "runs": {
+    "new-mix-d0": 34.20273426429919,
+    "new-mix-d0-r2": 34.14778510961439,
+    "new-mix-d0-r3": 34.2584939313525,
+    "new-mix-d0-r4": 34.20988470182827,
+    "new-mix-d0-r5": 34.25597916366474,
+    "new-mix-d0-r6": 34.22553322565872
+   }
+  },
+  "old_d0": {
+   "mean_tps": 30.667,
+   "n": 6,
+   "robust_mean_tps": 30.667,
+   "runs": {
+    "old-d0": 30.62199096408235,
+    "old-d0-r2": 30.661917800752043,
+    "old-d0-r3": 30.708713231799607,
+    "old-d0-r4": 30.675279765855098,
+    "old-d0-r5": 30.703205755827643,
+    "old-d0-r6": 30.631460260056237
+   }
+  }
+ },
+ "bar_pct": 1.0,
+ "bound": {
+  "dispatches_removed_per_step_local": 403,
+  "kind": "MIX (the depth mix: rms_norm + concat + mul_mat + soft_max + cont + mul_mat)",
+  "ms_bound": 0.6,
+  "nodes_removed_per_step_local": 403,
+  "note": "the per-dispatch floor (403 x 1.5 us of the round-4 calibration); the instrumented time of the replaced kernels in round 1 is larger, so the realisable gain lies between; LOCAL numbers are never a measurement",
+  "pct_of_T": 2.0,
+  "sites_per_step_local": 86,
+  "us_per_dispatch_calibration": 1.5
+ },
+ "candidate": "round 6: the depth mix as one kernel through GGML_METAL_MIX_DEPTH=1 on the standing bundle plus dspark-mix-depth.patch (one binary, control = the kept env, candidate = the kept env + the switch); N = 403 registered from the local gate, the job's C6PROOF fixes it",
+ "created_at": "2026-12-18T01:36:23.648Z",
+ "ctrl_vs_old_d0": {
+  "mean_pct": 9.603,
+  "n": 6,
+  "pair_gains_pct": [
+   9.872,
+   9.306,
+   9.274,
+   9.732,
+   9.745,
+   9.687
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 9.603,
+  "se_limit_pct": 1.921,
+  "se_pct": 0.102
+ },
+ "decision": "KEEP",
+ "decision_pair": "new-mix-d0 vs new-ctrl-d0",
+ "ended_at": "2026-12-18T02:42:40.360Z",
+ "explicit_log": false,
+ "fx_vs_old_d0": {
+  "mean_pct": 11.575,
+  "n": 6,
+  "pair_gains_pct": [
+   11.693,
+   11.369,
+   11.56,
+   11.523,
+   11.571,
+   11.733
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 11.575,
+  "se_limit_pct": 2.315,
+  "se_pct": 0.053
+ },
+ "gain_d0": {
+  "mean_pct": 1.8,
+  "n": 6,
+  "pair_gains_pct": [
+   1.658,
+   1.887,
+   2.092,
+   1.632,
+   1.664,
+   1.865
+  ],
+  "pairs_in_favour": 6,
+  "robust_gain_pct": 1.799,
+  "se_limit_pct": 0.36,
+  "se_pct": 0.074
+ },
+ "gain_d7_reported_only": {
+  "mean_pct": -0.023,
+  "n": 6,
+  "pair_gains_pct": [
+   0.706,
+   0.035,
+   -0.244,
+   0.079,
+   -0.266,
+   -0.446
+  ],
+  "pairs_in_favour": 3,
+  "robust_gain_pct": -0.023,
+  "se_limit_pct": 0.3,
+  "se_pct": 0.166
+ },
+ "hypothesis": "the top remaining fusion-addressable site by dispatch count after round 5: the 86 mix sites of the harness step (57 cur with K = 2, 3, 5 and 29 shared with K = 2, 3) are 403 of the 3577 dispatches of a depth-0 step on the M6; at the round-4 calibration of about 1.5 us per small dispatch that is 0.60 ms = 2.0 pct of the 29.8 ms step (33.51 tok/s), and the removed kernels' own instrumented time is larger still; local gate: 3577 -> 3174 dispatches, 45 chunks, the ids of the 64 generated tokens identical to the control's (the job's V2 gate needs that)",
+ "invalid_because": [],
+ "is_rerun": false,
+ "job": "job_7e6pecwb5cpb3qv",
+ "job_name": "skippy-inkling2-fk-r6-m6-ef27a1e42527",
+ "kept": {
+  "ctrl_d0": {
+   "": 33.644967620724024,
+   "-r2": 33.515219899741616,
+   "-r3": 33.556564383062565,
+   "-r4": 33.66060704500477,
+   "-r5": 33.69522720477766,
+   "-r6": 33.59883524037833
+  },
+  "fx_d0": {
+   "": 34.20273426429919,
+   "-r2": 34.14778510961439,
+   "-r3": 34.2584939313525,
+   "-r4": 34.20988470182827,
+   "-r5": 34.25597916366474,
+   "-r6": 34.22553322565872
+  },
+  "old_d0": {
+   "": 30.62199096408235,
+   "-r2": 30.661917800752043,
+   "-r3": 30.708713231799607,
+   "-r4": 30.675279765855098,
+   "-r5": 30.703205755827643,
+   "-r6": 30.631460260056237
+  }
+ },
+ "kind": "fk-ab",
+ "label": "measured",
+ "label_note": null,
+ "log_bytes": 87430,
+ "log_sha256": "d04e6e313613f978913ae9ea43c0c5aabaff111507a28eb0c54b4cb6b2e6150c",
+ "machine": "macmini-gq7vhw",
+ "means": {
+  "ctrl_d0": 33.612,
+  "fx_d0": 34.217,
+  "old_d0": 30.667
+ },
+ "mechanism": "the depth mix of one token as one kernel (four dispatches that disappear at every mix site they cover, behind one switch read once per process): the mix is rms_norm(cur) -> concat(stack, norm) dim 1 -> mul_mat(states, queries) -> soft_max -> transpose/cont -> mul_mat(scores, states_t); two appended fusion patterns fuse it into one dispatch kernel_mix_depth_f32 that repeats the arithmetic and the thread layouts of the four kernels it replaces bit for bit (the cur sites as six nodes: 5 dispatches removed each; the sites whose norm of cur is shared as five: 4 each); the states, the scores and the transposed copy are never materialised; k % 4 == 0 sites are gated out (the float4 softmax sum does not reproduce)",
+ "n_kept": {
+  "ctrl_d0": 6,
+  "fx_d0": 6,
+  "old_d0": 6
+ },
+ "node": "macmini-gq7vhw",
+ "patch": "dspark-mix-depth.patch (8 files of ggml/src/ggml-metal, +919 lines): GGML_METAL_FUSION_MIX_DEPTH and GGML_METAL_FUSION_MIX_DEPTH_SHARED appended to the registry, ggml_metal_mix_depth_enabled() reads GGML_METAL_MIX_DEPTH once (dormant unless set), the check ggml_metal_fusion_check_mix_depth_tail validates the chain (f32, ne00 32..4096 % 4 == 0, k % 4 != 0, nq 1..4, no mask/sinks/max_bias, the dense transpose cont, contiguous out, single uses of the inner nodes, FULL: the memory ranges), the encoder ggml_metal_op_mix_depth_fused binds cur|stack, stack, queries, seg_b|stack, out and dispatches one threadgroup of (ne00/4+31)/32*32 threads, the pipeline getter kernel_mix_depth_f32 with 352 floats of threadgroup memory, the kernel at the end of kernels/norm.metal",
+ "patch_sha256": "7f3b87fa967bfa791d8a8d0d633e6b4e90d4e1d48d108e8c7a6b57dfadcfc4d3",
+ "proof": {
+  "new-ctrl-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3577,
+    "step_elided": 2762,
+    "step_nodes": 11473
+   }
+  },
+  "new-ctrl-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-ctrl-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-mix-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3174,
+    "step_elided": 3165,
+    "step_nodes": 11473
+   }
+  },
+  "new-mix-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3174,
+    "step_elided": 3165,
+    "step_nodes": 11473
+   }
+  },
+  "new-mix-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3174,
+    "step_elided": 3165,
+    "step_nodes": 11473
+   }
+  },
+  "new-mix-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3174,
+    "step_elided": 3165,
+    "step_nodes": 11473
+   }
+  },
+  "new-mix-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3174,
+    "step_elided": 3165,
+    "step_nodes": 11473
+   }
+  },
+  "new-mix-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": {
+    "step_chunks": 45,
+    "step_dispatches": 3174,
+    "step_elided": 3165,
+    "step_nodes": 11473
+   }
+  },
+  "new-mix-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-mix-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-mix-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-mix-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-mix-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "new-mix-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d0-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r2": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r3": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r4": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r5": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "old-d7-r6": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-ctrl": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  },
+  "warmup-mix": {
+   "proof_distinct": [],
+   "proof_lines": 0,
+   "step": null
+  }
+ },
+ "proof_bad": [],
+ "proof_missing": [],
+ "proof_ok": true,
+ "rebuilt": "from the job log copied from the lab control plane; written 2026-12-18T02:47:26Z",
+ "reduction": [
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3174,
+   "removed": 403
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3174,
+   "removed": 403
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3174,
+   "removed": 403
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3174,
+   "removed": 403
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3174,
+   "removed": 403
+  },
+  {
+   "ctrl_step_dispatches": 3577,
+   "fx_step_dispatches": 3174,
+   "removed": 403
+  }
+ ],
+ "rerun_of": null,
+ "result_file": "fk-r6-m6-ef27a1e42527.json",
+ "robust_means": {
+  "ctrl_d0": 33.612,
+  "fx_d0": 34.217,
+  "old_d0": 30.667
+ },
+ "round": "r6",
+ "run_tags": [
+  "new-ctrl-d0-r2",
+  "new-ctrl-d0-r3",
+  "new-ctrl-d0-r4",
+  "new-ctrl-d0-r5",
+  "new-ctrl-d0-r6",
+  "new-ctrl-d0",
+  "new-ctrl-d7-r2",
+  "new-ctrl-d7-r3",
+  "new-ctrl-d7-r4",
+  "new-ctrl-d7-r5",
+  "new-ctrl-d7-r6",
+  "new-ctrl-d7",
+  "new-mix-d0-r2",
+  "new-mix-d0-r3",
+  "new-mix-d0-r4",
+  "new-mix-d0-r5",
+  "new-mix-d0-r6",
+  "new-mix-d0",
+  "new-mix-d7-r2",
+  "new-mix-d7-r3",
+  "new-mix-d7-r4",
+  "new-mix-d7-r5",
+  "new-mix-d7-r6",
+  "new-mix-d7",
+  "old-d0-r2",
+  "old-d0-r3",
+  "old-d0-r4",
+  "old-d0-r5",
+  "old-d0-r6",
+  "old-d0",
+  "old-d7-r2",
+  "old-d7-r3",
+  "old-d7-r4",
+  "old-d7-r5",
+  "old-d7-r6",
+  "old-d7",
+  "warmup-ctrl",
+  "warmup-mix"
+ ],
+ "runs": {
+  "ctrl_d0": {
+   "": 33.644967620724024,
+   "-r2": 33.515219899741616,
+   "-r3": 33.556564383062565,
+   "-r4": 33.66060704500477,
+   "-r5": 33.69522720477766,
+   "-r6": 33.59883524037833
+  },
+  "ctrl_d7": {
+   "": 61.03296845951819,
+   "-r2": 60.669736105908164,
+   "-r3": 60.83547384074625,
+   "-r4": 60.931497522119095,
+   "-r5": 60.768050281221036,
+   "-r6": 60.52838396900947
+  },
+  "fx_d0": {
+   "": 34.20273426429919,
+   "-r2": 34.14778510961439,
+   "-r3": 34.2584939313525,
+   "-r4": 34.20988470182827,
+   "-r5": 34.25597916366474,
+   "-r6": 34.22553322565872
+  },
+  "fx_d7": {
+   "": 60.605360977073865,
+   "-r2": 60.64824307815826,
+   "-r3": 60.98399121830527,
+   "-r4": 60.88362433450816,
+   "-r5": 60.929965356962555,
+   "-r6": 60.79930823898182
+  },
+  "old_d0": {
+   "": 30.62199096408235,
+   "-r2": 30.661917800752043,
+   "-r3": 30.708713231799607,
+   "-r4": 30.675279765855098,
+   "-r5": 30.703205755827643,
+   "-r6": 30.631460260056237
+  },
+  "old_d7": {
+   "": 58.07586367105831,
+   "-r2": 57.5158625097001,
+   "-r3": 57.62344450999492,
+   "-r4": 57.778764194774965,
+   "-r5": 57.54633393315491,
+   "-r6": 57.652816568870406
+  }
+ },
+ "source_log": "job-logs/job_7e6pecwb5cpb3qv.log",
+ "started_at": "2026-12-18T01:44:24.180Z",
+ "switch": "GGML_METAL_MIX_DEPTH=1",
+ "v1": [
+  [
+   "ab rc=0",
+   true
+  ],
+  [
+   "done (failed arms: 0)",
+   true
+  ],
+  [
+   "no FATAL line",
+   true
+  ],
+  [
+   "6 timed records per depth-0 arm",
+   true
+  ],
+  [
+   "3 repetitions per run",
+   true
+  ],
+  [
+   "every run served by its binary at its depth",
+   true
+  ],
+  [
+   "the kept env in every new run",
+   true
+  ],
+  [
+   "the switch in the candidate runs only",
+   true
+  ]
+ ],
+ "v2": {
+  "ids_per_run": {
+   "new-ctrl-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-ctrl-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d0": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d7": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "new-mix-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r2": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r3": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r4": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r5": [
+    "280359ac9279c7e0"
+   ],
+   "old-d0-r6": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r2": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r3": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r4": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r5": [
+    "280359ac9279c7e0"
+   ],
+   "old-d7-r6": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-ctrl": [
+    "280359ac9279c7e0"
+   ],
+   "warmup-mix": [
+    "280359ac9279c7e0"
+   ]
+  },
+  "reference_in_every_run": true,
+  "runs_present": [
+   "new-ctrl-d0",
+   "new-ctrl-d0-r2",
+   "new-ctrl-d0-r3",
+   "new-ctrl-d0-r4",
+   "new-ctrl-d0-r5",
+   "new-ctrl-d0-r6",
+   "new-ctrl-d7",
+   "new-ctrl-d7-r2",
+   "new-ctrl-d7-r3",
+   "new-ctrl-d7-r4",
+   "new-ctrl-d7-r5",
+   "new-ctrl-d7-r6",
+   "new-mix-d0",
+   "new-mix-d0-r2",
+   "new-mix-d0-r3",
+   "new-mix-d0-r4",
+   "new-mix-d0-r5",
+   "new-mix-d0-r6",
+   "new-mix-d7",
+   "new-mix-d7-r2",
+   "new-mix-d7-r3",
+   "new-mix-d7-r4",
+   "new-mix-d7-r5",
+   "new-mix-d7-r6",
+   "old-d0",
+   "old-d0-r2",
+   "old-d0-r3",
+   "old-d0-r4",
+   "old-d0-r5",
+   "old-d0-r6",
+   "old-d7",
+   "old-d7-r2",
+   "old-d7-r3",
+   "old-d7-r4",
+   "old-d7-r5",
+   "old-d7-r6",
+   "warmup-ctrl",
+   "warmup-mix"
+  ]
+ },
+ "v3": {
+  "gave_up": false,
+  "load_at_end": 0.51,
+  "load_limit": 1.5,
+  "records_clean": true,
+  "settle": "[02:12:13] settle: 1513s after the build (>= 1500s, 1-min load 1.13 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "settled_after_s": 1513,
+  "thermal_at_end": "No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "thermal_at_start": "No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;"
+ },
+ "v4": {
+  "dipped_runs": {
+   "ctrl_d0": [],
+   "fx_d0": [],
+   "old_d0": []
+  },
+  "excluded_repetition": null,
+  "ok": true,
+  "spread_after_exclusion_pct": null,
+  "spread_pct": {
+   "ctrl_d0": 0.5,
+   "fx_d0": 0.3,
+   "old_d0": 0.3
+  }
+ },
+ "valid": true,
+ "why": null
+}

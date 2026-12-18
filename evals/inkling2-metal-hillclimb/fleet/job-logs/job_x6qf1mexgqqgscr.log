@@ -1,0 +1,1033 @@
+[out] PRESTAGE: models directory = /Users/gi/Library/Application Support/jianyang/work/run_eh1scp2eqezs46m/artifacts/models, cache = /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged Inkling-2-Mini-AD-IQ2_M.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged dspark-Inkling-2-Mini-Q8_0.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] total 17908112
+[out] drwxr-xr-x  4 gi  staff         128 Dec 17 12:04 .
+[out] drwxr-xr-x  3 gi  staff          96 Dec 17 12:04 ..
+[out] -rw-r--r--  1 gi  staff   503857696 Dec  8 12:36 dspark-Inkling-2-Mini-Q8_0.gguf
+[out] -rw-r--r--  1 gi  staff  8665091680 Dec  8 12:36 Inkling-2-Mini-AD-IQ2_M.gguf
+[out] bootstrap: just present (/opt/homebrew/bin/just)
+[out] bootstrap: cmake present (/opt/homebrew/bin/cmake)
+[out] bootstrap: ninja present (/opt/homebrew/bin/ninja)
+[err] info: using existing install for 1.99.1-aarch64-apple-darwin
+[err] info: the active toolchain `1.99.1-aarch64-apple-darwin` has been installed
+[err] info: it's active because: overridden by '/Users/gi/Library/Application Support/jianyang/work/run_eh1scp2eqezs46m/workspace/skippy/rust-toolchain.toml'
+[out] cargo 1.99.1 (5f94df478 2026-08-27)
+[out] rustc 1.99.1 (58cf8f9c3 2026-10-13)
+[out] just 1.59.0
+[out] cmake version 4.5.0
+[out] Xcode 27.1
+[out] Build version 27A9275
+[out] [20:04:53] preparing the pinned llama.cpp tree
+[out] [20:05:28] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[out] [20:05:28] building the kept-stack server
+[out] [20:06:35] rpath check bin-old: dyld[43173]: <D6F733F6-EF1F-3720-AB6A-C282DA372766> /Users/gi/Library/Application Support/jianyang/work/run_eh1scp2eqezs46m/artifacts/bin-old/libggml-metal.1.dylib
+[out] [20:06:35] applying the candidate patch dspark-opprofile.patch
+[out] [20:06:35] applying the candidate patch dspark-fusionstats.patch
+[out] [20:06:35] applying the candidate patch dspark-chunking.patch
+[out] [20:06:35] applying the candidate patch dspark-unfused.patch
+[out] [20:06:35] applying the candidate patch dspark-classrun.patch
+[out] [20:06:35] applying the candidate patch dspark-fusion3d.patch
+[out] [20:06:35] applying the candidate patch dspark-widebin.patch
+[out] [20:06:35] applying the candidate patch dspark-ctltanh.patch
+[out] [20:06:35] applying the candidate patch dspark-relbias.patch
+[out] [20:06:35] applying the candidate patch dspark-mixtail.patch
+[out] [20:06:35] applying the candidate patch dspark-convstore.patch
+[out] [20:06:35] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[out] [20:06:35] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[out] [20:06:35] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[out] [20:06:35] applying the candidate patch dspark-c6-dispatch.patch
+[out] [20:06:35] applying the candidate patch dspark-c8-layout.patch
+[out] [20:06:35] applying the candidate patch dspark-mulmv-shape.patch
+[out] [20:06:36] applying the candidate patch dspark-favec-decode-split.patch
+[out] [20:06:36] applying the candidate patch dspark-cont-elide.patch
+[out] [20:06:36] building the candidate server (incremental: same build tree)
+[out] [20:07:00] rpath check bin-new: dyld[45720]: <4E522E21-B399-3EB6-8652-E2A0E4ACB77B> /Users/gi/Library/Application Support/jianyang/work/run_eh1scp2eqezs46m/artifacts/bin-new/libggml-metal.1.dylib
+[out] [20:07:00] candidate binaries differ from the fixed stack
+[out] [20:07:00] old server: /Users/gi/Library/Application Support/jianyang/work/run_eh1scp2eqezs46m/artifacts/bin-old/llama-server
+[out] [20:07:00] new server: /Users/gi/Library/Application Support/jianyang/work/run_eh1scp2eqezs46m/artifacts/bin-new/llama-server (env: ctrl:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1;elide:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1)
+[out] [20:07:16] models verified
+[out] [20:07:17] gpu: Total Number of Cores: 12
+[out] [20:32:30] settle: 1513s after the build (>= 1500s, 1-min load 1.06 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[out] [20:32:30] node: Mac18,5 Apple M6 24 GB  load: 1.06 1.23 1.40
+[out] [20:32:30] bench warmup-ctrl (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 1.06 1.23 1.40
+[out] [20:33:14] bench warmup-elide (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 0.88 1.17 1.37
+[out] [20:33:55] bench old-d7 (bin-old depth 7) load: 0.59 1.05 1.32
+[out] [20:34:49] bench new-ctrl-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.54 0.98 1.27
+[out] [20:35:30] bench new-ctrl-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.52 0.92 1.23
+[out] [20:36:16] bench new-elide-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 0.45 0.85 1.19
+[out] [20:36:58] bench new-elide-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 0.80 0.91 1.19
+[out] [20:37:44] bench old-d0 (bin-old depth 0) load: 0.78 0.87 1.17
+[out] [20:38:41] bench old-d7-r2 (bin-old depth 7) load: 0.72 0.85 1.14
+[out] [20:39:35] bench new-ctrl-d7-r2 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.78 0.87 1.13
+[out] [20:40:17] bench new-ctrl-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.90 0.90 1.13
+[out] [20:41:03] bench new-elide-d7-r2 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 1.26 1.00 1.15
+[out] [20:41:46] bench new-elide-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 1.04 0.97 1.14
+[out] [20:42:32] bench old-d0-r2 (bin-old depth 0) load: 0.63 0.87 1.09
+[out] [20:43:28] bench old-d7-r3 (bin-old depth 7) load: 0.47 0.78 1.04
+[out] [20:44:22] bench new-ctrl-d7-r3 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.37 0.71 0.99
+[out] [20:45:04] bench new-ctrl-d0-r3 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.89 0.78 1.00
+[out] [20:45:50] bench new-elide-d7-r3 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 1.15 0.87 1.02
+[out] [20:46:33] bench new-elide-d0-r3 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 0.78 0.82 1.00
+[out] [20:47:19] bench old-d0-r3 (bin-old depth 0) load: 0.43 0.72 0.95
+[out] [20:48:15] bench old-d7-r4 (bin-old depth 7) load: 0.60 0.73 0.94
+[out] [20:49:09] bench new-ctrl-d7-r4 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.71 0.74 0.93
+[out] [20:49:51] bench new-ctrl-d0-r4 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.74 0.73 0.91
+[out] [20:50:37] bench new-elide-d7-r4 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 1.33 0.88 0.95
+[out] [20:51:20] bench new-elide-d0-r4 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 0.99 0.84 0.94
+[out] [20:52:06] bench old-d0-r4 (bin-old depth 0) load: 0.72 0.79 0.91
+[out] [20:53:02] bench old-d7-r5 (bin-old depth 7) load: 0.88 0.81 0.91
+[out] [20:53:56] bench new-ctrl-d7-r5 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.74 0.79 0.89
+[out] [20:54:38] bench new-ctrl-d0-r5 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.75 0.78 0.89
+[out] [20:55:24] bench new-elide-d7-r5 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 0.58 0.73 0.86
+[out] [20:56:07] bench new-elide-d0-r5 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 0.47 0.69 0.84
+[out] [20:56:52] bench old-d0-r5 (bin-old depth 0) load: 0.79 0.73 0.84
+[out] [20:57:49] bench old-d7-r6 (bin-old depth 7) load: 0.61 0.69 0.82
+[out] [20:58:43] bench new-ctrl-d7-r6 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.70 0.69 0.81
+[out] [20:59:25] bench new-ctrl-d0-r6 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.72 0.68 0.80
+[out] [21:00:11] bench new-elide-d7-r6 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 1.02 0.77 0.83
+[out] [21:00:53] bench new-elide-d0-r6 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_CONT_ELIDE=1) load: 0.86 0.78 0.83
+[out] [21:01:39] bench old-d0-r6 (bin-old depth 0) load: 0.65 0.74 0.81
+[out] [21:02:36] end of the timed phase: load: 0.72 0.75 0.81; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[out] [21:02:36] dumping raw results into the job log
+[out] RAWRESULT result-new-ctrl-d0-r2 INKLING2_RESULT {"tag": "new-ctrl-d0-r2", "depth": "0", "reps": 3, "median_tps": 33.94916032410132, "min_tps": 33.90011090179138, "max_tps": 33.950678824961614, "median_ttft": 13.05409345800581, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-ctrl-d0-r3 INKLING2_RESULT {"tag": "new-ctrl-d0-r3", "depth": "0", "reps": 3, "median_tps": 33.87513839069434, "min_tps": 33.84805661114332, "max_tps": 33.91208158277912, "median_ttft": 13.041346500001964, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-ctrl-d0-r4 INKLING2_RESULT {"tag": "new-ctrl-d0-r4", "depth": "0", "reps": 3, "median_tps": 33.85942641056758, "min_tps": 33.84663819609238, "max_tps": 33.906679131407756, "median_ttft": 13.053191500002868, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-ctrl-d0-r5 INKLING2_RESULT {"tag": "new-ctrl-d0-r5", "depth": "0", "reps": 3, "median_tps": 33.87419125368382, "min_tps": 33.860791299819034, "max_tps": 33.917102295057255, "median_ttft": 13.025330749995192, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-ctrl-d0-r6 INKLING2_RESULT {"tag": "new-ctrl-d0-r6", "depth": "0", "reps": 3, "median_tps": 33.90474488832154, "min_tps": 33.85653320922854, "max_tps": 33.913688048977825, "median_ttft": 13.03449570799421, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-ctrl-d0 INKLING2_RESULT {"tag": "new-ctrl-d0", "depth": "0", "reps": 3, "median_tps": 34.00681215824503, "min_tps": 34.00411395804108, "max_tps": 34.149895273654494, "median_ttft": 12.981622332998086, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-ctrl-d7-r2 INKLING2_RESULT {"tag": "new-ctrl-d7-r2", "depth": "7", "reps": 3, "median_tps": 61.28380823420921, "min_tps": 61.197608047776875, "max_tps": 61.306947342197866, "median_ttft": 12.534392707995721, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.709.879 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.709.879 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.710.372 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-ctrl-d7-r3 INKLING2_RESULT {"tag": "new-ctrl-d7-r3", "depth": "7", "reps": 3, "median_tps": 61.36224176723256, "min_tps": 61.2752845653394, "max_tps": 61.41015256036473, "median_ttft": 12.523236124994582, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.664.339 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.664.340 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.664.825 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-ctrl-d7-r4 INKLING2_RESULT {"tag": "new-ctrl-d7-r4", "depth": "7", "reps": 3, "median_tps": 61.40769838098115, "min_tps": 61.20129397021537, "max_tps": 61.465933238240005, "median_ttft": 12.529123457992682, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.658.816 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.658.817 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.659.299 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-ctrl-d7-r5 INKLING2_RESULT {"tag": "new-ctrl-d7-r5", "depth": "7", "reps": 3, "median_tps": 61.43536414593141, "min_tps": 61.32353714162233, "max_tps": 61.500615006150056, "median_ttft": 12.52178133300913, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.655.565 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.655.565 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.656.058 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-ctrl-d7-r6 INKLING2_RESULT {"tag": "new-ctrl-d7-r6", "depth": "7", "reps": 3, "median_tps": 61.42146826557473, "min_tps": 61.38310756366549, "max_tps": 61.482129194447474, "median_ttft": 12.501605333993211, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.643.882 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.643.882 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.644.355 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-ctrl-d7 INKLING2_RESULT {"tag": "new-ctrl-d7", "depth": "7", "reps": 3, "median_tps": 61.82058684418661, "min_tps": 61.811670632097915, "max_tps": 61.892070053964, "median_ttft": 12.346900624994305, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.603.359 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.603.359 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.603.829 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-elide-d0-r2 INKLING2_RESULT {"tag": "new-elide-d0-r2", "depth": "0", "reps": 3, "median_tps": 34.071089598853476, "min_tps": 34.02822938699495, "max_tps": 34.11374388592365, "median_ttft": 13.044760915989173, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-elide-d0-r3 INKLING2_RESULT {"tag": "new-elide-d0-r3", "depth": "0", "reps": 3, "median_tps": 34.050722604977565, "min_tps": 34.04674780601136, "max_tps": 34.06478906595971, "median_ttft": 13.013739125002758, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-elide-d0-r4 INKLING2_RESULT {"tag": "new-elide-d0-r4", "depth": "0", "reps": 3, "median_tps": 34.03990449375368, "min_tps": 33.9928668936455, "max_tps": 34.05276557103245, "median_ttft": 13.010412457995699, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-elide-d0-r5 INKLING2_RESULT {"tag": "new-elide-d0-r5", "depth": "0", "reps": 3, "median_tps": 34.072969156391146, "min_tps": 33.9180153115612, "max_tps": 34.103513365599945, "median_ttft": 12.993100000006962, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-elide-d0-r6 INKLING2_RESULT {"tag": "new-elide-d0-r6", "depth": "0", "reps": 3, "median_tps": 34.07868281022555, "min_tps": 34.015331735872564, "max_tps": 34.08784708732874, "median_ttft": 13.013222790992586, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-elide-d0 INKLING2_RESULT {"tag": "new-elide-d0", "depth": "0", "reps": 3, "median_tps": 34.019354312655146, "min_tps": 33.994389306983905, "max_tps": 34.048035833666155, "median_ttft": 13.01159454100707, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-new-elide-d7-r2 INKLING2_RESULT {"tag": "new-elide-d7-r2", "depth": "7", "reps": 3, "median_tps": 61.83545291524715, "min_tps": 61.728757958600575, "max_tps": 61.8407336077884, "median_ttft": 12.830908707997878, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.662.166 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.662.167 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.662.633 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-elide-d7-r3 INKLING2_RESULT {"tag": "new-elide-d7-r3", "depth": "7", "reps": 3, "median_tps": 61.864902764084576, "min_tps": 61.7275483189531, "max_tps": 61.925712735465154, "median_ttft": 12.81652920799388, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.649.741 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.649.742 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.650.260 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-elide-d7-r4 INKLING2_RESULT {"tag": "new-elide-d7-r4", "depth": "7", "reps": 3, "median_tps": 61.83800210249207, "min_tps": 61.77385083478044, "max_tps": 61.86952012821721, "median_ttft": 12.814553624994005, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.645.007 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.645.007 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.645.468 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-elide-d7-r5 INKLING2_RESULT {"tag": "new-elide-d7-r5", "depth": "7", "reps": 3, "median_tps": 61.719565886126425, "min_tps": 61.70983253126876, "max_tps": 61.93648855502172, "median_ttft": 12.798017165987403, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.633.397 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.633.398 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.633.856 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-elide-d7-r6 INKLING2_RESULT {"tag": "new-elide-d7-r6", "depth": "7", "reps": 3, "median_tps": 61.83630262097586, "min_tps": 61.8253796127376, "max_tps": 61.90697052835143, "median_ttft": 12.798995958000887, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.634.117 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.634.117 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.634.589 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-new-elide-d7 INKLING2_RESULT {"tag": "new-elide-d7", "depth": "7", "reps": 3, "median_tps": 61.9569546681615, "min_tps": 61.869459368951155, "max_tps": 62.048180904918546, "median_ttft": 12.786505165990093, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.632.549 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.632.549 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.633.048 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-old-d0-r2 INKLING2_RESULT {"tag": "old-d0-r2", "depth": "0", "reps": 3, "median_tps": 30.893710923133504, "min_tps": 30.88780373007001, "max_tps": 30.954808436413668, "median_ttft": 16.422741582995513, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-old-d0-r3 INKLING2_RESULT {"tag": "old-d0-r3", "depth": "0", "reps": 3, "median_tps": 30.920594441066083, "min_tps": 30.909231851619985, "max_tps": 30.973740659327696, "median_ttft": 16.399344959005248, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-old-d0-r4 INKLING2_RESULT {"tag": "old-d0-r4", "depth": "0", "reps": 3, "median_tps": 30.918045096177206, "min_tps": 30.913326882425334, "max_tps": 30.926119464163254, "median_ttft": 16.400611457997, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-old-d0-r5 INKLING2_RESULT {"tag": "old-d0-r5", "depth": "0", "reps": 3, "median_tps": 30.91790853599286, "min_tps": 30.892953464424068, "max_tps": 30.97404522505594, "median_ttft": 16.394727332997718, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-old-d0-r6 INKLING2_RESULT {"tag": "old-d0-r6", "depth": "0", "reps": 3, "median_tps": 30.94623264002311, "min_tps": 30.90982328903089, "max_tps": 30.9466886797504, "median_ttft": 16.395905249999487, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-old-d0 INKLING2_RESULT {"tag": "old-d0", "depth": "0", "reps": 3, "median_tps": 30.92974823184939, "min_tps": 30.92262814852482, "max_tps": 30.954869274638973, "median_ttft": 16.45276262499101, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-old-d7-r2 INKLING2_RESULT {"tag": "old-d7-r2", "depth": "7", "reps": 3, "median_tps": 57.94275623574425, "min_tps": 57.85495853727971, "max_tps": 57.956082168845384, "median_ttft": 16.388311583999894, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.692.383 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.692.384 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.692.892 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-old-d7-r3 INKLING2_RESULT {"tag": "old-d7-r3", "depth": "7", "reps": 3, "median_tps": 58.0163385059964, "min_tps": 57.92640037072896, "max_tps": 58.07490002820781, "median_ttft": 16.361213750002207, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.663.215 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.663.215 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.663.716 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-old-d7-r4 INKLING2_RESULT {"tag": "old-d7-r4", "depth": "7", "reps": 3, "median_tps": 58.11030812299093, "min_tps": 57.9527767659039, "max_tps": 58.16723356637158, "median_ttft": 16.350674750006874, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.651.579 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.651.580 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.652.092 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-old-d7-r5 INKLING2_RESULT {"tag": "old-d7-r5", "depth": "7", "reps": 3, "median_tps": 58.007364172994535, "min_tps": 57.97416192827584, "max_tps": 58.08041463884584, "median_ttft": 16.35338133299956, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.653.312 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.653.312 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.653.795 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-old-d7-r6 INKLING2_RESULT {"tag": "old-d7-r6", "depth": "7", "reps": 3, "median_tps": 58.15064339533299, "min_tps": 57.97848354055274, "max_tps": 58.205227938139856, "median_ttft": 16.339650791007443, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.641.001 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.641.001 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.641.489 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-old-d7 INKLING2_RESULT {"tag": "old-d7", "depth": "7", "reps": 3, "median_tps": 58.49440960571054, "min_tps": 58.41143158074314, "max_tps": 58.598437002959685, "median_ttft": 16.21350083401194, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.625.058 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.625.059 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.625.515 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-warmup-ctrl INKLING2_RESULT {"tag": "warmup-ctrl", "depth": "7", "reps": 3, "median_tps": 62.18690620141648, "min_tps": 61.877845275921175, "max_tps": 62.188011138563766, "median_ttft": 12.278066957995179, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.02.938.866 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.02.938.867 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.02.940.482 I init: DFlash target features via device buffer"]}
+[out] RAWRESULT result-warmup-elide INKLING2_RESULT {"tag": "warmup-elide", "depth": "7", "reps": 3, "median_tps": 62.51426416741916, "min_tps": 62.353889002159626, "max_tps": 62.517676128667325, "median_ttft": 12.5197091250011, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.580.262 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.580.262 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.580.703 I init: DFlash target features via device buffer"]}
+[out] [21:02:36] collecting results
+[out] NLMARK new-ctrl-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d0-r3 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d0-r4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d0-r5 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d0-r6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d7-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d7-r3 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d7-r4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d7-r5 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-ctrl-d7-r6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d0-r3 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d0-r4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d0-r5 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d0-r6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d7-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d7-r3 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d7-r4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d7-r5 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK new-elide-d7-r6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d0-r3 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d0-r4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d0-r5 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d0-r6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d7-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d7-r3 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d7-r4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d7-r5 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK old-d7-r6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK warmup-ctrl {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK warmup-elide {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] {
+[out]  "candidate": "fk-r4-m6",
+[out]  "node": {
+[out]   "model": "Mac18,5",
+[out]   "brand": "Apple M6",
+[out]   "mem_gb": 24,
+[out]   "host": "lab205FF4B1DCE3"
+[out]  },
+[out]  "samples": {
+[out]   "new_ctrl_d7": {
+[out]    "new-ctrl-d7": 61.82058684418661,
+[out]    "new-ctrl-d7-r2": 61.28380823420921,
+[out]    "new-ctrl-d7-r3": 61.36224176723256,
+[out]    "new-ctrl-d7-r4": 61.40769838098115,
+[out]    "new-ctrl-d7-r5": 61.43536414593141,
+[out]    "new-ctrl-d7-r6": 61.42146826557473
+[out]   },
+[out]   "new_elide_d7": {
+[out]    "new-elide-d7": 61.9569546681615,
+[out]    "new-elide-d7-r2": 61.83545291524715,
+[out]    "new-elide-d7-r3": 61.864902764084576,
+[out]    "new-elide-d7-r4": 61.83800210249207,
+[out]    "new-elide-d7-r5": 61.719565886126425,
+[out]    "new-elide-d7-r6": 61.83630262097586
+[out]   },
+[out]   "old_d7": {
+[out]    "old-d7": 58.49440960571054,
+[out]    "old-d7-r2": 57.94275623574425,
+[out]    "old-d7-r3": 58.0163385059964,
+[out]    "old-d7-r4": 58.11030812299093,
+[out]    "old-d7-r5": 58.007364172994535,
+[out]    "old-d7-r6": 58.15064339533299
+[out]   },
+[out]   "new_ctrl_d0": {
+[out]    "new-ctrl-d0": 34.00681215824503,
+[out]    "new-ctrl-d0-r2": 33.94916032410132,
+[out]    "new-ctrl-d0-r3": 33.87513839069434,
+[out]    "new-ctrl-d0-r4": 33.85942641056758,
+[out]    "new-ctrl-d0-r5": 33.87419125368382,
+[out]    "new-ctrl-d0-r6": 33.90474488832154
+[out]   },
+[out]   "new_elide_d0": {
+[out]    "new-elide-d0": 34.019354312655146,
+[out]    "new-elide-d0-r2": 34.071089598853476,
+[out]    "new-elide-d0-r3": 34.050722604977565,
+[out]    "new-elide-d0-r4": 34.03990449375368,
+[out]    "new-elide-d0-r5": 34.072969156391146,
+[out]    "new-elide-d0-r6": 34.07868281022555
+[out]   },
+[out]   "old_d0": {
+[out]    "old-d0": 30.92974823184939,
+[out]    "old-d0-r2": 30.893710923133504,
+[out]    "old-d0-r3": 30.920594441066083,
+[out]    "old-d0-r4": 30.918045096177206,
+[out]    "old-d0-r5": 30.91790853599286,
+[out]    "old-d0-r6": 30.94623264002311
+[out]   }
+[out]  },
+[out]  "stats": {
+[out]   "new_ctrl_d7": {
+[out]    "n": 6,
+[out]    "mean": 61.455,
+[out]    "best": 61.821,
+[out]    "worst": 61.284,
+[out]    "spread_rel": 0.0087
+[out]   },
+[out]   "new_elide_d7": {
+[out]    "n": 6,
+[out]    "mean": 61.842,
+[out]    "best": 61.957,
+[out]    "worst": 61.72,
+[out]    "spread_rel": 0.0038
+[out]   },
+[out]   "old_d7": {
+[out]    "n": 6,
+[out]    "mean": 58.12,
+[out]    "best": 58.494,
+[out]    "worst": 57.943,
+[out]    "spread_rel": 0.0095
+[out]   },
+[out]   "new_ctrl_d0": {
+[out]    "n": 6,
+[out]    "mean": 33.912,
+[out]    "best": 34.007,
+[out]    "worst": 33.859,
+[out]    "spread_rel": 0.0043
+[out]   },
+[out]   "new_elide_d0": {
+[out]    "n": 6,
+[out]    "mean": 34.055,
+[out]    "best": 34.079,
+[out]    "worst": 34.019,
+[out]    "spread_rel": 0.0017
+[out]   },
+[out]   "old_d0": {
+[out]    "n": 6,
+[out]    "mean": 30.921,
+[out]    "best": 30.946,
+[out]    "worst": 30.894,
+[out]    "spread_rel": 0.0017
+[out]   }
+[out]  },
+[out]  "min_max": {
+[out]   "new-ctrl-d0-r2": [
+[out]    33.90011090179138,
+[out]    33.950678824961614
+[out]   ],
+[out]   "new-ctrl-d0-r3": [
+[out]    33.84805661114332,
+[out]    33.91208158277912
+[out]   ],
+[out]   "new-ctrl-d0-r4": [
+[out]    33.84663819609238,
+[out]    33.906679131407756
+[out]   ],
+[out]   "new-ctrl-d0-r5": [
+[out]    33.860791299819034,
+[out]    33.917102295057255
+[out]   ],
+[out]   "new-ctrl-d0-r6": [
+[out]    33.85653320922854,
+[out]    33.913688048977825
+[out]   ],
+[out]   "new-ctrl-d0": [
+[out]    34.00411395804108,
+[out]    34.149895273654494
+[out]   ],
+[out]   "new-ctrl-d7-r2": [
+[out]    61.197608047776875,
+[out]    61.306947342197866
+[out]   ],
+[out]   "new-ctrl-d7-r3": [
+[out]    61.2752845653394,
+[out]    61.41015256036473
+[out]   ],
+[out]   "new-ctrl-d7-r4": [
+[out]    61.20129397021537,
+[out]    61.465933238240005
+[out]   ],
+[out]   "new-ctrl-d7-r5": [
+[out]    61.32353714162233,
+[out]    61.500615006150056
+[out]   ],
+[out]   "new-ctrl-d7-r6": [
+[out]    61.38310756366549,
+[out]    61.482129194447474
+[out]   ],
+[out]   "new-ctrl-d7": [
+[out]    61.811670632097915,
+[out]    61.892070053964
+[out]   ],
+[out]   "new-elide-d0-r2": [
+[out]    34.02822938699495,
+[out]    34.11374388592365
+[out]   ],
+[out]   "new-elide-d0-r3": [
+[out]    34.04674780601136,
+[out]    34.06478906595971
+[out]   ],
+[out]   "new-elide-d0-r4": [
+[out]    33.9928668936455,
+[out]    34.05276557103245
+[out]   ],
+[out]   "new-elide-d0-r5": [
+[out]    33.9180153115612,
+[out]    34.103513365599945
+[out]   ],
+[out]   "new-elide-d0-r6": [
+[out]    34.015331735872564,
+[out]    34.08784708732874
+[out]   ],
+[out]   "new-elide-d0": [
+[out]    33.994389306983905,
+[out]    34.048035833666155
+[out]   ],
+[out]   "new-elide-d7-r2": [
+[out]    61.728757958600575,
+[out]    61.8407336077884
+[out]   ],
+[out]   "new-elide-d7-r3": [
+[out]    61.7275483189531,
+[out]    61.925712735465154
+[out]   ],
+[out]   "new-elide-d7-r4": [
+[out]    61.77385083478044,
+[out]    61.86952012821721
+[out]   ],
+[out]   "new-elide-d7-r5": [
+[out]    61.70983253126876,
+[out]    61.93648855502172
+[out]   ],
+[out]   "new-elide-d7-r6": [
+[out]    61.8253796127376,
+[out]    61.90697052835143
+[out]   ],
+[out]   "new-elide-d7": [
+[out]    61.869459368951155,
+[out]    62.048180904918546
+[out]   ],
+[out]   "old-d0-r2": [
+[out]    30.88780373007001,
+[out]    30.954808436413668
+[out]   ],
+[out]   "old-d0-r3": [
+[out]    30.909231851619985,
+[out]    30.973740659327696
+[out]   ],
+[out]   "old-d0-r4": [
+[out]    30.913326882425334,
+[out]    30.926119464163254
+[out]   ],
+[out]   "old-d0-r5": [
+[out]    30.892953464424068,
+[out]    30.97404522505594
+[out]   ],
+[out]   "old-d0-r6": [
+[out]    30.90982328903089,
+[out]    30.9466886797504
+[out]   ],
+[out]   "old-d0": [
+[out]    30.92262814852482,
+[out]    30.954869274638973
+[out]   ],
+[out]   "old-d7-r2": [
+[out]    57.85495853727971,
+[out]    57.956082168845384
+[out]   ],
+[out]   "old-d7-r3": [
+[out]    57.92640037072896,
+[out]    58.07490002820781
+[out]   ],
+[out]   "old-d7-r4": [
+[out]    57.9527767659039,
+[out]    58.16723356637158
+[out]   ],
+[out]   "old-d7-r5": [
+[out]    57.97416192827584,
+[out]    58.08041463884584
+[out]   ],
+[out]   "old-d7-r6": [
+[out]    57.97848354055274,
+[out]    58.205227938139856
+[out]   ],
+[out]   "old-d7": [
+[out]    58.41143158074314,
+[out]    58.598437002959685
+[out]   ],
+[out]   "warmup-ctrl": [
+[out]    61.877845275921175,
+[out]    62.188011138563766
+[out]   ],
+[out]   "warmup-elide": [
+[out]    62.353889002159626,
+[out]    62.517676128667325
+[out]   ]
+[out]  },
+[out]  "compare_new_minus_old": {
+[out]   "new_ctrl": {
+[out]    "d7": {
+[out]     "old_mean_tps": 58.12,
+[out]     "new_mean_tps": 61.455,
+[out]     "delta_mean_tps": 3.335,
+[out]     "delta_mean_rel": 0.0574,
+[out]     "old_best_tps": 58.494,
+[out]     "new_best_tps": 61.821,
+[out]     "delta_best_tps": 3.327,
+[out]     "old_ms_per_step": 137.646,
+[out]     "new_ms_per_step": 130.177,
+[out]     "delta_ms_per_step": 7.469,
+[out]     "largest_within_arm_spread_rel": 0.0095,
+[out]     "resolves_above_arm_spread": true
+[out]    },
+[out]    "d0": {
+[out]     "old_mean_tps": 30.921,
+[out]     "new_mean_tps": 33.912,
+[out]     "delta_mean_tps": 2.991,
+[out]     "delta_mean_rel": 0.0967,
+[out]     "old_best_tps": 30.946,
+[out]     "new_best_tps": 34.007,
+[out]     "delta_best_tps": 3.061,
+[out]     "old_ms_per_step": 258.724,
+[out]     "new_ms_per_step": 235.905,
+[out]     "delta_ms_per_step": 22.819,
+[out]     "largest_within_arm_spread_rel": 0.0043,
+[out]     "resolves_above_arm_spread": true
+[out]    }
+[out]   },
+[out]   "new_elide": {
+[out]    "d7": {
+[out]     "old_mean_tps": 58.12,
+[out]     "new_mean_tps": 61.842,
+[out]     "delta_mean_tps": 3.722,
+[out]     "delta_mean_rel": 0.064,
+[out]     "old_best_tps": 58.494,
+[out]     "new_best_tps": 61.957,
+[out]     "delta_best_tps": 3.463,
+[out]     "old_ms_per_step": 137.646,
+[out]     "new_ms_per_step": 129.362,
+[out]     "delta_ms_per_step": 8.284,
+[out]     "largest_within_arm_spread_rel": 0.0095,
+[out]     "resolves_above_arm_spread": true
+[out]    },
+[out]    "d0": {
+[out]     "old_mean_tps": 30.921,
+[out]     "new_mean_tps": 34.055,
+[out]     "delta_mean_tps": 3.134,
+[out]     "delta_mean_rel": 0.1014,
+[out]     "old_best_tps": 30.946,
+[out]     "new_best_tps": 34.079,
+[out]     "delta_best_tps": 3.133,
+[out]     "old_ms_per_step": 258.724,
+[out]     "new_ms_per_step": 234.914,
+[out]     "delta_ms_per_step": 23.81,
+[out]     "largest_within_arm_spread_rel": 0.0017,
+[out]     "resolves_above_arm_spread": true
+[out]    }
+[out]   }
+[out]  },
+[out]  "ids_sha": {
+[out]   "new-ctrl-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d0-r3": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d0-r4": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d0-r5": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d0-r6": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d7-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d7-r3": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d7-r4": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d7-r5": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d7-r6": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-ctrl-d7": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d0-r3": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d0-r4": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d0-r5": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d0-r6": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d7-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d7-r3": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d7-r4": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d7-r5": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d7-r6": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "new-elide-d7": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d0-r3": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d0-r4": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d0-r5": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d0-r6": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d7-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d7-r3": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d7-r4": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d7-r5": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d7-r6": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "old-d7": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "warmup-ctrl": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "warmup-elide": [
+[out]    "280359ac9279c7e0"
+[out]   ]
+[out]  },
+[out]  "ids_identical": true,
+[out]  "reps_per_run": {
+[out]   "new-ctrl-d0-r2": 3,
+[out]   "new-ctrl-d0-r3": 3,
+[out]   "new-ctrl-d0-r4": 3,
+[out]   "new-ctrl-d0-r5": 3,
+[out]   "new-ctrl-d0-r6": 3,
+[out]   "new-ctrl-d0": 3,
+[out]   "new-ctrl-d7-r2": 3,
+[out]   "new-ctrl-d7-r3": 3,
+[out]   "new-ctrl-d7-r4": 3,
+[out]   "new-ctrl-d7-r5": 3,
+[out]   "new-ctrl-d7-r6": 3,
+[out]   "new-ctrl-d7": 3,
+[out]   "new-elide-d0-r2": 3,
+[out]   "new-elide-d0-r3": 3,
+[out]   "new-elide-d0-r4": 3,
+[out]   "new-elide-d0-r5": 3,
+[out]   "new-elide-d0-r6": 3,
+[out]   "new-elide-d0": 3,
+[out]   "new-elide-d7-r2": 3,
+[out]   "new-elide-d7-r3": 3,
+[out]   "new-elide-d7-r4": 3,
+[out]   "new-elide-d7-r5": 3,
+[out]   "new-elide-d7-r6": 3,
+[out]   "new-elide-d7": 3,
+[out]   "old-d0-r2": 3,
+[out]   "old-d0-r3": 3,
+[out]   "old-d0-r4": 3,
+[out]   "old-d0-r5": 3,
+[out]   "old-d0-r6": 3,
+[out]   "old-d0": 3,
+[out]   "old-d7-r2": 3,
+[out]   "old-d7-r3": 3,
+[out]   "old-d7-r4": 3,
+[out]   "old-d7-r5": 3,
+[out]   "old-d7-r6": 3,
+[out]   "old-d7": 3,
+[out]   "warmup-ctrl": 3,
+[out]   "warmup-elide": 3
+[out]  },
+[out]  "accepted": {
+[out]   "new-ctrl-d7-r2": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-ctrl-d7-r3": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-ctrl-d7-r4": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-ctrl-d7-r5": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-ctrl-d7-r6": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-ctrl-d7": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-elide-d7-r2": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-elide-d7-r3": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-elide-d7-r4": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-elide-d7-r5": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-elide-d7-r6": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "new-elide-d7": [
+[out]    54,
+[out]    59
+[out]   ],
+[out]   "old-d7-r2": [
+[out]    55,
+[out]    55
+[out]   ],
+[out]   "old-d7-r3": [
+[out]    55,
+[out]    55
+[out]   ],
+[out]   "old-d7-r4": [
+[out]    55,
+[out]    55
+[out]   ],
+[out]   "old-d7-r5": [
+[out]    55,
+[out]    55
+[out]   ],
+[out]   "old-d7-r6": [
+[out]    55,
+[out]    55
+[out]   ],
+[out]   "old-d7": [
+[out]    55,
+[out]    55
+[out]   ]
+[out]  },
+[out]  "ttft": {
+[out]   "new-ctrl-d0-r2": 13.05409345800581,
+[out]   "new-ctrl-d0-r3": 13.041346500001964,
+[out]   "new-ctrl-d0-r4": 13.053191500002868,
+[out]   "new-ctrl-d0-r5": 13.025330749995192,
+[out]   "new-ctrl-d0-r6": 13.03449570799421,
+[out]   "new-ctrl-d0": 12.981622332998086,
+[out]   "new-ctrl-d7-r2": 12.534392707995721,
+[out]   "new-ctrl-d7-r3": 12.523236124994582,
+[out]   "new-ctrl-d7-r4": 12.529123457992682,
+[out]   "new-ctrl-d7-r5": 12.52178133300913,
+[out]   "new-ctrl-d7-r6": 12.501605333993211,
+[out]   "new-ctrl-d7": 12.346900624994305,
+[out]   "new-elide-d0-r2": 13.044760915989173,
+[out]   "new-elide-d0-r3": 13.013739125002758,
+[out]   "new-elide-d0-r4": 13.010412457995699,
+[out]   "new-elide-d0-r5": 12.993100000006962,
+[out]   "new-elide-d0-r6": 13.013222790992586,
+[out]   "new-elide-d0": 13.01159454100707,
+[out]   "new-elide-d7-r2": 12.830908707997878,
+[out]   "new-elide-d7-r3": 12.81652920799388,
+[out]   "new-elide-d7-r4": 12.814553624994005,
+[out]   "new-elide-d7-r5": 12.798017165987403,
+[out]   "new-elide-d7-r6": 12.798995958000887,
+[out]   "new-elide-d7": 12.786505165990093,
+[out]   "old-d0-r2": 16.422741582995513,
+[out]   "old-d0-r3": 16.399344959005248,
+[out]   "old-d0-r4": 16.400611457997,
+[out]   "old-d0-r5": 16.394727332997718,
+[out]   "old-d0-r6": 16.395905249999487,
+[out]   "old-d0": 16.45276262499101,
+[out]   "old-d7-r2": 16.388311583999894,
+[out]   "old-d7-r3": 16.361213750002207,
+[out]   "old-d7-r4": 16.350674750006874,
+[out]   "old-d7-r5": 16.35338133299956,
+[out]   "old-d7-r6": 16.339650791007443,
+[out]   "old-d7": 16.21350083401194,
+[out]   "warmup-ctrl": 12.278066957995179,
+[out]   "warmup-elide": 12.5197091250011
+[out]  },
+[out]  "warmup_tps": {
+[out]   "warmup-ctrl": 62.18690620141648,
+[out]   "warmup-elide": 62.51426416741916
+[out]  },
+[out]  "markers": {
+[out]   "new-ctrl-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d0-r3": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d0-r4": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d0-r5": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d0-r6": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d7-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d7-r3": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d7-r4": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d7-r5": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d7-r6": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-ctrl-d7": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d0-r3": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d0-r4": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d0-r5": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d0-r6": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d7-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d7-r3": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d7-r4": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d7-r5": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d7-r6": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "new-elide-d7": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d0-r3": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d0-r4": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d0-r5": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d0-r6": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d7-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d7-r3": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d7-r4": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d7-r5": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d7-r6": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "old-d7": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "warmup-ctrl": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "warmup-elide": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   }
+[out]  }
+[out] }
+[out] [21:02:36] done (failed arms: 0)
+[out] KNOBPROOF tag=new-ctrl-d0-r2 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d0-r3 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d0-r4 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d0-r5 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d0-r6 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d0 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d7-r2 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d7-r3 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d7-r4 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d7-r5 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d7-r6 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-ctrl-d7 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d0-r2 C6PROOF compute=23 nodes=11393 streak=15 dispatches=79812 elided=59018 c6_groups=6624 c6_elided=11904 chunks=974 | step_nodes=11393 step_dispatches=3495 step_elided=2764 step_c6_groups=336 step_c6_elided=608 step_chunks=44 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d0-r3 C6PROOF compute=23 nodes=11393 streak=15 dispatches=79812 elided=59018 c6_groups=6624 c6_elided=11904 chunks=974 | step_nodes=11393 step_dispatches=3495 step_elided=2764 step_c6_groups=336 step_c6_elided=608 step_chunks=44 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d0-r4 C6PROOF compute=23 nodes=11393 streak=15 dispatches=79812 elided=59018 c6_groups=6624 c6_elided=11904 chunks=974 | step_nodes=11393 step_dispatches=3495 step_elided=2764 step_c6_groups=336 step_c6_elided=608 step_chunks=44 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d0-r5 C6PROOF compute=23 nodes=11393 streak=15 dispatches=79812 elided=59018 c6_groups=6624 c6_elided=11904 chunks=974 | step_nodes=11393 step_dispatches=3495 step_elided=2764 step_c6_groups=336 step_c6_elided=608 step_chunks=44 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d0-r6 C6PROOF compute=23 nodes=11393 streak=15 dispatches=79812 elided=59018 c6_groups=6624 c6_elided=11904 chunks=974 | step_nodes=11393 step_dispatches=3495 step_elided=2764 step_c6_groups=336 step_c6_elided=608 step_chunks=44 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d0 C6PROOF compute=23 nodes=11393 streak=15 dispatches=79812 elided=59018 c6_groups=6624 c6_elided=11904 chunks=974 | step_nodes=11393 step_dispatches=3495 step_elided=2764 step_c6_groups=336 step_c6_elided=608 step_chunks=44 ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d7-r2 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d7-r3 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d7-r4 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d7-r5 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d7-r6 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=new-elide-d7 FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=old-d0-r2 
+[out] KNOBPROOF tag=old-d0-r3 
+[out] KNOBPROOF tag=old-d0-r4 
+[out] KNOBPROOF tag=old-d0-r5 
+[out] KNOBPROOF tag=old-d0-r6 
+[out] KNOBPROOF tag=old-d0 
+[out] KNOBPROOF tag=old-d7-r2 
+[out] KNOBPROOF tag=old-d7-r3 
+[out] KNOBPROOF tag=old-d7-r4 
+[out] KNOBPROOF tag=old-d7-r5 
+[out] KNOBPROOF tag=old-d7-r6 
+[out] KNOBPROOF tag=old-d7 
+[out] KNOBPROOF tag=warmup-ctrl FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] KNOBPROOF tag=warmup-elide FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=0 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=0 qb=1 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=1 qb=4 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=3 q=1 ne=1 src=baseline ; FA_VEC_PICK fam=11 type=q4_0 dk=128 dv=128 kvb=2 qb=4 q=1 ne=1 src=baseline ; MUL_MV_TUNING small_k=64 nsg=1 nr0=2 smem=256 
+[out] ab rc=0
