@@ -1,14 +1,18 @@
-//! Permanent L3/SLC cache-residency and tail-latency regression suite.
+//! Permanent L3/SLC cache-residency, L2/L3 tier, and tail-latency regression suite.
 //!
 //! Fast CI-safe smoke tests run by default under `just test` / `cargo test`.
-//! Full hardware-scale L3/SLC microbenchmarks are gated behind `#[ignore]` so
-//! shared CI runners stay flake-free while remaining one command away via
+//! Full hardware-scale microbenchmarks are gated behind `#[ignore]` so shared
+//! CI runners stay flake-free while remaining one command away via
 //! `just cache-residency-bench` (or `just cache-residency-bench-counters`).
 
 #[path = "cache_residency/clock.rs"]
 mod clock;
 #[path = "cache_residency/counters.rs"]
 mod counters;
+#[path = "cache_residency/l2_tier.rs"]
+mod l2_tier;
+#[path = "cache_residency/l3_tier.rs"]
+mod l3_tier;
 #[path = "cache_residency/metrics.rs"]
 mod metrics;
 #[path = "cache_residency/noisy_neighbor.rs"]
@@ -23,6 +27,8 @@ mod set_aliasing;
 use std::num::NonZeroUsize;
 
 use clock::{MonotonicClock, SampleRing};
+use l2_tier::L2TierScale;
+use l3_tier::L3TierScale;
 use metrics::{DeltaSummary, ThresholdSpec};
 use platform::CacheTopology;
 
@@ -37,7 +43,6 @@ fn ring_buffer_records_percentiles_and_enforces_thresholds() {
     for i in 1..=120u64 {
         ring.record(i * 10);
     }
-    // Capacity is 100, so oldest 20 samples wrapped and newest 21..=120 remain.
     assert_eq!(ring.len(), 100);
     let summary = ring.summarize(1_000_000, 100);
     assert_eq!(summary.samples, 100);
@@ -104,6 +109,37 @@ fn residency_blind_dispatch_ci_smoke() {
 }
 
 #[test]
+fn l2_tier_microbenchmarks_ci_smoke() {
+    let scale = L2TierScale::ci_smoke();
+    assert_eq!(
+        l2_tier::run_admit_payload_prefix_sharing(&scale).arms.len(),
+        2
+    );
+    assert_eq!(l2_tier::run_evict_churn_under_budget(&scale).arms.len(), 2);
+    assert_eq!(l2_tier::run_hit_to_payload_and_as_cow(&scale).arms.len(), 3);
+    assert_eq!(
+        l2_tier::run_concurrent_get_vs_admit_contention(&scale)
+            .arms
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn l3_tier_microbenchmarks_ci_smoke() {
+    let scale = L3TierScale::ci_smoke();
+    assert_eq!(l3_tier::run_chained_commit_and_index(&scale).arms.len(), 2);
+    assert_eq!(l3_tier::run_eviction_low_water_and_gc(&scale).arms.len(), 2);
+    assert_eq!(l3_tier::run_packed_restore_assemble(&scale).arms.len(), 2);
+    assert_eq!(
+        l3_tier::run_shutdown_flush_rank_and_budget(&scale)
+            .arms
+            .len(),
+        4
+    );
+}
+
+#[test]
 #[ignore = "hardware L3/SLC microbenchmark; run via `just cache-residency-bench`"]
 fn bench_noisy_neighbor_eviction() {
     let topology = CacheTopology::detect();
@@ -146,5 +182,69 @@ fn bench_residency_blind_dispatch() {
             > 0,
         "residency-aware async staging must drain cold tasks without starvation"
     );
+    report.assert_thresholds();
+}
+
+#[test]
+#[ignore = "L2 host-RAM microbenchmark; run via `just cache-residency-bench`"]
+fn bench_l2_admit_payload_prefix_sharing() {
+    let report = l2_tier::run_admit_payload_prefix_sharing(&L2TierScale::full_hardware());
+    assert_eq!(report.arms.len(), 2);
+    report.assert_thresholds();
+}
+
+#[test]
+#[ignore = "L2 host-RAM microbenchmark; run via `just cache-residency-bench`"]
+fn bench_l2_evict_churn_under_budget() {
+    let report = l2_tier::run_evict_churn_under_budget(&L2TierScale::full_hardware());
+    assert_eq!(report.arms.len(), 2);
+    report.assert_thresholds();
+}
+
+#[test]
+#[ignore = "L2 host-RAM microbenchmark; run via `just cache-residency-bench`"]
+fn bench_l2_hit_to_payload_and_as_cow() {
+    let report = l2_tier::run_hit_to_payload_and_as_cow(&L2TierScale::full_hardware());
+    assert_eq!(report.arms.len(), 3);
+    report.assert_thresholds();
+}
+
+#[test]
+#[ignore = "L2 host-RAM microbenchmark; run via `just cache-residency-bench`"]
+fn bench_l2_concurrent_get_vs_admit_contention() {
+    let report = l2_tier::run_concurrent_get_vs_admit_contention(&L2TierScale::full_hardware());
+    assert_eq!(report.arms.len(), 2);
+    report.assert_thresholds();
+}
+
+#[test]
+#[ignore = "L3 disk-tier microbenchmark; run via `just cache-residency-bench`"]
+fn bench_l3_chained_commit_and_index() {
+    let report = l3_tier::run_chained_commit_and_index(&L3TierScale::full_hardware());
+    assert_eq!(report.arms.len(), 2);
+    report.assert_thresholds();
+}
+
+#[test]
+#[ignore = "L3 disk-tier microbenchmark; run via `just cache-residency-bench`"]
+fn bench_l3_eviction_low_water_and_gc() {
+    let report = l3_tier::run_eviction_low_water_and_gc(&L3TierScale::full_hardware());
+    assert_eq!(report.arms.len(), 2);
+    report.assert_thresholds();
+}
+
+#[test]
+#[ignore = "L3 disk-tier microbenchmark; run via `just cache-residency-bench`"]
+fn bench_l3_packed_restore_assemble() {
+    let report = l3_tier::run_packed_restore_assemble(&L3TierScale::full_hardware());
+    assert_eq!(report.arms.len(), 2);
+    report.assert_thresholds();
+}
+
+#[test]
+#[ignore = "L3 disk-tier microbenchmark; run via `just cache-residency-bench`"]
+fn bench_l3_shutdown_flush_rank_and_budget() {
+    let report = l3_tier::run_shutdown_flush_rank_and_budget(&L3TierScale::full_hardware());
+    assert_eq!(report.arms.len(), 4);
     report.assert_thresholds();
 }
