@@ -370,6 +370,7 @@ mod tests {
         let backend = Arc::new(DummyBackend {
             eta: OffPrimaryQueueEta {
                 device_slots: NonZeroUsize::new(1),
+                effective_model_slots: NonZeroUsize::new(1),
                 active_dispatches: 1,
                 queued_dispatches: 2,
                 earliest_remaining: Some(Duration::from_millis(3)),

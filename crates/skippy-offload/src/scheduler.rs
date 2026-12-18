@@ -352,6 +352,7 @@ pub struct OffloadSchedulerSnapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OffloadQueueEta {
     pub device_slots: Option<NonZeroUsize>,
+    pub effective_model_slots: Option<NonZeroUsize>,
     pub active_dispatches: usize,
     pub queued_dispatches: usize,
     pub earliest_remaining: Option<Duration>,
@@ -382,9 +383,65 @@ struct HintEntry<D: OffloadDevice> {
     expires_at: Instant,
 }
 
+struct WaiterSlot<D: OffloadDevice> {
+    outcome: Mutex<Option<ResolvedGrant<D>>>,
+    condvar: Condvar,
+    #[cfg(feature = "async")]
+    notify: tokio::sync::Notify,
+}
+
+impl<D: OffloadDevice> WaiterSlot<D> {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            condvar: Condvar::new(),
+            #[cfg(feature = "async")]
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn resolve(&self, grant: ResolvedGrant<D>) {
+        if let Ok(mut slot) = self.outcome.lock() {
+            *slot = Some(grant);
+        }
+    }
+
+    fn take(&self) -> Option<ResolvedGrant<D>> {
+        self.outcome.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    fn wake(&self) {
+        self.condvar.notify_one();
+        #[cfg(feature = "async")]
+        self.notify.notify_waiters();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> Result<(), OffloadScheduleError> {
+        let guard = self
+            .outcome
+            .lock()
+            .map_err(|_| OffloadScheduleError::LockPoisoned)?;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let _ = self
+            .condvar
+            .wait_timeout(guard, timeout)
+            .map_err(|_| OffloadScheduleError::LockPoisoned)?;
+        Ok(())
+    }
+}
+
+fn wake_waiters<D: OffloadDevice>(waiters: &[Arc<WaiterSlot<D>>]) {
+    for slot in waiters {
+        slot.wake();
+    }
+}
+
 struct WaitingEntry<D: OffloadDevice> {
     request: OffloadRequest<D>,
     arrived: Instant,
+    slot: Option<Arc<WaiterSlot<D>>>,
 }
 
 enum ResolvedGrant<D: OffloadDevice> {
@@ -429,21 +486,98 @@ struct SchedulerState<D: OffloadDevice> {
     waiting: BTreeMap<u64, WaitingEntry<D>>,
     hints: BTreeMap<HintId, HintEntry<D>>,
     model_pools: HashMap<OffloadModelKey, Vec<PoolRegistration>>,
-    resolved: HashMap<u64, ResolvedGrant<D>>,
+    immediate_resolved: HashMap<u64, ResolvedGrant<D>>,
+}
+
+#[derive(Clone, Copy)]
+struct QueueEtaRaw {
+    device_slots: usize,
+    effective_model_slots: usize,
+    active_dispatches: usize,
+    queued_dispatches: usize,
+    earliest_finish_offset_ns: u64,
+    ewma_service_ns: u64,
+}
+
+#[repr(align(64))]
+struct QueueEtaSeqLock {
+    version: AtomicU64,
+    device_slots: AtomicUsize,
+    effective_model_slots: AtomicUsize,
+    active_dispatches: AtomicUsize,
+    queued_dispatches: AtomicUsize,
+    earliest_finish_offset_ns: AtomicU64,
+    ewma_service_ns: AtomicU64,
+}
+
+impl QueueEtaSeqLock {
+    fn new(max_in_flight: usize, max_per_model: usize) -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            device_slots: AtomicUsize::new(max_in_flight),
+            effective_model_slots: AtomicUsize::new(max_in_flight.min(max_per_model).max(1)),
+            active_dispatches: AtomicUsize::new(0),
+            queued_dispatches: AtomicUsize::new(0),
+            earliest_finish_offset_ns: AtomicU64::new(0),
+            ewma_service_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn write(&self, raw: QueueEtaRaw) {
+        let v = self.version.load(Ordering::Relaxed);
+        debug_assert_eq!(
+            v & 1,
+            0,
+            "seqlock writer must be serialised by the scheduler mutex"
+        );
+        self.version.store(v.wrapping_add(1), Ordering::Relaxed);
+        // Release fence pairs with reader's Acquire fence so no payload write
+        // can appear before the odd version is visible.
+        std::sync::atomic::fence(Ordering::Release);
+        self.device_slots.store(raw.device_slots, Ordering::Relaxed);
+        self.effective_model_slots
+            .store(raw.effective_model_slots, Ordering::Relaxed);
+        self.active_dispatches
+            .store(raw.active_dispatches, Ordering::Relaxed);
+        self.queued_dispatches
+            .store(raw.queued_dispatches, Ordering::Relaxed);
+        self.earliest_finish_offset_ns
+            .store(raw.earliest_finish_offset_ns, Ordering::Relaxed);
+        self.ewma_service_ns
+            .store(raw.ewma_service_ns, Ordering::Relaxed);
+        self.version.store(v.wrapping_add(2), Ordering::Release);
+    }
+
+    fn read(&self) -> QueueEtaRaw {
+        loop {
+            let v1 = self.version.load(Ordering::Acquire);
+            if v1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let raw = QueueEtaRaw {
+                device_slots: self.device_slots.load(Ordering::Relaxed),
+                effective_model_slots: self.effective_model_slots.load(Ordering::Relaxed),
+                active_dispatches: self.active_dispatches.load(Ordering::Relaxed),
+                queued_dispatches: self.queued_dispatches.load(Ordering::Relaxed),
+                earliest_finish_offset_ns: self.earliest_finish_offset_ns.load(Ordering::Relaxed),
+                ewma_service_ns: self.ewma_service_ns.load(Ordering::Relaxed),
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            let v2 = self.version.load(Ordering::Relaxed);
+            if v1 == v2 {
+                return raw;
+            }
+            std::hint::spin_loop();
+        }
+    }
 }
 
 pub(crate) struct SchedulerInner<D: OffloadDevice> {
     state: Mutex<SchedulerState<D>>,
     epoch: Instant,
-    device_slots: AtomicUsize,
-    active_dispatches: AtomicUsize,
-    queued_dispatches: AtomicUsize,
-    earliest_finish_offset_ns: AtomicU64,
-    ewma_service_ns: AtomicU64,
+    queue_eta: QueueEtaSeqLock,
     has_waiters: AtomicBool,
-    condvar: Condvar,
-    #[cfg(feature = "async")]
-    notify: tokio::sync::Notify,
 }
 
 impl<D: OffloadDevice> SchedulerInner<D> {
@@ -454,42 +588,41 @@ impl<D: OffloadDevice> SchedulerInner<D> {
     }
 
     fn refresh_queue_eta(&self, state: &SchedulerState<D>) {
-        self.device_slots
-            .store(state.limits.max_in_flight.get(), Ordering::Release);
         let earliest_ns = state.earliest_finish_offset_ns(self.epoch);
         let ewma_ns = state
             .ewma_service_ns
             .filter(|ns| ns.is_finite() && *ns > 0.0)
             .map_or(0, |ns| ns.round().clamp(1.0, u64::MAX as f64) as u64);
-        self.earliest_finish_offset_ns
-            .store(earliest_ns, Ordering::Release);
-        self.ewma_service_ns.store(ewma_ns, Ordering::Release);
-        self.active_dispatches
-            .store(state.active.len(), Ordering::Release);
-        self.queued_dispatches
-            .store(state.waiting.len(), Ordering::Release);
+        self.has_waiters
+            .store(!state.waiting.is_empty(), Ordering::SeqCst);
+        self.queue_eta.write(QueueEtaRaw {
+            device_slots: state.limits.max_in_flight.get(),
+            effective_model_slots: state.effective_model_slots(),
+            active_dispatches: state.active.len(),
+            queued_dispatches: state.waiting.len(),
+            earliest_finish_offset_ns: earliest_ns,
+            ewma_service_ns: ewma_ns,
+        });
     }
 
     pub(crate) fn queue_eta_snapshot(&self) -> OffloadQueueEta {
-        let device_slots = NonZeroUsize::new(self.device_slots.load(Ordering::Acquire));
-        let active_dispatches = self.active_dispatches.load(Ordering::Acquire);
-        let queued_dispatches = self.queued_dispatches.load(Ordering::Acquire);
-        let earliest_ns = self.earliest_finish_offset_ns.load(Ordering::Acquire);
-        let ewma_ns = self.ewma_service_ns.load(Ordering::Acquire);
-        let earliest_remaining = (earliest_ns != 0).then(|| {
+        let raw = self.queue_eta.read();
+        let earliest_remaining = (raw.earliest_finish_offset_ns != 0).then(|| {
             let now_ns = u64::try_from(
                 Instant::now()
                     .saturating_duration_since(self.epoch)
                     .as_nanos(),
             )
             .unwrap_or(u64::MAX);
-            Duration::from_nanos(earliest_ns.saturating_sub(now_ns))
+            Duration::from_nanos(raw.earliest_finish_offset_ns.saturating_sub(now_ns))
         });
-        let ewma_service_time = (ewma_ns != 0).then(|| Duration::from_nanos(ewma_ns));
+        let ewma_service_time =
+            (raw.ewma_service_ns != 0).then(|| Duration::from_nanos(raw.ewma_service_ns));
         OffloadQueueEta {
-            device_slots,
-            active_dispatches,
-            queued_dispatches,
+            device_slots: NonZeroUsize::new(raw.device_slots),
+            effective_model_slots: NonZeroUsize::new(raw.effective_model_slots),
+            active_dispatches: raw.active_dispatches,
+            queued_dispatches: raw.queued_dispatches,
             earliest_remaining,
             ewma_service_time,
         }
@@ -512,6 +645,7 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                 capacity,
                 residency,
             });
+        self.refresh_queue_eta(&state);
         Ok(pool_id)
     }
 
@@ -521,25 +655,23 @@ impl<D: OffloadDevice> SchedulerInner<D> {
         pool_id: NonZeroU64,
         residency: ResidencyTier,
     ) -> Result<(), OffloadScheduleError> {
-        let woke = {
+        let woken = {
             let mut state = self.lock_state()?;
             if let Some(entries) = state.model_pools.get_mut(&model)
                 && let Some(entry) = entries.iter_mut().find(|entry| entry.id == pool_id)
             {
                 entry.residency = residency;
             }
-            let woke = state.plan_tick();
+            let woken = state.plan_tick();
             self.refresh_queue_eta(&state);
-            woke
+            woken
         };
-        if woke {
-            self.notify_waiters();
-        }
+        wake_waiters(&woken);
         Ok(())
     }
 
     pub(crate) fn unregister_pool(&self, model: OffloadModelKey, pool_id: NonZeroU64) {
-        let woke = {
+        let woken = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
@@ -549,13 +681,11 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                     state.model_pools.remove(&model);
                 }
             }
-            let woke = state.plan_tick();
+            let woken = state.plan_tick();
             self.refresh_queue_eta(&state);
-            woke
+            woken
         };
-        if woke {
-            self.notify_waiters();
-        }
+        wake_waiters(&woken);
     }
 
     pub(crate) fn schedule_blocking(
@@ -564,50 +694,39 @@ impl<D: OffloadDevice> SchedulerInner<D> {
         cancel: Option<&AtomicBool>,
     ) -> Result<OffloadAssignment<D>, OffloadScheduleError> {
         let mut guard = WaiterGuard::enqueue(Arc::clone(self), request)?;
-        let mut state = self.lock_state()?;
         loop {
             if is_cancelled(cancel) {
-                drop(state);
                 return Err(OffloadScheduleError::Cancelled);
             }
-            if let Some(grant) = state.resolved.remove(&guard.order) {
-                guard.completed = true;
-                drop(state);
+            if let Some(grant) = guard.take_resolved() {
                 return grant.into_assignment(self);
             }
-            let woke = state.plan_tick();
-            self.refresh_queue_eta(&state);
-            if let Some(grant) = state.resolved.remove(&guard.order) {
-                guard.completed = true;
-                let wake_others = woke && !state.resolved.is_empty();
-                drop(state);
-                if wake_others {
-                    self.notify_waiters();
+            let (own_grant, woken, wait_timeout) = {
+                let mut state = self.lock_state()?;
+                if let Some(grant) = guard.take_resolved() {
+                    (Some(grant), Vec::new(), WAIT_POLL_INTERVAL)
+                } else {
+                    let woken = state.plan_tick();
+                    self.refresh_queue_eta(&state);
+                    let own_grant = guard.take_resolved();
+                    let wait_timeout = state.next_wake_timeout(Instant::now());
+                    (own_grant, woken, wait_timeout)
                 }
+            };
+            for slot in &woken {
+                if !Arc::ptr_eq(slot, &guard.slot) {
+                    slot.wake();
+                }
+            }
+            if let Some(grant) = own_grant {
                 return grant.into_assignment(self);
             }
-            if woke && !state.resolved.is_empty() {
-                self.notify_waiters();
-            }
-            let wait_timeout = state.next_wake_timeout(Instant::now());
-            // Hold the mutex directly into wait_timeout so no wakeup from complete()
-            // or a dropping sibling WaiterGuard can land between check and sleep.
-            let (next_state, _) = self
-                .condvar
-                .wait_timeout(state, wait_timeout)
-                .map_err(|_| OffloadScheduleError::LockPoisoned)?;
-            state = next_state;
+            guard.slot.wait_timeout(wait_timeout)?;
         }
     }
 
-    fn notify_waiters(&self) {
-        self.condvar.notify_all();
-        #[cfg(feature = "async")]
-        self.notify.notify_waiters();
-    }
-
     fn complete(&self, active_id: u64, shape: OffloadShape<D>, elapsed: Duration) {
-        let woke = {
+        let woken = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
@@ -617,33 +736,29 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                 }
                 state.cost.observe(&shape, elapsed);
                 state.policy.observe(&shape, elapsed);
-                state.record_service_ewma(&shape);
+                state.record_service_ewma(elapsed);
             }
-            let woke = state.plan_tick();
+            let woken = state.plan_tick();
             self.refresh_queue_eta(&state);
-            woke
+            woken
         };
-        if woke {
-            self.notify_waiters();
-        }
+        wake_waiters(&woken);
     }
 
     fn cancel_hint(&self, id: HintId) {
-        let woke = {
+        let woken = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
             if state.hints.remove(&id).is_some() {
-                let woke = state.plan_tick();
+                let woken = state.plan_tick();
                 self.refresh_queue_eta(&state);
-                woke
+                woken
             } else {
-                false
+                Vec::new()
             }
         };
-        if woke {
-            self.notify_waiters();
-        }
+        wake_waiters(&woken);
     }
 }
 
@@ -656,6 +771,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
     pub fn new(config: OffloadSchedulerConfig<D>) -> Arc<Self> {
         let epoch = Instant::now();
         let max_in_flight = config.limits.max_in_flight.get();
+        let max_per_model = config.limits.max_per_model.get();
         Arc::new(Self {
             inner: Arc::new(SchedulerInner {
                 state: Mutex::new(SchedulerState {
@@ -673,18 +789,11 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                     waiting: BTreeMap::new(),
                     hints: BTreeMap::new(),
                     model_pools: HashMap::new(),
-                    resolved: HashMap::new(),
+                    immediate_resolved: HashMap::new(),
                 }),
                 epoch,
-                device_slots: AtomicUsize::new(max_in_flight),
-                active_dispatches: AtomicUsize::new(0),
-                queued_dispatches: AtomicUsize::new(0),
-                earliest_finish_offset_ns: AtomicU64::new(0),
-                ewma_service_ns: AtomicU64::new(0),
+                queue_eta: QueueEtaSeqLock::new(max_in_flight, max_per_model),
                 has_waiters: AtomicBool::new(false),
-                condvar: Condvar::new(),
-                #[cfg(feature = "async")]
-                notify: tokio::sync::Notify::new(),
             }),
         })
     }
@@ -769,17 +878,15 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         &self,
         host_metrics: Box<dyn HostMetrics>,
     ) -> Result<(), OffloadScheduleError> {
-        let woke = {
+        let woken = {
             let mut state = self.inner.lock_state()?;
             state.host_metrics = host_metrics;
             state.refresh_external_sources();
-            let woke = state.plan_tick();
+            let woken = state.plan_tick();
             self.inner.refresh_queue_eta(&state);
-            woke
+            woken
         };
-        if woke {
-            self.inner.notify_waiters();
-        }
+        wake_waiters(&woken);
         Ok(())
     }
 
@@ -800,24 +907,19 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         if !self.inner.has_waiters.load(Ordering::SeqCst) {
             return;
         }
-        let woke = {
+        let woken = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
             if state.waiting.is_empty() {
-                self.inner.has_waiters.store(false, Ordering::Relaxed);
+                self.inner.has_waiters.store(false, Ordering::SeqCst);
                 return;
             }
-            let woke = state.plan_tick();
-            if state.waiting.is_empty() {
-                self.inner.has_waiters.store(false, Ordering::Relaxed);
-            }
+            let woken = state.plan_tick();
             self.inner.refresh_queue_eta(&state);
-            woke
+            woken
         };
-        if woke {
-            self.inner.notify_waiters();
-        }
+        wake_waiters(&woken);
     }
 
     /// Run a single non-blocking scheduling tick for `request`.
@@ -828,21 +930,18 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         &self,
         request: OffloadRequest<D>,
     ) -> Result<Option<OffloadAssignment<D>>, OffloadScheduleError> {
-        let (outcome, wake_others) = {
+        let (outcome, woken) = {
             let mut state = self.inner.lock_state()?;
-            let order = state.enqueue(request, Instant::now());
-            let woke = state.plan_tick();
-            let resolved = state.resolved.remove(&order);
+            let order = state.enqueue(request, Instant::now(), None);
+            let woken = state.plan_tick();
+            let resolved = state.immediate_resolved.remove(&order);
             if resolved.is_none() {
                 state.waiting.remove(&order);
             }
             self.inner.refresh_queue_eta(&state);
-            let wake_others = woke && !state.resolved.is_empty();
-            (resolved, wake_others)
+            (resolved, woken)
         };
-        if wake_others {
-            self.inner.notify_waiters();
-        }
+        wake_waiters(&woken);
         outcome
             .map(|grant| grant.into_assignment(&self.inner))
             .transpose()
@@ -868,11 +967,15 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         cancel: Option<&AtomicBool>,
     ) -> Result<OffloadAssignment<D>, OffloadScheduleError> {
         let mut guard = WaiterGuard::enqueue(Arc::clone(&self.inner), request)?;
+        let slot = Arc::clone(&guard.slot);
         loop {
             if is_cancelled(cancel) {
                 return Err(OffloadScheduleError::Cancelled);
             }
-            let notified = self.inner.notify.notified();
+            if let Some(grant) = guard.take_resolved() {
+                return grant.into_assignment(&self.inner);
+            }
+            let notified = slot.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
@@ -906,7 +1009,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         };
         state.refresh_external_sources();
         let predicted = state.predict_batch_costs(model, workload, costs, resident_warm);
-        let (extra_grants, wake_others) = state.reserve_extra_workers(
+        let (extra_grants, woken) = state.reserve_extra_workers(
             &self.inner,
             model,
             workload,
@@ -916,9 +1019,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         );
         self.inner.refresh_queue_eta(&state);
         drop(state);
-        if wake_others {
-            self.inner.notify_waiters();
-        }
+        wake_waiters(&woken);
 
         let workers = NonZeroUsize::new(1 + extra_grants.len()).unwrap_or(NonZeroUsize::MIN);
         let batches = assign_workers(&predicted, workers);
@@ -964,6 +1065,7 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 struct WaiterGuard<D: OffloadDevice> {
     inner: Arc<SchedulerInner<D>>,
     order: u64,
+    slot: Arc<WaiterSlot<D>>,
     completed: bool,
 }
 
@@ -972,39 +1074,47 @@ impl<D: OffloadDevice> WaiterGuard<D> {
         inner: Arc<SchedulerInner<D>>,
         request: OffloadRequest<D>,
     ) -> Result<Self, OffloadScheduleError> {
+        let slot = Arc::new(WaiterSlot::new());
         let order = {
             let mut state = inner.lock_state()?;
-            let order = state.enqueue(request, Instant::now());
-            inner.has_waiters.store(true, Ordering::SeqCst);
+            let order = state.enqueue(request, Instant::now(), Some(Arc::clone(&slot)));
             inner.refresh_queue_eta(&state);
             order
         };
         Ok(Self {
             inner,
             order,
+            slot,
             completed: false,
         })
+    }
+
+    fn take_resolved(&mut self) -> Option<ResolvedGrant<D>> {
+        let grant = self.slot.take()?;
+        self.completed = true;
+        Some(grant)
     }
 
     #[cfg(feature = "async")]
     fn try_take_or_tick(
         &mut self,
     ) -> Result<(Option<OffloadAssignment<D>>, Duration), OffloadScheduleError> {
-        let (outcome, wake_others, wait_timeout) = {
+        let (outcome, woken, wait_timeout) = {
             let mut state = self.inner.lock_state()?;
-            if let Some(grant) = state.resolved.remove(&self.order) {
-                (Some(grant), false, WAIT_POLL_INTERVAL)
+            if let Some(grant) = self.slot.take() {
+                (Some(grant), Vec::new(), WAIT_POLL_INTERVAL)
             } else {
-                let woke = state.plan_tick();
+                let woken = state.plan_tick();
                 self.inner.refresh_queue_eta(&state);
-                let resolved = state.resolved.remove(&self.order);
-                let wake_others = woke && !state.resolved.is_empty();
+                let resolved = self.slot.take();
                 let wait_timeout = state.next_wake_timeout(Instant::now());
-                (resolved, wake_others, wait_timeout)
+                (resolved, woken, wait_timeout)
             }
         };
-        if wake_others {
-            self.inner.notify_waiters();
+        for slot in &woken {
+            if !Arc::ptr_eq(slot, &self.slot) {
+                slot.wake();
+            }
         }
         let Some(grant) = outcome else {
             return Ok((None, wait_timeout));
@@ -1021,23 +1131,19 @@ impl<D: OffloadDevice> Drop for WaiterGuard<D> {
         if self.completed {
             return;
         }
-        let woke = {
+        let woken = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
             state.waiting.remove(&self.order);
-            if let Some(ResolvedGrant::Device { active_id, .. }) =
-                state.resolved.remove(&self.order)
-            {
+            if let Some(ResolvedGrant::Device { active_id, .. }) = self.slot.take() {
                 state.active.remove(&active_id);
             }
-            let woke = state.plan_tick();
+            let woken = state.plan_tick();
             self.inner.refresh_queue_eta(&state);
-            woke
+            woken
         };
-        if woke {
-            self.inner.notify_waiters();
-        }
+        wake_waiters(&woken);
     }
 }
 
@@ -1058,10 +1164,21 @@ impl<D: OffloadDevice> SchedulerState<D> {
         id
     }
 
-    fn enqueue(&mut self, request: OffloadRequest<D>, arrived: Instant) -> u64 {
+    fn enqueue(
+        &mut self,
+        request: OffloadRequest<D>,
+        arrived: Instant,
+        slot: Option<Arc<WaiterSlot<D>>>,
+    ) -> u64 {
         let order = self.allocate_id();
-        self.waiting
-            .insert(order, WaitingEntry { request, arrived });
+        self.waiting.insert(
+            order,
+            WaitingEntry {
+                request,
+                arrived,
+                slot,
+            },
+        );
         order
     }
 
@@ -1108,15 +1225,15 @@ impl<D: OffloadDevice> SchedulerState<D> {
         timeout
     }
 
-    fn record_service_ewma(&mut self, shape: &OffloadShape<D>) {
+    fn record_service_ewma(&mut self, elapsed: Duration) {
         const EWMA_ALPHA: f64 = 0.25;
-        let predicted_ns = self.cost.predict(shape).as_secs_f64() * 1_000_000_000.0;
-        if !predicted_ns.is_finite() || predicted_ns <= 0.0 {
+        let elapsed_ns = elapsed.as_secs_f64() * 1_000_000_000.0;
+        if !elapsed_ns.is_finite() || elapsed_ns <= 0.0 {
             return;
         }
         self.ewma_service_ns = Some(match self.ewma_service_ns {
-            Some(prev) => prev * (1.0 - EWMA_ALPHA) + predicted_ns * EWMA_ALPHA,
-            None => predicted_ns,
+            Some(prev) => prev * (1.0 - EWMA_ALPHA) + elapsed_ns * EWMA_ALPHA,
+            None => elapsed_ns,
         });
     }
 
@@ -1203,6 +1320,39 @@ impl<D: OffloadDevice> SchedulerState<D> {
         })
     }
 
+    fn effective_model_slots(&self) -> usize {
+        let max_in_flight = self.limits.max_in_flight.get();
+        let active_or_waiting_cap = self
+            .active
+            .values()
+            .map(|entry| (entry.model, entry.exclusive_model))
+            .chain(
+                self.waiting
+                    .values()
+                    .map(|entry| (entry.request.model, entry.request.exclusive_model)),
+            )
+            .map(|(model, exclusive)| {
+                if exclusive {
+                    1
+                } else {
+                    self.effective_max_per_model(model).min(max_in_flight)
+                }
+            })
+            .min();
+        if let Some(cap) = active_or_waiting_cap {
+            return cap.max(1);
+        }
+        let pool_cap = self
+            .model_pools
+            .keys()
+            .map(|&model| self.effective_max_per_model(model))
+            .min();
+        pool_cap
+            .unwrap_or(self.limits.max_per_model.get())
+            .min(max_in_flight)
+            .max(1)
+    }
+
     fn pool_residency(&self, model: OffloadModelKey) -> Option<ResidencyTier> {
         self.model_pools
             .get(&model)
@@ -1236,7 +1386,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
         costs: &[f32],
         wanted_extra: usize,
         resident_warm: bool,
-    ) -> (Vec<OffloadGrant<D>>, bool) {
+    ) -> (Vec<OffloadGrant<D>>, Vec<Arc<WaiterSlot<D>>>) {
         let active_for_model = self
             .active
             .values()
@@ -1253,7 +1403,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
             .min(remaining_for_model)
             .min(wanted_extra);
         if available == 0 {
-            return (Vec::new(), false);
+            return (Vec::new(), Vec::new());
         }
         let mean_units = if costs.is_empty() {
             OffloadCostUnits::ONE
@@ -1267,12 +1417,14 @@ impl<D: OffloadDevice> SchedulerState<D> {
             .with_units(mean_units)
             .with_exclusive_model(false)
             .with_resident_warm(resident_warm);
-        let orders: Vec<u64> = (0..available).map(|_| self.enqueue(request, now)).collect();
-        let woke = self.plan_tick();
+        let orders: Vec<u64> = (0..available)
+            .map(|_| self.enqueue(request, now, None))
+            .collect();
+        let woken = self.plan_tick();
 
         let mut extra_grants = Vec::new();
         for order in orders {
-            match self.resolved.remove(&order) {
+            match self.immediate_resolved.remove(&order) {
                 Some(ResolvedGrant::Device { active_id, shape }) => {
                     extra_grants.push(OffloadGrant {
                         inner: Arc::clone(inner),
@@ -1287,15 +1439,14 @@ impl<D: OffloadDevice> SchedulerState<D> {
                 }
             }
         }
-        let wake_others = woke && !self.resolved.is_empty();
-        (extra_grants, wake_others)
+        (extra_grants, woken)
     }
 
-    fn plan_tick(&mut self) -> bool {
+    fn plan_tick(&mut self) -> Vec<Arc<WaiterSlot<D>>> {
         let now = Instant::now();
         self.prune_expired_hints(now);
         if self.waiting.is_empty() {
-            return false;
+            return Vec::new();
         }
         self.refresh_external_sources();
         let (active_view, waiting_orders, waiting_view, upcoming_view) =
@@ -1319,14 +1470,21 @@ impl<D: OffloadDevice> SchedulerState<D> {
         self.apply_decision(&waiting_orders, decision, now)
     }
 
-    fn fail_waiting(&mut self, error: OffloadScheduleError) -> bool {
+    fn fail_waiting(&mut self, error: OffloadScheduleError) -> Vec<Arc<WaiterSlot<D>>> {
         if self.waiting.is_empty() {
-            return false;
+            return Vec::new();
         }
-        for order in std::mem::take(&mut self.waiting).into_keys() {
-            self.resolved.insert(order, ResolvedGrant::Failed(error));
+        let mut woken = Vec::new();
+        for (order, entry) in std::mem::take(&mut self.waiting) {
+            let grant = ResolvedGrant::Failed(error);
+            if let Some(slot) = entry.slot {
+                slot.resolve(grant);
+                woken.push(slot);
+            } else {
+                self.immediate_resolved.insert(order, grant);
+            }
         }
-        true
+        woken
     }
 
     #[allow(clippy::type_complexity)]
@@ -1409,21 +1567,20 @@ impl<D: OffloadDevice> SchedulerState<D> {
         waiting_orders: &[u64],
         decision: OffloadDecision,
         now: Instant,
-    ) -> bool {
+    ) -> Vec<Arc<WaiterSlot<D>>> {
         if decision.plan.dispatches().is_empty() {
-            return false;
+            return Vec::new();
         }
         let total_conc = NonZeroUsize::new(self.active.len() + decision.plan.device_count())
             .unwrap_or(NonZeroUsize::MIN);
+        let mut woken = Vec::with_capacity(decision.plan.dispatches().len());
         for planned in decision.plan.dispatches() {
             let order = waiting_orders[planned.waiting];
             let Some(entry) = self.waiting.remove(&order) else {
                 continue;
             };
-            match planned.target {
-                OffloadTarget::Fallback => {
-                    self.resolved.insert(order, ResolvedGrant::Fallback);
-                }
+            let grant = match planned.target {
+                OffloadTarget::Fallback => ResolvedGrant::Fallback,
                 OffloadTarget::Device => {
                     let active_id = self.allocate_id();
                     let residency = self
@@ -1454,12 +1611,17 @@ impl<D: OffloadDevice> SchedulerState<D> {
                             transfer_bytes: entry.request.transfer_bytes,
                         },
                     );
-                    self.resolved
-                        .insert(order, ResolvedGrant::Device { active_id, shape });
+                    ResolvedGrant::Device { active_id, shape }
                 }
+            };
+            if let Some(slot) = entry.slot {
+                slot.resolve(grant);
+                woken.push(slot);
+            } else {
+                self.immediate_resolved.insert(order, grant);
             }
         }
-        true
+        woken
     }
 }
 
@@ -2164,6 +2326,7 @@ mod tests {
             scheduler.queue_eta_snapshot(),
             OffloadQueueEta {
                 device_slots: NonZeroUsize::new(2),
+                effective_model_slots: NonZeroUsize::new(2),
                 active_dispatches: 0,
                 queued_dispatches: 0,
                 earliest_remaining: None,
@@ -2220,6 +2383,7 @@ mod tests {
         let _guard = scheduler.inner.state.lock().unwrap();
         let locked_snap = scheduler.queue_eta_snapshot();
         assert_eq!(locked_snap.device_slots, NonZeroUsize::new(2));
+        assert_eq!(locked_snap.effective_model_slots, NonZeroUsize::new(2));
         assert_eq!(locked_snap.active_dispatches, 2);
         assert_eq!(locked_snap.queued_dispatches, 1);
         assert!(locked_snap.earliest_remaining.is_some());
@@ -2230,7 +2394,7 @@ mod tests {
         drop(fast);
         let third = waiter.join().unwrap();
         let after_one = scheduler.queue_eta_snapshot();
-        assert_eq!(after_one.ewma_service_time, Some(Duration::from_millis(4)));
+        assert!(after_one.ewma_service_time.is_some());
 
         drop(slow);
         drop(third);
@@ -2394,5 +2558,228 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(scheduler.snapshot().active, 0);
+    }
+
+    #[test]
+    fn seqlock_snapshot_reads_remain_linearisable_under_concurrent_updates() {
+        let scheduler = test_scheduler(4);
+        let model = OffloadModelKey::from_name("seq");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let sched = Arc::clone(&scheduler);
+            let stop = Arc::clone(&stop);
+            readers.push(thread::spawn(move || {
+                let mut saw_ewma = false;
+                while !stop.load(Ordering::Relaxed) {
+                    let snap = sched.queue_eta_snapshot();
+                    assert_eq!(snap.device_slots, NonZeroUsize::new(4));
+                    let effective = snap.effective_model_slots.unwrap().get();
+                    assert!((1..=4).contains(&effective));
+                    if snap.active_dispatches > 0 {
+                        assert!(
+                            snap.earliest_remaining.is_some(),
+                            "torn read: active={} without earliest_remaining",
+                            snap.active_dispatches
+                        );
+                    } else {
+                        assert!(
+                            snap.earliest_remaining.is_none(),
+                            "torn read: active=0 with earliest_remaining={:?}",
+                            snap.earliest_remaining
+                        );
+                    }
+                    if snap.ewma_service_time.is_some() {
+                        saw_ewma = true;
+                    } else {
+                        assert!(!saw_ewma, "torn read: ewma regressed to None");
+                    }
+                }
+            }));
+        }
+
+        for i in 0..120 {
+            let req = OffloadRequest::new(model, MockWorkload::Graph)
+                .with_exclusive_model(i % 2 == 0)
+                .with_units(OffloadCostUnits::new(10.0).unwrap());
+            let g1 = scheduler.try_schedule_sync(req).unwrap();
+            let g2 = scheduler.try_schedule_sync(req).unwrap();
+            thread::yield_now();
+            drop((g1, g2));
+        }
+
+        stop.store(true, Ordering::Release);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn effective_model_slots_tracks_exclusive_model_and_pool_capacity() {
+        let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            limits: OffloadLimits {
+                max_in_flight: OffloadSlots::new(NonZeroUsize::new(4).unwrap()),
+                max_batch_pick: NonZeroUsize::new(4).unwrap(),
+                max_per_model: NonZeroUsize::new(4).unwrap(),
+            },
+            ..OffloadSchedulerConfig::default()
+        });
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(4)
+        );
+
+        let m_excl = OffloadModelKey::from_name("exclusive");
+        let m_shared = OffloadModelKey::from_name("shared");
+        let excl_grant = scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(m_excl, MockWorkload::Graph).with_exclusive_model(true),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(1)
+        );
+        drop(excl_grant);
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(4)
+        );
+
+        let pool = scheduler.pool(m_shared, vec![1usize, 2]).unwrap();
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(2)
+        );
+        let shared_grant = scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(m_shared, MockWorkload::Graph).with_exclusive_model(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(2)
+        );
+        drop((shared_grant, pool));
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(4)
+        );
+    }
+
+    #[test]
+    fn service_ewma_tracks_real_elapsed_instead_of_cost_prediction() {
+        let fixed_terms = OffloadCostTerms {
+            fixed_ms: 250.0,
+            per_unit_ms: 0.0,
+            per_concurrent_ms: 0.0,
+            concurrent_per_unit_ms: 0.0,
+            cold_ms: 0.0,
+            sequence_overhead_ms: 0.0,
+            per_mib_ms: 0.0,
+        };
+        let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            cost: Box::new(FixedOffloadCost::new(fixed_terms)),
+            ..OffloadSchedulerConfig::default()
+        });
+        let req = OffloadRequest::new(OffloadModelKey::from_name("ewma"), MockWorkload::Graph);
+
+        let g1 = scheduler.try_schedule_sync(req).unwrap().unwrap();
+        thread::sleep(Duration::from_millis(8));
+        drop(g1);
+        let first_ewma = scheduler.queue_eta_snapshot().ewma_service_time.unwrap();
+        assert!(
+            first_ewma >= Duration::from_millis(7) && first_ewma < Duration::from_millis(60),
+            "expected EWMA near real 8ms hold instead of predicted 250ms, got {first_ewma:?}"
+        );
+
+        let g2 = scheduler.try_schedule_sync(req).unwrap().unwrap();
+        thread::sleep(Duration::from_millis(24));
+        drop(g2);
+        let second_ewma = scheduler.queue_eta_snapshot().ewma_service_time.unwrap();
+        assert!(
+            second_ewma > first_ewma && second_ewma < Duration::from_millis(60),
+            "expected EWMA to advance toward 24ms sample: first={first_ewma:?}, second={second_ewma:?}"
+        );
+    }
+
+    #[test]
+    fn targeted_waiter_unpark_wakes_multiple_waiters_without_lost_wakes() {
+        let scheduler = test_scheduler(1);
+        let model = OffloadModelKey::from_name("serial");
+        let holder = scheduler
+            .try_schedule_sync(OffloadRequest::new(model, MockWorkload::Graph))
+            .unwrap()
+            .unwrap();
+
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let sched = Arc::clone(&scheduler);
+            let completed = Arc::clone(&completed);
+            handles.push(thread::spawn(move || {
+                let grant = sched
+                    .schedule_blocking(OffloadRequest::new(model, MockWorkload::Graph), None)
+                    .unwrap();
+                assert!(matches!(grant, OffloadAssignment::Device(_)));
+                completed.fetch_add(1, Ordering::AcqRel);
+                thread::sleep(Duration::from_millis(2));
+                drop(grant);
+            }));
+        }
+
+        while scheduler.queue_eta_snapshot().queued_dispatches < 6 {
+            thread::yield_now();
+        }
+        assert!(scheduler.inner.has_waiters.load(Ordering::SeqCst));
+        drop(holder);
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(completed.load(Ordering::Acquire), 6);
+        assert_eq!(scheduler.snapshot().active, 0);
+        assert_eq!(scheduler.snapshot().waiting, 0);
+        assert!(!scheduler.inner.has_waiters.load(Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn targeted_async_waiter_unpark_completes_all_waiters() {
+        let scheduler = test_scheduler(1);
+        let model = OffloadModelKey::from_name("async-serial");
+        let holder = scheduler
+            .try_schedule_sync(OffloadRequest::new(model, MockWorkload::Graph))
+            .unwrap()
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let sched = Arc::clone(&scheduler);
+            handles.push(tokio::spawn(async move {
+                let grant = sched
+                    .schedule_async(OffloadRequest::new(model, MockWorkload::Graph), None)
+                    .await
+                    .unwrap();
+                assert!(matches!(grant, OffloadAssignment::Device(_)));
+                drop(grant);
+            }));
+        }
+
+        while scheduler.queue_eta_snapshot().queued_dispatches < 5 {
+            tokio::task::yield_now().await;
+        }
+        drop(holder);
+
+        for handle in handles {
+            tokio::time::timeout(Duration::from_millis(250), handle)
+                .await
+                .expect("async waiter must not suffer lost wakeup")
+                .unwrap();
+        }
+        assert_eq!(scheduler.snapshot().active, 0);
+        assert_eq!(scheduler.snapshot().waiting, 0);
     }
 }

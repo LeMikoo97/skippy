@@ -1150,4 +1150,35 @@ mod tests {
         drop((g1, g2, pool));
         assert_eq!(scheduler.snapshot().active, 0);
     }
+
+    #[test]
+    fn ane_queue_eta_snapshot_reports_effective_model_slots_under_exclusive_pool() {
+        let scheduler = test_scheduler(4);
+        let model = AneModelKey::from_name("dflash");
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(4)
+        );
+
+        let pool = scheduler.pool(model, vec![1usize]).unwrap();
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(1)
+        );
+
+        let req = AneRequest::new(model, AneWorkload::SpeculativeDraft).with_exclusive_model(true);
+        let AneAssignment::Ane(grant) = scheduler.try_schedule_sync(req).unwrap().unwrap() else {
+            panic!("expected ANE grant");
+        };
+        let snap = scheduler.queue_eta_snapshot();
+        assert_eq!(snap.device_slots, NonZeroUsize::new(4));
+        assert_eq!(snap.effective_model_slots, NonZeroUsize::new(1));
+        assert_eq!(snap.active_dispatches, 1);
+
+        drop((grant, pool));
+        assert_eq!(
+            scheduler.queue_eta_snapshot().effective_model_slots,
+            NonZeroUsize::new(4)
+        );
+    }
 }

@@ -5,7 +5,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 
 use crate::device::OffloadDevice;
 use crate::plan::{OffloadModelKey, ResidencyTier};
@@ -67,6 +67,8 @@ pub struct OffloadPool<D: OffloadDevice, R: Send> {
     pool_id: NonZeroU64,
     model_key: OffloadModelKey,
     residency: AtomicU8,
+    /// Bit `i == 1` indicates slot `i` is free for the `<= 64` fast path.
+    free_mask: AtomicU64,
     slots: Box<[AtomicPtr<R>]>,
 }
 
@@ -75,20 +77,23 @@ pub struct OffloadPool<D: OffloadDevice, R: Send> {
 // which is `Send + Sync` for all `D: OffloadDevice`.
 unsafe impl<D: OffloadDevice, R: Send> Send for OffloadPool<D, R> {}
 
-// SAFETY: Concurrent callers claim disjoint slots via `swap(null_mut(), AcqRel)`
-// and restore them via `store(..., Release)`, transferring `&mut R` safely across threads.
+// SAFETY: Concurrent callers claim disjoint slots via `free_mask` CAS (when
+// `slots.len() <= 64`) or TTAS `compare_exchange` (otherwise) and restore them
+// via `store(..., Release)`, transferring `&mut R` safely across threads.
 unsafe impl<D: OffloadDevice, R: Send> Sync for OffloadPool<D, R> {}
 
 struct PoolCheckout<'a, R> {
     slot: &'a AtomicPtr<R>,
     ptr: NonNull<R>,
+    free_mask: Option<&'a AtomicU64>,
+    bit: u64,
 }
 
 impl<R> Deref for PoolCheckout<'_, R> {
     type Target = R;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: `ptr` was atomically taken from `slot` via `swap(null_mut())`,
+        // SAFETY: `ptr` was exclusively claimed from `slot`,
         // giving this guard exclusive access until `Drop` restores it.
         unsafe { self.ptr.as_ref() }
     }
@@ -96,7 +101,7 @@ impl<R> Deref for PoolCheckout<'_, R> {
 
 impl<R> DerefMut for PoolCheckout<'_, R> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: `ptr` was atomically taken from `slot`, and `&mut self`
+        // SAFETY: `ptr` was exclusively claimed from `slot`, and `&mut self`
         // guarantees unique mutable access until `Drop` restores it.
         unsafe { self.ptr.as_mut() }
     }
@@ -105,6 +110,9 @@ impl<R> DerefMut for PoolCheckout<'_, R> {
 impl<R> Drop for PoolCheckout<'_, R> {
     fn drop(&mut self) {
         self.slot.store(self.ptr.as_ptr(), Ordering::Release);
+        if let Some(mask) = self.free_mask {
+            mask.fetch_or(self.bit, Ordering::Release);
+        }
     }
 }
 
@@ -133,11 +141,17 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
             .map(|r| AtomicPtr::new(Box::into_raw(Box::new(r))))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let initial_mask = match slots.len() {
+            64 => u64::MAX,
+            n if n < 64 => (1u64 << n) - 1,
+            _ => 0,
+        };
         Ok(Self {
             inner,
             pool_id,
             model_key,
             residency: AtomicU8::new(encode_residency(residency)),
+            free_mask: AtomicU64::new(initial_mask),
             slots,
         })
     }
@@ -219,10 +233,7 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
         if grant.shape().model != Some(self.model_key) {
             return Err(OffloadPoolError::WrongModel);
         }
-        let Some(checkout) = self.slots.iter().find_map(|slot| {
-            NonNull::new(slot.swap(std::ptr::null_mut(), Ordering::AcqRel))
-                .map(|ptr| PoolCheckout { slot, ptr })
-        }) else {
+        let Some(checkout) = self.checkout_slot() else {
             return Err(OffloadPoolError::Exhausted);
         };
         // Move `checkout` into `grant.run` so the resource returns on return or
@@ -231,6 +242,65 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
             let mut checkout = checkout;
             f(&mut *checkout, g)
         }))
+    }
+
+    fn checkout_slot(&self) -> Option<PoolCheckout<'_, R>> {
+        if self.slots.len() <= 64 {
+            let mut mask = self.free_mask.load(Ordering::Relaxed);
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                let bit = 1u64 << idx;
+                match self.free_mask.compare_exchange_weak(
+                    mask,
+                    mask & !bit,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let slot = &self.slots[idx];
+                        let ptr = slot.swap(std::ptr::null_mut(), Ordering::Acquire);
+                        if let Some(ptr) = NonNull::new(ptr) {
+                            return Some(PoolCheckout {
+                                slot,
+                                ptr,
+                                free_mask: Some(&self.free_mask),
+                                bit,
+                            });
+                        }
+                        self.free_mask.fetch_or(bit, Ordering::Release);
+                        mask = self.free_mask.load(Ordering::Relaxed);
+                    }
+                    Err(observed) => mask = observed,
+                }
+            }
+            return None;
+        }
+
+        // TTAS fallback for > 64 slots: avoid dirtying cache lines of busy slots.
+        for slot in &self.slots {
+            let ptr = slot.load(Ordering::Relaxed);
+            if ptr.is_null() {
+                continue;
+            }
+            if slot
+                .compare_exchange(
+                    ptr,
+                    std::ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+                && let Some(ptr) = NonNull::new(ptr)
+            {
+                return Some(PoolCheckout {
+                    slot,
+                    ptr,
+                    free_mask: None,
+                    bit: 0,
+                });
+            }
+        }
+        None
     }
 
     /// Blocks until the scheduler admits `request` (or sheds to fallback) and runs `f`
@@ -545,5 +615,52 @@ mod tests {
         );
         assert_eq!(scheduler.snapshot().active, 0);
         assert_eq!(scheduler.snapshot().waiting, 0);
+    }
+
+    #[test]
+    fn pool_bitmask_and_ttas_fallback_handle_concurrent_checkouts_and_exhaustion() {
+        for slot_count in [8usize, 70usize] {
+            let scheduler = test_scheduler(slot_count);
+            let model = OffloadModelKey::from_name("pool-fast-path");
+            let initial: Vec<usize> = (0..slot_count).collect();
+            let pool = Arc::new(scheduler.pool(model, initial).unwrap());
+
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let pool = Arc::clone(&pool);
+                handles.push(thread::spawn(move || {
+                    for _ in 0..40 {
+                        let req = OffloadRequest::new(model, TestWorkload::Graph)
+                            .with_exclusive_model(false);
+                        let outcome = pool
+                            .schedule_and_run(req, None, |slot, _| {
+                                let prev = *slot;
+                                *slot = prev + 1;
+                                prev
+                            })
+                            .unwrap();
+                        assert!(matches!(outcome, OffloadPoolOutcome::Executed(_)));
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            // Hold all slots via direct checkout, then verify `run_with` returns `Exhausted`.
+            let mut held = Vec::with_capacity(slot_count);
+            for _ in 0..slot_count {
+                held.push(pool.checkout_slot().unwrap());
+            }
+            assert!(pool.checkout_slot().is_none());
+            let grant = next_grant(&scheduler, "pool-fast-path", false);
+            assert_eq!(
+                pool.run_with(grant, |_, _| ()).err(),
+                Some(OffloadPoolError::Exhausted)
+            );
+            drop(held);
+            let grant = next_grant(&scheduler, "pool-fast-path", false);
+            assert!(pool.run_with(grant, |slot, _| *slot).is_ok());
+        }
     }
 }
