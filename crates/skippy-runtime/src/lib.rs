@@ -58,13 +58,14 @@ pub use decision::{
 };
 pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_devices_untraced};
 pub use dflash::{
-    DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
-    DFlashExecutionPolicy, DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal,
-    DFlashVariant, DraftExecutionMode, DraftHiddenBatch, FeatureCaptureMode, NextOffPrimaryPrepare,
-    OffPrimaryDraftJob, OffPrimaryDraftOutput, OffPrimaryQueueEta, OffPrimaryTelemetry,
-    PiggybackedOffPrimaryDraft, ReadoutMode, TargetOutputHeadProjector, UncommittedOffPrimaryDraft,
-    dflash_feature_identity, dflash_feature_layer, dflash_feature_payload_bytes,
-    frame_has_dflash_features, is_dflash_draft_path,
+    BackendLaneGeneration, DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions,
+    DFlashDraftStats, DFlashExecutionPolicy, DFlashFeatureEncoding, DFlashFeatureRows,
+    DFlashHealth, DFlashProposal, DFlashVariant, DraftExecutionMode, DraftHiddenBatch,
+    FeatureCaptureMode, HiddenMatrixView, NextOffPrimaryPrepare, OffPrimaryDraftJob,
+    OffPrimaryDraftOutput, OffPrimaryQueueEta, OffPrimaryTelemetry, PiggybackedOffPrimaryDraft,
+    ReadoutMode, SessionLinkGeneration, TargetOutputHeadProjector, TokenId,
+    UncommittedOffPrimaryDraft, dflash_feature_identity, dflash_feature_layer,
+    dflash_feature_payload_bytes, frame_has_dflash_features, is_dflash_draft_path,
 };
 pub use draft::{
     AttachedDFlashProposer, DraftBatchOutput, DraftBatchRequest, DraftKind, DraftProposal,

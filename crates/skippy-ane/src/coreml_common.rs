@@ -346,6 +346,11 @@ impl ReusableArray {
         Ok(())
     }
 
+    pub(crate) fn write_fp16(&self, src: &[f16]) -> Result<()> {
+        use half::slice::HalfFloatSliceExt;
+        self.write_fp16_bits(src.reinterpret_cast())
+    }
+
     pub(crate) fn write_fp16_bits(&self, src: &[u16]) -> Result<()> {
         if self.dtype != MLMultiArrayDataType::Float16 {
             bail!("expected Float16 array");

@@ -31,7 +31,6 @@ mod split;
 mod types;
 
 use std::ffi::CString;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,14 +59,14 @@ use types::{DraftContextPtr, SeqId, TargetContextPtr};
 #[path = "dflash/ane.rs"]
 mod ane;
 
-use off_primary::OffPrimaryExecutionDisposition;
+use off_primary::{AtomicSessionLinkGeneration, OffPrimaryExecutionDisposition};
 pub use off_primary::{
-    DraftExecutionMode, DraftHiddenBatch, NextOffPrimaryPrepare, OffPrimaryDraftBackend,
-    OffPrimaryDraftJob, OffPrimaryDraftOutput, OffPrimaryLaneAbort, OffPrimaryQueueEta,
-    OffPrimaryTelemetry, PiggybackedOffPrimaryDraft, PreparedOffPrimaryDraft,
-    UncommittedOffPrimaryDraft,
+    BackendLaneGeneration, DraftExecutionMode, DraftHiddenBatch, NextOffPrimaryPrepare,
+    OffPrimaryDraftBackend, OffPrimaryDraftJob, OffPrimaryDraftOutput, OffPrimaryLaneAbort,
+    OffPrimaryQueueEta, OffPrimaryTelemetry, PiggybackedOffPrimaryDraft, PreparedOffPrimaryDraft,
+    SessionLinkGeneration, UncommittedOffPrimaryDraft,
 };
-pub use output_head::TargetOutputHeadProjector;
+pub use output_head::{HiddenMatrixView, TargetOutputHeadProjector, TokenId};
 
 pub use context::DFlashHealth;
 pub use feature_wire::{DFlashFeatureEncoding, dflash_feature_identity, dflash_feature_layer};
@@ -1095,7 +1094,7 @@ static NEXT_DFLASH_LINK_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct DFlashSessionLink {
     draft: Weak<Mutex<DFlashDraft>>,
     link_id: u64,
-    generation: Arc<AtomicU64>,
+    generation: Arc<AtomicSessionLinkGeneration>,
     seq_id: i32,
     execution_mode: DraftExecutionMode,
     uses_device_features: bool,
@@ -1116,7 +1115,7 @@ pub(crate) struct DFlashSessionLink {
     /// Skip host/ANE feature capture during paused serial calibration steps.
     capture_paused: bool,
     pending: Option<PendingIngest>,
-    last_known_generation: Option<u64>,
+    last_known_generation: Option<BackendLaneGeneration>,
 }
 
 impl DFlashSessionLink {
@@ -1132,7 +1131,8 @@ impl DFlashSessionLink {
         #[cfg(target_os = "macos")]
         let last_known_generation = ane
             .as_ref()
-            .and_then(|ane| ane.lane_generation(seq_id).ok());
+            .and_then(|ane| ane.lane_generation(seq_id).ok())
+            .map(BackendLaneGeneration::from);
         #[cfg(not(target_os = "macos"))]
         let last_known_generation = None;
         let input_layer = locked
@@ -1145,7 +1145,9 @@ impl DFlashSessionLink {
         Some(Self {
             draft: Arc::downgrade(draft),
             link_id: NEXT_DFLASH_LINK_ID.fetch_add(1, Ordering::Relaxed),
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(AtomicSessionLinkGeneration::new(
+                SessionLinkGeneration::ZERO,
+            )),
             seq_id,
             execution_mode,
             uses_device_features,
@@ -1170,7 +1172,9 @@ impl DFlashSessionLink {
         Self {
             draft: Weak::new(),
             link_id: NEXT_DFLASH_LINK_ID.fetch_add(1, Ordering::Relaxed),
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(AtomicSessionLinkGeneration::new(
+                SessionLinkGeneration::ZERO,
+            )),
             seq_id,
             execution_mode: DraftExecutionMode::InBand,
             uses_device_features: false,
@@ -1189,12 +1193,12 @@ impl DFlashSessionLink {
         }
     }
 
-    fn current_generation(&self) -> u64 {
+    fn current_generation(&self) -> SessionLinkGeneration {
         self.generation.load(Ordering::Acquire)
     }
 
     fn bump_generation(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.generation.fetch_next(Ordering::AcqRel);
     }
 
     fn with_draft<R>(&self, operation: impl FnOnce(&mut DFlashDraft, i32) -> R) -> Option<R> {
@@ -1204,14 +1208,15 @@ impl DFlashSessionLink {
     }
 
     #[cfg(target_os = "macos")]
-    fn current_ane_generation(&self) -> Option<u64> {
+    fn current_ane_generation(&self) -> Option<BackendLaneGeneration> {
         self.ane
             .as_ref()
             .and_then(|ane| ane.lane_generation(self.seq_id).ok())
+            .map(BackendLaneGeneration::from)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn current_ane_generation(&self) -> Option<u64> {
+    fn current_ane_generation(&self) -> Option<BackendLaneGeneration> {
         None
     }
 
@@ -1219,7 +1224,11 @@ impl DFlashSessionLink {
         self.last_known_generation = self.current_ane_generation();
     }
 
-    fn reconcile_ane_generation_with(&mut self, current_gen: u64, target_position: u64) -> bool {
+    fn reconcile_ane_generation_with(
+        &mut self,
+        current_gen: BackendLaneGeneration,
+        target_position: u64,
+    ) -> bool {
         let changed = self
             .last_known_generation
             .is_some_and(|known| known != current_gen);
@@ -1565,7 +1574,7 @@ impl StageSession {
         };
         let native_head_projection = link.native_head_projection;
         let ane_lane_generation = ane.lane_generation(link.seq_id)?;
-        link.reconcile_ane_generation_with(ane_lane_generation, anchor_position);
+        link.reconcile_ane_generation_with(ane_lane_generation.into(), anchor_position);
         let pending = link.pending.clone();
         let pending_clear_from = pending
             .as_ref()
@@ -2489,14 +2498,11 @@ impl StageModel {
     /// caller-owned `out_tokens` using the target model's native output head.
     pub fn dflash_project_output_head_into(
         &self,
-        hidden: &[f32],
-        rows: NonZeroUsize,
-        width: NonZeroUsize,
-        out_tokens: &mut [i32],
+        hidden: HiddenMatrixView<'_>,
+        out_tokens: &mut [TokenId],
     ) -> Result<()> {
         let _ = self.ensure_output_head_projector()?;
-        self.inner
-            .project_output_head_into(hidden, rows, width, out_tokens)
+        self.inner.project_output_head_into(hidden, out_tokens)
     }
 
     /// Projects a batch of `[rows, width]` hidden states from body-only
@@ -2504,18 +2510,10 @@ impl StageModel {
     /// pass (called under the caller's already-held runtime lock).
     pub fn dflash_project_output_head_batch(
         &self,
-        hidden: &[f32],
-        rows: usize,
-        width: usize,
-    ) -> Result<Vec<i32>> {
-        if rows == 0 {
-            if !hidden.is_empty() {
-                bail!("output head hidden buffer length {} != 0", hidden.len());
-            }
-            return Ok(Vec::new());
-        }
+        hidden: HiddenMatrixView<'_>,
+    ) -> Result<Vec<TokenId>> {
         let _ = self.ensure_output_head_projector()?;
-        self.inner.project_output_head_batch(hidden, rows, width)
+        self.inner.project_output_head_batch(hidden)
     }
 }
 

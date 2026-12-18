@@ -4,6 +4,7 @@
 pub mod conversion;
 pub(crate) mod gguf_rows;
 pub mod profile;
+mod types;
 
 #[cfg(target_os = "macos")]
 mod runtime;
@@ -20,3 +21,4 @@ pub use runtime::{
     BatchedBodyRequest, CancellationToken as AneCancellationToken, PendingAneOutput,
     PendingAneProposal,
 };
+pub use types::{AtomicLaneGeneration, BucketRows, ContextSize, LaneGeneration};

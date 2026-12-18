@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use mil_spec::write_mlpackage_stream;
 use serde_json::json;
 
+use crate::dflash::{BucketRows, ContextSize};
 use crate::mil_common::{
     compile_package, install_artifacts, output_parent, sha256_file, validate_output_destinations,
 };
@@ -50,15 +51,18 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
     if !valid_ext {
         bail!("--out must end in .mlmodelc or .mlpackage");
     }
-    if args.rows < 2 || args.context < args.rows {
-        bail!("DFlash conversion requires at least two rows and context >= rows");
+    let context = ContextSize::new(args.context)?;
+    let rows = BucketRows::new(args.rows)?;
+    if context.get() < rows.get() {
+        bail!("DFlash conversion requires context >= rows");
     }
     for &extra in &args.extra_propose_rows {
-        if extra <= args.rows || extra > args.context {
+        let extra_rows = BucketRows::new(extra)?;
+        if extra_rows <= rows || extra_rows.get() > context.get() {
             bail!(
                 "extra propose rows ({extra}) must satisfy {} < rows <= {}",
-                args.rows,
-                args.context
+                rows.get(),
+                context.get()
             );
         }
     }

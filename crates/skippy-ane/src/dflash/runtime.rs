@@ -5,7 +5,7 @@ use std::fs::File;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use skippy_ane_scheduler::ane_scheduler::{
 
 use super::gguf_rows::{GgufOutputHeadProjector, GgufRowMatrix, OutputHeadProjector};
 use super::profile::DFlashProfile;
+use super::types::{AtomicLaneGeneration, BucketRows, ContextSize, LaneGeneration};
 use crate::AnePoolConfig;
 
 #[path = "coreml.rs"]
@@ -29,15 +30,15 @@ mod coreml;
 #[cfg(any(test, feature = "test-support"))]
 use coreml::{BatchedMockOutputs, MockCoreMlModels};
 use coreml::{
-    CoreMlExecScratch, CoreMlLaneState, CoreMlModels, FeaturesLayout, OutputKind, PredictOutput,
-    ProposeBucketSpec,
+    BatchedProposeInputs, BucketIndex, CoreMlExecScratch, CoreMlLaneState, CoreMlModels,
+    FeaturesLayout, IngestInputs, OutputKind, PredictOutput, ProposeBucketSpec, ProposeInputs,
 };
 
 const MAX_RECYCLED_FEATURE_ROWS: usize = 64;
 
 /// Finite negative attention mask bias in FP16 (`-1e4`), avoiding `f16::MIN`
 /// (`-65504`) which overflows to `-Inf` when added to negative QK logits.
-const ATTENTION_MASK_NEG_INF_F16: u16 = f16::from_f32_const(-1e4).to_bits();
+const ATTENTION_MASK_NEG_INF_F16: f16 = f16::from_f32_const(-1e4);
 
 #[cfg(feature = "ane-scheduler")]
 fn ane_model_key_for_package(
@@ -60,12 +61,12 @@ fn ane_model_key_for_package(
 
 struct FeatureRow {
     position: i32,
-    values: Vec<u16>,
+    values: Vec<f16>,
 }
 
 struct PendingFeatureQueue {
     rows: VecDeque<FeatureRow>,
-    recycled: Vec<Vec<u16>>,
+    recycled: Vec<Vec<f16>>,
 }
 
 impl PendingFeatureQueue {
@@ -108,7 +109,7 @@ impl PendingFeatureQueue {
         self.rows.iter().take(count)
     }
 
-    fn recycle(recycled: &mut Vec<Vec<u16>>, values: Vec<u16>) {
+    fn recycle(recycled: &mut Vec<Vec<f16>>, values: Vec<f16>) {
         if recycled.len() < MAX_RECYCLED_FEATURE_ROWS {
             recycled.push(values);
         }
@@ -129,7 +130,7 @@ impl PendingFeatureQueue {
                 .unwrap_or_else(|| Vec::with_capacity(values.len()))
         };
         buf.clear();
-        buf.extend(values.iter().map(|&value| f16::from_f32(value).to_bits()));
+        buf.extend(values.iter().map(|&value| f16::from_f32(value)));
         self.rows.push_back(FeatureRow {
             position,
             values: buf,
@@ -333,7 +334,7 @@ struct AneLane {
 
 struct LaneSlot {
     ptr: AtomicPtr<AneLane>,
-    generation: AtomicU64,
+    generation: AtomicLaneGeneration,
     pending_clear: AtomicBool,
     pending_truncate: AtomicI32,
     waiters: AtomicUsize,
@@ -407,7 +408,7 @@ impl LaneSlot {
     fn new(lane: AneLane) -> Self {
         Self {
             ptr: AtomicPtr::new(Box::into_raw(Box::new(lane))),
-            generation: AtomicU64::new(0),
+            generation: AtomicLaneGeneration::new(LaneGeneration::ZERO),
             pending_clear: AtomicBool::new(false),
             pending_truncate: AtomicI32::new(i32::MAX),
             waiters: AtomicUsize::new(0),
@@ -416,7 +417,7 @@ impl LaneSlot {
         }
     }
 
-    fn generation(&self) -> u64 {
+    fn generation(&self) -> LaneGeneration {
         self.generation.load(Ordering::Acquire)
     }
 
@@ -514,7 +515,7 @@ impl LaneSlot {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.pending_truncate.fetch_min(position, Ordering::SeqCst);
-            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.generation.fetch_next(Ordering::SeqCst);
         }
         drop(self.try_checkout(coreml));
     }
@@ -526,12 +527,12 @@ impl LaneSlot {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.pending_clear.store(true, Ordering::SeqCst);
-            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.generation.fetch_next(Ordering::SeqCst);
         }
         drop(self.try_checkout(coreml));
     }
 
-    fn clear_if_generation(&self, expected: u64, coreml: &CoreMlModels) {
+    fn clear_if_generation(&self, expected: LaneGeneration, coreml: &CoreMlModels) {
         if self.generation() != expected {
             return;
         }
@@ -543,7 +544,12 @@ impl LaneSlot {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if self
                 .generation
-                .compare_exchange(expected, expected + 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    expected,
+                    expected.next(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_err()
             {
                 return;
@@ -647,7 +653,7 @@ impl CancellationToken {
 #[derive(Clone, Debug)]
 pub struct BatchedBodyRequest {
     pub seq_id: i32,
-    pub expected_generation: u64,
+    pub expected_generation: LaneGeneration,
     pub clear_before_ingest: Option<u64>,
     pub pending_ingest: Option<(u64, Vec<i32>, Vec<f32>)>,
     pub clear_before_propose: Option<u64>,
@@ -877,7 +883,7 @@ impl EmbeddingTable {
         )?))
     }
 
-    fn read_into(&self, token: i32, dst: &mut [u16]) -> Result<()> {
+    fn read_into(&self, token: i32, dst: &mut [f16]) -> Result<()> {
         match self {
             Self::MmapF16 {
                 mmap,
@@ -902,14 +908,14 @@ impl EmbeddingTable {
                     .get(start..end)
                     .context("ANE DFlash embedding slice out of bounds")?;
                 for (slot, chunk) in dst.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                    *slot = u16::from_le_bytes(*chunk);
+                    *slot = f16::from_le_bytes(*chunk);
                 }
                 Ok(())
             }
             Self::Gguf(matrix) => {
                 let row = usize::try_from(token)
                     .map_err(|_| anyhow!("ANE DFlash anchor token {token} is invalid"))?;
-                matrix.read_row_fp16_bits(row, dst)
+                matrix.read_row_fp16(row, dst)
             }
         }
     }
@@ -917,76 +923,79 @@ impl EmbeddingTable {
 
 struct IngestScratchBuffers {
     rows: usize,
-    features: Vec<u16>,
-    write: Vec<u16>,
+    features: Vec<f16>,
+    write: Vec<f16>,
     ctx_positions: Vec<i32>,
-    ctx_cos: Vec<u16>,
-    ctx_sin: Vec<u16>,
+    ctx_cos: Vec<f16>,
+    ctx_sin: Vec<f16>,
     written_slots: Vec<usize>,
 }
 
 impl IngestScratchBuffers {
-    fn new(context: usize, ingest_rows: usize, profile: &DFlashProfile) -> Result<Self> {
+    fn new(context: ContextSize, ingest_rows: usize, profile: &DFlashProfile) -> Result<Self> {
+        let context = context.get();
         let feature_width = profile
             .feature_width()
             .context("invalid DFlash feature width")?;
         Ok(Self {
             rows: ingest_rows,
-            features: vec![0u16; feature_width * ingest_rows],
-            write: vec![0u16; ingest_rows * context],
+            features: vec![f16::ZERO; feature_width * ingest_rows],
+            write: vec![f16::ZERO; ingest_rows * context],
             ctx_positions: vec![0i32; ingest_rows],
-            ctx_cos: vec![0u16; ingest_rows * profile.rotary_width],
-            ctx_sin: vec![0u16; ingest_rows * profile.rotary_width],
+            ctx_cos: vec![f16::ZERO; ingest_rows * profile.rotary_width],
+            ctx_sin: vec![f16::ZERO; ingest_rows * profile.rotary_width],
             written_slots: Vec::with_capacity(ingest_rows),
         })
     }
 }
 
 struct ProposeScratchBuffers {
-    rows: usize,
-    features: Vec<u16>,
-    write: Vec<u16>,
+    rows: BucketRows,
+    features: Vec<f16>,
+    write: Vec<f16>,
     ctx_positions: Vec<i32>,
     query_positions: Vec<i32>,
-    ctx_cos: Vec<u16>,
-    ctx_sin: Vec<u16>,
-    q_cos: Vec<u16>,
-    q_sin: Vec<u16>,
-    mask: Vec<u16>,
+    ctx_cos: Vec<f16>,
+    ctx_sin: Vec<f16>,
+    q_cos: Vec<f16>,
+    q_sin: Vec<f16>,
+    mask: Vec<f16>,
     written_slots: Vec<usize>,
 }
 
 impl ProposeScratchBuffers {
-    fn new(context: usize, rows: usize, profile: &DFlashProfile) -> Result<Self> {
+    fn new(context: ContextSize, rows: BucketRows, profile: &DFlashProfile) -> Result<Self> {
+        let context = context.get();
+        let row_count = rows.get();
         let feature_width = profile
             .feature_width()
             .context("invalid DFlash feature width")?;
         Ok(Self {
             rows,
-            features: vec![0u16; feature_width * rows],
-            write: vec![0u16; rows * context],
-            ctx_positions: vec![0i32; rows],
-            query_positions: vec![0i32; rows],
-            ctx_cos: vec![0u16; rows * profile.rotary_width],
-            ctx_sin: vec![0u16; rows * profile.rotary_width],
-            q_cos: vec![0u16; rows * profile.rotary_width],
-            q_sin: vec![0u16; rows * profile.rotary_width],
-            mask: vec![ATTENTION_MASK_NEG_INF_F16; rows * (context + rows)],
-            written_slots: Vec::with_capacity(rows),
+            features: vec![f16::ZERO; feature_width * row_count],
+            write: vec![f16::ZERO; row_count * context],
+            ctx_positions: vec![0i32; row_count],
+            query_positions: vec![0i32; row_count],
+            ctx_cos: vec![f16::ZERO; row_count * profile.rotary_width],
+            ctx_sin: vec![f16::ZERO; row_count * profile.rotary_width],
+            q_cos: vec![f16::ZERO; row_count * profile.rotary_width],
+            q_sin: vec![f16::ZERO; row_count * profile.rotary_width],
+            mask: vec![ATTENTION_MASK_NEG_INF_F16; row_count * (context + row_count)],
+            written_slots: Vec::with_capacity(row_count),
         })
     }
 }
 
 struct BatchedProposeScratchBuffers {
-    rows: usize,
-    features: Vec<u16>,
-    write: Vec<u16>,
-    ctx_cos: Vec<u16>,
-    ctx_sin: Vec<u16>,
-    anchor: Vec<u16>,
-    q_cos: Vec<u16>,
-    q_sin: Vec<u16>,
-    mask: Vec<u16>,
+    rows: BucketRows,
+    features: Vec<f16>,
+    write: Vec<f16>,
+    ctx_cos: Vec<f16>,
+    ctx_sin: Vec<f16>,
+    anchor: Vec<f16>,
+    q_cos: Vec<f16>,
+    q_sin: Vec<f16>,
+    mask: Vec<f16>,
     lane_propose: ProposeScratchBuffers,
     staged_slots: Vec<Vec<Option<i32>>>,
     staged_written_slots: Vec<Vec<usize>>,
@@ -994,34 +1003,41 @@ struct BatchedProposeScratchBuffers {
 
 impl BatchedProposeScratchBuffers {
     fn new(
-        context: usize,
+        context: ContextSize,
         batch_lanes: usize,
-        rows: usize,
+        rows: BucketRows,
         profile: &DFlashProfile,
     ) -> Result<Self> {
+        let context_len = context.get();
+        let row_count = rows.get();
         let feature_width = profile
             .feature_width()
             .context("invalid DFlash feature width")?;
         let lane_propose = ProposeScratchBuffers::new(context, rows, profile)?;
         Ok(Self {
             rows,
-            features: vec![0u16; feature_width * batch_lanes * rows],
-            write: vec![0u16; batch_lanes * rows * context],
-            ctx_cos: vec![0u16; batch_lanes * rows * profile.rotary_width],
-            ctx_sin: vec![0u16; batch_lanes * rows * profile.rotary_width],
-            anchor: vec![0u16; profile.width * batch_lanes],
-            q_cos: vec![0u16; batch_lanes * rows * profile.rotary_width],
-            q_sin: vec![0u16; batch_lanes * rows * profile.rotary_width],
-            mask: vec![ATTENTION_MASK_NEG_INF_F16; batch_lanes * rows * (context + rows)],
+            features: vec![f16::ZERO; feature_width * batch_lanes * row_count],
+            write: vec![f16::ZERO; batch_lanes * row_count * context_len],
+            ctx_cos: vec![f16::ZERO; batch_lanes * row_count * profile.rotary_width],
+            ctx_sin: vec![f16::ZERO; batch_lanes * row_count * profile.rotary_width],
+            anchor: vec![f16::ZERO; profile.width * batch_lanes],
+            q_cos: vec![f16::ZERO; batch_lanes * row_count * profile.rotary_width],
+            q_sin: vec![f16::ZERO; batch_lanes * row_count * profile.rotary_width],
+            mask: vec![
+                ATTENTION_MASK_NEG_INF_F16;
+                batch_lanes * row_count * (context_len + row_count)
+            ],
             lane_propose,
-            staged_slots: vec![vec![None; context]; batch_lanes],
-            staged_written_slots: (0..batch_lanes).map(|_| Vec::with_capacity(rows)).collect(),
+            staged_slots: vec![vec![None; context_len]; batch_lanes],
+            staged_written_slots: (0..batch_lanes)
+                .map(|_| Vec::with_capacity(row_count))
+                .collect(),
         })
     }
 }
 
 struct ScratchBuffers {
-    anchor: Vec<u16>,
+    anchor: Vec<f16>,
     slots: Vec<Option<i32>>,
     propose: Vec<ProposeScratchBuffers>,
     batched_propose: Vec<BatchedProposeScratchBuffers>,
@@ -1030,7 +1046,7 @@ struct ScratchBuffers {
 
 impl ScratchBuffers {
     fn new(
-        context: usize,
+        context: ContextSize,
         bucket_rows: &[usize],
         batched_specs: &[(usize, usize)],
         ingest_rows: Option<usize>,
@@ -1038,20 +1054,25 @@ impl ScratchBuffers {
     ) -> Result<Self> {
         let propose = bucket_rows
             .iter()
-            .map(|&rows| ProposeScratchBuffers::new(context, rows, profile))
+            .map(|&rows| ProposeScratchBuffers::new(context, BucketRows::new(rows)?, profile))
             .collect::<Result<Vec<_>>>()?;
         let batched_propose = batched_specs
             .iter()
             .map(|&(batch_lanes, rows)| {
-                BatchedProposeScratchBuffers::new(context, batch_lanes, rows, profile)
+                BatchedProposeScratchBuffers::new(
+                    context,
+                    batch_lanes,
+                    BucketRows::new(rows)?,
+                    profile,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let ingest = ingest_rows
             .map(|n| IngestScratchBuffers::new(context, n, profile))
             .transpose()?;
         Ok(Self {
-            anchor: vec![0u16; profile.width],
-            slots: vec![None; context],
+            anchor: vec![f16::ZERO; profile.width],
+            slots: vec![None; context.get()],
             propose,
             batched_propose,
             ingest,
@@ -1084,7 +1105,7 @@ pub struct AneDraft {
     pool_config: AnePoolConfig,
     #[cfg(feature = "conversion")]
     _package_dir: Option<tempfile::TempDir>,
-    context: usize,
+    context: ContextSize,
     features_layout: FeaturesLayout,
     profile: DFlashProfile,
     max_proposals: usize,
@@ -1394,8 +1415,8 @@ impl AneDraft {
             None if metadata.format_version >= 5 => FeaturesLayout::TapPackedWidth,
             None => FeaturesLayout::FlatChannels,
         };
-        let context = metadata.context;
-        let rows = metadata.rows;
+        let context = ContextSize::new(metadata.context)?;
+        let rows = BucketRows::new(metadata.rows)?;
         let mut bucket_specs: Vec<ProposeBucketSpec> = if metadata.propose_buckets.is_empty() {
             vec![ProposeBucketSpec {
                 function: None,
@@ -1406,12 +1427,14 @@ impl AneDraft {
             metadata
                 .propose_buckets
                 .into_iter()
-                .map(|b| ProposeBucketSpec {
-                    function: Some(b.function),
-                    batch_lanes: b.batch_lanes.max(1),
-                    rows: b.rows,
+                .map(|b| {
+                    Ok(ProposeBucketSpec {
+                        function: Some(b.function),
+                        batch_lanes: b.batch_lanes.max(1),
+                        rows: BucketRows::new(b.rows)?,
+                    })
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()?
         };
         for b in metadata.batched_buckets {
             if b.batch_lanes < 2 {
@@ -1423,7 +1446,7 @@ impl AneDraft {
             bucket_specs.push(ProposeBucketSpec {
                 function: Some(b.function),
                 batch_lanes: b.batch_lanes,
-                rows: b.rows,
+                rows: BucketRows::new(b.rows)?,
             });
         }
         bucket_specs.sort_by_key(|b| (b.batch_lanes, b.rows));
@@ -1431,18 +1454,19 @@ impl AneDraft {
         let max_bucket_rows = bucket_specs
             .iter()
             .filter(|b| b.batch_lanes == 1)
-            .map(|b| b.rows)
+            .map(|b| b.rows.get())
             .max()
             .context("ANE DFlash package defines no B=1 propose buckets")?;
         if !bucket_specs.iter().any(|b| b.batch_lanes == 1) {
             bail!("ANE DFlash package defines no B=1 propose buckets");
         }
-        let ingest_rows = metadata.ingest_rows.filter(|&n| n > rows && n <= context);
+        let ingest_rows = metadata
+            .ingest_rows
+            .filter(|&n| n > rows.get() && n <= context.get());
         let profile = metadata.profile;
         if n_vocab != profile.vocabulary
             || mask_token.is_some_and(|m| usize::try_from(m).ok() != Some(profile.mask_token))
-            || bucket_specs.iter().any(|b| b.rows < 2 || context < b.rows)
-            || i32::try_from(context).is_err()
+            || bucket_specs.iter().any(|b| context.get() < b.rows.get())
             || lanes == 0
         {
             bail!("ANE DFlash package dimensions do not match the loaded draft");
@@ -1510,7 +1534,7 @@ impl AneDraft {
         #[cfg(all(target_os = "macos", feature = "conversion"))]
         {
             for spec in &bucket_specs {
-                let label = format!("DFlash B={} R={}", spec.batch_lanes, spec.rows);
+                let label = format!("DFlash B={} R={}", spec.batch_lanes, spec.rows.get());
                 crate::mil_common::inspect_function_ane_placement(
                     model,
                     spec.function.as_deref(),
@@ -1557,7 +1581,7 @@ impl AneDraft {
             model,
             profile.layers(),
             profile.width,
-            context,
+            context.get(),
             max_bucket_rows,
         );
         #[cfg(feature = "ane-scheduler")]
@@ -1571,7 +1595,7 @@ impl AneDraft {
             .map(|coreml_state| {
                 LaneSlot::new(AneLane {
                     pending: PendingFeatureQueue::new(),
-                    slots: vec![None; context],
+                    slots: vec![None; context.get()],
                     coreml_state,
                 })
             })
@@ -1676,7 +1700,7 @@ impl AneDraft {
             .with_program_residency(program_residency)
     }
 
-    pub fn lane_generation(&self, seq_id: i32) -> Result<u64> {
+    pub fn lane_generation(&self, seq_id: i32) -> Result<LaneGeneration> {
         let lane = self.lane_index(seq_id)?;
         Ok(self.lanes[lane].generation())
     }
@@ -1699,10 +1723,14 @@ impl AneDraft {
         validate_pending_rows(width, features, positions)?;
         let lane_idx = self.lane_index(seq_id)?;
         let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
-        buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
-        self.lanes[lane_idx]
-            .generation
-            .fetch_add(1, Ordering::AcqRel);
+        buffer_pending_rows(
+            &mut lane.pending,
+            self.context.get(),
+            width,
+            features,
+            positions,
+        )?;
+        self.lanes[lane_idx].generation.fetch_next(Ordering::AcqRel);
         Ok(())
     }
 
@@ -1714,7 +1742,7 @@ impl AneDraft {
     pub fn ingest_fenced(
         &self,
         seq_id: i32,
-        expected_generation: u64,
+        expected_generation: LaneGeneration,
         clear_before_ingest: Option<u64>,
         features: &[f32],
         positions: &[i32],
@@ -1739,7 +1767,13 @@ impl AneDraft {
             truncate_lane(&mut lane, i32::try_from(from).unwrap_or(i32::MAX));
         }
         if !positions.is_empty() {
-            buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
+            buffer_pending_rows(
+                &mut lane.pending,
+                self.context.get(),
+                width,
+                features,
+                positions,
+            )?;
         }
         Ok(Some(compute_started.elapsed()))
     }
@@ -1816,7 +1850,7 @@ impl AneDraft {
     /// no longer matches the lane.
     pub fn propose_ane_direct(
         &self,
-        expected_generation: Option<u64>,
+        expected_generation: Option<LaneGeneration>,
         seq_id: i32,
         anchor_position: i32,
         anchor: i32,
@@ -1857,7 +1891,7 @@ impl AneDraft {
     pub fn propose_ane_with_grant(
         &self,
         grant: AneGrant,
-        expected_generation: Option<u64>,
+        expected_generation: Option<LaneGeneration>,
         seq_id: i32,
         anchor_position: i32,
         anchor: i32,
@@ -1890,7 +1924,7 @@ impl AneDraft {
     pub fn ingest_and_propose_body(
         &self,
         seq_id: i32,
-        expected_generation: u64,
+        expected_generation: LaneGeneration,
         clear_before_ingest: Option<u64>,
         pending_ingest: Option<(u64, &[i32], &[f32])>,
         clear_before_propose: Option<u64>,
@@ -1968,7 +2002,7 @@ impl AneDraft {
         &self,
         scratch: &mut DraftExecScratch,
         lane_idx: usize,
-        expected_generation: u64,
+        expected_generation: LaneGeneration,
         clear_before_ingest: Option<u64>,
         pending_ingest: Option<(usize, &[i32], &[f32])>,
         clear_before_propose: Option<u64>,
@@ -1989,7 +2023,13 @@ impl AneDraft {
             truncate_lane(&mut lane, i32::try_from(from).unwrap_or(i32::MAX));
         }
         if let Some((width, positions, features)) = pending_ingest {
-            buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
+            buffer_pending_rows(
+                &mut lane.pending,
+                self.context.get(),
+                width,
+                features,
+                positions,
+            )?;
         }
         if let Some(from) = clear_before_propose {
             truncate_lane(&mut lane, i32::try_from(from).unwrap_or(i32::MAX));
@@ -2207,8 +2247,13 @@ impl AneDraft {
             }
             if let (Some(width), Some((_, positions, features))) =
                 (item.ingest_width, item.req.pending_ingest.as_ref())
-                && let Err(err) =
-                    buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)
+                && let Err(err) = buffer_pending_rows(
+                    &mut lane.pending,
+                    self.context.get(),
+                    width,
+                    features,
+                    positions,
+                )
             {
                 let idx = item.idx;
                 results[idx] = Some(Err(err));
@@ -2247,14 +2292,15 @@ impl AneDraft {
             }
             return;
         };
-        let bucket_rows = scratch.host.batched_propose[batched_idx].rows;
-        if bucket_rows.saturating_sub(1) < max_needed {
+        let bucket_rows = scratch.host.batched_propose[batched_idx.as_usize()].rows;
+        if bucket_rows.max_proposals() < max_needed {
             for (item, mut lane) in active {
                 let idx = item.idx;
                 results[idx] = Some(self.run_checked_out_solo_buffered(scratch, item, &mut lane));
             }
             return;
         }
+        let bucket_rows = bucket_rows.get();
 
         let mut ingest_elapsed_per_lane = vec![Duration::ZERO; batch_b];
         for (slot, (item, lane)) in active.iter_mut().enumerate() {
@@ -2303,7 +2349,7 @@ impl AneDraft {
         };
         let width = self.profile.width;
         let rotary_width = self.profile.rotary_width;
-        let batched_buf = &mut scratch.host.batched_propose[batched_idx];
+        let batched_buf = &mut scratch.host.batched_propose[batched_idx.as_usize()];
 
         for (slot_idx, (item, lane)) in active.iter_mut().enumerate() {
             let slot_buf = &mut batched_buf.staged_slots[slot_idx];
@@ -2354,7 +2400,8 @@ impl AneDraft {
                     }
                 }
             }
-            let write_len = bucket_rows * self.context;
+            let context_len = self.context.get();
+            let write_len = bucket_rows * context_len;
             batched_buf.write[slot_idx * write_len..(slot_idx + 1) * write_len]
                 .copy_from_slice(&solo_propose.write);
             let rope_len = bucket_rows * rotary_width;
@@ -2366,7 +2413,7 @@ impl AneDraft {
                 .copy_from_slice(&solo_propose.q_cos);
             batched_buf.q_sin[slot_idx * rope_len..(slot_idx + 1) * rope_len]
                 .copy_from_slice(&solo_propose.q_sin);
-            let mask_len = bucket_rows * (self.context + bucket_rows);
+            let mask_len = bucket_rows * (context_len + bucket_rows);
             batched_buf.mask[slot_idx * mask_len..(slot_idx + 1) * mask_len]
                 .copy_from_slice(&solo_propose.mask);
             for c in 0..width {
@@ -2389,7 +2436,7 @@ impl AneDraft {
                 .iter_mut()
                 .map(|(_, lane)| &mut lane.coreml_state)
                 .collect();
-            let batched_buf = &scratch.host.batched_propose[batched_idx];
+            let batched_buf = &scratch.host.batched_propose[batched_idx.as_usize()];
             let written_refs: Vec<&[usize]> = batched_buf
                 .staged_written_slots
                 .iter()
@@ -2398,16 +2445,18 @@ impl AneDraft {
             self.coreml.predict_batched(
                 &mut scratch.coreml,
                 &mut state_refs,
-                batched_idx,
-                &batched_buf.features,
-                &batched_buf.write,
-                &batched_buf.ctx_cos,
-                &batched_buf.ctx_sin,
-                &batched_buf.anchor,
-                &batched_buf.q_cos,
-                &batched_buf.q_sin,
-                &batched_buf.mask,
-                &written_refs,
+                &BatchedProposeInputs {
+                    bucket_index: batched_idx,
+                    features: &batched_buf.features,
+                    write: &batched_buf.write,
+                    ctx_cos: &batched_buf.ctx_cos,
+                    ctx_sin: &batched_buf.ctx_sin,
+                    anchor: &batched_buf.anchor,
+                    q_cos: &batched_buf.q_cos,
+                    q_sin: &batched_buf.q_sin,
+                    mask: &batched_buf.mask,
+                    written_slots: &written_refs,
+                },
             )
         });
 
@@ -2416,7 +2465,8 @@ impl AneDraft {
                 #[cfg(feature = "ane-scheduler")]
                 self.resident_warm.store(true, Ordering::Relaxed);
                 let compute_elapsed = compute_started.elapsed();
-                let staged_slots = &scratch.host.batched_propose[batched_idx].staged_slots;
+                let staged_slots =
+                    &scratch.host.batched_propose[batched_idx.as_usize()].staged_slots;
                 for (((item, mut lane), raw), (new_slots, ingest_elapsed)) in active
                     .into_iter()
                     .zip(raw_outputs)
@@ -2463,7 +2513,7 @@ impl AneDraft {
                 }
             } else {
                 let fallback_idx = self.coreml.bucket_index_for(bucket_rows.saturating_sub(1));
-                let fallback_rows = scratch.host.propose[fallback_idx].rows;
+                let fallback_rows = scratch.host.propose[fallback_idx.as_usize()].rows.get();
                 let mask_token = i32::try_from(self.profile.mask_token)
                     .context("ANE DFlash mask token overflows i32")?;
                 while lane.pending.len() > bucket_rows {
@@ -2524,7 +2574,13 @@ impl AneDraft {
         if let (Some(width), Some((_, positions, features))) =
             (item.ingest_width, item.req.pending_ingest.as_ref())
         {
-            buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
+            buffer_pending_rows(
+                &mut lane.pending,
+                self.context.get(),
+                width,
+                features,
+                positions,
+            )?;
         }
         if let Some(from) = item.req.clear_before_propose {
             truncate_lane(lane, i32::try_from(from).unwrap_or(i32::MAX));
@@ -2578,7 +2634,7 @@ impl AneDraft {
     fn propose_ane_inner(
         &self,
         scratch: &mut DraftExecScratch,
-        expected_generation: Option<u64>,
+        expected_generation: Option<LaneGeneration>,
         seq_id: i32,
         anchor_position: i32,
         anchor: i32,
@@ -2606,7 +2662,7 @@ impl AneDraft {
             .max(lane.pending.len().saturating_sub(1))
             .min(self.max_proposals);
         let bucket_index = self.coreml.bucket_index_for(needed_tokens);
-        let bucket_rows = scratch.host.propose[bucket_index].rows;
+        let bucket_rows = scratch.host.propose[bucket_index.as_usize()].rows.get();
         let ingest_elapsed = if lane.pending.len() > bucket_rows {
             let started = Instant::now();
             crate::trace_span("ane.dflash.ingest", || -> Result<()> {
@@ -2682,7 +2738,7 @@ impl AneDraft {
         lane: &mut AneLane,
         take: usize,
     ) -> Result<()> {
-        let context = self.context;
+        let context = self.context.get();
         let rotary_width = self.profile.rotary_width;
         let rope_base = self.profile.rope_base;
         let prep_res = crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
@@ -2721,11 +2777,13 @@ impl AneDraft {
             self.coreml.predict_ingest(
                 &mut scratch.coreml,
                 &mut lane.coreml_state,
-                &ingest.features,
-                &ingest.write,
-                &ingest.ctx_cos,
-                &ingest.ctx_sin,
-                &ingest.written_slots,
+                &IngestInputs {
+                    features: &ingest.features,
+                    write: &ingest.write,
+                    ctx_cos: &ingest.ctx_cos,
+                    ctx_sin: &ingest.ctx_sin,
+                    written_slots: &ingest.written_slots,
+                },
             )
         });
         if let Err(err) = predict_res {
@@ -2743,8 +2801,9 @@ impl AneDraft {
         anchor_position: i32,
         rows: impl Iterator<Item = &'a FeatureRow>,
     ) -> Result<()> {
-        let context = self.context;
-        let block_rows = propose.rows;
+        let context = self.context.get();
+        let context_i32 = self.context.as_i32();
+        let block_rows = propose.rows.get();
         prepare_context_inputs(
             rows,
             context,
@@ -2777,9 +2836,9 @@ impl AneDraft {
             let offset = row * (context + block_rows);
             for (slot, position) in slots.iter().enumerate() {
                 if position.is_some_and(|position| {
-                    position < anchor_position && position >= anchor_position - context as i32
+                    position < anchor_position && position >= anchor_position - context_i32
                 }) {
-                    propose.mask[offset + slot] = f16::ZERO.to_bits();
+                    propose.mask[offset + slot] = f16::ZERO;
                 }
             }
             let visible = if self.profile.causal {
@@ -2787,7 +2846,7 @@ impl AneDraft {
             } else {
                 block_rows
             };
-            propose.mask[offset + context..offset + context + visible].fill(f16::ZERO.to_bits());
+            propose.mask[offset + context..offset + context + visible].fill(f16::ZERO);
         }
         Ok(())
     }
@@ -2796,13 +2855,13 @@ impl AneDraft {
         &self,
         scratch: &mut DraftExecScratch,
         lane: &mut AneLane,
-        bucket_index: usize,
+        bucket_index: BucketIndex,
         anchor_position: i32,
         anchor: i32,
         take: usize,
     ) -> Result<PredictOutput> {
         let prep_res = crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
-            let propose = &mut scratch.host.propose[bucket_index];
+            let propose = &mut scratch.host.propose[bucket_index.as_usize()];
             scratch.host.slots.copy_from_slice(&lane.slots);
             self.prepare_lane_propose_inputs(
                 &mut scratch.host.slots,
@@ -2817,20 +2876,22 @@ impl AneDraft {
         })?;
         lane.pending.consume_front(take);
         let predict_res = crate::trace_span("ane.dflash.coreml_predict", || {
-            let propose = &scratch.host.propose[bucket_index];
+            let propose = &scratch.host.propose[bucket_index.as_usize()];
             self.coreml.predict(
                 &mut scratch.coreml,
                 &mut lane.coreml_state,
-                bucket_index,
-                &propose.features,
-                &propose.write,
-                &propose.ctx_cos,
-                &propose.ctx_sin,
-                &scratch.host.anchor,
-                &propose.q_cos,
-                &propose.q_sin,
-                &propose.mask,
-                &propose.written_slots,
+                &ProposeInputs {
+                    bucket_index,
+                    features: &propose.features,
+                    write: &propose.write,
+                    ctx_cos: &propose.ctx_cos,
+                    ctx_sin: &propose.ctx_sin,
+                    anchor: &scratch.host.anchor,
+                    q_cos: &propose.q_cos,
+                    q_sin: &propose.q_sin,
+                    mask: &propose.mask,
+                    written_slots: &propose.written_slots,
+                },
             )
         });
         let predicted = match predict_res {
@@ -2860,7 +2921,7 @@ impl AneDraft {
 
     /// Clears the lane only if `seq_id` exists and its current generation
     /// matches `expected`, incrementing its generation on clear.
-    pub fn clear_if_generation(&self, seq_id: i32, expected: u64) {
+    pub fn clear_if_generation(&self, seq_id: i32, expected: LaneGeneration) {
         if let Ok(lane) = self.lane_index(seq_id) {
             self.lanes[lane].clear_if_generation(expected, &self.coreml);
         }
@@ -2967,7 +3028,8 @@ fn build_mock_draft_full(
     output_projector: Option<Arc<dyn OutputHeadProjector>>,
     #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
 ) -> Result<(tempfile::TempDir, AneDraft)> {
-    let (context, rows, width, vocab) = (8, 3, 2, 4);
+    let (context_len, rows, width, vocab) = (8, 3, 2, 4);
+    let context = ContextSize::new(context_len)?;
     let dir = tempfile::tempdir()?;
     let embeddings_path = dir.path().join("embeddings.f16");
     std::fs::write(&embeddings_path, vec![0u8; vocab * width * 2])?;
@@ -3017,7 +3079,7 @@ fn build_mock_draft_full(
         .map(|coreml_state| {
             LaneSlot::new(AneLane {
                 pending: PendingFeatureQueue::new(),
-                slots: vec![None; context],
+                slots: vec![None; context.get()],
                 coreml_state,
             })
         })
@@ -3086,15 +3148,15 @@ fn prepare_context_inputs<'a>(
     rotary_width: usize,
     rope_base: f32,
     slots: &mut [Option<i32>],
-    features: &mut [u16],
-    write: &mut [u16],
+    features: &mut [f16],
+    write: &mut [f16],
     ctx_positions: &mut [i32],
-    ctx_cos: &mut [u16],
-    ctx_sin: &mut [u16],
+    ctx_cos: &mut [f16],
+    ctx_sin: &mut [f16],
     written_slots: &mut Vec<usize>,
 ) -> Result<()> {
-    features.fill(0);
-    write.fill(0);
+    features.fill(f16::ZERO);
+    write.fill(f16::ZERO);
     ctx_positions.fill(0);
     written_slots.clear();
     // Keep at most one active `write = 1` per ring slot across the chunk so
@@ -3106,12 +3168,12 @@ fn prepare_context_inputs<'a>(
             usize::try_from(feature.position).context("negative ANE feature position")?;
         let slot = position % context;
         if let Some(prev_row) = last_row_for_slot[slot].replace(row) {
-            write[prev_row * context + slot] = 0;
+            write[prev_row * context + slot] = f16::ZERO;
         } else {
             written_slots.push(slot);
         }
         ctx_positions[row] = feature.position;
-        write[row * context + slot] = f16::ONE.to_bits();
+        write[row * context + slot] = f16::ONE;
         slots[slot] = Some(feature.position);
         match features_layout {
             FeaturesLayout::FlatChannels => {
@@ -3183,8 +3245,8 @@ fn rope_into(
     positions: &[i32],
     head_width: usize,
     base: f32,
-    cosine: &mut [u16],
-    sine: &mut [u16],
+    cosine: &mut [f16],
+    sine: &mut [f16],
 ) {
     let half = head_width / 2;
     for (row, &position) in positions.iter().enumerate() {
@@ -3193,8 +3255,8 @@ fn rope_into(
             let exponent = -(((axis % half) * 2) as f32) / head_width as f32;
             let frequency = base.powf(exponent);
             let angle = position as f32 * frequency;
-            cosine[base_idx + axis] = f16::from_f32(angle.cos()).to_bits();
-            sine[base_idx + axis] = f16::from_f32(angle.sin()).to_bits();
+            cosine[base_idx + axis] = f16::from_f32(angle.cos());
+            sine[base_idx + axis] = f16::from_f32(angle.sin());
         }
     }
 }
@@ -3286,24 +3348,24 @@ mod runtime_tests {
 
         let table = EmbeddingTable::open(&path, vocab, width)?;
         let mut file = File::open(&path)?;
-        let mut actual = vec![0u16; width];
+        let mut actual = vec![f16::ZERO; width];
         for token in 0..vocab {
             table.read_into(token as i32, &mut actual)?;
             file.seek(SeekFrom::Start((token * width * 2) as u64))?;
             let mut bytes = vec![0u8; width * 2];
             file.read_exact(&mut bytes)?;
-            let expected: Vec<u16> = bytes
+            let expected: Vec<f16> = bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|c| u16::from_le_bytes(*c))
+                .map(|c| f16::from_le_bytes(*c))
                 .collect();
             assert_eq!(actual, expected);
         }
 
         assert!(table.read_into(-1, &mut actual).is_err());
         assert!(table.read_into(vocab as i32, &mut actual).is_err());
-        let mut wrong_dst = vec![0u16; width + 1];
+        let mut wrong_dst = vec![f16::ZERO; width + 1];
         assert!(table.read_into(0, &mut wrong_dst).is_err());
 
         let bad_path = dir.path().join("truncated.f16");
@@ -3386,11 +3448,13 @@ mod runtime_tests {
     fn rope_into_matches_rope_fp16_tables() {
         let positions = [0, 5, 17, 63];
         let (expected_cos, expected_sin) = crate::rope_fp16_tables(&positions, 8, 10_000.0);
-        let mut actual_cos = vec![0u16; positions.len() * 8];
-        let mut actual_sin = vec![0u16; positions.len() * 8];
+        let mut actual_cos = vec![f16::ZERO; positions.len() * 8];
+        let mut actual_sin = vec![f16::ZERO; positions.len() * 8];
         rope_into(&positions, 8, 10_000.0, &mut actual_cos, &mut actual_sin);
-        assert_eq!(actual_cos, expected_cos);
-        assert_eq!(actual_sin, expected_sin);
+        let actual_cos_bits: Vec<u16> = actual_cos.iter().map(|v| v.to_bits()).collect();
+        let actual_sin_bits: Vec<u16> = actual_sin.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(actual_cos_bits, expected_cos);
+        assert_eq!(actual_sin_bits, expected_sin);
     }
 
     #[test]
@@ -3408,8 +3472,8 @@ mod runtime_tests {
         assert_eq!(pending.front().unwrap().position, (total - context) as i32);
         assert_eq!(pending.back().unwrap().position, (total - 1) as i32);
         let expected_first = [
-            f16::from_f32(((total - context) * width) as f32 * 0.25).to_bits(),
-            f16::from_f32(((total - context) * width + 1) as f32 * 0.25).to_bits(),
+            f16::from_f32(((total - context) * width) as f32 * 0.25),
+            f16::from_f32(((total - context) * width + 1) as f32 * 0.25),
         ];
         assert_eq!(pending.front().unwrap().values, expected_first);
 
@@ -3647,7 +3711,7 @@ mod runtime_tests {
 
         let grant = schedule_ane_grant(&scheduler, draft.ane_request(), None)?;
         let pending = draft
-            .propose_ane_with_grant(grant, Some(0), 0, 0, 0, 2)?
+            .propose_ane_with_grant(grant, Some(LaneGeneration::ZERO), 0, 0, 0, 2)?
             .expect("proposal should not be stale");
         assert_eq!(scheduler.snapshot().active, 0);
         let proposal = pending.finish()?;
@@ -3661,12 +3725,12 @@ mod runtime_tests {
         let (_dir_no_proj, draft_no_proj) = build_mock_draft(None, None, Arc::clone(&scheduler))?;
         let grant = schedule_ane_grant(&scheduler, draft_no_proj.ane_request(), None)?;
         let err = draft_no_proj
-            .propose_ane_with_grant(grant, Some(0), 0, 0, 0, 1)
+            .propose_ane_with_grant(grant, Some(LaneGeneration::ZERO), 0, 0, 0, 1)
             .err()
             .expect("missing output projector should fail fast");
         assert!(err.to_string().contains("OutputHeadProjector"));
         assert_eq!(scheduler.snapshot().active, 0);
-        assert_eq!(draft_no_proj.lane_generation(0)?, 0);
+        assert_eq!(draft_no_proj.lane_generation(0)?, LaneGeneration::ZERO);
         Ok(())
     }
 
@@ -3729,7 +3793,10 @@ mod runtime_tests {
         draft.truncate(0, 6);
         draft.truncate(0, 3);
         draft.truncate(0, 7);
-        assert_eq!(draft.lane_generation(0)?, gen0 + 3);
+        assert_eq!(
+            draft.lane_generation(0)?,
+            LaneGeneration::new(gen0.as_u64() + 3)
+        );
 
         {
             let (lock, cv) = &*gate;
@@ -3871,20 +3938,20 @@ mod runtime_tests {
         let (_dir, draft) = build_mock_draft(None, Some(Arc::new(DummyProjector)))?;
 
         draft.ingest(0, &[0.1, 0.2, 0.3, 0.4], &[0, 1])?;
-        assert_eq!(draft.lane_generation(0)?, 1);
+        assert_eq!(draft.lane_generation(0)?, LaneGeneration::new(1));
 
         // Stale generation and missing lane must be no-ops.
-        draft.clear_if_generation(0, 0);
-        draft.clear_if_generation(99, 1);
-        assert_eq!(draft.lane_generation(0)?, 1);
+        draft.clear_if_generation(0, LaneGeneration::ZERO);
+        draft.clear_if_generation(99, LaneGeneration::new(1));
+        assert_eq!(draft.lane_generation(0)?, LaneGeneration::new(1));
         {
             let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
             assert_eq!(lane.pending.len(), 2);
         }
 
         // Matching generation clears pending/slots and increments generation.
-        draft.clear_if_generation(0, 1);
-        assert_eq!(draft.lane_generation(0)?, 2);
+        draft.clear_if_generation(0, LaneGeneration::new(1));
+        assert_eq!(draft.lane_generation(0)?, LaneGeneration::new(2));
         {
             let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
             assert!(lane.pending.is_empty());
@@ -3893,8 +3960,8 @@ mod runtime_tests {
 
         // Repeated clear with now-stale generation 1 must remain a no-op after ingest bumps generation.
         draft.ingest(0, &[0.5, 0.6], &[0])?;
-        draft.clear_if_generation(0, 1);
-        assert_eq!(draft.lane_generation(0)?, 3);
+        draft.clear_if_generation(0, LaneGeneration::new(1));
+        assert_eq!(draft.lane_generation(0)?, LaneGeneration::new(3));
         {
             let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
             assert_eq!(lane.pending.len(), 1);
@@ -3935,7 +4002,7 @@ mod runtime_tests {
             draft
                 .ingest_and_propose_body(
                     0,
-                    gen0 + 1,
+                    gen0.next(),
                     Some(0),
                     Some((3, &[2], &[0.5, 0.6])),
                     None,
@@ -4008,7 +4075,7 @@ mod runtime_tests {
         );
         assert!(
             draft
-                .ingest_fenced(0, gen0 + 1, Some(0), &[0.5, 0.6], &[2])?
+                .ingest_fenced(0, gen0.next(), Some(0), &[0.5, 0.6], &[2])?
                 .is_none()
         );
         assert!(
@@ -4111,7 +4178,7 @@ mod runtime_tests {
             1,
             1,
         );
-        let host_scratch = ScratchBuffers::new(8, &[3], &[], None, &profile)?;
+        let host_scratch = ScratchBuffers::new(ContextSize::new(8)?, &[3], &[], None, &profile)?;
         let exec_scratch = DraftExecScratch {
             host: host_scratch,
             coreml: coreml_scratches.remove(0),
@@ -4151,7 +4218,7 @@ mod runtime_tests {
             pool_config: AnePoolConfig::default(),
             #[cfg(feature = "conversion")]
             _package_dir: None,
-            context: 8,
+            context: ContextSize::new(8)?,
             features_layout: FeaturesLayout::TapPackedWidth,
             profile,
             max_proposals: 2,
@@ -4282,6 +4349,7 @@ mod runtime_tests {
             1,
             1,
         );
+        let context = ContextSize::new(context)?;
         let host_scratch = ScratchBuffers::new(context, &bucket_rows, &[], ingest_rows, &profile)?;
         let exec_scratch = DraftExecScratch {
             host: host_scratch,
@@ -4298,7 +4366,7 @@ mod runtime_tests {
             .map(|coreml_state| {
                 LaneSlot::new(AneLane {
                     pending: PendingFeatureQueue::new(),
-                    slots: vec![None; context],
+                    slots: vec![None; context.get()],
                     coreml_state,
                 })
             })
@@ -4469,7 +4537,7 @@ mod runtime_tests {
 
         let make_req = |seq_id: i32, expected_gen: u64, anchor_pos: u64| BatchedBodyRequest {
             seq_id,
-            expected_generation: expected_gen,
+            expected_generation: LaneGeneration::new(expected_gen),
             clear_before_ingest: None,
             pending_ingest: Some((anchor_pos, vec![anchor_pos as i32 - 1], vec![0.1, 0.2])),
             clear_before_propose: None,
@@ -4575,7 +4643,7 @@ mod runtime_tests {
         let batch = vec![
             BatchedBodyRequest {
                 seq_id: 0,
-                expected_generation: gen0_stale,
+                expected_generation: LaneGeneration::new(gen0_stale),
                 clear_before_ingest: None,
                 pending_ingest: None,
                 clear_before_propose: None,
@@ -4586,7 +4654,7 @@ mod runtime_tests {
             },
             BatchedBodyRequest {
                 seq_id: 1,
-                expected_generation: 0,
+                expected_generation: LaneGeneration::ZERO,
                 clear_before_ingest: None,
                 pending_ingest: None,
                 clear_before_propose: None,
@@ -4597,7 +4665,7 @@ mod runtime_tests {
             },
             BatchedBodyRequest {
                 seq_id: 2,
-                expected_generation: 0,
+                expected_generation: LaneGeneration::ZERO,
                 clear_before_ingest: None,
                 pending_ingest: Some((1, vec![0], vec![0.3, 0.4])),
                 clear_before_propose: None,
@@ -4608,7 +4676,7 @@ mod runtime_tests {
             },
             BatchedBodyRequest {
                 seq_id: 3,
-                expected_generation: 0,
+                expected_generation: LaneGeneration::ZERO,
                 clear_before_ingest: None,
                 pending_ingest: Some((1, vec![0], vec![0.5, 0.6])),
                 clear_before_propose: None,
@@ -5152,24 +5220,24 @@ mod runtime_tests {
         let rows = [
             FeatureRow {
                 position: 1,
-                values: vec![f16::from_f32(1.0).to_bits(), f16::from_f32(2.0).to_bits()],
+                values: vec![f16::from_f32(1.0), f16::from_f32(2.0)],
             },
             FeatureRow {
                 position: 2,
-                values: vec![f16::from_f32(3.0).to_bits(), f16::from_f32(4.0).to_bits()],
+                values: vec![f16::from_f32(3.0), f16::from_f32(4.0)],
             },
             // Collides with row 0 on `5 % 4 == 1`.
             FeatureRow {
                 position: 5,
-                values: vec![f16::from_f32(5.0).to_bits(), f16::from_f32(6.0).to_bits()],
+                values: vec![f16::from_f32(5.0), f16::from_f32(6.0)],
             },
         ];
         let mut slots = vec![None; context];
-        let mut features = vec![0u16; 2 * block_rows];
-        let mut write = vec![0u16; block_rows * context];
+        let mut features = vec![f16::ZERO; 2 * block_rows];
+        let mut write = vec![f16::ZERO; block_rows * context];
         let mut ctx_positions = vec![0i32; block_rows];
-        let mut ctx_cos = vec![0u16; block_rows * 2];
-        let mut ctx_sin = vec![0u16; block_rows * 2];
+        let mut ctx_cos = vec![f16::ZERO; block_rows * 2];
+        let mut ctx_sin = vec![f16::ZERO; block_rows * 2];
         let mut written_slots = Vec::new();
         prepare_context_inputs(
             rows.iter(),
@@ -5189,15 +5257,15 @@ mod runtime_tests {
             &mut written_slots,
         )?;
         // Row 0's write to slot 1 must be cleared so column sum across rows is <= 1.
-        assert_eq!(write[1], 0);
-        assert_eq!(write[context + 2], f16::ONE.to_bits());
-        assert_eq!(write[2 * context + 1], f16::ONE.to_bits());
+        assert_eq!(write[1], f16::ZERO);
+        assert_eq!(write[context + 2], f16::ONE);
+        assert_eq!(write[2 * context + 1], f16::ONE);
         assert_eq!(written_slots, vec![1, 2]);
         assert_eq!(slots[1], Some(5));
         assert_eq!(slots[2], Some(2));
         for slot in 0..context {
             let sum: f32 = (0..block_rows)
-                .map(|r| f16::from_bits(write[r * context + slot]).to_f32())
+                .map(|r| write[r * context + slot].to_f32())
                 .sum();
             assert!(sum <= 1.0, "slot {slot} write sum {sum} exceeds 1.0");
         }
@@ -5208,20 +5276,20 @@ mod runtime_tests {
                 position: 0,
                 values: [1.0f32, 2.0, 10.0, 20.0]
                     .into_iter()
-                    .map(|v| f16::from_f32(v).to_bits())
+                    .map(f16::from_f32)
                     .collect(),
             },
             FeatureRow {
                 position: 1,
                 values: [3.0f32, 4.0, 30.0, 40.0]
                     .into_iter()
-                    .map(|v| f16::from_f32(v).to_bits())
+                    .map(f16::from_f32)
                     .collect(),
             },
         ];
         let mut packed_slots = vec![None; context];
-        let mut packed_features = vec![0u16; 2 * 2 * block_rows];
-        let mut packed_write = vec![0u16; block_rows * context];
+        let mut packed_features = vec![f16::ZERO; 2 * 2 * block_rows];
+        let mut packed_write = vec![f16::ZERO; block_rows * context];
         let mut packed_written = Vec::new();
         prepare_context_inputs(
             packed_rows.iter(),
@@ -5243,10 +5311,7 @@ mod runtime_tests {
         assert_eq!(packed_written, vec![0, 1]);
         // h=0: t=0 rows [1, 3, 0], t=1 rows [10, 30, 0]
         // h=1: t=0 rows [2, 4, 0], t=1 rows [20, 40, 0]
-        let decoded: Vec<f32> = packed_features
-            .iter()
-            .map(|&bits| f16::from_bits(bits).to_f32())
-            .collect();
+        let decoded: Vec<f32> = packed_features.iter().map(|v| v.to_f32()).collect();
         assert_eq!(
             decoded,
             vec![

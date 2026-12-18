@@ -5,22 +5,25 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use skippy_ane::dflash::{
     AneBodyOutcome, AneCancellationToken, AneCancelledBeforeMutation, AneDraft, BatchedBodyRequest,
-    PairedGguf, PendingAneOutput, PendingAneProposal,
+    LaneGeneration, PairedGguf, PendingAneOutput, PendingAneProposal,
 };
 use skippy_ffi::Opaque;
 use skippy_ffi::llama_draft::LlamaDraftApi;
 
 use super::off_primary::{
-    DraftExecutionMode, DraftHiddenBatch, OffPrimaryDraftBackend, OffPrimaryDraftJob,
-    OffPrimaryDraftOutput, OffPrimaryExecutionDisposition, OffPrimaryIngestReceipt,
-    OffPrimaryLaneAbort, OffPrimaryTelemetry, PreparedOffPrimaryDraft, UncommittedOffPrimaryDraft,
+    AtomicSessionLinkGeneration, BackendLaneGeneration, DraftExecutionMode, DraftHiddenBatch,
+    OffPrimaryDraftBackend, OffPrimaryDraftJob, OffPrimaryDraftOutput,
+    OffPrimaryExecutionDisposition, OffPrimaryIngestReceipt, OffPrimaryLaneAbort,
+    OffPrimaryTelemetry, PreparedOffPrimaryDraft, SessionLinkGeneration,
+    UncommittedOffPrimaryDraft,
 };
+use super::output_head::{HiddenMatrixView, TokenId};
 use super::{
     BlockLayout, DEFAULT_BLOCK_SIZE, DFlashDraft, DFlashDraftInfo, DFlashDraftOptions,
     DFlashVariant, DraftBatch, PendingIngest, RuntimeConfig, check_head_input, positive_usize,
@@ -223,8 +226,8 @@ pub(super) fn open_ane_draft(
 }
 
 impl OffPrimaryLaneAbort for AneDraft {
-    fn abort_lane(&self, seq_id: i32, generation: u64) {
-        self.clear_if_generation(seq_id, generation);
+    fn abort_lane(&self, seq_id: i32, generation: BackendLaneGeneration) {
+        self.clear_if_generation(seq_id, generation.into());
     }
 }
 
@@ -237,8 +240,8 @@ impl OffPrimaryDraftBackend for AneDraft {
         OffPrimaryTelemetry::new(Arc::new(|| None))
     }
 
-    fn abort_lane(&self, seq_id: i32, generation: u64) {
-        self.clear_if_generation(seq_id, generation);
+    fn abort_lane(&self, seq_id: i32, generation: BackendLaneGeneration) {
+        self.clear_if_generation(seq_id, generation.into());
     }
 }
 
@@ -260,10 +263,10 @@ pub(super) struct PreparedAneDraft {
     pub(super) supported_batch_lanes: Vec<usize>,
     pub(super) native_head_projection: bool,
     pub(super) link_id: u64,
-    pub(super) expected_link_generation: u64,
-    pub(super) live_link_generation: Arc<AtomicU64>,
+    pub(super) expected_link_generation: SessionLinkGeneration,
+    pub(super) live_link_generation: Arc<AtomicSessionLinkGeneration>,
     pub(super) seq_id: i32,
-    pub(super) ane_lane_generation: u64,
+    pub(super) ane_lane_generation: LaneGeneration,
     pub(super) anchor: i32,
     pub(super) anchor_position: u64,
     pub(super) max_drafts: usize,
@@ -284,7 +287,7 @@ impl PreparedAneDraft {
             self.link_id,
             self.expected_link_generation,
             self.seq_id,
-            self.ane_lane_generation,
+            self.ane_lane_generation.into(),
             abort,
             self.anchor_position,
             OffPrimaryExecutionDisposition::StaleBeforeExecution,
@@ -297,7 +300,7 @@ impl PreparedAneDraft {
             self.link_id,
             self.expected_link_generation,
             self.seq_id,
-            self.ane_lane_generation,
+            self.ane_lane_generation.into(),
             abort,
             self.anchor_position,
             OffPrimaryExecutionDisposition::CancelledBeforeMutation,
@@ -384,7 +387,7 @@ impl PreparedAneDraft {
             self.link_id,
             self.expected_link_generation,
             self.seq_id,
-            self.ane_lane_generation,
+            self.ane_lane_generation.into(),
             abort,
             self.anchor_position,
             self.can_propose,
@@ -450,7 +453,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
                     self.link_id,
                     self.expected_link_generation,
                     self.seq_id,
-                    self.ane_lane_generation,
+                    self.ane_lane_generation.into(),
                     abort,
                     self.anchor_position,
                     OffPrimaryExecutionDisposition::Executed,
@@ -482,7 +485,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
                 self.link_id,
                 self.expected_link_generation,
                 self.seq_id,
-                self.ane_lane_generation,
+                self.ane_lane_generation.into(),
                 abort,
                 self.anchor_position,
                 false,
@@ -634,17 +637,22 @@ pub(super) fn finish_pending_ane_proposal(
             vocabulary,
             ..
         } => {
-            if rows == 0 {
+            let Some(rows_nz) = NonZeroUsize::new(rows) else {
                 return Ok(Vec::new());
-            }
-            let tokens = model_inner.project_output_head_batch(&data, rows, width)?;
+            };
+            let width_nz =
+                NonZeroUsize::new(width).context("ANE DFlash hidden width must be non-zero")?;
+            let vocab_nz =
+                NonZeroUsize::new(vocabulary).context("ANE DFlash vocabulary must be non-zero")?;
+            let view = HiddenMatrixView::new(&data, rows_nz, width_nz)?;
+            let tokens = model_inner.project_output_head_batch(view)?;
             if tokens
                 .iter()
-                .any(|&token| token < 0 || token as usize >= vocabulary)
+                .any(|token| !token.is_valid_for_vocab(vocab_nz))
             {
                 bail!("ANE DFlash output head returned a token outside the target vocabulary");
             }
-            Ok(tokens)
+            Ok(tokens.into_iter().map(TokenId::as_raw).collect())
         }
     }
 }

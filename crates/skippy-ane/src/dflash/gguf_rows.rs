@@ -192,8 +192,8 @@ impl GgufRowMatrix {
         )
     }
 
-    /// Reads and dequantises one row directly into IEEE FP16 bit patterns.
-    pub(crate) fn read_row_fp16_bits(&self, row: usize, dst: &mut [u16]) -> Result<()> {
+    /// Reads and dequantises one row directly into IEEE FP16 values.
+    pub(crate) fn read_row_fp16(&self, row: usize, dst: &mut [f16]) -> Result<()> {
         if dst.len() != self.cols {
             bail!(
                 "GGUF row destination length {} != width {}",
@@ -203,7 +203,7 @@ impl GgufRowMatrix {
         }
         let values = self.read_row_f32(row)?;
         for (slot, value) in dst.iter_mut().zip(values) {
-            *slot = f16::from_f32(value).to_bits();
+            *slot = f16::from_f32(value);
         }
         Ok(())
     }
@@ -353,13 +353,13 @@ mod tests {
 
         let gguf = GgufFile::open(&f32_path)?;
         let mat = GgufRowMatrix::from_gguf(gguf, "token_embd.weight", vocab, width, 2.0)?;
-        let mut bits = vec![0u16; width];
-        mat.read_row_fp16_bits(2, &mut bits)?;
-        let expected: Vec<u16> = [41.0f32, 43.0, 45.0, 47.0]
+        let mut values = vec![f16::ZERO; width];
+        mat.read_row_fp16(2, &mut values)?;
+        let expected: Vec<f16> = [41.0f32, 43.0, 45.0, 47.0]
             .into_iter()
-            .map(|v| f16::from_f32(v).to_bits())
+            .map(f16::from_f32)
             .collect();
-        assert_eq!(bits, expected);
+        assert_eq!(values, expected);
         assert!(mat.read_row_f32(vocab).is_err());
 
         // Q8_0 (dtype = 8): 1 block of 32 elements = f16 scale (2 bytes) + 32 i8 values.

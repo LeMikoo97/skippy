@@ -2,15 +2,103 @@
 //! lane abort primitives.
 
 use std::any::{Any, TypeId};
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
+
+use super::output_head::HiddenMatrixView;
 
 /// Lock-free off-primary queue occupancy, service-time telemetry, and draft
 /// execution mode shared with the speculative wave scheduler.
 pub use skippy_offload::{DraftExecutionMode, OffloadQueueEta as OffPrimaryQueueEta};
+
+/// Monotonic generation fencing one session's [`super::DFlashSessionLink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct SessionLinkGeneration(u64);
+
+impl SessionLinkGeneration {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+impl fmt::Display for SessionLinkGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Atomic counter storing a [`SessionLinkGeneration`].
+#[derive(Debug, Default)]
+pub(super) struct AtomicSessionLinkGeneration(AtomicU64);
+
+impl AtomicSessionLinkGeneration {
+    pub(super) const fn new(initial: SessionLinkGeneration) -> Self {
+        Self(AtomicU64::new(initial.as_u64()))
+    }
+
+    pub(super) fn load(&self, ordering: Ordering) -> SessionLinkGeneration {
+        SessionLinkGeneration::new(self.0.load(ordering))
+    }
+
+    pub(super) fn fetch_next(&self, ordering: Ordering) -> SessionLinkGeneration {
+        SessionLinkGeneration::new(self.0.fetch_add(1, ordering))
+    }
+}
+
+/// Backend-neutral generation fencing one off-primary draft lane (distinct from
+/// [`SessionLinkGeneration`] so the two can never be swapped at compile time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct BackendLaneGeneration(u64);
+
+impl BackendLaneGeneration {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+impl fmt::Display for BackendLaneGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<skippy_ane::dflash::LaneGeneration> for BackendLaneGeneration {
+    fn from(generation: skippy_ane::dflash::LaneGeneration) -> Self {
+        Self::new(generation.as_u64())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<BackendLaneGeneration> for skippy_ane::dflash::LaneGeneration {
+    fn from(generation: BackendLaneGeneration) -> Self {
+        Self::new(generation.as_u64())
+    }
+}
 
 /// Checked `[rows, width]` hidden-state batch emitted by a body-only
 /// off-primary draft prior to primary-device output-head projection.
@@ -62,6 +150,10 @@ impl DraftHiddenBatch {
     pub fn as_slice(&self) -> &[f32] {
         &self.data
     }
+
+    pub fn as_view(&self) -> HiddenMatrixView<'_> {
+        HiddenMatrixView::new_unchecked(&self.data, self.rows, self.width)
+    }
 }
 
 /// Output produced by an off-primary draft execution prior to optional
@@ -75,7 +167,7 @@ pub enum OffPrimaryDraftOutput {
 /// Generation-fenced lane abort hook invoked if an off-primary draft is
 /// dropped or aborted before committing back to its session.
 pub trait OffPrimaryLaneAbort: Send + Sync {
-    fn abort_lane(&self, seq_id: i32, generation: u64);
+    fn abort_lane(&self, seq_id: i32, generation: BackendLaneGeneration);
 }
 
 /// Deferred feature-ingest receipt captured during a single-checkout
@@ -99,7 +191,7 @@ pub(crate) enum OffPrimaryExecutionDisposition {
 /// Disarmed payload extracted when committing an [`UncommittedOffPrimaryDraft`].
 pub(crate) struct DisarmedOffPrimaryDraft {
     pub(crate) seq_id: i32,
-    pub(crate) ane_lane_generation: u64,
+    pub(crate) ane_lane_generation: BackendLaneGeneration,
     pub(crate) abort: Arc<dyn OffPrimaryLaneAbort>,
     pub(crate) anchor_position: u64,
     pub(crate) can_propose: bool,
@@ -117,9 +209,9 @@ pub(crate) struct DisarmedOffPrimaryDraft {
 #[must_use = "off-primary draft outcome must be committed back to the session"]
 pub struct UncommittedOffPrimaryDraft {
     link_id: u64,
-    link_generation: u64,
+    link_generation: SessionLinkGeneration,
     seq_id: i32,
-    ane_lane_generation: u64,
+    ane_lane_generation: BackendLaneGeneration,
     abort: Option<Arc<dyn OffPrimaryLaneAbort>>,
     anchor_position: u64,
     can_propose: bool,
@@ -141,9 +233,9 @@ impl UncommittedOffPrimaryDraft {
     )]
     pub(crate) fn new(
         link_id: u64,
-        link_generation: u64,
+        link_generation: SessionLinkGeneration,
         seq_id: i32,
-        ane_lane_generation: u64,
+        ane_lane_generation: BackendLaneGeneration,
         abort: Arc<dyn OffPrimaryLaneAbort>,
         anchor_position: u64,
         can_propose: bool,
@@ -180,9 +272,9 @@ impl UncommittedOffPrimaryDraft {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn new_disarmed(
         link_id: u64,
-        link_generation: u64,
+        link_generation: SessionLinkGeneration,
         seq_id: i32,
-        ane_lane_generation: u64,
+        ane_lane_generation: BackendLaneGeneration,
         abort: Arc<dyn OffPrimaryLaneAbort>,
         anchor_position: u64,
         disposition: OffPrimaryExecutionDisposition,
@@ -218,7 +310,7 @@ impl UncommittedOffPrimaryDraft {
         self.seq_id
     }
 
-    pub(crate) fn link_generation(&self) -> u64 {
+    pub(crate) fn link_generation(&self) -> SessionLinkGeneration {
         self.link_generation
     }
 
@@ -243,13 +335,13 @@ impl UncommittedOffPrimaryDraft {
     ) -> Self {
         struct NoopAbort;
         impl OffPrimaryLaneAbort for NoopAbort {
-            fn abort_lane(&self, _seq_id: i32, _generation: u64) {}
+            fn abort_lane(&self, _seq_id: i32, _generation: BackendLaneGeneration) {}
         }
         let mut draft = Self::new(
             0,
-            0,
+            SessionLinkGeneration::ZERO,
             seq_id,
-            0,
+            BackendLaneGeneration::ZERO,
             Arc::new(NoopAbort),
             anchor_position,
             true,
@@ -456,19 +548,19 @@ impl OffPrimaryTelemetry {
 pub trait OffPrimaryDraftBackend: Send + Sync {
     fn execution_mode(&self) -> DraftExecutionMode;
     fn telemetry(&self) -> OffPrimaryTelemetry;
-    fn abort_lane(&self, seq_id: i32, generation: u64);
+    fn abort_lane(&self, seq_id: i32, generation: BackendLaneGeneration);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Weak;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     struct CountingAbort {
         calls: AtomicUsize,
-        last_seq: std::sync::Mutex<Option<(i32, u64)>>,
+        last_seq: std::sync::Mutex<Option<(i32, BackendLaneGeneration)>>,
     }
 
     impl CountingAbort {
@@ -481,7 +573,7 @@ mod tests {
     }
 
     impl OffPrimaryLaneAbort for CountingAbort {
-        fn abort_lane(&self, seq_id: i32, generation: u64) {
+        fn abort_lane(&self, seq_id: i32, generation: BackendLaneGeneration) {
             self.calls.fetch_add(1, Ordering::Relaxed);
             *self.last_seq.lock().unwrap() = Some((seq_id, generation));
         }
@@ -492,9 +584,9 @@ mod tests {
         let abort = Arc::new(CountingAbort::new());
         let draft = UncommittedOffPrimaryDraft::new(
             11,
-            22,
+            SessionLinkGeneration::new(22),
             3,
-            42,
+            BackendLaneGeneration::new(42),
             abort.clone(),
             10,
             true,
@@ -505,21 +597,24 @@ mod tests {
             150,
         );
         assert_eq!(draft.link_id(), 11);
-        assert_eq!(draft.link_generation(), 22);
+        assert_eq!(draft.link_generation(), SessionLinkGeneration::new(22));
         assert_eq!(draft.seq_id(), 3);
         assert_eq!(draft.draft_row_count(), 2);
         assert_eq!(draft.anchor_position(), 10);
         assert_eq!(draft.compute_us(), 150);
         drop(draft);
         assert_eq!(abort.calls.load(Ordering::Relaxed), 1);
-        assert_eq!(*abort.last_seq.lock().unwrap(), Some((3, 42)));
+        assert_eq!(
+            *abort.last_seq.lock().unwrap(),
+            Some((3, BackendLaneGeneration::new(42)))
+        );
 
         let abort2 = Arc::new(CountingAbort::new());
         let draft2 = UncommittedOffPrimaryDraft::new(
             12,
-            23,
+            SessionLinkGeneration::new(23),
             5,
-            99,
+            BackendLaneGeneration::new(99),
             abort2.clone(),
             20,
             false,
@@ -540,7 +635,7 @@ mod tests {
                 disarmed.consumed_clear,
                 disarmed.compute_us,
             ),
-            (5, 99, 20, false, true, true, 80)
+            (5, BackendLaneGeneration::new(99), 20, false, true, true, 80)
         );
         assert_eq!(abort2.calls.load(Ordering::Relaxed), 0);
     }
@@ -586,6 +681,10 @@ mod tests {
         assert_eq!(ok.width(), width);
         assert_eq!(ok.vocabulary(), vocab);
         assert_eq!(ok.as_slice().len(), 6);
+        let view = ok.as_view();
+        assert_eq!(view.rows(), rows);
+        assert_eq!(view.width(), width);
+        assert_eq!(view.as_slice(), ok.as_slice());
     }
 
     #[test]
@@ -606,9 +705,9 @@ mod tests {
             ) -> UncommittedOffPrimaryDraft {
                 UncommittedOffPrimaryDraft::new(
                     1,
-                    1,
+                    SessionLinkGeneration::new(1),
                     0,
-                    0,
+                    BackendLaneGeneration::ZERO,
                     Arc::new(CountingAbort::new()),
                     0,
                     true,

@@ -569,7 +569,7 @@ struct SchedulerWorker {
     last_served_cache_runtime: bool,
     last_emitted_lifecycle_counters: (u64, u64, u64, u64),
     projection_scratch: Vec<f32>,
-    projection_tokens_scratch: Vec<i32>,
+    projection_tokens_scratch: Vec<skippy_runtime::TokenId>,
     /// The stage's KV integration while a shutdown flush is still owed. The
     /// worker keeps its own reference because the backend that owns the
     /// integration may drop it before this scheduler.

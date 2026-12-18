@@ -1,5 +1,6 @@
 //! Target-model output-head projection owned by [`StageModelInner`].
 
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::ptr::{self, NonNull};
 
@@ -9,6 +10,78 @@ use skippy_ffi::bindings::skippy::llama_context;
 
 use crate::native::StageModelInner;
 
+/// Validated vocabulary token identifier matching llama.cpp's `llama_token` ABI.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct TokenId(i32);
+
+impl TokenId {
+    pub const fn new(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn as_raw(self) -> i32 {
+        self.0
+    }
+
+    pub fn is_valid_for_vocab(self, vocabulary: NonZeroUsize) -> bool {
+        self.0 >= 0 && (self.0 as usize) < vocabulary.get()
+    }
+}
+
+impl fmt::Display for TokenId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Borrowed row-major `[rows, width]` hidden-state matrix with checked length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HiddenMatrixView<'a> {
+    data: &'a [f32],
+    rows: NonZeroUsize,
+    width: NonZeroUsize,
+}
+
+impl<'a> HiddenMatrixView<'a> {
+    /// Constructs a checked view, verifying `data.len() == rows * width`.
+    pub fn new(data: &'a [f32], rows: NonZeroUsize, width: NonZeroUsize) -> Result<Self> {
+        let expected = rows
+            .get()
+            .checked_mul(width.get())
+            .context("hidden matrix dimensions overflow")?;
+        if data.len() != expected {
+            bail!(
+                "hidden matrix length {} does not match {}x{}",
+                data.len(),
+                rows.get(),
+                width.get()
+            );
+        }
+        Ok(Self { data, rows, width })
+    }
+
+    pub(super) const fn new_unchecked(
+        data: &'a [f32],
+        rows: NonZeroUsize,
+        width: NonZeroUsize,
+    ) -> Self {
+        Self { data, rows, width }
+    }
+
+    pub const fn rows(&self) -> NonZeroUsize {
+        self.rows
+    }
+
+    pub const fn width(&self) -> NonZeroUsize {
+        self.width
+    }
+
+    pub const fn as_slice(&self) -> &'a [f32] {
+        self.data
+    }
+}
+
 /// Projects target hidden states `[rows, hidden_width]` through the target
 /// model's output head and returns the argmax token ID per row.
 pub trait TargetOutputHeadProjector: Send + Sync {
@@ -16,9 +89,8 @@ pub trait TargetOutputHeadProjector: Send + Sync {
     fn vocabulary_size(&self) -> NonZeroUsize;
     fn project_argmax_into(
         &self,
-        hidden: &[f32],
-        rows: NonZeroUsize,
-        out_tokens: &mut [i32],
+        hidden: HiddenMatrixView<'_>,
+        out_tokens: &mut [TokenId],
     ) -> Result<()>;
 }
 
@@ -65,19 +137,18 @@ impl NativeHeadHandle {
 
     fn project_argmax_into(
         &self,
-        hidden: &[f32],
-        rows: NonZeroUsize,
-        hidden_width: NonZeroUsize,
-        out_tokens: &mut [i32],
+        hidden: HiddenMatrixView<'_>,
+        out_tokens: &mut [TokenId],
     ) -> Result<()> {
         let mut error = ptr::null_mut();
+        // SAFETY: `TokenId` is `#[repr(transparent)]` over `i32`.
         let status = unsafe {
             (self.argmax_fn)(
                 self.raw.as_ptr(),
-                hidden.as_ptr(),
-                rows.get(),
-                hidden_width.get(),
-                out_tokens.as_mut_ptr(),
+                hidden.as_slice().as_ptr(),
+                hidden.rows().get(),
+                hidden.width().get(),
+                out_tokens.as_mut_ptr().cast::<i32>(),
                 out_tokens.len(),
                 &mut error,
             )
@@ -144,24 +215,10 @@ impl NativeOutputHeadProjector {
 
     pub(crate) fn project_argmax_batch(
         &self,
-        hidden: &[f32],
-        rows: usize,
-        width: usize,
-    ) -> Result<Vec<i32>> {
-        if width != self.hidden_width.get() {
-            bail!(
-                "output head width {width} != target width {}",
-                self.hidden_width
-            );
-        }
-        let Some(rows_nz) = NonZeroUsize::new(rows) else {
-            if !hidden.is_empty() {
-                bail!("output head hidden buffer length {} != 0", hidden.len());
-            }
-            return Ok(Vec::new());
-        };
-        let mut tokens = vec![0_i32; rows];
-        self.project_argmax_into(hidden, rows_nz, &mut tokens)?;
+        hidden: HiddenMatrixView<'_>,
+    ) -> Result<Vec<TokenId>> {
+        let mut tokens = vec![TokenId::new(0); hidden.rows().get()];
+        self.project_argmax_into(hidden, &mut tokens)?;
         Ok(tokens)
     }
 }
@@ -177,30 +234,24 @@ impl TargetOutputHeadProjector for NativeOutputHeadProjector {
 
     fn project_argmax_into(
         &self,
-        hidden: &[f32],
-        rows: NonZeroUsize,
-        out_tokens: &mut [i32],
+        hidden: HiddenMatrixView<'_>,
+        out_tokens: &mut [TokenId],
     ) -> Result<()> {
-        let expected_hidden = rows
-            .get()
-            .checked_mul(self.hidden_width.get())
-            .context("output head hidden buffer overflow")?;
-        if hidden.len() != expected_hidden {
+        if hidden.width() != self.hidden_width {
             bail!(
-                "output head hidden buffer length {} != {}",
-                hidden.len(),
-                expected_hidden
+                "output head width {} != target width {}",
+                hidden.width(),
+                self.hidden_width
             );
         }
-        if out_tokens.len() < rows.get() {
+        if out_tokens.len() < hidden.rows().get() {
             bail!(
                 "output head token buffer length {} < {}",
                 out_tokens.len(),
-                rows
+                hidden.rows()
             );
         }
-        self.handle
-            .project_argmax_into(hidden, rows, self.hidden_width, out_tokens)
+        self.handle.project_argmax_into(hidden, out_tokens)
     }
 }
 
@@ -233,37 +284,27 @@ impl StageModelInner {
 
     pub(crate) fn project_output_head_into(
         &self,
-        hidden: &[f32],
-        rows: NonZeroUsize,
-        width: NonZeroUsize,
-        out_tokens: &mut [i32],
+        hidden: HiddenMatrixView<'_>,
+        out_tokens: &mut [TokenId],
     ) -> Result<()> {
         let projector = self
             .output_head_projector
             .get()
             .and_then(Option::as_ref)
             .context("no native output-head projector attached for batched DFlash projection")?;
-        if width != projector.hidden_width() {
-            bail!(
-                "output head width {width} != target width {}",
-                projector.hidden_width()
-            );
-        }
-        projector.project_argmax_into(hidden, rows, out_tokens)
+        projector.project_argmax_into(hidden, out_tokens)
     }
 
     pub(crate) fn project_output_head_batch(
         &self,
-        hidden: &[f32],
-        rows: usize,
-        width: usize,
-    ) -> Result<Vec<i32>> {
+        hidden: HiddenMatrixView<'_>,
+    ) -> Result<Vec<TokenId>> {
         let projector = self
             .output_head_projector
             .get()
             .and_then(Option::as_ref)
             .context("no native output-head projector attached for batched DFlash projection")?;
-        projector.project_argmax_batch(hidden, rows, width)
+        projector.project_argmax_batch(hidden)
     }
 }
 
@@ -520,7 +561,7 @@ mod tests {
         let mut row_counts: Vec<usize> = (1..=36).collect();
         row_counts.extend([4, 64, 65, 4, 128, 1, 200, 4, 64]);
         let width = NonZeroUsize::new(TEST_EMBD).unwrap();
-        let mut out = vec![0_i32; 200];
+        let mut out = vec![TokenId::new(0); 200];
 
         for (device, n_gpu_layers) in configs {
             let model = match open_tiny_model(&gguf, device.as_deref(), n_gpu_layers) {
@@ -537,13 +578,16 @@ mod tests {
                 let expected: Vec<i32> = (0..rows)
                     .map(|r| ((step * 7 + r * 5) % TEST_VOCAB) as i32)
                     .collect();
+                let expected_tokens: Vec<TokenId> =
+                    expected.iter().copied().map(TokenId::new).collect();
                 let hidden = make_batch(&expected);
                 let rows_nz = NonZeroUsize::new(rows).unwrap();
-                out[..rows].fill(-1);
-                model.dflash_project_output_head_into(&hidden, rows_nz, width, &mut out[..rows])?;
+                let view = HiddenMatrixView::new(&hidden, rows_nz, width)?;
+                out[..rows].fill(TokenId::new(-1));
+                model.dflash_project_output_head_into(view, &mut out[..rows])?;
                 assert_eq!(
                     &out[..rows],
-                    expected.as_slice(),
+                    expected_tokens.as_slice(),
                     "argmax mismatch for device={device:?}, rows={rows}"
                 );
             }
@@ -565,7 +609,7 @@ mod tests {
         assert!(model.ensure_output_head_projector()?);
         let width = NonZeroUsize::new(TEST_EMBD).unwrap();
         let rows2 = NonZeroUsize::new(2).unwrap();
-        let mut out = [0_i32; 2];
+        let mut out = [TokenId::new(0); 2];
 
         for (bad_val, idx) in [
             (f32::NAN, 0usize),
@@ -574,8 +618,9 @@ mod tests {
         ] {
             let mut hidden = make_batch(&[3, 41]);
             hidden[idx] = bad_val;
+            let view = HiddenMatrixView::new(&hidden, rows2, width)?;
             let err = model
-                .dflash_project_output_head_into(&hidden, rows2, width, &mut out)
+                .dflash_project_output_head_into(view, &mut out)
                 .expect_err("non-finite hidden input must be rejected");
             assert!(
                 err.to_string().contains("non-finite"),
@@ -738,7 +783,7 @@ mod tests {
 
         let width = NonZeroUsize::new(TEST_EMBD).unwrap();
         let rows1 = NonZeroUsize::new(1).unwrap();
-        let mut out = [0_i32; 1];
+        let mut out = [TokenId::new(0); 1];
 
         let mut nan_hidden = vec![0.0_f32; TEST_EMBD];
         nan_hidden[0] = 1.0_f32;
@@ -753,8 +798,9 @@ mod tests {
                 Err(err) => return Err(err),
             };
             assert!(nan_model.ensure_output_head_projector()?);
+            let nan_view = HiddenMatrixView::new(&nan_hidden, rows1, width)?;
             let nan_err = nan_model
-                .dflash_project_output_head_into(&nan_hidden, rows1, width, &mut out)
+                .dflash_project_output_head_into(nan_view, &mut out)
                 .expect_err("post-mul_mat NaN logit must fail");
             assert!(
                 nan_err.to_string().contains("NaN logit"),
@@ -763,8 +809,9 @@ mod tests {
 
             let inf_model = open_tiny_model(&neg_inf_gguf, device.as_deref(), n_gpu_layers)?;
             assert!(inf_model.ensure_output_head_projector()?);
+            let inf_view = HiddenMatrixView::new(&neg_inf_hidden, rows1, width)?;
             let inf_err = inf_model
-                .dflash_project_output_head_into(&neg_inf_hidden, rows1, width, &mut out)
+                .dflash_project_output_head_into(inf_view, &mut out)
                 .expect_err("all -inf logits must fail");
             assert!(
                 inf_err.to_string().contains("no finite logits"),
@@ -772,5 +819,25 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn hidden_matrix_view_and_token_id_validate_invariants() {
+        let rows = NonZeroUsize::new(2).unwrap();
+        let width = NonZeroUsize::new(3).unwrap();
+        let vocab = NonZeroUsize::new(4).unwrap();
+        assert!(HiddenMatrixView::new(&[0.0; 5], rows, width).is_err());
+        assert!(HiddenMatrixView::new(&[0.0; 7], rows, width).is_err());
+        assert!(HiddenMatrixView::new(&[], NonZeroUsize::MAX, width).is_err());
+        let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let view = HiddenMatrixView::new(&data, rows, width).unwrap();
+        assert_eq!(view.rows(), rows);
+        assert_eq!(view.width(), width);
+        assert_eq!(view.as_slice(), &data);
+
+        assert!(!TokenId::new(-1).is_valid_for_vocab(vocab));
+        assert!(TokenId::new(0).is_valid_for_vocab(vocab));
+        assert!(TokenId::new(3).is_valid_for_vocab(vocab));
+        assert!(!TokenId::new(4).is_valid_for_vocab(vocab));
     }
 }

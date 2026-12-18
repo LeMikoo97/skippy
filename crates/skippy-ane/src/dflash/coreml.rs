@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use block2::StackBlock;
+use half::f16;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_ml::{
     MLDictionaryFeatureProvider, MLModel, MLMultiArray, MLMultiArrayDataType, MLPredictionOptions,
@@ -19,6 +20,7 @@ use objc2_core_ml::{
 use objc2_foundation::{NSArray, NSNumber, NSString};
 
 use super::super::profile::DFlashProfile;
+use super::super::{BucketRows, ContextSize};
 use crate::coreml_common::{
     ReusableArray, build_input_provider, build_output_options, load_ane_function, provider_ref,
     validate_input_shapes,
@@ -61,16 +63,68 @@ enum BucketOutput {
     HiddenStates(ReusableArray),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BucketIndex(usize);
+
+impl BucketIndex {
+    pub(super) const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BatchedBucketIndex(usize);
+
+impl BatchedBucketIndex {
+    pub(super) const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+pub(super) struct IngestInputs<'a> {
+    pub(super) features: &'a [f16],
+    pub(super) write: &'a [f16],
+    pub(super) ctx_cos: &'a [f16],
+    pub(super) ctx_sin: &'a [f16],
+    pub(super) written_slots: &'a [usize],
+}
+
+pub(super) struct ProposeInputs<'a> {
+    pub(super) bucket_index: BucketIndex,
+    pub(super) features: &'a [f16],
+    pub(super) write: &'a [f16],
+    pub(super) ctx_cos: &'a [f16],
+    pub(super) ctx_sin: &'a [f16],
+    pub(super) anchor: &'a [f16],
+    pub(super) q_cos: &'a [f16],
+    pub(super) q_sin: &'a [f16],
+    pub(super) mask: &'a [f16],
+    pub(super) written_slots: &'a [usize],
+}
+
+pub(super) struct BatchedProposeInputs<'a> {
+    pub(super) bucket_index: BatchedBucketIndex,
+    pub(super) features: &'a [f16],
+    pub(super) write: &'a [f16],
+    pub(super) ctx_cos: &'a [f16],
+    pub(super) ctx_sin: &'a [f16],
+    pub(super) anchor: &'a [f16],
+    pub(super) q_cos: &'a [f16],
+    pub(super) q_sin: &'a [f16],
+    pub(super) mask: &'a [f16],
+    pub(super) written_slots: &'a [&'a [usize]],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ProposeBucketSpec {
     pub function: Option<String>,
     pub batch_lanes: usize,
-    pub rows: usize,
+    pub rows: BucketRows,
 }
 
 struct ProposeBucketModel {
     batch_lanes: usize,
-    rows: usize,
+    rows: BucketRows,
     width: usize,
     model: Retained<MLModel>,
 }
@@ -283,13 +337,14 @@ impl CoreMlModels {
         path: &Path,
         lanes: usize,
         runner_pool_capacity: usize,
-        context: usize,
+        context: ContextSize,
         bucket_specs: &[ProposeBucketSpec],
         ingest_rows: Option<usize>,
         output_kind: OutputKind,
         features_layout: FeaturesLayout,
         profile: &DFlashProfile,
     ) -> Result<(Self, Vec<CoreMlExecScratch>, Vec<CoreMlLaneState>)> {
+        let context = context.get();
         if lanes == 0 || runner_pool_capacity == 0 || bucket_specs.is_empty() {
             bail!("invalid ANE draft model dimensions");
         }
@@ -327,8 +382,8 @@ impl CoreMlModels {
 
             let mut buckets = Vec::with_capacity(b1_specs.len());
             for spec in &b1_specs {
-                if context < spec.rows || spec.rows < 2 {
-                    bail!("invalid ANE draft bucket rows {}", spec.rows);
+                if context < spec.rows.get() {
+                    bail!("invalid ANE draft bucket rows {}", spec.rows.get());
                 }
                 buckets.push(open_propose_bucket(
                     path,
@@ -344,8 +399,8 @@ impl CoreMlModels {
 
             let mut batched_buckets = Vec::with_capacity(batched_specs.len());
             for spec in &batched_specs {
-                if context < spec.rows || spec.rows < 2 {
-                    bail!("invalid ANE draft batched bucket rows {}", spec.rows);
+                if context < spec.rows.get() {
+                    bail!("invalid ANE draft batched bucket rows {}", spec.rows.get());
                 }
                 batched_buckets.push(open_propose_bucket(
                     path,
@@ -400,7 +455,7 @@ impl CoreMlModels {
                     propose_scratch.push(allocate_propose_scratch(
                         context,
                         1,
-                        bucket.rows,
+                        bucket.rows.get(),
                         output_kind,
                         features_layout,
                         profile,
@@ -411,7 +466,7 @@ impl CoreMlModels {
                     batched_propose.push(allocate_propose_scratch(
                         context,
                         bucket.batch_lanes,
-                        bucket.rows,
+                        bucket.rows.get(),
                         output_kind,
                         features_layout,
                         profile,
@@ -522,7 +577,7 @@ impl CoreMlModels {
 
     pub(super) fn bucket_rows(&self) -> Vec<usize> {
         match self {
-            Self::Live(live) => live.buckets.iter().map(|b| b.rows).collect(),
+            Self::Live(live) => live.buckets.iter().map(|b| b.rows.get()).collect(),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock.bucket_rows.clone(),
         }
@@ -533,7 +588,7 @@ impl CoreMlModels {
             Self::Live(live) => live
                 .batched_buckets
                 .iter()
-                .map(|b| (b.batch_lanes, b.rows))
+                .map(|b| (b.batch_lanes, b.rows.get()))
                 .collect(),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock.batched_buckets.clone(),
@@ -556,7 +611,7 @@ impl CoreMlModels {
             Self::Live(live) => live
                 .batched_buckets
                 .iter()
-                .any(|b| b.batch_lanes == batch_lanes && b.rows == rows),
+                .any(|b| b.batch_lanes == batch_lanes && b.rows.get() == rows),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock.batched_buckets.contains(&(batch_lanes, rows)),
         }
@@ -566,14 +621,12 @@ impl CoreMlModels {
         &self,
         batch_lanes: usize,
         max_tokens: usize,
-    ) -> Option<usize> {
-        match self {
+    ) -> Option<BatchedBucketIndex> {
+        let idx = match self {
             Self::Live(live) => live
                 .batched_buckets
                 .iter()
-                .position(|b| {
-                    b.batch_lanes == batch_lanes && b.rows.saturating_sub(1) >= max_tokens
-                })
+                .position(|b| b.batch_lanes == batch_lanes && b.rows.max_proposals() >= max_tokens)
                 .or_else(|| {
                     live.batched_buckets
                         .iter()
@@ -589,7 +642,8 @@ impl CoreMlModels {
                         .iter()
                         .rposition(|&(b, _)| b == batch_lanes)
                 }),
-        }
+        };
+        idx.map(BatchedBucketIndex)
     }
 
     pub(super) fn max_proposals(&self) -> usize {
@@ -597,7 +651,7 @@ impl CoreMlModels {
             Self::Live(live) => live
                 .buckets
                 .last()
-                .map(|b| b.rows.saturating_sub(1))
+                .map(|b| b.rows.max_proposals())
                 .unwrap_or(0),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock
@@ -608,12 +662,12 @@ impl CoreMlModels {
         }
     }
 
-    pub(super) fn bucket_index_for(&self, max_tokens: usize) -> usize {
-        match self {
+    pub(super) fn bucket_index_for(&self, max_tokens: usize) -> BucketIndex {
+        let idx = match self {
             Self::Live(live) => live
                 .buckets
                 .iter()
-                .position(|b| b.rows.saturating_sub(1) >= max_tokens)
+                .position(|b| b.rows.max_proposals() >= max_tokens)
                 .unwrap_or_else(|| live.buckets.len() - 1),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock
@@ -621,7 +675,8 @@ impl CoreMlModels {
                 .iter()
                 .position(|&rows| rows.saturating_sub(1) >= max_tokens)
                 .unwrap_or_else(|| mock.bucket_rows.len() - 1),
-        }
+        };
+        BucketIndex(idx)
     }
 
     pub(super) fn is_body_only(&self) -> bool {
@@ -675,19 +730,11 @@ impl CoreMlModels {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Core ML ingest inputs plus mutated ring slots for dirty-slot KV tracking"
-    )]
     pub(super) fn predict_ingest(
         &self,
         scratch: &mut CoreMlExecScratch,
         lane_state: &mut CoreMlLaneState,
-        features: &[u16],
-        write: &[u16],
-        ctx_cos: &[u16],
-        ctx_sin: &[u16],
-        written_slots: &[usize],
+        inputs: &IngestInputs<'_>,
     ) -> Result<()> {
         match self {
             Self::Live(live) => {
@@ -701,10 +748,10 @@ impl CoreMlModels {
                     .context("ANE draft ingest scratch missing")?;
                 let state = lane_state.live_state()?;
                 autoreleasepool(|_| {
-                    ingest.input_features.write_fp16_bits(features)?;
-                    ingest.input_write.write_fp16_bits(write)?;
-                    ingest.input_ctx_cos.write_fp16_bits(ctx_cos)?;
-                    ingest.input_ctx_sin.write_fp16_bits(ctx_sin)?;
+                    ingest.input_features.write_fp16(inputs.features)?;
+                    ingest.input_write.write_fp16(inputs.write)?;
+                    ingest.input_ctx_cos.write_fp16(inputs.ctx_cos)?;
+                    ingest.input_ctx_sin.write_fp16(inputs.ctx_sin)?;
                     let _ = unsafe {
                         model.predictionFromFeatures_usingState_options_error(
                             provider_ref(&ingest.provider),
@@ -717,7 +764,7 @@ impl CoreMlModels {
                     })?;
                     Ok::<(), anyhow::Error>(())
                 })?;
-                lane_state.mark_written(written_slots);
+                lane_state.mark_written(inputs.written_slots);
                 Ok(())
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -728,31 +775,19 @@ impl CoreMlModels {
                 if let Some(hook) = &mock.on_ingest {
                     hook();
                 }
-                lane_state.mark_written(written_slots);
+                lane_state.mark_written(inputs.written_slots);
                 Ok(())
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Core ML's fixed model inputs form the ABI"
-    )]
     pub(super) fn predict(
         &self,
         scratch: &mut CoreMlExecScratch,
         lane_state: &mut CoreMlLaneState,
-        bucket_index: usize,
-        features: &[u16],
-        write: &[u16],
-        ctx_cos: &[u16],
-        ctx_sin: &[u16],
-        anchor: &[u16],
-        q_cos: &[u16],
-        q_sin: &[u16],
-        mask: &[u16],
-        written_slots: &[usize],
+        inputs: &ProposeInputs<'_>,
     ) -> Result<PredictOutput> {
+        let bucket_index = inputs.bucket_index.as_usize();
         match self {
             Self::Live(live) => {
                 let bucket = live
@@ -764,17 +799,17 @@ impl CoreMlModels {
                     .get_mut(bucket_index)
                     .context("ANE draft bucket scratch index is invalid")?;
                 let state = lane_state.live_state()?;
-                let rows = bucket.rows;
+                let out_rows = bucket.rows.max_proposals();
                 let width = bucket.width;
                 let predicted = autoreleasepool(|_| {
-                    bucket_scratch.input_features.write_fp16_bits(features)?;
-                    bucket_scratch.input_write.write_fp16_bits(write)?;
-                    bucket_scratch.input_ctx_cos.write_fp16_bits(ctx_cos)?;
-                    bucket_scratch.input_ctx_sin.write_fp16_bits(ctx_sin)?;
-                    bucket_scratch.input_anchor.write_fp16_bits(anchor)?;
-                    bucket_scratch.input_q_cos.write_fp16_bits(q_cos)?;
-                    bucket_scratch.input_q_sin.write_fp16_bits(q_sin)?;
-                    bucket_scratch.input_mask.write_fp16_bits(mask)?;
+                    bucket_scratch.input_features.write_fp16(inputs.features)?;
+                    bucket_scratch.input_write.write_fp16(inputs.write)?;
+                    bucket_scratch.input_ctx_cos.write_fp16(inputs.ctx_cos)?;
+                    bucket_scratch.input_ctx_sin.write_fp16(inputs.ctx_sin)?;
+                    bucket_scratch.input_anchor.write_fp16(inputs.anchor)?;
+                    bucket_scratch.input_q_cos.write_fp16(inputs.q_cos)?;
+                    bucket_scratch.input_q_sin.write_fp16(inputs.q_sin)?;
+                    bucket_scratch.input_mask.write_fp16(inputs.mask)?;
                     let output = unsafe {
                         bucket
                             .model
@@ -792,13 +827,13 @@ impl CoreMlModels {
                         BucketOutput::HiddenStates(backing) => read_hidden_output(
                             backing,
                             output.as_ref(),
-                            rows - 1,
+                            out_rows,
                             width,
                             "ANE draft",
                         ),
                     }
                 })?;
-                lane_state.mark_written(written_slots);
+                lane_state.mark_written(inputs.written_slots);
                 Ok(predicted)
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -809,31 +844,20 @@ impl CoreMlModels {
                 if let Some(hook) = &mock.on_predict {
                     hook();
                 }
-                lane_state.mark_written(written_slots);
+                lane_state.mark_written(inputs.written_slots);
                 Ok(mock.canned_output.clone())
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Core ML's fixed batched model inputs and per-lane states form the ABI"
-    )]
     pub(super) fn predict_batched(
         &self,
         scratch: &mut CoreMlExecScratch,
         lane_states: &mut [&mut CoreMlLaneState],
-        batched_bucket_index: usize,
-        features: &[u16],
-        write: &[u16],
-        ctx_cos: &[u16],
-        ctx_sin: &[u16],
-        anchor: &[u16],
-        q_cos: &[u16],
-        q_sin: &[u16],
-        mask: &[u16],
-        written_slots: &[&[usize]],
+        inputs: &BatchedProposeInputs<'_>,
     ) -> Result<Vec<PredictOutput>> {
+        let batched_bucket_index = inputs.bucket_index.as_usize();
+        let written_slots = inputs.written_slots;
         match self {
             Self::Live(live) => {
                 let bucket = live
@@ -856,9 +880,8 @@ impl CoreMlModels {
                     .iter_mut()
                     .find(|entry| entry.batch_lanes == batch_lanes)
                     .context("ANE draft batched MLState missing")?;
-                let rows = bucket.rows;
                 let width = bucket.width;
-                let out_rows = rows - 1;
+                let out_rows = bucket.rows.max_proposals();
                 let dirty_slots = &mut scratch.dirty_slots_scratch[..batch_lanes];
                 for ((residency, lane_state), dirty) in batched_slot
                     .residency
@@ -903,14 +926,14 @@ impl CoreMlModels {
                 let _ = sync_in_bytes;
 
                 let run_res = autoreleasepool(|_| -> Result<(Vec<PredictOutput>, usize)> {
-                    bucket_scratch.input_features.write_fp16_bits(features)?;
-                    bucket_scratch.input_write.write_fp16_bits(write)?;
-                    bucket_scratch.input_ctx_cos.write_fp16_bits(ctx_cos)?;
-                    bucket_scratch.input_ctx_sin.write_fp16_bits(ctx_sin)?;
-                    bucket_scratch.input_anchor.write_fp16_bits(anchor)?;
-                    bucket_scratch.input_q_cos.write_fp16_bits(q_cos)?;
-                    bucket_scratch.input_q_sin.write_fp16_bits(q_sin)?;
-                    bucket_scratch.input_mask.write_fp16_bits(mask)?;
+                    bucket_scratch.input_features.write_fp16(inputs.features)?;
+                    bucket_scratch.input_write.write_fp16(inputs.write)?;
+                    bucket_scratch.input_ctx_cos.write_fp16(inputs.ctx_cos)?;
+                    bucket_scratch.input_ctx_sin.write_fp16(inputs.ctx_sin)?;
+                    bucket_scratch.input_anchor.write_fp16(inputs.anchor)?;
+                    bucket_scratch.input_q_cos.write_fp16(inputs.q_cos)?;
+                    bucket_scratch.input_q_sin.write_fp16(inputs.q_sin)?;
+                    bucket_scratch.input_mask.write_fp16(inputs.mask)?;
                     let output = unsafe {
                         bucket
                             .model
@@ -1614,7 +1637,7 @@ fn open_propose_bucket(
     function_name: Option<&str>,
     context: usize,
     batch_lanes: usize,
-    rows: usize,
+    rows: BucketRows,
     output_kind: OutputKind,
     features_layout: FeaturesLayout,
     profile: &DFlashProfile,
@@ -1624,7 +1647,7 @@ fn open_propose_bucket(
         &model,
         context,
         batch_lanes,
-        rows,
+        rows.get(),
         output_kind,
         features_layout,
         profile,

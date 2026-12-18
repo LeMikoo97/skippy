@@ -603,23 +603,18 @@ impl RuntimeState {
 
     pub(crate) fn dflash_project_output_head_batch(
         &self,
-        hidden: &[f32],
-        rows: usize,
-        width: usize,
-    ) -> Result<Vec<i32>> {
-        self.model
-            .dflash_project_output_head_batch(hidden, rows, width)
+        hidden: skippy_runtime::HiddenMatrixView<'_>,
+    ) -> Result<Vec<skippy_runtime::TokenId>> {
+        self.model.dflash_project_output_head_batch(hidden)
     }
 
     pub(crate) fn dflash_project_output_head_into(
         &self,
-        hidden: &[f32],
-        rows: std::num::NonZeroUsize,
-        width: std::num::NonZeroUsize,
-        out_tokens: &mut [i32],
+        hidden: skippy_runtime::HiddenMatrixView<'_>,
+        out_tokens: &mut [skippy_runtime::TokenId],
     ) -> Result<()> {
         self.model
-            .dflash_project_output_head_into(hidden, rows, width, out_tokens)
+            .dflash_project_output_head_into(hidden, out_tokens)
     }
 
     pub(crate) fn dflash_off_primary_telemetry(

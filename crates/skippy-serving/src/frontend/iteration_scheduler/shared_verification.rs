@@ -400,23 +400,24 @@ pub(crate) fn resolve_single_pending_projection(
     let proposal_tokens = match body {
         Some(skippy_runtime::OffPrimaryDraftOutput::Tokens(tokens)) => tokens,
         Some(skippy_runtime::OffPrimaryDraftOutput::Hidden(batch)) => {
-            let rows = batch.rows().get();
-            let width = batch.width().get();
-            let vocabulary = batch.vocabulary().get();
+            let vocabulary = batch.vocabulary();
             let started = Instant::now();
             let tokens = runtime
-                .dflash_project_output_head_batch(batch.as_slice(), rows, width)
+                .dflash_project_output_head_batch(batch.as_view())
                 .map_err(openai_backend_error)?;
             head_project_ms = started.elapsed().as_secs_f64() * 1000.0;
             if tokens
                 .iter()
-                .any(|&token| token < 0 || token as usize >= vocabulary)
+                .any(|token| !token.is_valid_for_vocab(vocabulary))
             {
                 return Err(InferenceError::backend(
                     "off-primary DFlash returned a token outside the target vocabulary",
                 ));
             }
             tokens
+                .into_iter()
+                .map(skippy_runtime::TokenId::as_raw)
+                .collect()
         }
         None => return Ok(None),
     };
@@ -898,19 +899,22 @@ impl SchedulerWorker {
                     }
                     &self.projection_scratch
                 };
-                self.projection_tokens_scratch.resize(total_rows, 0);
+                self.projection_tokens_scratch
+                    .resize(total_rows, skippy_runtime::TokenId::new(0));
                 let project_started = Instant::now();
                 let span = ActiveSpan::start(
                     self.telemetry.as_ref(),
                     "stage.batched_output_head_project",
                     SpanLevel::Debug,
                 );
-                let projected = runtime.dflash_project_output_head_into(
-                    hidden_input,
-                    total_rows_nz,
-                    width,
-                    &mut self.projection_tokens_scratch[..total_rows],
-                );
+                let projected =
+                    skippy_runtime::HiddenMatrixView::new(hidden_input, total_rows_nz, width)
+                        .and_then(|view| {
+                            runtime.dflash_project_output_head_into(
+                                view,
+                                &mut self.projection_tokens_scratch[..total_rows],
+                            )
+                        });
                 span.end();
                 let head_project_elapsed = project_started.elapsed();
                 let head_project_ms = head_project_elapsed.as_secs_f64() * 1000.0;
@@ -921,13 +925,13 @@ impl SchedulerWorker {
                         let mut offset = 0usize;
                         for slice in &hidden_slices {
                             let rows = slice.batch.rows().get();
-                            let vocabulary = slice.batch.vocabulary().get();
+                            let vocabulary = slice.batch.vocabulary();
                             let end = offset + rows;
                             let lane_tokens = &self.projection_tokens_scratch[offset..end];
                             offset = end;
                             if lane_tokens
                                 .iter()
-                                .any(|&token| token < 0 || token as usize >= vocabulary)
+                                .any(|token| !token.is_valid_for_vocab(vocabulary))
                             {
                                 lane_errors[slice.op_index] = Some(InferenceError::backend(
                                     "off-primary DFlash returned a token outside the target vocabulary",
@@ -937,7 +941,12 @@ impl SchedulerWorker {
                             }
                             let mut inputs = Vec::with_capacity(rows + 1);
                             inputs.push(slice.anchor);
-                            inputs.extend_from_slice(lane_tokens);
+                            inputs.extend(
+                                lane_tokens
+                                    .iter()
+                                    .copied()
+                                    .map(skippy_runtime::TokenId::as_raw),
+                            );
                             valid[slice.op_index].request.token_ids = inputs;
                             lane_head_project_ms[slice.op_index] =
                                 head_project_ms * (rows as f64 / total_rows as f64);
