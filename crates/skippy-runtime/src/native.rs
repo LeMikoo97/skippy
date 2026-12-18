@@ -143,6 +143,7 @@ pub(crate) struct StageModelInner {
     /// Cleared strictly before `skippy_model_free`.
     pub(crate) output_head_projector:
         std::sync::Mutex<Option<crate::dflash::output_head::NativeOutputHeadProjector>>,
+    pub(crate) has_output_head_projector: std::sync::atomic::AtomicBool,
     receipt_recorder: receipts::InstalledRecorder,
 }
 
@@ -279,6 +280,7 @@ impl StageModel {
                 dflash: None,
                 dflash_capture: None,
                 output_head_projector: std::sync::Mutex::new(None),
+                has_output_head_projector: std::sync::atomic::AtomicBool::new(false),
                 receipt_recorder: Default::default(),
             }),
             media: None,
@@ -455,6 +457,7 @@ impl StageModel {
                 dflash: None,
                 dflash_capture: None,
                 output_head_projector: std::sync::Mutex::new(None),
+                has_output_head_projector: std::sync::atomic::AtomicBool::new(false),
                 receipt_recorder: Default::default(),
             }),
             media: None,
@@ -1456,6 +1459,8 @@ impl Drop for StageModelInner {
         // model's context/model. Free them strictly before `skippy_model_free`.
         self.dflash.take();
         self.dflash_capture.take();
+        self.has_output_head_projector
+            .store(false, std::sync::atomic::Ordering::Release);
         *self
             .output_head_projector
             .get_mut()

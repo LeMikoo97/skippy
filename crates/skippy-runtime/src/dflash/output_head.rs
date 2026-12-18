@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 use std::ptr::{self, NonNull};
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
 use skippy_ffi::Opaque;
@@ -12,11 +12,11 @@ use crate::native::StageModelInner;
 
 /// Projects target hidden states `[rows, hidden_width]` through the target
 /// model's output head and returns the argmax token ID per row.
-pub trait TargetOutputHeadProjector: Send + Sync {
+pub trait TargetOutputHeadProjector: Send {
     fn hidden_width(&self) -> NonZeroUsize;
     fn vocabulary_size(&self) -> NonZeroUsize;
     fn project_argmax_into(
-        &self,
+        &mut self,
         hidden: &[f32],
         rows: NonZeroUsize,
         out_tokens: &mut [i32],
@@ -29,9 +29,10 @@ struct NativeHeadHandle {
     argmax_fn: skippy_ffi::SkippyOutputHeadProjectorArgmaxFn,
 }
 
-// SAFETY: Access to `raw` is serialized by `NativeOutputHeadProjector`'s
-// `Mutex`, and `StageModelInner::drop` clears `output_head_projector` strictly
-// before `skippy_model_free` releases the target model.
+// SAFETY: Access to `raw` is serialized by `StageModelInner`'s
+// `output_head_projector` mutex, and `StageModelInner::drop` clears
+// `output_head_projector` strictly before `skippy_model_free` releases the
+// target model.
 unsafe impl Send for NativeHeadHandle {}
 
 impl NativeHeadHandle {
@@ -90,7 +91,7 @@ impl Drop for NativeHeadHandle {
 }
 
 pub(crate) struct NativeOutputHeadProjector {
-    handle: Mutex<NativeHeadHandle>,
+    handle: NativeHeadHandle,
     hidden_width: NonZeroUsize,
     vocabulary_size: NonZeroUsize,
 }
@@ -105,7 +106,7 @@ impl NativeOutputHeadProjector {
             return Ok(None);
         };
         Ok(Some(Self {
-            handle: Mutex::new(handle),
+            handle,
             hidden_width,
             vocabulary_size,
         }))
@@ -140,7 +141,7 @@ impl NativeOutputHeadProjector {
     }
 
     pub(crate) fn project_argmax_batch(
-        &self,
+        &mut self,
         hidden: &[f32],
         rows: usize,
         width: usize,
@@ -173,7 +174,7 @@ impl TargetOutputHeadProjector for NativeOutputHeadProjector {
     }
 
     fn project_argmax_into(
-        &self,
+        &mut self,
         hidden: &[f32],
         rows: NonZeroUsize,
         out_tokens: &mut [i32],
@@ -196,11 +197,8 @@ impl TargetOutputHeadProjector for NativeOutputHeadProjector {
                 rows
             );
         }
-        let mut handle = self
-            .handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        handle.project_argmax_into(hidden, rows, self.hidden_width, out_tokens)
+        self.handle
+            .project_argmax_into(hidden, rows, self.hidden_width, out_tokens)
     }
 }
 
@@ -214,17 +212,20 @@ impl StageModelInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_some() {
+            self.has_output_head_projector
+                .store(true, Ordering::Release);
             return Ok(true);
         }
-        *guard = NativeOutputHeadProjector::try_open_for_target_ctx(target_ctx)?;
-        Ok(guard.is_some())
+        let opened = NativeOutputHeadProjector::try_open_for_target_ctx(target_ctx)?;
+        let present = opened.is_some();
+        *guard = opened;
+        self.has_output_head_projector
+            .store(present, Ordering::Release);
+        Ok(present)
     }
 
     pub(crate) fn has_output_head_projector(&self) -> bool {
-        self.output_head_projector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+        self.has_output_head_projector.load(Ordering::Acquire)
     }
 
     pub(crate) fn project_output_head_into(
@@ -234,12 +235,12 @@ impl StageModelInner {
         width: NonZeroUsize,
         out_tokens: &mut [i32],
     ) -> Result<()> {
-        let guard = self
+        let mut guard = self
             .output_head_projector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let projector = guard
-            .as_ref()
+            .as_mut()
             .context("no native output-head projector attached for batched DFlash projection")?;
         if width != projector.hidden_width() {
             bail!(
@@ -256,12 +257,12 @@ impl StageModelInner {
         rows: usize,
         width: usize,
     ) -> Result<Vec<i32>> {
-        let guard = self
+        let mut guard = self
             .output_head_projector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let projector = guard
-            .as_ref()
+            .as_mut()
             .context("no native output-head projector attached for batched DFlash projection")?;
         projector.project_argmax_batch(hidden, rows, width)
     }
@@ -508,12 +509,11 @@ mod tests {
             configs.push((Some(gpu.name.clone()), 99));
         }
 
-        // Cover >32 distinct row counts (evicting cached graphs) plus geometric
-        // arena growth (>64 rows) and shrinking oscillations.
+        // Cover 1..=36 plus chunk boundaries and oscillating >64 row batches.
         let mut row_counts: Vec<usize> = (1..=36).collect();
-        row_counts.extend([64, 1, 65, 3, 128, 17, 2, 100, 7]);
+        row_counts.extend([4, 64, 65, 4, 128, 1, 200, 4, 64]);
         let width = NonZeroUsize::new(TEST_EMBD).unwrap();
-        let mut out = vec![0_i32; 128];
+        let mut out = vec![0_i32; 200];
 
         for (device, n_gpu_layers) in configs {
             let model = match open_tiny_model(&gguf, device.as_deref(), n_gpu_layers) {
@@ -552,6 +552,9 @@ mod tests {
         write_tiny_llama_gguf(&gguf)?;
 
         let model = open_tiny_model(&gguf, Some("CPU"), 0)?;
+        let model_ctx_fn = skippy_ffi::skippy_model_llama_context_fn()
+            .context("missing skippy_model_llama_context")?;
+        assert!(!unsafe { (model_ctx_fn)(model.raw_model()) }.is_null());
         assert!(model.ensure_output_head_projector()?);
         let width = NonZeroUsize::new(TEST_EMBD).unwrap();
         let rows2 = NonZeroUsize::new(2).unwrap();
@@ -594,7 +597,7 @@ mod tests {
         assert!(!ctx.is_null());
         err_ptr = ptr::null_mut();
         assert_eq!(
-            unsafe { (create_fn)(ctx, &mut raw_proj, &mut err_ptr) },
+            unsafe { (create_fn)(ctx.cast(), &mut raw_proj, &mut err_ptr) },
             skippy_ffi::Status::Ok
         );
         crate::error::free_error(err_ptr);
@@ -651,6 +654,47 @@ mod tests {
                 "expected {expect_substr:?} in {err:#}"
             );
         }
+
+        // Unaligned input and output pointers must be rejected before FFI use.
+        let unaligned_in = [0.0_f32; TEST_EMBD + 1];
+        err_ptr = ptr::null_mut();
+        let status = unsafe {
+            (argmax_fn)(
+                raw_proj,
+                unaligned_in.as_ptr().cast::<u8>().add(1).cast::<f32>(),
+                1,
+                TEST_EMBD,
+                dummy_out.as_mut_ptr(),
+                1,
+                &mut err_ptr,
+            )
+        };
+        assert_eq!(status, skippy_ffi::Status::InvalidArgument);
+        let err = crate::error::ensure_ok(status, err_ptr).unwrap_err();
+        assert!(
+            err.to_string().contains("aligned"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut unaligned_out = [0_i32; 2];
+        err_ptr = ptr::null_mut();
+        let status = unsafe {
+            (argmax_fn)(
+                raw_proj,
+                dummy_in.as_ptr(),
+                1,
+                TEST_EMBD,
+                unaligned_out.as_mut_ptr().cast::<u8>().add(1).cast::<i32>(),
+                1,
+                &mut err_ptr,
+            )
+        };
+        assert_eq!(status, skippy_ffi::Status::InvalidArgument);
+        let err = crate::error::ensure_ok(status, err_ptr).unwrap_err();
+        assert!(
+            err.to_string().contains("aligned"),
+            "unexpected error: {err:#}"
+        );
 
         unsafe { (free_fn)(raw_proj) };
         // Explicitly drop session before model to exercise teardown ordering too.

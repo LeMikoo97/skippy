@@ -425,6 +425,9 @@ pub type SkippyVerifyBatchSampledFn = unsafe extern "C" fn(
     out_error: *mut *mut Error,
 ) -> Status;
 
+pub type SkippyModelLlamaContextFn =
+    unsafe extern "C" fn(model: *const Model) -> *const bindings::skippy::llama_context;
+
 pub type SkippyOutputHeadProjectorCreateFn = unsafe extern "C" fn(
     target_ctx: *const bindings::skippy::llama_context,
     out_projector: *mut *mut OutputHeadProjector,

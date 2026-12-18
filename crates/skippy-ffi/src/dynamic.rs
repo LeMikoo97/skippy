@@ -21,7 +21,7 @@ use crate::{
     MtmdInputChunkType, MtmdInputChunks, MtmdInputText, NativeMtpDraft, NativeRuntimeLoadError,
     NgramCache, Opaque, OutputHeadProjector, ReceiptAnchor, ReceiptGlueRequest, ReceiptMemoryFn,
     ReceiptReplayStep, ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig, SamplingConfig, Session,
-    SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn,
+    SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn, SkippyModelLlamaContextFn,
     SkippyOutputHeadProjectorArgmaxFn, SkippyOutputHeadProjectorCreateFn,
     SkippyOutputHeadProjectorFreeFn, SkippySessionExportResidentFullStateFn,
     SkippyVerifyBatchSampledFn, StagePlan, StagePlanDescV1, StagePlanProfileDescV1,
@@ -724,6 +724,13 @@ pub fn skippy_verify_batch_sampled_fn() -> Option<SkippyVerifyBatchSampledFn> {
     })
 }
 
+pub fn skippy_model_llama_context_fn() -> Option<SkippyModelLlamaContextFn> {
+    static CACHE: OnceLock<Option<SkippyModelLlamaContextFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        symbols().lookup_optional::<SkippyModelLlamaContextFn>(b"skippy_model_llama_context\0")
+    })
+}
+
 pub fn skippy_output_head_projector_create_fn() -> Option<SkippyOutputHeadProjectorCreateFn> {
     static CACHE: OnceLock<Option<SkippyOutputHeadProjectorCreateFn>> = OnceLock::new();
     *CACHE.get_or_init(|| {
@@ -927,6 +934,16 @@ pub unsafe fn skippy_verify_batch_sampled(
         return Status::Unsupported;
     };
     unsafe { function(requests, request_count, out_error) }
+}
+
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn skippy_model_llama_context(
+    model: *const Model,
+) -> *const crate::bindings::skippy::llama_context {
+    let Some(function) = skippy_model_llama_context_fn() else {
+        return std::ptr::null();
+    };
+    unsafe { function(model) }
 }
 
 #[allow(clippy::missing_safety_doc)]

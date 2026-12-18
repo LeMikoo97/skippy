@@ -2058,6 +2058,14 @@ impl StageModel {
         if !self.has_native_model() {
             return Ok(false);
         }
+        if let Some(model_ctx_fn) = skippy_ffi::skippy_model_llama_context_fn() {
+            let target_ctx = unsafe { (model_ctx_fn)(self.raw_model()) };
+            if !target_ctx.is_null() {
+                return self
+                    .inner
+                    .ensure_output_head_projector_with_ctx(target_ctx.cast_mut().cast());
+            }
+        }
         let probe = self.create_session()?;
         let target_ctx: *mut Opaque =
             unsafe { skippy_ffi::skippy_session_llama_context(probe.raw) }.cast();

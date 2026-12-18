@@ -12,7 +12,7 @@ use crate::{Error, Model, Opaque, RuntimeConfig, SkippyRuntimeEventReporterV1, S
 #[cfg(not(feature = "dynamic-runtime"))]
 use crate::{
     LlamaPerfContextData, LlamaPerfContextFn, SkippyDecodeStepSampledMtpFn,
-    SkippyModelAttachMtpDraftModelFn, SkippyOutputHeadProjectorArgmaxFn,
+    SkippyModelAttachMtpDraftModelFn, SkippyModelLlamaContextFn, SkippyOutputHeadProjectorArgmaxFn,
     SkippyOutputHeadProjectorCreateFn, SkippyOutputHeadProjectorFreeFn,
     SkippySessionExportResidentFullStateFn, SkippySetGpuCommandTimingCallbackFn,
     SkippySetNativeSpanCallbackFn, SkippySetTraceTagFn, SkippyVerifyBatchSampledFn,
@@ -407,6 +407,11 @@ pub fn skippy_session_export_resident_full_state_fn()
 #[cfg(not(feature = "dynamic-runtime"))]
 pub fn skippy_verify_batch_sampled_fn() -> Option<SkippyVerifyBatchSampledFn> {
     Some(static_bindings::skippy_verify_batch_sampled)
+}
+
+#[cfg(not(feature = "dynamic-runtime"))]
+pub fn skippy_model_llama_context_fn() -> Option<SkippyModelLlamaContextFn> {
+    Some(static_bindings::skippy_model_llama_context)
 }
 
 #[cfg(not(feature = "dynamic-runtime"))]
