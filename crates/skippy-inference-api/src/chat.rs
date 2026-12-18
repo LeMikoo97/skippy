@@ -64,7 +64,8 @@ where
     serde::Serialize::serialize(messages.as_deref().unwrap_or(&[]), serializer)
 }
 
-pub(crate) fn validate_chat_thinking(thinking: Option<&Value>) -> Result<(), InferenceError> {
+#[doc(hidden)]
+pub fn validate_chat_thinking(thinking: Option<&Value>) -> Result<(), InferenceError> {
     if thinking.is_some_and(|value| !value.is_null()) {
         return Err(InferenceError::invalid_request(
             "thinking is not a Chat Completions reasoning control; use reasoning_effort",

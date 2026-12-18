@@ -1,10 +1,12 @@
 //! Capture resident prefixes for optional persistence between scheduler work turns.
 use super::*;
-use crate::runtime_state::RuntimeState;
+use crate::runtime_state::{CaptureStep, RuntimeState};
 
+mod flush;
 mod kv_chunks;
 mod work;
 
+pub(crate) use flush::{FlushLimits, ShutdownFlush};
 pub(in crate::kv_integration) use work::NativeCapturePayload;
 
 #[derive(Debug)]
@@ -110,25 +112,44 @@ impl KvStageIntegration {
         runtime.drop_resident_prefix_sequence(session, victim.value.seq_id)
     }
 
+    /// Queue a capture of `identity` for the scheduler to run between work
+    /// turns. `urgency` is what the step policy may hold the capture for: a
+    /// request's prompt boundary or finished turn, or a grid boundary.
+    /// Every offer a request or the idle runtime makes passes through here,
+    /// so `turn_persistence = "off"` is one check: nothing is captured,
+    /// while restore from the disk tier is unchanged.
     pub(crate) fn offer_prefix_capture(
         self: &Arc<Self>,
         runtime: &mut RuntimeState,
         session_id: &str,
         identity: PrefillKvIdentity,
-        preferred: bool,
+        urgency: CacheCaptureUrgency,
     ) {
+        if self.turn_persistence == TurnPersistenceTrigger::Off {
+            return;
+        }
         let cache = Arc::downgrade(self);
         let mut capture = None;
-        runtime.offer_prefix_capture(session_id, preferred, move |runtime, session| {
+        runtime.offer_prefix_capture(session_id, urgency, move |runtime, session| {
             let Some(cache) = cache.upgrade() else {
-                return std::ops::ControlFlow::Break(());
+                return CaptureStep::Break { copied: 0 };
             };
-            match cache.advance_prefix_capture(runtime, session, &identity, &mut capture) {
-                Ok(std::ops::ControlFlow::Continue(())) => std::ops::ControlFlow::Continue(()),
-                Ok(std::ops::ControlFlow::Break(_)) => std::ops::ControlFlow::Break(()),
+            match cache.advance_prefix_capture(
+                runtime,
+                session,
+                &identity.namespace,
+                &identity.token_ids,
+                &mut capture,
+                None,
+            ) {
+                Ok(std::ops::ControlFlow::Continue(progress)) => CaptureStep::Continue {
+                    copied: progress.copied,
+                    next: progress.next,
+                },
+                Ok(std::ops::ControlFlow::Break(_)) => CaptureStep::Break { copied: 0 },
                 Err(error) => {
                     tracing::debug!(%error, "durable prefix capture abandoned");
-                    std::ops::ControlFlow::Break(())
+                    CaptureStep::Break { copied: 0 }
                 }
             }
         });
@@ -151,8 +172,15 @@ impl KvStageIntegration {
             }
         };
         let result = loop {
-            match self.advance_prefix_capture(runtime, session, identity, &mut capture) {
-                Ok(std::ops::ControlFlow::Continue(())) => {}
+            match self.advance_prefix_capture(
+                runtime,
+                session,
+                &identity.namespace,
+                &identity.token_ids,
+                &mut capture,
+                None,
+            ) {
+                Ok(std::ops::ControlFlow::Continue(_)) => {}
                 Ok(std::ops::ControlFlow::Break(committed)) => break Ok(committed),
                 Err(error) => break Err(error),
             }
@@ -198,6 +226,7 @@ mod tests {
                 shared_prefix_record_limit: 2,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..StageConfig::default()
         };

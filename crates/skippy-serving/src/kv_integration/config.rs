@@ -18,8 +18,8 @@ use skippy_runtime::{ModelStateKind, RuntimeKvPageDesc};
 use super::{
     EXACT_STATE_RECORD_CAPACITY, EXACT_STATE_RECORD_QUEUE_BYTES, ExactStateAdmissionBudget,
     ExactStateByteLimits, KvLifecycleEvent, KvLifecycleObserver, KvStageIntegration,
-    PendingExactStateRecord, RadixExactEntry, ResidentSequencePool, StageKvMode,
-    StagePrefixCachePayload, output_tokens::OutputTokenCache,
+    PendingExactStateRecord, RadixExactEntry, ResidentSequencePool, SchedulerL3EvictionRanker,
+    StageKvMode, StagePrefixCachePayload, output_tokens::OutputTokenCache,
 };
 
 use super::cache_payload::{durable_cache_payload, effective_cache_payload};
@@ -139,6 +139,24 @@ impl KvStageIntegration {
                     message: "Skippy L2 host-RAM cache disabled for this model stage".to_string(),
                     context: Some(format!(
                         "stage_id={} model_id={} reason=L2 requires an active L3 cache",
+                        config.stage_id, config.model_id
+                    )),
+                },
+            );
+        }
+        // The per-model budget caps a model's share of the L3 root; with no
+        // disk tier there is no root and nothing for it to bound.
+        let model_disk_budget = cache_config
+            .persistence
+            .as_ref()
+            .and_then(|policy| policy.model_disk_budget);
+        if model_disk_budget.is_some() && l3_manager.is_none() {
+            let _ = skippy_events::diagnostics::emit(
+                skippy_events::diagnostics::ServingDiagnostic::Warning {
+                    message: "Skippy per-model disk cache budget inert for this model stage"
+                        .to_string(),
+                    context: Some(format!(
+                        "stage_id={} model_id={} reason=the per-model disk budget requires the disk tier (--kv-cache-disk)",
                         config.stage_id, config.model_id
                     )),
                 },
@@ -348,11 +366,13 @@ impl KvStageIntegration {
         if let Some(observer) = observer.as_ref() {
             observer.observe(KvLifecycleEvent::KvInitCompleted);
         }
+        let shutdown_deadline: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
         let exact_state_record_worker = Arc::new(super::ExactStateRecordWorker::new(
             exact_state_record_tx,
             exact_state_record_task,
             durable_spill_task,
             durable_spill_tx,
+            Arc::clone(&shutdown_deadline),
         ));
         let integration = Self {
             mode,
@@ -366,9 +386,18 @@ impl KvStageIntegration {
             checkpoint_policy,
             shared_checkpoint_align: shared_checkpoint_align(config),
             prefill_admission,
+            record_format: cache_config.record_format(),
+            turn_persistence: cache_config.turn_persistence(),
             inflight_records,
             resident_config,
             retention: cache_config.retention,
+            // A flush needs somewhere to flush to: the policy is inert
+            // without a disk tier.
+            shutdown_flush_limits: l3
+                .as_ref()
+                .and_then(|_| super::resident_offload::FlushLimits::resolve(&cache_config)),
+            shutdown_deadline,
+            step_cost: std::sync::OnceLock::new(),
             resident_capacity_reservations: Default::default(),
             resident_sequences: Arc::new(Mutex::new(ResidentSequencePool::new(
                 resident_config.reserved_seq_count,
@@ -446,17 +475,6 @@ impl KvStageIntegration {
 const DEFAULT_L3_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const DEFAULT_L3_MINIMUM_FREE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const L3_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
-/// Cap on rows per segment.
-///
-/// Windows are the dedupe granularity: a turn leaves a partial window in every
-/// run, and those rows are rewritten next turn, so amplification is roughly
-/// `1 + (tokens_so_far mod window) / new_tokens`. Measured on an M4 mini with
-/// 2000-token base and 300-token turns: 512 rows gives 1.92x over the soak
-/// (worst turn 2.55x) and misses §13.4's 1.2x gate; 128 rows gives 1.18x with
-/// no margin; 64 rows gives 1.07x (worst turn 1.17x). The cost of the smaller
-/// window is segment count, which is why it is capped rather than shrunk
-/// further.
-const L3_MAX_WINDOW_ROWS: u64 = 64;
 
 fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
     let Ok(root) = std::env::var("SKIPPY_L3_DIR") else {
@@ -484,9 +502,10 @@ fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
         Some(bytes) => bytes,
         None => DEFAULT_L3_BUDGET_BYTES,
     };
-    let manager = match L3CacheManager::acquire(
+    let manager = match L3CacheManager::acquire_with_eviction_ranker(
         &root,
         StoreLimits::new(budget_bytes, DEFAULT_L3_MINIMUM_FREE_BYTES),
+        Arc::new(SchedulerL3EvictionRanker),
     ) {
         Ok(manager) => manager,
         Err(error) => {
@@ -616,11 +635,16 @@ pub(super) fn kv_page_geometry(
     }
     // The window must depend only on the model's shape, never on this entry's
     // token count, or the boundaries move between turns and nothing dedupes.
+    // Its cap is the dedupe granularity: a turn leaves a partial window in
+    // every run, and those rows are rewritten next turn, so amplification is
+    // roughly `1 + (tokens_so_far mod window) / new_tokens`. Measured on an
+    // M4 mini with 2000-token base and 300-token turns: 512 rows gives 1.92x
+    // over the soak (worst turn 2.55x) and misses §13.4's 1.2x gate; 128 rows
+    // gives 1.18x with no margin; 64 rows gives 1.07x (worst turn 1.17x). The
+    // cost of the smaller window is segment count, which is why the cap is 64
+    // rows rather than a smaller one.
     let widest = blocks.iter().map(|block| block.stride).max()?;
-    let window_rows = (L3_SEGMENT_BYTES as u64 / widest.max(1))
-        .clamp(1, L3_MAX_WINDOW_ROWS)
-        .next_power_of_two()
-        .min(L3_MAX_WINDOW_ROWS);
+    let window_rows = PayloadGeometry::window_tokens(widest, L3_SEGMENT_BYTES as u64);
     let geometry = PayloadGeometry {
         blocks,
         rows,
@@ -635,6 +659,36 @@ pub(super) fn kv_page_geometry(
         tail_bytes: tail,
         ..geometry
     })
+}
+
+/// The page descriptor of the tokens from `from_token` to the end of `desc`:
+/// the same layout over the rows a delta capture holds.
+pub(super) fn kv_range_descriptor(
+    desc: &RuntimeKvPageDesc,
+    from_token: u64,
+) -> Option<RuntimeKvPageDesc> {
+    if desc.token_count == 0 {
+        return None;
+    }
+    let mut range = desc.clone();
+    range.token_start = desc.token_start.checked_add(from_token)?;
+    range.token_count = desc.token_count.checked_sub(from_token)?;
+    range.payload_bytes =
+        token_share_bytes(desc.payload_bytes, desc.token_count, range.token_count)?;
+    Some(range)
+}
+
+/// The bytes of `count` of a page's `tokens`: their share of `payload_bytes`,
+/// rounded to the nearest byte. A page whose bytes do not divide evenly by
+/// its tokens has no whole bytes per token, and truncating that ratio would
+/// under-count every range cut from it.
+fn token_share_bytes(payload_bytes: u64, tokens: u64, count: u64) -> Option<u64> {
+    if tokens == 0 || count > tokens {
+        return None;
+    }
+    let share = (u128::from(payload_bytes) * u128::from(count) + u128::from(tokens) / 2)
+        / u128::from(tokens);
+    u64::try_from(share).ok()
 }
 
 fn emit_cache_disabled_warning(config: &StageConfig, reason: &str) {
@@ -805,6 +859,7 @@ fn store_exact_radix_record_with_codec(
         extra,
         namespace,
         token_ids,
+        chain: None,
         l3_cost,
     });
     if write_through_l3 && let Some(l3) = l3 {
@@ -941,6 +996,7 @@ pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCach
         shared_prefix_record_limit,
         prefill_admission: Default::default(),
         retention: Default::default(),
+        persistence: None,
     })
 }
 
@@ -965,6 +1021,7 @@ mod tests {
     mod durable_spill;
     mod exact_state_retention;
     mod runtime_admission;
+    mod turn_persistence;
 
     fn limits(soft_bytes: u64, hard_bytes: u64) -> ExactStateByteLimits {
         ExactStateByteLimits {
@@ -972,6 +1029,43 @@ mod tests {
             hard_bytes,
             hard_is_explicit: false,
         }
+    }
+
+    #[test]
+    fn a_range_descriptor_takes_its_tokens_rounded_share_of_the_page_bytes() {
+        let mut page = skippy_runtime::RuntimeKvPageDesc {
+            version: 1,
+            layer_start: 0,
+            layer_end: 1,
+            token_start: 0,
+            token_count: 3,
+            layer_count: 1,
+            k_type: skippy_runtime::GGML_TYPE_F32,
+            v_type: skippy_runtime::GGML_TYPE_F32,
+            k_row_bytes: 16,
+            v_row_bytes: 16,
+            v_element_bytes: 4,
+            k_idx_row_bytes: 0,
+            payload_bytes: 100,
+            flags: 0,
+            codec: 0,
+            component_count: 0,
+            components: Default::default(),
+        };
+        let two_thirds = kv_range_descriptor(&page, 1).unwrap();
+        assert_eq!(two_thirds.token_start, 1);
+        assert_eq!(two_thirds.token_count, 2);
+        assert_eq!(
+            two_thirds.payload_bytes, 67,
+            "two of three tokens of 100 bytes round to 67"
+        );
+        assert_eq!(kv_range_descriptor(&page, 3).unwrap().payload_bytes, 0);
+        assert_eq!(kv_range_descriptor(&page, 4), None);
+        page.payload_bytes = 96;
+        let whole = kv_range_descriptor(&page, 2).unwrap();
+        assert_eq!(whole.payload_bytes, 32, "an even split stays exact");
+        page.token_count = 0;
+        assert_eq!(kv_range_descriptor(&page, 0), None);
     }
 
     /// A test-private observable budget: independent storage tests must never
@@ -1621,6 +1715,7 @@ mod tests {
             shared_prefix_record_limit: 1,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            persistence: None,
         });
         config
     }
@@ -1659,6 +1754,7 @@ mod reserved_admission_harness {
                 shared_prefix_record_limit: 0,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..StageConfig::default()
         }

@@ -474,14 +474,18 @@ impl BinaryRequestSummary {
 mod tests {
     use super::{BinaryMessageObservation, BinaryRequestSummary};
     use crate::binary_transport::stage_execution::prefix_cache_test_config;
+    #[cfg(feature = "trace")]
     use crate::kv_integration::StagePrefixCachePayload;
+    #[cfg(feature = "trace")]
     use crate::telemetry::{Telemetry, TelemetryLevel};
+    #[cfg(feature = "trace")]
     use serde_json::json;
     use skippy_protocol::StageConfig;
     use skippy_protocol::binary::{
         StageReplyStats, StageStateHeader, StageWireMessage, WireMessageKind,
     };
 
+    #[cfg(feature = "trace")]
     #[test]
     fn request_summary_exposes_selected_payload_and_lookup_totals_together() {
         let config = prefix_cache_test_config();
@@ -573,6 +577,7 @@ mod tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         }
     }
 

@@ -138,7 +138,7 @@ impl EventLog {
         let time = u64::try_from(now_unix_nanos()).unwrap_or_default();
         self.sinks.send(
             &self.config,
-            otlp_logs::record(frame.context(), name, severity, attributes, time),
+            otlp_logs::record(frame.context().clone(), name, severity, attributes, time),
         );
     }
 }

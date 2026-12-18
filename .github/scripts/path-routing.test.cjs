@@ -52,7 +52,8 @@ test('qualification inputs do not rebuild the runtime packages', () => {
     'scripts/inference-publish-nightly.py', 'scripts/lib/inference_baselines.py',
     'scripts/lib/inference_checks.py', 'scripts/lib/inference_inputs.py',
     'scripts/lib/jy_qualification.py', '.gi/templates.yaml', 'ci/inference.just', 'ci/inference-ladder.json',
-    'ci/inference-artifacts.json', 'ci/inference-quality.json',
+    'ci/inference-artifacts.json', 'ci/inference-quality.json', 'ci/inference-pr-trace.jsonl',
+    'scripts/lib/inference_pr_trace.py',
   ]) {
     assert.deepEqual(route([file]), { automation: true, code: false, packages: false, inference: true }, file);
     assert.deepEqual([...expectedWorkflows([{ filename: file }]).keys()],

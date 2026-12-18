@@ -383,6 +383,8 @@ def rows(record, shape, committed_at, job, pull_requests, branches=None):
             "point": sample["point"], "concurrency": point["concurrency"], "dataset": point.get("dataset"),
             "depth": point.get("depth"), "prefix_pool_size": point.get("prefix_pool_size"),
             "cache_bust": point.get("cache_bust"), "restart_before": bool(point.get("restart_before", False)),
+            "restart_stop_s": (sample.get("restart") or {}).get("stop_s"),
+            "restart_ready_s": (sample.get("restart") or {}).get("ready_s"),
             "input_tokens": point.get("input_tokens"),
             "output_tokens": point.get("output_tokens"), "requests": point.get("requests"),
             "duration_s": point.get("duration_s"), "request_rate": request_rate(point, host.get("backend")),

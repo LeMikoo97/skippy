@@ -835,9 +835,14 @@ fn stripping_codec_from_current_version_rejects_but_legacy_v2_reads_as_raw() {
     let path = store.manifest_path(&manifest.payload_digest);
     let original: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("read manifest")).expect("parse manifest");
-    assert_eq!(original["version"], MANIFEST_VERSION);
+    // A chain-less record stamps the version-4 layout it is byte-for-byte.
+    assert_eq!(
+        original["version"],
+        serde_json::json!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION)
+    );
 
-    // Current version with the codec stripped: reject, never default to raw.
+    // The stored manifest with the codec stripped: reject, never default to
+    // raw — the version-4 reader requires the codec just as v5 does.
     let mut stripped = original.clone();
     stripped.as_object_mut().expect("object").remove("codec");
     fs::write(&path, serde_json::to_vec(&stripped).expect("serialize")).expect("write stripped");
@@ -974,16 +979,19 @@ fn rewrite_on_disk_as_v3(store: &HandoffSegmentStore, digest: &str) {
 }
 
 #[test]
-fn v4_manifest_stamps_per_segment_identity_and_round_trips() {
-    let root = temp_root("codec-v4-roundtrip");
+fn a_chain_less_manifest_stamps_per_segment_identity_and_round_trips() {
+    let root = temp_root("codec-v5-roundtrip");
     let store = store(&root, 0);
     let payload: Vec<u8> = (0..50_000u32).map(|value| value as u8).collect();
     let manifest = commit_payload(&store, &payload, 4096);
-    assert_eq!(manifest.version, MANIFEST_VERSION);
+    assert_eq!(
+        manifest.version,
+        LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION
+    );
     assert!(
         manifest.segments.iter().all(|segment| segment.codec_identity
             == Some(SegmentCodecIdentity::raw(segment.bytes))),
-        "every v4 segment carries its raw identity"
+        "every segment carries its raw identity"
     );
 
     // The identity is written explicitly per segment, not inferred at read.
@@ -1035,17 +1043,23 @@ fn v3_manifest_reads_and_assembles_through_payload_codec() {
 }
 
 #[test]
-fn stripping_identity_from_a_v4_segment_rejects_everywhere() {
-    let root = temp_root("codec-v4-stripped");
+fn stripping_identity_from_a_v5_segment_rejects_everywhere() {
+    let root = temp_root("codec-v5-stripped");
     let store = store(&root, 0);
     let payload = vec![12u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
     let path = store.manifest_path(&manifest.payload_digest);
-    let original: serde_json::Value =
+    let mut original: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("read manifest")).expect("parse manifest");
+    // The chain-less store stamps version 4 on disk; force the current
+    // version here so the test exercises the v5 arm itself.
+    original
+        .as_object_mut()
+        .expect("object")
+        .insert("version".to_string(), serde_json::json!(MANIFEST_VERSION));
     assert_eq!(original["version"], MANIFEST_VERSION);
 
-    // On-disk: a v4 manifest with one segment's identity stripped must never
+    // On-disk: a v5 manifest with one segment's identity stripped must never
     // load — it cannot fall back to the payload codec or to raw.
     let mut stripped = original.clone();
     stripped["segments"][1]
@@ -1055,7 +1069,7 @@ fn stripping_identity_from_a_v4_segment_rejects_everywhere() {
     fs::write(&path, serde_json::to_vec(&stripped).expect("serialize")).expect("write stripped");
     let error = store
         .load_manifest(&manifest.payload_digest)
-        .expect_err("a stripped v4 segment identity must not load");
+        .expect_err("a stripped v5 segment identity must not load");
     assert!(
         error.to_string().contains("per-segment codec identity"),
         "load error should name the missing per-segment identity: {error}"
@@ -1067,11 +1081,11 @@ fn stripping_identity_from_a_v4_segment_rejects_everywhere() {
     memory.segments[0].codec_identity = None;
     assert!(
         store.commit(&memory).is_err(),
-        "a v4 commit with a stripped segment identity must be refused"
+        "a v5 commit with a stripped segment identity must be refused"
     );
     assert!(
         store.assemble(&memory).is_err(),
-        "a v4 assembly with a stripped segment identity must be refused"
+        "a v5 assembly with a stripped segment identity must be refused"
     );
 
     // Restore the on-disk manifest and strip ALL identities: still rejected,
@@ -1092,13 +1106,13 @@ fn stripping_identity_from_a_v4_segment_rejects_everywhere() {
         .expect("write all-stripped");
     assert!(
         store.load_manifest(&manifest.payload_digest).is_err(),
-        "stripping every v4 segment identity must not enable a payload-codec fallback"
+        "stripping every v5 segment identity must not enable a payload-codec fallback"
     );
 }
 
 #[test]
-fn v4_rejects_unsupported_segment_codecs_naming_the_segment() {
-    let root = temp_root("codec-v4-unsupported");
+fn v5_rejects_unsupported_segment_codecs_naming_the_segment() {
+    let root = temp_root("codec-v5-unsupported");
     let store = store(&root, 0);
     let payload = vec![13u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
@@ -1148,8 +1162,8 @@ fn v4_rejects_unsupported_segment_codecs_naming_the_segment() {
 }
 
 #[test]
-fn v4_rejects_unknown_native_kv_version_before_assembly() {
-    let root = temp_root("codec-v4-native-future");
+fn v5_rejects_unknown_native_kv_version_before_assembly() {
+    let root = temp_root("codec-v5-native-future");
     let store = store(&root, 0);
     let payload = vec![15u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
@@ -1178,8 +1192,8 @@ fn v4_rejects_unknown_native_kv_version_before_assembly() {
 }
 
 #[test]
-fn v4_native_kv_segments_must_tile_exactly_to_the_kv_boundary() {
-    let root = temp_root("codec-v4-native-boundary");
+fn v5_native_kv_segments_must_tile_exactly_to_the_kv_boundary() {
+    let root = temp_root("codec-v5-native-boundary");
     let store = store(&root, 0);
     let payload = vec![16u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
@@ -1211,8 +1225,8 @@ fn v4_native_kv_segments_must_tile_exactly_to_the_kv_boundary() {
 }
 
 #[test]
-fn v4_segment_identity_length_mismatch_is_refused() {
-    let root = temp_root("codec-v4-length");
+fn v5_segment_identity_length_mismatch_is_refused() {
+    let root = temp_root("codec-v5-length");
     let store = store(&root, 0);
     let payload = vec![14u8; 8192];
     let manifest = commit_payload(&store, &payload, 4096);
@@ -1260,4 +1274,1372 @@ fn gc_ignores_atomic_publish_temporary_files() {
         temporary.is_file(),
         "GC removed an in-flight temporary file"
     );
+}
+
+#[derive(Debug)]
+struct LargestPayloadFirstRanker;
+
+impl L3EvictionRanker for LargestPayloadFirstRanker {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]) {
+        candidates.sort_by(|left, right| {
+            right
+                .payload_bytes
+                .cmp(&left.payload_bytes)
+                .then_with(|| left.recency_rank.cmp(&right.recency_rank))
+        });
+    }
+}
+
+#[test]
+fn custom_eviction_ranker_overrides_lru_while_skipping_pinned_manifests() {
+    let root = temp_root("custom-eviction-ranker");
+    let store = store(&root, 0).with_eviction_ranker(Arc::new(LargestPayloadFirstRanker));
+
+    // Oldest is smallest; middle is largest (pinned); newest unpinned is larger than oldest.
+    let oldest_small = commit_payload(&store, &vec![1u8; 4_096], 4096);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let pinned_largest = commit_payload(&store, &vec![2u8; 16_384], 4096);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let newer_medium = commit_payload(&store, &vec![3u8; 8_192], 4096);
+
+    let _pin = store.pin(&pinned_largest.payload_digest);
+    let usage_before = store.managed_usage_bytes().expect("usage before");
+    let freed = store
+        .enforce_budget_to(usage_before.saturating_sub(4_096))
+        .expect("enforce budget");
+    assert!(freed > 0);
+
+    let remaining = store.list_manifests().expect("list manifests");
+    assert!(
+        remaining.contains(&pinned_largest.payload_digest),
+        "pinned manifest must survive regardless of ranker: {remaining:?}"
+    );
+    assert!(
+        remaining.contains(&oldest_small.payload_digest),
+        "oldest small entry should survive when ranker targets larger unpinned entry: {remaining:?}"
+    );
+    assert!(
+        !remaining.contains(&newer_medium.payload_digest),
+        "ranker should evict newer medium entry before oldest small entry: {remaining:?}"
+    );
+}
+
+#[derive(Debug)]
+struct CorruptingRanker {
+    pinned_digest: String,
+}
+
+impl L3EvictionRanker for CorruptingRanker {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]) {
+        for (idx, candidate) in candidates.iter_mut().enumerate() {
+            candidate.payload_digest = if idx == 0 {
+                self.pinned_digest.clone()
+            } else {
+                "nonexistent-digest".to_string()
+            };
+        }
+    }
+}
+
+#[test]
+fn faulty_eviction_ranker_falls_back_to_lru_and_preserves_pinned_manifests() {
+    let root = temp_root("faulty-eviction-ranker");
+    let base_store = store(&root, 0);
+    let oldest = commit_payload(&base_store, &vec![11u8; 8_192], 4096);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let pinned = commit_payload(&base_store, &vec![22u8; 8_192], 4096);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let newest = commit_payload(&base_store, &vec![33u8; 8_192], 4096);
+
+    let store = base_store.with_eviction_ranker(Arc::new(CorruptingRanker {
+        pinned_digest: pinned.payload_digest.clone(),
+    }));
+    let _pin = store.pin(&pinned.payload_digest);
+    let usage_before = store.managed_usage_bytes().expect("usage before");
+    let target = usage_before.saturating_sub(4_096);
+    let freed = store.enforce_budget_to(target).expect("enforce budget");
+    assert!(freed > 0);
+    assert!(
+        store.managed_usage_bytes().expect("usage after") <= target,
+        "LRU fallback must bring usage within target when custom ranker corrupts digests"
+    );
+
+    let remaining = store.list_manifests().expect("list manifests");
+    assert!(remaining.contains(&pinned.payload_digest));
+    assert!(
+        !remaining.contains(&oldest.payload_digest),
+        "LRU fallback should evict oldest unpinned manifest first: {remaining:?}"
+    );
+    assert!(remaining.contains(&newest.payload_digest));
+}
+
+/// Bytes with no short period, so equal-sized chunks never dedup.
+fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        })
+        .collect()
+}
+
+/// Objects the store physically holds: loose segments and packs.
+fn stored_objects(store: &HandoffSegmentStore) -> usize {
+    ["segments", "packs"]
+        .iter()
+        .map(|directory| {
+            fs::read_dir(store.root().join(directory))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
+/// A chained child of `parent`: the parent's refs at `inherited` positions
+/// copied first, then one new segment per `delta` chunk, keyed by the chain
+/// digest over the new segments. Returns the write-side holds with it.
+fn chained_child<'store>(
+    store: &'store HandoffSegmentStore,
+    parent: &HandoffManifest,
+    inherited: &[usize],
+    delta: &[u8],
+    segment_bytes: usize,
+) -> (HandoffManifest, Vec<StoredSegment<'store>>) {
+    let mut child = parent.clone();
+    child.segments = inherited
+        .iter()
+        .map(|&position| parent.segments[position].clone())
+        .collect();
+    let mut held = Vec::new();
+    for chunk in delta.chunks(segment_bytes) {
+        let stored = store.put_segment(chunk).expect("put delta segment");
+        child.segments.push(HandoffSegmentRef {
+            index: 0,
+            offset: 0,
+            bytes: chunk.len() as u64,
+            digest: stored.digest.clone(),
+            codec_identity: Some(SegmentCodecIdentity::raw(chunk.len() as u64)),
+            meta_json: None,
+        });
+        held.push(stored);
+    }
+    let new_segments = (inherited.len()..child.segments.len())
+        .map(|position| position as u32)
+        .collect::<Vec<_>>();
+    let mut offset = 0u64;
+    for (position, segment) in child.segments.iter_mut().enumerate() {
+        segment.index = position as u32;
+        segment.offset = offset;
+        offset += segment.bytes;
+    }
+    child.total_bytes = offset;
+    child.token_count = 200;
+    child.payload_digest = chained_payload_digest(
+        &parent.payload_digest,
+        child.token_count,
+        child
+            .segments
+            .iter()
+            .map(|segment| (segment.index, segment.digest.as_str())),
+    )
+    .expect("chain digest");
+    child.chain = Some(HandoffChain {
+        parent_payload_digest: parent.payload_digest.clone(),
+        parent_token_count: parent.token_count,
+        parent_version: parent.version,
+        new_segments,
+        depth: 1,
+    });
+    // The chain is what only the chained format defines, as the store's own
+    // attach does; a chain-less parent keeps the version-4 layout it stamps.
+    child.version = MANIFEST_VERSION;
+    (child, held)
+}
+
+#[test]
+fn manifest_version_pins_the_chained_format_and_its_predecessors() {
+    assert_eq!(MANIFEST_VERSION, 5);
+    assert_eq!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION, 4);
+    assert_eq!(LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION, 3);
+    assert_eq!(LEGACY_MANIFEST_VERSION, 2);
+    assert!(
+        HandoffManifest::new("blake3:state".to_string(), "full-state".to_string())
+            .chain
+            .is_none(),
+        "a fresh manifest is keyed by its assembled bytes until it is chained"
+    );
+    assert_eq!(
+        HandoffManifest::new("blake3:state".to_string(), "full-state".to_string()).version,
+        LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION,
+        "a fresh manifest stamps the version-4 layout a released binary validates"
+    );
+}
+
+#[test]
+fn a_chain_less_record_stamps_the_version_a_rollback_validates_and_a_child_stamps_five() {
+    // The released binary reads manifests through version 4 and, on open,
+    // quarantines what it cannot validate and collects the segments nothing
+    // references. A chain-less record is exactly the version-4 layout, so
+    // stamping 4 keeps every record that carries its own bytes across a
+    // rollback; only a chained child needs the chained format.
+    let root = temp_root("rollback-version-stamp");
+    let store = store(&root, 0);
+    let payload = vec![3u8; 8192];
+    let parent = commit_payload(&store, &payload, 4096);
+    let path = store.manifest_path(&parent.payload_digest);
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("read manifest")).expect("parse manifest");
+    assert_eq!(
+        on_disk["version"],
+        serde_json::json!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION)
+    );
+    let loaded = store
+        .load_manifest(&parent.payload_digest)
+        .expect("load the version-4 record");
+    assert_eq!(store.assemble(&loaded).expect("assemble"), payload);
+
+    // The child records the version it found on its parent and stamps the
+    // chained format itself, so extending a version-4 ancestor still works.
+    let (child, _held) = chained_child(&store, &loaded, &[], b"delta-bytes", 4096);
+    store.commit(&child).expect("commit chained record");
+    let child_on_disk: serde_json::Value = serde_json::from_slice(
+        &fs::read(store.manifest_path(&child.payload_digest)).expect("read child manifest"),
+    )
+    .expect("parse child manifest");
+    assert_eq!(
+        child_on_disk["version"],
+        serde_json::json!(MANIFEST_VERSION)
+    );
+    assert_eq!(
+        child_on_disk["chain"]["parent_version"],
+        serde_json::json!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_clear_is_not_a_budget_eviction() {
+    let root = temp_root("clear-eviction-counter");
+    let store = store(&root, 0);
+    let manifest = commit_payload(&store, &vec![5u8; 8192], 4096);
+    assert_eq!(store.usage().unwrap().evicted_manifests, 0);
+    // A removal the budget policy selected counts: telemetry publishes the
+    // counter as entries removed to stay within budget.
+    store
+        .evict_manifest_keys(std::slice::from_ref(&manifest.payload_digest))
+        .expect("evict");
+    assert_eq!(store.usage().unwrap().evicted_manifests, 1);
+    // An operator clear does not: nothing about pool pressure chose the
+    // record, and counting it would read as eviction the cache never paid.
+    commit_payload(&store, &vec![6u8; 8192], 4096);
+    store.clear_model("blake3:test").expect("clear");
+    assert_eq!(store.usage().unwrap().evicted_manifests, 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chained_payload_digest_is_the_domain_parent_count_and_every_segment_ref() {
+    let parent = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let first = segment_digest(b"first");
+    let second = segment_digest(b"second");
+    let mut expected = blake3::Hasher::new();
+    expected.update(b"skippy-l3-chain-v2");
+    expected.update(blake3::Hash::from_hex(parent).unwrap().as_bytes());
+    expected.update(&7u64.to_le_bytes());
+    for index in 0u32..2 {
+        let digest = [first.as_str(), second.as_str()][index as usize];
+        expected.update(&index.to_le_bytes());
+        expected.update(blake3::Hash::from_hex(digest).unwrap().as_bytes());
+    }
+    let expected = expected.finalize().to_hex().to_string();
+    assert_eq!(
+        chained_payload_digest(parent, 7, [(0, first.as_str()), (1, second.as_str())]).unwrap(),
+        expected
+    );
+    assert_ne!(
+        chained_payload_digest(parent, 7, [(0, second.as_str()), (1, first.as_str())]).unwrap(),
+        expected,
+        "segment order is load-bearing"
+    );
+    assert_ne!(
+        chained_payload_digest(parent, 7, [(0, first.as_str()), (1, first.as_str())]).unwrap(),
+        expected,
+        "an inherited ref's digest is load-bearing"
+    );
+    assert_ne!(
+        chained_payload_digest(parent, 8, [(0, first.as_str()), (1, second.as_str())]).unwrap(),
+        expected,
+        "the token count is load-bearing"
+    );
+    assert!(
+        chained_payload_digest("not-hex", 7, [(0, first.as_str())]).is_err(),
+        "a parent key must be BLAKE3 hex"
+    );
+}
+
+#[test]
+fn chained_record_commits_from_its_new_segments_and_assembles_the_whole_payload() {
+    let root = temp_root("chain-commit");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let delta = pseudo_random(8192, 2);
+
+    let before = stored_objects(&store);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    assert_eq!(child.chain.as_ref().unwrap().new_segments, vec![2, 3]);
+    assert_eq!(child.chain_depth(), 1);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    assert_eq!(
+        stored_objects(&store) - before,
+        2,
+        "only the delta's segments are new objects"
+    );
+
+    let loaded = store
+        .load_manifest(&child.payload_digest)
+        .expect("load chained record");
+    assert_eq!(loaded.version, MANIFEST_VERSION);
+    assert_eq!(
+        loaded.chain.as_ref().unwrap().parent_payload_digest,
+        parent.payload_digest
+    );
+    assert_eq!(
+        loaded.segments[..2]
+            .iter()
+            .map(|segment| &segment.digest)
+            .collect::<Vec<_>>(),
+        parent
+            .segments
+            .iter()
+            .map(|segment| &segment.digest)
+            .collect::<Vec<_>>(),
+        "the parent's refs are inherited in its order"
+    );
+    let assembled = store.assemble(&loaded).expect("assemble chained record");
+    assert_eq!(assembled, [prefix.as_slice(), delta.as_slice()].concat());
+    assert_ne!(
+        loaded.payload_digest,
+        segment_digest(&assembled),
+        "a chained record is keyed by its chain, not by its bytes"
+    );
+}
+
+#[test]
+fn chained_record_fails_closed_without_its_parent() {
+    let root = temp_root("chain-missing-parent");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let delta = pseudo_random(8192, 2);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    let evicted = store
+        .evict_manifest_keys(std::slice::from_ref(&parent.payload_digest))
+        .expect("evict parent");
+    assert_eq!(evicted, [parent.payload_digest.as_str()]);
+    let error = store
+        .commit(&child)
+        .expect_err("a chained record whose parent is gone must not commit");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot be written without its parent"),
+        "{error}"
+    );
+    assert!(
+        store.load_manifest(&child.payload_digest).is_err(),
+        "no manifest landed"
+    );
+    drop(held);
+}
+
+#[test]
+fn chained_record_fails_closed_when_its_parent_disagrees() {
+    let root = temp_root("chain-disagreeing-parent");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let parent_path = store.manifest_path(&parent.payload_digest);
+    let parent_bytes = fs::read(&parent_path).expect("read parent");
+    let delta = pseudo_random(8192, 2);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+
+    let mut other: serde_json::Value = serde_json::from_slice(&parent_bytes).unwrap();
+    other["state_identity"] = serde_json::json!("blake3:other");
+    fs::write(&parent_path, serde_json::to_vec(&other).unwrap()).unwrap();
+    let error = store
+        .commit(&child)
+        .expect_err("a parent under another state identity must not be extended");
+    assert!(
+        error
+            .to_string()
+            .contains("another model, state or payload kind"),
+        "{error}"
+    );
+    let mut shorter = child.clone();
+    shorter.chain.as_mut().unwrap().parent_token_count += 1;
+    let error = store
+        .commit(&shorter)
+        .expect_err("a parent of another length must not be extended");
+    assert!(error.to_string().contains("as 1 tokens"), "{error}");
+
+    // A ref the chain calls inherited must be the parent's, in its order.
+    // The swapped child is rekeyed to its own chain digest first, so the key
+    // check passes and the parent-order check is what refuses the commit.
+    fs::write(&parent_path, &parent_bytes).unwrap();
+    let mut swapped = child.clone();
+    swapped.segments[0].digest = child.segments[3].digest.clone();
+    swapped.payload_digest = chained_payload_digest(
+        &parent.payload_digest,
+        swapped.token_count,
+        swapped
+            .segments
+            .iter()
+            .map(|segment| (segment.index, segment.digest.as_str())),
+    )
+    .expect("chain digest");
+    let error = store
+        .commit(&swapped)
+        .expect_err("an inherited ref the parent does not hold must not commit");
+    assert!(
+        error.to_string().contains("does not hold in that order"),
+        "{error}"
+    );
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+}
+
+#[test]
+fn tampered_new_segment_fails_chain_or_digest_verification() {
+    let root = temp_root("chain-tamper");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let delta = pseudo_random(8192, 2);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    let child_path = store.manifest_path(&child.payload_digest);
+    let child_bytes = fs::read(&child_path).expect("read chained manifest");
+
+    // Bytes that no longer match their ref fail the per-segment digest. A
+    // failed verification quarantines the corrupt bytes, so the restore
+    // writes a pristine copy back rather than re-reading the victim.
+    fs::write(&child_path, &child_bytes).unwrap();
+    let victim = store.segment_path(&child.segments[2].digest);
+    let pristine = fs::read(&victim).expect("read new segment");
+    let mut bytes = pristine.clone();
+    bytes[0] ^= 0xFF;
+    fs::write(&victim, bytes).expect("corrupt new segment");
+    assert!(store.assemble(&child).is_err());
+    fs::write(&victim, &pristine).expect("restore new segment");
+    assert!(
+        store.assemble(&child).is_ok(),
+        "the restored record must assemble before the inherited segment is corrupted"
+    );
+
+    // An inherited ref is verified the same way, without reading the parent.
+    let inherited = child.clone();
+    let victim = store.segment_path(&parent.segments[0].digest);
+    let mut bytes = fs::read(&victim).expect("read inherited segment");
+    bytes[0] ^= 0xFF;
+    fs::write(&victim, bytes).expect("corrupt inherited segment");
+    assert!(store.assemble(&inherited).is_err());
+
+    // A ref swapped for another stored segment of the same size is still a
+    // present, digest-verified segment, but it no longer chains to the key.
+    // These cases run last so the assemble cases above see intact bytes.
+    let mut swapped: serde_json::Value = serde_json::from_slice(&child_bytes).unwrap();
+    swapped["segments"][2]["digest"] = serde_json::json!(parent.segments[1].digest);
+    fs::write(&child_path, serde_json::to_vec(&swapped).unwrap()).unwrap();
+    let error = store
+        .load_manifest(&child.payload_digest)
+        .expect_err("a swapped new segment must not load");
+    assert!(error.to_string().contains("chains to"), "{error}");
+
+    // An inherited ref swapped for another stored segment breaks the key the
+    // same way, before the parent is ever consulted: the key binds every ref.
+    fs::write(&child_path, &child_bytes).unwrap();
+    let mut swapped: serde_json::Value = serde_json::from_slice(&child_bytes).unwrap();
+    swapped["segments"][0]["digest"] = serde_json::json!(child.segments[3].digest);
+    fs::write(&child_path, serde_json::to_vec(&swapped).unwrap()).unwrap();
+    let error = store
+        .load_manifest(&child.payload_digest)
+        .expect_err("a swapped inherited ref must not load");
+    assert!(error.to_string().contains("chains to"), "{error}");
+}
+
+#[test]
+fn evicting_either_record_keeps_the_other_loadable() {
+    let root = temp_root("chain-evict");
+    let store = store(&root, 0);
+    let prefix = pseudo_random(8192, 1);
+    let parent = commit_payload(&store, &prefix, 4096);
+    let delta = pseudo_random(8192, 2);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    let whole = [prefix.as_slice(), delta.as_slice()].concat();
+
+    store
+        .evict_manifest_keys(std::slice::from_ref(&parent.payload_digest))
+        .expect("evict parent");
+    assert!(store.load_manifest(&parent.payload_digest).is_err());
+    assert_eq!(
+        store
+            .assemble(
+                &store
+                    .load_manifest(&child.payload_digest)
+                    .expect("child survives")
+            )
+            .expect("child assembles"),
+        whole,
+        "a chained record never needs its parent to load"
+    );
+
+    let root = temp_root("chain-evict-child");
+    let store = HandoffSegmentStore::open(&root, 0).expect("open store");
+    let parent = commit_payload(&store, &prefix, 4096);
+    let (child, held) = chained_child(&store, &parent, &[0, 1], &delta, 4096);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    store
+        .evict_manifest_keys(std::slice::from_ref(&child.payload_digest))
+        .expect("evict child");
+    assert!(store.load_manifest(&child.payload_digest).is_err());
+    assert_eq!(
+        store
+            .assemble(
+                &store
+                    .load_manifest(&parent.payload_digest)
+                    .expect("parent survives")
+            )
+            .expect("parent assembles"),
+        prefix
+    );
+}
+
+#[test]
+fn v4_record_reads_and_assembles_and_a_chain_less_write_stamps_the_same_version() {
+    let root = temp_root("codec-v4-read");
+    let store = store(&root, 0);
+    let payload: Vec<u8> = (0..50_000u32).map(|value| value as u8).collect();
+    let (mut manifest, held) = manifest_for(&store, &payload, 4096);
+    manifest.version = LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION;
+    store
+        .commit(&manifest)
+        .expect("a version-4 record stays readable");
+    drop(held);
+    let loaded = store
+        .load_manifest(&manifest.payload_digest)
+        .expect("load version-4 record");
+    assert_eq!(loaded.version, 4);
+    assert!(loaded.chain.is_none());
+    assert_eq!(
+        store.assemble(&loaded).expect("assemble version-4 record"),
+        payload
+    );
+    // A chain-less record is the version-4 layout, so a fresh write of the
+    // same bytes stamps what a released binary validates; only a chained
+    // child stamps the chained format.
+    let fresh = commit_payload(&store, &payload, 4096);
+    assert_eq!(fresh.version, LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION);
+    assert!(fresh.chain.is_none());
+}
+
+#[test]
+fn v4_native_kv_record_still_loads() {
+    let root = temp_root("codec-v4-native-read");
+    let store = store(&root, 0);
+    let payload = vec![16u8; 8192];
+    let (mut manifest, held) = manifest_for(&store, &payload, 4096);
+    manifest.version = LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION;
+    manifest.payload_kind = "kv-recurrent".to_string();
+    manifest.kv_bytes = 4096;
+    manifest.recurrent_bytes = 4096;
+    manifest.kv_desc_json = Some("{\"runtime\":\"native\"}".to_string());
+    manifest.segments[0].codec_identity = Some(SegmentCodecIdentity::native_kv_page(4096));
+    store
+        .commit(&manifest)
+        .expect("commit version-4 native KV record");
+    drop(held);
+    let loaded = store
+        .load_manifest(&manifest.payload_digest)
+        .expect("version-4 native KV record loads");
+    assert!(loaded.uses_native_kv_passthrough());
+    assert_eq!(store.assemble(&loaded).expect("assemble"), payload);
+}
+
+#[test]
+fn v4_record_with_a_chain_or_a_stripped_identity_is_rejected() {
+    let root = temp_root("codec-v4-chain");
+    let store = store(&root, 0);
+    let payload = vec![3u8; 4096];
+    let parent = commit_payload(&store, &payload, 4096);
+    let delta = vec![4u8; 4096];
+    let (mut child, held) = chained_child(&store, &parent, &[0], &delta, 4096);
+    child.version = LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION;
+    let error = store
+        .commit(&child)
+        .expect_err("no legacy version carries a chain");
+    assert!(error.to_string().contains("carries a chain"), "{error}");
+    drop(held);
+
+    let path = store.manifest_path(&parent.payload_digest);
+    let original = fs::read(&path).expect("read parent");
+    let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    value["version"] = serde_json::json!(LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION);
+    value["chain"] = serde_json::json!({
+        "parent_payload_digest": parent.payload_digest,
+        "parent_token_count": 0,
+        "parent_version": 4,
+        "new_segments": [0],
+        "depth": 1
+    });
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let error = store
+        .load_manifest(&parent.payload_digest)
+        .expect_err("a version-4 manifest with a chain must not load");
+    assert!(error.to_string().contains("carries a chain"), "{error}");
+
+    value.as_object_mut().unwrap().remove("chain");
+    value["segments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("codec_identity");
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let error = store
+        .load_manifest(&parent.payload_digest)
+        .expect_err("a version-4 manifest with a stripped identity must not load");
+    assert!(
+        error
+            .to_string()
+            .contains("missing per-segment codec identity"),
+        "{error}"
+    );
+}
+
+/// One record of `fill` bytes: two segments of 4 KiB plus the manifest and
+/// index that name them, about 8.7 KiB in total.
+const MODEL_RECORD_BYTES: usize = 8_000;
+
+/// Record a payload on `model`'s behalf the way `L3Tier::spill` does: one
+/// pack charged to the model, then the manifest that attributes it, with the
+/// holds, the charge and a pin alive across the commit. `Err` is the refusal.
+fn spill_for_model(
+    store: &HandoffSegmentStore,
+    model: &str,
+    fill: u8,
+) -> Result<HandoffManifest, WriteRefusal> {
+    let payload = vec![fill; MODEL_RECORD_BYTES];
+    let chunks = payload.chunks(4096).collect::<Vec<_>>();
+    let (held, mut charge) = store
+        .try_put_segments_for_model(&chunks, model)
+        .expect("packed put")?;
+    let mut manifest = HandoffManifest::new_for_model(
+        model.to_string(),
+        format!("{model}-state"),
+        "full-state".into(),
+    );
+    let mut offset = 0u64;
+    for (index, stored) in held.iter().enumerate() {
+        let bytes = chunks[index].len() as u64;
+        manifest.segments.push(HandoffSegmentRef {
+            index: index as u32,
+            offset,
+            bytes,
+            digest: stored.digest.clone(),
+            codec_identity: Some(SegmentCodecIdentity::raw(bytes)),
+            meta_json: None,
+        });
+        offset += bytes;
+    }
+    manifest.total_bytes = payload.len() as u64;
+    manifest.payload_digest = segment_digest(&payload);
+    let _pin = store.pin(&manifest.payload_digest);
+    match store
+        .try_commit_with_model_charge(&manifest, &mut charge)
+        .expect("commit")
+    {
+        Ok(()) => Ok(manifest),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+fn committed_digests(store: &HandoffSegmentStore) -> Vec<String> {
+    store.list_manifests().expect("list")
+}
+
+fn cap(bytes: u64, low_water_percent: Option<u8>) -> ModelLimits {
+    ModelLimits {
+        budget_bytes: std::num::NonZeroU64::new(bytes),
+        low_water_percent: low_water_percent.and_then(std::num::NonZeroU8::new),
+    }
+}
+
+fn digest_of(fill: u8) -> String {
+    segment_digest(&vec![fill; MODEL_RECORD_BYTES])
+}
+
+#[test]
+fn a_model_cap_evicts_only_that_models_records() {
+    let root = temp_root("model-cap");
+    // The node-wide budget never binds; only A's cap does.
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(20_000, None))
+        .expect("register cap");
+    // B's records are the least recently used ones in the root.
+    spill_for_model(&store, "B", 1).expect("b1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "B", 2).expect("b2");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a1 = spill_for_model(&store, "A", 3).expect("a1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a2 = spill_for_model(&store, "A", 4).expect("a2");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a3 = spill_for_model(&store, "A", 5).expect("a3 is admitted after eviction");
+
+    let manifests = committed_digests(&store);
+    for survivor in [
+        digest_of(1),
+        digest_of(2),
+        a2.payload_digest,
+        a3.payload_digest,
+    ] {
+        assert!(manifests.contains(&survivor), "{survivor} was evicted");
+    }
+    assert!(
+        !manifests.contains(&a1.payload_digest),
+        "A's least recently used record survived its cap: {manifests:?}"
+    );
+    assert!(
+        store.model_usage_bytes("A").expect("A usage") <= 20_000,
+        "A is over its cap after admission"
+    );
+    assert_eq!(store.model_limits("A"), Some(cap(20_000, None)));
+    assert_eq!(store.model_limits("B"), None);
+}
+
+#[test]
+fn a_model_low_water_decides_how_far_its_records_are_evicted() {
+    let root = temp_root("model-low-water");
+    // Four records fit; the fifth forces an eviction pass.
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(40_000, Some(25)))
+        .expect("register cap");
+    for fill in 3u8..=6 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&store, "A", fill).expect("record");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "A", 7).expect("fifth record");
+
+    // 25% of 40_000 leaves room for one record plus the incoming one.
+    let manifests = committed_digests(&store);
+    assert_eq!(manifests.len(), 2, "unexpected survivors: {manifests:?}");
+    assert!(manifests.contains(&digest_of(6)) && manifests.contains(&digest_of(7)));
+
+    let root = temp_root("model-low-water-default");
+    let default_store = HandoffSegmentStore::open(&root, 1_000_000).expect("open store");
+    default_store
+        .update_model_limits("A", cap(40_000, None))
+        .expect("register cap");
+    for fill in 3u8..=6 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&default_store, "A", fill).expect("record");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&default_store, "A", 7).expect("fifth record");
+    // The default 85% only needs one record to go.
+    assert_eq!(committed_digests(&default_store).len(), 4);
+}
+
+#[test]
+fn the_node_wide_budget_still_caps_every_model() {
+    let root = temp_root("model-and-node-caps");
+    let store = store(&root, 20_000);
+    store
+        .update_model_limits("A", cap(1_000_000, None))
+        .expect("register cap");
+    let a1 = spill_for_model(&store, "A", 1).expect("a1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "B", 2).expect("b1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "B", 3).expect("b2 admitted after eviction");
+
+    // A is far below its own cap and is still the least recently used record
+    // in a root over its node-wide budget.
+    let manifests = committed_digests(&store);
+    assert!(
+        !manifests.contains(&a1.payload_digest),
+        "the node-wide budget no longer binds: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(2)) && manifests.contains(&digest_of(3)));
+}
+
+#[test]
+fn shrinking_a_model_cap_live_evicts_its_inactive_records() {
+    let root = temp_root("model-cap-shrink");
+    let store = store(&root, 1_000_000);
+    for fill in 1u8..=3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&store, "A", fill).expect("record");
+    }
+    spill_for_model(&store, "B", 4).expect("b1");
+    let pinned = store.pin(&digest_of(2));
+
+    assert_eq!(
+        store
+            .update_model_limits("A", cap(20_000, None))
+            .expect("shrink"),
+        None
+    );
+    let manifests = committed_digests(&store);
+    assert!(
+        manifests.contains(&digest_of(2)),
+        "a pinned record was evicted"
+    );
+    assert!(
+        manifests.contains(&digest_of(4)),
+        "another model's record was evicted"
+    );
+    assert!(
+        !manifests.contains(&digest_of(1)) && !manifests.contains(&digest_of(3)),
+        "the shrink did not evict A's inactive records: {manifests:?}"
+    );
+    assert!(store.model_usage_bytes("A").expect("A usage") <= 17_000);
+    drop(pinned);
+
+    // The pinned record released, the next write is admitted normally.
+    spill_for_model(&store, "A", 5).expect("record after shrink");
+    assert_eq!(
+        store
+            .update_model_limits("A", cap(20_000, None))
+            .expect("reregister"),
+        Some(cap(20_000, None))
+    );
+}
+
+#[test]
+fn registering_a_cap_above_a_models_usage_keeps_its_records() {
+    let root = temp_root("model-cap-above-usage");
+    // Three records (about 26 KiB): under a 40_000 cap, above its 25 % low-water mark.
+    let first = store(&root, 1_000_000);
+    for fill in 1u8..=3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&first, "A", fill).expect("record");
+    }
+    assert_eq!(
+        first
+            .update_model_limits("A", cap(40_000, Some(25)))
+            .expect("register cap"),
+        None
+    );
+    assert_eq!(
+        committed_digests(&first).len(),
+        3,
+        "a model under its cap lost records when its cap was registered"
+    );
+    // A restarted server opens the same root and registers the same limits
+    // before its first restore.
+    drop(first);
+    let reopened = store(&root, 1_000_000);
+    assert_eq!(
+        reopened
+            .update_model_limits("A", cap(40_000, Some(25)))
+            .expect("register cap again"),
+        None
+    );
+    let manifests = committed_digests(&reopened);
+    assert_eq!(
+        manifests.len(),
+        3,
+        "a restart dropped records under the cap"
+    );
+    for fill in 1u8..=3 {
+        assert!(manifests.contains(&digest_of(fill)));
+    }
+}
+
+#[test]
+fn writes_that_name_no_model_are_not_subject_to_model_caps() {
+    let root = temp_root("model-cap-unnamed");
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(4_000, None))
+        .expect("register a cap smaller than one record");
+
+    // Unscoped puts know no model: the node-wide budget alone applies.
+    commit_packed_payload(&store, &vec![1u8; MODEL_RECORD_BYTES], 4096);
+    assert_eq!(committed_digests(&store).len(), 1);
+
+    let oversize = vec![2u8; MODEL_RECORD_BYTES];
+    let chunks = vec![oversize.as_slice()];
+    let refusal = store
+        .try_put_segments_for_model(&chunks, "A")
+        .expect("packed put")
+        .expect_err("a record larger than its model's cap was admitted");
+    assert_eq!(refusal, WriteRefusal::SkippedOversize);
+}
+
+#[test]
+fn a_model_record_larger_than_its_cap_is_refused_at_commit_too() {
+    let root = temp_root("model-cap-commit");
+    let store = store(&root, 1_000_000);
+    let (manifest, held) = manifest_for(&store, &vec![7u8; MODEL_RECORD_BYTES], 4096);
+    let mut manifest = manifest;
+    manifest.model_identity = "A".to_string();
+    store
+        .update_model_limits("A", cap(4_000, None))
+        .expect("register cap");
+    let error = store
+        .try_commit(&manifest)
+        .expect("commit")
+        .expect_err("a record larger than its model's cap was committed");
+    assert_eq!(error, WriteRefusal::SkippedOversize);
+    drop(held);
+    assert!(committed_digests(&store).is_empty());
+}
+
+#[test]
+fn pinned_model_records_refuse_its_write_without_touching_other_models() {
+    let root = temp_root("model-cap-pinned");
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(20_000, None))
+        .expect("register cap");
+    spill_for_model(&store, "B", 1).expect("b1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a1 = spill_for_model(&store, "A", 2).expect("a1");
+    let a2 = spill_for_model(&store, "A", 3).expect("a2");
+    let _first = store.pin(&a1.payload_digest);
+    let _second = store.pin(&a2.payload_digest);
+
+    let refusal = spill_for_model(&store, "A", 4)
+        .expect_err("a write was admitted over a cap of pinned records");
+    assert_eq!(refusal, WriteRefusal::SkippedOversize);
+    let manifests = committed_digests(&store);
+    assert_eq!(
+        manifests.len(),
+        3,
+        "another model's record paid for A's cap: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(1)));
+}
+
+/// Commit `payload` on `model`'s behalf as loose segments, the shape a
+/// record takes before any cap is registered, and release the write-side
+/// holds.
+fn commit_model_payload(
+    store: &HandoffSegmentStore,
+    model: &str,
+    payload: &[u8],
+) -> HandoffManifest {
+    let (mut manifest, held) = manifest_for(store, payload, 4096);
+    manifest.model_identity = model.to_string();
+    store.commit(&manifest).expect("commit");
+    drop(held);
+    manifest
+}
+
+/// Model A's records in one root, oldest first: a parent, a chained child
+/// extending it with four segments of its own, and a record that stands
+/// alone with four segments. About 40 KiB in all.
+fn model_chain_fixture(
+    store: &HandoffSegmentStore,
+) -> (HandoffManifest, HandoffManifest, HandoffManifest) {
+    let parent = commit_model_payload(store, "A", &pseudo_random(4_096, 1));
+    let (child, held) = chained_child(store, &parent, &[0], &pseudo_random(16_384, 2), 4096);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let unrelated = commit_model_payload(store, "A", &pseudo_random(16_384, 3));
+    (parent, child, unrelated)
+}
+
+/// A cap the next 8.7 KiB record exceeds by a few KiB, so one pass is
+/// needed to admit it and one record of the model's is enough to pay.
+fn cap_one_record_over(usage: u64) -> ModelLimits {
+    cap(usage + 4_000, None)
+}
+
+#[test]
+fn a_chained_parent_stays_under_its_model_budget_while_its_child_is_in_use() {
+    let root = temp_root("model-cap-chain-pinned");
+    // The node-wide budget never binds; only A's cap does.
+    let store = store(&root, 1_000_000);
+    let (parent, child, unrelated) = model_chain_fixture(&store);
+    store
+        .update_model_limits(
+            "A",
+            cap_one_record_over(store.model_usage_bytes("A").expect("A usage")),
+        )
+        .expect("register cap");
+
+    // The child is in use. Its parent would free little without it, since
+    // the child references its segment, and the chain it began would stay:
+    // the record that stands alone pays for the write instead.
+    let _pin = store.pin(&child.payload_digest);
+    spill_for_model(&store, "A", 4).expect("admitted after eviction");
+    let manifests = committed_digests(&store);
+    assert!(
+        manifests.contains(&parent.payload_digest),
+        "the parent of a record in use was evicted: {manifests:?}"
+    );
+    assert!(
+        manifests.contains(&child.payload_digest),
+        "a pinned record was evicted: {manifests:?}"
+    );
+    assert!(
+        !manifests.contains(&unrelated.payload_digest),
+        "the unrelated record should have paid for the write: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(4)));
+}
+
+#[test]
+fn a_chain_under_its_model_budget_leaves_from_its_tip() {
+    let root = temp_root("model-cap-chain-released");
+    let store = store(&root, 1_000_000);
+    let (parent, child, unrelated) = model_chain_fixture(&store);
+    store
+        .update_model_limits(
+            "A",
+            cap_one_record_over(store.model_usage_bytes("A").expect("A usage")),
+        )
+        .expect("register cap");
+
+    // Oldest first would take the parent, which frees only its manifest
+    // while the child references its segment. The chain leaves from its
+    // tip instead: the child's own segments pay for the write, and the
+    // parent, which needs none of them, stays with the unrelated record.
+    spill_for_model(&store, "A", 4).expect("admitted after eviction");
+    let manifests = committed_digests(&store);
+    assert!(
+        !manifests.contains(&child.payload_digest),
+        "the chain's tip should have paid for the write: {manifests:?}"
+    );
+    assert!(
+        manifests.contains(&parent.payload_digest) && manifests.contains(&unrelated.payload_digest),
+        "the parent or the unrelated record paid as well: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(4)));
+    assert!(store.load_manifest(&parent.payload_digest).is_ok());
+}
+
+#[test]
+fn a_model_budget_ranks_its_victims_through_the_injected_ranker() {
+    let root = temp_root("model-cap-ranker");
+    let store = store(&root, 1_000_000).with_eviction_ranker(Arc::new(LargestPayloadFirstRanker));
+    // Oldest and smallest first; the largest is the newest, so LRU would
+    // take it last.
+    commit_model_payload(&store, "A", &pseudo_random(4_096, 1));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    commit_model_payload(&store, "A", &pseudo_random(8_192, 2));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let large = commit_model_payload(&store, "A", &pseudo_random(16_384, 3));
+    store
+        .update_model_limits(
+            "A",
+            cap_one_record_over(store.model_usage_bytes("A").expect("A usage")),
+        )
+        .expect("register cap");
+
+    spill_for_model(&store, "A", 4).expect("admitted after eviction");
+    let manifests = committed_digests(&store);
+    assert_eq!(manifests.len(), 3, "unexpected survivors: {manifests:?}");
+    assert!(
+        !manifests.contains(&large.payload_digest),
+        "the ranker's first victim survived: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(4)));
+}
+
+#[test]
+fn the_node_wide_budget_keeps_a_chained_parent_while_its_child_is_in_use() {
+    let root = temp_root("budget-chain");
+    let store = store(&root, 0);
+    let (parent, child, unrelated) = model_chain_fixture(&store);
+    let usage = store.managed_usage_bytes().expect("usage");
+
+    let _pin = store.pin(&child.payload_digest);
+    store
+        .enforce_budget_to(usage - 4_096)
+        .expect("enforce budget");
+    let manifests = committed_digests(&store);
+    assert!(
+        manifests.contains(&parent.payload_digest) && manifests.contains(&child.payload_digest),
+        "a record in use or its parent was evicted: {manifests:?}"
+    );
+    assert!(
+        !manifests.contains(&unrelated.payload_digest),
+        "the unrelated record should have paid: {manifests:?}"
+    );
+
+    // Released, the chain leaves from its tip and the parent outlives it.
+    drop(_pin);
+    let usage = store.managed_usage_bytes().expect("usage");
+    store
+        .enforce_budget_to(usage - 4_096)
+        .expect("enforce budget");
+    let manifests = committed_digests(&store);
+    assert!(
+        !manifests.contains(&child.payload_digest) && manifests.contains(&parent.payload_digest),
+        "the chain did not leave from its tip: {manifests:?}"
+    );
+}
+
+#[test]
+fn model_usage_counts_only_the_bytes_one_model_occupies_alone() {
+    let root = temp_root("model-usage-shared-pack");
+    let store = store(&root, 1_000_000);
+    // A's record: two distinct segments in one pack.
+    let mut a_payload = vec![1u8; 4096];
+    a_payload.extend_from_slice(&[2u8; 4096]);
+    let chunks = a_payload.chunks(4096).collect::<Vec<_>>();
+    let (held, mut a_charge) = store
+        .try_put_segments_for_model(&chunks, "A")
+        .expect("packed put")
+        .expect("admitted");
+    let mut a_manifest =
+        HandoffManifest::new_for_model("A".to_string(), "A-state".into(), "full-state".into());
+    let mut offset = 0u64;
+    for (index, stored) in held.iter().enumerate() {
+        a_manifest.segments.push(HandoffSegmentRef {
+            index: index as u32,
+            offset,
+            bytes: 4096,
+            digest: stored.digest.clone(),
+            codec_identity: Some(SegmentCodecIdentity::raw(4096)),
+            meta_json: None,
+        });
+        offset += 4096;
+    }
+    a_manifest.total_bytes = a_payload.len() as u64;
+    a_manifest.payload_digest = segment_digest(&a_payload);
+    let _a_pin = store.pin(&a_manifest.payload_digest);
+    store
+        .try_commit_with_model_charge(&a_manifest, &mut a_charge)
+        .expect("commit a")
+        .expect("a committed");
+    let alone = store.model_usage_bytes("A").expect("A usage");
+    assert!(alone > 8_000, "A's pack is not counted: {alone}");
+    assert_eq!(store.model_usage_bytes("B").expect("B usage"), 0);
+
+    // B records a payload that shares A's first segment: the pack both
+    // reference belongs to neither model alone.
+    let mut b_payload = vec![1u8; 4096];
+    b_payload.extend_from_slice(&[3u8; 4096]);
+    let chunks = b_payload.chunks(4096).collect::<Vec<_>>();
+    let (held, mut b_charge) = store
+        .try_put_segments_for_model(&chunks, "B")
+        .expect("packed put")
+        .expect("admitted");
+    let mut b_manifest =
+        HandoffManifest::new_for_model("B".to_string(), "B-state".into(), "full-state".into());
+    let mut offset = 0u64;
+    for (index, stored) in held.iter().enumerate() {
+        b_manifest.segments.push(HandoffSegmentRef {
+            index: index as u32,
+            offset,
+            bytes: 4096,
+            digest: stored.digest.clone(),
+            codec_identity: Some(SegmentCodecIdentity::raw(4096)),
+            meta_json: None,
+        });
+        offset += 4096;
+    }
+    b_manifest.total_bytes = b_payload.len() as u64;
+    b_manifest.payload_digest = segment_digest(&b_payload);
+    let _b_pin = store.pin(&b_manifest.payload_digest);
+    store
+        .try_commit_with_model_charge(&b_manifest, &mut b_charge)
+        .expect("commit b")
+        .expect("b committed");
+
+    let shared = store.model_usage_bytes("A").expect("A usage after sharing");
+    assert!(
+        shared < 2_000,
+        "A is still charged the shared pack: {shared}"
+    );
+    let b_usage = store.model_usage_bytes("B").expect("B usage");
+    assert!(
+        (4_096..5_500).contains(&b_usage),
+        "B's own pack is miscounted: {b_usage}"
+    );
+}
+
+#[test]
+fn a_write_that_does_not_commit_counts_no_bytes_against_its_model() {
+    let root = temp_root("model-charge-uncommitted");
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(20_000, None))
+        .expect("register cap");
+    // A pack in flight is held against the cap until its manifest lands.
+    let payload = vec![1u8; MODEL_RECORD_BYTES];
+    let chunks = payload.chunks(4096).collect::<Vec<_>>();
+    let (held, mut charge) = store
+        .try_put_segments_for_model(&chunks, "A")
+        .expect("packed put")
+        .expect("admitted");
+    assert_eq!(
+        store.tracked_model_usage("A"),
+        Some((0, MODEL_RECORD_BYTES as u64))
+    );
+    // A manifest the store rejects (its offsets do not tile the payload)
+    // leaves the charge uncommitted: dropping it releases the pack.
+    let mut broken =
+        HandoffManifest::new_for_model("A".to_string(), "A-state".into(), "full-state".into());
+    broken.segments.push(HandoffSegmentRef {
+        index: 0,
+        offset: 4,
+        bytes: 4096,
+        digest: held[0].digest.clone(),
+        codec_identity: Some(SegmentCodecIdentity::raw(4096)),
+        meta_json: None,
+    });
+    broken.total_bytes = payload.len() as u64;
+    broken.payload_digest = segment_digest(&payload);
+    let _pin = store.pin(&broken.payload_digest);
+    store
+        .try_commit_with_model_charge(&broken, &mut charge)
+        .expect_err("offsets that do not tile are rejected");
+    drop(charge);
+    assert_eq!(store.tracked_model_usage("A"), Some((0, 0)));
+    assert_eq!(store.model_usage_bytes("A").expect("A usage"), 0);
+
+    // A refusal at commit releases the charge as well, and a pack abandoned
+    // without any commit is nobody's bytes.
+    store
+        .update_model_limits("C", cap(4_000, None))
+        .expect("register a cap smaller than one record");
+    let refusal = spill_for_model(&store, "C", 2)
+        .expect_err("a record larger than its model's cap was committed");
+    assert_eq!(refusal, WriteRefusal::SkippedOversize);
+    assert_eq!(store.tracked_model_usage("C"), Some((0, 0)));
+    let payload = vec![3u8; MODEL_RECORD_BYTES];
+    let chunks = payload.chunks(4096).collect::<Vec<_>>();
+    let (_held, charge) = store
+        .try_put_segments_for_model(&chunks, "A")
+        .expect("packed put")
+        .expect("admitted");
+    assert_eq!(
+        store.tracked_model_usage("A"),
+        Some((0, MODEL_RECORD_BYTES as u64))
+    );
+    drop(charge);
+    assert_eq!(store.tracked_model_usage("A"), Some((0, 0)));
+}
+
+#[test]
+fn a_commit_settles_the_charge_and_tracks_what_a_scan_counts() {
+    let root = temp_root("model-charge-settled");
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(1_000_000, None))
+        .expect("register cap");
+    for fill in 1u8..=3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&store, "A", fill).expect("record");
+    }
+    spill_for_model(&store, "B", 4).expect("b1");
+    for model in ["A", "B"] {
+        let scanned = store.model_usage_bytes(model).expect("usage from a scan");
+        assert_eq!(
+            store.tracked_model_usage(model),
+            Some((scanned, 0)),
+            "{model}'s ledger disagrees with a scan of the root"
+        );
+    }
+}
+
+#[test]
+fn concurrent_model_commits_track_what_a_scan_counts() {
+    let root = temp_root("model-charge-concurrent");
+    let store = std::sync::Arc::new(store(&root, 1_000_000));
+    store
+        .update_model_limits("A", cap(1_000_000, None))
+        .expect("register cap");
+    std::thread::scope(|scope| {
+        for fill in 1u8..=8u8 {
+            let store = &store;
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(fill) * 3));
+                spill_for_model(store, "A", fill).expect("record");
+            });
+        }
+    });
+    assert_eq!(committed_digests(&store).len(), 8);
+    let (tracked, inflight) = store.tracked_model_usage("A").expect("ledger valid");
+    assert_eq!(inflight, 0, "a committed pack stayed in flight");
+    assert_eq!(
+        tracked,
+        store.model_usage_bytes("A").expect("A usage"),
+        "the ledger disagrees with a scan after concurrent commits"
+    );
+}
+
+#[test]
+fn an_eviction_updates_the_tracked_usage_without_a_rescan() {
+    let root = temp_root("model-ledger-eviction");
+    let store = store(&root, 1_000_000);
+    // Registering a cap seeds the ledger: the one scan this test allows.
+    store
+        .update_model_limits("A", cap(20_000, None))
+        .expect("register cap");
+    let scans = store.model_budget.scans.load(Ordering::Acquire);
+    assert_eq!(scans, 1);
+    for fill in 1u8..=2 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&store, "A", fill).expect("record");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "A", 3).expect("a3 is admitted after eviction");
+    let manifests = committed_digests(&store);
+    assert!(
+        !manifests.contains(&digest_of(1)),
+        "the least recently used record survived the cap: {manifests:?}"
+    );
+    assert_eq!(
+        store.model_budget.scans.load(Ordering::Acquire),
+        scans,
+        "the eviction rescanned the root"
+    );
+    let (tracked, inflight) = store.tracked_model_usage("A").expect("ledger valid");
+    assert_eq!(inflight, 0);
+    assert_eq!(
+        tracked,
+        store.model_usage_bytes("A").expect("A usage"),
+        "the ledger disagrees with a scan after an eviction"
+    );
+    // The node-wide pass prices its victims the same way: shrinking the
+    // root's budget evicts A's remaining records, and the ledger follows
+    // without another scan. Each `model_usage_bytes` below is itself a scan,
+    // so the count is taken around the pass alone.
+    spill_for_model(&store, "B", 4).expect("b1");
+    let before_pass = store.model_budget.scans.load(Ordering::Acquire);
+    store
+        .update_limits(StoreLimits::new(12_000, 0))
+        .expect("shrink the node-wide budget");
+    assert_eq!(
+        store.model_budget.scans.load(Ordering::Acquire),
+        before_pass,
+        "the node-wide eviction rescanned the root"
+    );
+    assert_eq!(store.model_usage_bytes("A").expect("A usage"), 0);
+    assert!(store.model_usage_bytes("B").expect("B usage") > 0);
+    for model in ["A", "B"] {
+        assert_eq!(
+            store.tracked_model_usage(model),
+            Some((store.model_usage_bytes(model).expect("usage"), 0)),
+            "{model}'s ledger disagrees with a scan after the node-wide pass"
+        );
+    }
 }

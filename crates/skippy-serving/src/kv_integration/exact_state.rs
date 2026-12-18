@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use skippy_cache::ExactStatePayload;
+use skippy_scheduler::step_plan::{CacheRestoreShape, OnlineStepCost, StepCostModel};
 
 use crate::runtime_state::RuntimeState;
 
@@ -19,6 +20,18 @@ use resident_preference::DurableRestoreLookup;
 pub(crate) use resident_preference::PreparedExactStateRestore;
 mod restore;
 mod snapshot_headroom;
+
+/// The gate a restore passes: predicted faster than prefilling the
+/// `prefill_tokens` it covers, at the context depth the request reaches
+/// either way, the deeper of its prompt and the record.
+fn restore_beats_prefill(
+    cost: &OnlineStepCost,
+    restore: &CacheRestoreShape,
+    prefill_tokens: usize,
+    prompt_tokens: usize,
+) -> bool {
+    cost.restore_beats_prefill(restore, prefill_tokens, prompt_tokens.max(prefill_tokens))
+}
 
 fn l3_fill_claim_key(l3: &skippy_cache::L3Tier, location: &skippy_cache::L3Location) -> String {
     format!("{}:{}", l3.state_identity(), location.manifest_key)
@@ -269,6 +282,7 @@ impl KvStageIntegration {
                     DurableRestoreLookup {
                         started: lookup_started,
                         location,
+                        shape: candidate.shape,
                     },
                     cold_prefill_cost,
                 )? {
@@ -976,6 +990,7 @@ impl KvStageIntegration {
             lookup.started,
             l3,
             location,
+            lookup.shape,
             cold_prefill_cost,
         );
         // On success the claim travels with the re-warm record and the worker
@@ -991,6 +1006,44 @@ impl KvStageIntegration {
         outcome
     }
 
+    /// Whether the record is worth restoring for this request, by the
+    /// scheduler's step cost model: a restore predicted slower than
+    /// prefilling the tokens it covers is skipped, and the record stays in
+    /// place for a request it does help. Every restore proceeds without a
+    /// step policy, and the load below reports a missing or foreign manifest
+    /// as a miss. The record's shape is the one the prepare phase read off
+    /// the manifest, so this decision never reads the disk under the
+    /// runtime lock; a shape the prepare could not read restores anyway,
+    /// matching a shape load failure.
+    fn restore_beats_prefill(
+        &self,
+        shape: Option<skippy_cache::L3RestoreShape>,
+        prefill_tokens: usize,
+        prompt_tokens: usize,
+    ) -> bool {
+        let Some(published) = self.step_cost.get() else {
+            return true;
+        };
+        let Some(shape) = shape else {
+            return true;
+        };
+        // One read per decision: the step policy rewrites the copy between
+        // steps, on this same thread.
+        let cost = published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        restore_beats_prefill(
+            &cost,
+            &CacheRestoreShape {
+                bytes: shape.bytes,
+                chain_depth: shape.chain_depth,
+            },
+            prefill_tokens,
+            prompt_tokens,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fill_and_import(
         &self,
@@ -1000,6 +1053,7 @@ impl KvStageIntegration {
         lookup_started: Instant,
         l3: &std::sync::Arc<skippy_cache::L3Tier>,
         location: &skippy_cache::L3Location,
+        shape: Option<skippy_cache::L3RestoreShape>,
         cold_prefill_cost: Option<f64>,
     ) -> Result<Option<ExactStateRestore>> {
         // Native page capability is checked from manifest metadata before the
@@ -1009,6 +1063,15 @@ impl KvStageIntegration {
         let Ok(native_kv_desc) = preflight_l3_kv_location(location) else {
             return Ok(None);
         };
+        let prefill_tokens = usize::try_from(location.token_count).unwrap_or(usize::MAX);
+        if !self.restore_beats_prefill(shape, prefill_tokens, identity.token_ids.len()) {
+            tracing::debug!(
+                namespace = %identity.namespace,
+                tokens = location.token_count,
+                "durable prefix left in place: its prefill is predicted faster than the restore"
+            );
+            return Ok(None);
+        }
         let fill_started = Instant::now();
         // A load failure (corrupt segment, now quarantined) is a miss, not a
         // request failure. Import failures below do propagate: the transaction
@@ -1154,20 +1217,29 @@ impl KvStageIntegration {
             fill.payload.byte_len()
         };
         let payload_kind = fill.payload.kind();
-        let restore_cost = lookup_started.elapsed().as_secs_f64() * 1_000.0;
+        let restore_took = lookup_started.elapsed();
+        runtime.note_restore(
+            CacheRestoreShape {
+                bytes: logical_bytes,
+                chain_depth: fill.chain_depth,
+            },
+            restore_took,
+        );
         l3.benefit_observe_l3_restore(
             &identity.namespace,
             &identity.token_ids[..token_count as usize],
             location,
             cold_prefill_cost,
-            restore_cost,
+            restore_took.as_secs_f64() * 1_000.0,
         );
         let resident = self.records_resident_prefixes();
         let tokens = &identity.token_ids[..token_count as usize];
         if resident {
             self.rewarm_resident_prefix(runtime, session_id, identity, tokens)?;
         }
-        let l2_promotion_digest = if fill.cachegen_kv {
+        // L2 admits a fill under the key its whole payload hashes to; a chained
+        // record is keyed by its chain digest instead, so it stays on disk.
+        let l2_promotion_digest = if fill.cachegen_kv || fill.chained {
             None
         } else {
             self.l2.as_ref().and_then(|l2| {
@@ -1408,6 +1480,7 @@ mod tests {
             native_kv_passthrough: true,
             cachegen_kv: false,
             kv_decoded_bytes: desc.payload_bytes,
+            manifest_version: skippy_cache::MANIFEST_VERSION,
         }
     }
 
@@ -1759,6 +1832,54 @@ mod admission_credit_tests {
         assert!(
             acquire(&total, &best_effort, CaptureAdmission::BestEffort).is_some(),
             "budget recovers after the drain"
+        );
+    }
+}
+
+#[cfg(test)]
+mod restore_gate_tests {
+    use super::restore_beats_prefill;
+    use skippy_scheduler::step_plan::{StepCostTerms, StepShape, Ubatch};
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A 4k-token record of a 4B model: its KV page plus the recurrent
+    /// state, written as one delta of a shorter record.
+    const TYPICAL_RESTORE: CacheRestoreShape = CacheRestoreShape {
+        bytes: 20 << 20,
+        chain_depth: 1,
+    };
+
+    #[test]
+    fn the_default_terms_admit_a_typical_restore_over_its_prefill() {
+        let cost = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+        let prefill = cost.predict(&StepShape::prompt_only(4096, 1, 4096));
+        let restore = cost.predict_restore(&TYPICAL_RESTORE);
+        assert!(
+            prefill > Duration::from_millis(500),
+            "a 4k prefill of a 4B model costs {prefill:?}"
+        );
+        assert!(
+            restore < Duration::from_millis(20),
+            "a 20 MiB restore costs {restore:?} at the default disk rate"
+        );
+        assert!(restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 4096));
+        // The prompt may run past the record; the depth is the request's.
+        assert!(restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 8192));
+    }
+
+    #[test]
+    fn a_restore_observed_slow_is_refused_until_the_prefill_is_longer() {
+        let mut cost = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+        cost.observe_restore(&TYPICAL_RESTORE, Duration::from_secs(2));
+        assert!(
+            !restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 4096),
+            "one slow restore reprices the tier: the 4k prefill is faster"
+        );
+        assert!(
+            restore_beats_prefill(&cost, &TYPICAL_RESTORE, 32_768, 32_768),
+            "a 32k prefill still costs more than the slow restore"
         );
     }
 }

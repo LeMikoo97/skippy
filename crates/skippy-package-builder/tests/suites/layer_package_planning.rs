@@ -1,6 +1,5 @@
 //! Actual product declaration planner; payloads need not be downloaded.
-#[path = "../src/layer_package_inspection/fixtures.rs"]
-mod fixtures;
+use super::fixtures;
 use std::{fs, path::Path, process::Command};
 fn builder() -> &'static str {
     env!("CARGO_BIN_EXE_skippy-package-builder")

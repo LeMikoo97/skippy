@@ -294,7 +294,7 @@ impl KvFetchClient {
             stats.bytes_fetched += bytes.len() as u64;
         }
         store
-            .commit(&manifest)
+            .commit_transferred(&manifest)
             .context("failed to commit fetched manifest")?;
         Ok((manifest, stats))
     }

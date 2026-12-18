@@ -1711,6 +1711,7 @@ fn send_prefill_for_state_handoff(
         positions: Vec::new(),
         activation,
         raw_bytes: Vec::new(),
+        trace_context: None,
     };
     write_stage_message(&mut *stream, &message)?;
     let reply = recv_reply(&mut *stream).context("receive prefill ACK")?;
@@ -1744,6 +1745,7 @@ fn export_state_over_binary(
         positions: Vec::new(),
         activation: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     };
     write_stage_message(&mut *stream, &message)?;
     let reply =
@@ -1782,6 +1784,7 @@ fn import_state_over_binary(
         positions: Vec::new(),
         activation: Vec::new(),
         raw_bytes: state_bytes.to_vec(),
+        trace_context: None,
     };
     write_stage_message(&mut *stream, &message)?;
     let reply = recv_reply(&mut *stream).context("receive state import ACK")?;
@@ -1821,6 +1824,7 @@ fn decode_for_state_handoff(
         positions: Vec::new(),
         activation,
         raw_bytes: Vec::new(),
+        trace_context: None,
     };
     write_stage_message(&mut *stream, &message)?;
     let reply = recv_reply(&mut *stream).context("receive decode reply")?;

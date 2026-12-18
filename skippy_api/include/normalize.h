@@ -1,12 +1,12 @@
 #pragma once
 
-#include <cstddef>
+#include <span>
 
 namespace skippy::detail {
 
-// L2-normalises `dimensions` floats from `source` into `output`. The two may
-// alias exactly (in-place) or not at all; partial overlap is not supported.
-// A zero vector is copied unchanged. No dependency on any native library.
-void normalize_embedding(const float* source, float* output, std::size_t dimensions) noexcept;
+// L2-normalises `source` into `output` (up to `min(source.size(), output.size())`).
+// The two spans may alias identically (in-place) or not at all; partial overlap
+// is not supported. A zero vector is copied unchanged. No dependency on any native library.
+void normalize_embedding(std::span<const float> source, std::span<float> output) noexcept;
 
 } // namespace skippy::detail

@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use super::{L3Activity, L3BenefitAdmission, L3CacheManager, L3EffectiveStatus, L3ManagerInner};
-use crate::{HandoffSegmentStore, StoreLimits};
+use crate::{HandoffSegmentStore, L3EvictionRanker, StoreLimits};
 
 static ROOT_MANAGERS: LazyLock<Mutex<BTreeMap<PathBuf, Weak<L3ManagerInner>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
@@ -41,15 +41,39 @@ impl AcquisitionBudget {
 }
 
 pub(super) fn acquire(root: &Path, limits: StoreLimits) -> Result<L3CacheManager> {
-    Ok(acquire_with_budget(root, AcquisitionBudget::Fixed(limits))?
-        .expect("a fixed budget always acquires an owner or returns an error"))
+    acquire_with_ranker(root, limits, None)
+}
+
+pub(super) fn acquire_with_ranker(
+    root: &Path,
+    limits: StoreLimits,
+    ranker: Option<Arc<dyn L3EvictionRanker>>,
+) -> Result<L3CacheManager> {
+    Ok(
+        acquire_with_budget(root, AcquisitionBudget::Fixed(limits), ranker)?
+            .expect("a fixed budget always acquires an owner or returns an error"),
+    )
 }
 
 pub(super) fn acquire_auto(root: &Path, minimum_free_bytes: u64) -> Result<Option<L3CacheManager>> {
-    acquire_with_budget(root, AcquisitionBudget::Auto { minimum_free_bytes })
+    acquire_auto_with_ranker(root, minimum_free_bytes, None)
 }
 
-fn acquire_with_budget(root: &Path, budget: AcquisitionBudget) -> Result<Option<L3CacheManager>> {
+pub(super) fn acquire_auto_with_ranker(
+    root: &Path,
+    minimum_free_bytes: u64,
+    ranker: Option<Arc<dyn L3EvictionRanker>>,
+) -> Result<Option<L3CacheManager>> {
+    acquire_with_budget(root, AcquisitionBudget::Auto { minimum_free_bytes }, ranker)
+}
+
+/// `ranker` is for the store this call opens; a live owner of the root keeps
+/// the one it was opened with.
+fn acquire_with_budget(
+    root: &Path,
+    budget: AcquisitionBudget,
+    ranker: Option<Arc<dyn L3EvictionRanker>>,
+) -> Result<Option<L3CacheManager>> {
     let root = canonical_cache_root(root)?;
     let mut managers = ROOT_MANAGERS
         .lock()
@@ -74,6 +98,10 @@ fn acquire_with_budget(root: &Path, budget: AcquisitionBudget) -> Result<Option<
     // the same manager. Compute automatic limits under the physical root lock.
     let Some(store) = open_store_for_acquire(&root, budget, expiring_owner)? else {
         return Ok(None);
+    };
+    let store = match ranker {
+        Some(ranker) => store.with_eviction_ranker(ranker),
+        None => store,
     };
     let manager = create_manager(store)?;
     managers.insert(root, Arc::downgrade(&manager.inner));
@@ -135,6 +163,8 @@ fn canonical_cache_root(root: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     fn test_root(name: &str) -> PathBuf {
@@ -163,6 +193,56 @@ mod tests {
         );
         drop(first);
         drop(second);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_owner_ranks_eviction_through_the_ranker_it_was_opened_with() {
+        #[derive(Debug)]
+        struct CountingRanker(Arc<AtomicUsize>);
+        impl L3EvictionRanker for CountingRanker {
+            fn rank_victims(&self, _candidates: &mut [crate::L3EvictionCandidate]) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let root = test_root("ranker");
+        let limits = StoreLimits::new(1_000_000, 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner = L3CacheManager::acquire_with_eviction_ranker(
+            &root,
+            limits,
+            Arc::new(CountingRanker(Arc::clone(&calls))),
+        )
+        .expect("owner");
+        {
+            let store = &owner.inner.store;
+            let payload = [7u8; 4096];
+            let segment = store.put_segment(&payload).expect("put segment");
+            let mut manifest =
+                crate::l3::HandoffManifest::new("blake3:test".to_string(), "full-state".into());
+            manifest.segments.push(crate::HandoffSegmentRef {
+                index: 0,
+                offset: 0,
+                bytes: payload.len() as u64,
+                digest: segment.digest.clone(),
+                codec_identity: Some(crate::l3::SegmentCodecIdentity::raw(payload.len() as u64)),
+                meta_json: None,
+            });
+            manifest.total_bytes = payload.len() as u64;
+            manifest.payload_digest = crate::l3::segment_digest(&payload);
+            store.commit(&manifest).expect("commit");
+        }
+
+        // A pass with something to give up asks the ranker; a second
+        // acquirer joins the owner and its ranker.
+        owner.prune_to(0).expect("prune");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let joined = L3CacheManager::acquire(&root, limits).expect("joined manager");
+        assert!(owner.shares_root_with(&joined));
+
+        drop(owner);
+        drop(joined);
         fs::remove_dir_all(root).unwrap();
     }
 

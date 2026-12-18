@@ -396,6 +396,11 @@ pub fn write_stage_message(mut writer: impl Write, message: &StageWireMessage) -
     } else {
         state.flags &= !super::state_flags::CHAT_SAMPLING_METADATA;
     }
+    if message.trace_context.is_some() {
+        state.flags |= super::state_flags::TRACE_CONTEXT;
+    } else {
+        state.flags &= !super::state_flags::TRACE_CONTEXT;
+    }
     let activation_wire_byte_count = if message.kind == WireMessageKind::StateImport
         || message.kind == WireMessageKind::Stop
         || state.source_stage_index < 0
@@ -436,6 +441,11 @@ pub fn write_stage_message(mut writer: impl Write, message: &StageWireMessage) -
                 .map_err(|_| invalid_input("chat sampling metadata is too large"))?,
         )?;
         writer.write_all(bytes)?;
+    }
+    if let Some(trace_context) = message.trace_context.as_ref() {
+        writer.write_all(trace_context.trace_id_bytes())?;
+        writer.write_all(trace_context.parent_span_id_bytes())?;
+        writer.write_all(&[trace_context.trace_flags_raw()])?;
     }
 
     if message.kind == WireMessageKind::PrefillReadout {
@@ -596,6 +606,30 @@ fn read_stage_message_inner(
     } else {
         None
     };
+    let trace_context = if (state.flags & super::state_flags::TRACE_CONTEXT) != 0 {
+        admit_frame_bytes(
+            &frame_budget,
+            &mut frame_used,
+            super::types::STAGE_TRACE_CONTEXT_WIRE_BYTES,
+            "trace context exceeds frame budget",
+        )?;
+        let mut raw = [0_u8; super::types::STAGE_TRACE_CONTEXT_WIRE_BYTES];
+        reader.read_exact(&mut raw)?;
+        let trace_bytes: [u8; 16] = raw[..16].try_into().expect("slice length is 16");
+        let span_bytes: [u8; 8] = raw[16..24].try_into().expect("slice length is 8");
+        if u128::from_be_bytes(trace_bytes) == 0 {
+            return Err(invalid_data("trace context trace_id must be non-zero"));
+        }
+        if u64::from_be_bytes(span_bytes) == 0 {
+            return Err(invalid_data("trace context span_id must be non-zero"));
+        }
+        Some(
+            super::types::StageTraceContext::new(trace_bytes, span_bytes, raw[24])
+                .ok_or_else(|| invalid_data("invalid trace context"))?,
+        )
+    } else {
+        None
+    };
     let readout_tokens = if kind == WireMessageKind::PrefillReadout {
         if sampling.is_some()
             || chat_sampling_metadata.is_some()
@@ -619,6 +653,7 @@ fn read_stage_message_inner(
             session_id,
             sampling,
             chat_sampling_metadata,
+            trace_context,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -673,6 +708,7 @@ fn read_stage_message_inner(
             session_id,
             sampling,
             chat_sampling_metadata,
+            trace_context,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -703,6 +739,7 @@ fn read_stage_message_inner(
         session_id,
         sampling,
         chat_sampling_metadata,
+        trace_context,
         tokens,
         positions,
         activation,

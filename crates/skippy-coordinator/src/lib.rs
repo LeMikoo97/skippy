@@ -6,6 +6,8 @@
 
 pub mod resource_planning;
 pub mod topology;
+pub use skippy_scheduler::MemoryComponent;
+pub use skippy_scheduler::resource_plan;
 
 use std::collections::HashMap;
 

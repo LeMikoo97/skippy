@@ -8,6 +8,10 @@ description = "OpenAI-compatible HTTP frontend shared by Skippy runtimes"
 repository = "https://github.com/Mesh-LLM/skippy"
 homepage = "https://github.com/Mesh-LLM/skippy"
 
+[features]
+default = ["trace"]
+trace = ["dep:skippy-trace"]
+
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
@@ -19,9 +23,10 @@ futures-util = { version = "0.3", features = ["sink"] }
 http-body = "1"
 skippy-guardrails = { path = "../skippy-guardrails", version = "0.80.0"  }
 skippy-events = { path = "../skippy-events", version = "0.80.0" }
+skippy-trace = { path = "../skippy-trace", version = "0.80.0", default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
