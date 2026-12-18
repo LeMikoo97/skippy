@@ -149,6 +149,7 @@ fn runtime_mutation_is_a_barrier_after_queued_verification() {
         kind: RuntimeOperationKind::Mutation,
         label: "dflash-propose",
         control: None,
+        fail: None,
         run: Box::new(move |_| {
             send.send("repair").unwrap();
             RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -228,6 +229,7 @@ fn repairs_on_other_lanes_do_not_flush_waiting_verification() {
             kind: RuntimeOperationKind::Mutation,
             label: "repair-b",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 sender.send("repair-b").unwrap();
                 RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -242,6 +244,7 @@ fn repairs_on_other_lanes_do_not_flush_waiting_verification() {
             kind: RuntimeOperationKind::Mutation,
             label: "repair-a",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 send.send("repair-a").unwrap();
                 RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -271,6 +274,7 @@ fn drained_verification_queue_does_not_consume_the_next_command() {
         kind: RuntimeOperationKind::Draft,
         label: "cancel-stale",
         control: None,
+        fail: None,
         run: Box::new(move |_| {
             cancellation.cancel();
             RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -422,6 +426,7 @@ fn coalesce_verifications_expands_wait_when_eta_transitions_none_to_some() {
         kind: RuntimeOperationKind::Draft,
         label: "flip-off-primary-eta",
         control: None,
+        fail: None,
         run: Box::new(move |_| {
             eta_flip.store(true, Ordering::Release);
             RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -455,6 +460,7 @@ fn yield_to_direct_predicate_triggers_for_cache_runtime_or_requests_under_verifi
             kind: RuntimeOperationKind::Mutation,
             label: "cache-restore",
             control: None,
+            fail: None,
             run: Box::new(|_| RuntimeOperationMetrics::from_compute(Duration::ZERO)),
         },
         skippy_scheduler::CacheAffinity::default(),
@@ -594,6 +600,7 @@ fn deferred_execute_runtime_does_not_flush_half_gathered_cohort() {
         kind: RuntimeOperationKind::Mutation,
         label: "control-query",
         control: None,
+        fail: None,
         run: Box::new(move |_| {
             m_flag.store(true, Ordering::Release);
             RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -606,6 +613,7 @@ fn deferred_execute_runtime_does_not_flush_half_gathered_cohort() {
             kind: RuntimeOperationKind::Mutation,
             label: "lane-control",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 l_flag.store(true, Ordering::Release);
                 RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -649,6 +657,75 @@ fn verification_reply_runs_after_runtime_state_unlock() {
         rx.recv().unwrap(),
         "verification reply must execute after RuntimeState mutex is dropped"
     );
+}
+
+#[test]
+fn coalesce_verifications_does_not_reorder_commands_past_deferred_mutations_and_fail_all_replies() {
+    let mut worker = worker();
+    let (send, receive) = std_mpsc::channel();
+    worker.commands = receive;
+    let _g1 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    let _g2 = DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating);
+    worker.verifications.push_back(operation("lane-1", 4));
+
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let order_m = Arc::clone(&order);
+    send.send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+        kind: RuntimeOperationKind::Mutation,
+        label: "deferred-mutation",
+        control: None,
+        fail: None,
+        run: Box::new(move |_| {
+            order_m.lock().unwrap().push("mutation");
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
+        }),
+    }))
+    .unwrap();
+    let order_d = Arc::clone(&order);
+    send.send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+        kind: RuntimeOperationKind::Draft,
+        label: "following-command",
+        control: None,
+        fail: None,
+        run: Box::new(move |_| {
+            order_d.lock().unwrap().push("draft-op");
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
+        }),
+    }))
+    .unwrap();
+
+    // Ordering-sensitive command behind a deferred mutation breaks coalescing
+    // instead of executing ahead of the deferred mutation.
+    assert!(worker.coalesce_verifications());
+    assert_eq!(worker.deferred_commands.len(), 2);
+    assert!(order.lock().unwrap().is_empty());
+
+    worker.run_verification_batch();
+    worker.drain_deferred_commands();
+    assert_eq!(order.lock().unwrap().as_slice(), &["mutation", "draft-op"]);
+
+    // fail_all fails every deferred command instead of silently dropping them.
+    let (op, rx) = runtime_operation("deferred-fail", |_| Ok(()));
+    worker
+        .deferred_commands
+        .push_back(SchedulerCommand::ExecuteRuntime(op));
+    let (lane_op, lane_rx) = runtime_operation("deferred-lane-fail", |_| Ok(()));
+    worker
+        .deferred_commands
+        .push_back(SchedulerCommand::ExecuteLaneRuntime(
+            "lane-1".to_string(),
+            lane_op,
+        ));
+    worker.fail_all(InferenceError::backend("worker failed"));
+    assert!(worker.deferred_commands.is_empty());
+    let err1 = rx.recv().expect("deferred mutation must receive error");
+    assert!(err1.is_err());
+    assert!(err1.unwrap_err().to_string().contains("worker failed"));
+    let err2 = lane_rx
+        .recv()
+        .expect("deferred lane mutation must receive error");
+    assert!(err2.is_err());
+    assert!(err2.unwrap_err().to_string().contains("worker failed"));
 }
 
 #[test]
@@ -700,20 +777,25 @@ fn speculative_session_channel_reuses_single_channel_across_verify_windows() {
 
     for window in 1..=3usize {
         let reply = channel.reply.clone();
+        let generation = window as u64;
         let mut op = operation("lane-1", 4);
         op.complete = Box::new(move |_runtime, _verified, _timing, _lease| {
             Box::new(move || {
-                let _ = reply.send(Ok(SchedulerRuntimeOutcome {
-                    value: Some(window),
-                    queue_wait_ms: 0.0,
-                    runtime_lock_wait_ms: 0.0,
-                    runtime_lock_hold_ms: 0.0,
-                }));
+                let _ = reply.send((
+                    generation,
+                    Ok(SchedulerRuntimeOutcome {
+                        value: Some(window),
+                        queue_wait_ms: 0.0,
+                        runtime_lock_wait_ms: 0.0,
+                        runtime_lock_hold_ms: 0.0,
+                    }),
+                ));
             })
         });
         worker.verifications.push_back(op);
         worker.run_verification_batch();
-        let outcome = channel.result.recv().unwrap().unwrap();
-        assert_eq!(outcome.value, Some(window));
+        let (reply_generation, outcome) = channel.result.recv().unwrap();
+        assert_eq!(reply_generation, generation);
+        assert_eq!(outcome.unwrap().value, Some(window));
     }
 }

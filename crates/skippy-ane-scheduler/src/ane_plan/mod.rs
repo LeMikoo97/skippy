@@ -49,4 +49,8 @@ pub trait AnePolicy: Send {
     fn observe(&mut self, shape: &AneShape, took: Duration);
 
     fn telemetry(&self) -> Vec<(&'static str, f64)>;
+
+    fn wake_deadlines(&self) -> skippy_offload::plan::PolicyWakeDeadlines {
+        skippy_offload::plan::PolicyWakeDeadlines::default()
+    }
 }

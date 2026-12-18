@@ -16,12 +16,6 @@ const DEFAULT_COHORT_WINDOW: Duration = Duration::from_micros(1_500);
 const MAX_COHORT_LANES: usize = 4;
 const CANCEL_POLL_SLICE: Duration = Duration::from_micros(250);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CohortKey {
-    group_id: u64,
-    target_b: usize,
-}
-
 struct PeerCompletion {
     result: Mutex<Option<InferenceResult<UncommittedOffPrimaryDraft>>>,
     cv: Condvar,
@@ -58,18 +52,35 @@ struct CohortEntry {
     peer_slot: Option<Arc<PeerCompletion>>,
 }
 
+impl CohortEntry {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
 struct OpenCohort {
+    target_b: usize,
     entries: Vec<CohortEntry>,
 }
 
 impl OpenCohort {
-    fn any_cancelled(&self) -> bool {
-        self.entries.iter().any(|entry| {
-            entry
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-        })
+    fn leader_cancelled(&self) -> bool {
+        self.entries.first().is_some_and(CohortEntry::is_cancelled)
+    }
+
+    fn drain_cancelled_followers(&mut self) -> Vec<CohortEntry> {
+        let mut pruned = Vec::new();
+        let mut idx = 1usize;
+        while idx < self.entries.len() {
+            if self.entries[idx].is_cancelled() {
+                pruned.push(self.entries.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        pruned
     }
 
     fn has_cancel_token(&self) -> bool {
@@ -80,7 +91,7 @@ impl OpenCohort {
 #[derive(Default)]
 struct BatcherState {
     next_cohort_id: u64,
-    accepting: HashMap<CohortKey, u64>,
+    accepting: HashMap<u64, u64>,
     cohorts: HashMap<u64, OpenCohort>,
 }
 
@@ -185,14 +196,14 @@ impl OffPrimaryWaveBatcher {
         cancel: Option<&CancellationToken>,
         direct_sessions: &DirectSessions,
     ) -> InferenceResult<UncommittedOffPrimaryDraft> {
-        self.execute_with_active_count(job, cancel, direct_sessions.off_primary_speculating())
+        self.execute_with_active_count(job, cancel, direct_sessions.off_primary_cohort_size())
     }
 
     fn execute_with_active_count(
         &self,
         job: OffPrimaryDraftJob,
         cancel: Option<&CancellationToken>,
-        active_off_primary: usize,
+        cohort_lanes: usize,
     ) -> InferenceResult<UncommittedOffPrimaryDraft> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Ok(job.execute(cancel.map(CancellationToken::as_atomic)));
@@ -201,7 +212,7 @@ impl OffPrimaryWaveBatcher {
         if supported.is_empty() {
             return Ok(job.execute(cancel.map(CancellationToken::as_atomic)));
         }
-        let Some(target_b) = select_target_batch_size(supported, active_off_primary) else {
+        let Some(target_b) = select_target_batch_size(supported, cohort_lanes) else {
             return Ok(job.execute(cancel.map(CancellationToken::as_atomic)));
         };
         let Some(group_id) = job.batch_group_id() else {
@@ -211,7 +222,8 @@ impl OffPrimaryWaveBatcher {
         self.execute_in_cohort(
             job,
             cancel.map(CancellationToken::clone_atomic),
-            CohortKey { group_id, target_b },
+            group_id,
+            target_b,
         )
     }
 
@@ -219,22 +231,29 @@ impl OffPrimaryWaveBatcher {
         &self,
         job: OffPrimaryDraftJob,
         cancel: Option<Arc<AtomicBool>>,
-        key: CohortKey,
+        group_id: u64,
+        target_b: usize,
     ) -> InferenceResult<UncommittedOffPrimaryDraft> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(&cohort_id) = state.accepting.get(&key) {
+        if let Some(&cohort_id) = state.accepting.get(&group_id) {
             let peer_slot = Arc::new(PeerCompletion::new());
             let cohort = state
                 .cohorts
                 .get_mut(&cohort_id)
                 .expect("accepting cohort id present");
+            let had_cancel_before = cohort.has_cancel_token();
+            let follower_has_cancel = cancel.is_some();
+            cohort.target_b = cohort.target_b.min(target_b).max(2);
             cohort.entries.push(CohortEntry {
                 job,
                 cancel,
                 peer_slot: Some(Arc::clone(&peer_slot)),
             });
-            if cohort.entries.len() >= key.target_b {
-                state.accepting.remove(&key);
+            let reached_target = cohort.entries.len() >= cohort.target_b;
+            if reached_target {
+                state.accepting.remove(&group_id);
+                self.cv.notify_all();
+            } else if follower_has_cancel && !had_cancel_before {
                 self.cv.notify_all();
             }
             drop(state);
@@ -247,6 +266,7 @@ impl OffPrimaryWaveBatcher {
         state.cohorts.insert(
             cohort_id,
             OpenCohort {
+                target_b,
                 entries: vec![CohortEntry {
                     job,
                     cancel,
@@ -254,19 +274,39 @@ impl OffPrimaryWaveBatcher {
                 }],
             },
         );
-        state.accepting.insert(key, cohort_id);
+        state.accepting.insert(group_id, cohort_id);
 
         loop {
-            let (ready, has_cancel) = {
+            let (pruned, ready, has_cancel) = {
                 let cohort = state
                     .cohorts
-                    .get(&cohort_id)
+                    .get_mut(&cohort_id)
                     .expect("leader owns open cohort");
-                (
-                    cohort.entries.len() >= key.target_b || cohort.any_cancelled(),
-                    cohort.has_cancel_token(),
-                )
+                let pruned = cohort.drain_cancelled_followers();
+                let ready = cohort.entries.len() >= cohort.target_b || cohort.leader_cancelled();
+                let has_cancel = cohort.has_cancel_token();
+                (pruned, ready, has_cancel)
             };
+            if !pruned.is_empty() {
+                drop(state);
+                for entry in pruned {
+                    let Some(peer) = entry.peer_slot else {
+                        continue;
+                    };
+                    let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                        entry.job.execute(entry.cancel.as_deref())
+                    })) {
+                        Ok(draft) => Ok(draft),
+                        Err(payload) => Err(InferenceError::backend(format!(
+                            "off-primary draft cancel cleanup panicked: {}",
+                            panic_message(payload.as_ref())
+                        ))),
+                    };
+                    peer.complete(outcome);
+                }
+                state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
             if ready {
                 break;
             }
@@ -287,8 +327,8 @@ impl OffPrimaryWaveBatcher {
             state = guard;
         }
 
-        if state.accepting.get(&key) == Some(&cohort_id) {
-            state.accepting.remove(&key);
+        if state.accepting.get(&group_id) == Some(&cohort_id) {
+            state.accepting.remove(&group_id);
         }
         let cohort = state
             .cohorts
@@ -603,12 +643,12 @@ mod tests {
         thread::sleep(Duration::from_millis(10));
         peer_token.cancel();
 
-        let healthy_draft = h1.join().expect("healthy thread joins");
         let cancelled_draft = h2.join().expect("peer thread joins");
         assert!(
             started.elapsed() < Duration::from_millis(120),
-            "cancellation should wake cohort before 250ms deadline"
+            "cancelled peer should exit before 250ms deadline"
         );
+        let healthy_draft = h1.join().expect("healthy thread joins");
         assert_eq!(healthy_draft.draft_row_count(), 4);
         assert!(!healthy_draft.is_err());
         assert_eq!(cancelled_draft.draft_row_count(), 0);
@@ -679,5 +719,204 @@ mod tests {
             )
             .expect("batcher recovers cleanly after panic");
         assert_eq!(recovery.draft_row_count(), 2);
+    }
+
+    #[test]
+    fn single_key_coalescing_and_wave_aware_target_avoid_stalls() {
+        let batcher = Arc::new(OffPrimaryWaveBatcher::with_window(Duration::from_millis(
+            250,
+        )));
+        let stats = Arc::new(MockStats::new());
+
+        // Dynamic concurrency change (leader sees 4, follower sees 2) still shares one group_id cohort.
+        let b1 = Arc::clone(&batcher);
+        let s1 = Arc::clone(&stats);
+        let h1 = thread::spawn(move || {
+            b1.execute_with_active_count(
+                MockDraft {
+                    seq_id: 1,
+                    anchor_position: 10,
+                    max_drafts: 3,
+                    supported_lanes: vec![2, 4],
+                    group_id: Some(88),
+                    stats: s1,
+                    panic_in_batch: false,
+                }
+                .into_job(),
+                None,
+                4,
+            )
+            .unwrap()
+        });
+        thread::sleep(Duration::from_millis(10));
+        let started = Instant::now();
+        let d2 = batcher
+            .execute_with_active_count(
+                MockDraft {
+                    seq_id: 2,
+                    anchor_position: 20,
+                    max_drafts: 3,
+                    supported_lanes: vec![2, 4],
+                    group_id: Some(88),
+                    stats: Arc::clone(&stats),
+                    panic_in_batch: false,
+                }
+                .into_job(),
+                None,
+                2,
+            )
+            .unwrap();
+        let d1 = h1.join().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(80));
+        assert_eq!(d1.draft_row_count(), 3);
+        assert_eq!(d2.draft_row_count(), 3);
+        assert_eq!(stats.batch_sizes.lock().unwrap().as_slice(), &[2]);
+
+        // Wave-aware cohort size for c=4 ping-pong (overlap_waves=2) targets 2 lanes, not 4.
+        let sessions = Arc::new(DirectSessions::default());
+        let _guards = [
+            super::super::direct_sessions::DirectSession::enter(
+                &sessions,
+                super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
+            ),
+            super::super::direct_sessions::DirectSession::enter(
+                &sessions,
+                super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
+            ),
+            super::super::direct_sessions::DirectSession::enter(
+                &sessions,
+                super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
+            ),
+            super::super::direct_sessions::DirectSession::enter(
+                &sessions,
+                super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
+            ),
+        ];
+        sessions.record_verify_overlap_waves(std::num::NonZeroUsize::new(2).unwrap());
+        assert_eq!(sessions.off_primary_cohort_size(), 2);
+
+        let wave_stats = Arc::new(MockStats::new());
+        let bar = Arc::new(Barrier::new(2));
+        let mut wave_handles = Vec::new();
+        let wave_started = Instant::now();
+        for seq_id in [10, 11] {
+            let b = Arc::clone(&batcher);
+            let s = Arc::clone(&wave_stats);
+            let sess = Arc::clone(&sessions);
+            let bar = Arc::clone(&bar);
+            wave_handles.push(thread::spawn(move || {
+                bar.wait();
+                b.execute(
+                    MockDraft {
+                        seq_id,
+                        anchor_position: 30,
+                        max_drafts: 4,
+                        supported_lanes: vec![2, 4],
+                        group_id: Some(89),
+                        stats: s,
+                        panic_in_batch: false,
+                    }
+                    .into_job(),
+                    None,
+                    &sess,
+                )
+                .unwrap()
+            }));
+        }
+        for handle in wave_handles {
+            assert_eq!(handle.join().unwrap().draft_row_count(), 4);
+        }
+        assert!(
+            wave_started.elapsed() < Duration::from_millis(80),
+            "c=4 ping-pong wave must flush at B=2 without waiting for 250ms timeout"
+        );
+        assert_eq!(wave_stats.batch_sizes.lock().unwrap().as_slice(), &[2]);
+    }
+
+    #[test]
+    fn follower_cancel_wakes_uncancellable_leader_and_preserves_healthy_peers() {
+        let batcher = Arc::new(OffPrimaryWaveBatcher::with_window(Duration::from_millis(
+            300,
+        )));
+        let stats = Arc::new(MockStats::new());
+
+        // Leader has cancel: None and target_b = 4.
+        let b_leader = Arc::clone(&batcher);
+        let s_leader = Arc::clone(&stats);
+        let h_leader = thread::spawn(move || {
+            b_leader
+                .execute_with_active_count(
+                    MockDraft {
+                        seq_id: 1,
+                        anchor_position: 100,
+                        max_drafts: 4,
+                        supported_lanes: vec![2, 4],
+                        group_id: Some(91),
+                        stats: s_leader,
+                        panic_in_batch: false,
+                    }
+                    .into_job(),
+                    None,
+                    4,
+                )
+                .unwrap()
+        });
+        thread::sleep(Duration::from_millis(15));
+
+        // Cancellable follower joins while leader is parked on the full 300ms timeout.
+        let follower_cancel = CancellationToken::new();
+        let b_cancel = Arc::clone(&batcher);
+        let s_cancel = Arc::clone(&stats);
+        let tok = follower_cancel.clone();
+        let h_cancelled = thread::spawn(move || {
+            b_cancel
+                .execute_with_active_count(
+                    MockDraft {
+                        seq_id: 2,
+                        anchor_position: 200,
+                        max_drafts: 4,
+                        supported_lanes: vec![2, 4],
+                        group_id: Some(91),
+                        stats: s_cancel,
+                        panic_in_batch: false,
+                    }
+                    .into_job(),
+                    Some(&tok),
+                    4,
+                )
+                .unwrap()
+        });
+        thread::sleep(Duration::from_millis(15));
+        let cancel_at = Instant::now();
+        follower_cancel.cancel();
+
+        let cancelled = h_cancelled.join().unwrap();
+        assert!(
+            cancel_at.elapsed() < Duration::from_millis(100),
+            "cancellable follower must wake cancel:None leader and exit promptly"
+        );
+        assert!(cancelled.is_err());
+
+        // Healthy peer arrives afterward and batches with the still-open healthy leader.
+        let d_healthy = batcher
+            .execute_with_active_count(
+                MockDraft {
+                    seq_id: 3,
+                    anchor_position: 300,
+                    max_drafts: 4,
+                    supported_lanes: vec![2, 4],
+                    group_id: Some(91),
+                    stats: Arc::clone(&stats),
+                    panic_in_batch: false,
+                }
+                .into_job(),
+                None,
+                2,
+            )
+            .unwrap();
+        let d_leader = h_leader.join().unwrap();
+        assert!(!d_leader.is_err() && d_leader.draft_row_count() == 4);
+        assert!(!d_healthy.is_err() && d_healthy.draft_row_count() == 4);
+        assert_eq!(stats.batch_sizes.lock().unwrap().as_slice(), &[2]);
     }
 }

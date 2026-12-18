@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use crate::device::OffloadDevice;
 
-use super::OffloadPolicy;
 use super::cost::{OffloadCostModel, OffloadShape};
 use super::decision::{
     OffloadDecision, OffloadHeld, OffloadHoldReason, OffloadPlan, OffloadPlanError, OffloadTarget,
@@ -22,6 +21,7 @@ use super::sources::PrimaryDeviceActivity;
 use super::view::{
     OffloadModelKey, OffloadPriority, OffloadView, ResidencyTier, UpcomingDispatch, WaitingDispatch,
 };
+use super::{OffloadPolicy, PolicyWakeDeadlines};
 
 /// Maximum predicted contention latency an extra concurrent dispatch may add
 /// while at least one dispatch is already in flight.
@@ -653,6 +653,17 @@ impl<D: OffloadDevice> OffloadPolicy<D> for LatencyBoundedPolicy<D> {
             ("held_tier_mismatch", self.held_tier_mismatch as f64),
         ]
     }
+
+    fn wake_deadlines(&self) -> PolicyWakeDeadlines {
+        PolicyWakeDeadlines {
+            fallback_wait: Some(self.params.fallback_wait.get()),
+            background_gap: match self.params.background_pacing {
+                BackgroundPacing::Disabled => None,
+                BackgroundPacing::InterDispatchGap(gap) => Some(gap.get()),
+            },
+            max_wait: Some(self.params.max_wait.get()),
+        }
+    }
 }
 
 /// Longest-processing-time-first offload policy for independent parallel batch
@@ -806,6 +817,14 @@ impl<D: OffloadDevice> OffloadPolicy<D> for WorkBalancedPolicy<D> {
             ("decisions", self.decisions as f64),
             ("admitted_device", self.admitted_device as f64),
         ]
+    }
+
+    fn wake_deadlines(&self) -> PolicyWakeDeadlines {
+        PolicyWakeDeadlines {
+            fallback_wait: None,
+            background_gap: None,
+            max_wait: Some(self.max_wait.get()),
+        }
     }
 }
 

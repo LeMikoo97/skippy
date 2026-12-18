@@ -246,6 +246,7 @@ pub struct OffloadGrant<D: OffloadDevice> {
     active_id: u64,
     shape: OffloadShape<D>,
     started: Instant,
+    observe_cost: bool,
 }
 
 impl<D: OffloadDevice> OffloadGrant<D> {
@@ -300,8 +301,12 @@ impl<D: OffloadDevice> OffloadGrant<D> {
 
 impl<D: OffloadDevice> Drop for OffloadGrant<D> {
     fn drop(&mut self) {
-        self.inner
-            .complete(self.active_id, self.shape, self.started.elapsed());
+        self.inner.complete(
+            self.active_id,
+            self.shape,
+            self.started.elapsed(),
+            self.observe_cost,
+        );
     }
 }
 
@@ -464,6 +469,7 @@ impl<D: OffloadDevice> ResolvedGrant<D> {
                 active_id,
                 shape,
                 started: Instant::now(),
+                observe_cost: true,
             })),
             Self::Fallback => Ok(OffloadAssignment::Fallback),
             Self::Failed(error) => Err(error),
@@ -725,7 +731,13 @@ impl<D: OffloadDevice> SchedulerInner<D> {
         }
     }
 
-    fn complete(&self, active_id: u64, shape: OffloadShape<D>, elapsed: Duration) {
+    fn complete(
+        &self,
+        active_id: u64,
+        shape: OffloadShape<D>,
+        elapsed: Duration,
+        observe_cost: bool,
+    ) {
         let woken = {
             let Ok(mut state) = self.state.lock() else {
                 return;
@@ -734,9 +746,11 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                 if entry.priority == OffloadPriority::Background {
                     state.last_background_complete = Some(Instant::now());
                 }
-                state.cost.observe(&shape, elapsed);
-                state.policy.observe(&shape, elapsed);
-                state.record_service_ewma(elapsed);
+                if observe_cost {
+                    state.cost.observe(&shape, elapsed);
+                    state.policy.observe(&shape, elapsed);
+                    state.record_service_ewma(elapsed);
+                }
             }
             let woken = state.plan_tick();
             self.refresh_queue_eta(&state);
@@ -1222,6 +1236,41 @@ impl<D: OffloadDevice> SchedulerState<D> {
         if self.last_host_sample.primary_activity.is_busy() {
             timeout = timeout.min(Duration::from_millis(10));
         }
+        let deadlines = self.policy.wake_deadlines();
+        for entry in self.waiting.values() {
+            let waited = now.saturating_duration_since(entry.arrived);
+            if entry.request.can_fallback
+                && let Some(fallback_wait) = deadlines.fallback_wait
+                && waited < fallback_wait
+            {
+                timeout = timeout.min(
+                    fallback_wait
+                        .saturating_sub(waited)
+                        .max(Duration::from_millis(1)),
+                );
+            }
+            if let Some(max_wait) = deadlines.max_wait
+                && waited < max_wait
+            {
+                timeout = timeout.min(
+                    max_wait
+                        .saturating_sub(waited)
+                        .max(Duration::from_millis(1)),
+                );
+            }
+        }
+        if let Some(gap) = deadlines.background_gap
+            && let Some(last_bg) = self.last_background_complete
+            && self
+                .waiting
+                .values()
+                .any(|entry| entry.request.priority == OffloadPriority::Background)
+        {
+            let since = now.saturating_duration_since(last_bg);
+            if since < gap {
+                timeout = timeout.min(gap.saturating_sub(since).max(Duration::from_millis(1)));
+            }
+        }
         timeout
     }
 
@@ -1431,6 +1480,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
                         active_id,
                         shape,
                         started: now,
+                        observe_cost: false,
                     });
                 }
                 Some(ResolvedGrant::Fallback | ResolvedGrant::Failed(_)) => {}
@@ -2781,5 +2831,69 @@ mod tests {
         }
         assert_eq!(scheduler.snapshot().active, 0);
         assert_eq!(scheduler.snapshot().waiting, 0);
+    }
+
+    #[test]
+    fn next_wake_timeout_honours_policy_deadlines() {
+        let fallback_scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            limits: OffloadLimits {
+                max_in_flight: OffloadSlots::new(NonZeroUsize::new(1).unwrap()),
+                max_batch_pick: NonZeroUsize::new(1).unwrap(),
+                max_per_model: NonZeroUsize::new(1).unwrap(),
+            },
+            policy: Box::new(LatencyBoundedPolicy::<MockDevice>::new(
+                LatencyBoundedParams::default()
+                    .with_fallback_wait(FallbackWait::from_millis(8))
+                    .with_background_pacing(BackgroundPacing::InterDispatchGap(
+                        BackgroundGap::from_millis(NonZeroU32::new(15).unwrap()),
+                    ))
+                    .with_max_wait(MaxWait::from_millis(NonZeroU32::new(25).unwrap())),
+            )),
+            ..OffloadSchedulerConfig::default()
+        });
+        let model = OffloadModelKey::from_name("wake-deadlines");
+        let now = Instant::now();
+        {
+            let mut state = fallback_scheduler.inner.lock_state().unwrap();
+            let req = OffloadRequest::new(model, MockWorkload::Graph).with_fallback(true);
+            state.enqueue(req, now, None);
+            assert_eq!(state.next_wake_timeout(now), Duration::from_millis(8));
+            state.waiting.clear();
+
+            state.last_background_complete = Some(now);
+            let bg_req = OffloadRequest::new(model, MockWorkload::Graph)
+                .with_priority(OffloadPriority::Background);
+            state.enqueue(bg_req, now, None);
+            assert_eq!(state.next_wake_timeout(now), Duration::from_millis(15));
+            state.waiting.clear();
+            state.last_background_complete = None;
+
+            let non_fallback_req = OffloadRequest::new(model, MockWorkload::Graph);
+            state.enqueue(non_fallback_req, now, None);
+            assert_eq!(state.next_wake_timeout(now), Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn plan_batches_synthetic_grants_do_not_pollute_online_cost_rls() {
+        let scheduler = test_scheduler(4);
+        let model = OffloadModelKey::from_name("batch-rls");
+        let before_terms = scheduler.snapshot().terms.expect("online cost terms");
+        let (extra_grants, batches) =
+            scheduler.plan_batches(model, MockWorkload::Batch, &[1.0, 2.0, 3.0, 4.0], 4, true);
+        assert_eq!(extra_grants.len(), 3);
+        assert_eq!(batches.len(), 4);
+        thread::sleep(Duration::from_millis(5));
+        drop(extra_grants);
+
+        let after_terms = scheduler.snapshot().terms.expect("online cost terms");
+        assert_eq!(
+            after_terms, before_terms,
+            "synthetic plan_batches grants must not update OnlineOffloadCost RLS"
+        );
+        assert!(
+            scheduler.queue_eta_snapshot().ewma_service_time.is_none(),
+            "synthetic plan_batches grants must not pollute service EWMA"
+        );
     }
 }

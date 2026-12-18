@@ -393,6 +393,7 @@ mod tests {
             kind: super::super::RuntimeOperationKind::Mutation,
             label,
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 selected.send(label).unwrap();
                 RuntimeOperationMetrics::from_compute(Duration::ZERO)

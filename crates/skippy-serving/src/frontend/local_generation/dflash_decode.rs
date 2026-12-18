@@ -650,9 +650,26 @@ impl StageOpenAiBackend {
                 };
                 job.set_max_drafts(limit);
                 let execute_started = Instant::now();
-                let draft = self
+                let draft = match self
                     .iteration_scheduler
-                    .execute_off_primary_draft(job, request.cancellation)?;
+                    .execute_off_primary_draft(job, request.cancellation)
+                {
+                    Ok(draft) => draft,
+                    Err(err) => {
+                        let reset_session_id = owned_session_id;
+                        let _ = self.iteration_scheduler.execute_independent_draft(
+                            "dflash-off-primary-abort-on-error",
+                            move |runtime| {
+                                runtime.dflash_reset_off_primary_state(
+                                    &reset_session_id,
+                                    base_position,
+                                );
+                                Ok(())
+                            },
+                        );
+                        return Err(err);
+                    }
+                };
                 let execute_elapsed_micros = execute_started.elapsed().as_secs_f64() * 1_000_000.0;
                 let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
                 if let Some(dflash) = state.dflash.as_mut() {

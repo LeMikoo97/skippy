@@ -303,6 +303,10 @@ impl OffloadPolicy<AppleNeuralEngine> for AnePolicyBridge {
     fn telemetry(&self) -> Vec<(&'static str, f64)> {
         self.policy.telemetry()
     }
+
+    fn wake_deadlines(&self) -> skippy_offload::plan::PolicyWakeDeadlines {
+        self.policy.wake_deadlines()
+    }
 }
 
 /// Shared ANE work-unit scheduler coordinating independent models and worker pools.

@@ -5,6 +5,7 @@
 //! the generated tokens that will share its step.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, RwLock};
@@ -33,6 +34,8 @@ pub(super) struct InFlightWaveState {
     off_primary_drafting: AtomicUsize,
     off_primary_cycling: AtomicUsize,
     gather_parked: AtomicBool,
+    peer_exited_wakeup_pending: AtomicBool,
+    overlap_waves: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -150,6 +153,41 @@ impl DirectSessions {
             .0
             .gather_parked
             .store(parked, Ordering::SeqCst);
+        if !parked {
+            self.in_flight
+                .0
+                .peer_exited_wakeup_pending
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// Consumes any coalesced peer-exit wakeup flag set since the last check.
+    pub(super) fn take_peer_exit_wakeup(&self) -> bool {
+        self.in_flight
+            .0
+            .peer_exited_wakeup_pending
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Records the most recent verify wave partition count for cohort batching.
+    pub(super) fn record_verify_overlap_waves(&self, waves: NonZeroUsize) {
+        self.in_flight
+            .0
+            .overlap_waves
+            .store(waves.get(), Ordering::Relaxed);
+    }
+
+    /// Per-wave off-primary cohort size (`ceil(active / overlap_waves)`),
+    /// defaulting to two ping-pong waves when `active >= 2` and no wave plan
+    /// has been recorded yet.
+    pub(super) fn off_primary_cohort_size(&self) -> usize {
+        let active = self.off_primary_speculating();
+        if active <= 1 {
+            return active;
+        }
+        let recorded = self.in_flight.0.overlap_waves.load(Ordering::Relaxed);
+        let waves = if recorded == 0 { 2 } else { recorded };
+        active.div_ceil(waves)
     }
 
     #[cfg(test)]
@@ -225,7 +263,16 @@ fn release_cycling_peer(
         .0
         .off_primary_cycling
         .fetch_sub(1, Ordering::SeqCst);
-    if sessions.in_flight.0.gather_parked.load(Ordering::SeqCst) {
+    if sessions.in_flight.0.gather_parked.load(Ordering::SeqCst)
+        && !sessions
+            .in_flight
+            .0
+            .peer_exited_wakeup_pending
+            .swap(true, Ordering::SeqCst)
+    {
+        // Only the false -> true transition sends a channel wakeup; if the
+        // channel is full, queued work will wake the worker and the gather loop
+        // will observe the pending flag.
         let _ = wake_tx.try_send(SchedulerCommand::OffPrimaryPeerExited);
     }
 }
@@ -459,6 +506,13 @@ mod tests {
             Ok(SchedulerCommand::OffPrimaryPeerExited)
         ));
 
+        // Duplicate exit before the worker clears the coalesced flag does not
+        // send a redundant channel message.
+        let lease_dup = OffPrimaryWaveLease::mint(&sessions, tx.clone());
+        drop(lease_dup);
+        assert!(rx.try_recv().is_err());
+        assert!(sessions.take_peer_exit_wakeup());
+
         let lease2 = OffPrimaryWaveLease::mint(&sessions, tx);
         let consumed2 = lease2.into_verify_submission();
         drop(consumed2);
@@ -467,5 +521,6 @@ mod tests {
             rx.try_recv(),
             Ok(SchedulerCommand::OffPrimaryPeerExited)
         ));
+        assert!(sessions.take_peer_exit_wakeup());
     }
 }

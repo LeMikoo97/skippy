@@ -2,8 +2,8 @@
 //! Neither waits on a mutex on the scheduling hot path.
 
 use std::num::NonZeroU16;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex};
 
 use super::cost::OffloadCostTerms;
 use super::view::OffloadShare;
@@ -11,12 +11,14 @@ use super::view::OffloadShare;
 const TERMS: usize = OffloadCostTerms::COUNT;
 
 /// Offload cost terms published from another thread and read without a lock.
-/// Single-writer is the caller's contract; readers never observe torn terms.
+/// Writers are serialised internally so concurrent publishers cannot corrupt
+/// seqlock parity; readers never block on a mutex or observe torn terms.
 #[derive(Clone, Debug, Default)]
 pub struct SharedCostTerms(Arc<TermsCell>);
 
 #[derive(Debug, Default)]
 struct TermsCell {
+    publish_lock: Mutex<()>,
     /// Even while stable, odd while a write is in progress; 0 before first write.
     sequence: AtomicU64,
     terms: [AtomicU64; TERMS],
@@ -35,12 +37,19 @@ impl SharedCostTerms {
 
     pub fn publish(&self, terms: &OffloadCostTerms) {
         let cell = &self.0;
-        cell.sequence.fetch_add(1, Ordering::AcqRel);
+        let _guard = cell
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seq = cell.sequence.load(Ordering::Relaxed);
+        debug_assert_eq!(seq & 1, 0, "seqlock sequence must be even between writers");
+        cell.sequence.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
         cell.terms
             .iter()
             .zip(terms.as_array())
-            .for_each(|(slot, term)| slot.store(term.to_bits(), Ordering::Release));
-        cell.sequence.fetch_add(1, Ordering::AcqRel);
+            .for_each(|(slot, term)| slot.store(term.to_bits(), Ordering::Relaxed));
+        cell.sequence.store(seq.wrapping_add(2), Ordering::Release);
     }
 
     pub fn read(&self) -> Option<PublishedCostTerms> {
@@ -50,8 +59,9 @@ impl SharedCostTerms {
             return None;
         }
         let terms: [f64; TERMS] =
-            std::array::from_fn(|i| f64::from_bits(cell.terms[i].load(Ordering::Acquire)));
-        (cell.sequence.load(Ordering::Acquire) == before).then(|| PublishedCostTerms {
+            std::array::from_fn(|i| f64::from_bits(cell.terms[i].load(Ordering::Relaxed)));
+        fence(Ordering::Acquire);
+        (cell.sequence.load(Ordering::Relaxed) == before).then(|| PublishedCostTerms {
             terms: OffloadCostTerms::from_array(terms),
             version: before / 2,
         })

@@ -384,6 +384,7 @@ impl StageOpenAiBackend {
                     .copied()
                     .is_some_and(|token| runtime.model.token_is_eog(token).unwrap_or(false));
             let piggybacked_off_primary = if can_fold
+                && stop_contract.allows_folded_recurrent_trim()
                 && !last_committed_is_eog
                 && next_draft_limit > 0
                 && decision.commit_count > 0

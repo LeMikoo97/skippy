@@ -591,6 +591,16 @@ impl RuntimeState {
         }
     }
 
+    pub(crate) fn dflash_reset_off_primary_state(
+        &mut self,
+        session_id: &str,
+        anchor_position: u64,
+    ) {
+        if let Ok(session) = self.active_session(session_id) {
+            session.dflash_reset_off_primary_state(anchor_position);
+        }
+    }
+
     pub(crate) fn dflash_project_output_head_batch(
         &self,
         hidden: &[f32],

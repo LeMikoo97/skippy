@@ -5,7 +5,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::device::OffloadDevice;
 use crate::plan::{OffloadModelKey, ResidencyTier};
@@ -60,6 +60,14 @@ pub enum OffloadPoolRunError {
     Pool(#[from] OffloadPoolError),
 }
 
+fn thread_probe_seed() -> usize {
+    static NEXT_THREAD_SEED: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SEED: usize = NEXT_THREAD_SEED.fetch_add(1, Ordering::Relaxed);
+    }
+    SEED.with(|&seed| seed)
+}
+
 /// Fixed-capacity lock-free pool of `R` resources bound to a specific model key on
 /// an [`crate::OffloadScheduler`] and scoped to [`OffloadGrant<D>`] moves.
 pub struct OffloadPool<D: OffloadDevice, R: Send> {
@@ -67,8 +75,11 @@ pub struct OffloadPool<D: OffloadDevice, R: Send> {
     pool_id: NonZeroU64,
     model_key: OffloadModelKey,
     residency: AtomicU8,
-    /// Bit `i == 1` indicates slot `i` is free for the `<= 64` fast path.
-    free_mask: AtomicU64,
+    /// Bit `i % 64 == 1` in `free_masks[i / 64]` indicates slot `i` is free.
+    free_masks: Box<[AtomicU64]>,
+    /// Monotonic counter bumped on every slot return so multi-word scans retry
+    /// if a concurrent return landed in an already-scanned word.
+    return_epoch: AtomicU64,
     slots: Box<[AtomicPtr<R>]>,
 }
 
@@ -77,15 +88,16 @@ pub struct OffloadPool<D: OffloadDevice, R: Send> {
 // which is `Send + Sync` for all `D: OffloadDevice`.
 unsafe impl<D: OffloadDevice, R: Send> Send for OffloadPool<D, R> {}
 
-// SAFETY: Concurrent callers claim disjoint slots via `free_mask` CAS (when
-// `slots.len() <= 64`) or TTAS `compare_exchange` (otherwise) and restore them
-// via `store(..., Release)`, transferring `&mut R` safely across threads.
+// SAFETY: Concurrent callers claim disjoint slots via `free_masks` CAS and
+// restore them via `store(..., Release)` before setting the free bit with
+// `Release`, transferring `&mut R` safely across threads.
 unsafe impl<D: OffloadDevice, R: Send> Sync for OffloadPool<D, R> {}
 
 struct PoolCheckout<'a, R> {
     slot: &'a AtomicPtr<R>,
     ptr: NonNull<R>,
-    free_mask: Option<&'a AtomicU64>,
+    free_mask: &'a AtomicU64,
+    return_epoch: &'a AtomicU64,
     bit: u64,
 }
 
@@ -110,9 +122,8 @@ impl<R> DerefMut for PoolCheckout<'_, R> {
 impl<R> Drop for PoolCheckout<'_, R> {
     fn drop(&mut self) {
         self.slot.store(self.ptr.as_ptr(), Ordering::Release);
-        if let Some(mask) = self.free_mask {
-            mask.fetch_or(self.bit, Ordering::Release);
-        }
+        self.free_mask.fetch_or(self.bit, Ordering::Release);
+        self.return_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -141,17 +152,26 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
             .map(|r| AtomicPtr::new(Box::into_raw(Box::new(r))))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let initial_mask = match slots.len() {
-            64 => u64::MAX,
-            n if n < 64 => (1u64 << n) - 1,
-            _ => 0,
-        };
+        let word_count = slots.len().div_ceil(64);
+        let free_masks = (0..word_count)
+            .map(|word_idx| {
+                let remaining = slots.len().saturating_sub(word_idx * 64);
+                let mask = if remaining >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << remaining) - 1
+                };
+                AtomicU64::new(mask)
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Ok(Self {
             inner,
             pool_id,
             model_key,
             residency: AtomicU8::new(encode_residency(residency)),
-            free_mask: AtomicU64::new(initial_mask),
+            free_masks,
+            return_epoch: AtomicU64::new(0),
             slots,
         })
     }
@@ -245,62 +265,64 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
     }
 
     fn checkout_slot(&self) -> Option<PoolCheckout<'_, R>> {
-        if self.slots.len() <= 64 {
-            let mut mask = self.free_mask.load(Ordering::Relaxed);
-            while mask != 0 {
-                let idx = mask.trailing_zeros() as usize;
-                let bit = 1u64 << idx;
-                match self.free_mask.compare_exchange_weak(
-                    mask,
-                    mask & !bit,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        let slot = &self.slots[idx];
-                        let ptr = slot.swap(std::ptr::null_mut(), Ordering::Acquire);
-                        if let Some(ptr) = NonNull::new(ptr) {
-                            return Some(PoolCheckout {
-                                slot,
-                                ptr,
-                                free_mask: Some(&self.free_mask),
-                                bit,
-                            });
+        let word_count = self.free_masks.len();
+        let seed = thread_probe_seed();
+        let start_word = seed % word_count;
+        let bit_offset = ((seed.wrapping_mul(17)) & 63) as u32;
+
+        loop {
+            let epoch_before = self.return_epoch.load(Ordering::Acquire);
+            let mut contended = false;
+
+            for step in 0..word_count {
+                let word_idx = (start_word + step) % word_count;
+                let word = &self.free_masks[word_idx];
+                let mut mask = word.load(Ordering::Relaxed);
+                while mask != 0 {
+                    let rotated = mask.rotate_right(bit_offset);
+                    let rel_bit = rotated.trailing_zeros();
+                    let bit_idx = ((rel_bit + bit_offset) & 63) as usize;
+                    let bit = 1u64 << bit_idx;
+                    match word.compare_exchange_weak(
+                        mask,
+                        mask & !bit,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            let slot_idx = word_idx * 64 + bit_idx;
+                            let slot = &self.slots[slot_idx];
+                            let ptr = slot.swap(std::ptr::null_mut(), Ordering::Acquire);
+                            if let Some(ptr) = NonNull::new(ptr) {
+                                return Some(PoolCheckout {
+                                    slot,
+                                    ptr,
+                                    free_mask: word,
+                                    return_epoch: &self.return_epoch,
+                                    bit,
+                                });
+                            }
+                            word.fetch_or(bit, Ordering::Release);
+                            self.return_epoch.fetch_add(1, Ordering::Release);
+                            contended = true;
+                            std::hint::spin_loop();
+                            mask = word.load(Ordering::Relaxed);
                         }
-                        self.free_mask.fetch_or(bit, Ordering::Release);
-                        mask = self.free_mask.load(Ordering::Relaxed);
+                        Err(observed) => {
+                            contended = true;
+                            std::hint::spin_loop();
+                            mask = observed;
+                        }
                     }
-                    Err(observed) => mask = observed,
                 }
             }
-            return None;
-        }
 
-        // TTAS fallback for > 64 slots: avoid dirtying cache lines of busy slots.
-        for slot in &self.slots {
-            let ptr = slot.load(Ordering::Relaxed);
-            if ptr.is_null() {
-                continue;
+            let epoch_after = self.return_epoch.load(Ordering::Acquire);
+            if !contended && epoch_after == epoch_before {
+                return None;
             }
-            if slot
-                .compare_exchange(
-                    ptr,
-                    std::ptr::null_mut(),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-                && let Some(ptr) = NonNull::new(ptr)
-            {
-                return Some(PoolCheckout {
-                    slot,
-                    ptr,
-                    free_mask: None,
-                    bit: 0,
-                });
-            }
+            std::hint::spin_loop();
         }
-        None
     }
 
     /// Blocks until the scheduler admits `request` (or sheds to fallback) and runs `f`
@@ -662,5 +684,44 @@ mod tests {
             let grant = next_grant(&scheduler, "pool-fast-path", false);
             assert!(pool.run_with(grant, |slot, _| *slot).is_ok());
         }
+    }
+
+    #[test]
+    fn pool_over_64_slots_heavy_contention_never_returns_spurious_exhausted() {
+        const SLOTS: usize = 128;
+        const THREADS: usize = 16;
+        const ITERS_PER_THREAD: usize = 250;
+
+        let scheduler = test_scheduler(SLOTS);
+        let model = OffloadModelKey::from_name("pool-128");
+        let pool = Arc::new(scheduler.pool(model, vec![0usize; SLOTS]).unwrap());
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let pool = Arc::clone(&pool);
+            let completed = Arc::clone(&completed);
+            handles.push(thread::spawn(move || {
+                for _ in 0..ITERS_PER_THREAD {
+                    let req =
+                        OffloadRequest::new(model, TestWorkload::Graph).with_exclusive_model(false);
+                    let outcome = pool
+                        .schedule_and_run(req, None, |slot, _| {
+                            *slot += 1;
+                        })
+                        .expect("granted slot must never fail with spurious Exhausted");
+                    assert!(matches!(outcome, OffloadPoolOutcome::Executed(())));
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(
+            completed.load(Ordering::Acquire),
+            THREADS * ITERS_PER_THREAD
+        );
+        assert_eq!(scheduler.snapshot().active, 0);
     }
 }

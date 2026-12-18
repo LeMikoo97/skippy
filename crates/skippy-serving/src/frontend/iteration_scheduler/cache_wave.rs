@@ -148,6 +148,7 @@ mod tests {
                 kind: RuntimeOperationKind::Mutation,
                 label: "fourth-required-restore",
                 control: None,
+                fail: None,
                 run: Box::new(move |_| {
                     observed.store(true, Ordering::Release);
                     RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -180,6 +181,7 @@ mod tests {
                 kind: RuntimeOperationKind::Mutation,
                 label: "next-wave-restore",
                 control: None,
+                fail: None,
                 run: Box::new(move |_| {
                     observed.store(true, Ordering::Release);
                     RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -210,6 +212,7 @@ mod tests {
                 kind: RuntimeOperationKind::Mutation,
                 label: "next-wave-required-restore",
                 control: None,
+                fail: None,
                 run: Box::new(move |_| {
                     observed.store(true, Ordering::Release);
                     RuntimeOperationMetrics::from_compute(Duration::ZERO)

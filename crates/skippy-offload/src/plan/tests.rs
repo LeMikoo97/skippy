@@ -350,6 +350,55 @@ fn shared_cost_terms_publish_and_version_lock_free() {
 }
 
 #[test]
+fn shared_cost_terms_multi_writer_preserves_seqlock_parity_and_coherence() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let shared = Arc::new(SharedCostTerms::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for writer_id in 1usize..=4 {
+        let shared = Arc::clone(&shared);
+        writers.push(thread::spawn(move || {
+            for iter in 1usize..=500 {
+                let tag = (writer_id * 1_000 + iter) as f64;
+                let terms = OffloadCostTerms::from_array([tag; OffloadCostTerms::COUNT]);
+                shared.publish(&terms);
+            }
+        }));
+    }
+
+    let reader_shared = Arc::clone(&shared);
+    let reader_done = Arc::clone(&done);
+    let reader = thread::spawn(move || {
+        let mut last_version = 0u64;
+        while !reader_done.load(Ordering::Acquire) {
+            if let Some(published) = reader_shared.read() {
+                assert!(published.version >= last_version);
+                last_version = published.version;
+                let arr = published.terms.as_array();
+                assert!(
+                    arr.iter().all(|&v| v == arr[0]),
+                    "reader observed torn cost terms: {arr:?}"
+                );
+            }
+        }
+        last_version
+    });
+
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    let _ = reader.join().unwrap();
+    let final_pub = shared.read().expect("seqlock sequence must end even");
+    assert_eq!(final_pub.version, 4 * 500);
+    let arr = final_pub.terms.as_array();
+    assert!(arr.iter().all(|&v| v == arr[0]));
+}
+
+#[test]
 fn assign_workers_balances_heaviest_first() {
     let costs = [
         Duration::from_millis(2),

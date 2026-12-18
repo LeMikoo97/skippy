@@ -146,6 +146,7 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
             kind: RuntimeOperationKind::Mutation,
             label: "deadline-test-gate",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 worker_blocked.send(()).unwrap();
                 release_worker_rx.recv().unwrap();
@@ -899,6 +900,7 @@ fn full_direct_wave_suppresses_cache_runtime_while_direct_queue_is_temporarily_e
             kind: RuntimeOperationKind::Mutation,
             label: "full-wave-cache",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 selected.send(()).unwrap();
                 RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -963,6 +965,7 @@ fn resident_kv_does_not_engage_direct_wave_gate() {
             kind: RuntimeOperationKind::Mutation,
             label: "resident-cache",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 selected.send(()).unwrap();
                 RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -1176,6 +1179,7 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             kind: RuntimeOperationKind::Mutation,
             label: "panic-test-gate",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 worker_blocked.send(()).unwrap();
                 release_worker_rx.recv().unwrap();
@@ -1205,6 +1209,7 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             kind: RuntimeOperationKind::Mutation,
             label: "panic-test",
             control: None,
+            fail: None,
             run: Box::new(|_| -> RuntimeOperationMetrics {
                 panic!("injected scheduler worker panic")
             }),
@@ -1317,6 +1322,7 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
             kind: RuntimeOperationKind::Mutation,
             label: "capture-unit-run",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 let _guard = run_guard;
                 ran.send(()).unwrap();
@@ -1340,6 +1346,7 @@ fn capture_operation(counter: &Arc<AtomicUsize>, label: &'static str) -> Runtime
         kind: RuntimeOperationKind::Mutation,
         label,
         control: None,
+        fail: None,
         run: Box::new(move |_| {
             let _guard = guard;
             RuntimeOperationMetrics::from_compute(Duration::ZERO)

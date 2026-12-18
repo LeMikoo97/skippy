@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use skippy_offload::plan::{LatencyBoundedPolicy, OffloadPolicy, WorkBalancedPolicy};
+use skippy_offload::plan::{
+    LatencyBoundedPolicy, OffloadPolicy, PolicyWakeDeadlines, WorkBalancedPolicy,
+};
 
 use super::AnePolicy;
 use super::cost::{AneCostModel, AneShape};
@@ -60,6 +62,10 @@ impl AnePolicy for LatencyBoundedAnePolicy {
             .map(|(name, value)| (ane_telemetry_name(name), value))
             .collect()
     }
+
+    fn wake_deadlines(&self) -> PolicyWakeDeadlines {
+        self.0.wake_deadlines()
+    }
 }
 
 /// Longest-processing-time-first ANE policy for independent parallel batch work
@@ -99,5 +105,9 @@ impl AnePolicy for WorkBalancedAnePolicy {
             .into_iter()
             .map(|(name, value)| (ane_telemetry_name(name), value))
             .collect()
+    }
+
+    fn wake_deadlines(&self) -> PolicyWakeDeadlines {
+        self.0.wake_deadlines()
     }
 }

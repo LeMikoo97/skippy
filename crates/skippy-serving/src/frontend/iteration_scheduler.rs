@@ -286,7 +286,16 @@ struct RuntimeOperation {
     kind: RuntimeOperationKind,
     label: &'static str,
     control: Option<CacheRuntimeContext>,
+    fail: Option<Box<dyn FnOnce(InferenceError) + Send>>,
     run: RuntimeOperationFn,
+}
+
+impl RuntimeOperation {
+    fn fail_with(self, error: InferenceError) {
+        if let Some(fail) = self.fail {
+            fail(error);
+        }
+    }
 }
 
 const CACHE_OPERATION_ACTIVE: u8 = 0;
@@ -363,12 +372,16 @@ where
     T: Send + 'static,
 {
     let (reply, result) = std_mpsc::sync_channel(1);
+    let fail_reply = reply.clone();
     let enqueued_at = Instant::now();
     let origin = trace_context::current_frame();
     let operation = RuntimeOperation {
         kind: RuntimeOperationKind::Mutation,
         label,
         control: None,
+        fail: Some(Box::new(move |error| {
+            let _ = fail_reply.send(Err(error));
+        })),
         run: Box::new(move |runtime: &Arc<Mutex<RuntimeState>>| {
             let _origin = origin.as_ref().map(trace_context::Frame::enter);
             let queue_wait_ms = enqueued_at.elapsed().as_secs_f64() * 1_000.0;
@@ -422,6 +435,7 @@ where
     T: Send + 'static,
 {
     let (reply, result) = std_mpsc::sync_channel(1);
+    let fail_reply = reply.clone();
     let enqueued_at = Instant::now();
     let control = CacheRuntimeContext::new(operation_id, deadline, cancellation);
     let worker_control = control.clone();
@@ -430,6 +444,9 @@ where
         kind: RuntimeOperationKind::Mutation,
         label,
         control: Some(control.clone()),
+        fail: Some(Box::new(move |error| {
+            let _ = fail_reply.send(Err(error));
+        })),
         run: Box::new(move |runtime: &Arc<Mutex<RuntimeState>>| {
             let _origin = origin.as_ref().map(trace_context::Frame::enter);
             let queue_wait_ms = enqueued_at.elapsed().as_secs_f64() * 1_000.0;
@@ -2381,9 +2398,28 @@ impl SchedulerWorker {
     }
 
     fn fail_all(&mut self, error: InferenceError) {
+        for command in std::mem::take(&mut self.deferred_commands) {
+            match command {
+                SchedulerCommand::Verify(operation) => self.verifications.push_back(operation),
+                SchedulerCommand::Draft(operation) => self.drafts.push_back(operation),
+                SchedulerCommand::ExecuteRuntime(operation)
+                | SchedulerCommand::ExecuteLaneRuntime(_, operation)
+                | SchedulerCommand::ExecuteCacheAwareRuntime(operation, ..) => {
+                    operation.fail_with(error.clone());
+                }
+                SchedulerCommand::Submit(request) => {
+                    let _ = request.reply.send(SchedulerEvent::Error(error.clone()));
+                }
+                SchedulerCommand::ExecuteIteration(request) => {
+                    request.fail(error.clone());
+                }
+                SchedulerCommand::Cancel(_)
+                | SchedulerCommand::OffPrimaryPeerExited
+                | SchedulerCommand::Shutdown => {}
+            }
+        }
         self.fail_verifications(&error);
         self.fail_drafts(&error);
-        self.deferred_commands.clear();
         let ids = self.requests.keys().cloned().collect::<Vec<_>>();
         for id in &ids {
             self.scheduler.cancel(id);

@@ -1737,6 +1737,20 @@ impl StageSession {
         }
     }
 
+    /// Resets uncommitted off-primary draft state when an off-primary batch
+    /// execution fails before producing an `UncommittedOffPrimaryDraft`.
+    pub fn dflash_reset_off_primary_state(&mut self, anchor_position: u64) {
+        let Some(link) = self.dflash.as_mut() else {
+            return;
+        };
+        link.pending = None;
+        link.defer_next_ingest = false;
+        link.with_draft(|draft, seq_id| draft.clear(seq_id));
+        link.refresh_ane_generation();
+        link.context.cleared(anchor_position);
+        link.bump_generation();
+    }
+
     /// Drafts tokens that follow `anchor` at `anchor_position`, for a split
     /// final stage whose target has already decoded past the anchor: rows the
     /// target verified beyond it are dropped from the draft first. Returns

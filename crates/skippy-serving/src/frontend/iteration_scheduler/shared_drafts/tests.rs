@@ -153,6 +153,7 @@ fn mutations_respect_draft_session_barriers_and_shutdown_returns_errors() {
             kind: RuntimeOperationKind::Mutation,
             label: "repair-b",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 sender.send("b").unwrap();
                 RuntimeOperationMetrics::from_compute(Duration::ZERO)
@@ -165,6 +166,7 @@ fn mutations_respect_draft_session_barriers_and_shutdown_returns_errors() {
         kind: RuntimeOperationKind::Mutation,
         label: "mutation",
         control: None,
+        fail: None,
         run: Box::new(move |_| {
             send.send("global").unwrap();
             RuntimeOperationMetrics::from_compute(Duration::ZERO)

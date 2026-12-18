@@ -116,8 +116,10 @@ pub enum WavePartitionMode {
 /// Primary-device verification and output-head projection cost profile.
 ///
 /// Models one primary verification wave of `k` lanes (each verifying `w` rows)
-/// as `verify_base + verify_per_row * (k * w) + verify_per_lane * k` plus
-/// batched output-head projection `head_project_base + head_project_per_lane * k`.
+/// as `verify_base + verify_per_row * (k * w) + verify_per_lane * k` plus an
+/// optional concave MoE expert-fanout saturation term
+/// `verify_row_saturation * (1 - exp(-(k * w) / verify_row_saturation_rows))`
+/// and batched output-head projection `head_project_base + head_project_per_lane * k`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PrimaryVerifyCostProfile {
     /// Fixed per-forward primary verification floor (launch + weight-read cost).
@@ -130,6 +132,12 @@ pub struct PrimaryVerifyCostProfile {
     pub head_project_base: Duration,
     /// Marginal output-head projection cost per lane.
     pub head_project_per_lane: Duration,
+    /// Asymptotic concave row-cost surcharge (e.g. MoE expert activation fan-out).
+    /// Zero preserves a purely linear per-row profile.
+    pub verify_row_saturation: Duration,
+    /// Characteristic row count `tau` for `1 - exp(-rows / tau)` saturation.
+    /// Zero disables the saturation term.
+    pub verify_row_saturation_rows: u32,
 }
 
 impl PrimaryVerifyCostProfile {
@@ -140,6 +148,14 @@ impl PrimaryVerifyCostProfile {
             || !self.verify_per_lane.is_zero()
             || !self.head_project_base.is_zero()
             || !self.head_project_per_lane.is_zero()
+            || (!self.verify_row_saturation.is_zero() && self.verify_row_saturation_rows > 0)
+    }
+
+    /// Configures a concave MoE expert-fanout saturation term.
+    pub const fn with_row_saturation(mut self, saturation: Duration, tau_rows: u32) -> Self {
+        self.verify_row_saturation = saturation;
+        self.verify_row_saturation_rows = tau_rows;
+        self
     }
 
     fn fixed_overhead_micros(self) -> f64 {
@@ -149,7 +165,7 @@ impl PrimaryVerifyCostProfile {
             * 1_000_000.0
     }
 
-    fn wave_cost_micros(self, lanes: usize, width: usize) -> f64 {
+    pub fn wave_cost_micros(self, lanes: usize, width: usize) -> f64 {
         let per_lane = self
             .verify_per_lane
             .saturating_add(self.head_project_per_lane)
@@ -157,7 +173,20 @@ impl PrimaryVerifyCostProfile {
             * 1_000_000.0;
         let per_row = self.verify_per_row.as_secs_f64() * 1_000_000.0;
         let total_rows = lanes.saturating_mul(width);
-        self.fixed_overhead_micros() + (lanes as f64) * per_lane + (total_rows as f64) * per_row
+        let saturation_us = if !self.verify_row_saturation.is_zero()
+            && self.verify_row_saturation_rows > 0
+            && total_rows > 0
+        {
+            let tau = f64::from(self.verify_row_saturation_rows);
+            let frac = 1.0 - (-(total_rows as f64) / tau).exp();
+            (self.verify_row_saturation.as_secs_f64() * 1_000_000.0) * frac
+        } else {
+            0.0
+        };
+        self.fixed_overhead_micros()
+            + (lanes as f64) * per_lane
+            + (total_rows as f64) * per_row
+            + saturation_us
     }
 }
 
@@ -188,7 +217,6 @@ pub struct OffPrimaryDraftSnapshot {
     pub queue_eta: Option<OffPrimaryQueueEta>,
     pub max_verify_lanes: NonZeroUsize,
     pub base_decode_window: Duration,
-    pub max_off_primary_wait: Duration,
     pub wave_config: SpeculativeWaveConfig,
     pub cohort: Option<VerifyCohortSnapshot>,
     pub verify_cost: PrimaryVerifyCostProfile,
@@ -305,15 +333,15 @@ impl<'a> CohortCostEval<'a> {
         target: usize,
         expected_wait: Option<Duration>,
         raw_wait: Duration,
-    ) -> f64 {
+    ) -> (f64, f64) {
         let num_waves = self.cohort_lanes.div_ceil(target);
-        let steady_cycle_us = if num_waves <= 1 {
+        let (steady_cycle_us, primary_verify_us) = if num_waves <= 1 {
             let draft_us = (target.div_ceil(self.slots) as f64) * self.draft_unit_us;
             let verify_us = self
                 .snapshot
                 .verify_cost
                 .wave_cost_micros(target, self.head_width);
-            draft_us + verify_us
+            (draft_us + verify_us, verify_us)
         } else if num_waves == 2 {
             let peer = self.cohort_lanes.saturating_sub(target).max(1);
             let d1 = (target.div_ceil(self.slots) as f64) * self.draft_unit_us;
@@ -326,7 +354,7 @@ impl<'a> CohortCostEval<'a> {
                 .snapshot
                 .verify_cost
                 .wave_cost_micros(peer, self.head_width);
-            v1.max(d2) + v2.max(d1)
+            (v1.max(d2) + v2.max(d1), v1 + v2)
         } else {
             let full_waves = self.cohort_lanes / target;
             let rem = self.cohort_lanes % target;
@@ -343,7 +371,7 @@ impl<'a> CohortCostEval<'a> {
                     0.0
                 };
             let total_draft = (self.cohort_lanes.div_ceil(self.slots) as f64) * self.draft_unit_us;
-            total_verify.max(total_draft)
+            (total_verify.max(total_draft), total_verify)
         };
         let idle_penalty_us =
             if self.primary_otherwise_idle && self.queued < target && self.in_flight > 0 {
@@ -355,7 +383,7 @@ impl<'a> CohortCostEval<'a> {
             } else {
                 0.0
             };
-        steady_cycle_us + idle_penalty_us
+        (steady_cycle_us + idle_penalty_us, primary_verify_us)
     }
 }
 
@@ -462,28 +490,64 @@ pub fn plan_verify_gather(
                 base_window,
                 primary_otherwise_idle,
             };
+            let k_slots = eval.slots.min(cohort_lanes).min(max_compatible).max(1);
             let k_full = cohort_lanes.min(max_compatible).max(1);
-            let candidates = [
-                (WavePartitionMode::StreamingSingle, 1usize),
+            let mut candidates = [(WavePartitionMode::StreamingSingle, 1usize); 4];
+            let mut candidate_len = 1usize;
+            for (mode, target) in [
                 (WavePartitionMode::PingPongHalf, k_half),
                 (WavePartitionMode::FullCohort, k_full),
-            ];
-            let mut best: Option<(f64, Duration, WavePartitionMode, usize)> = None;
-            for (partition_mode, target) in candidates {
+                (WavePartitionMode::PingPongHalf, k_slots),
+            ] {
+                if !candidates[..candidate_len]
+                    .iter()
+                    .any(|&(_, existing)| existing == target)
+                {
+                    candidates[candidate_len] = (mode, target);
+                    candidate_len += 1;
+                }
+            }
+            let mut best: Option<(f64, f64, Duration, WavePartitionMode, usize)> = None;
+            for &(partition_mode, target) in &candidates[..candidate_len] {
                 let (expected_wait, gather_window) = eval.gather_wait(target);
-                let cost_us = eval.cycle_cost_us(target, expected_wait, gather_window);
+                let (cost_us, primary_verify_us) =
+                    eval.cycle_cost_us(target, expected_wait, gather_window);
                 let replace = match best {
                     None => true,
-                    Some((best_cost, best_wait, _, _)) => {
-                        cost_us + 1e-6 < best_cost
-                            || ((cost_us - best_cost).abs() <= 1e-6 && gather_window < best_wait)
+                    Some((best_cost, best_verify, best_wait, _, best_target)) => {
+                        if cost_us + 1e-6 < best_cost {
+                            true
+                        } else if (cost_us - best_cost).abs() <= 1e-6 {
+                            // Prefer lower primary-GPU verification work (larger batched wave)
+                            // on tied steady-cycle cost so off-primary bottlenecks never shatter
+                            // cohorts into unbatched singleton GPU forwards.
+                            if primary_verify_us + 1e-6 < best_verify {
+                                true
+                            } else if (primary_verify_us - best_verify).abs() <= 1e-6 {
+                                if !primary_otherwise_idle && target != best_target {
+                                    target > best_target
+                                } else {
+                                    gather_window < best_wait
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                     }
                 };
                 if replace {
-                    best = Some((cost_us, gather_window, partition_mode, target));
+                    best = Some((
+                        cost_us,
+                        primary_verify_us,
+                        gather_window,
+                        partition_mode,
+                        target,
+                    ));
                 }
             }
-            let (_, gather_window, partition_mode, target) =
+            let (_, _, gather_window, partition_mode, target) =
                 best.expect("at least one partition candidate");
             let overlap_waves = cohort_lanes.div_ceil(target).max(1);
             SpeculativeWavePlan {
@@ -2001,7 +2065,6 @@ mod tests {
                     queue_eta: None,
                     max_verify_lanes: nz(8),
                     base_decode_window: Duration::from_millis(2),
-                    max_off_primary_wait: cap,
                     wave_config: SpeculativeWaveConfig::default(),
                     cohort: None,
                     verify_cost: PrimaryVerifyCostProfile::default(),
@@ -2099,7 +2162,6 @@ mod tests {
                     }),
                     max_verify_lanes: nz(8),
                     base_decode_window: Duration::from_millis(2),
-                    max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
                     wave_config: SpeculativeWaveConfig::default(),
                     cohort: None,
                     verify_cost: PrimaryVerifyCostProfile::default(),
@@ -2274,7 +2336,6 @@ mod tests {
             }),
             max_verify_lanes: nz(8),
             base_decode_window: Duration::from_micros(300),
-            max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
             wave_config: SpeculativeWaveConfig::default(),
             cohort: Some(VerifyCohortSnapshot {
                 head_width: Some(nz(3)),
@@ -2309,6 +2370,7 @@ mod tests {
                     verify_per_lane: Duration::from_micros(100),
                     head_project_base: Duration::from_millis(4),
                     head_project_per_lane: Duration::from_micros(100),
+                    ..Default::default()
                 },
                 ..base_snapshot
             },
@@ -2343,6 +2405,7 @@ mod tests {
                     verify_per_lane: Duration::from_micros(100),
                     head_project_base: Duration::from_millis(1),
                     head_project_per_lane: Duration::from_micros(100),
+                    ..Default::default()
                 },
                 ..base_snapshot
             },
@@ -2369,6 +2432,7 @@ mod tests {
                     verify_per_lane: Duration::ZERO,
                     head_project_base: Duration::ZERO,
                     head_project_per_lane: Duration::ZERO,
+                    ..Default::default()
                 },
                 ..base_snapshot
             },
@@ -2403,12 +2467,114 @@ mod tests {
                     verify_per_lane: Duration::ZERO,
                     head_project_base: Duration::from_millis(1),
                     head_project_per_lane: Duration::ZERO,
+                    ..Default::default()
                 },
                 ..base_snapshot
             },
         );
         assert_eq!(bounded.partition_mode, WavePartitionMode::PingPongHalf);
         assert_eq!(bounded.gather_window, Duration::from_millis(4));
+    }
+
+    #[test]
+    fn plan_verify_gather_preserves_cohorts_under_off_primary_bottleneck_and_evaluates_ultra_slots()
+    {
+        for cohort_lanes in [4usize, 8] {
+            let plan = plan_verify_gather(
+                DraftExecutionMode::OffPrimary,
+                OffPrimaryDraftSnapshot {
+                    speculating_lanes: cohort_lanes,
+                    queued_verifications: 1,
+                    in_flight_off_primary: cohort_lanes - 1,
+                    next_completion_eta: Some(Duration::from_millis(5)),
+                    queue_eta: Some(OffPrimaryQueueEta {
+                        device_slots: Some(nz(1)),
+                        effective_model_slots: Some(nz(1)),
+                        active_dispatches: 1,
+                        queued_dispatches: cohort_lanes - 2,
+                        earliest_remaining: Some(Duration::from_millis(5)),
+                        ewma_service_time: Some(Duration::from_millis(5)),
+                    }),
+                    max_verify_lanes: nz(8),
+                    base_decode_window: Duration::from_micros(300),
+                    wave_config: SpeculativeWaveConfig::default(),
+                    cohort: Some(VerifyCohortSnapshot {
+                        head_width: Some(nz(7)),
+                        compatible_queued: 1,
+                        max_compatible_queued: Some(nz(8)),
+                        compatible_in_flight: cohort_lanes - 1,
+                        compatible_speculating: Some(cohort_lanes),
+                        primary_otherwise_idle: false,
+                    }),
+                    verify_cost: PrimaryVerifyCostProfile {
+                        verify_base: Duration::from_millis(3),
+                        verify_per_row: Duration::from_micros(150),
+                        verify_per_lane: Duration::from_micros(50),
+                        head_project_base: Duration::from_millis(1),
+                        head_project_per_lane: Duration::from_micros(50),
+                        ..Default::default()
+                    },
+                },
+            );
+            assert_eq!(
+                plan.verify_target,
+                nz(cohort_lanes / 2),
+                "off-primary bottleneck must not shatter c={cohort_lanes} into singleton verifications"
+            );
+            assert_eq!(plan.partition_mode, WavePartitionMode::PingPongHalf);
+        }
+
+        // M3 Ultra (slots = 2) at c = 6: target = 2 (3 waves = 3*draft) beats k_half = 3 (2*2*draft = 4*draft).
+        let ultra_c6 = plan_verify_gather(
+            DraftExecutionMode::OffPrimary,
+            OffPrimaryDraftSnapshot {
+                speculating_lanes: 6,
+                queued_verifications: 1,
+                in_flight_off_primary: 5,
+                next_completion_eta: Some(Duration::from_millis(5)),
+                queue_eta: Some(OffPrimaryQueueEta {
+                    device_slots: Some(nz(2)),
+                    effective_model_slots: Some(nz(2)),
+                    active_dispatches: 2,
+                    queued_dispatches: 3,
+                    earliest_remaining: Some(Duration::from_millis(5)),
+                    ewma_service_time: Some(Duration::from_millis(5)),
+                }),
+                max_verify_lanes: nz(8),
+                base_decode_window: Duration::from_micros(300),
+                wave_config: SpeculativeWaveConfig::default(),
+                cohort: Some(VerifyCohortSnapshot {
+                    head_width: Some(nz(5)),
+                    compatible_queued: 1,
+                    max_compatible_queued: Some(nz(8)),
+                    compatible_in_flight: 5,
+                    compatible_speculating: Some(6),
+                    primary_otherwise_idle: false,
+                }),
+                verify_cost: PrimaryVerifyCostProfile {
+                    verify_base: Duration::from_millis(2),
+                    verify_per_row: Duration::from_micros(100),
+                    verify_per_lane: Duration::ZERO,
+                    head_project_base: Duration::from_micros(500),
+                    head_project_per_lane: Duration::ZERO,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(ultra_c6.verify_target, nz(2));
+        assert_eq!(ultra_c6.overlap_waves, nz(3));
+
+        // Concave MoE row saturation preserves linear defaults when zero and grows sub-linearly when set.
+        let linear = PrimaryVerifyCostProfile {
+            verify_base: Duration::from_millis(2),
+            verify_per_row: Duration::from_micros(100),
+            ..Default::default()
+        };
+        assert!((linear.wave_cost_micros(4, 7) - (2_000.0 + 2_800.0)).abs() < 1e-6);
+        let moe = linear.with_row_saturation(Duration::from_millis(12), 16);
+        let d_small = moe.wave_cost_micros(1, 7) - linear.wave_cost_micros(1, 7);
+        let d_large = moe.wave_cost_micros(4, 7) - linear.wave_cost_micros(4, 7);
+        assert!(d_small > 0.0 && d_large > d_small && d_large < 4.0 * d_small);
     }
 
     #[test]

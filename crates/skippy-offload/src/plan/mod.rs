@@ -37,6 +37,15 @@ pub use view::{
     OffloadViewError, ResidencyTier, TransferBytes, UpcomingDispatch, WaitingDispatch,
 };
 
+/// Policy time thresholds that can change scheduling eligibility as waiting
+/// dispatches age, used to bound waiter sleep intervals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicyWakeDeadlines {
+    pub fallback_wait: Option<Duration>,
+    pub background_gap: Option<Duration>,
+    pub max_wait: Option<Duration>,
+}
+
 /// Chooses which waiting dispatches enter the offload device or fall back on one
 /// tick. A policy may keep state derived only from its own plans and observed
 /// runtimes, so replaying the same views and observations replays the same plans.
@@ -52,4 +61,8 @@ pub trait OffloadPolicy<D: OffloadDevice>: Send {
     fn observe(&mut self, shape: &OffloadShape<D>, took: Duration);
 
     fn telemetry(&self) -> Vec<(&'static str, f64)>;
+
+    fn wake_deadlines(&self) -> PolicyWakeDeadlines {
+        PolicyWakeDeadlines::default()
+    }
 }

@@ -1,5 +1,6 @@
 //! Coalesces compatible speculative windows without sharing sampling state.
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::runtime_state::RuntimeVerificationRequest;
@@ -29,16 +30,23 @@ pub(crate) struct PendingDraftProjection {
 
 /// Reusable reply channel for one speculative decode stream across verify windows.
 pub(crate) struct SpeculativeSessionChannel<T> {
-    reply: std_mpsc::SyncSender<InferenceResult<SchedulerRuntimeOutcome<Option<T>>>>,
-    result: std_mpsc::Receiver<InferenceResult<SchedulerRuntimeOutcome<Option<T>>>>,
+    next_generation: AtomicU64,
+    reply: std_mpsc::SyncSender<(u64, InferenceResult<SchedulerRuntimeOutcome<Option<T>>>)>,
+    result: std_mpsc::Receiver<(u64, InferenceResult<SchedulerRuntimeOutcome<Option<T>>>)>,
 }
 
 impl<T> SpeculativeSessionChannel<T> {
     pub(crate) fn new() -> Self {
         let (reply, result) = std_mpsc::sync_channel(1);
-        Self { reply, result }
+        Self {
+            next_generation: AtomicU64::new(0),
+            reply,
+            result,
+        }
     }
 }
+
+const MAX_DEFERRED_COMMANDS_IN_COALESCE: usize = 32;
 
 /// Per-lane primary-GPU verification and output-head projection shares.
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +219,7 @@ impl VerifyCostEstimator {
             verify_per_lane: us_to_dur(verify_per_lane_us),
             head_project_base: us_to_dur(head_project_base_us),
             head_project_per_lane: us_to_dur(head_project_per_lane_us),
+            ..Default::default()
         }
     }
 }
@@ -222,6 +231,7 @@ struct GatherParkedGuard {
 impl GatherParkedGuard {
     fn enter(sessions: &Arc<DirectSessions>) -> Self {
         sessions.set_gather_parked(true);
+        let _ = sessions.take_peer_exit_wakeup();
         Self {
             sessions: Arc::clone(sessions),
         }
@@ -304,6 +314,10 @@ impl IterationScheduler {
         + 'static,
     ) -> InferenceResult<SchedulerRuntimeOutcome<Option<T>>> {
         while channel.result.try_recv().is_ok() {}
+        let window_generation = channel
+            .next_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         let reply = channel.reply.clone();
         let enqueued_at = Instant::now();
         let wave_lease = pending_projection
@@ -353,7 +367,7 @@ impl IterationScheduler {
                         + own_finish_ms,
                 });
                 Box::new(move || {
-                    let _ = reply.send(outcome);
+                    let _ = reply.send((window_generation, outcome));
                 })
             }),
         };
@@ -364,9 +378,14 @@ impl IterationScheduler {
                 cancellation,
             },
         )?;
-        channel.result.recv().map_err(|error| {
-            InferenceError::backend(format!("iteration scheduler stopped: {error}"))
-        })?
+        loop {
+            let (reply_generation, outcome) = channel.result.recv().map_err(|error| {
+                InferenceError::backend(format!("iteration scheduler stopped: {error}"))
+            })?;
+            if reply_generation == window_generation {
+                return outcome;
+            }
+        }
     }
 }
 
@@ -610,12 +629,15 @@ impl SchedulerWorker {
                 queue_eta,
                 max_verify_lanes,
                 base_decode_window: self.batch_policy.tuning().decode_window,
-                max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
                 wave_config: SpeculativeWaveConfig::default(),
                 cohort,
                 verify_cost: self.verify_cost_estimator.profile(),
             },
         );
+        if mode == DraftExecutionMode::OffPrimary {
+            self.direct_sessions
+                .record_verify_overlap_waves(plan.overlap_waves);
+        }
         (plan, ready_compatible)
     }
 
@@ -643,6 +665,11 @@ impl SchedulerWorker {
         let mut current_window = plan.gather_window;
         let mut gather_deadline = (gather_started + current_window).min(max_gather_deadline);
         loop {
+            if self.direct_sessions.take_peer_exit_wakeup() {
+                (plan, compatible_queued) = self.verify_gather_plan_with_ready();
+                current_window = plan.gather_window;
+                gather_deadline = (gather_started + plan.gather_window).min(max_gather_deadline);
+            }
             if self.verifications.is_empty()
                 || compatible_queued >= plan.verify_target.get()
                 || plan.gather_window.is_zero()
@@ -667,6 +694,7 @@ impl SchedulerWorker {
                         (gather_started + plan.gather_window).min(max_gather_deadline);
                 }
                 Ok(SchedulerCommand::OffPrimaryPeerExited) => {
+                    let _ = self.direct_sessions.take_peer_exit_wakeup();
                     (plan, compatible_queued) = self.verify_gather_plan_with_ready();
                     current_window = plan.gather_window;
                     gather_deadline =
@@ -677,11 +705,25 @@ impl SchedulerWorker {
                 {
                     self.deferred_commands
                         .push_back(SchedulerCommand::ExecuteRuntime(operation));
+                    (plan, compatible_queued) = self.verify_gather_plan_with_ready();
+                    if self.deferred_commands.len() >= MAX_DEFERRED_COMMANDS_IN_COALESCE {
+                        break;
+                    }
                 }
                 Ok(command @ SchedulerCommand::ExecuteLaneRuntime(..)) => {
                     self.deferred_commands.push_back(command);
+                    (plan, compatible_queued) = self.verify_gather_plan_with_ready();
+                    if self.deferred_commands.len() >= MAX_DEFERRED_COMMANDS_IN_COALESCE {
+                        break;
+                    }
                 }
                 Ok(command) => {
+                    if !self.deferred_commands.is_empty() {
+                        // Preserve FIFO ordering relative to deferred mutations: stop
+                        // coalescing, flush the verify wave, then drain in arrival order.
+                        self.deferred_commands.push_back(command);
+                        break;
+                    }
                     self.handle_command(command);
                     self.prune_cancelled_verifications();
                     // A peer waiting on its draft cannot enqueue verification
