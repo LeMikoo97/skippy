@@ -995,13 +995,16 @@ impl StageOpenAiBackend {
                 // serial step.
                 let split_dflash_drafts = split_dflash_blocks.as_mut().map(|blocks| {
                     blocks.finish_serial_step();
-                    split_dflash_owed_drafts.take().unwrap_or_else(|| {
-                        blocks.next_drafts(
-                            native_mtp_options
-                                .max_draft_tokens
-                                .min(native_mtp_remaining.saturating_sub(1)),
-                        )
-                    })
+                    split_dflash_owed_drafts
+                        .take()
+                        .map(skippy_scheduler::BlockChoice::Draft)
+                        .unwrap_or_else(|| {
+                            blocks.next_drafts(
+                                native_mtp_options
+                                    .max_draft_tokens
+                                    .min(native_mtp_remaining.saturating_sub(1)),
+                            )
+                        })
                 });
                 let mut pipeline_seed = None;
                 if pipelined_decode_enabled
@@ -1124,11 +1127,15 @@ impl StageOpenAiBackend {
                     .flatten();
                     let mut split_dflash_window = None;
                     match (split_dflash_drafts, pending_native_mtp_draft.as_mut()) {
-                        (Some(0), _) => pending_native_mtp_draft = None,
-                        (Some(drafts), None) => split_dflash_owed_drafts = Some(drafts),
-                        (drafts, Some(pending)) if request.split_dflash_draft.is_some() => {
-                            if let Some(drafts) = drafts {
-                                pending.tokens.truncate(drafts);
+                        (Some(skippy_scheduler::BlockChoice::SerialDecode), _) => {
+                            pending_native_mtp_draft = None
+                        }
+                        (Some(skippy_scheduler::BlockChoice::Draft(drafts)), None) => {
+                            split_dflash_owed_drafts = Some(drafts)
+                        }
+                        (choice, Some(pending)) if request.split_dflash_draft.is_some() => {
+                            if let Some(skippy_scheduler::BlockChoice::Draft(drafts)) = choice {
+                                pending.tokens.truncate(drafts.get());
                             }
                             split_dflash_window = Some((
                                 pending.tokens.len(),
@@ -1190,14 +1197,16 @@ impl StageOpenAiBackend {
                             .saturating_sub(1)
                             .min(drafts);
                         let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-                        if let Some(blocks) = split_dflash_blocks.as_mut() {
+                        if let Some(blocks) = split_dflash_blocks.as_mut()
+                            && let Some(drafts_nz) = std::num::NonZeroUsize::new(drafts)
+                            && let Ok(outcome) =
+                                skippy_scheduler::DraftOutcome::new(drafts_nz, accepted)
+                        {
                             blocks.record(
-                                drafts + 1,
+                                outcome,
                                 elapsed_ms * 1_000.0,
                                 // The final stage drafts inside the window's reply.
                                 0.0,
-                                drafts,
-                                accepted,
                             );
                         }
                         // Per-window costs for the response timings: stage 0's

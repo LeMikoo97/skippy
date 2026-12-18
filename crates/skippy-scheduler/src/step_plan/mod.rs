@@ -30,9 +30,9 @@ pub use plan::{
 pub use sources::{HostMetrics, HostSample, NoHostMetrics, PublishedTerms, SharedCostTerms};
 pub use view::{
     CacheCaptureKind, CacheCaptureOffer, CacheCaptureUrgency, CaptureMode, ChunkGrid, ChunkOffer,
-    EngineFacts, GeneratingRequest, GenerationMode, MinChunk, OfferBelowFloor, PrefixKey,
-    PrefixReuse, Share, StepLimits, StepMixing, StepTokens, StepView, VerifyBatchCapability,
-    VerifyWindow, ViewError, WaitingPrompt,
+    CohortAlignGroup, EngineFacts, GeneratingRequest, GenerationMode, MinChunk, OfferBelowFloor,
+    PrefixKey, PrefixReuse, Share, StepLimits, StepMixing, StepTokens, StepView,
+    VerifyBatchCapability, VerifyWindow, ViewError, WaitingPrompt,
 };
 
 /// Chooses each step's rows. A policy may keep state, but only state that

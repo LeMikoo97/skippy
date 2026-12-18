@@ -7,8 +7,9 @@ use crate::runtime_state::RuntimeVerificationRequest;
 use skippy_scheduler::step_plan::VerifyBatchCapability;
 use skippy_scheduler::{
     DEFAULT_OFF_PRIMARY_GATHER_CAP, DraftExecutionMode, OffPrimaryDraftSnapshot,
-    PrimaryVerifyCostProfile, SpeculativeWaveConfig, SpeculativeWavePlan, VerifyBatchSelection,
-    VerifyCandidate, VerifyCohortSnapshot, plan_verify_gather,
+    PrimaryDeviceActivity, PrimaryVerifyCostProfile, SingletonPolicy, SpeculativeWaveConfig,
+    SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate, VerifyCohortSnapshot,
+    plan_verify_gather,
 };
 
 #[cfg(test)]
@@ -462,7 +463,11 @@ fn take_batch(
         let (selection, skipped) = VerifyBatchSelection::select_with_singleton_skip(
             &candidates,
             capability,
-            allow_singleton_skip,
+            if allow_singleton_skip {
+                SingletonPolicy::AllowSkipOnce
+            } else {
+                SingletonPolicy::PreserveHeadOrder
+            },
         );
         let mut selected_mask = vec![false; queue.len()];
         let mut cursor = 0usize;
@@ -588,7 +593,11 @@ impl SchedulerWorker {
             let (selection, _) = VerifyBatchSelection::select_with_singleton_skip(
                 &candidates,
                 capability,
-                !self.skipped_singleton_verify,
+                if self.skipped_singleton_verify {
+                    SingletonPolicy::PreserveHeadOrder
+                } else {
+                    SingletonPolicy::AllowSkipOnce
+                },
             );
             let effective_head_width = selection.width().unwrap_or(head_width);
             let compatible_queued = selection.selected().len();
@@ -601,18 +610,23 @@ impl SchedulerWorker {
                 .max(compatible_queued);
             let compatible_in_flight = in_flight_off_primary
                 .min(compatible_speculating_count.saturating_sub(compatible_queued));
-            let primary_otherwise_idle = self.direct_iterations.is_empty()
+            let primary_activity = if self.direct_iterations.is_empty()
                 && self.requests.is_empty()
                 && self.drafts.is_empty()
                 && self.cache_runtime_queue.is_empty()
-                && self.deferred_commands.is_empty();
+                && self.deferred_commands.is_empty()
+            {
+                PrimaryDeviceActivity::OtherwiseIdle
+            } else {
+                PrimaryDeviceActivity::Busy
+            };
             Some(VerifyCohortSnapshot {
                 head_width: Some(effective_head_width),
                 compatible_queued,
                 max_compatible_queued,
                 compatible_in_flight,
                 compatible_speculating: Some(compatible_speculating_count),
-                primary_otherwise_idle,
+                primary_activity,
             })
         });
         let plan = plan_verify_gather(

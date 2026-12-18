@@ -6,6 +6,7 @@
 //! share mutable state implicitly.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -190,6 +191,14 @@ impl PrimaryVerifyCostProfile {
     }
 }
 
+/// Whether the primary device has other ready work alongside the verify cohort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrimaryDeviceActivity {
+    #[default]
+    Busy,
+    OtherwiseIdle,
+}
+
 /// Compatible-width verification cohort visibility for [`plan_verify_gather`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VerifyCohortSnapshot {
@@ -204,7 +213,7 @@ pub struct VerifyCohortSnapshot {
     /// Optional explicit count of speculating lanes sharing `head_width`.
     pub compatible_speculating: Option<usize>,
     /// Whether the primary device has no other work ready besides this verify cohort.
-    pub primary_otherwise_idle: bool,
+    pub primary_activity: PrimaryDeviceActivity,
 }
 
 /// Scheduler-visible snapshot used to size a verification wave and gather wait.
@@ -453,7 +462,8 @@ pub fn plan_verify_gather(
                     partition_mode: WavePartitionMode::StreamingSingle,
                 };
             }
-            let primary_otherwise_idle = cohort.is_some_and(|co| co.primary_otherwise_idle);
+            let primary_otherwise_idle = cohort
+                .is_some_and(|co| co.primary_activity == PrimaryDeviceActivity::OtherwiseIdle);
             let k_half = cohort_lanes.div_ceil(2).min(max_compatible).max(1);
             if !snapshot.verify_cost.is_measured() {
                 let (_, gather_window) = gather_wait_for_target(
@@ -622,17 +632,227 @@ impl SpeculativeLoad {
     }
 }
 
+/// Speculative block-sizing decision for one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockChoice {
+    /// Decode a single token serially without drafting.
+    SerialDecode,
+    /// Propose this many draft tokens for the next verification window.
+    Draft(NonZeroUsize),
+}
+
+impl BlockChoice {
+    pub const fn draft_count(self) -> usize {
+        match self {
+            Self::SerialDecode => 0,
+            Self::Draft(count) => count.get(),
+        }
+    }
+
+    pub const fn draft_tokens(self) -> Option<NonZeroUsize> {
+        match self {
+            Self::SerialDecode => None,
+            Self::Draft(count) => Some(count),
+        }
+    }
+
+    pub const fn is_serial(self) -> bool {
+        matches!(self, Self::SerialDecode)
+    }
+}
+
+/// Whether concurrent lanes align their speculative block widths on shared epochs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowAlignment {
+    #[default]
+    Independent,
+    CohortAligned,
+}
+
+/// Whether verification batch selection may skip a singleton queue head to
+/// form a multi-lane batch behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SingletonPolicy {
+    #[default]
+    PreserveHeadOrder,
+    AllowSkipOnce,
+}
+
+/// Invalid draft/acceptance counts for a completed speculative verify window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidDraftOutcome {
+    AcceptedExceedsDrafts {
+        drafts: NonZeroUsize,
+        accepted: usize,
+    },
+    VerifyRowsOverflow {
+        drafts: NonZeroUsize,
+    },
+}
+
+impl fmt::Display for InvalidDraftOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::AcceptedExceedsDrafts { drafts, accepted } => {
+                write!(
+                    f,
+                    "accepted drafts ({accepted}) exceeded drafted tokens ({drafts})"
+                )
+            }
+            Self::VerifyRowsOverflow { drafts } => {
+                write!(f, "verify rows overflow for drafted tokens ({drafts})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidDraftOutcome {}
+
+/// Validated draft and acceptance counts for one completed verify window,
+/// enforcing `accepted <= drafts` and non-overflowing `verify_rows = drafts + 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DraftOutcome {
+    drafts: NonZeroUsize,
+    accepted: usize,
+}
+
+impl DraftOutcome {
+    pub const fn new(drafts: NonZeroUsize, accepted: usize) -> Result<Self, InvalidDraftOutcome> {
+        if accepted > drafts.get() {
+            return Err(InvalidDraftOutcome::AcceptedExceedsDrafts { drafts, accepted });
+        }
+        if drafts.checked_add(1).is_none() {
+            return Err(InvalidDraftOutcome::VerifyRowsOverflow { drafts });
+        }
+        Ok(Self { drafts, accepted })
+    }
+
+    pub const fn drafts(self) -> NonZeroUsize {
+        self.drafts
+    }
+
+    pub const fn accepted(self) -> usize {
+        self.accepted
+    }
+
+    /// Committed tokens produced by this window (`accepted + 1` anchor/bonus token).
+    pub const fn committed(self) -> NonZeroUsize {
+        match NonZeroUsize::new(self.accepted + 1) {
+            Some(committed) => committed,
+            None => unreachable!(),
+        }
+    }
+
+    /// Verification rows evaluated for this window (`drafts + 1`).
+    pub const fn verify_rows(self) -> NonZeroUsize {
+        match self.drafts.checked_add(1) {
+            Some(rows) => rows,
+            None => unreachable!(),
+        }
+    }
+}
+
+/// Validation failure when constructing [`SpeculativeCycleCosts`] or [`VerifyObservation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyObservationError {
+    InvalidOutcome(InvalidDraftOutcome),
+    InvalidTiming { field: &'static str },
+}
+
+impl fmt::Display for VerifyObservationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidOutcome(err) => err.fmt(f),
+            Self::InvalidTiming { field } => {
+                write!(
+                    f,
+                    "speculative timing field '{field}' must be finite and non-negative"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for VerifyObservationError {}
+
+impl From<InvalidDraftOutcome> for VerifyObservationError {
+    fn from(err: InvalidDraftOutcome) -> Self {
+        Self::InvalidOutcome(err)
+    }
+}
+
+fn validate_non_negative_micros(
+    value: f64,
+    field: &'static str,
+) -> Result<f64, VerifyObservationError> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err(VerifyObservationError::InvalidTiming { field })
+    }
+}
+
 /// Additional per-lane speculative cycle costs beyond raw verify and draft service.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpeculativeCycleCosts {
-    /// Off-primary queueing delay before draft compute began.
-    pub off_primary_queue_micros: f64,
-    /// Primary output-head projection share when off-primary returns hidden states.
-    pub head_project_micros: f64,
-    /// Primary verification gather / coalesce wait share.
-    pub coalesce_wait_micros: f64,
-    /// Non-overlapped primary repair/commit share.
-    pub repair_micros: f64,
+    off_primary_queue_micros: f64,
+    head_project_micros: f64,
+    coalesce_wait_micros: f64,
+    repair_micros: f64,
+}
+
+impl SpeculativeCycleCosts {
+    pub const ZERO: Self = Self {
+        off_primary_queue_micros: 0.0,
+        head_project_micros: 0.0,
+        coalesce_wait_micros: 0.0,
+        repair_micros: 0.0,
+    };
+
+    pub fn new(
+        off_primary_queue_micros: f64,
+        head_project_micros: f64,
+        coalesce_wait_micros: f64,
+        repair_micros: f64,
+    ) -> Result<Self, VerifyObservationError> {
+        Ok(Self {
+            off_primary_queue_micros: validate_non_negative_micros(
+                off_primary_queue_micros,
+                "off_primary_queue_micros",
+            )?,
+            head_project_micros: validate_non_negative_micros(
+                head_project_micros,
+                "head_project_micros",
+            )?,
+            coalesce_wait_micros: validate_non_negative_micros(
+                coalesce_wait_micros,
+                "coalesce_wait_micros",
+            )?,
+            repair_micros: validate_non_negative_micros(repair_micros, "repair_micros")?,
+        })
+    }
+
+    pub const fn off_primary_queue_micros(self) -> f64 {
+        self.off_primary_queue_micros
+    }
+
+    pub const fn head_project_micros(self) -> f64 {
+        self.head_project_micros
+    }
+
+    pub const fn coalesce_wait_micros(self) -> f64 {
+        self.coalesce_wait_micros
+    }
+
+    pub const fn repair_micros(self) -> f64 {
+        self.repair_micros
+    }
+}
+
+impl Default for SpeculativeCycleCosts {
+    fn default() -> Self {
+        Self::ZERO
+    }
 }
 
 /// Off-primary slot capacity and wave-overlap context for adaptive block selection.
@@ -676,8 +896,11 @@ struct DecayedMean {
 
 impl DecayedMean {
     fn observe(&mut self, value: f64) {
+        if !value.is_finite() || value < 0.0 {
+            return;
+        }
         self.weight = self.weight * DECAY + 1.0;
-        self.sum = self.sum * DECAY + value.max(0.0);
+        self.sum = self.sum * DECAY + value;
     }
 
     fn mean(self) -> f64 {
@@ -723,8 +946,11 @@ impl BlockCost {
         self.serial_measured().then(|| self.serial.mean())
     }
 
-    pub fn observe_verify(&mut self, rows: usize, micros: f64) {
-        let rows = rows as f64;
+    pub fn observe_verify(&mut self, rows: NonZeroUsize, micros: f64) {
+        if !micros.is_finite() || micros < 0.0 {
+            return;
+        }
+        let rows = rows.get() as f64;
         self.weight = self.weight * DECAY + 1.0;
         self.sum_rows = self.sum_rows * DECAY + rows;
         self.sum_time = self.sum_time * DECAY + micros;
@@ -738,10 +964,10 @@ impl BlockCost {
 
     pub fn observe_cycle_costs(&mut self, costs: SpeculativeCycleCosts) {
         self.off_primary_queue
-            .observe(costs.off_primary_queue_micros);
-        self.head_project.observe(costs.head_project_micros);
-        self.coalesce_wait.observe(costs.coalesce_wait_micros);
-        self.repair.observe(costs.repair_micros);
+            .observe(costs.off_primary_queue_micros());
+        self.head_project.observe(costs.head_project_micros());
+        self.coalesce_wait.observe(costs.coalesce_wait_micros());
+        self.repair.observe(costs.repair_micros());
     }
 
     pub fn draft_micros(&self) -> f64 {
@@ -806,8 +1032,10 @@ impl Default for Acceptance {
 }
 
 impl Acceptance {
-    /// Records a window that drafted `drafts` tokens and accepted the first `accepted`.
-    pub fn observe(&mut self, drafts: usize, accepted: usize) {
+    /// Records a validated draft/acceptance outcome for one verify window.
+    pub fn observe(&mut self, outcome: DraftOutcome) {
+        let drafts = outcome.drafts().get();
+        let accepted = outcome.accepted();
         let reached = (accepted + 1).min(drafts).min(MAX_TRACKED_POSITIONS);
         for position in 0..reached {
             self.reached[position] = self.reached[position] * DECAY + 1.0;
@@ -847,13 +1075,14 @@ impl Acceptance {
 }
 
 /// Chooses the block length maximising expected committed tokens per microsecond.
-/// Returns `0` only when measured serial decoding beats every block length.
+/// Returns [`BlockChoice::SerialDecode`] only when measured serial decoding beats
+/// every block length (or when `max_drafts == 0`).
 pub fn choose_block(
     cost: &BlockCost,
     acceptance: &Acceptance,
     max_drafts: usize,
     window_index: u64,
-) -> usize {
+) -> BlockChoice {
     choose_block_with_mode(
         cost,
         acceptance,
@@ -878,7 +1107,7 @@ pub fn choose_block_with_mode(
     window_index: u64,
     lanes: NonZeroUsize,
     mode: DraftExecutionMode,
-) -> usize {
+) -> BlockChoice {
     choose_block_with_context(
         cost,
         acceptance,
@@ -932,10 +1161,12 @@ pub fn choose_block_with_context(
     lanes: NonZeroUsize,
     mode: DraftExecutionMode,
     context: OffPrimaryCycleContext,
-) -> usize {
-    if max_drafts == 0 {
-        return 0;
-    }
+) -> BlockChoice {
+    let Some(max_drafts_nz) = NonZeroUsize::new(max_drafts) else {
+        return BlockChoice::SerialDecode;
+    };
+    let draft_choice =
+        |count: usize| BlockChoice::Draft(NonZeroUsize::new(count).expect("draft count >= 1"));
     let fixed_point_verify = (max_drafts <= 2)
         .then(|| {
             cost.verify_micros(max_drafts + 1)
@@ -945,23 +1176,23 @@ pub fn choose_block_with_context(
     if cost.verify_micros(1).is_none() && fixed_point_verify.is_none() {
         if lanes.get() > 1 {
             if max_drafts <= 2 {
-                return max_drafts;
+                return BlockChoice::Draft(max_drafts_nz);
             }
             let (low, high) = (max_drafts.min(2), max_drafts.min(4));
-            return if window_index.is_multiple_of(2) {
+            return draft_choice(if window_index.is_multiple_of(2) {
                 high
             } else {
                 low
-            };
+            });
         }
-        return if window_index.is_multiple_of(2) {
+        return draft_choice(if window_index.is_multiple_of(2) {
             max_drafts
         } else {
             max_drafts.div_ceil(2)
-        };
+        });
     }
     let serial_rate = cost.serial_micros().map_or(0.0, |serial| 1.0 / serial);
-    let mut best = (0, serial_rate);
+    let mut best = (BlockChoice::SerialDecode, serial_rate);
     for drafts in 1..=max_drafts {
         let verify = cost.verify_micros(drafts + 1).or_else(|| {
             (max_drafts <= 2 && drafts == max_drafts)
@@ -974,19 +1205,22 @@ pub fn choose_block_with_context(
         let step_micros = cycle_step_micros(cost, verify, lanes, mode, context);
         let rate = acceptance.expected_tokens(drafts) / step_micros;
         if rate > best.1 {
-            best = (drafts, rate);
+            best = (draft_choice(drafts), rate);
         }
     }
-    let chosen = best.0;
-    if chosen == 0 || window_index % EXPLORE_EVERY != EXPLORE_EVERY - 1 {
-        return chosen;
+    let BlockChoice::Draft(chosen) = best.0 else {
+        return BlockChoice::SerialDecode;
+    };
+    if window_index % EXPLORE_EVERY != EXPLORE_EVERY - 1 {
+        return BlockChoice::Draft(chosen);
     }
     let explore_up = (window_index / EXPLORE_EVERY).is_multiple_of(2);
-    if explore_up {
-        (chosen + EXPLORE_STEP).min(max_drafts)
+    let nudged = if explore_up {
+        (chosen.get() + EXPLORE_STEP).min(max_drafts)
     } else {
-        chosen.saturating_sub(EXPLORE_STEP).max(1)
-    }
+        chosen.get().saturating_sub(EXPLORE_STEP).max(1)
+    };
+    draft_choice(nudged)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -994,7 +1228,7 @@ struct SharedBlockModel {
     cost: BlockCost,
     acceptance: Acceptance,
     windows: u64,
-    choices: HashMap<(usize, DraftExecutionMode, bool, OffPrimaryCycleContext), (u64, usize)>,
+    choices: HashMap<(usize, DraftExecutionMode, bool, OffPrimaryCycleContext), (u64, BlockChoice)>,
 }
 
 /// Instance-owned adaptive block policy shared across active sessions of a
@@ -1015,14 +1249,9 @@ impl SpeculativeBlockPolicy {
         &self,
         model: SpeculativeModelKey,
         load: SpeculativeLoad,
-        align_windows: bool,
+        alignment: WindowAlignment,
     ) -> AdaptiveBlockSession {
-        self.start_session_for_domain(
-            model,
-            SpeculativeCostDomain::LocalSerial,
-            load,
-            align_windows,
-        )
+        self.start_session_for_domain(model, SpeculativeCostDomain::LocalSerial, load, alignment)
     }
 
     /// Creates a new per-request adaptive session scoped to `domain`.
@@ -1031,7 +1260,7 @@ impl SpeculativeBlockPolicy {
         model: SpeculativeModelKey,
         domain: SpeculativeCostDomain,
         load: SpeculativeLoad,
-        align_windows: bool,
+        alignment: WindowAlignment,
     ) -> AdaptiveBlockSession {
         let bucket = SpeculativeBucketKey::new(model.clone(), domain, load.lanes);
         let acceptance = self
@@ -1043,7 +1272,7 @@ impl SpeculativeBlockPolicy {
             model,
             domain,
             load,
-            align_windows,
+            alignment,
             execution_mode: DraftExecutionMode::InBand,
             cycle_context: None,
             acceptance,
@@ -1064,7 +1293,7 @@ impl SpeculativeBlockPolicy {
         model: &SpeculativeModelKey,
         lanes: NonZeroUsize,
         max_drafts: usize,
-    ) -> usize {
+    ) -> BlockChoice {
         self.aligned_block_for_mode(model, lanes, max_drafts, DraftExecutionMode::InBand)
     }
 
@@ -1075,7 +1304,7 @@ impl SpeculativeBlockPolicy {
         lanes: NonZeroUsize,
         max_drafts: usize,
         mode: DraftExecutionMode,
-    ) -> usize {
+    ) -> BlockChoice {
         let bucket =
             SpeculativeBucketKey::new(model.clone(), SpeculativeCostDomain::LocalSerial, lanes);
         self.aligned_block_for_bucket(&bucket, max_drafts, mode)
@@ -1087,7 +1316,7 @@ impl SpeculativeBlockPolicy {
         bucket: &SpeculativeBucketKey,
         max_drafts: usize,
         mode: DraftExecutionMode,
-    ) -> usize {
+    ) -> BlockChoice {
         self.aligned_block_for_bucket_with_config(
             bucket,
             max_drafts,
@@ -1104,7 +1333,7 @@ impl SpeculativeBlockPolicy {
         max_drafts: usize,
         mode: DraftExecutionMode,
         wave_config: SpeculativeWaveConfig,
-    ) -> usize {
+    ) -> BlockChoice {
         self.aligned_block_for_bucket_with_context(
             bucket,
             max_drafts,
@@ -1123,9 +1352,9 @@ impl SpeculativeBlockPolicy {
         mode: DraftExecutionMode,
         wave_config: SpeculativeWaveConfig,
         context: OffPrimaryCycleContext,
-    ) -> usize {
+    ) -> BlockChoice {
         if max_drafts == 0 {
-            return 0;
+            return BlockChoice::SerialDecode;
         }
         let lanes = bucket.lanes;
         let shared = self.entry_mut_bucket(bucket);
@@ -1181,17 +1410,15 @@ impl SpeculativeBlockPolicy {
         observation: VerifyObservation,
     ) {
         let shared = self.entry_mut_bucket(bucket);
-        shared
-            .acceptance
-            .observe(observation.drafts, observation.accepted);
+        shared.acceptance.observe(observation.outcome());
         shared.windows += 1;
-        if bucket.lanes == observation.load.lanes {
+        if bucket.lanes == observation.load().lanes {
             shared
                 .cost
-                .observe_verify(observation.verify_rows, observation.verify_micros);
-            shared.cost.observe_draft(observation.draft_micros);
-            shared.cost.observe_cycle_costs(observation.cycle_costs);
-            shared.choices.retain(|_, (_, choice)| *choice != 0);
+                .observe_verify(observation.verify_rows(), observation.verify_micros());
+            shared.cost.observe_draft(observation.draft_micros());
+            shared.cost.observe_cycle_costs(observation.cycle_costs());
+            shared.choices.retain(|_, (_, choice)| !choice.is_serial());
         }
     }
 
@@ -1234,7 +1461,7 @@ pub struct AdaptiveBlockSession {
     model: SpeculativeModelKey,
     domain: SpeculativeCostDomain,
     load: SpeculativeLoad,
-    align_windows: bool,
+    alignment: WindowAlignment,
     execution_mode: DraftExecutionMode,
     cycle_context: Option<OffPrimaryCycleContext>,
     acceptance: Acceptance,
@@ -1244,16 +1471,56 @@ pub struct AdaptiveBlockSession {
     probes: u64,
 }
 
-/// Observed outcome and timing of one completed speculative verify window.
-#[derive(Clone, Copy, Debug)]
+/// Validated outcome and timings of one completed speculative verify window.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VerifyObservation {
-    pub load: SpeculativeLoad,
-    pub verify_rows: usize,
-    pub verify_micros: f64,
-    pub draft_micros: f64,
-    pub drafts: usize,
-    pub accepted: usize,
-    pub cycle_costs: SpeculativeCycleCosts,
+    load: SpeculativeLoad,
+    outcome: DraftOutcome,
+    verify_micros: f64,
+    draft_micros: f64,
+    cycle_costs: SpeculativeCycleCosts,
+}
+
+impl VerifyObservation {
+    pub fn new(
+        load: SpeculativeLoad,
+        outcome: DraftOutcome,
+        verify_micros: f64,
+        draft_micros: f64,
+        cycle_costs: SpeculativeCycleCosts,
+    ) -> Result<Self, VerifyObservationError> {
+        Ok(Self {
+            load,
+            outcome,
+            verify_micros: validate_non_negative_micros(verify_micros, "verify_micros")?,
+            draft_micros: validate_non_negative_micros(draft_micros, "draft_micros")?,
+            cycle_costs,
+        })
+    }
+
+    pub const fn load(self) -> SpeculativeLoad {
+        self.load
+    }
+
+    pub const fn outcome(self) -> DraftOutcome {
+        self.outcome
+    }
+
+    pub const fn verify_rows(self) -> NonZeroUsize {
+        self.outcome.verify_rows()
+    }
+
+    pub const fn verify_micros(self) -> f64 {
+        self.verify_micros
+    }
+
+    pub const fn draft_micros(self) -> f64 {
+        self.draft_micros
+    }
+
+    pub const fn cycle_costs(self) -> SpeculativeCycleCosts {
+        self.cycle_costs
+    }
 }
 
 impl AdaptiveBlockSession {
@@ -1323,9 +1590,13 @@ impl AdaptiveBlockSession {
     ///
     /// When `limit == 0` (e.g. a forced single-token tail), this is a strict
     /// no-op: no pause, probe, serial counter, or aligned-epoch entry is mutated.
-    pub fn next_drafts(&mut self, policy: &mut SpeculativeBlockPolicy, limit: usize) -> usize {
+    pub fn next_drafts(
+        &mut self,
+        policy: &mut SpeculativeBlockPolicy,
+        limit: usize,
+    ) -> BlockChoice {
         if limit == 0 {
-            return 0;
+            return BlockChoice::SerialDecode;
         }
         let bucket = self.bucket_key();
         let serial_measured = policy
@@ -1333,33 +1604,34 @@ impl AdaptiveBlockSession {
             .is_some_and(BlockCost::serial_measured);
         if self.windows > 0 && !serial_measured {
             self.paused = false;
-            return 0;
+            return BlockChoice::SerialDecode;
         }
         let context = self.cycle_context();
-        let chosen = if self.align_windows && self.load.lanes.get() > 1 {
-            policy.aligned_block_for_bucket_with_context(
-                &bucket,
-                limit,
-                self.execution_mode,
-                SpeculativeWaveConfig::default(),
-                context,
-            )
-        } else {
-            let shared = policy.entry_mut_bucket(&bucket);
-            choose_block_with_context(
-                &shared.cost,
-                &self.acceptance,
-                limit,
-                self.windows,
-                self.load.lanes,
-                self.execution_mode,
-                context,
-            )
-        };
-        if chosen > 0 {
+        let chosen =
+            if self.alignment == WindowAlignment::CohortAligned && self.load.lanes.get() > 1 {
+                policy.aligned_block_for_bucket_with_context(
+                    &bucket,
+                    limit,
+                    self.execution_mode,
+                    SpeculativeWaveConfig::default(),
+                    context,
+                )
+            } else {
+                let shared = policy.entry_mut_bucket(&bucket);
+                choose_block_with_context(
+                    &shared.cost,
+                    &self.acceptance,
+                    limit,
+                    self.windows,
+                    self.load.lanes,
+                    self.execution_mode,
+                    context,
+                )
+            };
+        if let BlockChoice::Draft(drafts) = chosen {
             self.paused = false;
             self.serial_since_probe = 0;
-            return chosen;
+            return BlockChoice::Draft(drafts);
         }
         self.serial_since_probe += 1;
         if self.serial_since_probe >= ADAPTIVE_PROBE_INTERVAL {
@@ -1371,46 +1643,43 @@ impl AdaptiveBlockSession {
                 limit
             };
             self.probes += 1;
-            probe
+            BlockChoice::Draft(NonZeroUsize::new(probe).expect("limit >= 1"))
         } else {
             // Unpause one step ahead of the probe so split-stage callers
             // capture features for the upcoming probe window.
             self.paused = self.serial_since_probe + 1 < ADAPTIVE_PROBE_INTERVAL;
-            0
+            BlockChoice::SerialDecode
         }
     }
 
     /// Records a completed verify window.
     ///
     /// Acceptance is text-dependent rather than load-dependent, so it is always
-    /// observed even when `observation.load != self.load`. Cross-load wall-clock
+    /// observed even when `observation.load() != self.load`. Cross-load wall-clock
     /// timings are skipped when the load changed mid-window.
     pub fn record_verify(
         &mut self,
         policy: &mut SpeculativeBlockPolicy,
         observation: VerifyObservation,
     ) {
-        self.acceptance
-            .observe(observation.drafts, observation.accepted);
+        self.acceptance.observe(observation.outcome());
         self.windows += 1;
-        let same_load = self.load == observation.load;
+        let same_load = self.load == observation.load();
         if !same_load {
-            self.load = observation.load;
+            self.load = observation.load();
         }
         let bucket = self.bucket_key();
         let shared = policy.entry_mut_bucket(&bucket);
-        shared
-            .acceptance
-            .observe(observation.drafts, observation.accepted);
+        shared.acceptance.observe(observation.outcome());
         shared.windows += 1;
         if same_load {
             shared
                 .cost
-                .observe_verify(observation.verify_rows, observation.verify_micros);
-            shared.cost.observe_draft(observation.draft_micros);
-            shared.cost.observe_cycle_costs(observation.cycle_costs);
+                .observe_verify(observation.verify_rows(), observation.verify_micros());
+            shared.cost.observe_draft(observation.draft_micros());
+            shared.cost.observe_cycle_costs(observation.cycle_costs());
             // Clear cached serial choices so paused cohorts re-evaluate after a probe.
-            shared.choices.retain(|_, (_, choice)| *choice != 0);
+            shared.choices.retain(|_, (_, choice)| !choice.is_serial());
         }
     }
 
@@ -1560,10 +1829,13 @@ impl<S: Copy + Eq> VerifyBatchSelection<S> {
     pub fn select_with_singleton_skip(
         candidates: &[VerifyCandidate<S>],
         capability: VerifyBatchCapability,
-        allow_singleton_skip: bool,
+        singleton_policy: SingletonPolicy,
     ) -> (Self, bool) {
         let head = Self::new(candidates.iter().copied(), capability);
-        if !allow_singleton_skip || head.selected.len() != 1 || candidates.len() <= 1 {
+        if singleton_policy == SingletonPolicy::PreserveHeadOrder
+            || head.selected.len() != 1
+            || candidates.len() <= 1
+        {
             return (head, false);
         }
         for start in 1..candidates.len() {
@@ -1642,37 +1914,38 @@ mod tests {
         let mut policy = SpeculativeBlockPolicy::new();
         let key = SpeculativeModelKey::new("draft.gguf");
         let load = SpeculativeLoad::new(nz(2), 1);
-        let mut session = policy.start_session(key.clone(), load, true);
+        let mut session = policy.start_session(key.clone(), load, WindowAlignment::CohortAligned);
         // Train serial to be faster than speculative so limit > 0 would pause.
         for _ in 0..4 {
             session.record_serial_compute(&mut policy, load, 50.0);
         }
         session.record_verify(
             &mut policy,
-            VerifyObservation {
+            VerifyObservation::new(
                 load,
-                verify_rows: 2,
-                verify_micros: 500.0,
-                draft_micros: 200.0,
-                drafts: 1,
-                accepted: 0,
-                cycle_costs: SpeculativeCycleCosts::default(),
-            },
+                DraftOutcome::new(nz(1), 0).unwrap(),
+                500.0,
+                200.0,
+                SpeculativeCycleCosts::ZERO,
+            )
+            .unwrap(),
         );
         session.record_verify(
             &mut policy,
-            VerifyObservation {
+            VerifyObservation::new(
                 load,
-                verify_rows: 5,
-                verify_micros: 900.0,
-                draft_micros: 200.0,
-                drafts: 4,
-                accepted: 0,
-                cycle_costs: SpeculativeCycleCosts::default(),
-            },
+                DraftOutcome::new(nz(4), 0).unwrap(),
+                900.0,
+                200.0,
+                SpeculativeCycleCosts::ZERO,
+            )
+            .unwrap(),
         );
 
-        assert_eq!(session.next_drafts(&mut policy, 0), 0);
+        assert_eq!(
+            session.next_drafts(&mut policy, 0),
+            BlockChoice::SerialDecode
+        );
         assert!(!session.is_paused());
         assert_eq!(session.serial_since_probe(), 0);
         assert_eq!(session.probes(), 0);
@@ -1697,21 +1970,20 @@ mod tests {
         let key = SpeculativeModelKey::new("draft.gguf");
         let load_a = SpeculativeLoad::new(nz(1), 1);
         let load_b = SpeculativeLoad::new(nz(4), 2);
-        let mut session = policy.start_session(key.clone(), load_a, true);
+        let mut session = policy.start_session(key.clone(), load_a, WindowAlignment::CohortAligned);
         let before = session.expected_tokens(4);
 
         // Load changed from load_a to load_b mid-window, with full acceptance.
         session.record_verify(
             &mut policy,
-            VerifyObservation {
-                load: load_b,
-                verify_rows: 5,
-                verify_micros: 1_234.0,
-                draft_micros: 456.0,
-                drafts: 4,
-                accepted: 4,
-                cycle_costs: SpeculativeCycleCosts::default(),
-            },
+            VerifyObservation::new(
+                load_b,
+                DraftOutcome::new(nz(4), 4).unwrap(),
+                1_234.0,
+                456.0,
+                SpeculativeCycleCosts::ZERO,
+            )
+            .unwrap(),
         );
 
         assert_eq!(session.load(), load_b);
@@ -1731,16 +2003,16 @@ mod tests {
         let mut policy = SpeculativeBlockPolicy::new();
         let key = SpeculativeModelKey::new("draft.gguf");
         let load = SpeculativeLoad::new(nz(2), 1);
-        let mut a = policy.start_session(key.clone(), load, true);
-        let mut b = policy.start_session(key.clone(), load, true);
+        let mut a = policy.start_session(key.clone(), load, WindowAlignment::CohortAligned);
+        let mut b = policy.start_session(key.clone(), load, WindowAlignment::CohortAligned);
 
         // Same epoch produces identical width for both lanes (bounded during cold warmup).
         let wa = a.next_drafts(&mut policy, 8);
         let wb = b.next_drafts(&mut policy, 8);
         assert_eq!(wa, wb);
-        assert_eq!(wa, 4);
+        assert_eq!(wa, BlockChoice::Draft(nz(4)));
 
-        // Force a cached serial (0) choice, then verify a probe clears it.
+        // Force a cached serial choice, then verify a probe clears it.
         let paused_key = (
             8,
             DraftExecutionMode::InBand,
@@ -1751,18 +2023,17 @@ mod tests {
         policy
             .entry_mut_bucket(&bucket)
             .choices
-            .insert(paused_key, (0, 0));
+            .insert(paused_key, (0, BlockChoice::SerialDecode));
         a.record_verify(
             &mut policy,
-            VerifyObservation {
+            VerifyObservation::new(
                 load,
-                verify_rows: 3,
-                verify_micros: 120.0,
-                draft_micros: 40.0,
-                drafts: 2,
-                accepted: 2,
-                cycle_costs: SpeculativeCycleCosts::default(),
-            },
+                DraftOutcome::new(nz(2), 2).unwrap(),
+                120.0,
+                40.0,
+                SpeculativeCycleCosts::ZERO,
+            )
+            .unwrap(),
         );
         assert!(
             !policy
@@ -1931,8 +2202,11 @@ mod tests {
                 width: nz(5),
             },
         ];
-        let (selection, skipped) =
-            VerifyBatchSelection::select_with_singleton_skip(&queue, cap, true);
+        let (selection, skipped) = VerifyBatchSelection::select_with_singleton_skip(
+            &queue,
+            cap,
+            SingletonPolicy::AllowSkipOnce,
+        );
         assert!(skipped);
         assert_eq!(selection.width(), Some(nz(5)));
         assert_eq!(
@@ -1962,8 +2236,11 @@ mod tests {
             ]
         );
 
-        let (forced_head, skipped_again) =
-            VerifyBatchSelection::select_with_singleton_skip(selection.deferred(), cap, false);
+        let (forced_head, skipped_again) = VerifyBatchSelection::select_with_singleton_skip(
+            selection.deferred(),
+            cap,
+            SingletonPolicy::PreserveHeadOrder,
+        );
         assert!(!skipped_again);
         assert_eq!(forced_head.width(), Some(nz(3)));
         assert_eq!(
@@ -2177,33 +2454,35 @@ mod tests {
         let acceptance = Acceptance::default();
         assert_eq!(
             choose_block_with_mode(&cost, &acceptance, 15, 0, nz(4), DraftExecutionMode::InBand),
-            4
+            BlockChoice::Draft(nz(4))
         );
         assert_eq!(
             choose_block_with_mode(&cost, &acceptance, 15, 1, nz(4), DraftExecutionMode::InBand),
-            2
+            BlockChoice::Draft(nz(2))
         );
 
         let mut trained = BlockCost::default();
         for _ in 0..4 {
             trained.observe_serial(18_000.0);
-            trained.observe_verify(3, 24_000.0);
-            trained.observe_verify(5, 42_000.0);
+            trained.observe_verify(nz(3), 24_000.0);
+            trained.observe_verify(nz(5), 42_000.0);
             trained.observe_draft(20_000.0);
         }
         let mut acc = Acceptance::default();
         for _ in 0..10 {
-            acc.observe(2, 1);
+            acc.observe(DraftOutcome::new(nz(2), 1).unwrap());
         }
         // Serial rate = 1/18ms = 0.0556 tok/ms.
-        // InBand (w=1): ~1.93 / (20 + 18)ms = 0.0508 < 0.0556 -> pauses (0).
+        // InBand (w=1): ~1.93 / (20 + 18)ms = 0.0508 < 0.0556 -> pauses (SerialDecode).
         // OffPrimary (w=1..2, lanes=4): ~1.93 / max(20, 18)ms = 0.0965 > 0.0556 -> speculates!
         assert_eq!(
             choose_block_with_mode(&trained, &acc, 6, 0, nz(4), DraftExecutionMode::InBand),
-            0
+            BlockChoice::SerialDecode
         );
         assert!(
-            choose_block_with_mode(&trained, &acc, 6, 0, nz(4), DraftExecutionMode::OffPrimary) > 0
+            choose_block_with_mode(&trained, &acc, 6, 0, nz(4), DraftExecutionMode::OffPrimary)
+                .draft_count()
+                > 0
         );
     }
 
@@ -2214,20 +2493,20 @@ mod tests {
         // Concurrent warmup holds max_drafts <= 2 steady to avoid fracturing w2 cohorts.
         assert_eq!(
             choose_block_with_mode(&cold, &acc, 2, 0, nz(4), DraftExecutionMode::InBand),
-            2
+            BlockChoice::Draft(nz(2))
         );
         assert_eq!(
             choose_block_with_mode(&cold, &acc, 2, 1, nz(4), DraftExecutionMode::InBand),
-            2
+            BlockChoice::Draft(nz(2))
         );
         assert_eq!(
             choose_block_with_mode(&cold, &acc, 2, 1, nz(1), DraftExecutionMode::InBand),
-            1
+            BlockChoice::Draft(nz(1))
         );
 
         let mut two_draft_cost = BlockCost::default();
-        two_draft_cost.observe_verify(3, 120.0);
-        two_draft_cost.observe_verify(2, 100.0);
+        two_draft_cost.observe_verify(nz(3), 120.0);
+        two_draft_cost.observe_verify(nz(2), 100.0);
         assert!(two_draft_cost.verify_micros(1).is_some());
 
         // max_drafts <= 2 exits warmup once >= 2 verify windows are observed, even with zero row variance.
@@ -2237,28 +2516,28 @@ mod tests {
         let mut one_draft_fast = BlockCost::default();
         for _ in 0..2 {
             two_draft_slow.observe_serial(100.0);
-            two_draft_slow.observe_verify(3, 500.0);
+            two_draft_slow.observe_verify(nz(3), 500.0);
             two_draft_slow.observe_draft(200.0);
 
             two_draft_fast.observe_serial(1_000.0);
-            two_draft_fast.observe_verify(3, 120.0);
+            two_draft_fast.observe_verify(nz(3), 120.0);
             two_draft_fast.observe_draft(50.0);
 
             one_draft_slow.observe_serial(100.0);
-            one_draft_slow.observe_verify(2, 400.0);
+            one_draft_slow.observe_verify(nz(2), 400.0);
             one_draft_slow.observe_draft(200.0);
 
             one_draft_fast.observe_serial(1_000.0);
-            one_draft_fast.observe_verify(2, 100.0);
+            one_draft_fast.observe_verify(nz(2), 100.0);
             one_draft_fast.observe_draft(50.0);
         }
         let cases = [
-            (&cold, 1usize, 1usize),
-            (&one_draft_slow, 1usize, 0usize),
-            (&one_draft_fast, 1usize, 1usize),
-            (&cold, 2usize, 2usize),
-            (&two_draft_slow, 2usize, 0usize),
-            (&two_draft_fast, 2usize, 2usize),
+            (&cold, 1usize, BlockChoice::Draft(nz(1))),
+            (&one_draft_slow, 1usize, BlockChoice::SerialDecode),
+            (&one_draft_fast, 1usize, BlockChoice::Draft(nz(1))),
+            (&cold, 2usize, BlockChoice::Draft(nz(2))),
+            (&two_draft_slow, 2usize, BlockChoice::SerialDecode),
+            (&two_draft_fast, 2usize, BlockChoice::Draft(nz(2))),
         ];
         for (cost, max_drafts, expected) in cases {
             assert_eq!(
@@ -2292,15 +2571,14 @@ mod tests {
         }
         policy.observe_bucket(
             &off_primary_bucket,
-            VerifyObservation {
+            VerifyObservation::new(
                 load,
-                verify_rows: 3,
-                verify_micros: 120.0,
-                draft_micros: 80.0,
-                drafts: 2,
-                accepted: 2,
-                cycle_costs: SpeculativeCycleCosts::default(),
-            },
+                DraftOutcome::new(nz(2), 2).unwrap(),
+                120.0,
+                80.0,
+                SpeculativeCycleCosts::ZERO,
+            )
+            .unwrap(),
         );
 
         assert!(
@@ -2343,7 +2621,7 @@ mod tests {
                 max_compatible_queued: Some(nz(4)),
                 compatible_in_flight: 0,
                 compatible_speculating: None,
-                primary_otherwise_idle: true,
+                primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
             }),
             verify_cost: PrimaryVerifyCostProfile::default(),
         };
@@ -2362,7 +2640,7 @@ mod tests {
                     max_compatible_queued: Some(nz(4)),
                     compatible_in_flight: 3,
                     compatible_speculating: Some(4),
-                    primary_otherwise_idle: false,
+                    primary_activity: PrimaryDeviceActivity::Busy,
                 }),
                 verify_cost: PrimaryVerifyCostProfile {
                     verify_base: Duration::from_millis(10),
@@ -2397,7 +2675,7 @@ mod tests {
                     max_compatible_queued: Some(nz(4)),
                     compatible_in_flight: 3,
                     compatible_speculating: Some(4),
-                    primary_otherwise_idle: false,
+                    primary_activity: PrimaryDeviceActivity::Busy,
                 }),
                 verify_cost: PrimaryVerifyCostProfile {
                     verify_base: Duration::from_millis(3),
@@ -2424,7 +2702,7 @@ mod tests {
                     max_compatible_queued: Some(nz(4)),
                     compatible_in_flight: 3,
                     compatible_speculating: Some(4),
-                    primary_otherwise_idle: true,
+                    primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
                 }),
                 verify_cost: PrimaryVerifyCostProfile {
                     verify_base: Duration::from_micros(100),
@@ -2459,7 +2737,7 @@ mod tests {
                     max_compatible_queued: Some(nz(4)),
                     compatible_in_flight: 3,
                     compatible_speculating: Some(4),
-                    primary_otherwise_idle: true,
+                    primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
                 }),
                 verify_cost: PrimaryVerifyCostProfile {
                     verify_base: Duration::from_millis(3),
@@ -2504,7 +2782,7 @@ mod tests {
                         max_compatible_queued: Some(nz(8)),
                         compatible_in_flight: cohort_lanes - 1,
                         compatible_speculating: Some(cohort_lanes),
-                        primary_otherwise_idle: false,
+                        primary_activity: PrimaryDeviceActivity::Busy,
                     }),
                     verify_cost: PrimaryVerifyCostProfile {
                         verify_base: Duration::from_millis(3),
@@ -2549,7 +2827,7 @@ mod tests {
                     max_compatible_queued: Some(nz(8)),
                     compatible_in_flight: 5,
                     compatible_speculating: Some(6),
-                    primary_otherwise_idle: false,
+                    primary_activity: PrimaryDeviceActivity::Busy,
                 }),
                 verify_cost: PrimaryVerifyCostProfile {
                     verify_base: Duration::from_millis(2),
@@ -2581,7 +2859,7 @@ mod tests {
     fn off_primary_full_cycle_cost_backs_off_moe_c4_while_keeping_dense_active() {
         let mut acc = Acceptance::default();
         for _ in 0..8 {
-            acc.observe(2, 1);
+            acc.observe(DraftOutcome::new(nz(2), 1).unwrap());
         }
         let ping_pong_1_slot = OffPrimaryCycleContext {
             effective_model_slots: nz(1),
@@ -2596,15 +2874,11 @@ mod tests {
         let mut dense_c1 = BlockCost::default();
         for _ in 0..4 {
             dense_c1.observe_serial(6_000.0);
-            dense_c1.observe_verify(3, 5_500.0);
-            dense_c1.observe_verify(5, 6_500.0);
+            dense_c1.observe_verify(nz(3), 5_500.0);
+            dense_c1.observe_verify(nz(5), 6_500.0);
             dense_c1.observe_draft(2_500.0);
-            dense_c1.observe_cycle_costs(SpeculativeCycleCosts {
-                off_primary_queue_micros: 0.0,
-                head_project_micros: 500.0,
-                coalesce_wait_micros: 0.0,
-                repair_micros: 100.0,
-            });
+            dense_c1
+                .observe_cycle_costs(SpeculativeCycleCosts::new(0.0, 500.0, 0.0, 100.0).unwrap());
         }
         assert!(
             choose_block_with_context(
@@ -2615,22 +2889,21 @@ mod tests {
                 nz(1),
                 DraftExecutionMode::OffPrimary,
                 single_1_slot,
-            ) > 0
+            )
+            .draft_count()
+                > 0
         );
 
         // Dense c=4: per-lane verify share + head_project + coalesce_wait overlaps off-primary and stays active.
         let mut dense_c4 = BlockCost::default();
         for _ in 0..4 {
             dense_c4.observe_serial(2_500.0);
-            dense_c4.observe_verify(3, 2_800.0);
-            dense_c4.observe_verify(5, 3_600.0);
+            dense_c4.observe_verify(nz(3), 2_800.0);
+            dense_c4.observe_verify(nz(5), 3_600.0);
             dense_c4.observe_draft(2_500.0);
-            dense_c4.observe_cycle_costs(SpeculativeCycleCosts {
-                off_primary_queue_micros: 500.0,
-                head_project_micros: 400.0,
-                coalesce_wait_micros: 300.0,
-                repair_micros: 100.0,
-            });
+            dense_c4.observe_cycle_costs(
+                SpeculativeCycleCosts::new(500.0, 400.0, 300.0, 100.0).unwrap(),
+            );
         }
         assert!(
             choose_block_with_context(
@@ -2641,22 +2914,21 @@ mod tests {
                 nz(4),
                 DraftExecutionMode::OffPrimary,
                 ping_pong_1_slot,
-            ) > 0
+            )
+            .draft_count()
+                > 0
         );
 
-        // MoE c=4: expert routing inflates verify share + head_project + coalesce_wait + queue delay -> backs off (0).
+        // MoE c=4: expert routing inflates verify share + head_project + coalesce_wait + queue delay -> backs off.
         let mut moe_c4 = BlockCost::default();
         for _ in 0..4 {
             moe_c4.observe_serial(4_000.0);
-            moe_c4.observe_verify(3, 6_000.0);
-            moe_c4.observe_verify(5, 9_000.0);
+            moe_c4.observe_verify(nz(3), 6_000.0);
+            moe_c4.observe_verify(nz(5), 9_000.0);
             moe_c4.observe_draft(3_000.0);
-            moe_c4.observe_cycle_costs(SpeculativeCycleCosts {
-                off_primary_queue_micros: 5_500.0,
-                head_project_micros: 1_500.0,
-                coalesce_wait_micros: 2_500.0,
-                repair_micros: 500.0,
-            });
+            moe_c4.observe_cycle_costs(
+                SpeculativeCycleCosts::new(5_500.0, 1_500.0, 2_500.0, 500.0).unwrap(),
+            );
         }
         assert_eq!(
             choose_block_with_context(
@@ -2668,7 +2940,7 @@ mod tests {
                 DraftExecutionMode::OffPrimary,
                 ping_pong_1_slot,
             ),
-            0
+            BlockChoice::SerialDecode
         );
     }
 
@@ -2693,11 +2965,57 @@ mod tests {
             session: 68,
             width: nz(5),
         });
-        let (sel, skipped) =
-            VerifyBatchSelection::select_with_singleton_skip(&candidates, cap, true);
+        let (sel, skipped) = VerifyBatchSelection::select_with_singleton_skip(
+            &candidates,
+            cap,
+            SingletonPolicy::AllowSkipOnce,
+        );
         assert!(skipped);
         assert_eq!(sel.width(), Some(nz(7)));
         assert_eq!(sel.selected().len(), 4);
         assert_eq!(sel.deferred().len(), 65);
+    }
+
+    #[test]
+    fn draft_outcome_and_verify_observation_reject_invalid_invariants() {
+        assert_eq!(
+            DraftOutcome::new(nz(3), 4),
+            Err(InvalidDraftOutcome::AcceptedExceedsDrafts {
+                drafts: nz(3),
+                accepted: 4,
+            })
+        );
+        assert_eq!(
+            DraftOutcome::new(NonZeroUsize::MAX, 0),
+            Err(InvalidDraftOutcome::VerifyRowsOverflow {
+                drafts: NonZeroUsize::MAX,
+            })
+        );
+        let outcome = DraftOutcome::new(nz(4), 2).unwrap();
+        assert_eq!(outcome.committed(), nz(3));
+        assert_eq!(outcome.verify_rows(), nz(5));
+
+        let load = SpeculativeLoad::new(nz(1), 0);
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(SpeculativeCycleCosts::new(bad, 0.0, 0.0, 0.0).is_err());
+            assert!(
+                VerifyObservation::new(load, outcome, bad, 0.0, SpeculativeCycleCosts::ZERO)
+                    .is_err()
+            );
+            assert!(
+                VerifyObservation::new(load, outcome, 0.0, bad, SpeculativeCycleCosts::ZERO)
+                    .is_err()
+            );
+        }
+
+        let mut cost = BlockCost::default();
+        for bad in [-5.0, f64::NAN, f64::INFINITY] {
+            cost.observe_serial(bad);
+            cost.observe_draft(bad);
+            cost.observe_verify(nz(3), bad);
+        }
+        assert!(!cost.serial_measured());
+        assert_eq!(cost.draft_micros(), 0.0);
+        assert!(cost.mean_verify_micros().is_none());
     }
 }

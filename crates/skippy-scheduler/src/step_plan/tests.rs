@@ -1263,10 +1263,9 @@ fn verify_window_scales_auto_stall_cap_and_reserves_step_tokens() {
             since_last_token: Duration::from_millis(1),
             output_bound: NonZeroU32::new(128),
             context_tokens: 4_096,
-            mode: GenerationMode::VerifyWindow(VerifyWindow {
-                window_tokens: n(16),
-                align_group: 1,
-            }),
+            mode: GenerationMode::VerifyWindow(
+                VerifyWindow::new(16, CohortAlignGroup::new(1)).unwrap(),
+            ),
         })
         .collect();
     let tight_limits = StepLimits {
@@ -1304,6 +1303,22 @@ fn verify_window_scales_auto_stall_cap_and_reserves_step_tokens() {
     let serial_decision = serial_policy.plan(&serial_view, &cost).unwrap();
     let verify_decision = verify_policy.plan(&verify_wide_view, &cost).unwrap();
     assert!(verify_decision.predicted > serial_decision.predicted);
+}
+
+#[test]
+fn verify_window_rejects_under_two_tokens_and_overflow() {
+    let group = CohortAlignGroup::new(7);
+    assert!(VerifyWindow::new(0, group).is_none());
+    assert!(VerifyWindow::new(1, group).is_none());
+    let min_window = VerifyWindow::new(2, group).expect("2-token window is valid");
+    assert_eq!(min_window.window_tokens().get(), 2);
+    assert_eq!(min_window.draft_tokens().get(), 1);
+    assert_eq!(min_window.align_group(), group);
+
+    let from_drafts = VerifyWindow::from_draft_tokens(n(4), group).expect("4 drafts + 1 anchor");
+    assert_eq!(from_drafts.window_tokens().get(), 5);
+    assert_eq!(from_drafts.draft_tokens().get(), 4);
+    assert!(VerifyWindow::from_draft_tokens(NonZeroUsize::MAX, group).is_none());
 }
 
 #[test]

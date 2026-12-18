@@ -13,9 +13,9 @@ use std::time::Instant;
 use skippy_inference_api::{InferenceError, InferenceResult};
 use skippy_runtime::{NextOffPrimaryPrepare, PiggybackedOffPrimaryDraft};
 use skippy_scheduler::{
-    AdaptiveBlockSession, DraftExecutionMode, OffPrimaryCycleContext, SpeculativeBlockPolicy,
-    SpeculativeCostDomain, SpeculativeCycleCosts, SpeculativeLoad, SpeculativeModelKey,
-    VerifyObservation,
+    AdaptiveBlockSession, BlockChoice, DraftExecutionMode, DraftOutcome, OffPrimaryCycleContext,
+    SpeculativeBlockPolicy, SpeculativeCostDomain, SpeculativeCycleCosts, SpeculativeLoad,
+    SpeculativeModelKey, VerifyObservation, WindowAlignment,
 };
 
 use crate::frontend::generation::{LocalGeneration, StageOpenAiBackend, TokenControl};
@@ -85,7 +85,7 @@ impl AdaptiveBlocks {
         policy: Arc<Mutex<SpeculativeBlockPolicy>>,
         load: SpeculativeLoad,
         service_cost: bool,
-        align_windows: bool,
+        alignment: WindowAlignment,
         execution_mode: DraftExecutionMode,
     ) -> Self {
         let session = policy
@@ -95,7 +95,7 @@ impl AdaptiveBlocks {
                 SpeculativeModelKey::new(draft_model_path),
                 domain,
                 load,
-                align_windows,
+                alignment,
             )
             .with_execution_mode(execution_mode);
         Self {
@@ -114,7 +114,11 @@ impl AdaptiveBlocks {
         shared_verify: SharedVerifyPolicy,
         shared_draft: SharedDraftPolicy,
     ) -> Self {
-        let shared_verify = shared_verify.is_enabled();
+        let alignment = if shared_verify.is_enabled() {
+            WindowAlignment::CohortAligned
+        } else {
+            WindowAlignment::Independent
+        };
         match execution_mode {
             DraftExecutionMode::OffPrimary => Self::new(
                 draft_model_path,
@@ -122,7 +126,7 @@ impl AdaptiveBlocks {
                 policy,
                 load,
                 true,
-                shared_verify,
+                alignment,
                 DraftExecutionMode::OffPrimary,
             ),
             DraftExecutionMode::InBand => {
@@ -133,7 +137,7 @@ impl AdaptiveBlocks {
                         policy,
                         load,
                         false,
-                        false,
+                        WindowAlignment::Independent,
                         DraftExecutionMode::InBand,
                     );
                 }
@@ -143,7 +147,7 @@ impl AdaptiveBlocks {
                     policy,
                     load,
                     true,
-                    shared_verify,
+                    alignment,
                     DraftExecutionMode::InBand,
                 )
             }
@@ -165,7 +169,7 @@ impl AdaptiveBlocks {
                 policy,
                 SpeculativeLoad::new(NonZeroUsize::MIN, 0),
                 false,
-                false,
+                WindowAlignment::Independent,
                 DraftExecutionMode::InBand,
             )
         })
@@ -235,19 +239,19 @@ impl AdaptiveBlocks {
         self.session.set_cycle_context(context);
     }
 
-    /// Drafts for the next window, or 0 to decode this token serially.
-    pub(in crate::frontend) fn next_drafts(&mut self, limit: usize) -> usize {
-        let drafts = {
+    /// Drafts for the next window, or [`BlockChoice::SerialDecode`] to decode this token serially.
+    pub(in crate::frontend) fn next_drafts(&mut self, limit: usize) -> BlockChoice {
+        let choice = {
             let mut policy = self
                 .policy
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.session.next_drafts(&mut policy, limit)
         };
-        if drafts == 0 && limit > 0 {
+        if choice.is_serial() && limit > 0 {
             self.serial_started = Some(Instant::now());
         }
-        drafts
+        choice
     }
 
     /// Whether the next step will decode serially too unless costs change,
@@ -258,50 +262,37 @@ impl AdaptiveBlocks {
 
     pub(in crate::frontend) fn record(
         &mut self,
-        verify_rows: usize,
+        outcome: DraftOutcome,
         verify_micros: f64,
         draft_micros: f64,
-        drafts: usize,
-        accepted: usize,
     ) {
         self.record_at_load(
             self.session.load(),
-            verify_rows,
+            outcome,
             verify_micros,
             draft_micros,
-            drafts,
-            accepted,
-            SpeculativeCycleCosts::default(),
+            SpeculativeCycleCosts::ZERO,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record_at_load(
         &mut self,
         load: SpeculativeLoad,
-        verify_rows: usize,
+        outcome: DraftOutcome,
         verify_micros: f64,
         draft_micros: f64,
-        drafts: usize,
-        accepted: usize,
         cycle_costs: SpeculativeCycleCosts,
     ) {
+        let Ok(observation) =
+            VerifyObservation::new(load, outcome, verify_micros, draft_micros, cycle_costs)
+        else {
+            return;
+        };
         let mut policy = self
             .policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.session.record_verify(
-            &mut policy,
-            VerifyObservation {
-                load,
-                verify_rows,
-                verify_micros,
-                draft_micros,
-                drafts,
-                accepted,
-                cycle_costs,
-            },
-        );
+        self.session.record_verify(&mut policy, observation);
     }
 }
 
@@ -382,6 +373,7 @@ impl DFlashDecodeState {
     /// greedy and stochastic sampling exact. `speculation_admitted` excludes
     /// logprobs requests, whose rows past a rejection would not line up, and
     /// generation hooks need serial steps.
+    #[allow(clippy::too_many_arguments)]
     fn for_request(
         request: &LocalGeneration<'_>,
         speculation_admitted: bool,
@@ -588,7 +580,7 @@ impl StageOpenAiBackend {
                 }
             }
             adaptive.set_cycle_context(Some(context));
-            limit = adaptive.next_drafts(limit);
+            limit = adaptive.next_drafts(limit).draft_count();
         }
         if limit == 0 {
             dflash.pending_off_primary = None;
@@ -813,20 +805,23 @@ impl StageOpenAiBackend {
                         execution.repair_elapsed_us as f64,
                     )
                 };
-                adaptive.record_at_load(
-                    current_load,
-                    verify_rows,
-                    verify_cost,
-                    draft_cost,
-                    draft_tokens,
-                    accepted,
-                    SpeculativeCycleCosts {
+                if let Some(drafts_nz) = NonZeroUsize::new(draft_tokens)
+                    && let Ok(outcome) = DraftOutcome::new(drafts_nz, accepted)
+                    && let Ok(cycle_costs) = SpeculativeCycleCosts::new(
                         off_primary_queue_micros,
-                        head_project_micros: execution.head_project_us as f64,
-                        coalesce_wait_micros: execution.coalesce_wait_us as f64,
-                        repair_micros: repair_cost,
-                    },
-                );
+                        execution.head_project_us as f64,
+                        execution.coalesce_wait_us as f64,
+                        repair_cost,
+                    )
+                {
+                    adaptive.record_at_load(
+                        current_load,
+                        outcome,
+                        verify_cost,
+                        draft_cost,
+                        cycle_costs,
+                    );
+                }
             }
         }
         apply_committed_tokens(state, &execution)?;
@@ -898,7 +893,7 @@ mod tests {
             Arc::clone(&policy),
             load(1, 0),
             true,
-            false,
+            WindowAlignment::Independent,
             DraftExecutionMode::InBand,
         );
         blocks.serial_started = Some(Instant::now());
@@ -949,10 +944,10 @@ mod tests {
             Arc::clone(&policy),
             load(1, 1),
             false,
-            false,
+            WindowAlignment::Independent,
             DraftExecutionMode::InBand,
         );
-        blocks.record(3, 30_000.0, 1_000.0, 2, 2);
+        blocks.record(DraftOutcome::new(nz(2), 2).unwrap(), 30_000.0, 1_000.0);
         blocks.serial_started = Some(Instant::now());
         blocks.update_load(load(2, 2));
         assert!(blocks.serial_started.is_none());
@@ -975,33 +970,29 @@ mod tests {
     fn concurrent_alignment_does_not_replace_single_lane_or_unshared_choices() {
         let policy = test_policy();
         let path = PathBuf::from("/test/concurrent-width-policy.gguf");
-        let make = |accepted: usize, align_windows| {
+        let make = |accepted: usize, alignment: WindowAlignment| {
             let mut blocks = AdaptiveBlocks::new(
                 path.clone(),
                 SpeculativeCostDomain::LocalSerial,
                 Arc::clone(&policy),
                 load(1, 0),
                 false,
-                align_windows,
+                alignment,
                 DraftExecutionMode::InBand,
             );
             for rows in [3, 5, 7] {
                 blocks.record(
-                    rows,
+                    DraftOutcome::new(nz(rows - 1), accepted.min(rows - 1)).unwrap(),
                     20_000.0 + rows as f64 * 4_000.0,
                     2_000.0,
-                    rows - 1,
-                    accepted.min(rows - 1),
                 );
             }
             blocks.update_load(load(2, 1));
             for rows in [3, 5, 7] {
                 blocks.record(
-                    rows,
+                    DraftOutcome::new(nz(rows - 1), accepted.min(rows - 1)).unwrap(),
                     20_000.0 + rows as f64 * 4_000.0,
                     2_000.0,
-                    rows - 1,
-                    accepted.min(rows - 1),
                 );
             }
             blocks.update_load(load(1, 0));
@@ -1018,25 +1009,23 @@ mod tests {
             for _ in 0..7 {
                 for rows in [3, 5, 7] {
                     blocks.record(
-                        rows,
+                        DraftOutcome::new(nz(rows - 1), accepted.min(rows - 1)).unwrap(),
                         20_000.0 + rows as f64 * 4_000.0,
                         2_000.0,
-                        rows - 1,
-                        accepted.min(rows - 1),
                     );
                 }
             }
             blocks
         };
-        let mut good = make(6, true);
-        let mut poor = make(0, true);
+        let mut good = make(6, WindowAlignment::CohortAligned);
+        let mut poor = make(0, WindowAlignment::CohortAligned);
         assert_ne!(good.next_drafts(6), poor.next_drafts(6));
         good.update_load(load(2, 1));
         poor.update_load(load(2, 1));
         assert_eq!(good.next_drafts(6), poor.next_drafts(6));
-        assert_eq!(poor.next_drafts(2), 2);
-        let mut good_unshared = make(6, false);
-        let mut poor_unshared = make(0, false);
+        assert_eq!(poor.next_drafts(2), BlockChoice::Draft(nz(2)));
+        let mut good_unshared = make(6, WindowAlignment::Independent);
+        let mut poor_unshared = make(0, WindowAlignment::Independent);
         good_unshared.update_load(load(2, 1));
         poor_unshared.update_load(load(2, 1));
         assert_ne!(good_unshared.next_drafts(6), poor_unshared.next_drafts(6));
@@ -1051,11 +1040,11 @@ mod tests {
             Arc::clone(&policy),
             load(1, 0),
             false,
-            false,
+            WindowAlignment::Independent,
             DraftExecutionMode::InBand,
         );
         for rows in [3, 5, 3, 5] {
-            blocks.record(rows, 90_000.0, 0.0, rows - 1, 0);
+            blocks.record(DraftOutcome::new(nz(rows - 1), 0).unwrap(), 90_000.0, 0.0);
         }
         {
             let mut guard = policy.lock().unwrap();
@@ -1074,9 +1063,16 @@ mod tests {
         }
 
         let serial = interval - 1;
-        assert!(chosen[..serial - 1].iter().all(|&step| step == (0, true)));
-        assert_eq!(chosen[serial - 1], (0, false));
-        assert_eq!(chosen[serial], (ADAPTIVE_PROBE_DRAFTS, false));
+        assert!(
+            chosen[..serial - 1]
+                .iter()
+                .all(|&step| step == (BlockChoice::SerialDecode, true))
+        );
+        assert_eq!(chosen[serial - 1], (BlockChoice::SerialDecode, false));
+        assert_eq!(
+            chosen[serial],
+            (BlockChoice::Draft(nz(ADAPTIVE_PROBE_DRAFTS)), false)
+        );
     }
 
     #[test]
@@ -1088,11 +1084,11 @@ mod tests {
             Arc::clone(&policy),
             load(1, 0),
             false,
-            false,
+            WindowAlignment::Independent,
             DraftExecutionMode::InBand,
         );
         for rows in [3, 5, 3, 5] {
-            blocks.record(rows, 90_000.0, 0.0, rows - 1, 0);
+            blocks.record(DraftOutcome::new(nz(rows - 1), 0).unwrap(), 90_000.0, 0.0);
         }
         {
             let mut guard = policy.lock().unwrap();
@@ -1106,8 +1102,7 @@ mod tests {
 
         let interval = ADAPTIVE_PROBE_INTERVAL as usize;
         let probes: Vec<usize> = (0..4 * interval)
-            .map(|_| blocks.next_drafts(7))
-            .filter(|&drafts| drafts > 0)
+            .filter_map(|_| blocks.next_drafts(7).draft_tokens().map(NonZeroUsize::get))
             .collect();
         assert_eq!(probes, [ADAPTIVE_PROBE_DRAFTS, 7, ADAPTIVE_PROBE_DRAFTS, 7]);
     }
@@ -1158,7 +1153,7 @@ mod tests {
             Arc::clone(&policy),
             load(4, 0),
             true,
-            true,
+            WindowAlignment::CohortAligned,
             DraftExecutionMode::OffPrimary,
         );
 
@@ -1203,7 +1198,7 @@ mod tests {
             Arc::clone(&policy),
             load(2, 0),
             true,
-            true,
+            WindowAlignment::CohortAligned,
             DraftExecutionMode::OffPrimary,
         );
         blocks.set_cycle_context(Some(OffPrimaryCycleContext {
@@ -1213,17 +1208,10 @@ mod tests {
         for rows in [3, 5, 3, 5] {
             blocks.record_at_load(
                 load(2, 0),
-                rows,
+                DraftOutcome::new(nz(rows - 1), 0).unwrap(),
                 90_000.0,
                 1_500.0,
-                rows - 1,
-                0,
-                SpeculativeCycleCosts {
-                    off_primary_queue_micros: 400.0,
-                    head_project_micros: 200.0,
-                    coalesce_wait_micros: 300.0,
-                    repair_micros: 100.0,
-                },
+                SpeculativeCycleCosts::new(400.0, 200.0, 300.0, 100.0).unwrap(),
             );
         }
         for _ in 0..4 {
@@ -1253,13 +1241,19 @@ mod tests {
             stats: InferenceSpeculativeStats::default(),
         };
 
-        assert_eq!(state.adaptive.as_mut().unwrap().next_drafts(4), 0);
+        assert_eq!(
+            state.adaptive.as_mut().unwrap().next_drafts(4),
+            BlockChoice::SerialDecode
+        );
         assert_eq!(state.take_capture_paused_update(), Some(true));
         assert_eq!(state.take_capture_paused_update(), None);
 
         let pre_probe_step = ADAPTIVE_PROBE_INTERVAL as usize - 1;
         for _ in 1..pre_probe_step {
-            assert_eq!(state.adaptive.as_mut().unwrap().next_drafts(4), 0);
+            assert_eq!(
+                state.adaptive.as_mut().unwrap().next_drafts(4),
+                BlockChoice::SerialDecode
+            );
         }
         assert!(!state.adaptive.as_ref().unwrap().drafting_paused());
         assert_eq!(state.take_capture_paused_update(), Some(false));

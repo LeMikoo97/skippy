@@ -111,13 +111,74 @@ impl ChunkOffer {
     }
 }
 
+/// Cohort alignment group identifier shared by lanes verifying together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CohortAlignGroup(u64);
+
+impl CohortAlignGroup {
+    pub const DEFAULT: Self = Self(0);
+
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// Speculative verification window queued for a generating request.
+///
+/// Always carries at least two tokens (one anchor plus at least one draft).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyWindow {
-    /// Total tokens evaluated in this verify window (anchor + draft tokens).
-    pub window_tokens: NonZeroUsize,
-    /// Cohort alignment group identifier shared by lanes verifying together.
-    pub align_group: u64,
+    window_tokens: NonZeroUsize,
+    align_group: CohortAlignGroup,
+}
+
+impl VerifyWindow {
+    /// Builds a verify window from total anchor + draft tokens, rejecting `< 2`.
+    pub const fn new(window_tokens: usize, align_group: CohortAlignGroup) -> Option<Self> {
+        if window_tokens < 2 {
+            return None;
+        }
+        match NonZeroUsize::new(window_tokens) {
+            Some(window_tokens) => Some(Self {
+                window_tokens,
+                align_group,
+            }),
+            None => None,
+        }
+    }
+
+    /// Builds a verify window from `draft_tokens`, adding the anchor token.
+    pub const fn from_draft_tokens(
+        draft_tokens: NonZeroUsize,
+        align_group: CohortAlignGroup,
+    ) -> Option<Self> {
+        match draft_tokens.checked_add(1) {
+            Some(window_tokens) => Some(Self {
+                window_tokens,
+                align_group,
+            }),
+            None => None,
+        }
+    }
+
+    pub const fn window_tokens(self) -> NonZeroUsize {
+        self.window_tokens
+    }
+
+    pub const fn draft_tokens(self) -> NonZeroUsize {
+        match NonZeroUsize::new(self.window_tokens.get() - 1) {
+            Some(drafts) => drafts,
+            None => unreachable!(),
+        }
+    }
+
+    pub const fn align_group(self) -> CohortAlignGroup {
+        self.align_group
+    }
 }
 
 /// Whether a generating request queues a single serial token or a speculative
@@ -156,7 +217,7 @@ impl GeneratingRequest {
     pub const fn step_rows(&self) -> usize {
         match self.mode {
             GenerationMode::Serial => 1,
-            GenerationMode::VerifyWindow(window) => window.window_tokens.get(),
+            GenerationMode::VerifyWindow(window) => window.window_tokens().get(),
         }
     }
 
