@@ -56,6 +56,7 @@ automation-contracts: inference-contracts ci-vulkan-contracts
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_process_environment.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/automation_contracts.py
     @"{{ automation_python }}" scripts/tests/justfile_contracts.py
+    @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/llvm_toolchain_contracts.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_process_contracts.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_smoke_readiness.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/ci_product_contracts.py

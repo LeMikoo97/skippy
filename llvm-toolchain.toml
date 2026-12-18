@@ -1,0 +1,20 @@
+schema = 1
+
+[toolchain]
+flavor = "llvm"
+version = "22.1.0"
+match = "major"
+
+[toolchain.build]
+components = ["clang", "clang++", "compiler-rt", "libomp", "libclang"]
+optional = ["lld"]
+enforcement = "warn"
+
+[toolchain.dev]
+components = ["clang-format", "clang-tidy", "libclang-cpp", "cmake-sdk"]
+same_prefix = true
+enforcement = "warn"
+
+[lanes.gpu]
+version = "18.1.8"
+match = "major"

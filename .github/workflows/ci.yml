@@ -480,6 +480,7 @@ jobs:
           "$SKIPPY_REWRITER_LLVM_PREFIX/bin/clang" --version
           test -r "$SKIPPY_REWRITER_LLVM_PREFIX/lib/cmake/llvm/LLVMConfig.cmake"
           test -r "$SKIPPY_REWRITER_LLVM_PREFIX/lib/cmake/clang/ClangConfig.cmake"
+          SKIPPY_LLVM_PREFIX="$SKIPPY_REWRITER_LLVM_PREFIX" just llvm-check --dev
           image_id="$(cat /etc/skippy-ci-image-id)"
           test -n "$image_id"
           echo "SKIPPY_TOOLCHAIN_CACHE_KEY=$image_id" >> "$GITHUB_ENV"

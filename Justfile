@@ -197,7 +197,7 @@ skippy-ffi-bindgen-check: llama-prepare
 skippy-ffi-bindgen: llama-prepare
     @SKIPPY_FFI_BINDGEN=regen cargo check --locked -p skippy-ffi
 
-skippy-api-test:
+skippy-api-test: llvm-check
     #!/usr/bin/env bash
     set -euo pipefail
     build_dir="${SKIPPY_API_BUILD_DIR:-${SKIPPY_LLAMA_API_BUILD_DIR:-target/skippy-api-build}}"
@@ -209,7 +209,13 @@ skippy-api-test:
     cmake --build "$build_dir" --parallel
     ctest --test-dir "$build_dir" --parallel --output-on-failure --no-tests=error --stop-on-failure
 
-skippy-api-format-check:
+# Check active LLVM/Clang tools on PATH against llvm-toolchain.toml.
+# Pass --dev to also check clang-format, clang-tidy, libclang-cpp, CMake SDK, and prefix alignment.
+[positional-arguments]
+llvm-check *args:
+    @"{{ automation_python }}" scripts/check-llvm-toolchain.py "$@"
+
+skippy-api-format-check: (llvm-check "--dev")
     #!/usr/bin/env bash
     set -euo pipefail
     cf="${SKIPPY_CLANG_FORMAT:-}"
@@ -238,7 +244,7 @@ skippy-api-format-check:
 # Build the out-of-tree clang-tidy module in tidy/. The plugin must match the
 # LLVM that owns the clang-tidy binary, so both come from the same prefix.
 [unix]
-skippy-tidy-plugin-build:
+skippy-tidy-plugin-build: (llvm-check "--dev")
     #!/usr/bin/env bash
     set -euo pipefail
     llvm="${SKIPPY_LLVM_PREFIX:-}"
@@ -263,7 +269,7 @@ skippy-tidy-plugin-build:
     ctest --test-dir target/skippy-tidy --output-on-failure --no-tests=error
 
 [positional-arguments]
-skippy-llama-api-tidy *CHECKS="":
+skippy-llama-api-tidy *CHECKS="": (llvm-check "--dev")
     #!/usr/bin/env bash
     set -euo pipefail
     repo_root="$(pwd)"
