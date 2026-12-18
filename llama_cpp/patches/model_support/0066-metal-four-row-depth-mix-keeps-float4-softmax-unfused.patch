@@ -1,0 +1,93 @@
+From ef3dace859281e5de9743f42bc0d74aaa5a9a825 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 19 Dec 2026 07:12:24 +1100
+Subject: [PATCH] metal: four-row depth mix keeps the float4 softmax unfused
+
+with k == 4 the depth mix takes the float4 softmax unfused (whose sum the
+kernel does not reproduce bit for bit); extends GGML_METAL_MIX_DEPTH.
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 20 +++++++++++++++++---
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |  4 ++++
+ ggml/src/ggml-metal/kernels/norm.metal    | 16 +++++++++++++++-
+ 3 files changed, 36 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index ebdb85dec..1ed3215ea 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -42,6 +42,19 @@ bool ggml_metal_mix_depth_enabled(void) {
+     return on != 0;
+ }
+ 
++// ---- Skippy FK round 8: the four-row depth-mix switch -------------------------------------
++
++// read once per process: the depth mix also takes the k == 4 sites (their softmax is the float4
++// kernel, whose sum the mix kernel repeats for exactly four rows) only when the variable is set to
++// a non-zero value
++bool ggml_metal_mix_k4_enabled(void) {
++    static const int on = []() {
++        const char * env = getenv("GGML_METAL_MIX_K4");
++        return env ? atoi(env) : 0;
++    }();
++    return on != 0;
++}
++
+ // ------------------------------------------------------------------------------------------
+ 
+ // ---- Skippy FK round 7: the loop-control tail switch --------------------------------------
+@@ -2417,9 +2430,10 @@ static bool ggml_metal_fusion_check_mix_depth_tail(
+     // scores matmul takes the kernel_mul_mv_f32_f32_4 path (ne00 >= 32, at most 4096 floats so a
+     // threadgroup holds one thread per float4), the weighted sum the _short path (k < 32), the
+     // softmax one simdgroup (nq <= 4) over k % 4 != 0 rows (k % 4 == 0 takes the float4 softmax,
+-    // whose sum the kernel does not reproduce bit for bit); the row groups of the scores must fit
+-    // the threadgroup
+-    if (ne00 < 32 || ne00 > 4096 || ne00 % 4 != 0 || k % 4 == 0 ||
++    // whose sum the kernel does not reproduce bit for bit; Skippy FK round 8: with
++    // GGML_METAL_MIX_K4 the exactly four rows are taken as well, their sum repeated left to right);
++    // the row groups of the scores must fit the threadgroup
++    if (ne00 < 32 || ne00 > 4096 || ne00 % 4 != 0 || (k % 4 == 0 && !(k == 4 && ggml_metal_mix_k4_enabled())) ||
+             (ne00/4 + 31)/32 < ((k + 1)/2)*std::min(4, (int) ((ne00 + 127)/128))) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index db512492e..85fd14102 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -89,6 +89,10 @@ bool ggml_metal_c6_dispatch_enabled(void);
+ // pattern, its kernel and its alloc deps stay dormant otherwise
+ bool ggml_metal_mix_depth_enabled(void);
+ 
++// Skippy FK round 8: true when the process set GGML_METAL_MIX_K4 to a non-zero value (it extends
++// GGML_METAL_MIX_DEPTH to the four-row stacks); the mix of those sites stays unfused otherwise
++bool ggml_metal_mix_k4_enabled(void);
++
+ // Skippy FK round 7: true when the process set GGML_METAL_CTRL_TAIL to a non-zero value. the two
+ // consecutive loop-control tail patterns, the span match, their kernel and their alloc deps stay
+ // dormant otherwise
+diff --git a/ggml/src/ggml-metal/kernels/norm.metal b/ggml/src/ggml-metal/kernels/norm.metal
+index 117ee83d3..e009c7470 100644
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -746,7 +746,21 @@ kernel void kernel_mix_depth_f32(
+                 w[tiitg*nq] = e;
+             }
+ 
+-            const float sum     = simd_sum(lsum);
++            // Skippy FK round 8 (GGML_METAL_MIX_K4): k == 4 takes the float4 softmax unfused
++            // (kernel_soft_max_f32_4): one thread holds the four scores as one float4, sums its
++            // four exponentials left to right, and the other lanes add zeros; every lane reads
++            // the stored exponentials and repeats that sum
++            float sum;
++            if (k == 4) {
++                simdgroup_barrier(mem_flags::mem_threadgroup);
++                const float e0 = w[0];
++                const float e1 = w[nq];
++                const float e2 = w[2*nq];
++                const float e3 = w[3*nq];
++                sum = e0 + e1 + e2 + e3;
++            } else {
++                sum = simd_sum(lsum);
++            }
+             const float inv_sum = 1.0f/sum;
+ 
+             if (has) {

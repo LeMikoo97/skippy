@@ -1,0 +1,1021 @@
+From f465b921b6195a232888d54aba04b770be63a0a7 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 19 Dec 2026 07:12:23 +1100
+Subject: [PATCH] metal: loop-control mix tail as one kernel behind
+ GGML_METAL_CTRL_TAIL
+
+the control() blend's tail (the mix of the loop output with the carried
+state) as one kernel; the span elides the product at its position. Dormant
+unless GGML_METAL_CTRL_TAIL is set.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  18 +
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 469 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |  48 +++
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  14 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 180 ++++++++-
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   2 +
+ ggml/src/ggml-metal/ggml-metal.cpp        |   4 +
+ ggml/src/ggml-metal/kernels/norm.metal    |  77 ++++
+ 9 files changed, 810 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 38c8c80d2..4cfdeea11 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2967,6 +2967,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_depth(ggml_m
+     return res;
+ }
+ 
++// Skippy FK round 7: the loop-control mix tail
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctrl_tail(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_ctrl_tail_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    res.smem = 32*sizeof(float);   // the norm partials
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 8001923bb..24b19bb1e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -186,6 +186,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_tail       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_tail            (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_depth            (ggml_metal_library_t lib); // Skippy FK round 6
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctrl_tail            (ggml_metal_library_t lib); // Skippy FK round 7
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 2b962f17e..93a310222 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -44,6 +44,21 @@ bool ggml_metal_mix_depth_enabled(void) {
+ 
+ // ------------------------------------------------------------------------------------------
+ 
++// ---- Skippy FK round 7: the loop-control tail switch --------------------------------------
++
++// read once per process: the loop-control mix tail fusion (patterns, span match, kernel, alloc
++// deps) runs only when the variable is set to a non-zero value, so a process without it
++// dispatches exactly as the build without this patch
++bool ggml_metal_ctrl_tail_enabled(void) {
++    static const int on = []() {
++        const char * env = getenv("GGML_METAL_CTRL_TAIL");
++        return env ? atoi(env) : 0;
++    }();
++    return on != 0;
++}
++
++// ------------------------------------------------------------------------------------------
++
+ // derive the non-empty op sequence from the raw `ops_all` sequence
+ static std::vector<ggml_op> ggml_metal_fusion_filter_ops(const std::vector<ggml_op> & ops_all) {
+     std::vector<ggml_op> ops;
+@@ -2534,6 +2549,359 @@ static bool ggml_metal_fusion_check_mix_depth_shared(
+     return ggml_metal_fusion_check_mix_depth_tail(nullptr, concat, scores, softmax, cont, out, gf, mode, inputs, 3);
+ }
+ 
++// Skippy FK round 7 (GGML_METAL_FUSION_CTRL_TAIL_CC, GGML_METAL_FUSION_CTRL_TAIL_C and the span
++// match of the encoder): the loop-control mix tail as one kernel. the model's control blend
++// concatenates the query rows of two mixes of one token, each a [1 x ne00] view of a mix output
++// (contiguous for one query, one query of an interleaved [nq x ne00] output otherwise), normalises
++// the [ne00 x 2] result and feeds it to the control matmuls; a row that is not contiguous is copied
++// first (CONT). the copies have consumers of their own (the control blend reads them), so the kernel
++// writes them (and never materialises the concat) and normalises each half straight from its row with
++// the arithmetic and the thread layout of kernel_rms_norm_f32_4.
++//
++// the graph builder interleaves other nodes between the copies, the concat and the norm (the norm
++// and scale chains of the attention, whole mixes, convolutions), so the members are not consecutive
++// and no pattern of the fusion table sees most of the sites. the encoder finds every site as a span
++// of the filtered node sequence: the norm, the concat right before it, and each half's copy among
++// the CTRL_TAIL_WINDOW nodes before the concat (a half whose copy lies outside the window, or in
++// another command buffer, was dispatched on its own and is read from its output). the copies and the
++// concat are skipped at their own positions, the kernel is dispatched at the norm, where its output
++// is allocated. the same position-independent match validates the consecutive patterns of the table
++// (the graph optimizer packs the adjacent sites like any fusion) and the spans, so the skip and the
++// kernel always agree. the group is a tree, so the patterns are unsafe and the check is the sole
++// validator. dormant unless GGML_METAL_CTRL_TAIL is set
++#define CTRL_TAIL_WINDOW 24
++// the consumer of the norm is looked for among this many non-empty nodes after it
++#define CTRL_TAIL_USER_NODES 8
++
++// a row view: ne00 f32 with element stride cs (1: a contiguous row; nq: one query of an interleaved
++// mix output), one row only
++static int ggml_metal_ctrl_tail_row_stride(const ggml_tensor * v, int64_t ne00) {
++    if (!v || v->type != GGML_TYPE_F32 || v->ne[2]*v->ne[3] != 1) {
++        return 0;
++    }
++    int cs = 0;
++    if (v->ne[0] == ne00 && v->ne[1] == 1) {
++        if (v->nb[0] % sizeof(float) != 0) {
++            return 0;
++        }
++        cs = (int) (v->nb[0]/sizeof(float));
++    } else if (v->ne[0] == 1 && v->ne[1] == ne00) {
++        if (v->nb[1] % sizeof(float) != 0) {
++            return 0;
++        }
++        cs = (int) (v->nb[1]/sizeof(float));
++    }
++    return (cs >= 1 && cs <= 8) ? cs : 0;
++}
++
++// the members are known: validate the tensors (the positions are the caller's). norm_raw is the
++// norm's raw graph index, its consumer is looked for after it. the FULL mode adds the buffer
++// placement: float4 loads and stores need 16-byte aligned contiguous rows, copies and norm output,
++// nothing the kernel reads may live in what it writes, and no node between the members may write
++// into a row (the rows are kept allocated until the norm, so none does; a site that fails plans
++// differently and is dispatched unfused)
++static bool ggml_metal_fusion_ctrl_tail_valid(
++        const ggml_cgraph       * gf,
++        ggml_metal_ctrl_tail    * span,
++        int                       norm_raw,
++        ggml_metal_fusion_mode    mode,
++        const int               * idxs) {
++    const ggml_tensor * concat = span->concat;
++    const ggml_tensor * rms    = span->rms;
++
++    // concat: axis 1, [ne00 x 2], contiguous f32, ne00 a multiple of four (the float4 norm)
++    if (!concat || concat->type != GGML_TYPE_F32 || !ggml_is_contiguous(concat) || ggml_get_op_params_i32(concat, 0) != 1 ||
++            concat->ne[0] < 32 || concat->ne[0] > 4096 || concat->ne[0] % 4 != 0 ||
++            concat->ne[1] != 2 || concat->ne[2] != 1 || concat->ne[3] != 1) {
++        return false;
++    }
++    const int64_t ne00 = concat->ne[0];
++    // the concat is consumed by the norm only: the kernel never materialises it
++    if (ggml_metal_fusion_use_count(gf, concat) != 1) {
++        return false;
++    }
++
++    // each half: the copy the kernel writes (a contiguous f32 row of ne00 with no second source) and
++    // the strided view it reads, or the [ne00 x 1] view of a copy dispatched earlier (stride 1)
++    for (int j = 0; j < 2; ++j) {
++        const ggml_tensor * c = span->copies[j];
++        const ggml_tensor * r = span->rows[j];
++        if (!r || c == r) {
++            return false;
++        }
++        if (c && (c->op != GGML_OP_CONT || c->src[1] || !ggml_is_contiguous(c) || c->type != GGML_TYPE_F32 ||
++                    c->src[0] != r || ggml_nelements(c) != ne00 || c->ne[2]*c->ne[3] != 1)) {
++            return false;
++        }
++        span->cs[j] = ggml_metal_ctrl_tail_row_stride(r, ne00);
++        if (span->cs[j] == 0) {
++            return false;
++        }
++    }
++    if (span->n_copies < 1 || span->n_copies > 2) {
++        return false;
++    }
++
++    // norm: the concat through layout-preserving views, no weight, [ne00 x 2] contiguous
++    if (!rms->src[0] || rms->src[1] || rms->src[2] || rms->src[3] || rms->type != GGML_TYPE_F32 ||
++            !ggml_is_contiguous(rms) ||
++            !(rms->ne[0] == ne00 && rms->ne[1] == 2 && rms->ne[2] == 1 && rms->ne[3] == 1)) {
++        return false;
++    }
++    for (const ggml_tensor * v = rms->src[0]; v != concat; v = v->src[0]) {
++        if (!v || !ggml_op_is_empty(v->op) || !v->src[0] ||
++                !(v->ne[0] == ne00 && v->ne[1] == 2 && v->ne[2] == 1 && v->ne[3] == 1) ||
++                !(v->nb[0] == concat->nb[0] && v->nb[1] == concat->nb[1] && v->nb[2] == concat->nb[2] && v->nb[3] == concat->nb[3])) {
++            return false;
++        }
++    }
++
++    // every member is computed by this backend and is not a graph output
++    for (int j = 0; j < 2; ++j) {
++        const ggml_tensor * t = span->copies[j];
++        if (t && ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (t->flags & GGML_TENSOR_FLAG_OUTPUT))) {
++            return false;
++        }
++    }
++    if ((concat->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (concat->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++            (rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (rms->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++
++    // the tail of the loop control: the norm feeds one matmul, as the vector input of the control
++    // down-projection, and nothing else; that matmul follows within a few nodes
++    if (ggml_metal_fusion_use_count(gf, rms) != 1) {
++        return false;
++    }
++    const ggml_tensor * user = nullptr;
++    for (int i = norm_raw + 1, seen = 0; i < gf->n_nodes && seen < CTRL_TAIL_USER_NODES && !user; ++i) {
++        const ggml_tensor * t = gf->nodes[i];
++        if (ggml_op_is_empty(t->op)) {
++            continue;
++        }
++        seen++;
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            if (t->src[s] && ggml_metal_fusion_through_views(t->src[s]) == rms) {
++                user = t;
++                break;
++            }
++        }
++    }
++    if (!user || user->op != GGML_OP_MUL_MAT || !user->src[0] || !user->src[1] ||
++            ggml_metal_fusion_through_views(user->src[1]) != rms) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        const ggml_tensor * outs[3] = { rms, span->copies[0], span->copies[1] };
++
++        for (int k = 0; k < 3; ++k) {
++            if (outs[k] && (!outs[k]->data || (uintptr_t) outs[k]->data % 16 != 0)) {
++                return false;
++            }
++        }
++        // a strided row is gathered scalars, a contiguous row is float4 loads
++        for (int j = 0; j < 2; ++j) {
++            const ggml_tensor * r = span->rows[j];
++            const ggml_tensor * b = ggml_metal_fusion_through_views(r);
++            if (!r->data || (span->cs[j] == 1 && (uintptr_t) r->data % 16 != 0)) {
++                return false;
++            }
++            for (int k = 0; k < 3; ++k) {
++                if (outs[k] && (ggml_metal_fusion_overlap(outs[k], r) || (b && ggml_metal_fusion_overlap(outs[k], b)))) {
++                    return false;
++                }
++            }
++            // nothing between the members writes into a row
++            if (idxs) {
++                for (int k = span->lead; k < span->last; ++k) {
++                    const ggml_tensor * t = gf->nodes[idxs[k]];
++                    // the members, and the node that produces the row (it may lie between the copies)
++                    if (t == span->copies[0] || t == span->copies[1] || t == concat || t == rms || t == b) {
++                        continue;
++                    }
++                    if (t->data && (ggml_metal_fusion_overlap(t, r) || ggml_metal_fusion_overlap(t, b))) {
++                        return false;
++                    }
++                }
++            }
++        }
++    }
++
++    return true;
++}
++
++bool ggml_metal_fusion_ctrl_tail_span(
++        const ggml_cgraph          * gf,
++        const int                  * idxs,
++        int                          n_idxs,
++        int                          pos,
++        ggml_metal_fusion_mode      mode,
++        ggml_metal_ctrl_tail      * out) {
++    if (!ggml_metal_ctrl_tail_enabled() || pos < 0 || pos >= n_idxs) {
++        return false;
++    }
++
++    // the norm: at pos; or, from a concat, the first RMS_NORM within the window that reads it; or,
++    // from a copy, the first RMS_NORM within the window that reads the first concat within the
++    // window that reads the copy
++    const ggml_tensor * t = gf->nodes[idxs[pos]];
++    int norm_pos = -1;
++    if (t->op == GGML_OP_RMS_NORM) {
++        norm_pos = pos;
++    } else if (t->op == GGML_OP_CONCAT || t->op == GGML_OP_CONT) {
++        const int q_end = std::min(n_idxs - 1, pos + CTRL_TAIL_WINDOW);
++        for (int q = pos + (t->op == GGML_OP_CONCAT ? 0 : 1); q <= q_end && norm_pos < 0; ++q) {
++            const ggml_tensor * c = gf->nodes[idxs[q]];
++            if (c->op != GGML_OP_CONCAT) {
++                continue;
++            }
++            const bool reads = t->op == GGML_OP_CONCAT ? c == t :
++                ((c->src[0] && ggml_metal_fusion_through_views(c->src[0]) == t) ||
++                 (c->src[1] && ggml_metal_fusion_through_views(c->src[1]) == t));
++            if (!reads) {
++                continue;
++            }
++            const int n_end = std::min(n_idxs - 1, q + CTRL_TAIL_WINDOW);
++            for (int r = q + 1; r <= n_end && norm_pos < 0; ++r) {
++                const ggml_tensor * n = gf->nodes[idxs[r]];
++                if (n->op == GGML_OP_RMS_NORM && n->src[0] && ggml_metal_fusion_through_views(n->src[0]) == c) {
++                    norm_pos = r;
++                }
++            }
++        }
++    }
++    if (norm_pos < 1) {
++        return false;
++    }
++    const ggml_tensor * rms = gf->nodes[idxs[norm_pos]];
++    if (!rms->src[0] || rms->src[1] || rms->src[2] || rms->src[3]) {
++        return false;
++    }
++
++    // the concat the norm reads is a node of the window before it (the same command buffer)
++    const ggml_tensor * concat = ggml_metal_fusion_through_views(rms->src[0]);
++    int concat_pos = -1;
++    for (int k = norm_pos - 1; k >= std::max(0, norm_pos - CTRL_TAIL_WINDOW) && concat_pos < 0; --k) {
++        if (gf->nodes[idxs[k]] == concat) {
++            concat_pos = k;
++        }
++    }
++    if (concat_pos < 0 || concat->op != GGML_OP_CONCAT) {
++        return false;
++    }
++
++    ggml_metal_ctrl_tail span = {};
++    span.concat     = concat;
++    span.rms        = rms;
++    span.lead       = concat_pos;
++    span.concat_pos = concat_pos;
++    span.last       = norm_pos;
++
++    // the copies: a half read through a CONT among the window's nodes before the concat is a member
++    // (the kernel writes it); a half whose copy lies outside the window was dispatched on its own
++    // and is read from its output
++    for (int j = 0; j < 2; ++j) {
++        const ggml_tensor * s = concat->src[j];
++        const ggml_tensor * u = s ? ggml_metal_fusion_through_views(s) : nullptr;
++        if (!s || !u) {
++            return false;
++        }
++        if (u->op == GGML_OP_CONT) {
++            for (int k = std::max(0, concat_pos - CTRL_TAIL_WINDOW); k < concat_pos; ++k) {
++                if (gf->nodes[idxs[k]] == u) {
++                    span.copies[j] = u;
++                    span.rows[j]   = u->src[0];
++                    span.n_copies++;
++                    span.lead = std::min(span.lead, k);
++                    break;
++                }
++            }
++        }
++        if (!span.copies[j]) {
++            span.rows[j] = s;
++        }
++    }
++    // pos is a member of the span
++    if (span.n_copies == 0 || pos < span.lead || pos > span.last) {
++        return false;
++    }
++
++    // nothing between the first member and the norm may read the concat or a member copy: the kernel
++    // writes the copies at the norm and never writes the concat
++    for (int k = span.lead; k < span.last; ++k) {
++        const ggml_tensor * n = gf->nodes[idxs[k]];
++        if (k == concat_pos || n == span.copies[0] || n == span.copies[1]) {
++            continue;
++        }
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            const ggml_tensor * v = n->src[s] ? ggml_metal_fusion_through_views(n->src[s]) : nullptr;
++            if (v == concat || v == span.copies[0] || v == span.copies[1]) {
++                return false;
++            }
++        }
++    }
++
++    if (!ggml_metal_fusion_ctrl_tail_valid(gf, &span, idxs[norm_pos], mode, idxs)) {
++        return false;
++    }
++
++    *out = span;
++    return true;
++}
++
++// the consecutive sites: the copies, the concat and the norm are the pattern's nodes in order
++static bool ggml_metal_fusion_check_ctrl_tail(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++        ggml_metal_fusion_mode         mode) {
++    if (!ggml_metal_ctrl_tail_enabled()) {
++        return false;
++    }
++
++    const int n_ops = (int) fusion->ops.size();
++    if (n_ops != 4 && n_ops != 3) {
++        return false;
++    }
++    const int n_cont = n_ops - 2;
++
++    ggml_metal_ctrl_tail span = {};
++    span.lead       = idx;
++    span.concat_pos = idx + n_cont;
++    span.last       = idx + n_ops - 1;
++    span.concat     = nodes[n_cont];
++    span.rms        = nodes[n_cont + 1];
++
++    int matched = 0;
++    for (int j = 0; j < 2; ++j) {
++        const ggml_tensor * s = span.concat->src[j];
++        const ggml_tensor * u = s ? ggml_metal_fusion_through_views(s) : nullptr;
++        if (!s || !u) {
++            return false;
++        }
++        for (int k = 0; k < n_cont; ++k) {
++            if (nodes[k] == u) {
++                span.copies[j] = u;
++                span.rows[j]   = u->src[0];
++                span.n_copies++;
++                matched++;
++            }
++        }
++        if (!span.copies[j]) {
++            span.rows[j] = s;
++        }
++    }
++    // every copy of the pattern belongs to one half
++    if (matched != n_cont) {
++        return false;
++    }
++
++    return ggml_metal_fusion_ctrl_tail_valid(gf, &span, node_idxs[idx + n_ops - 1], mode, nullptr);
++}
++
+ // set by the check: whether the ssm conv of the group uses the batched (multi-token) reference
+ // kernel; unused, the fused kernel is the same dot(float4, float4) for every token count
+ 
+@@ -2937,6 +3305,17 @@ static const std::vector<ggml_op> ops_mix_depth = {
+ static const std::vector<ggml_op> ops_mix_depth_shared = {
+     GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_CONT, GGML_OP_MUL_MAT
+ };
++
++// Skippy FK round 7: the loop-control mix tail when its members are consecutive: the copies of
++// the half rows that are not contiguous (two CONT nodes, or one when the other half is a
++// contiguous row), then the concat and its norm. the graph optimizer packs these like any
++// fusion; the encoder handles every site (consecutive or not) through the span match
++static const std::vector<ggml_op> ops_ctrl_tail_cc = {
++    GGML_OP_CONT, GGML_OP_CONT, GGML_OP_CONCAT, GGML_OP_RMS_NORM
++};
++static const std::vector<ggml_op> ops_ctrl_tail_c = {
++    GGML_OP_CONT, GGML_OP_CONCAT, GGML_OP_RMS_NORM
++};
+ static const std::vector<ggml_op> ops_rel_bias_mask = { GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY };// the tail of the same chain for the layer executions whose sub output aliases the bias matmul
+ // output (then the six-op pattern is rejected by its overlap check): the dense permute, the
+ // mask add and the f16 cast, the gathered rows being read through the permute strides
+@@ -3145,8 +3524,24 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     // collected from the filtered sequence (ggml_metal_fusion_add_alloc_deps)
+     { GGML_METAL_FUSION_MIX_DEPTH,        ops_mix_depth,        {}, true, ggml_metal_fusion_check_mix_depth },
+     { GGML_METAL_FUSION_MIX_DEPTH_SHARED, ops_mix_depth_shared, {}, true, ggml_metal_fusion_check_mix_depth_shared },
++
++    // Skippy FK round 7: appended, so the indices of the entries above (the fusion stats) do not
++    // move; dormant unless GGML_METAL_CTRL_TAIL is set (the check answers false first). the copies
++    // stay materialised (the control blend reads them), so they are outputs of the fused kernel
++    { GGML_METAL_FUSION_CTRL_TAIL_CC, ops_ctrl_tail_cc, {0, 1}, true, ggml_metal_fusion_check_ctrl_tail },
++    { GGML_METAL_FUSION_CTRL_TAIL_C,  ops_ctrl_tail_c,  {0},    true, ggml_metal_fusion_check_ctrl_tail },
+ };
+ 
++const ggml_metal_fusion * ggml_metal_fusion_ctrl_tail_pattern(int n_copies) {
++    for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
++        if ((n_copies == 2 && fusion.id == GGML_METAL_FUSION_CTRL_TAIL_CC) ||
++            (n_copies == 1 && fusion.id == GGML_METAL_FUSION_CTRL_TAIL_C)) {
++            return &fusion;
++        }
++    }
++    return nullptr;
++}
++
+ // ---- alloc deps -----------------------------------------------------------
+ 
+ static bool ggml_metal_fusion_match_raw_pattern(
+@@ -3255,6 +3650,63 @@ void ggml_metal_fusion_add_alloc_deps(
+     }
+ }
+ 
++// Skippy FK round 7: the alloc deps of the loop-control tail spans (the copies, the concat and
++// the norm are seldom consecutive, so the table patterns do not see them). the rows the kernel
++// reads are views built before the span, or the outputs of copies dispatched before it, and
++// nothing after the copies reads them but the kernel, so the allocator would reuse their blocks
++// for the nodes between the copies and the norm, or for the norm's output: they stay alive until
++// the norm. the spans are matched on the node sequence the encoder sees, so the backend calls
++// this after its graph optimize (the reorder), not from the fusion table pass above
++void ggml_metal_fusion_ctrl_tail_alloc_deps(
++        void * user_data,
++        void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
++        ggml_cgraph * gf) {
++    if (!ggml_metal_ctrl_tail_enabled()) {
++        return;
++    }
++
++    std::vector<int> seq;
++    seq.reserve(gf->n_nodes);
++    for (int i = 0; i < gf->n_nodes; ++i) {
++        if (!ggml_op_is_empty(gf->nodes[i]->op) && !ggml_is_empty(gf->nodes[i])) {
++            seq.push_back(i);
++        }
++    }
++    const int n = (int) seq.size();
++
++    for (int p = 0; p < n; ++p) {
++        const enum ggml_op op = gf->nodes[seq[p]]->op;
++        if (op != GGML_OP_CONT && op != GGML_OP_CONCAT && op != GGML_OP_RMS_NORM) {
++            continue;
++        }
++
++        ggml_metal_ctrl_tail span;
++        if (!ggml_metal_fusion_ctrl_tail_span(gf, seq.data(), n, p, GGML_METAL_FUSION_STRUCTURAL, &span)) {
++            continue;
++        }
++
++        ggml_tensor * until = gf->nodes[seq[span.last]];
++        std::set<ggml_tensor *> seen;
++        for (int j = 0; j < 2; ++j) {
++            const ggml_tensor * row  = span.rows[j];
++            const ggml_tensor * base = ggml_metal_fusion_through_views(row);
++            if (seen.insert(const_cast<ggml_tensor *>(row)).second) {
++                add_alloc_dep(user_data, const_cast<ggml_tensor *>(row), until);
++            }
++            if (seen.insert(const_cast<ggml_tensor *>(base)).second) {
++                add_alloc_dep(user_data, const_cast<ggml_tensor *>(base), until);
++            }
++            // the sources of the copy the kernel writes
++            const ggml_tensor * src = span.copies[j] ? span.copies[j]->src[0] : nullptr;
++            if (src && seen.insert(const_cast<ggml_tensor *>(src)).second) {
++                add_alloc_dep(user_data, const_cast<ggml_tensor *>(src), until);
++            }
++        }
++
++        p = span.last;
++    }
++}
++
+ // ---- shared fusion info ---------------------------------------------------
+ 
+ static std::string ggml_metal_fusion_label(const ggml_metal_fusion * fusion) {
+@@ -3577,6 +4029,23 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+         return 1;
+     }
+ 
++    // Skippy FK round 7: a loop-control tail span (its members are not consecutive) is one group
++    // from its first member, so the command buffer boundaries and the reorder keep it whole
++    if (ggml_metal_ctrl_tail_enabled()) {
++        int s_idxs[2*CTRL_TAIL_WINDOW + 2];
++        int n = 0;
++        for (int i = idx; i < gf->n_nodes && n < (int) (sizeof(s_idxs)/sizeof(s_idxs[0])); i++) {
++            if (!ggml_op_is_empty(gf->nodes[i]->op)) {
++                s_idxs[n++] = i;
++            }
++        }
++        ggml_metal_ctrl_tail span;
++        if (n > 0 && ggml_metal_fusion_ctrl_tail_span(gf, s_idxs, n, 0, GGML_METAL_FUSION_STRUCTURAL, &span) &&
++                span.lead == 0) {
++            return s_idxs[span.last] - idx + 1;
++        }
++    }
++
+     // collect the non-view node indices starting at idx; 0-element tensors are included so
+     // that empty graphs pack like their non-empty counterparts (see ggml_metal_fusion_filter_ops)
+     int idxs[GGML_METAL_FUSION_MAX];
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 1bc05e841..930291f60 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -68,6 +68,10 @@ typedef enum ggml_metal_fusion_id {
+     // first); appended so the indices of the entries above (the fusion stats) do not move
+     GGML_METAL_FUSION_MIX_DEPTH,        // RMS_NORM + CONCAT + MUL_MAT + SOFT_MAX + CONT + MUL_MAT (inkling2 mix() of one token: the states, their scores, the softmax and the weighted sum in one kernel)
+     GGML_METAL_FUSION_MIX_DEPTH_SHARED, // CONCAT + MUL_MAT + SOFT_MAX + CONT + MUL_MAT (the same mix when the norm of cur is shared by several mixes and stays on its own: both states segments are already normalised)
++    // Skippy FK round 7: dormant unless the process sets GGML_METAL_CTRL_TAIL (the check answers false
++    // first); appended so the indices of the entries above (the fusion stats) do not move
++    GGML_METAL_FUSION_CTRL_TAIL_CC,  // CONT + CONT + CONCAT + RMS_NORM (a loop-control mix tail whose members are consecutive: the copies of two strided half rows, their concat and its norm; the copies are outputs as well)
++    GGML_METAL_FUSION_CTRL_TAIL_C,   // CONT + CONCAT + RMS_NORM (the same tail when one half is a contiguous row: one copy, the concat, the norm)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+@@ -82,9 +86,53 @@ bool ggml_metal_c6_dispatch_enabled(void);
+ // pattern, its kernel and its alloc deps stay dormant otherwise
+ bool ggml_metal_mix_depth_enabled(void);
+ 
++// Skippy FK round 7: true when the process set GGML_METAL_CTRL_TAIL to a non-zero value. the two
++// consecutive loop-control tail patterns, the span match, their kernel and their alloc deps stay
++// dormant otherwise
++bool ggml_metal_ctrl_tail_enabled(void);
++
++// Skippy FK round 7: the members of one loop-control mix tail site by their positions in the filtered
++// (non-empty-op) node sequence the match looked at: lead the first member, last the norm. the kernel
++// reads each half row (rows, element stride cs) and writes the norm and, per half, the copy it
++// covers (null for a half read from a copy that was dispatched on its own)
++struct ggml_metal_ctrl_tail {
++    int lead;
++    int concat_pos;
++    int last;
++    int n_copies;
++    const struct ggml_tensor * concat;
++    const struct ggml_tensor * rms;
++    const struct ggml_tensor * copies[2];   // by half: the copy the kernel writes, or null
++    const struct ggml_tensor * rows[2];     // by half: the row the kernel reads
++    int cs[2];                              // by half: the element stride of the row
++};
++
++// Skippy FK round 7: the loop-control tail span of the node at position pos of the filtered sequence
++// idxs (raw graph indices, n_idxs long): pos is a member of the span, which ends at its norm. the
++// same position-independent match serves the encoder (FULL: the copies and the concat before the
++// norm are skipped, the kernel is encoded at the norm) and the graph optimizer (STRUCTURAL: the
++// alloc deps). false when pos does not belong to a site, or the site does not validate
++bool ggml_metal_fusion_ctrl_tail_span(
++        const struct ggml_cgraph   * gf,
++        const int                  * idxs,
++        int                          n_idxs,
++        int                          pos,
++        ggml_metal_fusion_mode       mode,
++        struct ggml_metal_ctrl_tail * out);
++// Skippy FK round 7: the alloc deps of the loop-control tail spans (their rows stay allocated until
++// the norm); the backend calls it after its graph optimize
++void ggml_metal_fusion_ctrl_tail_alloc_deps(
++        void * user_data,
++        void (*add_alloc_dep)(void *, struct ggml_tensor *, struct ggml_tensor *),
++        struct ggml_cgraph * gf);
++
+ // access the fusion identifier without exposing the full pattern definition
+ ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * fusion);
+ 
++// Skippy FK round 7: the table entry of a loop-control tail with n_copies (1 or 2) copies, for the
++// fusion stats of the kernel the encoder dispatches at the norm of a span
++const struct ggml_metal_fusion * ggml_metal_fusion_ctrl_tail_pattern(int n_copies);
++
+ // apply any alloc-dependencies required by the fused kernels during graph optimize
+ void ggml_metal_fusion_add_alloc_deps(
+         void * user_data,
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 3fe722c55..026d70f11 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -933,6 +933,20 @@ typedef struct {
+     uint64_t nb1;       // output: row stride (bytes)
+ } ggml_metal_kargs_mix_depth;
+ 
++// Skippy FK round 7: the loop-control mix tail (kernel_ctrl_tail_f32). the kernel copies each half
++// row that is not contiguous and normalises it with the arithmetic and the thread layout of
++// kernel_rms_norm_f32_4, reading the row at its own address and element stride
++typedef struct {
++    int32_t  ne00;      // half row length (multiple of 4)
++    int32_t  cs0;       // element stride of half 0's row
++    int32_t  cs1;       // element stride of half 1's row
++    int32_t  copy0;     // 1: write the contiguous copy of half 0
++    int32_t  copy1;     // 1: write the contiguous copy of half 1
++    int32_t  _pad;
++    float    eps;       // the norm eps
++    uint64_t nbr1;      // norm output: row stride (bytes)
++} ggml_metal_kargs_ctrl_tail;
++
+ // the inkling2 short conv: the state store and the depthwise conv of one convolve() call
+ typedef struct {
+     int32_t  ne00;      // history columns (first concat half)
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 038e1301e..58cc12702 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -162,6 +162,24 @@ struct ggml_metal_op {
+         return ggml_graph_node(gf, idxs[i]);
+     }
+ 
++    // Skippy FK round 7: the loop-control tail spans of this command buffer's chunk (the copies of
++    // the half rows, their concat and its norm), found once on first use from the chunk's filtered
++    // node sequence: the position of every member maps to its span, every other position to -1
++    int ctrl_tail_at(int i) const {
++        if (!ctrl_tail_built) {
++            ctrl_tail_build();
++        }
++        return ctrl_tail_pos[i];
++    }
++
++    const ggml_metal_ctrl_tail & ctrl_tail_span(int s) const {
++        return ctrl_tail_spans[s];
++    }
++
++    // set when the encoder skipped a member of a span: the dispatch counters elide the node instead
++    // of counting a dispatch
++    bool ctrl_tail_skipped = false;
++
+     // consult the fusion table for the longest pattern starting at i0
+     // returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes
+     const ggml_metal_fusion * can_fuse(int i0, enum ggml_metal_fusion_mode mode, int * n_out) const {
+@@ -219,7 +237,50 @@ private:
+     // non-empty node indices
+     std::vector<int> idxs;
+ 
++    // Skippy FK round 7: the spans of this chunk (see ctrl_tail_at)
++    mutable bool ctrl_tail_built = false;
++    mutable std::vector<ggml_metal_ctrl_tail> ctrl_tail_spans;
++    mutable std::vector<int> ctrl_tail_pos;
++
+     std::vector<std::pair<std::tuple<const void *, int64_t, int64_t>, int64_t>> rows_checked;
++
++    // Skippy FK round 7: find the spans of this chunk. the first member of a site is the earliest
++    // position at which the match answers, so each site is found once (from its first copy, its
++    // concat or its norm, whichever comes first) and its members are marked
++    void ctrl_tail_build() const {
++        ctrl_tail_pos.assign(idxs.size(), -1);
++        ctrl_tail_built = true;
++
++        if (!ggml_metal_ctrl_tail_enabled()) {
++            return;
++        }
++
++        for (int p = 0; p < n_nodes(); ++p) {
++            const enum ggml_op op = node(p)->op;
++            if (op != GGML_OP_CONT && op != GGML_OP_CONCAT && op != GGML_OP_RMS_NORM) {
++                continue;
++            }
++
++            ggml_metal_ctrl_tail span;
++            if (!ggml_metal_fusion_ctrl_tail_span(gf, idxs.data(), (int) idxs.size(), p, GGML_METAL_FUSION_FULL, &span)) {
++                continue;
++            }
++
++            const int s = (int) ctrl_tail_spans.size();
++            ctrl_tail_spans.push_back(span);
++            ctrl_tail_pos[span.concat_pos] = s;
++            ctrl_tail_pos[span.last]       = s;
++            for (int j = 0; j < 2; ++j) {
++                for (int k = span.lead; k < span.concat_pos; ++k) {
++                    if (node(k) == span.copies[j]) {
++                        ctrl_tail_pos[k] = s;
++                    }
++                }
++            }
++
++            p = span.last;
++        }
++    }
+ };
+ 
+ ggml_metal_op_t ggml_metal_op_init(
+@@ -319,6 +380,17 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+ 
+     int n_fuse = 1;
+ 
++    // Skippy FK round 7: a member of a loop-control tail span before its norm (a copy, or the concat)
++    // is not dispatched: the kernel encoded at the norm writes the copies and never writes the concat
++    if (ggml_metal_ctrl_tail_enabled() && ctx->use_fusion() &&
++            (node->op == GGML_OP_CONT || node->op == GGML_OP_CONCAT)) {
++        const int s = ctx->ctrl_tail_at(idx);
++        if (s >= 0 && idx < ctx->ctrl_tail_span(s).last) {
++            ctx->ctrl_tail_skipped = true;
++            return 1;
++        }
++    }
++
+     // check if the current node can run concurrently with other nodes before it
+     // the condition is that:
+     //  - the current node cannot write to any previous src or dst ranges
+@@ -783,6 +855,15 @@ static void skippy_metal_dispatch_count(int res) {
+     }
+ }
+ 
++// Skippy FK round 7: a node the loop-control tail kernel covers was skipped at its own position: no
++// dispatch, one node elided (the kernel at the norm is counted there)
++static void skippy_metal_dispatch_elide(void) {
++    if (!ggml_metal_c6_dispatch_enabled()) {
++        return;
++    }
++    g_skippy_dispatch.elided.fetch_add(1, std::memory_order_relaxed);
++}
++
+ void skippy_metal_dispatch_chunk(void) {
+     if (ggml_metal_c6_dispatch_enabled()) {
+         g_skippy_dispatch.chunks.fetch_add(1, std::memory_order_relaxed);
+@@ -835,10 +916,16 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+     }
+ 
+     int res = ggml_metal_op_encode_impl(ctx, idx);
+-    if (res == 1) {
+-        skippy_metal_unfused_count(ctx->node(idx));
++    if (ctx->ctrl_tail_skipped) {
++        // Skippy FK round 7: a member the loop-control tail kernel covers (no dispatch of its own)
++        ctx->ctrl_tail_skipped = false;
++        skippy_metal_dispatch_elide();
++    } else {
++        if (res == 1) {
++            skippy_metal_unfused_count(ctx->node(idx));
++        }
++        skippy_metal_dispatch_count(res);
+     }
+-    skippy_metal_dispatch_count(res);
+     if (idx + res > ctx->n_nodes()) {
+         GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
+                 "https://github.com/ggml-org/llama.cpp/pull/14849");
+@@ -5305,6 +5392,19 @@ int ggml_metal_op_group_norm(ggml_metal_op_t ctx, int idx) {
+ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    // Skippy FK round 7: the norm of a loop-control tail span encodes the span's kernel (the copies
++    // and the concat before it were not dispatched)
++    if (op->op == GGML_OP_RMS_NORM && ctx->use_fusion() && ggml_metal_ctrl_tail_enabled()) {
++        const int s = ctx->ctrl_tail_at(idx);
++        if (s >= 0 && idx == ctx->ctrl_tail_span(s).last) {
++            const ggml_metal_fusion * pattern = ggml_metal_fusion_ctrl_tail_pattern(ctx->ctrl_tail_span(s).n_copies);
++            if (pattern) {
++                ctx->count_fusions(pattern);
++            }
++            return ggml_metal_op_ctrl_tail_fused(ctx, &ctx->ctrl_tail_span(s));
++        }
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+@@ -6977,6 +7077,80 @@ int ggml_metal_op_mix_depth_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     return n_fuse;
+ }
+ 
++// Skippy FK round 7 (the span match, GGML_METAL_CTRL_TAIL): the loop-control mix tail as one
++// dispatch, encoded at the norm of the span. the kernel reads each half row at its own address and
++// element stride, and writes the copies (they have consumers of their own, allocated at their own
++// positions before the norm) and the norm (the last node's output; the alloc deps keep the rows
++// alive until there). the concat is never materialised
++int ggml_metal_op_ctrl_tail_fused(ggml_metal_op_t ctx, const ggml_metal_ctrl_tail * span) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * concat = span->concat;
++    const ggml_tensor * rms    = span->rms;
++
++    // the encode loop checked the norm only: the copies contribute their sources (the rows) and
++    // their outputs, and the concat's sources stand for the halves read from copies dispatched
++    // earlier; a hazard against the ranges recorded so far is a barrier, not a reason to unfuse
++    for (int j = 0; j < 2; ++j) {
++        if (span->copies[j] && !ggml_metal_op_concurrency_check(ctx, span->copies[j])) {
++            ggml_metal_op_concurrency_reset(ctx);
++            break;
++        }
++    }
++    if (!ggml_metal_op_concurrency_check(ctx, concat)) {
++        ggml_metal_op_concurrency_reset(ctx);
++    }
++
++    float eps;
++    memcpy(&eps, rms->op_params, sizeof(float));
++
++    // the threads kernel_rms_norm_f32_4 uses for a row of ne00 floats
++    const int n4      = (int) concat->ne[0]/4;
++    const int nth_max = ggml_metal_pipeline_max_theads_per_threadgroup(ggml_metal_library_get_pipeline_norm(lib, rms, 1));
++    int       nth     = 32;
++    while (nth < n4 && nth < nth_max) {
++        nth *= 2;
++    }
++    nth = std::min(nth, nth_max);
++    nth = std::min(nth, (n4 + 31)/32*32);
++
++    ggml_metal_kargs_ctrl_tail args = {
++        /*.ne00  =*/ (int32_t) concat->ne[0],
++        /*.cs0   =*/ (int32_t) span->cs[0],
++        /*.cs1   =*/ (int32_t) span->cs[1],
++        /*.copy0 =*/ span->copies[0] ? 1 : 0,
++        /*.copy1 =*/ span->copies[1] ? 1 : 0,
++        /*._pad  =*/ 0,
++        /*.eps   =*/ eps,
++        /*.nbr1  =*/ rms->nb[1],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_ctrl_tail(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(span->rows[0]),             1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(span->rows[1]),             2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rms),                       3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(span->copies[0] ? span->copies[0] : rms), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(span->copies[1] ? span->copies[1] : rms), 5);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++    // one threadgroup per half row: the norm layout of the unfused kernel
++    ggml_metal_encoder_dispatch_threadgroups(enc, 2, 1, 1, nth, 1, 1);
++
++    // the copy outputs are outputs of this dispatch as well: record their ranges (the encode loop
++    // records the norm's)
++    for (int j = 0; j < 2; ++j) {
++        if (span->copies[j] && !ggml_metal_op_concurrency_add(ctx, span->copies[j])) {
++            ggml_metal_op_concurrency_reset(ctx);
++        }
++    }
++
++    return 1;
++}
++
+ int ggml_metal_op_ctl_tanh_fused(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index a23fb9d95..ebd539e00 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -120,6 +120,8 @@ int ggml_metal_op_rel_bias_mask_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rel_bias_tail_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_mix_depth_fused(ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy FK round 6
++struct ggml_metal_ctrl_tail;   // Skippy FK round 7 (ggml-metal-fusion.h)
++int ggml_metal_op_ctrl_tail_fused(ggml_metal_op_t ctx, const struct ggml_metal_ctrl_tail * span); // Skippy FK round 7
+ int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_conv_store_plain_fused(ggml_metal_op_t ctx, int idx); // Skippy c6
+ int ggml_metal_op_l2_scale_fused   (ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy c6
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index 4c95c76ac..dd3bffefb 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -652,6 +652,10 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
+     ggml_metal_t ctx = (ggml_metal_t)backend->context;
+ 
+     ggml_metal_graph_optimize(ctx, cgraph);
++
++    // Skippy FK round 7: the loop-control tail spans are matched on the node sequence the encoder
++    // sees, so their alloc deps are collected after the reorder
++    ggml_metal_fusion_ctrl_tail_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
+ }
+ 
+ static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {
+diff --git a/ggml/src/ggml-metal/kernels/norm.metal b/ggml/src/ggml-metal/kernels/norm.metal
+index f6c042de6..117ee83d3 100644
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -791,3 +791,80 @@ kernel void kernel_mix_depth_f32(
+     }
+ 
+ }
++
++// Skippy FK round 7 (the loop-control mix tail of one token): the concat of two half rows and
++// the rms_norm of the [ne00 x 2] result as one kernel, one threadgroup per half. the half row is
++// read at its own address and element stride: a contiguous row, or one query of an interleaved
++// [nq x ne00] mix output (gathered scalars); the kernel writes the norm row and, when the half
++// needs a contiguous copy (the control blend reads it), the copy. the reduction repeats
++// kernel_rms_norm_fuse_impl<float4, 1> (same thread count, the same float4 dot over the same
++// floats the concat would hold, simd_sum per simdgroup, simd_sum over the partials of the
++// lanes), so every norm row is bit-identical to the unfused chain; the copies are exact
++static inline float4 ctrl_tail_row4(device const float * x, const int cs, const int i00) {
++    if (cs == 1) {
++        return ((device const float4 *) x)[i00];
++    }
++    device const float * e = x + i00*4*cs;
++
++    return float4(e[0], e[cs], e[2*cs], e[3*cs]);
++}
++
++kernel void kernel_ctrl_tail_f32(
++        constant ggml_metal_kargs_ctrl_tail & args,
++        device const char * src0,   // half 0: the row, element stride cs0
++        device const char * src1,   // half 1: the row, element stride cs1
++        device       char * dst_r,  // the norm: [ne00 x 2], row stride nbr1
++        device       char * dst_c0, // the contiguous copy of half 0 (copy0)
++        device       char * dst_c1, // the contiguous copy of half 1 (copy1)
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    if (sgitg == 0) {
++        shmem_f32[tiisg] = 0.0f;
++    }
++
++    const int  r    = tgpig.x;   // the half
++    const int  n4   = args.ne00/4;
++    const int  cs   = r == 0 ? args.cs0 : args.cs1;
++    const bool copy = r == 0 ? args.copy0 != 0 : args.copy1 != 0;
++
++    device const float * x = (device const float *) (r == 0 ? src0 : src1);
++    device float       * c = (device float *)       (r == 0 ? dst_c0 : dst_c1);
++
++    float sumf = 0.0f;
++
++    // parallel sum
++    for (int i00 = tpitg.x; i00 < n4; i00 += ntg.x) {
++        const float4 v = ctrl_tail_row4(x, cs, i00);
++
++        sumf += dot(v, v);
++    }
++    sumf = simd_sum(sumf);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiisg == 0) {
++        shmem_f32[sgitg] = sumf;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    sumf = shmem_f32[tiisg];
++    sumf = simd_sum(sumf);
++
++    const float mean  = sumf/args.ne00;
++    const float scale = 1.0f/sqrt(mean + args.eps);
++
++    device float4 * y = (device float4 *) (dst_r + r*args.nbr1);
++    for (int i00 = tpitg.x; i00 < n4; i00 += ntg.x) {
++        const float4 v = ctrl_tail_row4(x, cs, i00);
++
++        y[i00] = (v*scale);
++        if (copy) {
++            ((device float4 *) c)[i00] = v;
++        }
++    }
++}

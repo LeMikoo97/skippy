@@ -1,0 +1,496 @@
+From 7b930c2dae63b56445ce49d61f1eba1e7bc2f03f Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 19 Dec 2026 07:12:23 +1100
+Subject: [PATCH] metal: loop-control blend, norm and mul behind
+ GGML_METAL_CTRL_GATE
+
+the control() blend followed by its rms_norm and the weight mul (both emission
+orders) as one kernel. Dormant unless GGML_METAL_CTRL_GATE is set.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  18 ++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 107 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   8 ++
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  15 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 104 +++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   1 +
+ ggml/src/ggml-metal/kernels/misc.metal    | 100 ++++++++++++++++++++
+ 8 files changed, 354 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 4cfdeea11..2c578a432 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2985,6 +2985,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctrl_tail(ggml_m
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_gate_norm(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_ctl_gate_norm_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    res.smem = 32*sizeof(float);
++
++    return res;
++}
++
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 24b19bb1e..9cb36c75a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -187,6 +187,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_tail            (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_depth            (ggml_metal_library_t lib); // Skippy FK round 6
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctrl_tail            (ggml_metal_library_t lib); // Skippy FK round 7
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_gate_norm       (ggml_metal_library_t lib); // Skippy FK round 8
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 93a310222..ebdb85dec 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -57,6 +57,19 @@ bool ggml_metal_ctrl_tail_enabled(void) {
+     return on != 0;
+ }
+ 
++// ---- Skippy FK round 8: the loop-control gate switch --------------------------------------
++
++// read once per process: the control() blend + norm + weight mul fusion (pattern, check, kernel) runs
++// only when the variable is set to a non-zero value, so a process without it dispatches exactly as the
++// build without this patch
++bool ggml_metal_ctrl_gate_enabled(void) {
++    static const int on = []() {
++        const char * env = getenv("GGML_METAL_CTRL_GATE");
++        return env ? atoi(env) : 0;
++    }();
++    return on != 0;
++}
++
+ // ------------------------------------------------------------------------------------------
+ 
+ // derive the non-empty op sequence from the raw `ops_all` sequence
+@@ -931,6 +944,89 @@ static bool ggml_metal_fusion_check_ctl_tanh(
+     return true;
+ }
+ 
++// Skippy FK round 8 (GGML_METAL_FUSION_CTL_GATE_NORM): the control() blend of the round-34 pattern followed by
++// its rms_norm and the weight mul (kernel_rms_norm_fuse_impl<float4, 2>): the blend's output is the only input of
++// the norm, the norm's only reader is the mul, whose other source is an f32 leaf weight of the row's shape. the
++// fused kernel computes the blend per element exactly as kernel_ctl_tanh_f32 (fp contract off) and then repeats
++// the reduction and the scaled mul of the norm kernel over the same floats, so the output is bit-identical to the
++// chain. dormant unless GGML_METAL_CTRL_GATE is set
++static bool ggml_metal_fusion_check_ctl_gate_norm(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++
++    if (!ggml_metal_ctrl_gate_enabled()) {
++        return false;
++    }
++
++    // the blend: the validator of the six-node pattern on the leading nodes
++    if (!ggml_metal_fusion_check_ctl_tanh(fusion, nodes, gf, node_idxs, idx, mode)) {
++        return false;
++    }
++
++    const ggml_tensor * add = nullptr;
++    for (int j = 0; j < 6; ++j) {
++        if (nodes[j]->op == GGML_OP_ADD) {
++            add = nodes[j];
++        }
++    }
++
++    const ggml_tensor * rms = nodes[6];
++    const ggml_tensor * mul = nodes[7];
++
++    if (!add || rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rms->src[0] != add) {
++        return false;
++    }
++    if (rms->src[1] || rms->src[2] || rms->src[3] || mul->src[2] || mul->src[3] ||
++            !(mul->src[0] == rms || mul->src[1] == rms)) {
++        return false;
++    }
++    const ggml_tensor * w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
++    if (!w || w->op != GGML_OP_NONE || w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) ||
++            !ggml_is_contiguous(w) || !ggml_are_same_shape(w, add)) {
++        return false;
++    }
++    // the kernel repeats the float4 norm kernel: ne00 a multiple of 4, at most 4096 so one threadgroup holds
++    // a thread per float4
++    if (rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(rms) ||
++            !ggml_is_contiguous(mul) || !ggml_are_same_shape(rms, add) || !ggml_are_same_shape(mul, add) ||
++            add->ne[0] < 4 || add->ne[0] % 4 != 0 || add->ne[0] > 4096 || add->nb[0] != sizeof(float) ||
++            mul->nb[0] != sizeof(float) || w->nb[1] % 16 != 0 || mul->nb[1] % 16 != 0) {
++        return false;
++    }
++
++    // the blend output has the one reader (the norm), the norm the one reader (the mul); the blend's own
++    // validator covered the rest of the chain
++    const int raw_idxs[8] = {
++        node_idxs[idx + 0], node_idxs[idx + 1], node_idxs[idx + 2], node_idxs[idx + 3],
++        node_idxs[idx + 4], node_idxs[idx + 5], node_idxs[idx + 6], node_idxs[idx + 7],
++    };
++    const ggml_op ops[8] = { nodes[0]->op, nodes[1]->op, nodes[2]->op, nodes[3]->op, nodes[4]->op, nodes[5]->op, nodes[6]->op, nodes[7]->op };
++    const int outputs[1] = { node_idxs[idx + 7] };
++
++    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 8, ops, outputs, 1)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        for (const ggml_tensor * t : {rms, mul, w}) {
++            if (!t->data) {
++                return false;
++            }
++        }
++        // the weight, the blend output and the result are read or written as float4
++        if (((uintptr_t) w->data) % 16 != 0 || ((uintptr_t) add->data) % 16 != 0 || ((uintptr_t) mul->data) % 16 != 0) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ // follow src[0] through empty (view-only) ops: PERMUTE, RESHAPE, VIEW, TRANSPOSE
+ static const ggml_tensor * ggml_metal_fusion_through_views(const ggml_tensor * t) {
+     while (t && ggml_op_is_empty(t->op) && t->src[0]) {
+@@ -2069,6 +2165,11 @@ static const std::vector<ggml_op> ops_ctl_blend_b = { GGML_OP_MUL, GGML_OP_MUL,
+ // phase sees the same sequence and the reorder cannot interleave the two branches with other ops
+ static const std::vector<ggml_op> ops_ctl_tanh_a = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+ static const std::vector<ggml_op> ops_ctl_tanh_b = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_ADD };
++
++// Skippy FK round 8: the control() blend followed by its rms_norm and the weight mul (both emission orders
++// of the blend), one kernel behind GGML_METAL_CTRL_GATE
++static const std::vector<ggml_op> ops_ctl_gate_norm_a = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
++static const std::vector<ggml_op> ops_ctl_gate_norm_b = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+ // the inkling2 rel-bias mask: the bias table (output of a matmul) minus the sinks, two stride
+ // changes, the distance gather, the dense mask add and the f16 cast. shapes change along the
+ // chain and the gather reads an index input, so the pattern is unsafe and the check callback
+@@ -3530,6 +3631,12 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     // stay materialised (the control blend reads them), so they are outputs of the fused kernel
+     { GGML_METAL_FUSION_CTRL_TAIL_CC, ops_ctrl_tail_cc, {0, 1}, true, ggml_metal_fusion_check_ctrl_tail },
+     { GGML_METAL_FUSION_CTRL_TAIL_C,  ops_ctrl_tail_c,  {0},    true, ggml_metal_fusion_check_ctrl_tail },
++
++    // Skippy FK round 8: appended, so the indices of the entries above (the fusion stats) do not
++    // move; dormant unless GGML_METAL_CTRL_GATE is set (the check answers false first). the matcher
++    // takes the longest match, so these win over the six-node blend when the chain continues
++    { GGML_METAL_FUSION_CTL_GATE_NORM, ops_ctl_gate_norm_a, {}, true, ggml_metal_fusion_check_ctl_gate_norm },
++    { GGML_METAL_FUSION_CTL_GATE_NORM, ops_ctl_gate_norm_b, {}, true, ggml_metal_fusion_check_ctl_gate_norm },
+ };
+ 
+ const ggml_metal_fusion * ggml_metal_fusion_ctrl_tail_pattern(int n_copies) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 930291f60..db512492e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -72,6 +72,9 @@ typedef enum ggml_metal_fusion_id {
+     // first); appended so the indices of the entries above (the fusion stats) do not move
+     GGML_METAL_FUSION_CTRL_TAIL_CC,  // CONT + CONT + CONCAT + RMS_NORM (a loop-control mix tail whose members are consecutive: the copies of two strided half rows, their concat and its norm; the copies are outputs as well)
+     GGML_METAL_FUSION_CTRL_TAIL_C,   // CONT + CONCAT + RMS_NORM (the same tail when one half is a contiguous row: one copy, the concat, the norm)
++    // Skippy FK round 8: dormant unless the process sets GGML_METAL_CTRL_GATE (the check answers false
++    // first); appended so the indices of the entries above (the fusion stats) do not move
++    GGML_METAL_FUSION_CTL_GATE_NORM, // UNARY + MUL + SUB + UNARY + MUL + ADD + RMS_NORM + MUL (the control() blend of the round-34 pattern followed by its norm and weight mul, both emission orders of the blend)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+@@ -91,6 +94,11 @@ bool ggml_metal_mix_depth_enabled(void);
+ // dormant otherwise
+ bool ggml_metal_ctrl_tail_enabled(void);
+ 
++// Skippy FK round 8: true when the process set GGML_METAL_CTRL_GATE to a non-zero value: the control()
++// blend followed by its rms_norm and weight mul becomes one kernel (the pattern and its check stay
++// dormant otherwise)
++bool ggml_metal_ctrl_gate_enabled(void);
++
+ // Skippy FK round 7: the members of one loop-control mix tail site by their positions in the filtered
+ // (non-empty-op) node sequence the match looked at: lead the first member, last the norm. the kernel
+ // reads each half row (rows, element stride cs) and writes the norm and, per half, the copy it
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 026d70f11..a81177255 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -947,6 +947,21 @@ typedef struct {
+     uint64_t nbr1;      // norm output: row stride (bytes)
+ } ggml_metal_kargs_ctrl_tail;
+ 
++// Skippy FK round 8: the control() blend + rms_norm + weight mul of one row set
++typedef struct {
++    int32_t  ne00;   // row width (a multiple of 4)
++    int32_t  ne01;   // rows
++    int32_t  ne00_t; // ne00/4
++    int32_t  _pad;
++    uint64_t nb01;   // cur row stride (bytes)
++    uint64_t nbm01;  // message row stride (bytes)
++    uint64_t nbf01;  // forget gate row stride (bytes), a strided view of the stacked gate output
++    uint64_t nbg01;  // gain gate row stride (bytes), a strided view of the stacked gate output
++    uint64_t nbw1;   // weight row stride (bytes)
++    uint64_t dst01;  // output row stride (bytes)
++    float    eps;    // the norm eps
++} ggml_metal_kargs_ctl_gate_norm;
++
+ // the inkling2 short conv: the state store and the depthwise conv of one convolve() call
+ typedef struct {
+     int32_t  ne00;      // history columns (first concat half)
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 58cc12702..192dd7848 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -1230,6 +1230,13 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+             ctx->count_fusions(fusion);
+             return ggml_metal_op_ctl_tanh_fused(ctx, idx);
+         }
++
++        // Skippy FK round 8: the same blend with its norm and weight mul appended; the longest match
++        // wins over the six-node blend when the switch is on and the chain continues
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CTL_GATE_NORM) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_ctl_gate_norm_fused(ctx, idx);
++        }
+     }
+ 
+     // the attention output gate anchors at the sigmoid node
+@@ -7221,6 +7228,103 @@ int ggml_metal_op_ctl_tanh_fused(ggml_metal_op_t ctx, int idx) {
+     return 6;
+ }
+ 
++// Skippy FK round 8 (GGML_METAL_CTRL_GATE): the control() blend of kernel_ctl_tanh_f32 followed by its
++// rms_norm and weight mul in one dispatch: one threadgroup per row with the thread count of
++// kernel_rms_norm_fuse_impl<float4, 2> (a thread per float4, at most 1024, a multiple of 32); the blend
++// of every element with fp contract off as in the blend kernel, then the reduction, the scale and the
++// weight mul of the norm kernel over the same floats
++int ggml_metal_op_ctl_gate_norm_fused(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    // roles by op, as in the check callback (the emission order differs per build)
++    const ggml_tensor * add = nullptr;
++    const ggml_tensor * sub = nullptr;
++    const ggml_tensor * muls[2] = { nullptr, nullptr };
++    const ggml_tensor * tanhs[2] = { nullptr, nullptr };
++    int n_muls = 0;
++    int n_tanhs = 0;
++    for (int j = 0; j < 6; ++j) {
++        const ggml_tensor * n = ctx->node(idx + j);
++        if (n->op == GGML_OP_ADD) {
++            add = n;
++        } else if (n->op == GGML_OP_SUB) {
++            sub = n;
++        } else if (n->op == GGML_OP_MUL) {
++            muls[n_muls++] = n;
++        } else {
++            tanhs[n_tanhs++] = n;
++        }
++    }
++
++    // the check callback pinned the roles: sub is cur - forget*cur, add reads sub and the gain mul
++    const ggml_tensor * cur    = sub->src[0];
++    const ggml_tensor * mul_f  = sub->src[1];
++    const ggml_tensor * mul_g  = add->src[0] == sub ? add->src[1] : add->src[0];
++
++    const ggml_tensor * tanh_f = mul_f->src[0] == cur ? mul_f->src[1] : mul_f->src[0];
++    const ggml_tensor * tanh_g = mul_g->src[0] == tanhs[0] || mul_g->src[1] == tanhs[0] ? tanhs[0] : tanhs[1];
++    const ggml_tensor * msg    = mul_g->src[0] == tanh_g ? mul_g->src[1] : mul_g->src[0];
++
++    // the norm pair: the rms_norm of the blend output and its weight mul
++    const ggml_tensor * rms = ctx->node(idx + 6);
++    const ggml_tensor * mul = ctx->node(idx + 7);
++    const ggml_tensor * w   = mul->src[0] == rms ? mul->src[1] : mul->src[0];
++
++    float eps;
++    memcpy(&eps, rms->op_params, sizeof(float));
++
++    // the encode loop pre-checked the leading tanh only, check the rest of the chain
++    for (int i = 1; i < 8; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    ggml_metal_kargs_ctl_gate_norm args = {
++        /*.ne00   =*/ (int32_t) add->ne[0],
++        /*.ne01   =*/ (int32_t) add->ne[1],
++        /*.ne00_t =*/ (int32_t) (add->ne[0]/4),
++        /*._pad   =*/ 0,
++        /*.nb01   =*/ cur->nb[1],
++        /*.nbm01  =*/ msg->nb[1],
++        /*.nbf01  =*/ tanh_f->src[0]->nb[1],
++        /*.nbg01  =*/ tanh_g->src[0]->nb[1],
++        /*.nbw1   =*/ w->nb[1],
++        /*.dst01  =*/ mul->nb[1],
++        /*.eps    =*/ eps,
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_ctl_gate_norm(lib);
++
++    int nth = 32; // SIMD width
++
++    while (nth < args.ne00_t && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
++        nth *= 2;
++    }
++
++    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    nth = std::min(nth, (args.ne00_t + 31)/32*32);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(tanh_f->src[0]), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),            2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(tanh_g->src[0]), 3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(msg),            4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),              5);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul),            6);
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, sizeof(float)*(size_t) GGML_PAD(args.ne00, 4), 1);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, args.ne01, 1, 1, nth, 1, 1);
++
++    return 8;
++}
++
+ 
+ 
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index ebd539e00..98588c448 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -122,6 +122,7 @@ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_mix_depth_fused(ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy FK round 6
+ struct ggml_metal_ctrl_tail;   // Skippy FK round 7 (ggml-metal-fusion.h)
+ int ggml_metal_op_ctrl_tail_fused(ggml_metal_op_t ctx, const struct ggml_metal_ctrl_tail * span); // Skippy FK round 7
++int ggml_metal_op_ctl_gate_norm_fused(ggml_metal_op_t ctx, int idx); // Skippy FK round 8
+ int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_conv_store_plain_fused(ggml_metal_op_t ctx, int idx); // Skippy c6
+ int ggml_metal_op_l2_scale_fused   (ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy c6
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 7190699df..6dae6721d 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -720,6 +720,106 @@ kernel void kernel_ctl_tanh_f32(
+ }
+ #pragma clang fp contract(fast)
+ 
++// Skippy FK round 8 (GGML_METAL_CTRL_GATE): the control() blend of kernel_ctl_tanh_f32 followed by its
++// rms_norm and weight mul, one threadgroup per row. every thread owns the float4s of the row at
++// i00 = thread, stride = the thread count, exactly like kernel_rms_norm_fuse_impl<float4, 2>: the blend
++// of its four elements is computed per element with fp contract off as in the blend kernel (the rounded
++// floats the blend would have stored; kept in threadgroup memory); the sum of squares, the simdgroup
++// reduction, the scale and the weight mul then repeat the norm kernel over the same floats, so the
++// output is bit-identical to the blend + rms_norm + mul chain
++#pragma clang fp contract(off)
++static inline float4 ctl_gate_blend4(
++        constant ggml_metal_kargs_ctl_gate_norm & args,
++        device const char * src_gf_f,
++        device const char * src_cur,
++        device const char * src_gf_g,
++        device const char * src_msg,
++        const int i01,
++        const int i00) {
++    device const float * f = (device const float *) (src_gf_f + i01*args.nbf01);
++    device const float * c = (device const float *) (src_cur  + i01*args.nb01);
++    device const float * g = (device const float *) (src_gf_g + i01*args.nbg01);
++    device const float * m = (device const float *) (src_msg  + i01*args.nbm01);
++
++    float y[4];
++
++    for (int k = 0; k < 4; ++k) {
++        const int i0 = i00*4 + k;
++
++        const float ff = precise::tanh(f[i0]);
++        const float gg = precise::tanh(g[i0]);
++
++        const float t1 = ff * c[i0];
++        const float s  = c[i0] - t1;
++        const float t2 = gg * m[i0];
++
++        y[k] = s + t2;
++    }
++
++    return float4(y[0], y[1], y[2], y[3]);
++}
++#pragma clang fp contract(fast)
++
++kernel void kernel_ctl_gate_norm_f32(
++        constant ggml_metal_kargs_ctl_gate_norm & args,
++        device const char * src_gf_f,
++        device const char * src_cur,
++        device const char * src_gf_g,
++        device const char * src_msg,
++        device const char * src_w,
++        device       char * dst,
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        threadgroup float * ybuf      [[threadgroup(1)]],
++        uint   tgpig [[threadgroup_position_in_grid]],
++        ushort tpitg [[thread_position_in_threadgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort ntg   [[threads_per_threadgroup]]) {
++    if (sgitg == 0) {
++        shmem_f32[tiisg] = 0.0f;
++    }
++
++    const int i01 = tgpig;
++
++    device const float4 * f04 = (device const float4 *) (src_w + i01*args.nbw1);
++
++    // the blend of the row: the rounded floats the chain would hold, kept in threadgroup memory
++    float sumf = 0.0f;
++
++    for (int i00 = tpitg; i00 < args.ne00_t; i00 += ntg) {
++        const float4 v = ctl_gate_blend4(args, src_gf_f, src_cur, src_gf_g, src_msg, i01, i00);
++
++        ybuf[4*i00 + 0] = v[0];
++        ybuf[4*i00 + 1] = v[1];
++        ybuf[4*i00 + 2] = v[2];
++        ybuf[4*i00 + 3] = v[3];
++
++        sumf += dot(v, v);
++    }
++    sumf = simd_sum(sumf);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiisg == 0) {
++        shmem_f32[sgitg] = sumf;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    sumf = shmem_f32[tiisg];
++    sumf = simd_sum(sumf);
++
++    const float mean  = sumf/args.ne00;
++    const float scale = 1.0f/sqrt(mean + args.eps);
++
++    device float4 * y = (device float4 *) (dst + i01*args.dst01);
++    for (int i00 = tpitg; i00 < args.ne00_t; i00 += ntg) {
++        const float4 v = float4(ybuf[4*i00 + 0], ybuf[4*i00 + 1], ybuf[4*i00 + 2], ybuf[4*i00 + 3]);
++
++        y[i00] = (v*scale) * f04[i00];
++    }
++}
++
+ // inkling2 rel-bias mask tail (the layer executions whose sub output aliases the bias matmul
+ // output): dst[q, tok, h] = f16(fl(fl(src[h, q, tok]) + mask[q, tok])) with the dense [H x Q x T]
+ // gathered rows read in place, exactly as CONT + ADD + CPY(f16) produce. one thread per (q, tok)

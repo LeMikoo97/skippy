@@ -1,0 +1,97 @@
+From 20f4f94364d28a8bc21af8bebdc8d3641a3a371c Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 19 Dec 2026 07:12:22 +1100
+Subject: [PATCH] metal: thread-shape knobs for the small-K dense GEMV
+
+GGML_METAL_MUL_MV_SMALL_K, GGML_METAL_MUL_MV_NSG and GGML_METAL_MUL_MV_NR0
+select the thread shape of the small-K dense q8_0 GEMV (the row count is baked
+into the kernel symbol); the MUL_MV_TUNING proof line shows the selection.
+Default off = the upstream shape.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 25 ++++++++++++++++
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 36 +++++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 0622c36a2..dd9605eb2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1276,6 +1276,31 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                 nsg = N_SG_Q8_0;
+                 nr0 = N_R0_Q8_0;
+                 smem = 32*sizeof(float)*N_R0_Q8_0;
++
++                // offline tuning knob for small-K dense q8_0 GEMVs (same-binary A/B only; default off = the upstream shape)
++                {
++                    static const int sk_max  = getenv("GGML_METAL_MUL_MV_SMALL_K") ? atoi(getenv("GGML_METAL_MUL_MV_SMALL_K")) : 0;
++                    static const int nsg_ov  = getenv("GGML_METAL_MUL_MV_NSG")     ? atoi(getenv("GGML_METAL_MUL_MV_NSG"))     : 0;
++                    static const int nr0_ov = getenv("GGML_METAL_MUL_MV_NR0")     ? atoi(getenv("GGML_METAL_MUL_MV_NR0"))     : 0;
++                    static bool   printed  = false;
++
++                    if (sk_max > 0 && ne00 <= sk_max) {
++                        if (nsg_ov == 1 || nsg_ov == 2 || nsg_ov == 4) {
++                            nsg = nsg_ov;
++                        }
++                        if (nr0_ov == 1 || nr0_ov == 4 || nr0_ov == 8) {
++                            // the row count is baked into the kernel symbol for non-default values
++                            nr0 = nr0_ov;
++                            smem = 32*sizeof(float)*nr0;
++                            snprintf(suffix_buf, sizeof(suffix_buf), "_r%d", nr0_ov);
++                        }
++                        if (!printed) {
++                            // firing proof: a sweep must find this line, else its knobs are not in the build
++                            fprintf(stderr, "MUL_MV_TUNING small_k=%d nsg=%d nr0=%d smem=%zu\n", ne00, nsg, nr0, smem);
++                            printed = true;
++                        }
++                    }
++                }
+             } break;
+         case GGML_TYPE_MXFP4:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 01ed1841b..c4f33327c 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -596,6 +596,42 @@ kernel void kernel_mul_mv_q8_0_f32(
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+ }
++[[host_name("kernel_mul_mv_q8_0_f32_r1")]]
++kernel void kernel_mul_mv_q8_0_f32_r1(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    kernel_mul_mv_q8_0_f32_impl<1, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
++[[host_name("kernel_mul_mv_q8_0_f32_r4")]]
++kernel void kernel_mul_mv_q8_0_f32_r4(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    kernel_mul_mv_q8_0_f32_impl<4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
++[[host_name("kernel_mul_mv_q8_0_f32_r8")]]
++kernel void kernel_mul_mv_q8_0_f32_r8(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    kernel_mul_mv_q8_0_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
+ 
+ // mat-vec kernel processing in chunks of float4
+ // chpb - chunks per quantization block

@@ -1,0 +1,221 @@
+From d1d750bd6c1f3792ace41afb5085f867529597ce Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 19 Dec 2026 07:12:24 +1100
+Subject: [PATCH] metal: the fused-kernel climb standing as the default
+
+the climb measured its standing (+14 % on the M6) with seven variables set: the five pattern
+switches GGML_METAL_C6_DISPATCH, GGML_METAL_MIX_DEPTH, GGML_METAL_CTRL_TAIL,
+GGML_METAL_CTRL_GATE and GGML_METAL_MIX_K4 and the small-K GEMV thread shape
+GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1. A process without the variables now
+runs that standing: each switch is on unless its variable is 0; the knobs default to 128 and
+1 (GGML_METAL_MUL_MV_SMALL_K=0 restores the upstream shape). Measured per device in the PR.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  7 +--
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 53 +++++++++++------------
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  2 +-
+ 3 files changed, 31 insertions(+), 31 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 2c578a432..65da5d6e3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1277,10 +1277,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                 nr0 = N_R0_Q8_0;
+                 smem = 32*sizeof(float)*N_R0_Q8_0;
+ 
+-                // offline tuning knob for small-K dense q8_0 GEMVs (same-binary A/B only; default off = the upstream shape)
++                // small-K dense q8_0 GEMVs: K <= 128 takes the nsg = 1 thread shape (the fused-kernel climb's M6 default);
++                // GGML_METAL_MUL_MV_SMALL_K=0 restores the upstream shape, the variables override the values
+                 {
+-                    static const int sk_max  = getenv("GGML_METAL_MUL_MV_SMALL_K") ? atoi(getenv("GGML_METAL_MUL_MV_SMALL_K")) : 0;
+-                    static const int nsg_ov  = getenv("GGML_METAL_MUL_MV_NSG")     ? atoi(getenv("GGML_METAL_MUL_MV_NSG"))     : 0;
++                    static const int sk_max  = getenv("GGML_METAL_MUL_MV_SMALL_K") ? atoi(getenv("GGML_METAL_MUL_MV_SMALL_K")) : 128;
++                    static const int nsg_ov  = getenv("GGML_METAL_MUL_MV_NSG")     ? atoi(getenv("GGML_METAL_MUL_MV_NSG"))     : 1;
+                     static const int nr0_ov = getenv("GGML_METAL_MUL_MV_NR0")     ? atoi(getenv("GGML_METAL_MUL_MV_NR0"))     : 0;
+                     static bool   printed  = false;
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 1ed3215ea..cb84ba3f6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -17,12 +17,12 @@
+ // ---- Skippy round 34 c6: the dispatch switch ---------------------------------------------
+ 
+ // read once per process: the three c6 patterns, their fused encoders and the dispatch proof line
+-// run only when the variable is set to a non-zero value, so a process without it dispatches exactly
+-// as the build without the c6 patch
++// run unless the variable is set to 0, so a process that sets it to 0 dispatches exactly as the
++// build without the c6 patch
+ bool ggml_metal_c6_dispatch_enabled(void) {
+     static const int on = []() {
+         const char * env = getenv("GGML_METAL_C6_DISPATCH");
+-        return env ? atoi(env) : 0;
++        return env ? atoi(env) : 1;
+     }();
+     return on != 0;
+ }
+@@ -31,13 +31,13 @@ bool ggml_metal_c6_dispatch_enabled(void) {
+ 
+ // ---- Skippy FK round 6: the depth-mix switch ----------------------------------------------
+ 
+-// read once per process: the mix() fusion of one token (pattern, kernel, alloc deps) runs only
+-// when the variable is set to a non-zero value, so a process without it dispatches exactly as
+-// the build without this patch
++// read once per process: the mix() fusion of one token (pattern, kernel, alloc deps) runs unless
++// the variable is set to 0, so a process that sets it to 0 dispatches exactly as the build
++// without this patch
+ bool ggml_metal_mix_depth_enabled(void) {
+     static const int on = []() {
+         const char * env = getenv("GGML_METAL_MIX_DEPTH");
+-        return env ? atoi(env) : 0;
++        return env ? atoi(env) : 1;
+     }();
+     return on != 0;
+ }
+@@ -45,12 +45,11 @@ bool ggml_metal_mix_depth_enabled(void) {
+ // ---- Skippy FK round 8: the four-row depth-mix switch -------------------------------------
+ 
+ // read once per process: the depth mix also takes the k == 4 sites (their softmax is the float4
+-// kernel, whose sum the mix kernel repeats for exactly four rows) only when the variable is set to
+-// a non-zero value
++// kernel, whose sum the mix kernel repeats for exactly four rows) unless the variable is set to 0
+ bool ggml_metal_mix_k4_enabled(void) {
+     static const int on = []() {
+         const char * env = getenv("GGML_METAL_MIX_K4");
+-        return env ? atoi(env) : 0;
++        return env ? atoi(env) : 1;
+     }();
+     return on != 0;
+ }
+@@ -60,12 +59,12 @@ bool ggml_metal_mix_k4_enabled(void) {
+ // ---- Skippy FK round 7: the loop-control tail switch --------------------------------------
+ 
+ // read once per process: the loop-control mix tail fusion (patterns, span match, kernel, alloc
+-// deps) runs only when the variable is set to a non-zero value, so a process without it
+-// dispatches exactly as the build without this patch
++// deps) runs unless the variable is set to 0, so a process that sets it to 0 dispatches exactly
++// as the build without this patch
+ bool ggml_metal_ctrl_tail_enabled(void) {
+     static const int on = []() {
+         const char * env = getenv("GGML_METAL_CTRL_TAIL");
+-        return env ? atoi(env) : 0;
++        return env ? atoi(env) : 1;
+     }();
+     return on != 0;
+ }
+@@ -73,12 +72,12 @@ bool ggml_metal_ctrl_tail_enabled(void) {
+ // ---- Skippy FK round 8: the loop-control gate switch --------------------------------------
+ 
+ // read once per process: the control() blend + norm + weight mul fusion (pattern, check, kernel) runs
+-// only when the variable is set to a non-zero value, so a process without it dispatches exactly as the
+-// build without this patch
++// unless the variable is set to 0, so a process that sets it to 0 dispatches exactly as the build
++// without this patch
+ bool ggml_metal_ctrl_gate_enabled(void) {
+     static const int on = []() {
+         const char * env = getenv("GGML_METAL_CTRL_GATE");
+-        return env ? atoi(env) : 0;
++        return env ? atoi(env) : 1;
+     }();
+     return on != 0;
+ }
+@@ -962,7 +961,7 @@ static bool ggml_metal_fusion_check_ctl_tanh(
+ // the norm, the norm's only reader is the mul, whose other source is an f32 leaf weight of the row's shape. the
+ // fused kernel computes the blend per element exactly as kernel_ctl_tanh_f32 (fp contract off) and then repeats
+ // the reduction and the scaled mul of the norm kernel over the same floats, so the output is bit-identical to the
+-// chain. dormant unless GGML_METAL_CTRL_GATE is set
++// chain. off when GGML_METAL_CTRL_GATE is 0
+ static bool ggml_metal_fusion_check_ctl_gate_norm(
+         const ggml_metal_fusion       * fusion,
+         const ggml_tensor * const     * nodes,
+@@ -2383,7 +2382,7 @@ static bool ggml_metal_fusion_check_mix_tail(
+ // MUL_MAT. the chain is a tree (the concat feeds the scores matmul and, transposed, the weighted
+ // sum), so the pattern is unsafe and this check is the sole validator. the fused kernel reads
+ // cur, the stack and the queries and writes the weighted sum; the states, the scores and the
+-// transposed copy are never materialised. dormant unless GGML_METAL_MIX_DEPTH is set
++// transposed copy are never materialised. off when GGML_METAL_MIX_DEPTH is 0
+ //
+ // when the norm of cur is shared by several mixes of the same layer (the attention mix scores the
+ // same states against the query of every head), it stays on its own and the second pattern
+@@ -2683,7 +2682,7 @@ static bool ggml_metal_fusion_check_mix_depth_shared(
+ // is allocated. the same position-independent match validates the consecutive patterns of the table
+ // (the graph optimizer packs the adjacent sites like any fusion) and the spans, so the skip and the
+ // kernel always agree. the group is a tree, so the patterns are unsafe and the check is the sole
+-// validator. dormant unless GGML_METAL_CTRL_TAIL is set
++// validator. off when GGML_METAL_CTRL_TAIL is 0
+ #define CTRL_TAIL_WINDOW 24
+ // the consumer of the norm is looked for among this many non-empty nodes after it
+ #define CTRL_TAIL_USER_NODES 8
+@@ -3175,7 +3174,7 @@ static bool ggml_metal_fusion_check_conv_store(
+     return true;
+ }
+ 
+-// Skippy round 34 c6 (dormant unless GGML_METAL_C6_DISPATCH is set): the same conv chain with the plain
++// Skippy round 34 c6 (off when GGML_METAL_C6_DISPATCH is 0): the same conv chain with the plain
+ // state store of the single-token path. with cparams.n_rs_seq == 0 the builder stores the last n_cols
+ // inputs with ggml_cpy(last, cell): the cell is one contiguous row of n_cols*channels elements per
+ // sequence and the copy is linear in the source order, so channel ic's n_cols values end up consecutive
+@@ -3328,7 +3327,7 @@ static bool ggml_metal_fusion_check_conv_store_plain(
+     return true;
+ }
+ 
+-// Skippy round 34 c6 (dormant unless GGML_METAL_C6_DISPATCH is set): the inkling2 clip chain.
++// Skippy round 34 c6 (off when GGML_METAL_C6_DISPATCH is 0): the inkling2 clip chain.
+ // clip() is scale(l2_norm(cur, t), t), with a per-channel weight multiply in front of it for q and r.
+ // the fused kernel is the l2_norm kernel with the same reduction, followed by the same multiplies in
+ // the same order, so the chain is bit-identical to the unfused ops. the weight must be one f32 per
+@@ -3628,26 +3627,26 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_SQR_SUM,     ops_sqr_sum,     {},  true, ggml_metal_fusion_check_sqr_sum },
+ 
+     // Skippy round 34 c6: appended, so the indices of the entries above (the fusion stats) do not
+-    // move; dormant unless GGML_METAL_C6_DISPATCH is set (the checks answer false first)
++    // move; off when GGML_METAL_C6_DISPATCH is 0 (the checks answer false first)
+     { GGML_METAL_FUSION_CONV_STORE_PLAIN, ops_conv_store_plain, {}, true, ggml_metal_fusion_check_conv_store_plain },
+     { GGML_METAL_FUSION_L2_SCALE,         ops_l2_scale,         {}, false, ggml_metal_fusion_check_l2_scale },
+     { GGML_METAL_FUSION_MUL_L2_SCALE,     ops_mul_l2_scale,     {}, false, ggml_metal_fusion_check_l2_scale },
+ 
+     // Skippy FK round 6: appended, so the indices of the entries above (the fusion stats) do not
+-    // move; dormant unless GGML_METAL_MIX_DEPTH is set (the check answers false first). the graph
++    // move; off when GGML_METAL_MIX_DEPTH is 0 (the check answers false first). the graph
+     // optimizer interleaves views between the nodes, so the alloc deps of this pattern are
+     // collected from the filtered sequence (ggml_metal_fusion_add_alloc_deps)
+     { GGML_METAL_FUSION_MIX_DEPTH,        ops_mix_depth,        {}, true, ggml_metal_fusion_check_mix_depth },
+     { GGML_METAL_FUSION_MIX_DEPTH_SHARED, ops_mix_depth_shared, {}, true, ggml_metal_fusion_check_mix_depth_shared },
+ 
+     // Skippy FK round 7: appended, so the indices of the entries above (the fusion stats) do not
+-    // move; dormant unless GGML_METAL_CTRL_TAIL is set (the check answers false first). the copies
++    // move; off when GGML_METAL_CTRL_TAIL is 0 (the check answers false first). the copies
+     // stay materialised (the control blend reads them), so they are outputs of the fused kernel
+     { GGML_METAL_FUSION_CTRL_TAIL_CC, ops_ctrl_tail_cc, {0, 1}, true, ggml_metal_fusion_check_ctrl_tail },
+     { GGML_METAL_FUSION_CTRL_TAIL_C,  ops_ctrl_tail_c,  {0},    true, ggml_metal_fusion_check_ctrl_tail },
+ 
+     // Skippy FK round 8: appended, so the indices of the entries above (the fusion stats) do not
+-    // move; dormant unless GGML_METAL_CTRL_GATE is set (the check answers false first). the matcher
++    // move; off when GGML_METAL_CTRL_GATE is 0 (the check answers false first). the matcher
+     // takes the longest match, so these win over the six-node blend when the chain continues
+     { GGML_METAL_FUSION_CTL_GATE_NORM, ops_ctl_gate_norm_a, {}, true, ggml_metal_fusion_check_ctl_gate_norm },
+     { GGML_METAL_FUSION_CTL_GATE_NORM, ops_ctl_gate_norm_b, {}, true, ggml_metal_fusion_check_ctl_gate_norm },
+@@ -3729,8 +3728,8 @@ void ggml_metal_fusion_add_alloc_deps(
+     // Skippy FK round 6: the depth mix matches on the filtered sequence (the graph optimizer
+     // interleaves views between its nodes), so its alloc deps are collected the same way: every
+     // source of every node of the raw span stays alive until the group's last node, which is
+-    // where the fused kernel's output is allocated. dormant with the switch, so a process without
+-    // it plans its memory exactly as the build without this patch
++    // where the fused kernel's output is allocated. dormant when the switch is 0, so a process that
++    // sets it to 0 plans its memory exactly as the build without this patch
+     if (ggml_metal_mix_depth_enabled()) {
+         for (int i = 0; i < gf->n_nodes; ++i) {
+             if (ggml_op_is_empty(gf->nodes[i]->op)) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 192dd7848..5e25150e3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -828,7 +828,7 @@ static void skippy_metal_unfused_count(const ggml_tensor * node) {
+ // ---------------------------------------------------------------------------------------
+ 
+ // ---- skippy c6 instrumentation: per-compute dispatch counters and the once-per-process proof ----
+-//// counted only while GGML_METAL_C6_DISPATCH is set. dispatches = kernel dispatches encoded (a fused
++//// counted only while GGML_METAL_C6_DISPATCH is on. dispatches = kernel dispatches encoded (a fused
+ // group is one); elided = the nodes the fused groups absorbed; c6_* the same for the three c6 patterns
+ // only; chunks = command buffers committed by the chunked encoder (the normal path)
+ struct skippy_metal_dispatch_counts {
