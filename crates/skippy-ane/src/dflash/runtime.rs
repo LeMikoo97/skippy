@@ -1,6 +1,6 @@
 //! Stateful draft execution and lane state for a compiled DFlash profile.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -21,12 +21,13 @@ use skippy_ane_scheduler::ane_scheduler::{
 
 use super::gguf_rows::{GgufOutputHeadProjector, GgufRowMatrix, OutputHeadProjector};
 use super::profile::DFlashProfile;
+use crate::AnePoolConfig;
 
 #[path = "coreml.rs"]
 mod coreml;
 
 #[cfg(any(test, feature = "test-support"))]
-use coreml::MockCoreMlModels;
+use coreml::{BatchedMockOutputs, MockCoreMlModels};
 use coreml::{
     CoreMlExecScratch, CoreMlLaneState, CoreMlModels, OutputKind, PredictOutput, ProposeBucketSpec,
 };
@@ -138,9 +139,14 @@ impl<T: Send> DirectExecSlot<T> {
         }
     }
 
+    fn try_checkout(&self) -> Option<DirectExecCheckout<'_, T>> {
+        NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::SeqCst))
+            .map(|ptr| DirectExecCheckout { slot: self, ptr })
+    }
+
     fn checkout(&self) -> DirectExecCheckout<'_, T> {
-        if let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::SeqCst)) {
-            return DirectExecCheckout { slot: self, ptr };
+        if let Some(checkout) = self.try_checkout() {
+            return checkout;
         }
         let _waiter = WaiterGuard::enter(&self.waiters);
         let mut guard = self
@@ -158,6 +164,33 @@ impl<T: Send> DirectExecSlot<T> {
         };
         drop(guard);
         DirectExecCheckout { slot: self, ptr }
+    }
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+struct DirectExecPool<T: Send> {
+    slots: Vec<DirectExecSlot<T>>,
+    next: AtomicUsize,
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+impl<T: Send> DirectExecPool<T> {
+    fn new(values: Vec<T>) -> Self {
+        Self {
+            slots: values.into_iter().map(DirectExecSlot::new).collect(),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    fn checkout(&self) -> DirectExecCheckout<'_, T> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        for offset in 0..self.slots.len() {
+            let idx = (start + offset) % self.slots.len();
+            if let Some(checkout) = self.slots[idx].try_checkout() {
+                return checkout;
+            }
+        }
+        self.slots[start].checkout()
     }
 }
 
@@ -411,6 +444,61 @@ pub struct AneBodyOutcome {
     pub compute_elapsed: Duration,
 }
 
+impl AneBodyOutcome {
+    /// Pure ANE/Core ML execution duration in microseconds (excluding wait).
+    pub fn compute_us(&self) -> u64 {
+        u64::try_from(self.compute_elapsed.as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Type alias matching batched body proposal API naming.
+pub type AneBodyProposal = AneBodyOutcome;
+
+/// Cooperative per-lane cancellation flag for batched ANE draft requests.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    /// Creates an uncancelled token.
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Wraps an existing shared cancellation flag.
+    pub fn from_atomic(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+
+    /// Triggers cancellation.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once cancellation has been triggered.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Borrows the underlying atomic flag for scheduler / projector seams.
+    pub fn as_atomic(&self) -> &AtomicBool {
+        &self.0
+    }
+}
+
+/// One lane's request inside [`AneDraft::ingest_and_propose_body_batch`].
+#[derive(Clone, Debug)]
+pub struct BatchedBodyRequest {
+    pub seq_id: i32,
+    pub expected_generation: u64,
+    pub clear_before_ingest: Option<u64>,
+    pub pending_ingest: Option<(u64, Vec<i32>, Vec<f32>)>,
+    pub clear_before_propose: Option<u64>,
+    pub anchor: i32,
+    pub anchor_position: u64,
+    pub max_drafts: usize,
+    pub cancel: Option<CancellationToken>,
+}
+
 /// Completed Core ML prediction ready for host-side head projection and token validation
 /// outside ANE scheduler, pool, and lane locks.
 pub struct PendingAneProposal {
@@ -540,9 +628,15 @@ fn truncate_lane(lane: &mut AneLane, truncate_pos: i32) {
     }
 }
 
+fn default_one_batch_lane() -> usize {
+    1
+}
+
 #[derive(Deserialize)]
 struct ProposeBucketMeta {
     function: String,
+    #[serde(default = "default_one_batch_lane")]
+    batch_lanes: usize,
     rows: usize,
 }
 
@@ -562,6 +656,8 @@ struct PackageMetadata {
     rows: usize,
     #[serde(default)]
     propose_buckets: Vec<ProposeBucketMeta>,
+    #[serde(default)]
+    batched_buckets: Vec<ProposeBucketMeta>,
     #[serde(default)]
     ingest_rows: Option<usize>,
     token_output: bool,
@@ -717,11 +813,48 @@ impl ProposeScratchBuffers {
     }
 }
 
+struct BatchedProposeScratchBuffers {
+    rows: usize,
+    features: Vec<u16>,
+    write: Vec<u16>,
+    ctx_cos: Vec<u16>,
+    ctx_sin: Vec<u16>,
+    anchor: Vec<u16>,
+    q_cos: Vec<u16>,
+    q_sin: Vec<u16>,
+    mask: Vec<u16>,
+}
+
+impl BatchedProposeScratchBuffers {
+    fn new(
+        context: usize,
+        batch_lanes: usize,
+        rows: usize,
+        profile: &DFlashProfile,
+    ) -> Result<Self> {
+        let feature_width = profile
+            .feature_width()
+            .context("invalid DFlash feature width")?;
+        Ok(Self {
+            rows,
+            features: vec![0u16; feature_width * batch_lanes * rows],
+            write: vec![0u16; batch_lanes * rows * context],
+            ctx_cos: vec![0u16; batch_lanes * rows * profile.rotary_width],
+            ctx_sin: vec![0u16; batch_lanes * rows * profile.rotary_width],
+            anchor: vec![0u16; profile.width * batch_lanes],
+            q_cos: vec![0u16; batch_lanes * rows * profile.rotary_width],
+            q_sin: vec![0u16; batch_lanes * rows * profile.rotary_width],
+            mask: vec![f16::MIN.to_bits(); batch_lanes * rows * (context + rows)],
+        })
+    }
+}
+
 struct ScratchBuffers {
     anchor: Vec<u16>,
     slots: Vec<Option<i32>>,
     pending_rows: Vec<FeatureRow>,
     propose: Vec<ProposeScratchBuffers>,
+    batched_propose: Vec<BatchedProposeScratchBuffers>,
     ingest: Option<IngestScratchBuffers>,
 }
 
@@ -729,12 +862,19 @@ impl ScratchBuffers {
     fn new(
         context: usize,
         bucket_rows: &[usize],
+        batched_specs: &[(usize, usize)],
         ingest_rows: Option<usize>,
         profile: &DFlashProfile,
     ) -> Result<Self> {
         let propose = bucket_rows
             .iter()
             .map(|&rows| ProposeScratchBuffers::new(context, rows, profile))
+            .collect::<Result<Vec<_>>>()?;
+        let batched_propose = batched_specs
+            .iter()
+            .map(|&(batch_lanes, rows)| {
+                BatchedProposeScratchBuffers::new(context, batch_lanes, rows, profile)
+            })
             .collect::<Result<Vec<_>>>()?;
         let ingest = ingest_rows
             .map(|n| IngestScratchBuffers::new(context, n, profile))
@@ -744,6 +884,7 @@ impl ScratchBuffers {
             slots: vec![None; context],
             pending_rows: Vec::with_capacity(context),
             propose,
+            batched_propose,
             ingest,
         })
     }
@@ -770,7 +911,8 @@ pub struct AneDraft {
     #[cfg(feature = "ane-scheduler")]
     exec_pool: AnePool<DraftExecScratch>,
     #[cfg(not(feature = "ane-scheduler"))]
-    exec_slot: DirectExecSlot<DraftExecScratch>,
+    exec_slot: DirectExecPool<DraftExecScratch>,
+    pool_config: AnePoolConfig,
     #[cfg(feature = "conversion")]
     _package_dir: Option<tempfile::TempDir>,
     context: usize,
@@ -865,6 +1007,7 @@ impl AneDraft {
             mask_token,
             Some(pair.draft),
             pair.target,
+            AnePoolConfig::default(),
             #[cfg(feature = "ane-scheduler")]
             scheduler,
         )?;
@@ -929,6 +1072,7 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
+            AnePoolConfig::default(),
             #[cfg(feature = "ane-scheduler")]
             scheduler,
         )
@@ -954,6 +1098,36 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
+            AnePoolConfig::default(),
+            #[cfg(feature = "ane-scheduler")]
+            AneScheduler::shared_default(),
+        )
+    }
+
+    /// Opens a pre-compiled `.mlmodelc` package with an explicit [`AnePoolConfig`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "standalone Core ML loading takes model, optional embeddings, verification paths, and pool config"
+    )]
+    pub fn from_compiled_with_pool_config(
+        model: &Path,
+        embeddings_path: Option<&Path>,
+        lanes: usize,
+        n_vocab: usize,
+        mask_token: Option<i32>,
+        draft_path: Option<&Path>,
+        target_path: &Path,
+        pool_config: AnePoolConfig,
+    ) -> Result<Self> {
+        Self::open_with_options(
+            model,
+            embeddings_path,
+            lanes,
+            n_vocab,
+            mask_token,
+            draft_path,
+            target_path,
+            pool_config,
             #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         )
@@ -984,16 +1158,44 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
+            AnePoolConfig::default(),
             scheduler,
         )
     }
 
-    #[cfg_attr(
-        feature = "ane-scheduler",
-        expect(
-            clippy::too_many_arguments,
-            reason = "paired GGUF verification requires model, optional embeddings, and source paths"
+    /// Opens a pre-compiled `.mlmodelc` package with an explicit scheduler and [`AnePoolConfig`].
+    #[cfg(feature = "ane-scheduler")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "standalone Core ML loading takes model, optional embeddings, verification paths, scheduler, and pool config"
+    )]
+    pub fn from_compiled_with_scheduler_and_pool(
+        model: &Path,
+        embeddings_path: Option<&Path>,
+        lanes: usize,
+        n_vocab: usize,
+        mask_token: Option<i32>,
+        draft_path: Option<&Path>,
+        target_path: &Path,
+        pool_config: AnePoolConfig,
+        scheduler: Arc<AneScheduler>,
+    ) -> Result<Self> {
+        Self::open_with_options(
+            model,
+            embeddings_path,
+            lanes,
+            n_vocab,
+            mask_token,
+            draft_path,
+            target_path,
+            pool_config,
+            scheduler,
         )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "paired GGUF verification requires model, optional embeddings, source paths, and pool config"
     )]
     fn open_with_options(
         model: &Path,
@@ -1003,6 +1205,7 @@ impl AneDraft {
         mask_token: Option<i32>,
         draft_path: Option<&Path>,
         target_path: &Path,
+        pool_config: AnePoolConfig,
         #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
     ) -> Result<Self> {
         let metadata_path = Path::new(&model).with_extension("json");
@@ -1019,6 +1222,7 @@ impl AneDraft {
         let mut bucket_specs: Vec<ProposeBucketSpec> = if metadata.propose_buckets.is_empty() {
             vec![ProposeBucketSpec {
                 function: None,
+                batch_lanes: 1,
                 rows,
             }]
         } else {
@@ -1027,18 +1231,34 @@ impl AneDraft {
                 .into_iter()
                 .map(|b| ProposeBucketSpec {
                     function: Some(b.function),
+                    batch_lanes: b.batch_lanes.max(1),
                     rows: b.rows,
                 })
                 .collect()
         };
-        bucket_specs.sort_by_key(|b| b.rows);
+        for b in metadata.batched_buckets {
+            if b.batch_lanes < 2 {
+                bail!(
+                    "ANE DFlash batched bucket has invalid batch_lanes {}",
+                    b.batch_lanes
+                );
+            }
+            bucket_specs.push(ProposeBucketSpec {
+                function: Some(b.function),
+                batch_lanes: b.batch_lanes,
+                rows: b.rows,
+            });
+        }
+        bucket_specs.sort_by_key(|b| (b.batch_lanes, b.rows));
         #[cfg(feature = "ane-scheduler")]
         let max_bucket_rows = bucket_specs
-            .last()
+            .iter()
+            .filter(|b| b.batch_lanes == 1)
             .map(|b| b.rows)
-            .context("ANE DFlash package defines no propose buckets")?;
-        if bucket_specs.is_empty() {
-            bail!("ANE DFlash package defines no propose buckets");
+            .max()
+            .context("ANE DFlash package defines no B=1 propose buckets")?;
+        if !bucket_specs.iter().any(|b| b.batch_lanes == 1) {
+            bail!("ANE DFlash package defines no B=1 propose buckets");
         }
         let ingest_rows = metadata.ingest_rows.filter(|&n| n > rows && n <= context);
         let profile = metadata.profile;
@@ -1109,9 +1329,10 @@ impl AneDraft {
         } else {
             None
         };
-        let (coreml, coreml_scratch, coreml_states) = CoreMlModels::open(
+        let (coreml, coreml_scratches, coreml_states) = CoreMlModels::open(
             model,
             lanes,
+            pool_config.runner_pool_capacity.get(),
             context,
             &bucket_specs,
             ingest_rows,
@@ -1119,11 +1340,23 @@ impl AneDraft {
             &profile,
         )?;
         let bucket_rows = coreml.bucket_rows();
-        let host_scratch = ScratchBuffers::new(context, &bucket_rows, ingest_rows, &profile)?;
-        let exec_scratch = DraftExecScratch {
-            host: host_scratch,
-            coreml: coreml_scratch,
-        };
+        let batched_specs = coreml.batched_bucket_specs();
+        let exec_scratches = coreml_scratches
+            .into_iter()
+            .map(|coreml_scratch| {
+                let host = ScratchBuffers::new(
+                    context,
+                    &bucket_rows,
+                    &batched_specs,
+                    ingest_rows,
+                    &profile,
+                )?;
+                Ok(DraftExecScratch {
+                    host,
+                    coreml: coreml_scratch,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let max_proposals = coreml.max_proposals();
         #[cfg(feature = "ane-scheduler")]
         let model_key = ane_model_key_for_package(
@@ -1135,10 +1368,10 @@ impl AneDraft {
         );
         #[cfg(feature = "ane-scheduler")]
         let exec_pool = scheduler
-            .pool(model_key, vec![exec_scratch])
+            .pool(model_key, exec_scratches)
             .context("register ANE DFlash execution pool")?;
         #[cfg(not(feature = "ane-scheduler"))]
-        let exec_slot = DirectExecSlot::new(exec_scratch);
+        let exec_slot = DirectExecPool::new(exec_scratches);
         let lanes = coreml_states
             .into_iter()
             .map(|coreml_state| {
@@ -1166,6 +1399,7 @@ impl AneDraft {
             exec_pool,
             #[cfg(not(feature = "ane-scheduler"))]
             exec_slot,
+            pool_config,
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context,
@@ -1173,6 +1407,18 @@ impl AneDraft {
             max_proposals,
             lanes,
         })
+    }
+
+    pub fn pool_config(&self) -> AnePoolConfig {
+        self.pool_config
+    }
+
+    pub fn supported_batch_lanes(&self) -> Vec<usize> {
+        self.coreml.supported_batch_lanes()
+    }
+
+    pub fn has_batched_bucket(&self, batch_lanes: usize, rows: usize) -> bool {
+        self.coreml.has_batched_bucket(batch_lanes, rows)
     }
 
     pub fn max_proposals(&self) -> usize {
@@ -1220,10 +1466,10 @@ impl AneDraft {
 
     #[cfg(feature = "ane-scheduler")]
     pub fn ane_request(&self) -> AneRequest {
-        AneRequest::new(self.model_key, AneWorkload::CoreMlGraph)
+        AneRequest::new(self.model_key, AneWorkload::SpeculativeDraft)
             .with_priority(AnePriority::Interactive)
             .with_units(self.cost_units)
-            .with_exclusive_model(true)
+            .with_exclusive_model(self.pool_config.is_exclusive_model())
             .with_cpu_fallback(false)
             .with_resident_warm(self.resident_warm.load(Ordering::Relaxed))
     }
@@ -1555,6 +1801,525 @@ impl AneDraft {
         }))
     }
 
+    /// Executes a batch of lane body proposals across one or more `B`-lane Core ML
+    /// invocations (`propose_b{B}_r{R}`), transparently falling back to `B=1` when
+    /// `requests.len() == 1` or no matching `B` bucket exists.
+    ///
+    /// Guarantees per-lane generation fencing, per-lane cancellation and error
+    /// isolation, deadlock-free ascending-lane checkout, and pure post-wait
+    /// `compute_elapsed` / `compute_us()` attribution.
+    pub fn ingest_and_propose_body_batch(
+        &self,
+        requests: Vec<BatchedBodyRequest>,
+    ) -> Vec<Result<Option<AneBodyProposal>>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let total = requests.len();
+        let mut results: Vec<Option<Result<Option<AneBodyProposal>>>> =
+            (0..total).map(|_| None).collect();
+        let (mut primary, overflow) = self.preflight_batch_requests(requests, &mut results);
+
+        let mut supported = self.coreml.supported_batch_lanes();
+        supported.sort_unstable_by(|a, b| b.cmp(a));
+
+        while !primary.is_empty() {
+            let batch_b = if primary.len() == 1 {
+                None
+            } else {
+                supported.iter().copied().find(|&b| b <= primary.len())
+            };
+            match batch_b {
+                Some(b) => {
+                    let mut group: Vec<ValidBatchRequest> = primary.drain(..b).collect();
+                    group.sort_unstable_by_key(|r| r.lane_idx);
+                    self.execute_batched_group(group, &mut results);
+                }
+                None => {
+                    let item = primary.remove(0);
+                    let idx = item.idx;
+                    results[idx] = Some(self.run_solo_request(item));
+                }
+            }
+        }
+
+        for item in overflow {
+            let idx = item.idx;
+            results[idx] = Some(self.run_solo_request(item));
+        }
+
+        results
+            .into_iter()
+            .map(|entry| entry.unwrap_or_else(|| Err(anyhow!("missing ANE batch lane result"))))
+            .collect()
+    }
+
+    fn preflight_batch_requests(
+        &self,
+        requests: Vec<BatchedBodyRequest>,
+        results: &mut [Option<Result<Option<AneBodyProposal>>>],
+    ) -> (Vec<ValidBatchRequest>, Vec<ValidBatchRequest>) {
+        let mut primary = Vec::with_capacity(requests.len());
+        let mut overflow = Vec::new();
+        let mut seen_lanes = HashSet::with_capacity(requests.len());
+
+        for (idx, req) in requests.into_iter().enumerate() {
+            let Ok(lane_idx) = self.lane_index(req.seq_id) else {
+                results[idx] = Some(Ok(None));
+                continue;
+            };
+            if self.lanes[lane_idx].generation() != req.expected_generation {
+                results[idx] = Some(Ok(None));
+                continue;
+            }
+            if req
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                results[idx] = Some(Err(anyhow!("ANE DFlash body proposal cancelled")));
+                continue;
+            }
+            let anchor_position = match i32::try_from(req.anchor_position)
+                .context("ANE DFlash anchor position exceeds i32::MAX")
+                .and_then(|pos| {
+                    self.validate_propose_inputs(req.seq_id, pos, req.max_drafts)?;
+                    Ok(pos)
+                }) {
+                Ok(pos) => pos,
+                Err(err) => {
+                    results[idx] = Some(Err(err));
+                    continue;
+                }
+            };
+            let ingest_width = match req.pending_ingest.as_ref() {
+                Some((_, positions, features)) if !positions.is_empty() => {
+                    match self
+                        .profile
+                        .feature_width()
+                        .context("invalid DFlash feature width")
+                        .and_then(|width| {
+                            validate_pending_rows(width, features, positions)?;
+                            Ok(Some(width))
+                        }) {
+                        Ok(w) => w,
+                        Err(err) => {
+                            results[idx] = Some(Err(err));
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let valid = ValidBatchRequest {
+                idx,
+                lane_idx,
+                anchor_position,
+                ingest_width,
+                req,
+            };
+            if seen_lanes.insert(lane_idx) {
+                primary.push(valid);
+            } else {
+                overflow.push(valid);
+            }
+        }
+
+        (primary, overflow)
+    }
+
+    fn execute_batched_group(
+        &self,
+        group: Vec<ValidBatchRequest>,
+        results: &mut [Option<Result<Option<AneBodyProposal>>>],
+    ) {
+        #[cfg(feature = "ane-scheduler")]
+        {
+            let grant = match schedule_ane_grant(&self.scheduler, self.ane_request(), None) {
+                Ok(grant) => grant,
+                Err(err) => {
+                    for item in group {
+                        results[item.idx] = Some(Err(anyhow!("{err}")));
+                    }
+                    return;
+                }
+            };
+            if let Err(err) = self.exec_pool.run_with(grant, |scratch, _grant| {
+                self.execute_batched_checked_out(scratch, group, results);
+            }) {
+                // Only hit if the pool itself is unavailable; `results` already populated otherwise.
+                for slot in results.iter_mut() {
+                    if slot.is_none() {
+                        *slot = Some(Err(anyhow!(
+                            "check out ANE DFlash execution scratch: {err}"
+                        )));
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "ane-scheduler"))]
+        {
+            let mut scratch = self.exec_slot.checkout();
+            self.execute_batched_checked_out(&mut scratch, group, results);
+        }
+    }
+
+    fn execute_batched_checked_out(
+        &self,
+        scratch: &mut DraftExecScratch,
+        group: Vec<ValidBatchRequest>,
+        results: &mut [Option<Result<Option<AneBodyProposal>>>],
+    ) {
+        let batch_b = group.len();
+        let mut active: Vec<(ValidBatchRequest, CheckedOutLane<'_>)> = Vec::with_capacity(batch_b);
+        for item in group {
+            let lane = self.lanes[item.lane_idx].checkout_blocking(&self.coreml);
+            if self.lanes[item.lane_idx].generation() != item.req.expected_generation {
+                results[item.idx] = Some(Ok(None));
+                continue;
+            }
+            if item
+                .req
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                results[item.idx] = Some(Err(anyhow!("ANE DFlash body proposal cancelled")));
+                continue;
+            }
+            active.push((item, lane));
+        }
+
+        if active.len() < batch_b {
+            for (item, mut lane) in active {
+                let idx = item.idx;
+                results[idx] = Some(self.run_checked_out_solo(scratch, item, &mut lane));
+            }
+            return;
+        }
+
+        let compute_started = Instant::now();
+        for (item, lane) in &mut active {
+            if let Some(from) = item.req.clear_before_ingest {
+                truncate_lane(lane, i32::try_from(from).unwrap_or(i32::MAX));
+            }
+            if let (Some(width), Some((_, positions, features))) =
+                (item.ingest_width, item.req.pending_ingest.as_ref())
+                && let Err(err) =
+                    buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)
+            {
+                let idx = item.idx;
+                results[idx] = Some(Err(err));
+            }
+            if let Some(from) = item.req.clear_before_propose {
+                truncate_lane(lane, i32::try_from(from).unwrap_or(i32::MAX));
+            }
+        }
+
+        // If any lane errored during buffering, drop it and run the rest solo.
+        if active.iter().any(|(item, _)| results[item.idx].is_some()) {
+            for (item, mut lane) in active {
+                let idx = item.idx;
+                if results[idx].is_none() {
+                    results[idx] = Some(self.run_checked_out_solo(scratch, item, &mut lane));
+                }
+            }
+            return;
+        }
+
+        let max_needed = active
+            .iter()
+            .map(|(item, lane)| {
+                item.req
+                    .max_drafts
+                    .max(lane.pending.len().saturating_sub(1))
+                    .min(self.max_proposals)
+            })
+            .max()
+            .unwrap_or(0);
+        let Some(batched_idx) = self.coreml.batched_bucket_index_for(batch_b, max_needed) else {
+            for (item, mut lane) in active {
+                let idx = item.idx;
+                results[idx] = Some(self.run_checked_out_solo(scratch, item, &mut lane));
+            }
+            return;
+        };
+        let bucket_rows = scratch.host.batched_propose[batched_idx].rows;
+        if bucket_rows.saturating_sub(1) < max_needed {
+            for (item, mut lane) in active {
+                let idx = item.idx;
+                results[idx] = Some(self.run_checked_out_solo(scratch, item, &mut lane));
+            }
+            return;
+        }
+
+        let mut ingest_elapsed_per_lane = vec![Duration::ZERO; batch_b];
+        for (slot, (item, lane)) in active.iter_mut().enumerate() {
+            if lane.pending.len() > bucket_rows {
+                let ing_started = Instant::now();
+                if let Err(err) = self.drain_excess_pending_for_batch(scratch, lane, bucket_rows) {
+                    results[item.idx] = Some(Err(err));
+                    break;
+                }
+                ingest_elapsed_per_lane[slot] = ing_started.elapsed();
+            }
+            if item
+                .req
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                results[item.idx] = Some(Err(anyhow!("ANE DFlash body proposal cancelled")));
+                break;
+            }
+        }
+        if active.iter().any(|(item, _)| results[item.idx].is_some()) {
+            for (item, mut lane) in active {
+                let idx = item.idx;
+                if results[idx].is_none() {
+                    results[idx] = Some(self.run_checked_out_solo(scratch, item, &mut lane));
+                }
+            }
+            return;
+        }
+
+        let feature_width = match self
+            .profile
+            .feature_width()
+            .context("invalid DFlash feature width")
+        {
+            Ok(w) => w,
+            Err(err) => {
+                let msg = format!("{err}");
+                for (item, _) in active {
+                    results[item.idx] = Some(Err(anyhow!("{msg}")));
+                }
+                return;
+            }
+        };
+        let width = self.profile.width;
+        let rotary_width = self.profile.rotary_width;
+        let mut staged_slots = Vec::with_capacity(batch_b);
+        let mut solo_propose =
+            match ProposeScratchBuffers::new(self.context, bucket_rows, &self.profile) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    let msg = format!("{err}");
+                    for (item, _) in active {
+                        results[item.idx] = Some(Err(anyhow!("{msg}")));
+                    }
+                    return;
+                }
+            };
+
+        for (slot_idx, (item, lane)) in active.iter_mut().enumerate() {
+            scratch.host.slots.copy_from_slice(&lane.slots);
+            let contiguous_pending = lane.pending.make_contiguous();
+            if let Err(err) = self.prepare_lane_propose_inputs(
+                &mut scratch.host.slots,
+                &mut solo_propose,
+                item.anchor_position,
+                contiguous_pending,
+            ) {
+                results[item.idx] = Some(Err(err));
+                break;
+            }
+            if let Err(err) = self
+                .embeddings
+                .read_into(item.req.anchor, &mut scratch.host.anchor)
+            {
+                results[item.idx] = Some(Err(err));
+                break;
+            }
+            staged_slots.push(scratch.host.slots.clone());
+
+            let batched_buf = &mut scratch.host.batched_propose[batched_idx];
+            for c in 0..feature_width {
+                let src_off = c * bucket_rows;
+                let dst_off = c * (batch_b * bucket_rows) + slot_idx * bucket_rows;
+                batched_buf.features[dst_off..dst_off + bucket_rows]
+                    .copy_from_slice(&solo_propose.features[src_off..src_off + bucket_rows]);
+            }
+            let write_len = bucket_rows * self.context;
+            batched_buf.write[slot_idx * write_len..(slot_idx + 1) * write_len]
+                .copy_from_slice(&solo_propose.write);
+            let rope_len = bucket_rows * rotary_width;
+            batched_buf.ctx_cos[slot_idx * rope_len..(slot_idx + 1) * rope_len]
+                .copy_from_slice(&solo_propose.ctx_cos);
+            batched_buf.ctx_sin[slot_idx * rope_len..(slot_idx + 1) * rope_len]
+                .copy_from_slice(&solo_propose.ctx_sin);
+            batched_buf.q_cos[slot_idx * rope_len..(slot_idx + 1) * rope_len]
+                .copy_from_slice(&solo_propose.q_cos);
+            batched_buf.q_sin[slot_idx * rope_len..(slot_idx + 1) * rope_len]
+                .copy_from_slice(&solo_propose.q_sin);
+            let mask_len = bucket_rows * (self.context + bucket_rows);
+            batched_buf.mask[slot_idx * mask_len..(slot_idx + 1) * mask_len]
+                .copy_from_slice(&solo_propose.mask);
+            for c in 0..width {
+                batched_buf.anchor[c * batch_b + slot_idx] = scratch.host.anchor[c];
+            }
+        }
+        if active.iter().any(|(item, _)| results[item.idx].is_some()) {
+            for (item, mut lane) in active {
+                let idx = item.idx;
+                if results[idx].is_none() {
+                    results[idx] = Some(self.run_checked_out_solo(scratch, item, &mut lane));
+                }
+            }
+            return;
+        }
+
+        let batched_result = crate::trace_span("ane.dflash.coreml_predict_batched", || {
+            let mut state_refs: Vec<&mut CoreMlLaneState> = active
+                .iter_mut()
+                .map(|(_, lane)| &mut lane.coreml_state)
+                .collect();
+            let batched_buf = &scratch.host.batched_propose[batched_idx];
+            self.coreml.predict_batched(
+                &mut scratch.coreml,
+                &mut state_refs,
+                batched_idx,
+                &batched_buf.features,
+                &batched_buf.write,
+                &batched_buf.ctx_cos,
+                &batched_buf.ctx_sin,
+                &batched_buf.anchor,
+                &batched_buf.q_cos,
+                &batched_buf.q_sin,
+                &batched_buf.mask,
+            )
+        });
+
+        match batched_result {
+            Ok(raw_outputs) => {
+                #[cfg(feature = "ane-scheduler")]
+                self.resident_warm.store(true, Ordering::Relaxed);
+                let compute_elapsed = compute_started.elapsed();
+                for (((item, mut lane), raw), (new_slots, ingest_elapsed)) in active
+                    .into_iter()
+                    .zip(raw_outputs)
+                    .zip(staged_slots.into_iter().zip(ingest_elapsed_per_lane))
+                {
+                    lane.slots.copy_from_slice(&new_slots);
+                    lane.pending.clear();
+                    let pending = PendingAneProposal {
+                        raw,
+                        output_projector: self.output_projector.clone(),
+                        max_tokens: item.req.max_drafts,
+                        vocabulary: self.profile.vocabulary,
+                        ingest_elapsed,
+                    };
+                    results[item.idx] = Some(pending.into_output().map(|output| {
+                        Some(AneBodyOutcome {
+                            output,
+                            compute_elapsed,
+                        })
+                    }));
+                }
+            }
+            Err(err) => {
+                let msg = format!("{err}");
+                for (item, _) in active {
+                    results[item.idx] = Some(Err(anyhow!("{msg}")));
+                }
+            }
+        }
+    }
+
+    fn drain_excess_pending_for_batch(
+        &self,
+        scratch: &mut DraftExecScratch,
+        lane: &mut AneLane,
+        bucket_rows: usize,
+    ) -> Result<()> {
+        let mut pending_rows = std::mem::take(&mut scratch.host.pending_rows);
+        let res = crate::trace_span("ane.dflash.ingest", || -> Result<()> {
+            if let Some(chunk_rows) = scratch.host.ingest.as_ref().map(|ing| ing.rows) {
+                while lane.pending.len() > bucket_rows {
+                    let take = lane.pending.len().min(chunk_rows);
+                    pending_rows.clear();
+                    pending_rows.extend(lane.pending.drain(..take));
+                    self.run_ingest_chunk(scratch, lane, &pending_rows)?;
+                }
+            } else {
+                let fallback_idx = self.coreml.bucket_index_for(bucket_rows.saturating_sub(1));
+                let fallback_rows = scratch.host.propose[fallback_idx].rows;
+                while lane.pending.len() > bucket_rows {
+                    pending_rows.clear();
+                    pending_rows.extend(lane.pending.drain(..fallback_rows));
+                    let _ = self.run_predict(scratch, lane, fallback_idx, 0, 0, &pending_rows)?;
+                }
+            }
+            Ok(())
+        });
+        pending_rows.clear();
+        scratch.host.pending_rows = pending_rows;
+        res
+    }
+
+    fn run_solo_request(&self, item: ValidBatchRequest) -> Result<Option<AneBodyProposal>> {
+        let cancel_flag = item.req.cancel.as_ref().map(CancellationToken::as_atomic);
+        let pending_arg = item
+            .req
+            .pending_ingest
+            .as_ref()
+            .map(|(end, pos, feat)| (*end, pos.as_slice(), feat.as_slice()));
+        self.ingest_and_propose_body(
+            item.req.seq_id,
+            item.req.expected_generation,
+            item.req.clear_before_ingest,
+            pending_arg,
+            item.req.clear_before_propose,
+            item.req.anchor,
+            item.req.anchor_position,
+            item.req.max_drafts,
+            cancel_flag,
+        )
+    }
+
+    fn run_checked_out_solo(
+        &self,
+        scratch: &mut DraftExecScratch,
+        item: ValidBatchRequest,
+        lane: &mut AneLane,
+    ) -> Result<Option<AneBodyProposal>> {
+        if self.lanes[item.lane_idx].generation() != item.req.expected_generation {
+            return Ok(None);
+        }
+        if item
+            .req
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            bail!("ANE DFlash body proposal cancelled");
+        }
+        let compute_started = Instant::now();
+        if let Some(from) = item.req.clear_before_ingest {
+            truncate_lane(lane, i32::try_from(from).unwrap_or(i32::MAX));
+        }
+        if let (Some(width), Some((_, positions, features))) =
+            (item.ingest_width, item.req.pending_ingest.as_ref())
+        {
+            buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
+        }
+        if let Some(from) = item.req.clear_before_propose {
+            truncate_lane(lane, i32::try_from(from).unwrap_or(i32::MAX));
+        }
+        let pending = self.propose_checked_out_lane(
+            scratch,
+            lane,
+            item.anchor_position,
+            item.req.anchor,
+            item.req.max_drafts,
+        )?;
+        let output = pending.into_output()?;
+        Ok(Some(AneBodyOutcome {
+            output,
+            compute_elapsed: compute_started.elapsed(),
+        }))
+    }
+
     fn propose_ane_inner(
         &self,
         scratch: &mut DraftExecScratch,
@@ -1714,6 +2479,58 @@ impl AneDraft {
         Ok(())
     }
 
+    fn prepare_lane_propose_inputs(
+        &self,
+        slots: &mut [Option<i32>],
+        propose: &mut ProposeScratchBuffers,
+        anchor_position: i32,
+        rows: &[FeatureRow],
+    ) -> Result<()> {
+        let context = self.context;
+        let block_rows = propose.rows;
+        prepare_context_inputs(
+            rows,
+            context,
+            block_rows,
+            self.profile.rotary_width,
+            self.profile.rope_base,
+            slots,
+            &mut propose.features,
+            &mut propose.write,
+            &mut propose.ctx_positions,
+            &mut propose.ctx_cos,
+            &mut propose.ctx_sin,
+        )?;
+        for (index, slot) in propose.query_positions.iter_mut().enumerate() {
+            *slot = anchor_position + index as i32;
+        }
+        rope_into(
+            &propose.query_positions,
+            self.profile.rotary_width,
+            self.profile.rope_base,
+            &mut propose.q_cos,
+            &mut propose.q_sin,
+        );
+        propose.mask.fill(f16::MIN.to_bits());
+        for row in 0..block_rows {
+            let offset = row * (context + block_rows);
+            for (slot, position) in slots.iter().enumerate() {
+                if position.is_some_and(|position| {
+                    position < anchor_position && position >= anchor_position - context as i32
+                }) {
+                    propose.mask[offset + slot] = f16::ZERO.to_bits();
+                }
+            }
+            let visible = if self.profile.causal {
+                row + 1
+            } else {
+                block_rows
+            };
+            propose.mask[offset + context..offset + context + visible].fill(f16::ZERO.to_bits());
+        }
+        Ok(())
+    }
+
     fn run_predict(
         &self,
         scratch: &mut DraftExecScratch,
@@ -1723,53 +2540,15 @@ impl AneDraft {
         anchor: i32,
         rows: &[FeatureRow],
     ) -> Result<PredictOutput> {
-        let context = self.context;
-        let block_rows = scratch.host.propose[bucket_index].rows;
         crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
             let propose = &mut scratch.host.propose[bucket_index];
             scratch.host.slots.copy_from_slice(&lane.slots);
-            prepare_context_inputs(
-                rows,
-                context,
-                block_rows,
-                self.profile.rotary_width,
-                self.profile.rope_base,
+            self.prepare_lane_propose_inputs(
                 &mut scratch.host.slots,
-                &mut propose.features,
-                &mut propose.write,
-                &mut propose.ctx_positions,
-                &mut propose.ctx_cos,
-                &mut propose.ctx_sin,
-            )?;
-            for (index, slot) in propose.query_positions.iter_mut().enumerate() {
-                *slot = anchor_position + index as i32;
-            }
-            rope_into(
-                &propose.query_positions,
-                self.profile.rotary_width,
-                self.profile.rope_base,
-                &mut propose.q_cos,
-                &mut propose.q_sin,
-            );
-            propose.mask.fill(f16::MIN.to_bits());
-            for row in 0..block_rows {
-                let offset = row * (context + block_rows);
-                for (slot, position) in scratch.host.slots.iter().enumerate() {
-                    if position.is_some_and(|position| {
-                        position < anchor_position && position >= anchor_position - context as i32
-                    }) {
-                        propose.mask[offset + slot] = f16::ZERO.to_bits();
-                    }
-                }
-                let visible = if self.profile.causal {
-                    row + 1
-                } else {
-                    block_rows
-                };
-                propose.mask[offset + context..offset + context + visible]
-                    .fill(f16::ZERO.to_bits());
-            }
-            Ok(())
+                propose,
+                anchor_position,
+                rows,
+            )
         })?;
         crate::trace_span("ane.dflash.embed_read", || {
             self.embeddings.read_into(anchor, &mut scratch.host.anchor)
@@ -1894,10 +2673,26 @@ fn test_scheduler_for_mock() -> Arc<AneScheduler> {
     })
 }
 
+struct ValidBatchRequest {
+    idx: usize,
+    lane_idx: usize,
+    anchor_position: i32,
+    ingest_width: Option<usize>,
+    req: BatchedBodyRequest,
+}
+
 #[cfg(any(test, feature = "test-support"))]
-fn build_mock_draft_with_lanes(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared mock builder parameterises lanes, pool config, and batched hooks"
+)]
+fn build_mock_draft_full(
     lanes: usize,
+    pool_config: AnePoolConfig,
+    batched_buckets: Vec<(usize, usize)>,
     on_predict: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_predict_batched: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+    batched_canned_outputs: Option<BatchedMockOutputs>,
     output_projector: Option<Arc<dyn OutputHeadProjector>>,
     #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
 ) -> Result<(tempfile::TempDir, AneDraft)> {
@@ -1907,10 +2702,11 @@ fn build_mock_draft_with_lanes(
     std::fs::write(&embeddings_path, vec![0u8; vocab * width * 2])?;
     let embeddings = EmbeddingTable::open(&embeddings_path, vocab, width)?;
     let profile = test_profile_for_mock(width, vocab, rows)?;
-    let (coreml, coreml_scratch, coreml_states) = CoreMlModels::from_mock(
+    let (coreml, coreml_scratches, coreml_states) = CoreMlModels::from_mock(
         MockCoreMlModels {
             output_kind: OutputKind::HiddenStates,
             bucket_rows: vec![rows],
+            batched_buckets: batched_buckets.clone(),
             ingest_rows: None,
             canned_output: PredictOutput::HiddenStates {
                 rows: rows - 1,
@@ -1918,25 +2714,33 @@ fn build_mock_draft_with_lanes(
                 data: vec![0.25; (rows - 1) * width],
             },
             on_predict,
+            on_predict_batched,
+            batched_canned_outputs,
             on_ingest: None,
             on_new_state: None,
         },
         lanes,
+        pool_config.runner_pool_capacity.get(),
     );
-    let host_scratch = ScratchBuffers::new(context, &[rows], None, &profile)?;
-    let exec_scratch = DraftExecScratch {
-        host: host_scratch,
-        coreml: coreml_scratch,
-    };
+    let exec_scratches = coreml_scratches
+        .into_iter()
+        .map(|coreml_scratch| {
+            let host = ScratchBuffers::new(context, &[rows], &batched_buckets, None, &profile)?;
+            Ok(DraftExecScratch {
+                host,
+                coreml: coreml_scratch,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let max_proposals = coreml.max_proposals();
     #[cfg(feature = "ane-scheduler")]
     let model_key = AneModelKey::from_name("mock-dflash");
     #[cfg(feature = "ane-scheduler")]
     let exec_pool = scheduler
-        .pool(model_key, vec![exec_scratch])
+        .pool(model_key, exec_scratches)
         .context("register mock ANE DFlash execution pool")?;
     #[cfg(not(feature = "ane-scheduler"))]
-    let exec_slot = DirectExecSlot::new(exec_scratch);
+    let exec_slot = DirectExecPool::new(exec_scratches);
     let lanes = coreml_states
         .into_iter()
         .map(|coreml_state| {
@@ -1965,6 +2769,7 @@ fn build_mock_draft_with_lanes(
             exec_pool,
             #[cfg(not(feature = "ane-scheduler"))]
             exec_slot,
+            pool_config,
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context,
@@ -1973,6 +2778,26 @@ fn build_mock_draft_with_lanes(
             lanes,
         },
     ))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn build_mock_draft_with_lanes(
+    lanes: usize,
+    on_predict: Option<Arc<dyn Fn() + Send + Sync>>,
+    output_projector: Option<Arc<dyn OutputHeadProjector>>,
+    #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
+) -> Result<(tempfile::TempDir, AneDraft)> {
+    build_mock_draft_full(
+        lanes,
+        AnePoolConfig::default(),
+        Vec::new(),
+        on_predict,
+        None,
+        None,
+        output_projector,
+        #[cfg(feature = "ane-scheduler")]
+        scheduler,
+    )
 }
 
 #[expect(
@@ -2124,6 +2949,7 @@ mod tests {
             Some(1),
             Some(&draft),
             &target,
+            AnePoolConfig::default(),
             #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         ) else {
@@ -2366,6 +3192,7 @@ mod runtime_tests {
             Some(1),
             Some(&draft),
             &target,
+            AnePoolConfig::default(),
             #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         ) else {
@@ -2413,6 +3240,7 @@ mod runtime_tests {
             Some(1),
             Some(&draft),
             &target,
+            AnePoolConfig::default(),
             #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         ) else {
@@ -2966,10 +3794,11 @@ mod runtime_tests {
         let profile = test_profile(2, 4, 3)?;
         let panic_on_new_state = Arc::new(AtomicBool::new(false));
         let panic_flag = Arc::clone(&panic_on_new_state);
-        let (coreml, coreml_scratch, coreml_states) = CoreMlModels::from_mock(
+        let (coreml, mut coreml_scratches, coreml_states) = CoreMlModels::from_mock(
             MockCoreMlModels {
                 output_kind: OutputKind::HiddenStates,
                 bucket_rows: vec![3],
+                batched_buckets: Vec::new(),
                 ingest_rows: None,
                 canned_output: PredictOutput::HiddenStates {
                     rows: 2,
@@ -2977,6 +3806,8 @@ mod runtime_tests {
                     data: vec![0.25; 4],
                 },
                 on_predict: None,
+                on_predict_batched: None,
+                batched_canned_outputs: None,
                 on_ingest: None,
                 on_new_state: Some(Arc::new(move || {
                     if panic_flag.load(Ordering::SeqCst) {
@@ -2985,11 +3816,12 @@ mod runtime_tests {
                 })),
             },
             1,
+            1,
         );
-        let host_scratch = ScratchBuffers::new(8, &[3], None, &profile)?;
+        let host_scratch = ScratchBuffers::new(8, &[3], &[], None, &profile)?;
         let exec_scratch = DraftExecScratch {
             host: host_scratch,
-            coreml: coreml_scratch,
+            coreml: coreml_scratches.remove(0),
         };
         #[cfg(feature = "ane-scheduler")]
         let scheduler = test_scheduler();
@@ -3022,7 +3854,8 @@ mod runtime_tests {
             #[cfg(feature = "ane-scheduler")]
             exec_pool,
             #[cfg(not(feature = "ane-scheduler"))]
-            exec_slot: DirectExecSlot::new(exec_scratch),
+            exec_slot: DirectExecPool::new(vec![exec_scratch]),
+            pool_config: AnePoolConfig::default(),
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context: 8,
@@ -3135,26 +3968,30 @@ mod runtime_tests {
         let predict_calls = Arc::new(AtomicUsize::new(0));
         let ingest_counter = Arc::clone(&ingest_calls);
         let predict_counter = Arc::clone(&predict_calls);
-        let (coreml, coreml_scratch, coreml_states) = CoreMlModels::from_mock(
+        let (coreml, mut coreml_scratches, coreml_states) = CoreMlModels::from_mock(
             MockCoreMlModels {
                 output_kind: OutputKind::Tokens,
                 bucket_rows: bucket_rows.clone(),
+                batched_buckets: Vec::new(),
                 ingest_rows,
                 canned_output: PredictOutput::Tokens(vec![1, 2, 1, 2, 1, 2]),
                 on_predict: Some(Arc::new(move || {
                     predict_counter.fetch_add(1, Ordering::SeqCst);
                 })),
+                on_predict_batched: None,
+                batched_canned_outputs: None,
                 on_ingest: Some(Arc::new(move || {
                     ingest_counter.fetch_add(1, Ordering::SeqCst);
                 })),
                 on_new_state: None,
             },
             1,
+            1,
         );
-        let host_scratch = ScratchBuffers::new(context, &bucket_rows, ingest_rows, &profile)?;
+        let host_scratch = ScratchBuffers::new(context, &bucket_rows, &[], ingest_rows, &profile)?;
         let exec_scratch = DraftExecScratch {
             host: host_scratch,
-            coreml: coreml_scratch,
+            coreml: coreml_scratches.remove(0),
         };
         #[cfg(feature = "ane-scheduler")]
         let scheduler = test_scheduler();
@@ -3187,7 +4024,8 @@ mod runtime_tests {
             #[cfg(feature = "ane-scheduler")]
             exec_pool,
             #[cfg(not(feature = "ane-scheduler"))]
-            exec_slot: DirectExecSlot::new(exec_scratch),
+            exec_slot: DirectExecPool::new(vec![exec_scratch]),
+            pool_config: AnePoolConfig::default(),
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context,
@@ -3209,6 +4047,661 @@ mod runtime_tests {
         assert_eq!(tokens, vec![1, 2]);
         assert_eq!(ingest_calls.load(Ordering::SeqCst), 1);
         assert_eq!(predict_calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_metadata_parses_with_and_without_batched_buckets() -> Result<()> {
+        let legacy_json = serde_json::json!({
+            "format_version": 4,
+            "draft_sha256": "abc",
+            "target_fingerprint": "fp",
+            "context": 8,
+            "rows": 3,
+            "propose_buckets": [{ "function": "main", "rows": 3 }],
+            "token_output": false,
+            "body_only": true,
+            "taps": [0],
+            "profile": test_profile_for_mock(2, 4, 3)?,
+        });
+        let legacy: PackageMetadata = serde_json::from_value(legacy_json)?;
+        assert!(legacy.batched_buckets.is_empty());
+        assert_eq!(legacy.propose_buckets[0].batch_lanes, 1);
+
+        let batched_json = serde_json::json!({
+            "format_version": 4,
+            "draft_sha256": "abc",
+            "target_fingerprint": "fp",
+            "context": 8,
+            "rows": 3,
+            "propose_buckets": [{ "function": "main", "rows": 3 }],
+            "batched_buckets": [
+                { "function": "propose_b2_r3", "batch_lanes": 2, "rows": 3 },
+                { "function": "propose_b4_r3", "batch_lanes": 4, "rows": 3 }
+            ],
+            "token_output": false,
+            "body_only": true,
+            "taps": [0],
+            "profile": test_profile_for_mock(2, 4, 3)?,
+        });
+        let batched: PackageMetadata = serde_json::from_value(batched_json)?;
+        assert_eq!(batched.batched_buckets.len(), 2);
+        assert_eq!(batched.batched_buckets[0].batch_lanes, 2);
+        assert_eq!(batched.batched_buckets[1].batch_lanes, 4);
+        Ok(())
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    #[test]
+    fn pool_config_wires_exclusive_model_and_speculative_draft_workload() -> Result<()> {
+        let (_dir1, draft1) = build_mock_draft_full(
+            2,
+            AnePoolConfig::default(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            test_scheduler(),
+        )?;
+        let req1 = draft1.ane_request();
+        assert_eq!(req1.workload, AneWorkload::SpeculativeDraft);
+        assert!(req1.exclusive_model);
+        assert_eq!(draft1.exec_pool.capacity(), 1);
+
+        let dual = AnePoolConfig::new(std::num::NonZeroUsize::new(2).unwrap());
+        let (_dir2, draft2) = build_mock_draft_full(
+            2,
+            dual,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            test_scheduler(),
+        )?;
+        let req2 = draft2.ane_request();
+        assert_eq!(req2.workload, AneWorkload::SpeculativeDraft);
+        assert!(!req2.exclusive_model);
+        assert_eq!(draft2.exec_pool.capacity(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ingest_and_propose_body_batch_groups_b2_b4_and_falls_back_to_b1() -> Result<()> {
+        struct IdentityProjector;
+        impl OutputHeadProjector for IdentityProjector {
+            fn project_argmax(&self, _h: &[f32], rows: usize, _w: usize) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        let solo_calls = Arc::new(AtomicUsize::new(0));
+        let batched_calls = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let solo_hook = Arc::clone(&solo_calls);
+        let batch_hook = Arc::clone(&batched_calls);
+
+        let (_dir, draft) = build_mock_draft_full(
+            5,
+            AnePoolConfig::default(),
+            vec![(2, 3), (4, 3)],
+            Some(Arc::new(move || {
+                solo_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            Some(Arc::new(move |b, r| {
+                batch_hook.lock().unwrap().push((b, r));
+            })),
+            Some(Arc::new(|b, r| {
+                (0..b)
+                    .map(|lane| PredictOutput::HiddenStates {
+                        rows: r - 1,
+                        width: 2,
+                        data: vec![(lane + 1) as f32; (r - 1) * 2],
+                    })
+                    .collect()
+            })),
+            Some(Arc::new(IdentityProjector)),
+            #[cfg(feature = "ane-scheduler")]
+            test_scheduler(),
+        )?;
+
+        assert_eq!(draft.supported_batch_lanes(), vec![2, 4]);
+        assert!(draft.has_batched_bucket(2, 3));
+        assert!(draft.has_batched_bucket(4, 3));
+        assert!(!draft.has_batched_bucket(3, 3));
+
+        let make_req = |seq_id: i32, expected_gen: u64, anchor_pos: u64| BatchedBodyRequest {
+            seq_id,
+            expected_generation: expected_gen,
+            clear_before_ingest: None,
+            pending_ingest: Some((anchor_pos, vec![anchor_pos as i32 - 1], vec![0.1, 0.2])),
+            clear_before_propose: None,
+            anchor: 0,
+            anchor_position: anchor_pos,
+            max_drafts: 2,
+            cancel: None,
+        };
+
+        // 1 request -> transparent B=1 fallback.
+        let out_1 = draft.ingest_and_propose_body_batch(vec![make_req(0, 0, 1)]);
+        assert_eq!(out_1.len(), 1);
+        assert!(out_1[0].as_ref().unwrap().is_some());
+        assert_eq!(solo_calls.load(Ordering::SeqCst), 1);
+        assert!(batched_calls.lock().unwrap().is_empty());
+
+        // 2 requests -> B=2 batch.
+        let out_2 = draft.ingest_and_propose_body_batch(vec![make_req(1, 0, 1), make_req(2, 0, 1)]);
+        assert_eq!(out_2.len(), 2);
+        assert!(out_2.iter().all(|r| r.as_ref().unwrap().is_some()));
+        assert_eq!(*batched_calls.lock().unwrap(), vec![(2, 3)]);
+        assert_eq!(solo_calls.load(Ordering::SeqCst), 1);
+
+        // 4 requests -> B=4 batch.
+        let out_4 = draft.ingest_and_propose_body_batch(vec![
+            make_req(0, 0, 2),
+            make_req(1, 0, 2),
+            make_req(2, 0, 2),
+            make_req(3, 0, 2),
+        ]);
+        assert_eq!(out_4.len(), 4);
+        assert!(out_4.iter().all(|r| r.as_ref().unwrap().is_some()));
+        assert_eq!(*batched_calls.lock().unwrap(), vec![(2, 3), (4, 3)]);
+
+        // 3 requests -> B=2 + B=1 fallback.
+        let out_3 = draft.ingest_and_propose_body_batch(vec![
+            make_req(0, 0, 3),
+            make_req(1, 0, 3),
+            make_req(2, 0, 3),
+        ]);
+        assert_eq!(out_3.len(), 3);
+        assert!(out_3.iter().all(|r| r.as_ref().unwrap().is_some()));
+        assert_eq!(*batched_calls.lock().unwrap(), vec![(2, 3), (4, 3), (2, 3)]);
+        assert_eq!(solo_calls.load(Ordering::SeqCst), 2);
+
+        // Request on a model with NO batched buckets falls back cleanly to B=1.
+        let solo_only_calls = Arc::new(AtomicUsize::new(0));
+        let solo_only_hook = Arc::clone(&solo_only_calls);
+        let (_dir_b1, draft_b1) = build_mock_draft_with_lanes(
+            2,
+            Some(Arc::new(move || {
+                solo_only_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            Some(Arc::new(IdentityProjector)),
+            #[cfg(feature = "ane-scheduler")]
+            test_scheduler(),
+        )?;
+        let out_b1_fallback =
+            draft_b1.ingest_and_propose_body_batch(vec![make_req(0, 0, 1), make_req(1, 0, 1)]);
+        assert_eq!(out_b1_fallback.len(), 2);
+        assert!(
+            out_b1_fallback
+                .iter()
+                .all(|r| r.as_ref().unwrap().is_some())
+        );
+        assert_eq!(solo_only_calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ingest_and_propose_body_batch_isolates_stale_gen_cancel_and_lane_wait() -> Result<()> {
+        struct IdentityProjector;
+        impl OutputHeadProjector for IdentityProjector {
+            fn project_argmax(&self, _h: &[f32], rows: usize, _w: usize) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        let batched_calls = Arc::new(AtomicUsize::new(0));
+        let batch_hook = Arc::clone(&batched_calls);
+        let (_dir, draft) = build_mock_draft_full(
+            4,
+            AnePoolConfig::default(),
+            vec![(2, 3)],
+            None,
+            Some(Arc::new(move |_, _| {
+                batch_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            None,
+            Some(Arc::new(IdentityProjector)),
+            #[cfg(feature = "ane-scheduler")]
+            test_scheduler(),
+        )?;
+        let draft = Arc::new(draft);
+
+        // Pre-flight stale generation (lane 0 bumped) and pre-cancelled lane 1 must NOT block or fail lanes 2+3.
+        draft.ingest(0, &[0.1, 0.2], &[0])?;
+        let gen0_stale = 0; // actual generation is now 1
+        let cancel_lane1 = CancellationToken::new();
+        cancel_lane1.cancel();
+        let cancel_lane2 = CancellationToken::new();
+
+        let batch = vec![
+            BatchedBodyRequest {
+                seq_id: 0,
+                expected_generation: gen0_stale,
+                clear_before_ingest: None,
+                pending_ingest: None,
+                clear_before_propose: None,
+                anchor: 0,
+                anchor_position: 1,
+                max_drafts: 1,
+                cancel: None,
+            },
+            BatchedBodyRequest {
+                seq_id: 1,
+                expected_generation: 0,
+                clear_before_ingest: None,
+                pending_ingest: None,
+                clear_before_propose: None,
+                anchor: 0,
+                anchor_position: 1,
+                max_drafts: 1,
+                cancel: Some(cancel_lane1),
+            },
+            BatchedBodyRequest {
+                seq_id: 2,
+                expected_generation: 0,
+                clear_before_ingest: None,
+                pending_ingest: Some((1, vec![0], vec![0.3, 0.4])),
+                clear_before_propose: None,
+                anchor: 0,
+                anchor_position: 1,
+                max_drafts: 1,
+                cancel: Some(cancel_lane2.clone()),
+            },
+            BatchedBodyRequest {
+                seq_id: 3,
+                expected_generation: 0,
+                clear_before_ingest: None,
+                pending_ingest: Some((1, vec![0], vec![0.5, 0.6])),
+                clear_before_propose: None,
+                anchor: 0,
+                anchor_position: 1,
+                max_drafts: 1,
+                cancel: None,
+            },
+        ];
+
+        // Hold lane 2 for 30ms and cancel it mid-wait; lane 3 must still finish via B=1 fallback
+        // and its compute_us must exclude the 30ms lane wait.
+        let holder_draft = Arc::clone(&draft);
+        let cancel_mid_wait = cancel_lane2.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_draft.lock_lane_for_test(2).unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_mid_wait.cancel();
+        });
+        rx.recv().unwrap();
+
+        let started = Instant::now();
+        let outcomes = draft.ingest_and_propose_body_batch(batch);
+        let wall = started.elapsed();
+        holder.join().unwrap();
+
+        assert!(wall >= Duration::from_millis(25), "wall={wall:?}");
+        assert_eq!(outcomes.len(), 4);
+        assert!(
+            outcomes[0].as_ref().unwrap().is_none(),
+            "stale generation lane 0 must yield Ok(None)"
+        );
+        assert!(
+            outcomes[1].as_ref().is_err(),
+            "pre-cancelled lane 1 must yield Err"
+        );
+        assert!(
+            outcomes[2].as_ref().is_err(),
+            "mid-wait cancelled lane 2 must yield Err"
+        );
+        let lane3 = outcomes[3]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .expect("peer lane 3 must succeed despite lane 0/1/2 aborts");
+        assert!(
+            lane3.compute_elapsed < Duration::from_millis(15) && lane3.compute_us() < 15_000,
+            "compute_elapsed={:?} compute_us={} should exclude lane wait",
+            lane3.compute_elapsed,
+            lane3.compute_us()
+        );
+        // Lane 2 was cancelled before predict, so batched B=2 downgraded cleanly to solo B=1 for lane 3.
+        assert_eq!(batched_calls.load(Ordering::SeqCst), 0);
+
+        // Verify lane 2 slots were not corrupted by the aborted batch attempt.
+        let lane2_guard = draft.lanes[2].checkout_blocking(&draft.coreml);
+        assert!(lane2_guard.pending.is_empty());
+        assert!(lane2_guard.slots.iter().all(Option::is_none));
+        Ok(())
+    }
+
+    #[cfg(feature = "conversion")]
+    #[test]
+    #[ignore = "requires macOS ANE/Core ML runtime outside sandbox"]
+    fn coreml_batched_b2_matches_b1_with_zero_kv_drift_across_ingest_transitions() -> Result<()> {
+        use runtimed_gguf::MetaValue;
+
+        struct NoopProjector;
+        impl OutputHeadProjector for NoopProjector {
+            fn project_argmax(&self, _h: &[f32], rows: usize, _w: usize) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        fn push_str(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+
+        fn write_gguf(
+            path: &Path,
+            entries: &[(&str, MetaValue)],
+            tensors: &[(String, Vec<usize>)],
+        ) {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"GGUF");
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            for (key, value) in entries {
+                push_str(&mut bytes, key);
+                match value {
+                    MetaValue::U32(v) => {
+                        bytes.extend_from_slice(&4u32.to_le_bytes());
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    MetaValue::Str(v) => {
+                        bytes.extend_from_slice(&8u32.to_le_bytes());
+                        push_str(&mut bytes, v);
+                    }
+                    MetaValue::Arr(vs) => {
+                        bytes.extend_from_slice(&9u32.to_le_bytes());
+                        bytes.extend_from_slice(&4u32.to_le_bytes());
+                        bytes.extend_from_slice(&(vs.len() as u64).to_le_bytes());
+                        for v in vs {
+                            let MetaValue::U32(u) = v else {
+                                panic!("expected u32 array item");
+                            };
+                            bytes.extend_from_slice(&u.to_le_bytes());
+                        }
+                    }
+                    _ => panic!("unsupported fixture meta"),
+                }
+            }
+            let mut data = Vec::new();
+            for (elem_seed, (name, shape)) in tensors.iter().enumerate() {
+                push_str(&mut bytes, name);
+                bytes.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+                for &dim in shape.iter().rev() {
+                    bytes.extend_from_slice(&(dim as u64).to_le_bytes());
+                }
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                data.resize(data.len().next_multiple_of(32), 0);
+                bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                let count: usize = shape.iter().product();
+                let is_norm = name.contains("norm");
+                for i in 0..count {
+                    let val = if is_norm {
+                        1.0 + ((i % 13) as f32 - 6.0) * 0.02
+                    } else {
+                        (((i * 7 + elem_seed * 19) % 43) as f32 - 21.0) * 0.015
+                    };
+                    data.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+            bytes.extend(data);
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        let dir = tempfile::tempdir()?;
+        let draft_gguf = dir.path().join("draft.gguf");
+        let target_gguf = dir.path().join("target.gguf");
+        let model_out = dir.path().join("draft.mlmodelc");
+        let (width, head_width, q_heads, kv_heads, ffn_width, vocab, context, rows) = (
+            1024usize, 128usize, 8usize, 2usize, 1024usize, 64usize, 128usize, 4usize,
+        );
+        let kv_width = kv_heads * head_width;
+
+        let mut tensors = vec![
+            ("fc.weight".into(), vec![width, width * 2]),
+            ("enc.output_norm.weight".into(), vec![width]),
+            ("output_norm.weight".into(), vec![width]),
+        ];
+        for (name, shape) in [
+            ("attn_q.weight", vec![width, width]),
+            ("attn_k.weight", vec![kv_width, width]),
+            ("attn_v.weight", vec![kv_width, width]),
+            ("attn_output.weight", vec![width, width]),
+            ("ffn_gate.weight", vec![ffn_width, width]),
+            ("ffn_up.weight", vec![ffn_width, width]),
+            ("ffn_down.weight", vec![width, ffn_width]),
+            ("attn_norm.weight", vec![width]),
+            ("attn_q_norm.weight", vec![head_width]),
+            ("attn_k_norm.weight", vec![head_width]),
+            ("ffn_norm.weight", vec![width]),
+        ] {
+            tensors.push((format!("blk.0.{name}"), shape));
+        }
+        write_gguf(
+            &draft_gguf,
+            &[
+                ("general.architecture", MetaValue::Str("dflash".into())),
+                ("dflash.block_count", MetaValue::U32(1)),
+                ("dflash.embedding_length", MetaValue::U32(width as u32)),
+                (
+                    "dflash.attention.head_count",
+                    MetaValue::U32(q_heads as u32),
+                ),
+                (
+                    "dflash.attention.head_count_kv",
+                    MetaValue::U32(kv_heads as u32),
+                ),
+                (
+                    "dflash.feed_forward_length",
+                    MetaValue::U32(ffn_width as u32),
+                ),
+                (
+                    "dflash.target_layers",
+                    MetaValue::Arr(vec![MetaValue::U32(0), MetaValue::U32(2)]),
+                ),
+                ("tokenizer.ggml.mask_token_id", MetaValue::U32(3)),
+            ],
+            &tensors,
+        );
+        write_gguf(
+            &target_gguf,
+            &[("general.architecture", MetaValue::Str("other".into()))],
+            &[("token_embd.weight".into(), vec![vocab, width])],
+        );
+
+        crate::dflash::conversion::convert(&crate::dflash::conversion::ConversionOptions {
+            draft: draft_gguf.clone(),
+            target: target_gguf.clone(),
+            out: model_out.clone(),
+            embeddings_out: None,
+            context,
+            rows,
+            extra_propose_rows: Vec::new(),
+            batch_lanes: vec![2],
+            head_mode: crate::DFlashHeadMode::BodyOnly,
+            body_quant: crate::WeightQuant::Int8PerChannel,
+            keep_package: false,
+        })?;
+
+        let pool_cfg = AnePoolConfig::new(std::num::NonZeroUsize::new(2).unwrap());
+        let mut draft = AneDraft::from_compiled_with_pool_config(
+            &model_out,
+            None,
+            4,
+            vocab,
+            Some(3),
+            Some(&draft_gguf),
+            &target_gguf,
+            pool_cfg,
+        )?;
+        draft.set_output_projector(Arc::new(NoopProjector));
+        assert_eq!(draft.supported_batch_lanes(), vec![2]);
+        assert!(draft.has_batched_bucket(2, rows));
+
+        let feat_w = width * 2;
+        let make_feats = |seed: usize, count: usize| -> Vec<f32> {
+            (0..count * feat_w)
+                .map(|i| (((i * 3 + seed * 17) % 31) as f32 - 15.0) * 0.03)
+                .collect()
+        };
+
+        // Pre-ingest 5 rows (triggers B=1 `ingest` path on overflow > rows=4) identically on
+        // solo lanes (0, 1) and batched lanes (2, 3), then propose step 1 (B=1 vs B=2) and step 2 (B=1 vs B=1).
+        let pre_pos = [0i32, 1, 2, 3, 4];
+        let pre_a = make_feats(1, 5);
+        let pre_b = make_feats(9, 5);
+        let step1_a = make_feats(2, 2);
+        let step1_b = make_feats(11, 2);
+        let step2_a = make_feats(5, 2);
+        let step2_b = make_feats(14, 2);
+
+        draft.ingest(0, &pre_a, &pre_pos)?;
+        draft.ingest(1, &pre_b, &pre_pos)?;
+        draft.ingest(2, &pre_a, &pre_pos)?;
+        draft.ingest(3, &pre_b, &pre_pos)?;
+
+        let solo_a_1 = draft
+            .ingest_and_propose_body(
+                0,
+                draft.lane_generation(0)?,
+                None,
+                Some((7, &[5, 6], &step1_a)),
+                None,
+                4,
+                7,
+                3,
+                None,
+            )?
+            .unwrap();
+        let solo_b_1 = draft
+            .ingest_and_propose_body(
+                1,
+                draft.lane_generation(1)?,
+                None,
+                Some((7, &[5, 6], &step1_b)),
+                None,
+                7,
+                7,
+                3,
+                None,
+            )?
+            .unwrap();
+
+        let batch_1 = draft.ingest_and_propose_body_batch(vec![
+            BatchedBodyRequest {
+                seq_id: 2,
+                expected_generation: draft.lane_generation(2)?,
+                clear_before_ingest: None,
+                pending_ingest: Some((7, vec![5, 6], step1_a)),
+                clear_before_propose: None,
+                anchor: 4,
+                anchor_position: 7,
+                max_drafts: 3,
+                cancel: None,
+            },
+            BatchedBodyRequest {
+                seq_id: 3,
+                expected_generation: draft.lane_generation(3)?,
+                clear_before_ingest: None,
+                pending_ingest: Some((7, vec![5, 6], step1_b)),
+                clear_before_propose: None,
+                anchor: 7,
+                anchor_position: 7,
+                max_drafts: 3,
+                cancel: None,
+            },
+        ]);
+        let bat_a_1 = batch_1[0].as_ref().unwrap().as_ref().unwrap();
+        let bat_b_1 = batch_1[1].as_ref().unwrap().as_ref().unwrap();
+
+        fn extract_hidden(out: &AneBodyOutcome) -> &[f32] {
+            match &out.output {
+                PendingAneOutput::HiddenStates { data, .. } => data,
+                PendingAneOutput::Tokens(_) => panic!("expected hidden states"),
+            }
+        }
+        let max_diff = |lhs: &[f32], rhs: &[f32]| -> f32 {
+            lhs.iter()
+                .zip(rhs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(
+            max_diff(extract_hidden(&solo_a_1), extract_hidden(bat_a_1)) < 5e-3,
+            "step1 lane A hidden drift"
+        );
+        assert!(
+            max_diff(extract_hidden(&solo_b_1), extract_hidden(bat_b_1)) < 5e-3,
+            "step1 lane B hidden drift"
+        );
+
+        // Follow-up B=1 propose on lanes 2 and 3 after B=2 step must match solo lanes 0 and 1 (zero KV drift).
+        let solo_a_2 = draft
+            .ingest_and_propose_body(
+                0,
+                draft.lane_generation(0)?,
+                None,
+                Some((9, &[7, 8], &step2_a)),
+                None,
+                5,
+                9,
+                3,
+                None,
+            )?
+            .unwrap();
+        let bat_a_2 = draft
+            .ingest_and_propose_body(
+                2,
+                draft.lane_generation(2)?,
+                None,
+                Some((9, &[7, 8], &step2_a)),
+                None,
+                5,
+                9,
+                3,
+                None,
+            )?
+            .unwrap();
+        let solo_b_2 = draft
+            .ingest_and_propose_body(
+                1,
+                draft.lane_generation(1)?,
+                None,
+                Some((9, &[7, 8], &step2_b)),
+                None,
+                8,
+                9,
+                3,
+                None,
+            )?
+            .unwrap();
+        let bat_b_2 = draft
+            .ingest_and_propose_body(
+                3,
+                draft.lane_generation(3)?,
+                None,
+                Some((9, &[7, 8], &step2_b)),
+                None,
+                8,
+                9,
+                3,
+                None,
+            )?
+            .unwrap();
+        assert!(
+            max_diff(extract_hidden(&solo_a_2), extract_hidden(&bat_a_2)) < 5e-3,
+            "post-B2 -> B1 lane A KV drift"
+        );
+        assert!(
+            max_diff(extract_hidden(&solo_b_2), extract_hidden(&bat_b_2)) < 5e-3,
+            "post-B2 -> B1 lane B KV drift"
+        );
         Ok(())
     }
 }

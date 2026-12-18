@@ -123,6 +123,87 @@ fn trace_span_with<T>(
     work()
 }
 
+/// Configuration for ANE execution runner pools bound to one compiled model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnePoolConfig {
+    /// Number of independent Core ML / scratch runners registered in `AnePool`.
+    /// When `1`, scheduler requests advertise `exclusive_model = true`.
+    /// When `> 1`, scheduler requests advertise `exclusive_model = false`.
+    pub runner_pool_capacity: NonZeroUsize,
+}
+
+impl Default for AnePoolConfig {
+    fn default() -> Self {
+        Self {
+            runner_pool_capacity: NonZeroUsize::new(1).expect("1 is non-zero"),
+        }
+    }
+}
+
+impl AnePoolConfig {
+    /// Creates an [`AnePoolConfig`] with the given runner pool capacity.
+    pub const fn new(runner_pool_capacity: NonZeroUsize) -> Self {
+        Self {
+            runner_pool_capacity,
+        }
+    }
+
+    /// Detects host ANE capacity: `2` runners on Apple Silicon Ultra, `1` otherwise.
+    pub fn auto_for_host() -> Self {
+        Self {
+            runner_pool_capacity: capacity_for_brand(&host_cpu_brand()),
+        }
+    }
+
+    /// Returns `true` when requests must exclude concurrent dispatches of this model.
+    pub const fn is_exclusive_model(self) -> bool {
+        self.runner_pool_capacity.get() == 1
+    }
+}
+
+fn capacity_for_brand(brand: &str) -> NonZeroUsize {
+    let cap = if brand.contains("Ultra") { 2 } else { 1 };
+    NonZeroUsize::new(cap).expect("pool capacity is non-zero")
+}
+
+#[cfg(target_os = "macos")]
+fn host_cpu_brand() -> String {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    // SAFETY: `buf` is valid for `len` bytes and `machdep.cpu.brand_string` is NUL-terminated.
+    let rc = unsafe {
+        sysctlbyname(
+            c"machdep.cpu.brand_string".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return String::new();
+    }
+    let end = len.min(buf.len());
+    std::str::from_utf8(&buf[..end])
+        .unwrap_or("")
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_cpu_brand() -> String {
+    String::new()
+}
+
 use anyhow::Result;
 #[cfg(feature = "ane-scheduler")]
 use skippy_ane_scheduler::ane_scheduler::{
@@ -144,6 +225,7 @@ pub(crate) fn dispatch_with_scheduler<T>(
     model_key: AneModelKey,
     priority: AnePriority,
     cost_units: AneCostUnits,
+    pool_config: AnePoolConfig,
     allow_cpu_fallback: bool,
     resident_warm: bool,
     output: &mut [f32],
@@ -153,7 +235,7 @@ pub(crate) fn dispatch_with_scheduler<T>(
     let request = AneRequest::new(model_key, AneWorkload::CoreMlGraph)
         .with_priority(priority)
         .with_units(cost_units)
-        .with_exclusive_model(true)
+        .with_exclusive_model(pool_config.is_exclusive_model())
         .with_cpu_fallback(allow_cpu_fallback)
         .with_resident_warm(resident_warm);
     match scheduler.schedule_blocking(request, None)? {
@@ -320,5 +402,20 @@ mod span_tests {
             *recorder.events.lock().unwrap(),
             vec![("ane.dflash.coreml_predict", 10), ("exit", 10)]
         );
+    }
+
+    #[test]
+    fn ane_pool_config_derives_exclusivity_and_ultra_capacity() {
+        let default_cfg = AnePoolConfig::default();
+        assert_eq!(default_cfg.runner_pool_capacity.get(), 1);
+        assert!(default_cfg.is_exclusive_model());
+
+        let dual_cfg = AnePoolConfig::new(NonZeroUsize::new(2).unwrap());
+        assert!(!dual_cfg.is_exclusive_model());
+
+        assert_eq!(capacity_for_brand("Apple M2 Ultra").get(), 2);
+        assert_eq!(capacity_for_brand("Apple M4 Max").get(), 1);
+        assert_eq!(capacity_for_brand("").get(), 1);
+        assert!(AnePoolConfig::auto_for_host().runner_pool_capacity.get() >= 1);
     }
 }
