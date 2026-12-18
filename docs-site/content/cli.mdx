@@ -95,6 +95,7 @@ run its full path, such as `skippy models download --help`.
 | `--prefix-cache-record-format FORMAT` | How a prefix is written to the disk tier: `append-only-delta` (default) chains a capture onto its longest durable ancestor and writes only the tokens beyond it; `full-snapshot` re-exports the whole prefix. |
 | `--prefix-cache-disk-budget SIZE` | Cap what this model's own records may occupy in the disk cache. Use `auto` (default) or a fixed IEC size. Requires `--kv-cache-disk`. |
 | `--prefix-cache-disk-low-water N` | Percent of the per-model disk budget a model evicts its own records down to, 1–99. Defaults to 75. |
+| `--prefix-cache-turn-persistence MODE` | When finished turns' resident prefixes are captured to the disk tier: `idle-only` (default), `turn-end` (also at once when a turn completes), or `off` (no resident captures, including the shutdown flush; restore still works). |
 | `--mmproj PATH` | Select a multimodal projector GGUF. By default, Skippy looks for a matching installed projector. |
 | `--prefix-cache-flush-on-shutdown[=true\|false]` | Flush hot resident prefixes to the disk tier when the model unloads or the server stops. On by default; inert without `--kv-cache-disk`. |
 | `--prefix-cache-flush-budget SIZE` | Total capture bytes one shutdown flush may offer. Defaults to 1 GiB; `0` and `off` are rejected. |

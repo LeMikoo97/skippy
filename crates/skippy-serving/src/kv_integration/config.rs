@@ -387,6 +387,7 @@ impl KvStageIntegration {
             shared_checkpoint_align: shared_checkpoint_align(config),
             prefill_admission,
             record_format: cache_config.record_format(),
+            turn_persistence: cache_config.turn_persistence(),
             inflight_records,
             resident_config,
             retention: cache_config.retention,
@@ -1020,6 +1021,7 @@ mod tests {
     mod durable_spill;
     mod exact_state_retention;
     mod runtime_admission;
+    mod turn_persistence;
 
     fn limits(soft_bytes: u64, hard_bytes: u64) -> ExactStateByteLimits {
         ExactStateByteLimits {

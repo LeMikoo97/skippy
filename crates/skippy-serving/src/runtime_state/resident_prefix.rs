@@ -49,7 +49,6 @@ pub(crate) struct RestoreSample {
 
 pub(super) struct PrefixCaptureJob {
     session_id: String,
-    preferred: bool,
     started: bool,
     /// What the step policy may hold the capture for: a request's prompt
     /// boundary, a grid boundary, or a shutdown flush nothing follows.
@@ -63,23 +62,27 @@ pub(super) struct PrefixCaptureJob {
 }
 
 impl RuntimeState {
+    /// Queue a capture a request offered: `urgency` is what the step policy
+    /// may hold it for. A request's prompt boundary is worth a turn's end and
+    /// a grid boundary is background work; a shutdown flush offers its
+    /// capture through [`Self::offer_shutdown_prefix_capture`].
     pub(crate) fn offer_prefix_capture(
         &mut self,
         session_id: &str,
-        preferred: bool,
+        urgency: CacheCaptureUrgency,
         advance: impl FnMut(&mut Self, &str) -> CaptureStep + Send + 'static,
     ) {
+        debug_assert_ne!(
+            urgency,
+            CacheCaptureUrgency::Shutdown,
+            "a shutdown flush offers its capture through offer_shutdown_prefix_capture"
+        );
         let order = self.prefix_capture_order;
         self.prefix_capture_order = order.wrapping_add(1);
         let job = PrefixCaptureJob {
             session_id: session_id.to_owned(),
-            preferred,
             started: false,
-            urgency: if preferred {
-                CacheCaptureUrgency::TurnEnd
-            } else {
-                CacheCaptureUrgency::Background
-            },
+            urgency,
             order,
             shape: None,
             advance: Box::new(advance),
@@ -90,21 +93,22 @@ impl RuntimeState {
             Some(current) if current.urgency == CacheCaptureUrgency::Shutdown => {}
             None => self.prefix_capture = Some(job),
             Some(current)
-                if (!current.preferred && preferred)
+                if current.urgency < urgency
                     || (!current.started
-                        && current.preferred == preferred
+                        && current.urgency == urgency
                         && current.session_id == session_id) =>
             {
                 self.prefix_capture = Some(job);
             }
-            Some(current)
-                if current.preferred && !preferred && current.session_id == session_id => {}
+            Some(current) if current.urgency > urgency && current.session_id == session_id => {}
             Some(_) => {
                 // Do not let an extension or unrelated request overwrite the
                 // seed in progress. Keep one later opportunity without
                 // pinning either entry against eviction.
                 if self.next_prefix_capture.as_ref().is_none_or(|next| {
-                    !next.preferred || (preferred && next.session_id == session_id)
+                    next.urgency < urgency
+                        || (urgency == CacheCaptureUrgency::TurnEnd
+                            && next.session_id == session_id)
                 }) {
                     self.next_prefix_capture = Some(job);
                 }
@@ -126,7 +130,6 @@ impl RuntimeState {
         self.next_prefix_capture = None;
         self.prefix_capture = Some(PrefixCaptureJob {
             session_id: String::new(),
-            preferred: false,
             started: false,
             urgency: CacheCaptureUrgency::Shutdown,
             order,
@@ -147,7 +150,8 @@ impl RuntimeState {
             }
             // A grid boundary is a fallback. Wait for its canonical
             // prompt boundary while requests are still using the runtime.
-            self.parked_session_ends.is_empty() && (job.preferred || self.sessions.is_empty())
+            self.parked_session_ends.is_empty()
+                && (job.urgency == CacheCaptureUrgency::TurnEnd || self.sessions.is_empty())
         })
     }
 
@@ -333,7 +337,7 @@ mod tests {
         let steps = Arc::new(Mutex::new(Vec::new()));
         let seed = steps.clone();
         let mut advanced = false;
-        runtime.offer_prefix_capture("seed", true, move |_, _| {
+        runtime.offer_prefix_capture("seed", CacheCaptureUrgency::TurnEnd, move |_, _| {
             seed.lock().unwrap().push("seed");
             if std::mem::replace(&mut advanced, true) {
                 CaptureStep::Break { copied: 0 }
@@ -345,13 +349,13 @@ mod tests {
             }
         });
         let extension = steps.clone();
-        runtime.offer_prefix_capture("extension", true, move |_, _| {
+        runtime.offer_prefix_capture("extension", CacheCaptureUrgency::TurnEnd, move |_, _| {
             extension.lock().unwrap().push("extension");
             CaptureStep::Break { copied: 0 }
         });
 
         assert_eq!(runtime.run_prefix_capture_step(), Some(0));
-        runtime.offer_prefix_capture("pressure", false, |_, _| {
+        runtime.offer_prefix_capture("pressure", CacheCaptureUrgency::Background, |_, _| {
             panic!("unrelated pressure replaced a reusable capture")
         });
         assert_eq!(runtime.run_prefix_capture_step(), Some(0));
@@ -361,13 +365,15 @@ mod tests {
     }
 
     #[test]
-    fn preferred_boundary_can_replace_an_unstarted_grid_capture_in_the_same_request() {
+    fn a_prompt_boundary_can_replace_an_unstarted_grid_capture_in_the_same_request() {
         let mut runtime = runtime_with_active_lane();
         let advanced = Arc::new(Mutex::new(false));
-        runtime.offer_prefix_capture("seed", false, |_, _| panic!("obsolete checkpoint"));
+        runtime.offer_prefix_capture("seed", CacheCaptureUrgency::Background, |_, _| {
+            panic!("obsolete checkpoint")
+        });
         assert_eq!(runtime.run_prefix_capture_step(), None);
         let completed = advanced.clone();
-        runtime.offer_prefix_capture("seed", true, move |_, _| {
+        runtime.offer_prefix_capture("seed", CacheCaptureUrgency::TurnEnd, move |_, _| {
             *completed.lock().unwrap() = true;
             CaptureStep::Break { copied: 0 }
         });
@@ -389,16 +395,20 @@ mod tests {
     fn a_capture_is_offered_to_the_step_policy_once_its_next_step_is_laid_out() {
         let mut runtime = runtime_with_active_lane();
         let mut shapes = [shape(None), shape(Some(NonZeroUsize::new(256).unwrap()))].into_iter();
-        runtime.offer_prefix_capture("prompt-boundary", true, move |_, _| {
-            let next = shapes.next();
-            match next {
-                Some(next) => CaptureStep::Continue {
-                    copied: 1 << 20,
-                    next: Some(next),
-                },
-                None => CaptureStep::Break { copied: 0 },
-            }
-        });
+        runtime.offer_prefix_capture(
+            "prompt-boundary",
+            CacheCaptureUrgency::TurnEnd,
+            move |_, _| {
+                let next = shapes.next();
+                match next {
+                    Some(next) => CaptureStep::Continue {
+                        copied: 1 << 20,
+                        next: Some(next),
+                    },
+                    None => CaptureStep::Break { copied: 0 },
+                }
+            },
+        );
         // The first steps only lay the capture out; there is nothing to price.
         assert_eq!(runtime.prefix_capture_offer(), None);
         assert_eq!(runtime.run_prefix_capture_step(), Some(1 << 20));
@@ -431,7 +441,6 @@ mod tests {
         runtime.sessions.clear();
         runtime.prefix_capture = Some(PrefixCaptureJob {
             session_id: "grid".to_owned(),
-            preferred: false,
             started: false,
             urgency: CacheCaptureUrgency::Background,
             order: 7,
@@ -475,8 +484,8 @@ mod tests {
             .expect("a laid-out shutdown capture is offered");
         assert_eq!(offer.urgency, CacheCaptureUrgency::Shutdown);
         // A request's capture offered afterwards never displaces the flush.
-        runtime.offer_prefix_capture("late-request", true, |_, _| CaptureStep::Break {
-            copied: 0,
+        runtime.offer_prefix_capture("late-request", CacheCaptureUrgency::TurnEnd, |_, _| {
+            CaptureStep::Break { copied: 0 }
         });
         assert_eq!(
             runtime.prefix_capture_offer().map(|offer| offer.urgency),

@@ -2,12 +2,15 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use skippy_cache::{L3CacheManager, StoreLimits};
-use skippy_protocol::{CachePersistencePolicy, L3RecordFormat, MessageBase, ShutdownFlushPolicy};
+use skippy_protocol::{
+    CachePersistencePolicy, L3RecordFormat, MessageBase, ShutdownFlushPolicy,
+    TurnPersistenceTrigger,
+};
 use std::fmt::Write as _;
 use std::{path::Path, time::Instant};
 
 fn backend_with_disk(root: &Path, disk_bytes: u64) -> Result<StageOpenAiBackend> {
-    backend_with_disk_options(root, disk_bytes, true, None, ShutdownFlushPolicy::Disabled)
+    backend_with_disk_options(root, disk_bytes, CachePersistencePolicy::default(), None)
 }
 
 fn backend_with_delta_capture(
@@ -15,12 +18,19 @@ fn backend_with_delta_capture(
     disk_bytes: u64,
     delta_capture: bool,
 ) -> Result<StageOpenAiBackend> {
+    let record_format = if delta_capture {
+        L3RecordFormat::AppendOnlyDelta
+    } else {
+        L3RecordFormat::FullSnapshot
+    };
     backend_with_disk_options(
         root,
         disk_bytes,
-        delta_capture,
+        CachePersistencePolicy {
+            record_format,
+            ..Default::default()
+        },
         None,
-        ShutdownFlushPolicy::Disabled,
     )
 }
 
@@ -33,21 +43,39 @@ fn backend_with_shutdown_flush(
     backend_with_disk_options(
         root,
         1 << 30,
-        true,
-        observer,
-        ShutdownFlushPolicy::Bounded {
-            budget_bytes: std::num::NonZeroU64::new(1 << 30).unwrap(),
-            timeout_ms: std::num::NonZeroU64::new(5_000).unwrap(),
+        CachePersistencePolicy {
+            shutdown_flush: ShutdownFlushPolicy::Bounded {
+                budget_bytes: std::num::NonZeroU64::new(1 << 30).unwrap(),
+                timeout_ms: std::num::NonZeroU64::new(5_000).unwrap(),
+            },
+            ..Default::default()
         },
+        observer,
+    )
+}
+
+/// A stage that offers the prefix each finished turn leaves at once, with
+/// its lifecycle events reaching `observer`.
+fn backend_with_turn_persistence(
+    root: &Path,
+    observer: Arc<dyn crate::kv_integration::KvLifecycleObserver>,
+) -> Result<StageOpenAiBackend> {
+    backend_with_disk_options(
+        root,
+        1 << 30,
+        CachePersistencePolicy {
+            turn_persistence: TurnPersistenceTrigger::TurnEnd,
+            ..Default::default()
+        },
+        Some(observer),
     )
 }
 
 fn backend_with_disk_options(
     root: &Path,
     disk_bytes: u64,
-    delta_capture: bool,
+    policy: CachePersistencePolicy,
     observer: Option<Arc<dyn crate::kv_integration::KvLifecycleObserver>>,
-    shutdown_flush: ShutdownFlushPolicy,
 ) -> Result<StageOpenAiBackend> {
     let (mut backend, _) = recurrent_test_backend(
         "native-durable-prefix",
@@ -57,21 +85,12 @@ fn backend_with_disk_options(
         8,
         512,
     )?;
-    let record_format = if delta_capture {
-        L3RecordFormat::AppendOnlyDelta
-    } else {
-        L3RecordFormat::FullSnapshot
-    };
     backend
         .config
         .kv_cache
         .as_mut()
         .expect("prefix cache configured")
-        .persistence = Some(CachePersistencePolicy {
-        record_format,
-        shutdown_flush,
-        ..Default::default()
-    });
+        .persistence = Some(policy);
     let manager = L3CacheManager::acquire(root, StoreLimits::new(disk_bytes, 0))?;
     backend.kv = KvStageIntegration::from_runtime_with_l3_manager(
         &backend.config,
@@ -991,5 +1010,331 @@ fn per_model_disk_budget_evicts_the_models_oldest_record_on_the_next_write() -> 
     );
     assert!(l3.store().model_usage_bytes(&model)? <= budget);
     assert!(l3.store().model_usage_bytes("other-model")? > 0);
+    Ok(())
+}
+
+#[derive(Default)]
+struct RecordingTurnObserver(Mutex<Vec<crate::kv_integration::KvLifecycleEvent>>);
+
+impl crate::kv_integration::KvLifecycleObserver for RecordingTurnObserver {
+    fn observe(&self, event: crate::kv_integration::KvLifecycleEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+impl RecordingTurnObserver {
+    /// The turn-end offers and skips the stage reported, without the events
+    /// of opening its KV tiers.
+    fn turn_events(&self) -> Vec<crate::kv_integration::KvLifecycleEvent> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::kv_integration::KvLifecycleEvent::TurnPersistOffered { .. }
+                        | crate::kv_integration::KvLifecycleEvent::TurnPersistSkipped { .. }
+                )
+            })
+            .copied()
+            .collect()
+    }
+}
+
+/// One assistant turn of at most `max_tokens` greedy tokens for `prompt`,
+/// returning the generated tokens and the prompt tokens the cache restored
+/// rather than prefilled. Under `cancel_after` the client cancels the
+/// request once that many tokens have reached it.
+fn generate_turn(
+    backend: &StageOpenAiBackend,
+    prompt: &[i32],
+    session: &str,
+    max_tokens: u32,
+    cancel_after: Option<usize>,
+) -> Result<(Vec<i32>, u32)> {
+    let ids = InferenceGenerationIds::new_with_trust(
+        InferenceCacheHints::default(),
+        Some(session),
+        true,
+        None,
+    );
+    let sampling = SamplingConfig {
+        enabled: false,
+        ..Default::default()
+    };
+    let cancellation = skippy_inference_api::CancellationToken::new();
+    let mut generated = Vec::new();
+    let stats = backend.generate_local_tokens(
+        LocalGeneration {
+            prompt_token_ids: prompt,
+            recurrent_cache_prefix_token_ids: None,
+            shared_system_prefix_tokens: None,
+            max_tokens,
+            sampling: &sampling,
+            chat_sampling_metadata: None,
+            speculative: &SpeculativeDecodeConfig::default(),
+            native_mtp_enabled: false,
+            hook_request: None,
+            hook_runtime: None,
+            cancellation: cancel_after.map(|_| &cancellation),
+            ids: &ids,
+        },
+        |token| {
+            generated.push(token);
+            if cancel_after == Some(generated.len()) {
+                cancellation.cancel();
+            }
+            Ok(TokenControl::Continue)
+        },
+    )?;
+    Ok((generated, stats.cached_prompt_tokens))
+}
+
+/// The prefix a finished turn leaves resident: the prompt and every
+/// generated token but the last, which no post-decode checkpoint covers.
+fn post_turn_prefix(prompt: &[i32], generated: &[i32]) -> Vec<i32> {
+    let mut prefix = prompt.to_vec();
+    prefix.extend_from_slice(&generated[..generated.len().saturating_sub(1)]);
+    prefix
+}
+
+/// Wait for the capture of `tokens` to commit, and report the pack bytes
+/// written since `before` and whether the record chains onto a shorter
+/// durable one.
+fn wait_for_turn_record(
+    backend: &StageOpenAiBackend,
+    root: &Path,
+    l3: &skippy_cache::L3Tier,
+    tokens: &[i32],
+    before: u64,
+) -> Result<(u64, bool)> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(location) =
+            l3.locate_longest(&identity(backend, tokens).namespace, tokens, 1)?
+            && location.token_count == tokens.len() as u64
+        {
+            let chained = l3
+                .store()
+                .load_manifest(&location.manifest_key)?
+                .chain
+                .is_some();
+            return Ok((pack_bytes(root).saturating_sub(before), chained));
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "turn-end capture of {} tokens did not commit within 30 s",
+            tokens.len()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "requires SKIPPY_RECURRENT_CACHE_TEST_MODEL and _LAYERS; run explicitly with --ignored"]
+fn turn_end_capture_makes_a_finished_turn_durable_and_restorable_after_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let observer = Arc::new(RecordingTurnObserver::default());
+    let backend = backend_with_turn_persistence(root.path(), observer.clone())?;
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8].repeat(24);
+    assert_eq!(
+        pack_bytes(root.path()),
+        0,
+        "a fresh disk tier holds no record"
+    );
+    let (generated, cached) = generate_turn(&backend, &prompt, "turn-1", 8, None)?;
+    assert!(
+        generated.len() > 1,
+        "a turn needs more than one token to end"
+    );
+    assert_eq!(cached, 0, "a first turn prefills its whole prompt");
+    let finished = post_turn_prefix(&prompt, &generated);
+    let kv = backend.kv.as_ref().expect("disk cache enabled");
+    let l3 = kv.l3.as_ref().expect("persistent tier enabled");
+    // The capture is turn-end work: it runs while the request's session is
+    // still active instead of waiting for an idle runtime.
+    let (written, chained) = wait_for_turn_record(&backend, root.path(), l3, &finished, 0)?;
+    let events = observer.turn_events();
+    assert_eq!(
+        events,
+        [
+            crate::kv_integration::KvLifecycleEvent::TurnPersistOffered {
+                token_count: finished.len() as u64,
+            }
+        ],
+        "one finished turn reports exactly one offer"
+    );
+    eprintln!(
+        "turn-end capture after one turn: {} prompt tokens + {} generated -> {} durable tokens; wrote {written} pack bytes, chained = {chained}",
+        prompt.len(),
+        generated.len(),
+        finished.len(),
+    );
+    assert!(written > 0, "the finished turn must reach the disk tier");
+    assert!(
+        !chained,
+        "a first record has no durable ancestor to chain onto"
+    );
+
+    // A fresh runtime on the same disk tier restores the finished turn.
+    drop(backend);
+    let backend =
+        backend_with_turn_persistence(root.path(), Arc::new(RecordingTurnObserver::default()))?;
+    let mut next_prompt = finished.clone();
+    next_prompt.extend_from_slice(&[21, 22, 23, 24]);
+    let (next_generated, cached) = generate_turn(&backend, &next_prompt, "turn-2", 4, None)?;
+    assert!(
+        cached as usize >= finished.len(),
+        "restart restored {cached} prompt tokens; the finished turn of {} tokens must come from the disk tier",
+        finished.len()
+    );
+    eprintln!(
+        "after restart: {cached} of {} prompt tokens restored without prefill; {} new tokens generated",
+        next_prompt.len(),
+        next_generated.len()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SKIPPY_RECURRENT_CACHE_TEST_MODEL and _LAYERS; run explicitly with --ignored"]
+fn turn_end_capture_writes_only_the_new_tokens_of_the_next_turn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let observer = Arc::new(RecordingTurnObserver::default());
+    let backend = backend_with_turn_persistence(root.path(), observer.clone())?;
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8].repeat(24);
+    let kv = backend.kv.as_ref().expect("disk cache enabled").clone();
+    let l3 = kv.l3.as_ref().expect("persistent tier enabled").clone();
+
+    let (first_generated, _) = generate_turn(&backend, &prompt, "turn-1", 8, None)?;
+    let first = post_turn_prefix(&prompt, &first_generated);
+    let (first_written, _) = wait_for_turn_record(&backend, root.path(), &l3, &first, 0)?;
+    assert_eq!(observer.turn_events().len(), 1);
+
+    // The next turn of the same conversation extends the finished prefix.
+    let mut second_prompt = first.clone();
+    second_prompt.extend_from_slice(&[21, 22, 23, 24]);
+    let (second_generated, cached) = generate_turn(&backend, &second_prompt, "turn-2", 8, None)?;
+    assert_eq!(
+        cached as usize,
+        first.len(),
+        "the second turn restores the finished first turn without prefill"
+    );
+    let second = post_turn_prefix(&second_prompt, &second_generated);
+    let (second_written, second_chained) =
+        wait_for_turn_record(&backend, root.path(), &l3, &second, first_written)?;
+    assert_eq!(
+        observer.turn_events().len(),
+        2,
+        "each finished turn reports one offer"
+    );
+    eprintln!(
+        "turn-end captures: first turn {} tokens wrote {first_written} pack bytes; second turn {} tokens beyond a {}-token durable prefix wrote {second_written} pack bytes, chained = {second_chained}",
+        first.len(),
+        second.len(),
+        first.len(),
+    );
+    assert!(
+        second_written > 0,
+        "the second finished turn must reach the disk tier"
+    );
+    assert!(
+        second_chained,
+        "the second turn's record chains onto the first turn's record"
+    );
+    assert!(
+        second_written < first_written,
+        "a chained capture of {} new tokens must write less than the first whole capture of {} tokens",
+        second.len() - first.len(),
+        first.len()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SKIPPY_RECURRENT_CACHE_TEST_MODEL and _LAYERS; run explicitly with --ignored"]
+fn a_finished_turn_a_record_already_covers_is_not_written_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let observer = Arc::new(RecordingTurnObserver::default());
+    let backend = backend_with_turn_persistence(root.path(), observer.clone())?;
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8].repeat(24);
+    let kv = backend.kv.as_ref().expect("disk cache enabled").clone();
+    let l3 = kv.l3.as_ref().expect("persistent tier enabled").clone();
+    let (generated, _) = generate_turn(&backend, &prompt, "turn-1", 8, None)?;
+    let finished = post_turn_prefix(&prompt, &generated);
+    let (written, _) = wait_for_turn_record(&backend, root.path(), &l3, &finished, 0)?;
+    assert!(written > 0, "the finished turn must reach the disk tier");
+
+    // The same turn again, in a session of its own, generates the same
+    // tokens and offers the same finished prefix. The offer reads nothing
+    // from disk; the capture's ancestor probe finds the record whole.
+    let (again, cached) = generate_turn(&backend, &prompt, "turn-2", 8, None)?;
+    assert_eq!(
+        post_turn_prefix(&prompt, &again),
+        finished,
+        "greedy turns of one prompt end alike"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while backend.runtime.lock().unwrap().has_prefix_capture() {
+        anyhow::ensure!(Instant::now() < deadline, "the second capture did not end");
+        thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!(
+        "repeated turn: {cached} prompt tokens restored; pack bytes {} after the first capture, {} after the second",
+        written,
+        pack_bytes(root.path()),
+    );
+    assert_eq!(
+        observer.turn_events().len(),
+        2,
+        "each finished turn reports one offer"
+    );
+    assert_eq!(
+        pack_bytes(root.path()),
+        written,
+        "a prefix a record already covers is not written again"
+    );
+    Ok(())
+}
+
+/// Wait until the runtime holds no capture, so a test can say what the disk
+/// tier holds once every offered capture has ended.
+fn wait_for_captures_to_end(backend: &StageOpenAiBackend) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while backend.runtime.lock().unwrap().has_prefix_capture() {
+        anyhow::ensure!(Instant::now() < deadline, "a capture did not end");
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SKIPPY_RECURRENT_CACHE_TEST_MODEL and _LAYERS; run explicitly with --ignored"]
+fn a_turn_the_client_cancels_offers_no_turn_end_capture() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let observer = Arc::new(RecordingTurnObserver::default());
+    let backend = backend_with_turn_persistence(root.path(), observer.clone())?;
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8].repeat(24);
+    let (generated, _) = generate_turn(&backend, &prompt, "turn-1", 8, Some(2))?;
+    assert!(
+        generated.len() >= 2 && generated.len() < 8,
+        "the client cancels the turn from within: {} tokens reached it",
+        generated.len()
+    );
+    // The checkpoints of a cancelled turn are recorded, but the turn did not
+    // finish: none of them is offered for capture at once.
+    assert!(
+        observer.turn_events().is_empty(),
+        "a cancelled turn reports no turn-end offer or skip: {:?}",
+        observer.turn_events()
+    );
+    wait_for_captures_to_end(&backend)?;
+    eprintln!(
+        "cancelled turn after {} tokens: {} turn-end events, {} pack bytes",
+        generated.len(),
+        observer.turn_events().len(),
+        pack_bytes(root.path()),
+    );
     Ok(())
 }

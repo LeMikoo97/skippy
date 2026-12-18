@@ -944,6 +944,15 @@ impl StageKvCacheConfig {
         self.persistence
             .map_or(L3RecordFormat::default(), |policy| policy.record_format)
     }
+
+    /// When finished requests' resident prefixes are captured into the disk
+    /// tier: the policy's trigger, or the default when no policy is set.
+    pub fn turn_persistence(&self) -> TurnPersistenceTrigger {
+        self.persistence
+            .map_or(TurnPersistenceTrigger::default(), |policy| {
+                policy.turn_persistence
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -957,12 +966,21 @@ pub enum L3RecordFormat {
     AppendOnlyDelta,
 }
 
+/// When a finished request's resident prefix is captured into the disk tier.
+/// Restoring from the disk tier works the same under every trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TurnPersistenceTrigger {
+    /// Never capture a resident prefix: resident offers and the shutdown
+    /// flush are off. A runtime without resident capability still writes
+    /// its exact-state checkpoint through to the tier.
     Off,
+    /// Capture only while the runtime is idle, between requests.
     #[default]
     IdleOnly,
+    /// Also offer the prefix a finished turn leaves at once. The step policy
+    /// runs it ahead of idle work, so the next turn of the same conversation
+    /// can restore from disk even when the resident entry is evicted first.
     TurnEnd,
 }
 

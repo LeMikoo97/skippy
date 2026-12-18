@@ -857,6 +857,79 @@ fn invalid_controls_fail_before_loading_models() {
 }
 
 #[test]
+fn prefix_cache_turn_persistence_defaults_to_idle_only_and_routes_through_the_persistence_policy() {
+    let default_cache: skippy_protocol::StageKvCacheConfig =
+        serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(
+        default_cache.turn_persistence(),
+        skippy_protocol::TurnPersistenceTrigger::IdleOnly,
+        "idle-only is the default trigger"
+    );
+    for (text, expected) in [
+        (
+            "idle-only",
+            skippy_protocol::TurnPersistenceTrigger::IdleOnly,
+        ),
+        ("turn-end", skippy_protocol::TurnPersistenceTrigger::TurnEnd),
+        ("off", skippy_protocol::TurnPersistenceTrigger::Off),
+    ] {
+        let Command::Serve(args) = parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--prefix-cache",
+            "on",
+            "--prefix-cache-turn-persistence",
+            text,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        let mut stage: StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        args.public.settings.apply_stage(&mut stage).unwrap();
+        let cache = stage.kv_cache.as_ref().unwrap();
+        assert_eq!(cache.turn_persistence(), expected, "{text}");
+        assert_eq!(
+            cache
+                .persistence
+                .as_ref()
+                .expect("the flag sets the policy")
+                .turn_persistence,
+            expected,
+            "{text}"
+        );
+    }
+
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-turn-persistence",
+        "always",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    let error = args.public.settings.apply_stage(&mut stage).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("prefix-cache-turn-persistence must be idle-only, turn-end, or off"),
+        "{error}"
+    );
+}
+
+#[test]
 fn prefix_cache_record_format_defaults_to_delta_and_routes_through_the_persistence_policy() {
     let default_cache: skippy_protocol::StageKvCacheConfig =
         serde_json::from_value(serde_json::json!({})).unwrap();

@@ -76,6 +76,7 @@ prefix_cache_flush_budget = "1GiB"
 prefix_cache_flush_timeout = 5000
 kv_cache_disk = "off"
 prefix_cache_record_format = "append-only-delta"
+prefix_cache_turn_persistence = "idle-only"
 prefix_cache_disk_budget = "auto"
 prefix_cache_disk_low_water = 75
 [scheduling]
@@ -453,6 +454,7 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--prefix-cache-retention-tokens` | `prefix_cache_retention_tokens` | KV cells finished requests keep resident for reuse: a token count or unbounded |
 | `--prefill-admission` | `prefill_admission` | How a prompt's uncached suffix is prefilled: cooperative or serialized |
 | `--prefix-cache-record-format` | `prefix_cache_record_format` | How a prefix is written to the disk tier: `append-only-delta` (default) chains a capture onto its longest durable ancestor and writes only the tokens beyond it; `full-snapshot` re-exports the whole prefix. |
+| `--prefix-cache-turn-persistence` | `prefix_cache_turn_persistence` | When finished turns' resident prefixes are captured to the disk tier: `idle-only` (default, only while the runtime is idle between requests), `turn-end` (also at once when a turn completes, as work the step policy runs ahead of idle captures and behind waiting prompts), or `off` (no resident captures and no shutdown flush; restore still works, and a nonresident runtime still writes its exact-state checkpoint through to the tier). A finished turn shorter than `--prefix-cache-min-tokens` is not offered. |
 | `--prefix-cache-flush-on-shutdown` | `prefix_cache_flush_on_shutdown` | Flush hot resident prefixes to the disk tier when the model unloads or the server stops (bounded). On by default once `--kv-cache-disk` is on; inert without it. |
 | `--prefix-cache-flush-budget` | `prefix_cache_flush_budget` | Total capture bytes one shutdown flush may offer: a positive IEC size, default 1GiB |
 | `--prefix-cache-flush-timeout` | `prefix_cache_flush_timeout` | Wall-clock limit of the whole stop once the shutdown flush begins, in milliseconds: the flush's capture steps, the durable writer's drain and the wait for the scheduler to exit all end at it; a positive integer, default 5000 |

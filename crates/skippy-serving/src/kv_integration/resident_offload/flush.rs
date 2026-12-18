@@ -303,6 +303,7 @@ impl ShutdownFlush {
         if !flush.kv.records_resident_prefixes()
             || flush.kv.l3.is_none()
             || flush.kv.durable_sender().is_none()
+            || flush.kv.turn_persistence == TurnPersistenceTrigger::Off
         {
             flush.summary = ShutdownFlushSummary::disabled();
             return flush;
@@ -585,6 +586,13 @@ impl ShutdownFlush {
             "resident prefix shutdown flush"
         );
         self.summary
+    }
+
+    /// Whether [`Self::plan`] found nothing to flush, for a test that stops
+    /// before the plan is ranked and measured.
+    #[cfg(test)]
+    pub(in crate::kv_integration) fn is_disabled(&self) -> bool {
+        self.summary.outcome == ShutdownFlushOutcome::Disabled
     }
 }
 

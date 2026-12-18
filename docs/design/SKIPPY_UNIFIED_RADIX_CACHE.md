@@ -198,3 +198,19 @@ the durable writer drains the queued records before the stage goes away.
 On by default with the disk tier; `--prefix-cache-flush-on-shutdown=false`
 turns it off. Delta capture and chained manifests (PR2), turn-end persistence
 (PR3) and the per-model L3 budget (PR4) remain open.
+
+2026-12-17: turn-end persistence is implemented on `feat/kv-persist-on-turn`
+(stacked on the flush, delta-record and per-model budget PRs).
+`kv_cache.persistence.turn_persistence` (`--prefix-cache-turn-persistence`)
+selects `idle-only` (the default: captures only between requests), `turn-end`
+(the last post-decode checkpoint of a turn that completed normally also offers
+its resident prefix as the step policy's `TurnEnd` work, which runs ahead of
+idle captures and while the session still holds its lane, but behind waiting
+prompts and under the stall cap), or `off` (no capture is offered on any path,
+the shutdown flush included; restore is unchanged). The offer reads nothing
+from disk: the capture's own ancestor probe, off the runtime lock, finds
+whether a durable record already covers the prefix (then nothing is written)
+or whether it extends a shorter one as a delta. Only the record policy's
+`min_tokens` gates the offer. A turn the client cancelled records its state
+but is not offered. Device tests cover the first capture, the chained second
+turn, the already-durable repeat and the cancelled turn.

@@ -141,6 +141,27 @@ remain readable. Pages with a sliding-window attention component are always
 captured whole, because their rows do not stay position-stable. Set
 `prefix_cache_record_format = "full-snapshot"` to re-export whole prefixes.
 
+By default a prefix is captured only while the runtime is idle between
+requests (`prefix_cache_turn_persistence = "idle-only"`). A busy server can
+evict a hot conversation's prefix before that capture runs. Set
+`prefix_cache_turn_persistence = "turn-end"` to also offer the resident prefix
+of each finished assistant turn at once, as work the step policy runs ahead of
+idle captures and behind waiting prompts, so the next turn of the same
+conversation can restore from disk. A standalone stage looks the record up
+over the whole next prompt, however few tokens the next turn adds. A split
+pipeline reopens every stage at the prompt's shared checkpoint, as described
+under *Shared attention and recurrent checkpoints* above, so there a turn-end
+record is restored once the next prompt's checkpoint covers it. The offer reads
+nothing from disk: the capture's own ancestor probe finds whether a durable
+record already covers the prefix (then nothing is written) or whether the new
+tokens extend a shorter record as a delta. A prefix shorter than
+`prefix_cache_min_tokens` is not offered. Only a turn that completed normally is offered; a turn the client
+cancelled is left to the idle capture. Set
+`prefix_cache_turn_persistence = "off"` to never capture a resident prefix,
+the shutdown flush included; restore from existing records continues to work.
+Each offer or refusal reaches the KV lifecycle observer as
+`KvLifecycleEvent::TurnPersistOffered` or `KvLifecycleEvent::TurnPersistSkipped`.
+
 An L3 fill restores the complete state after a resident miss and can warm the
 native radix cache again. A fill is skipped when the scheduler's step cost
 model predicts the restore slower than prefilling the tokens the record

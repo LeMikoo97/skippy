@@ -106,6 +106,22 @@ whose attention includes a sliding-window component are always captured
 whole. Set `prefix_cache_record_format = "full-snapshot"` to write whole
 prefixes.
 
+Capture normally waits for an idle runtime. On a busy server, set
+`prefix_cache_turn_persistence = "turn-end"` to also offer the prefix of each
+finished assistant turn at once, as work the step policy runs ahead of idle
+captures and behind waiting prompts, so the next turn of the same conversation
+restores from disk even after the resident entry is evicted. The offer reads
+nothing from disk: the capture's own ancestor probe finds whether a durable
+record already covers the prefix, in which case nothing is written, or whether
+the new tokens extend a shorter one as a delta. A turn shorter than
+`prefix_cache_min_tokens`, or one the client cancelled, is left to the idle
+capture. `"off"` offers no resident captures, the shutdown flush included,
+while restore from existing records keeps working. After a restart, a
+standalone stage finds the record under any longer prompt; a split pipeline
+reopens every stage at
+the prompt's shared checkpoint, so there the next prompt must be long enough
+for that checkpoint to cover the record.
+
 Bound finished requests' attention retention with
 `--prefix-cache-retention-tokens` (16,384 by default), and bound entries with
 `--prefix-cache-max-entries`. These limits do not enlarge an individual
@@ -146,6 +162,7 @@ status, matched prefix tokens, suffix prefill tokens, and restore source.
 | `prefix_cache_flush_on_shutdown` | Flush hot resident prefixes to the disk tier on unload or shutdown. On by default; inert without a disk tier |
 | `prefix_cache_flush_budget` | Capture bytes one shutdown flush may offer. Defaults to 1 GiB |
 | `prefix_cache_flush_timeout` | Milliseconds one shutdown flush may spend; capturing, the durable writer's drain and the scheduler join share the limit. Defaults to 5000 |
+| `prefix_cache_turn_persistence` | When finished turns' resident prefixes are captured to disk: `idle-only` (default, only between requests), `turn-end` (also at once when a turn completes, as work the step policy runs behind waiting prompts), or `off` (no resident prefix offers and no shutdown flush; restore still works. A runtime without resident capability still writes its exact-state checkpoint through to the disk tier). A finished turn shorter than `prefix_cache_min_tokens` is not offered |
 | `prefix_cache_min_tokens` | Avoid recording prefixes below a token threshold |
 | `prefix_cache_stride_tokens` | Set shared-prefix checkpoint spacing |
 | `kv_cache_type_k`, `kv_cache_type_v` | Choose live key/value precision |

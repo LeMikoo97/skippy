@@ -835,14 +835,18 @@ mod tests {
     fn runtime_with_capture(copied: u64) -> RuntimeState {
         let mut runtime = RuntimeState::new_modelless_for_test(1);
         runtime.insert_detached_lane_for_test("active");
-        runtime.offer_prefix_capture("seed", true, move |_, _| CaptureStep::Continue {
-            copied,
-            next: Some(PrefixCaptureShape {
-                tokens: NonZeroUsize::new(512).unwrap(),
-                bytes: NonZeroU64::new(1 << 20).unwrap(),
-                parent_tokens: Some(NonZeroUsize::new(256).unwrap()),
-            }),
-        });
+        runtime.offer_prefix_capture(
+            "seed",
+            skippy_scheduler::step_plan::CacheCaptureUrgency::TurnEnd,
+            move |_, _| CaptureStep::Continue {
+                copied,
+                next: Some(PrefixCaptureShape {
+                    tokens: NonZeroUsize::new(512).unwrap(),
+                    bytes: NonZeroU64::new(1 << 20).unwrap(),
+                    parent_tokens: Some(NonZeroUsize::new(256).unwrap()),
+                }),
+            },
+        );
         runtime
     }
 
@@ -911,17 +915,21 @@ mod tests {
         let mut runtime = RuntimeState::new_modelless_for_test(1);
         runtime.insert_detached_lane_for_test("active");
         let mut steps = 0;
-        runtime.offer_prefix_capture("seed", true, move |_, _| {
-            steps += 1;
-            if steps < 3 {
-                CaptureStep::Continue {
-                    copied: 0,
-                    next: None,
+        runtime.offer_prefix_capture(
+            "seed",
+            skippy_scheduler::step_plan::CacheCaptureUrgency::TurnEnd,
+            move |_, _| {
+                steps += 1;
+                if steps < 3 {
+                    CaptureStep::Continue {
+                        copied: 0,
+                        next: None,
+                    }
+                } else {
+                    CaptureStep::Break { copied: 0 }
                 }
-            } else {
-                CaptureStep::Break { copied: 0 }
-            }
-        });
+            },
+        );
         let empty = VecDeque::new();
         for _ in 0..3 {
             assert!(
@@ -971,6 +979,37 @@ mod tests {
             queued.len(),
             1,
             "the capture step takes nothing from the queue"
+        );
+    }
+
+    #[test]
+    fn a_turn_end_capture_step_waits_for_a_waiting_prompt() {
+        let mut planner =
+            StepPlannerState::for_policy(BatchPolicyKind::ShortestFirst, Some(512), None)
+                .expect("shortest_first creates a step planner");
+        let mut runtime = runtime_with_capture(1 << 20);
+        let empty = VecDeque::new();
+
+        // The first step lays the capture out while nothing waits.
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_some()
+        );
+        // A prompt with a chunk to prefill comes first: the turn-end capture
+        // is held, however long the finished turn's prefix has been queued.
+        let queued = VecDeque::from([prompt_iter("waiting", 1, 1024, 0, 0, false, true)]);
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_none()
+        );
+        assert_eq!(queued.len(), 1);
+        // Once the prompt is scheduled the priced step runs.
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_some()
         );
     }
 }

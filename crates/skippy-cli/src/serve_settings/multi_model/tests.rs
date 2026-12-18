@@ -259,3 +259,48 @@ prefix_cache_flush_on_shutdown = false
         serde_json::json!({ "mode": "disabled" })
     );
 }
+
+#[test]
+fn turn_persistence_is_a_per_model_setting() {
+    let (_directory, cli) = parse(
+        r#"
+version = 1
+
+[[models]]
+id = "eager"
+model_path = "models/eager.gguf"
+
+[models.settings]
+prefix_cache = "on"
+prefix_cache_turn_persistence = "turn-end"
+
+[[models]]
+id = "readonly"
+model_path = "models/readonly.gguf"
+
+[models.settings]
+prefix_cache = "on"
+prefix_cache_turn_persistence = "off"
+"#,
+        &["--print-effective-config"],
+        |_| None,
+    )
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve");
+    };
+    assert_eq!(args.local_models.len(), 2);
+    let patches: Vec<_> = args
+        .local_models
+        .iter()
+        .map(|model| model.settings.stage_patch().unwrap())
+        .collect();
+    assert_eq!(
+        patches[0]["kv_cache"]["persistence"]["turn_persistence"],
+        serde_json::json!("turn-end")
+    );
+    assert_eq!(
+        patches[1]["kv_cache"]["persistence"]["turn_persistence"],
+        serde_json::json!("off")
+    );
+}
