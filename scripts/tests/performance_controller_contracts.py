@@ -1,15 +1,18 @@
 """Failure-path contracts for controlled comparison submission and evidence."""
 
 import http.client
+import ssl
 import subprocess
 import tarfile
 import unittest
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
+from urllib.error import URLError
 from unittest.mock import Mock, patch
 
 from lib.ci_artifacts import read_json, write_json
+from lib.jy_qualification import PilotHTTPError
 
 SCRIPT = Path(__file__).resolve().parents[1] / "inference-performance.py"
 
@@ -40,9 +43,22 @@ class ControllerTests(unittest.TestCase):
                     with self.assertRaises(type(failure)):
                         dispatch(self.root)
                 calls = pilot.api.call_args_list
-                self.assertEqual(calls[0].args, calls[1].args)
+                self.assertEqual(calls[0], calls[1])
+                self.assertEqual(calls[0].kwargs, {"replayable": True})
                 self.assertEqual(calls[-1].args, ("POST", "/v1/jobs/job_a/cancel"))
                 self.assertEqual(read_json(self.root / "jobs.json")[0]["id"], "job_a")
+
+    def test_cancel_reads_terminal_state_after_a_lost_acknowledgement(self):
+        ledger = self.root / "jobs.json"
+        write_json(ledger, ["job_a"])
+        pilot = Mock()
+        final = {"status": "cancelled"}
+        pilot.api.side_effect = [{"status": "running"}, PilotHTTPError(
+            "/v1/jobs/job_a/cancel", 409, '{"error":"already_terminal"}'), final]
+        observed = {}
+        self.functions["cancel"](pilot, ledger, observed=observed)
+        self.assertEqual(observed, {"job_a": final})
+        self.assertEqual(pilot.api.call_args_list[1].kwargs, {"replayable": True})
 
     def test_subprocess_cleanup_failure_preserves_original_dispatch_error(self):
         dispatch = self.functions["dispatch"]
@@ -130,7 +146,9 @@ class ControllerTests(unittest.TestCase):
                                              "jobs": [{"spec": {}, "label": "host"}]})
         listing = {"artifacts": [{"key": "p/j/run_a/log/build-candidate.log"}]}
         pilot = Mock()
-        pilot.api.side_effect = lambda method, route, *_: listing if route == "/v1/artifacts/run_a" else {"id": "job_a"}
+        pilot.api.side_effect = lambda method, route, *_, **options: (
+            listing if route == "/v1/artifacts/run_a" else {"id": "job_a"}
+        )
         collect, download = Mock(), Mock()
         with patch.dict(dispatch.__globals__, Pilot=lambda: pilot, collect=collect, download=download,
                         wait=Mock(return_value={"status": "failed", "runs": [{"id": "run_a"}]})):
@@ -337,9 +355,10 @@ class ControllerTests(unittest.TestCase):
         api_calls = []
 
         class FakePilot:
-            def api(self, method, path, body=None):
+            def api(self, method, path, body=None, **options):
                 api_calls.append((method, path))
                 if method == "POST" and path == "/v1/formations":
+                    assert options["replayable"]
                     return {"id": "frm_123", "status": "starting"}
                 if method == "GET" and path == "/v1/formations/frm_123":
                     return {
@@ -373,7 +392,7 @@ class ControllerTests(unittest.TestCase):
         write_json(ledger, [{"id": "frm_999", "kind": "formation", "spec": {}, "idempotency_key": "k1"}])
 
         class RunningPilot:
-            def api(self, method, path, body=None):
+            def api(self, method, path, body=None, **options):
                 running_calls.append((method, path))
                 if method == "GET":
                     return {"id": "frm_999", "status": "running"}
@@ -381,6 +400,22 @@ class ControllerTests(unittest.TestCase):
 
         cancel(RunningPilot(), ledger)
         self.assertEqual(running_calls, [("GET", "/v1/formations/frm_999"), ("POST", "/v1/formations/frm_999/cancel")])
+
+    def test_wait_recovers_from_tls_eof_on_job_and_formation_status(self):
+        wait = self.functions["wait"]
+        for path, identifier, kind, terminal in (
+            ("/v1/jobs/job_a", "job_a", "job", {"status": "succeeded"}),
+            ("/v1/formations/frm_a", "frm_a", "formation", {"status": "succeeded", "members": []}),
+        ):
+            with self.subTest(kind=kind):
+                pilot = Mock()
+                pilot.api.side_effect = [URLError(ssl.SSLEOFError()), terminal]
+                with patch.dict(wait.__globals__, time=Mock(monotonic=Mock(return_value=10))):
+                    wait(pilot, identifier, self.root, 100, kind=kind)
+                self.assertEqual(pilot.api.call_count, 2)
+                for request in pilot.api.call_args_list:
+                    self.assertEqual(request.args, ("GET", path))
+                    self.assertEqual(request.kwargs, {"status_deadline": 100})
 
     def test_cancel_recovery_resolves_terminal_formation_members_and_preserves_poll_error(self):
         dispatch = self.functions["dispatch"]
@@ -393,8 +428,9 @@ class ControllerTests(unittest.TestCase):
         })
 
         class RecoveryPilot:
-            def api(self, method, path, body=None):
+            def api(self, method, path, body=None, **options):
                 if method == "POST" and path == "/v1/formations":
+                    assert options["replayable"]
                     return {"id": f"frm_{len(api_ids) + 1}", "status": "starting"}
                 if method == "GET" and path == "/v1/formations/frm_1":
                     return {"id": "frm_1", "status": "running"}
@@ -415,8 +451,8 @@ class ControllerTests(unittest.TestCase):
         pilot = RecoveryPilot()
         orig_api = pilot.api
 
-        def tracked_api(method, path, body=None):
-            res = orig_api(method, path, body)
+        def tracked_api(method, path, body=None, **options):
+            res = orig_api(method, path, body, **options)
             if method == "POST" and path == "/v1/formations":
                 api_ids.append(res["id"])
             return res

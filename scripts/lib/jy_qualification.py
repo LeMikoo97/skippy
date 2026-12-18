@@ -4,6 +4,8 @@ import json
 import os
 import random
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import time
@@ -29,8 +31,11 @@ def transient(error):
     if isinstance(error, PilotHTTPError):
         return error.status in TRANSIENT_HTTP_STATUSES
     if isinstance(error, URLError):
-        return isinstance(error.reason, (ConnectionError, TimeoutError))
-    return isinstance(error, (ConnectionError, TimeoutError, IncompleteRead, json.JSONDecodeError))
+        error = error.reason
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+    return isinstance(error, (ConnectionError, TimeoutError, IncompleteRead, ssl.SSLEOFError,
+                              json.JSONDecodeError))
 
 
 def backoff(attempt, error=None):
@@ -45,6 +50,10 @@ class PilotHTTPError(RuntimeError):
         self.path = path
         self.status = status
         self.retry_after = retry_after
+
+
+CONTROL_ERRORS = (ConnectionError, TimeoutError, IncompleteRead, URLError, ssl.SSLEOFError,
+                  socket.gaierror, PilotHTTPError, json.JSONDecodeError)
 
 
 def retry_after(headers):
@@ -99,8 +108,7 @@ class Pilot:
         for attempt in count():
             try:
                 return self.sign_in()
-            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError,
-                    json.JSONDecodeError) as error:
+            except CONTROL_ERRORS as error:
                 delay = backoff(attempt, error)
                 if not transient(error) or time.monotonic() + delay >= until:
                     raise
@@ -149,8 +157,7 @@ class Pilot:
                 raise TimeoutError(f"JY status read deadline expired for {path}")
             try:
                 return self.request(method, path, body, token, timeout=timeout)
-            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError,
-                    json.JSONDecodeError) as error:
+            except CONTROL_ERRORS as error:
                 # An expired session is renewed once; the key never changes.
                 if (isinstance(error, PilotHTTPError) and error.status == 401
                         and not signed_in_again and "JIANYANG_API_KEY" not in os.environ):
@@ -162,12 +169,14 @@ class Pilot:
                 # errors fail immediately.
                 if (method != "GET" and not replayable) or not transient(error):
                     raise
-                delay = max(2 ** min(attempt, 5), getattr(error, "retry_after", None) or 0)
+                advised = getattr(error, "retry_after", None) or 0
+                delay = 2 ** min(attempt, 5)
                 if retry_until is None:
+                    delay = max(delay, advised)
                     if attempt >= READ_ATTEMPTS - 1:
                         raise
                 else:
-                    delay = min(30, delay) + random.uniform(0, 1)
+                    delay = max(min(30, delay), advised) + random.uniform(0, 1)
                     if time.monotonic() + delay >= retry_until:
                         raise
                 status = f"HTTP {error.status}" if isinstance(error, PilotHTTPError) else type(error).__name__

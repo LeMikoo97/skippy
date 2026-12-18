@@ -9,9 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from http.client import IncompleteRead
 from pathlib import Path
-from urllib.error import URLError
 
 from lib.ci_artifacts import read_json, write_json
 from lib.ci_process import cancel_on_signal
@@ -22,15 +20,13 @@ from lib.inference_outcome import PASSED, InfrastructureError, classify, record 
 from lib.inference_peer_evidence import verify_split_peer
 from lib.inference_nightly_metrics import collect_nightly
 from lib.inference_throughput import collect
-from lib.jy_qualification import Pilot, PilotHTTPError, placement, transient
+from lib.jy_qualification import CONTROL_ERRORS, Pilot, placement, transient
 
 TERMINAL = {"succeeded", "failed", "cancelled", "expired"}
 FAILURE = TERMINAL - {"succeeded"}
 # A job JY blocks (for example on an unlinked Hugging Face token) never starts
 # on its own. Allow a short grace for the block to clear, then stop waiting.
 BLOCKED_GRACE = 600
-UNREADABLE = (ConnectionError, TimeoutError, URLError, IncompleteRead, PilotHTTPError,
-              json.JSONDecodeError)
 
 
 def unjudged(job):
@@ -60,7 +56,7 @@ def unjudged_member(pilot, formation, deadline):
             continue
         try:
             job = pilot.api("GET", f"/v1/jobs/{resource_id(member.get('job_id'))}", status_deadline=deadline)
-        except (ValueError, *UNREADABLE):
+        except (ValueError, *CONTROL_ERRORS):
             continue
         if unjudged(job):
             return member.get("role") or job.get("formation_role") or "member"
@@ -112,7 +108,7 @@ def launch(pilot, path, body, deadline, split):
         if split and not resend:
             try:
                 inventory = pilot.api("GET", "/v1/agents")
-            except UNREADABLE as error:
+            except CONTROL_ERRORS as error:
                 if not transient(error):
                     raise
                 print(f"JY inventory unavailable; retrying: {error}", flush=True)
@@ -162,7 +158,7 @@ def wait(pilot, handle, row, sha, output, deadline, execution_seconds=None):
                 formation_id = resource_id(job["formation_id"])
                 formation = pilot.api("GET", f"/v1/formations/{formation_id}", status_deadline=deadline)
                 write_json(output / f"{row}-formation.json", formation)
-        except UNREADABLE as error:
+        except CONTROL_ERRORS as error:
             if not transient(error):
                 raise
             print(f"{row}: JY status unavailable; still waiting: {error}", flush=True)
