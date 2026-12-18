@@ -437,8 +437,10 @@ jobs:
     defaults:
       run:
         shell: bash
-    # Cold caches can take more than 30 minutes for lint and tests alone.
-    timeout-minutes: ${{ needs.plan.outputs.profile == 'pr' && 60 || 180 }}
+    # Cold caches can take more than 30 minutes for lint and tests alone. The
+    # native checkpoint tests build llama.cpp cold at two jobs in this scope the
+    # first time the patch recipe changes, which takes over an hour more.
+    timeout-minutes: ${{ needs.changes.outputs.native_tests == 'true' && 180 || needs.plan.outputs.profile == 'pr' && 60 || 180 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
