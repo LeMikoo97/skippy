@@ -6,8 +6,8 @@ use crate::runtime_state::RuntimeVerificationRequest;
 use skippy_scheduler::step_plan::VerifyBatchCapability;
 use skippy_scheduler::{
     DEFAULT_OFF_PRIMARY_GATHER_CAP, DraftExecutionMode, OffPrimaryDraftSnapshot,
-    SpeculativeWaveConfig, SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate,
-    plan_verify_gather,
+    PrimaryVerifyCostProfile, SpeculativeWaveConfig, SpeculativeWavePlan, VerifyBatchSelection,
+    VerifyCandidate, VerifyCohortSnapshot, plan_verify_gather,
 };
 
 #[cfg(test)]
@@ -281,6 +281,46 @@ impl SchedulerWorker {
         let next_completion_eta = (mode == DraftExecutionMode::OffPrimary)
             .then(|| self.direct_sessions.predicted_off_primary_draft_eta())
             .flatten();
+        let max_verify_lanes =
+            NonZeroUsize::new(self.max_direct_batch_size.max(1)).expect("at least one verify lane");
+        let capability = VerifyBatchCapability {
+            max_lanes: max_verify_lanes,
+            max_tokens: NonZeroUsize::new(self.max_verify_iteration_tokens.max(1))
+                .expect("at least one verify token"),
+        };
+        let cohort = self.verifications.front().and_then(|op| {
+            let head_width = NonZeroUsize::new(op.verify_width())?;
+            let mut candidates = Vec::with_capacity(self.verifications.len());
+            for pending in &self.verifications {
+                let Some(width) = NonZeroUsize::new(pending.verify_width()) else {
+                    break;
+                };
+                candidates.push(VerifyCandidate {
+                    session: pending.request.session_id.as_str(),
+                    width,
+                });
+            }
+            let (selection, _) = VerifyBatchSelection::select_with_singleton_skip(
+                &candidates,
+                capability,
+                !self.skipped_singleton_verify,
+            );
+            let effective_head_width = selection.width().unwrap_or(head_width);
+            let max_compatible_queued =
+                NonZeroUsize::new(capability.max_lanes_for_width(effective_head_width));
+            let primary_otherwise_idle = self.direct_iterations.is_empty()
+                && self.requests.is_empty()
+                && self.drafts.is_empty()
+                && self.cache_runtime_queue.is_empty();
+            Some(VerifyCohortSnapshot {
+                head_width: Some(effective_head_width),
+                compatible_queued: selection.selected().len(),
+                max_compatible_queued,
+                compatible_in_flight: in_flight_off_primary,
+                compatible_speculating: None,
+                primary_otherwise_idle,
+            })
+        });
         plan_verify_gather(
             mode,
             OffPrimaryDraftSnapshot {
@@ -289,11 +329,12 @@ impl SchedulerWorker {
                 in_flight_off_primary,
                 next_completion_eta,
                 queue_eta,
-                max_verify_lanes: NonZeroUsize::new(self.max_direct_batch_size.max(1))
-                    .expect("at least one verify lane"),
+                max_verify_lanes,
                 base_decode_window: self.batch_policy.tuning().decode_window,
                 max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
                 wave_config: SpeculativeWaveConfig::default(),
+                cohort,
+                verify_cost: PrimaryVerifyCostProfile::default(),
             },
         )
     }

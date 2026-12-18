@@ -13,7 +13,7 @@ use std::time::Instant;
 use skippy_inference_api::{InferenceError, InferenceResult};
 use skippy_scheduler::{
     AdaptiveBlockSession, DraftExecutionMode, SpeculativeBlockPolicy, SpeculativeCostDomain,
-    SpeculativeLoad, SpeculativeModelKey, VerifyObservation,
+    SpeculativeCycleCosts, SpeculativeLoad, SpeculativeModelKey, VerifyObservation,
 };
 
 use crate::frontend::generation::{LocalGeneration, StageOpenAiBackend, TokenControl};
@@ -263,6 +263,7 @@ impl AdaptiveBlocks {
                 draft_micros,
                 drafts,
                 accepted,
+                cycle_costs: SpeculativeCycleCosts::default(),
             },
         );
     }

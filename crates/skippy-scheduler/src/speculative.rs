@@ -5,16 +5,16 @@
 //! process-global `OnceLock` registries, so tests and concurrent runtimes never
 //! share mutable state implicitly.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::step_plan::VerifyBatchCapability;
 
 /// Positions tracked for per-position acceptance; longer blocks reuse the last.
-const MAX_TRACKED_POSITIONS: usize = 64;
+const MAX_TRACKED_POSITIONS: usize = 16;
 /// Weight kept per new observation by the decayed estimates.
 const DECAY: f64 = 0.97;
 /// Prior acceptance and its weight in pseudo-observations.
@@ -100,6 +100,84 @@ impl Default for SpeculativeWaveConfig {
     }
 }
 
+/// Partitioning strategy across concurrent speculative verification waves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WavePartitionMode {
+    /// Flush immediately as a single-lane streaming wave without waiting for peers.
+    StreamingSingle,
+    /// Partition compatible lanes into two ping-pong waves (`ceil(c / 2)`) so one
+    /// wave verifies on the primary device while the peer wave drafts off-primary.
+    #[default]
+    PingPongHalf,
+    /// Gather all compatible lanes into a single full-cohort verification barrier.
+    FullCohort,
+}
+
+/// Primary-device verification and output-head projection cost profile.
+///
+/// Models one primary verification wave of `k` lanes (each verifying `w` rows)
+/// as `verify_base + verify_per_row * (k * w) + verify_per_lane * k` plus
+/// batched output-head projection `head_project_base + head_project_per_lane * k`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrimaryVerifyCostProfile {
+    /// Fixed per-forward primary verification floor (launch + weight-read cost).
+    pub verify_base: Duration,
+    /// Marginal primary verification cost per verified token row.
+    pub verify_per_row: Duration,
+    /// Marginal primary verification cost per lane independent of width.
+    pub verify_per_lane: Duration,
+    /// Fixed per-batch output-head projection floor amortized across lanes.
+    pub head_project_base: Duration,
+    /// Marginal output-head projection cost per lane.
+    pub head_project_per_lane: Duration,
+}
+
+impl PrimaryVerifyCostProfile {
+    /// True when at least one primary verification or projection cost term is non-zero.
+    pub const fn is_measured(self) -> bool {
+        !self.verify_base.is_zero()
+            || !self.verify_per_row.is_zero()
+            || !self.verify_per_lane.is_zero()
+            || !self.head_project_base.is_zero()
+            || !self.head_project_per_lane.is_zero()
+    }
+
+    fn fixed_overhead_micros(self) -> f64 {
+        self.verify_base
+            .saturating_add(self.head_project_base)
+            .as_secs_f64()
+            * 1_000_000.0
+    }
+
+    fn wave_cost_micros(self, lanes: usize, width: usize) -> f64 {
+        let per_lane = self
+            .verify_per_lane
+            .saturating_add(self.head_project_per_lane)
+            .as_secs_f64()
+            * 1_000_000.0;
+        let per_row = self.verify_per_row.as_secs_f64() * 1_000_000.0;
+        let total_rows = lanes.saturating_mul(width);
+        self.fixed_overhead_micros() + (lanes as f64) * per_lane + (total_rows as f64) * per_row
+    }
+}
+
+/// Compatible-width verification cohort visibility for [`plan_verify_gather`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerifyCohortSnapshot {
+    /// Verification row width (`drafts + 1`) of the cohort head, if any.
+    pub head_width: Option<NonZeroUsize>,
+    /// Queued verifications compatible with `head_width` that can batch together.
+    pub compatible_queued: usize,
+    /// Maximum compatible-width lanes permitted in one primary verification forward.
+    pub max_compatible_queued: Option<NonZeroUsize>,
+    /// Off-primary drafts currently in flight compatible with `head_width`.
+    pub compatible_in_flight: usize,
+    /// Optional explicit count of speculating lanes sharing `head_width`.
+    pub compatible_speculating: Option<usize>,
+    /// Whether the primary device has no other work ready besides this verify cohort.
+    pub primary_otherwise_idle: bool,
+}
+
 /// Scheduler-visible snapshot used to size a verification wave and gather wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OffPrimaryDraftSnapshot {
@@ -112,6 +190,8 @@ pub struct OffPrimaryDraftSnapshot {
     pub base_decode_window: Duration,
     pub max_off_primary_wait: Duration,
     pub wave_config: SpeculativeWaveConfig,
+    pub cohort: Option<VerifyCohortSnapshot>,
+    pub verify_cost: PrimaryVerifyCostProfile,
 }
 
 /// Pure wave-cohort gather decision for the next verification forward.
@@ -120,6 +200,20 @@ pub struct SpeculativeWavePlan {
     pub verify_target: NonZeroUsize,
     pub gather_window: Duration,
     pub overlap_waves: NonZeroUsize,
+    pub partition_mode: WavePartitionMode,
+}
+
+const fn effective_off_primary_slots(queue_eta: OffPrimaryQueueEta) -> usize {
+    match (queue_eta.effective_model_slots, queue_eta.device_slots) {
+        (Some(model), Some(device)) => {
+            let m = model.get();
+            let d = device.get();
+            if m < d { m } else { d }
+        }
+        (Some(model), None) => model.get(),
+        (None, Some(device)) => device.get(),
+        (None, None) => 1,
+    }
 }
 
 fn nth_completion_eta(
@@ -127,7 +221,10 @@ fn nth_completion_eta(
     queue_eta: OffPrimaryQueueEta,
     next_completion_eta: Option<Duration>,
 ) -> Option<Duration> {
-    let slots = queue_eta.device_slots.map_or(1, NonZeroUsize::get);
+    if needed == 0 {
+        return Some(Duration::ZERO);
+    }
+    let slots = effective_off_primary_slots(queue_eta);
     let first = queue_eta
         .earliest_remaining
         .or(queue_eta.ewma_service_time)
@@ -140,34 +237,163 @@ fn nth_completion_eta(
     ))
 }
 
-/// Plans target lane count and bounded gather wait for speculative verification.
+fn gather_wait_for_target(
+    snapshot: &OffPrimaryDraftSnapshot,
+    target: usize,
+    queued: usize,
+    in_flight: usize,
+    base_window: Duration,
+    primary_otherwise_idle: bool,
+) -> (Option<Duration>, Duration) {
+    if queued >= target || in_flight == 0 {
+        return (Some(Duration::ZERO), Duration::ZERO);
+    }
+    let needed = (target - queued).min(in_flight);
+    let expected = if let Some(queue_eta) = snapshot.queue_eta {
+        nth_completion_eta(needed, queue_eta, snapshot.next_completion_eta)
+    } else {
+        let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
+        snapshot
+            .next_completion_eta
+            .map(|eta| eta.saturating_mul(needed_u32))
+    };
+    let cap = snapshot.wave_config.off_primary_gather_cap.max(base_window);
+    let raw_wait = expected.map_or(base_window, |expected| {
+        expected
+            .saturating_add(expected / 4)
+            .saturating_add(snapshot.wave_config.eta_jitter_margin)
+            .clamp(base_window, cap)
+    });
+    let wait = if primary_otherwise_idle && snapshot.verify_cost.is_measured() {
+        let saved_launches = target.saturating_sub(queued.max(1)) as f64;
+        let marginal_gain_us =
+            (saved_launches * snapshot.verify_cost.fixed_overhead_micros()).max(0.0);
+        let marginal_gain = Duration::from_secs_f64(marginal_gain_us / 1_000_000.0);
+        raw_wait.min(marginal_gain)
+    } else {
+        raw_wait
+    };
+    (expected, wait)
+}
+
+struct CohortCostEval<'a> {
+    snapshot: &'a OffPrimaryDraftSnapshot,
+    cohort_lanes: usize,
+    head_width: usize,
+    slots: usize,
+    draft_unit_us: f64,
+    queued: usize,
+    in_flight: usize,
+    base_window: Duration,
+    primary_otherwise_idle: bool,
+}
+
+impl<'a> CohortCostEval<'a> {
+    fn gather_wait(&self, target: usize) -> (Option<Duration>, Duration) {
+        gather_wait_for_target(
+            self.snapshot,
+            target,
+            self.queued,
+            self.in_flight,
+            self.base_window,
+            self.primary_otherwise_idle,
+        )
+    }
+
+    fn cycle_cost_us(
+        &self,
+        target: usize,
+        expected_wait: Option<Duration>,
+        raw_wait: Duration,
+    ) -> f64 {
+        let num_waves = self.cohort_lanes.div_ceil(target);
+        let steady_cycle_us = if num_waves <= 1 {
+            let draft_us = (target.div_ceil(self.slots) as f64) * self.draft_unit_us;
+            let verify_us = self
+                .snapshot
+                .verify_cost
+                .wave_cost_micros(target, self.head_width);
+            draft_us + verify_us
+        } else if num_waves == 2 {
+            let peer = self.cohort_lanes.saturating_sub(target).max(1);
+            let d1 = (target.div_ceil(self.slots) as f64) * self.draft_unit_us;
+            let d2 = (peer.div_ceil(self.slots) as f64) * self.draft_unit_us;
+            let v1 = self
+                .snapshot
+                .verify_cost
+                .wave_cost_micros(target, self.head_width);
+            let v2 = self
+                .snapshot
+                .verify_cost
+                .wave_cost_micros(peer, self.head_width);
+            v1.max(d2) + v2.max(d1)
+        } else {
+            let full_waves = self.cohort_lanes / target;
+            let rem = self.cohort_lanes % target;
+            let total_verify = (full_waves as f64)
+                * self
+                    .snapshot
+                    .verify_cost
+                    .wave_cost_micros(target, self.head_width)
+                + if rem > 0 {
+                    self.snapshot
+                        .verify_cost
+                        .wave_cost_micros(rem, self.head_width)
+                } else {
+                    0.0
+                };
+            let total_draft = (self.cohort_lanes.div_ceil(self.slots) as f64) * self.draft_unit_us;
+            total_verify.max(total_draft)
+        };
+        let idle_penalty_us =
+            if self.primary_otherwise_idle && self.queued < target && self.in_flight > 0 {
+                let expected_us = expected_wait.unwrap_or(raw_wait).as_secs_f64() * 1_000_000.0;
+                let saved_launches = target.saturating_sub(self.queued.max(1)) as f64;
+                let marginal_gain_us =
+                    saved_launches * self.snapshot.verify_cost.fixed_overhead_micros();
+                (expected_us - marginal_gain_us).max(0.0)
+            } else {
+                0.0
+            };
+        steady_cycle_us + idle_penalty_us
+    }
+}
+
+/// Plans target lane count, wave partition mode, and bounded gather wait for
+/// speculative verification.
 ///
-/// For `InBand` drafting, all speculating lanes coalesce into one wave bounded
-/// by `wave_config.in_band_coalesce_cap`. For `OffPrimary` drafting with `>= 2`
-/// active lanes, lanes partition into two ping-pong waves (`ceil(c / 2)`) so
-/// one wave verifies on the primary device while the peer wave drafts
-/// off-primary; wait time is bounded by capacity-aware peer ETA and
-/// `wave_config.off_primary_gather_cap`, dropping to zero immediately once the
-/// wave target is met or no off-primary peer is in flight.
+/// For `InBand` drafting, compatible lanes coalesce into one wave bounded by
+/// `wave_config.in_band_coalesce_cap`. For `OffPrimary` drafting with `>= 2`
+/// compatible lanes, candidate wave partitions (`StreamingSingle`, `PingPongHalf`,
+/// `FullCohort`) are evaluated against off-primary queue capacity (`effective_model_slots`)
+/// and primary verification/head-projection cost when measured (defaulting to
+/// `PingPongHalf` when unmeasured). Gather wait is zero when the target is met or
+/// no compatible-width peer is in flight, and is bounded by marginal batching gain
+/// when `primary_otherwise_idle`.
 pub fn plan_verify_gather(
     mode: DraftExecutionMode,
     snapshot: OffPrimaryDraftSnapshot,
 ) -> SpeculativeWavePlan {
     let one = NonZeroUsize::MIN;
-    let two = NonZeroUsize::new(2).expect("2 is non-zero");
     let max_lanes = snapshot.max_verify_lanes.get();
     let base_window = snapshot
         .base_decode_window
         .min(snapshot.wave_config.in_band_coalesce_cap);
+    let cohort = snapshot.cohort;
+    let max_compatible = cohort
+        .and_then(|co| co.max_compatible_queued)
+        .map_or(max_lanes, |m| m.get().min(max_lanes))
+        .max(1);
 
     match mode {
         DraftExecutionMode::InBand => {
-            let target = snapshot
-                .speculating_lanes
-                .max(snapshot.queued_verifications)
-                .max(1)
-                .min(max_lanes);
-            let gather_window = if snapshot.queued_verifications >= target {
+            let queued = cohort.map_or(snapshot.queued_verifications, |co| co.compatible_queued);
+            let cohort_lanes = cohort.and_then(|co| co.compatible_speculating).map_or_else(
+                || snapshot.speculating_lanes.max(queued),
+                |cs| cs.max(queued),
+            );
+            let target = cohort_lanes.max(1).min(max_compatible);
+            let gather_window = if queued >= target {
                 Duration::ZERO
             } else {
                 base_window
@@ -176,43 +402,95 @@ pub fn plan_verify_gather(
                 verify_target: NonZeroUsize::new(target).unwrap_or(one),
                 gather_window,
                 overlap_waves: one,
+                partition_mode: if target <= 1 {
+                    WavePartitionMode::StreamingSingle
+                } else {
+                    WavePartitionMode::FullCohort
+                },
             }
         }
         DraftExecutionMode::OffPrimary => {
-            if snapshot.speculating_lanes <= 1 {
+            let queued = cohort.map_or(snapshot.queued_verifications, |co| co.compatible_queued);
+            let in_flight =
+                cohort.map_or(snapshot.in_flight_off_primary, |co| co.compatible_in_flight);
+            let cohort_lanes = cohort.and_then(|co| co.compatible_speculating).map_or_else(
+                || snapshot.speculating_lanes.max(queued),
+                |cs| cs.max(queued),
+            );
+            if cohort_lanes <= 1 {
                 return SpeculativeWavePlan {
                     verify_target: one,
                     gather_window: Duration::ZERO,
                     overlap_waves: one,
+                    partition_mode: WavePartitionMode::StreamingSingle,
                 };
             }
-            let target = snapshot.speculating_lanes.div_ceil(2).min(max_lanes).max(1);
-            let gather_window =
-                if snapshot.queued_verifications >= target || snapshot.in_flight_off_primary == 0 {
-                    Duration::ZERO
-                } else {
-                    let needed = (target - snapshot.queued_verifications)
-                        .min(snapshot.in_flight_off_primary);
-                    let expected = if let Some(queue_eta) = snapshot.queue_eta {
-                        nth_completion_eta(needed, queue_eta, snapshot.next_completion_eta)
-                    } else {
-                        let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
-                        snapshot
-                            .next_completion_eta
-                            .map(|eta| eta.saturating_mul(needed_u32))
-                    };
-                    let cap = snapshot.wave_config.off_primary_gather_cap.max(base_window);
-                    expected.map_or(base_window, |expected| {
-                        expected
-                            .saturating_add(expected / 4)
-                            .saturating_add(snapshot.wave_config.eta_jitter_margin)
-                            .clamp(base_window, cap)
-                    })
+            let primary_otherwise_idle = cohort.is_some_and(|co| co.primary_otherwise_idle);
+            let k_half = cohort_lanes.div_ceil(2).min(max_compatible).max(1);
+            if !snapshot.verify_cost.is_measured() {
+                let (_, gather_window) = gather_wait_for_target(
+                    &snapshot,
+                    k_half,
+                    queued,
+                    in_flight,
+                    base_window,
+                    primary_otherwise_idle,
+                );
+                let overlap_waves = cohort_lanes.div_ceil(k_half).max(1);
+                return SpeculativeWavePlan {
+                    verify_target: NonZeroUsize::new(k_half).unwrap_or(one),
+                    gather_window,
+                    overlap_waves: NonZeroUsize::new(overlap_waves).unwrap_or(one),
+                    partition_mode: WavePartitionMode::PingPongHalf,
                 };
+            }
+
+            let eval = CohortCostEval {
+                snapshot: &snapshot,
+                cohort_lanes,
+                head_width: cohort
+                    .and_then(|co| co.head_width)
+                    .map_or(1, NonZeroUsize::get),
+                slots: snapshot.queue_eta.map_or(1, effective_off_primary_slots),
+                draft_unit_us: snapshot
+                    .queue_eta
+                    .and_then(|eta| eta.ewma_service_time.or(eta.earliest_remaining))
+                    .or(snapshot.next_completion_eta)
+                    .map_or(0.0, |d| d.as_secs_f64() * 1_000_000.0),
+                queued,
+                in_flight,
+                base_window,
+                primary_otherwise_idle,
+            };
+            let k_full = cohort_lanes.min(max_compatible).max(1);
+            let candidates = [
+                (WavePartitionMode::StreamingSingle, 1usize),
+                (WavePartitionMode::PingPongHalf, k_half),
+                (WavePartitionMode::FullCohort, k_full),
+            ];
+            let mut best: Option<(f64, Duration, WavePartitionMode, usize)> = None;
+            for (partition_mode, target) in candidates {
+                let (expected_wait, gather_window) = eval.gather_wait(target);
+                let cost_us = eval.cycle_cost_us(target, expected_wait, gather_window);
+                let replace = match best {
+                    None => true,
+                    Some((best_cost, best_wait, _, _)) => {
+                        cost_us + 1e-6 < best_cost
+                            || ((cost_us - best_cost).abs() <= 1e-6 && gather_window < best_wait)
+                    }
+                };
+                if replace {
+                    best = Some((cost_us, gather_window, partition_mode, target));
+                }
+            }
+            let (_, gather_window, partition_mode, target) =
+                best.expect("at least one partition candidate");
+            let overlap_waves = cohort_lanes.div_ceil(target).max(1);
             SpeculativeWavePlan {
                 verify_target: NonZeroUsize::new(target).unwrap_or(one),
                 gather_window,
-                overlap_waves: two,
+                overlap_waves: NonZeroUsize::new(overlap_waves).unwrap_or(one),
+                partition_mode,
             }
         }
     }
@@ -230,11 +508,11 @@ pub const fn should_yield_draft_coalesce(pending_verifications: usize) -> bool {
 
 /// Typed key identifying a draft model within [`SpeculativeBlockPolicy`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SpeculativeModelKey(PathBuf);
+pub struct SpeculativeModelKey(Arc<Path>);
 
 impl SpeculativeModelKey {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(path.into())
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self(Arc::from(path.as_ref()))
     }
 
     pub fn as_path(&self) -> &Path {
@@ -242,15 +520,27 @@ impl SpeculativeModelKey {
     }
 }
 
+impl AsRef<Path> for SpeculativeModelKey {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
 impl From<PathBuf> for SpeculativeModelKey {
     fn from(path: PathBuf) -> Self {
-        Self(path)
+        Self(Arc::from(path.into_boxed_path()))
     }
 }
 
 impl From<&Path> for SpeculativeModelKey {
     fn from(path: &Path) -> Self {
-        Self(path.to_path_buf())
+        Self(Arc::from(path))
+    }
+}
+
+impl From<Arc<Path>> for SpeculativeModelKey {
+    fn from(path: Arc<Path>) -> Self {
+        Self(path)
     }
 }
 
@@ -268,8 +558,79 @@ impl SpeculativeLoad {
     }
 }
 
+/// Additional per-lane speculative cycle costs beyond raw verify and draft service.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpeculativeCycleCosts {
+    /// Off-primary queueing delay before draft compute began.
+    pub off_primary_queue_micros: f64,
+    /// Primary output-head projection share when off-primary returns hidden states.
+    pub head_project_micros: f64,
+    /// Primary verification gather / coalesce wait share.
+    pub coalesce_wait_micros: f64,
+    /// Non-overlapped primary repair/commit share.
+    pub repair_micros: f64,
+}
+
+/// Off-primary slot capacity and wave-overlap context for adaptive block selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OffPrimaryCycleContext {
+    /// Effective concurrent draft slots available for this model on the off-primary device.
+    pub effective_model_slots: NonZeroUsize,
+    /// Number of overlap waves across active lanes (`>= 2` for ping-pong, `1` for barrier).
+    pub overlap_waves: NonZeroUsize,
+}
+
+impl OffPrimaryCycleContext {
+    /// Default cycle context matching legacy `mode`/`lanes` semantics.
+    pub const fn default_for(mode: DraftExecutionMode, lanes: NonZeroUsize) -> Self {
+        let two = NonZeroUsize::new(2).expect("2 is non-zero");
+        let overlap_waves = match (mode, lanes.get() >= 2) {
+            (DraftExecutionMode::OffPrimary, true) => two,
+            _ => NonZeroUsize::MIN,
+        };
+        Self {
+            effective_model_slots: NonZeroUsize::MIN,
+            overlap_waves,
+        }
+    }
+}
+
+impl Default for OffPrimaryCycleContext {
+    fn default() -> Self {
+        Self {
+            effective_model_slots: NonZeroUsize::MIN,
+            overlap_waves: NonZeroUsize::MIN,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DecayedMean {
+    weight: f64,
+    sum: f64,
+}
+
+impl DecayedMean {
+    fn observe(&mut self, value: f64) {
+        self.weight = self.weight * DECAY + 1.0;
+        self.sum = self.sum * DECAY + value.max(0.0);
+    }
+
+    fn mean(self) -> f64 {
+        if self.weight > 0.0 {
+            self.sum / self.weight
+        } else {
+            0.0
+        }
+    }
+
+    fn measured(self, min_samples: f64) -> bool {
+        self.weight >= min_samples * DECAY.powi(2)
+    }
+}
+
 /// Decayed least-squares fit of `time = intercept + slope * rows`, plus mean
-/// draft and serial step costs.
+/// draft, serial, and full-cycle off-primary overhead costs.
 #[derive(Clone, Debug, Default)]
 pub struct BlockCost {
     weight: f64,
@@ -277,25 +638,25 @@ pub struct BlockCost {
     sum_time: f64,
     sum_rows_sq: f64,
     sum_rows_time: f64,
-    draft_weight: f64,
-    draft_time_sum: f64,
-    serial_weight: f64,
-    serial_time_sum: f64,
+    draft: DecayedMean,
+    serial: DecayedMean,
+    off_primary_queue: DecayedMean,
+    head_project: DecayedMean,
+    coalesce_wait: DecayedMean,
+    repair: DecayedMean,
 }
 
 impl BlockCost {
     pub fn observe_serial(&mut self, micros: f64) {
-        self.serial_weight = self.serial_weight * DECAY + 1.0;
-        self.serial_time_sum = self.serial_time_sum * DECAY + micros;
+        self.serial.observe(micros);
     }
 
     pub fn serial_measured(&self) -> bool {
-        self.serial_weight >= MIN_SERIAL_SAMPLES * DECAY.powi(2)
+        self.serial.measured(MIN_SERIAL_SAMPLES)
     }
 
     pub fn serial_micros(&self) -> Option<f64> {
-        self.serial_measured()
-            .then(|| self.serial_time_sum / self.serial_weight)
+        self.serial_measured().then(|| self.serial.mean())
     }
 
     pub fn observe_verify(&mut self, rows: usize, micros: f64) {
@@ -308,16 +669,35 @@ impl BlockCost {
     }
 
     pub fn observe_draft(&mut self, micros: f64) {
-        self.draft_weight = self.draft_weight * DECAY + 1.0;
-        self.draft_time_sum = self.draft_time_sum * DECAY + micros;
+        self.draft.observe(micros);
+    }
+
+    pub fn observe_cycle_costs(&mut self, costs: SpeculativeCycleCosts) {
+        self.off_primary_queue
+            .observe(costs.off_primary_queue_micros);
+        self.head_project.observe(costs.head_project_micros);
+        self.coalesce_wait.observe(costs.coalesce_wait_micros);
+        self.repair.observe(costs.repair_micros);
     }
 
     pub fn draft_micros(&self) -> f64 {
-        if self.draft_weight > 0.0 {
-            self.draft_time_sum / self.draft_weight
-        } else {
-            0.0
-        }
+        self.draft.mean()
+    }
+
+    pub fn off_primary_queue_micros(&self) -> f64 {
+        self.off_primary_queue.mean()
+    }
+
+    pub fn head_project_micros(&self) -> f64 {
+        self.head_project.mean()
+    }
+
+    pub fn coalesce_wait_micros(&self) -> f64 {
+        self.coalesce_wait.mean()
+    }
+
+    pub fn repair_micros(&self) -> f64 {
+        self.repair.mean()
     }
 
     pub fn verify_micros(&self, rows: usize) -> Option<f64> {
@@ -337,7 +717,7 @@ impl BlockCost {
     }
 
     /// Decayed mean verification time once at least two verify windows have
-    /// been observed, used when `max_drafts == 1` has zero row variance.
+    /// been observed, used when `max_drafts <= 2` has zero row variance.
     pub fn mean_verify_micros(&self) -> Option<f64> {
         (self.weight >= MIN_SERIAL_SAMPLES * DECAY.powi(2))
             .then(|| (self.sum_time / self.weight).max(1.0))
@@ -346,17 +726,17 @@ impl BlockCost {
 
 /// Per-position conditional acceptance: probability draft `i` is accepted given
 /// draft `i - 1` was accepted.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Acceptance {
-    accepted: Vec<f64>,
-    reached: Vec<f64>,
+    accepted: [f64; MAX_TRACKED_POSITIONS],
+    reached: [f64; MAX_TRACKED_POSITIONS],
 }
 
 impl Default for Acceptance {
     fn default() -> Self {
         Self {
-            accepted: vec![PRIOR_ACCEPTANCE * PRIOR_WEIGHT; MAX_TRACKED_POSITIONS],
-            reached: vec![PRIOR_WEIGHT; MAX_TRACKED_POSITIONS],
+            accepted: [PRIOR_ACCEPTANCE * PRIOR_WEIGHT; MAX_TRACKED_POSITIONS],
+            reached: [PRIOR_WEIGHT; MAX_TRACKED_POSITIONS],
         }
     }
 }
@@ -423,11 +803,10 @@ pub fn choose_block(
 /// Load- and execution-mode-aware block length selection.
 ///
 /// Under concurrent load (`lanes > 1`), initial warmup probes stay within
-/// `{min(max_drafts, 2), min(max_drafts, 4)}` to avoid triggering large-batch
-/// MoE/recurrent cliffs before the verify cost slope is measured. When
-/// `mode == DraftExecutionMode::OffPrimary` with `lanes >= 2`, draft latency
-/// overlaps the peer wave's verification (`max(draft, verify)` instead of
-/// `draft + verify`).
+/// `{min(max_drafts, 2), min(max_drafts, 4)}` (and hold `max_drafts` steady
+/// when `max_drafts <= 2` so `w2` cohorts do not fracture) before the verify
+/// cost slope is measured. When `mode == DraftExecutionMode::OffPrimary` with
+/// `lanes >= 2` and `>= 2` overlap waves, draft service overlaps peer verify.
 pub fn choose_block_with_mode(
     cost: &BlockCost,
     acceptance: &Acceptance,
@@ -436,19 +815,75 @@ pub fn choose_block_with_mode(
     lanes: NonZeroUsize,
     mode: DraftExecutionMode,
 ) -> usize {
+    choose_block_with_context(
+        cost,
+        acceptance,
+        max_drafts,
+        window_index,
+        lanes,
+        mode,
+        OffPrimaryCycleContext::default_for(mode, lanes),
+    )
+}
+
+fn cycle_step_micros(
+    cost: &BlockCost,
+    verify_micros: f64,
+    lanes: NonZeroUsize,
+    mode: DraftExecutionMode,
+    context: OffPrimaryCycleContext,
+) -> f64 {
+    let primary_cycle = verify_micros
+        + cost.head_project_micros()
+        + cost.repair_micros()
+        + cost.coalesce_wait_micros();
+    match mode {
+        DraftExecutionMode::InBand => (cost.draft_micros() + primary_cycle).max(1.0),
+        DraftExecutionMode::OffPrimary => {
+            let overlapped = lanes.get() >= 2 && context.overlap_waves.get() >= 2;
+            let wave_lanes = if overlapped {
+                lanes.get().div_ceil(context.overlap_waves.get()).max(1)
+            } else {
+                lanes.get().max(1)
+            };
+            let slots = context.effective_model_slots.get().max(1);
+            let slot_factor = wave_lanes.div_ceil(slots) as f64 / wave_lanes as f64;
+            let off_primary_cycle =
+                cost.off_primary_queue_micros() + slot_factor * cost.draft_micros();
+            if overlapped {
+                off_primary_cycle.max(primary_cycle).max(1.0)
+            } else {
+                (off_primary_cycle + primary_cycle).max(1.0)
+            }
+        }
+    }
+}
+
+/// Full-cycle, slot-capacity-, and wave-overlap-aware block length selection.
+pub fn choose_block_with_context(
+    cost: &BlockCost,
+    acceptance: &Acceptance,
+    max_drafts: usize,
+    window_index: u64,
+    lanes: NonZeroUsize,
+    mode: DraftExecutionMode,
+    context: OffPrimaryCycleContext,
+) -> usize {
     if max_drafts == 0 {
         return 0;
     }
-    let single_point_verify = (max_drafts == 1)
-        .then(|| cost.verify_micros(2).or_else(|| cost.mean_verify_micros()))
+    let fixed_point_verify = (max_drafts <= 2)
+        .then(|| {
+            cost.verify_micros(max_drafts + 1)
+                .or_else(|| cost.mean_verify_micros())
+        })
         .flatten();
-    if cost.verify_micros(1).is_none() && single_point_verify.is_none() {
+    if cost.verify_micros(1).is_none() && fixed_point_verify.is_none() {
         if lanes.get() > 1 {
-            let (low, high) = if max_drafts == 2 {
-                (1, 2)
-            } else {
-                (max_drafts.min(2), max_drafts.min(4))
-            };
+            if max_drafts <= 2 {
+                return max_drafts;
+            }
+            let (low, high) = (max_drafts.min(2), max_drafts.min(4));
             return if window_index.is_multiple_of(2) {
                 high
             } else {
@@ -461,24 +896,18 @@ pub fn choose_block_with_mode(
             max_drafts.div_ceil(2)
         };
     }
-    let draft = cost.draft_micros();
-    let overlapped = mode == DraftExecutionMode::OffPrimary && lanes.get() >= 2;
     let serial_rate = cost.serial_micros().map_or(0.0, |serial| 1.0 / serial);
     let mut best = (0, serial_rate);
     for drafts in 1..=max_drafts {
-        let verify = if max_drafts == 1 {
-            single_point_verify
-        } else {
-            cost.verify_micros(drafts + 1)
-        };
+        let verify = cost.verify_micros(drafts + 1).or_else(|| {
+            (max_drafts <= 2 && drafts == max_drafts)
+                .then(|| cost.mean_verify_micros())
+                .flatten()
+        });
         let Some(verify) = verify else {
             continue;
         };
-        let step_micros = if overlapped {
-            draft.max(verify)
-        } else {
-            draft + verify
-        };
+        let step_micros = cycle_step_micros(cost, verify, lanes, mode, context);
         let rate = acceptance.expected_tokens(drafts) / step_micros;
         if rate > best.1 {
             best = (drafts, rate);
@@ -501,7 +930,7 @@ struct SharedBlockModel {
     cost: BlockCost,
     acceptance: Acceptance,
     windows: u64,
-    choices: HashMap<(usize, DraftExecutionMode, bool), (u64, usize)>,
+    choices: HashMap<(usize, DraftExecutionMode, bool, OffPrimaryCycleContext), (u64, usize)>,
 }
 
 /// Instance-owned adaptive block policy shared across active sessions of a
@@ -544,7 +973,7 @@ impl SpeculativeBlockPolicy {
         let acceptance = self
             .models
             .get(&bucket)
-            .map(|shared| shared.acceptance.clone().capped())
+            .map(|shared| shared.acceptance.capped())
             .unwrap_or_default();
         AdaptiveBlockSession {
             model,
@@ -552,6 +981,7 @@ impl SpeculativeBlockPolicy {
             load,
             align_windows,
             execution_mode: DraftExecutionMode::InBand,
+            cycle_context: None,
             acceptance,
             windows: 0,
             paused: false,
@@ -611,13 +1041,32 @@ impl SpeculativeBlockPolicy {
         mode: DraftExecutionMode,
         wave_config: SpeculativeWaveConfig,
     ) -> usize {
+        self.aligned_block_for_bucket_with_context(
+            bucket,
+            max_drafts,
+            mode,
+            wave_config,
+            OffPrimaryCycleContext::default_for(mode, bucket.lanes),
+        )
+    }
+
+    /// Returns an epoch-aligned concurrent block choice for `bucket` using
+    /// explicit off-primary slot/wave cycle context.
+    pub fn aligned_block_for_bucket_with_context(
+        &mut self,
+        bucket: &SpeculativeBucketKey,
+        max_drafts: usize,
+        mode: DraftExecutionMode,
+        wave_config: SpeculativeWaveConfig,
+        context: OffPrimaryCycleContext,
+    ) -> usize {
         if max_drafts == 0 {
             return 0;
         }
         let lanes = bucket.lanes;
         let shared = self.entry_mut_bucket(bucket);
         let cost_ready = shared.cost.verify_micros(1).is_some()
-            || (max_drafts == 1 && shared.cost.mean_verify_micros().is_some());
+            || (max_drafts <= 2 && shared.cost.mean_verify_micros().is_some());
         let windows_per_lane = if cost_ready {
             wave_config.aligned_windows_per_lane.get()
         } else {
@@ -625,19 +1074,20 @@ impl SpeculativeBlockPolicy {
         };
         let epoch_len = (lanes.get() as u64).saturating_mul(windows_per_lane);
         let epoch = shared.windows / epoch_len.max(1);
-        let cache_key = (max_drafts, mode, cost_ready);
+        let cache_key = (max_drafts, mode, cost_ready, context);
         if let Some(&(cached_epoch, choice)) = shared.choices.get(&cache_key)
             && cached_epoch == epoch
         {
             return choice;
         }
-        let choice = choose_block_with_mode(
+        let choice = choose_block_with_context(
             &shared.cost,
             &shared.acceptance,
             max_drafts,
             epoch,
             lanes,
             mode,
+            context,
         );
         shared.choices.insert(cache_key, (epoch, choice));
         choice
@@ -676,6 +1126,7 @@ impl SpeculativeBlockPolicy {
                 .cost
                 .observe_verify(observation.verify_rows, observation.verify_micros);
             shared.cost.observe_draft(observation.draft_micros);
+            shared.cost.observe_cycle_costs(observation.cycle_costs);
             shared.choices.retain(|_, (_, choice)| *choice != 0);
         }
     }
@@ -721,6 +1172,7 @@ pub struct AdaptiveBlockSession {
     load: SpeculativeLoad,
     align_windows: bool,
     execution_mode: DraftExecutionMode,
+    cycle_context: Option<OffPrimaryCycleContext>,
     acceptance: Acceptance,
     windows: u64,
     paused: bool,
@@ -737,12 +1189,28 @@ pub struct VerifyObservation {
     pub draft_micros: f64,
     pub drafts: usize,
     pub accepted: usize,
+    pub cycle_costs: SpeculativeCycleCosts,
 }
 
 impl AdaptiveBlockSession {
     pub fn with_execution_mode(mut self, mode: DraftExecutionMode) -> Self {
         self.execution_mode = mode;
         self
+    }
+
+    pub fn with_cycle_context(mut self, context: OffPrimaryCycleContext) -> Self {
+        self.cycle_context = Some(context);
+        self
+    }
+
+    pub fn set_cycle_context(&mut self, context: Option<OffPrimaryCycleContext>) {
+        self.cycle_context = context;
+    }
+
+    pub fn cycle_context(&self) -> OffPrimaryCycleContext {
+        self.cycle_context.unwrap_or_else(|| {
+            OffPrimaryCycleContext::default_for(self.execution_mode, self.load.lanes)
+        })
     }
 
     pub fn execution_mode(&self) -> DraftExecutionMode {
@@ -803,17 +1271,25 @@ impl AdaptiveBlockSession {
             self.paused = false;
             return 0;
         }
+        let context = self.cycle_context();
         let chosen = if self.align_windows && self.load.lanes.get() > 1 {
-            policy.aligned_block_for_bucket(&bucket, limit, self.execution_mode)
+            policy.aligned_block_for_bucket_with_context(
+                &bucket,
+                limit,
+                self.execution_mode,
+                SpeculativeWaveConfig::default(),
+                context,
+            )
         } else {
             let shared = policy.entry_mut_bucket(&bucket);
-            choose_block_with_mode(
+            choose_block_with_context(
                 &shared.cost,
                 &self.acceptance,
                 limit,
                 self.windows,
                 self.load.lanes,
                 self.execution_mode,
+                context,
             )
         };
         if chosen > 0 {
@@ -868,6 +1344,7 @@ impl AdaptiveBlockSession {
                 .cost
                 .observe_verify(observation.verify_rows, observation.verify_micros);
             shared.cost.observe_draft(observation.draft_micros);
+            shared.cost.observe_cycle_costs(observation.cycle_costs);
             // Clear cached serial choices so paused cohorts re-evaluate after a probe.
             shared.choices.retain(|_, (_, choice)| *choice != 0);
         }
@@ -901,7 +1378,7 @@ pub struct DraftPlan<S> {
     deferred: Vec<DraftCandidate<S>>,
 }
 
-impl<S: Copy + Eq + Hash> DraftPlan<S> {
+impl<S: Copy + Eq> DraftPlan<S> {
     pub fn new(
         candidates: impl IntoIterator<Item = DraftCandidate<S>>,
         max_lanes: NonZeroUsize,
@@ -909,9 +1386,12 @@ impl<S: Copy + Eq + Hash> DraftPlan<S> {
         let cap = max_lanes.get();
         let mut selected = Vec::with_capacity(cap);
         let mut deferred = Vec::new();
-        let mut seen = HashSet::with_capacity(cap);
         for candidate in candidates {
-            if selected.len() < cap && seen.insert(candidate.session) {
+            if selected.len() < cap
+                && !selected
+                    .iter()
+                    .any(|picked: &DraftCandidate<S>| picked.session == candidate.session)
+            {
                 selected.push(candidate);
             } else {
                 deferred.push(candidate);
@@ -936,6 +1416,35 @@ pub struct VerifyCandidate<S> {
     pub width: NonZeroUsize,
 }
 
+enum SelectionMask {
+    Inline(u64),
+    Heap(Vec<u64>),
+}
+
+impl SelectionMask {
+    fn new(len: usize) -> Self {
+        if len <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Heap(vec![0; len.div_ceil(64)])
+        }
+    }
+
+    fn set(&mut self, index: usize) {
+        match self {
+            Self::Inline(bits) => *bits |= 1u64 << index,
+            Self::Heap(words) => words[index / 64] |= 1u64 << (index % 64),
+        }
+    }
+
+    fn is_set(&self, index: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (*bits & (1u64 << index)) != 0,
+            Self::Heap(words) => (words[index / 64] & (1u64 << (index % 64))) != 0,
+        }
+    }
+}
+
 /// Pure equal-width verification batch selection anchored on the queue head.
 ///
 /// Never allows a later operation for a session whose earlier operation was
@@ -947,7 +1456,7 @@ pub struct VerifyBatchSelection<S> {
     deferred: Vec<VerifyCandidate<S>>,
 }
 
-impl<S: Copy + Eq + Hash> VerifyBatchSelection<S> {
+impl<S: Copy + Eq> VerifyBatchSelection<S> {
     pub fn new(
         candidates: impl IntoIterator<Item = VerifyCandidate<S>>,
         capability: VerifyBatchCapability,
@@ -963,22 +1472,17 @@ impl<S: Copy + Eq + Hash> VerifyBatchSelection<S> {
         let width = head.width;
         let max_batch = capability.max_lanes_for_width(width);
         let mut selected = Vec::with_capacity(max_batch);
-        let mut deferred = Vec::new();
-        let mut blocked_sessions = HashSet::new();
-        blocked_sessions.insert(head.session);
+        let mut deferred: Vec<VerifyCandidate<S>> = Vec::new();
         selected.push(head);
 
         for candidate in iter {
-            if selected.len() < max_batch
-                && candidate.width == width
-                && !blocked_sessions.contains(&candidate.session)
-            {
-                blocked_sessions.insert(candidate.session);
+            let blocked = selected.iter().any(|c| c.session == candidate.session)
+                || deferred.iter().any(|c| c.session == candidate.session);
+            if selected.len() < max_batch && candidate.width == width && !blocked {
                 selected.push(candidate);
             } else {
                 // Any skipped session stays blocked so a later compatible op
                 // for the same session cannot overtake its earlier op.
-                blocked_sessions.insert(candidate.session);
                 deferred.push(candidate);
             }
         }
@@ -998,38 +1502,37 @@ impl<S: Copy + Eq + Hash> VerifyBatchSelection<S> {
         if !allow_singleton_skip || head.selected.len() != 1 || candidates.len() <= 1 {
             return (head, false);
         }
-        let mut prefix_blocked = HashSet::with_capacity(candidates.len());
-        prefix_blocked.insert(candidates[0].session);
         for start in 1..candidates.len() {
             let anchor = candidates[start];
-            if prefix_blocked.contains(&anchor.session) {
+            if candidates[..start]
+                .iter()
+                .any(|c| c.session == anchor.session)
+            {
                 continue;
             }
             let max_batch = capability.max_lanes_for_width(anchor.width);
             if max_batch >= 2 {
-                let mut blocked = prefix_blocked.clone();
-                blocked.insert(anchor.session);
-                let mut picked = vec![false; candidates.len()];
-                picked[start] = true;
+                let mut picked = SelectionMask::new(candidates.len());
+                picked.set(start);
                 let mut selected = Vec::with_capacity(max_batch);
                 selected.push(anchor);
                 for (offset, candidate) in candidates[start + 1..].iter().enumerate() {
-                    if selected.len() < max_batch
-                        && candidate.width == anchor.width
-                        && !blocked.contains(&candidate.session)
-                    {
-                        blocked.insert(candidate.session);
-                        picked[start + 1 + offset] = true;
+                    let index = start + 1 + offset;
+                    let blocked = candidates[..index]
+                        .iter()
+                        .any(|c| c.session == candidate.session);
+                    if selected.len() < max_batch && candidate.width == anchor.width && !blocked {
+                        picked.set(index);
                         selected.push(*candidate);
-                    } else {
-                        blocked.insert(candidate.session);
                     }
                 }
                 if selected.len() >= 2 {
                     let deferred = candidates
                         .iter()
-                        .zip(picked)
-                        .filter_map(|(candidate, is_picked)| (!is_picked).then_some(*candidate))
+                        .enumerate()
+                        .filter_map(|(index, candidate)| {
+                            (!picked.is_set(index)).then_some(*candidate)
+                        })
                         .collect();
                     return (
                         Self {
@@ -1041,7 +1544,6 @@ impl<S: Copy + Eq + Hash> VerifyBatchSelection<S> {
                     );
                 }
             }
-            prefix_blocked.insert(anchor.session);
         }
         (head, false)
     }
@@ -1090,6 +1592,7 @@ mod tests {
                 draft_micros: 200.0,
                 drafts: 1,
                 accepted: 0,
+                cycle_costs: SpeculativeCycleCosts::default(),
             },
         );
         session.record_verify(
@@ -1101,6 +1604,7 @@ mod tests {
                 draft_micros: 200.0,
                 drafts: 4,
                 accepted: 0,
+                cycle_costs: SpeculativeCycleCosts::default(),
             },
         );
 
@@ -1119,7 +1623,7 @@ mod tests {
                 .unwrap()
                 .choices
                 .keys()
-                .any(|&(limit, _, _)| limit == 0)
+                .any(|&(limit, _, _, _)| limit == 0)
         );
     }
 
@@ -1142,6 +1646,7 @@ mod tests {
                 draft_micros: 456.0,
                 drafts: 4,
                 accepted: 4,
+                cycle_costs: SpeculativeCycleCosts::default(),
             },
         );
 
@@ -1172,7 +1677,12 @@ mod tests {
         assert_eq!(wa, 4);
 
         // Force a cached serial (0) choice, then verify a probe clears it.
-        let paused_key = (8, DraftExecutionMode::InBand, false);
+        let paused_key = (
+            8,
+            DraftExecutionMode::InBand,
+            false,
+            OffPrimaryCycleContext::default_for(DraftExecutionMode::InBand, nz(2)),
+        );
         let bucket = SpeculativeBucketKey::new(key, SpeculativeCostDomain::LocalSerial, nz(2));
         policy
             .entry_mut_bucket(&bucket)
@@ -1187,6 +1697,7 @@ mod tests {
                 draft_micros: 40.0,
                 drafts: 2,
                 accepted: 2,
+                cycle_costs: SpeculativeCycleCosts::default(),
             },
         );
         assert!(
@@ -1492,6 +2003,8 @@ mod tests {
                     base_decode_window: Duration::from_millis(2),
                     max_off_primary_wait: cap,
                     wave_config: SpeculativeWaveConfig::default(),
+                    cohort: None,
+                    verify_cost: PrimaryVerifyCostProfile::default(),
                 },
             );
             assert_eq!(
@@ -1510,19 +2023,65 @@ mod tests {
     #[test]
     fn plan_verify_gather_accounts_for_queue_capacity_and_service_ewma() {
         let cases = [
-            // (slots, active, earliest_us, ewma_us, speculating, queued, in_flight, expected_wait_us)
+            // (device_slots, effective_model_slots, active, earliest_us, ewma_us, speculating, queued, in_flight, expected_wait_us)
             // slots=1, needed=2: first=1200 + 1*1000 = 2200 -> 2200 + 550 + 1000 = 3750
-            (Some(1), 1, Some(1_200), Some(1_000), 6, 1, 3, 3_750),
+            (Some(1), None, 1, Some(1_200), Some(1_000), 6, 1, 3, 3_750),
             // slots=2, needed=2, active=2: both run in parallel -> extra_waves=0 -> 1200 + 300 + 1000 = 2500
-            (Some(2), 2, Some(1_200), Some(1_000), 6, 1, 3, 2_500),
+            (Some(2), None, 2, Some(1_200), Some(1_000), 6, 1, 3, 2_500),
             // slots=2, needed=3, active=2: extra_waves=(3-2).div_ceil(2)=1 -> 2200 + 550 + 1000 = 3750
-            (Some(2), 2, Some(1_200), Some(1_000), 8, 1, 4, 3_750),
+            (Some(2), None, 2, Some(1_200), Some(1_000), 8, 1, 4, 3_750),
             // idle active=0 falls back to ewma_service_time: first=1000, in_parallel=1, extra=(2-1).div_ceil(1)=1 -> 2000 -> 3500
-            (Some(1), 0, None, Some(1_000), 6, 1, 3, 3_500),
+            (Some(1), None, 0, None, Some(1_000), 6, 1, 3, 3_500),
             // missing EWMA falls back to earliest_remaining: first=1200, extra=1 -> 2400 -> 4000
-            (Some(1), 1, Some(1_200), None, 6, 1, 3, 4_000),
+            (Some(1), None, 1, Some(1_200), None, 6, 1, 3, 4_000),
+            // device_slots=4 bounded by effective_model_slots=1 -> serializes needed=2 -> 3750
+            (
+                Some(4),
+                Some(1),
+                1,
+                Some(1_200),
+                Some(1_000),
+                6,
+                1,
+                3,
+                3_750,
+            ),
+            // device_slots=4 bounded by effective_model_slots=2 -> needed=2 fits in 1 wave -> 2500; needed=3 -> 3750
+            (
+                Some(4),
+                Some(2),
+                2,
+                Some(1_200),
+                Some(1_000),
+                6,
+                1,
+                3,
+                2_500,
+            ),
+            (
+                Some(4),
+                Some(2),
+                2,
+                Some(1_200),
+                Some(1_000),
+                8,
+                1,
+                4,
+                3_750,
+            ),
         ];
-        for (slots, active, earliest_us, ewma_us, spec, queued, in_flight, exp_wait_us) in cases {
+        for (
+            slots,
+            model_slots,
+            active,
+            earliest_us,
+            ewma_us,
+            spec,
+            queued,
+            in_flight,
+            exp_wait_us,
+        ) in cases
+        {
             let plan = plan_verify_gather(
                 DraftExecutionMode::OffPrimary,
                 OffPrimaryDraftSnapshot {
@@ -1532,6 +2091,7 @@ mod tests {
                     next_completion_eta: None,
                     queue_eta: Some(OffPrimaryQueueEta {
                         device_slots: slots.map(nz),
+                        effective_model_slots: model_slots.map(nz),
                         active_dispatches: active,
                         queued_dispatches: in_flight.saturating_sub(active),
                         earliest_remaining: earliest_us.map(Duration::from_micros),
@@ -1541,6 +2101,8 @@ mod tests {
                     base_decode_window: Duration::from_millis(2),
                     max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
                     wave_config: SpeculativeWaveConfig::default(),
+                    cohort: None,
+                    verify_cost: PrimaryVerifyCostProfile::default(),
                 },
             );
             assert_eq!(plan.gather_window, Duration::from_micros(exp_wait_us));
@@ -1587,12 +2149,17 @@ mod tests {
     fn warmup_exits_for_max_drafts_two_at_concurrency_and_single_draft_cost_comparison() {
         let cold = BlockCost::default();
         let acc = Acceptance::default();
+        // Concurrent warmup holds max_drafts <= 2 steady to avoid fracturing w2 cohorts.
         assert_eq!(
             choose_block_with_mode(&cold, &acc, 2, 0, nz(4), DraftExecutionMode::InBand),
             2
         );
         assert_eq!(
             choose_block_with_mode(&cold, &acc, 2, 1, nz(4), DraftExecutionMode::InBand),
+            2
+        );
+        assert_eq!(
+            choose_block_with_mode(&cold, &acc, 2, 1, nz(1), DraftExecutionMode::InBand),
             1
         );
 
@@ -1601,27 +2168,46 @@ mod tests {
         two_draft_cost.observe_verify(2, 100.0);
         assert!(two_draft_cost.verify_micros(1).is_some());
 
-        // max_drafts == 1 exits warmup once >= 2 verify windows are observed, even with zero row variance.
+        // max_drafts <= 2 exits warmup once >= 2 verify windows are observed, even with zero row variance.
+        let mut two_draft_slow = BlockCost::default();
+        let mut two_draft_fast = BlockCost::default();
         let mut one_draft_slow = BlockCost::default();
+        let mut one_draft_fast = BlockCost::default();
         for _ in 0..2 {
+            two_draft_slow.observe_serial(100.0);
+            two_draft_slow.observe_verify(3, 500.0);
+            two_draft_slow.observe_draft(200.0);
+
+            two_draft_fast.observe_serial(1_000.0);
+            two_draft_fast.observe_verify(3, 120.0);
+            two_draft_fast.observe_draft(50.0);
+
             one_draft_slow.observe_serial(100.0);
             one_draft_slow.observe_verify(2, 400.0);
             one_draft_slow.observe_draft(200.0);
-        }
-        let mut one_draft_fast = BlockCost::default();
-        for _ in 0..2 {
+
             one_draft_fast.observe_serial(1_000.0);
             one_draft_fast.observe_verify(2, 100.0);
             one_draft_fast.observe_draft(50.0);
         }
         let cases = [
-            (&cold, 1usize),
-            (&one_draft_slow, 0usize),
-            (&one_draft_fast, 1usize),
+            (&cold, 1usize, 1usize),
+            (&one_draft_slow, 1usize, 0usize),
+            (&one_draft_fast, 1usize, 1usize),
+            (&cold, 2usize, 2usize),
+            (&two_draft_slow, 2usize, 0usize),
+            (&two_draft_fast, 2usize, 2usize),
         ];
-        for (cost, expected) in cases {
+        for (cost, max_drafts, expected) in cases {
             assert_eq!(
-                choose_block_with_mode(cost, &acc, 1, 0, nz(4), DraftExecutionMode::InBand),
+                choose_block_with_mode(
+                    cost,
+                    &acc,
+                    max_drafts,
+                    0,
+                    nz(4),
+                    DraftExecutionMode::InBand
+                ),
                 expected
             );
         }
@@ -1651,6 +2237,7 @@ mod tests {
                 draft_micros: 80.0,
                 drafts: 2,
                 accepted: 2,
+                cycle_costs: SpeculativeCycleCosts::default(),
             },
         );
 
@@ -1668,5 +2255,283 @@ mod tests {
                 .serial_measured()
         );
         assert!(policy.cost_for_bucket(&split_bucket).is_none());
+    }
+
+    #[test]
+    fn plan_verify_gather_ignores_incompatible_peers_and_selects_optimal_wave_partition() {
+        let base_snapshot = OffPrimaryDraftSnapshot {
+            speculating_lanes: 4,
+            queued_verifications: 2,
+            in_flight_off_primary: 2,
+            next_completion_eta: Some(Duration::from_millis(2)),
+            queue_eta: Some(OffPrimaryQueueEta {
+                device_slots: Some(nz(4)),
+                effective_model_slots: Some(nz(4)),
+                active_dispatches: 2,
+                queued_dispatches: 0,
+                earliest_remaining: Some(Duration::from_millis(2)),
+                ewma_service_time: Some(Duration::from_millis(2)),
+            }),
+            max_verify_lanes: nz(8),
+            base_decode_window: Duration::from_micros(300),
+            max_off_primary_wait: DEFAULT_OFF_PRIMARY_GATHER_CAP,
+            wave_config: SpeculativeWaveConfig::default(),
+            cohort: Some(VerifyCohortSnapshot {
+                head_width: Some(nz(3)),
+                compatible_queued: 1,
+                max_compatible_queued: Some(nz(4)),
+                compatible_in_flight: 0,
+                compatible_speculating: None,
+                primary_otherwise_idle: true,
+            }),
+            verify_cost: PrimaryVerifyCostProfile::default(),
+        };
+
+        // Never wait for incompatible-width in-flight peers when compatible_in_flight == 0.
+        let no_compat = plan_verify_gather(DraftExecutionMode::OffPrimary, base_snapshot);
+        assert_eq!(no_compat.gather_window, Duration::ZERO);
+
+        // Large fixed verify + head-projection overhead with fast parallel off-primary slots -> FullCohort.
+        let full_cohort = plan_verify_gather(
+            DraftExecutionMode::OffPrimary,
+            OffPrimaryDraftSnapshot {
+                cohort: Some(VerifyCohortSnapshot {
+                    head_width: Some(nz(3)),
+                    compatible_queued: 1,
+                    max_compatible_queued: Some(nz(4)),
+                    compatible_in_flight: 3,
+                    compatible_speculating: Some(4),
+                    primary_otherwise_idle: false,
+                }),
+                verify_cost: PrimaryVerifyCostProfile {
+                    verify_base: Duration::from_millis(10),
+                    verify_per_row: Duration::from_micros(200),
+                    verify_per_lane: Duration::from_micros(100),
+                    head_project_base: Duration::from_millis(4),
+                    head_project_per_lane: Duration::from_micros(100),
+                },
+                ..base_snapshot
+            },
+        );
+        assert_eq!(full_cohort.partition_mode, WavePartitionMode::FullCohort);
+        assert_eq!(full_cohort.verify_target, nz(4));
+        assert_eq!(full_cohort.overlap_waves, nz(1));
+
+        // Balanced off-primary draft service and primary verify on 1 model slot -> PingPongHalf.
+        let ping_pong = plan_verify_gather(
+            DraftExecutionMode::OffPrimary,
+            OffPrimaryDraftSnapshot {
+                queue_eta: Some(OffPrimaryQueueEta {
+                    device_slots: Some(nz(4)),
+                    effective_model_slots: Some(nz(1)),
+                    active_dispatches: 1,
+                    queued_dispatches: 2,
+                    earliest_remaining: Some(Duration::from_millis(3)),
+                    ewma_service_time: Some(Duration::from_millis(3)),
+                }),
+                cohort: Some(VerifyCohortSnapshot {
+                    head_width: Some(nz(3)),
+                    compatible_queued: 1,
+                    max_compatible_queued: Some(nz(4)),
+                    compatible_in_flight: 3,
+                    compatible_speculating: Some(4),
+                    primary_otherwise_idle: false,
+                }),
+                verify_cost: PrimaryVerifyCostProfile {
+                    verify_base: Duration::from_millis(3),
+                    verify_per_row: Duration::from_micros(200),
+                    verify_per_lane: Duration::from_micros(100),
+                    head_project_base: Duration::from_millis(1),
+                    head_project_per_lane: Duration::from_micros(100),
+                },
+                ..base_snapshot
+            },
+        );
+        assert_eq!(ping_pong.partition_mode, WavePartitionMode::PingPongHalf);
+        assert_eq!(ping_pong.verify_target, nz(2));
+        assert_eq!(ping_pong.overlap_waves, nz(2));
+
+        // Tiny fixed verify overhead + primary_otherwise_idle -> StreamingSingle (0 wait) or wait bounded by gain.
+        let streaming = plan_verify_gather(
+            DraftExecutionMode::OffPrimary,
+            OffPrimaryDraftSnapshot {
+                cohort: Some(VerifyCohortSnapshot {
+                    head_width: Some(nz(3)),
+                    compatible_queued: 1,
+                    max_compatible_queued: Some(nz(4)),
+                    compatible_in_flight: 3,
+                    compatible_speculating: Some(4),
+                    primary_otherwise_idle: true,
+                }),
+                verify_cost: PrimaryVerifyCostProfile {
+                    verify_base: Duration::from_micros(100),
+                    verify_per_row: Duration::from_micros(400),
+                    verify_per_lane: Duration::ZERO,
+                    head_project_base: Duration::ZERO,
+                    head_project_per_lane: Duration::ZERO,
+                },
+                ..base_snapshot
+            },
+        );
+        assert_eq!(streaming.partition_mode, WavePartitionMode::StreamingSingle);
+        assert_eq!(streaming.verify_target, nz(1));
+        assert_eq!(streaming.gather_window, Duration::ZERO);
+
+        // When PingPongHalf wins on an idle primary GPU, gather_window is capped by marginal fixed gain.
+        let bounded = plan_verify_gather(
+            DraftExecutionMode::OffPrimary,
+            OffPrimaryDraftSnapshot {
+                queue_eta: Some(OffPrimaryQueueEta {
+                    device_slots: Some(nz(4)),
+                    effective_model_slots: Some(nz(1)),
+                    active_dispatches: 1,
+                    queued_dispatches: 2,
+                    earliest_remaining: Some(Duration::from_millis(4)),
+                    ewma_service_time: Some(Duration::from_millis(4)),
+                }),
+                cohort: Some(VerifyCohortSnapshot {
+                    head_width: Some(nz(3)),
+                    compatible_queued: 1,
+                    max_compatible_queued: Some(nz(4)),
+                    compatible_in_flight: 3,
+                    compatible_speculating: Some(4),
+                    primary_otherwise_idle: true,
+                }),
+                verify_cost: PrimaryVerifyCostProfile {
+                    verify_base: Duration::from_millis(3),
+                    verify_per_row: Duration::from_micros(200),
+                    verify_per_lane: Duration::ZERO,
+                    head_project_base: Duration::from_millis(1),
+                    head_project_per_lane: Duration::ZERO,
+                },
+                ..base_snapshot
+            },
+        );
+        assert_eq!(bounded.partition_mode, WavePartitionMode::PingPongHalf);
+        assert_eq!(bounded.gather_window, Duration::from_millis(4));
+    }
+
+    #[test]
+    fn off_primary_full_cycle_cost_backs_off_moe_c4_while_keeping_dense_active() {
+        let mut acc = Acceptance::default();
+        for _ in 0..8 {
+            acc.observe(2, 1);
+        }
+        let ping_pong_1_slot = OffPrimaryCycleContext {
+            effective_model_slots: nz(1),
+            overlap_waves: nz(2),
+        };
+        let single_1_slot = OffPrimaryCycleContext {
+            effective_model_slots: nz(1),
+            overlap_waves: nz(1),
+        };
+
+        // Dense c=1: serial = 6ms, non-overlapped verify + head_project + draft stays profitable.
+        let mut dense_c1 = BlockCost::default();
+        for _ in 0..4 {
+            dense_c1.observe_serial(6_000.0);
+            dense_c1.observe_verify(3, 5_500.0);
+            dense_c1.observe_verify(5, 6_500.0);
+            dense_c1.observe_draft(2_500.0);
+            dense_c1.observe_cycle_costs(SpeculativeCycleCosts {
+                off_primary_queue_micros: 0.0,
+                head_project_micros: 500.0,
+                coalesce_wait_micros: 0.0,
+                repair_micros: 100.0,
+            });
+        }
+        assert!(
+            choose_block_with_context(
+                &dense_c1,
+                &acc,
+                4,
+                0,
+                nz(1),
+                DraftExecutionMode::OffPrimary,
+                single_1_slot,
+            ) > 0
+        );
+
+        // Dense c=4: per-lane verify share + head_project + coalesce_wait overlaps off-primary and stays active.
+        let mut dense_c4 = BlockCost::default();
+        for _ in 0..4 {
+            dense_c4.observe_serial(2_500.0);
+            dense_c4.observe_verify(3, 2_800.0);
+            dense_c4.observe_verify(5, 3_600.0);
+            dense_c4.observe_draft(2_500.0);
+            dense_c4.observe_cycle_costs(SpeculativeCycleCosts {
+                off_primary_queue_micros: 500.0,
+                head_project_micros: 400.0,
+                coalesce_wait_micros: 300.0,
+                repair_micros: 100.0,
+            });
+        }
+        assert!(
+            choose_block_with_context(
+                &dense_c4,
+                &acc,
+                4,
+                0,
+                nz(4),
+                DraftExecutionMode::OffPrimary,
+                ping_pong_1_slot,
+            ) > 0
+        );
+
+        // MoE c=4: expert routing inflates verify share + head_project + coalesce_wait + queue delay -> backs off (0).
+        let mut moe_c4 = BlockCost::default();
+        for _ in 0..4 {
+            moe_c4.observe_serial(4_000.0);
+            moe_c4.observe_verify(3, 6_000.0);
+            moe_c4.observe_verify(5, 9_000.0);
+            moe_c4.observe_draft(3_000.0);
+            moe_c4.observe_cycle_costs(SpeculativeCycleCosts {
+                off_primary_queue_micros: 5_500.0,
+                head_project_micros: 1_500.0,
+                coalesce_wait_micros: 2_500.0,
+                repair_micros: 500.0,
+            });
+        }
+        assert_eq!(
+            choose_block_with_context(
+                &moe_c4,
+                &acc,
+                4,
+                0,
+                nz(4),
+                DraftExecutionMode::OffPrimary,
+                ping_pong_1_slot,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn singleton_skip_handles_more_than_64_candidates() {
+        let cap = VerifyBatchCapability {
+            max_lanes: nz(4),
+            max_tokens: nz(64),
+        };
+        let mut candidates = Vec::with_capacity(70);
+        candidates.push(VerifyCandidate {
+            session: 0,
+            width: nz(3),
+        });
+        for session in 1..68 {
+            candidates.push(VerifyCandidate {
+                session,
+                width: nz(7),
+            });
+        }
+        candidates.push(VerifyCandidate {
+            session: 68,
+            width: nz(5),
+        });
+        let (sel, skipped) =
+            VerifyBatchSelection::select_with_singleton_skip(&candidates, cap, true);
+        assert!(skipped);
+        assert_eq!(sel.width(), Some(nz(7)));
+        assert_eq!(sel.selected().len(), 4);
+        assert_eq!(sel.deferred().len(), 65);
     }
 }

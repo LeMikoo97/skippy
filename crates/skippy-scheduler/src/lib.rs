@@ -31,12 +31,14 @@ pub use sequence::{
 pub use speculative::{
     ADAPTIVE_PROBE_DRAFTS, ADAPTIVE_PROBE_INTERVAL, Acceptance, AdaptiveBlockSession, BlockCost,
     DEFAULT_OFF_PRIMARY_GATHER_CAP, DraftCandidate, DraftExecutionMode, DraftPlan,
-    MIN_SERIAL_SAMPLES, OFF_PRIMARY_ETA_JITTER_MARGIN, OffPrimaryDraftSnapshot, OffPrimaryQueueEta,
+    MIN_SERIAL_SAMPLES, OFF_PRIMARY_ETA_JITTER_MARGIN, OffPrimaryCycleContext,
+    OffPrimaryDraftSnapshot, OffPrimaryQueueEta, PrimaryVerifyCostProfile,
     SPECULATIVE_COALESCE_WINDOW_CAP, SpeculativeBlockPolicy, SpeculativeBucketKey,
-    SpeculativeCostDomain, SpeculativeLoad, SpeculativeModelKey, SpeculativeWaveConfig,
-    SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate, VerifyObservation, choose_block,
-    choose_block_with_mode, plan_verify_gather, should_yield_draft_coalesce,
-    speculative_gather_window,
+    SpeculativeCostDomain, SpeculativeCycleCosts, SpeculativeLoad, SpeculativeModelKey,
+    SpeculativeWaveConfig, SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate,
+    VerifyCohortSnapshot, VerifyObservation, WavePartitionMode, choose_block,
+    choose_block_with_context, choose_block_with_mode, plan_verify_gather,
+    should_yield_draft_coalesce, speculative_gather_window,
 };
 pub use telemetry::{IterationTelemetry, SchedulerMetrics};
 
