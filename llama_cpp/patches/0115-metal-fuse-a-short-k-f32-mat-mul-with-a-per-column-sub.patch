@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 19 Dec 2026 09:11:37 +1100
+Subject: [PATCH] metal: fuse a short-K f32 mat-mul with a per-column SUB
+
+inkling2's relative-position table is mul_mat(pad(rel_bias) [16, 1025], R [16, n_head,
+n_tokens]) less the sink logit of each (head, token). With K = 16 the mat-mul kernels
+waste most of their 32-deep K tiles (0.66-0.80 TFLOPS on an M5 Max for a 50 MB output
+that bandwidth would write in about a tenth of the time), and the SUB rereads and
+rewrites the whole table. GGML_METAL_FUSION_MUL_MAT_SUB_BCAST does both in one pass for
+an f32 weight with K <= 64: one thread per output row keeps its weights in registers
+and walks 8 columns. It accumulates in f32 where the tensor mat-mul rounded its inputs
+to half, so the table changes in the last bits. GGML_METAL_MM_SUB_BCAST_OFF=1 disables it.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 11 ++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 70 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     | 11 ++++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 49 ++++++++++++++++
+ ggml/src/ggml-metal/kernels/misc.metal    | 47 +++++++++++++++
+ tests/test-backend-ops.cpp                | 51 +++++++++++++++++
+ 8 files changed, 241 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index d439746a1..8eb85e97b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2746,6 +2746,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_m
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_sub_bcast(ggml_metal_library_t lib) {
++    const char * name = "kernel_mul_mat_sub_bcast_f32";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib, bool vec4) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 61f4e002f..4da96d498 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -179,6 +179,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2clip
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_scale           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ_tail          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib, bool vec4);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_sub_bcast(ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_blend          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index be4420ce4..ff5d14963 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -1692,6 +1692,74 @@ static bool ggml_metal_fusion_check_mul_mat_add(
+         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
+ }
+ 
++// MUL_MAT + SUB: out[b, c] = W[:, b] . R[:, c] - s[c] for a small f32 weight W [K, NB] (K <= 64)
++// and a value s per output column, broadcast along dim 0 (the inkling2 relative-position table
++// [n_bins, n_head, n_tokens] less the sink logits); the matmul kernels tile K by 32 and more, so a
++// short K wastes most of each tile. GGML_METAL_MM_SUB_BCAST_OFF=1 disables it.
++static bool ggml_metal_fusion_check_mul_mat_sub_bcast(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(gf);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    static const bool off = getenv("GGML_METAL_MM_SUB_BCAST_OFF") != nullptr;
++    if (off) {
++        return false;
++    }
++
++    const ggml_tensor * mm  = nodes[0];
++    const ggml_tensor * sub = nodes[1];
++
++    if (mm->op != GGML_OP_MUL_MAT || sub->op != GGML_OP_SUB || sub->src[0] != mm) {
++        return false;
++    }
++    if (ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(mm, 1) != nullptr) {
++        return false;
++    }
++
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * r = mm->src[1];
++    const ggml_tensor * s = sub->src[1];
++
++    const int64_t K = w->ne[0];
++    if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || K > 64 || K % 4 != 0 || w->ne[2] != 1 || w->ne[3] != 1) {
++        return false;
++    }
++    if (r->type != GGML_TYPE_F32 || r->ne[0] != K || r->nb[0] != sizeof(float) || r->ne[3] != 1 ||
++        r->nb[1] % sizeof(float) != 0 || r->nb[2] % sizeof(float) != 0) {
++        return false;
++    }
++    if (mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || mm->ne[3] != 1 ||
++        sub->type != GGML_TYPE_F32 || !ggml_is_contiguous(sub) || !ggml_are_same_shape(sub, mm)) {
++        return false;
++    }
++    if (s->type != GGML_TYPE_F32 || s->ne[0] != 1 || s->ne[3] != 1 ||
++        (s->ne[1] != 1 && s->ne[1] != mm->ne[1]) || (s->ne[2] != 1 && s->ne[2] != mm->ne[2]) ||
++        s->nb[1] % sizeof(float) != 0 || s->nb[2] % sizeof(float) != 0) {
++        return false;
++    }
++    if (mm->ne[1]*mm->ne[2] > INT32_MAX || mm->ne[0] > INT32_MAX) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    if (!w->data || !r->data || !s->data || !sub->data) {
++        return false;
++    }
++
++    // the kernel reads R and s while it writes the SUB output
++    return !ggml_metal_fusion_overlap(sub, r) && !ggml_metal_fusion_overlap(sub, s) && !ggml_metal_fusion_overlap(sub, w);
++}
++
+ // ---- patterns ------------------------------------------------------------
+ 
+ static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+@@ -1710,6 +1778,7 @@ static const std::vector<ggml_op> ops_add_7 = { GGML_OP_ADD, GGML_OP_ADD, GGML_O
+ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD };
+ 
+ static const std::vector<ggml_op> ops_mul_sqr = { GGML_OP_MUL, GGML_OP_SQR };
++static const std::vector<ggml_op> ops_mul_mat_sub = { GGML_OP_MUL_MAT, GGML_OP_SUB };
+ static const std::vector<ggml_op> ops_l2clip  = {
+     GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL
+ };
+@@ -1878,6 +1947,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
+ 
+     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
++    { GGML_METAL_FUSION_MUL_MAT_SUB_BCAST, ops_mul_mat_sub, {}, false, ggml_metal_fusion_check_mul_mat_sub_bcast },
+ 
+     { GGML_METAL_FUSION_MUL_SQR, ops_mul_sqr, {0}, false, ggml_metal_fusion_check_mul_sqr },
+     { GGML_METAL_FUSION_L2CLIP,  ops_l2clip,  {}, true,  ggml_metal_fusion_check_l2clip  },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 9009f8e8f..482e4d2a1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -55,6 +55,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_SITU,        // SCALE+TANH+SIGMOID+SCALE+SCALE+TANH+MUL+SCALE+MUL (full SiTU MoE activation)
+     GGML_METAL_FUSION_CTL_BLEND,    // MUL + (SUB) + MUL + ADD (gated control blend, either emission order)
+     GGML_METAL_FUSION_DEPTH_MIX,    // [CONCAT] + CONT + MUL_MAT + SOFT_MAX + MUL_MAT (inkling2 mix(): attention over the depth)
++    GGML_METAL_FUSION_MUL_MAT_SUB_BCAST, // MUL_MAT (f32, K <= 64) + SUB of a per-column value (inkling2 relative-bias table)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index d4d2d47fd..62dd504b4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -829,6 +829,17 @@ typedef struct {
+     float    b1;     // up outer scale (linear_beta)
+ } ggml_metal_kargs_situ;
+ 
++typedef struct {
++    int32_t  K;      // shared dim (<= 64, multiple of 4)
++    int32_t  nb;     // output rows (dim 0)
++    int32_t  nc1;    // output dim 1 (columns per dim-2 slice)
++    int32_t  nc;     // output columns = dim 1 * dim 2
++    uint64_t r1;     // R strides (bytes), dims 1 and 2
++    uint64_t r2;
++    uint64_t s1;     // s strides (bytes), 0 for a broadcast dim
++    uint64_t s2;
++} ggml_metal_kargs_mul_mat_sub_bcast;
++
+ typedef struct {
+     int32_t  ne00;   // row width
+     int32_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index ead739237..aa12ccc4c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3009,6 +3009,50 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// MUL_MAT (f32, K <= 64) + SUB of a per-column value in one pass (GGML_METAL_FUSION_MUL_MAT_SUB_BCAST)
++static int ggml_metal_op_mul_mat_sub_bcast(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * mm  = ctx->node(idx);
++    const ggml_tensor * sub = ctx->node(idx + 1);
++
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * r = mm->src[1];
++    const ggml_tensor * s = sub->src[1];
++
++    if (!ggml_metal_op_concurrency_check(ctx, sub)) {
++        ggml_metal_op_concurrency_reset(ctx);
++    }
++
++    ggml_metal_kargs_mul_mat_sub_bcast args = {
++        /*.K   =*/ (int32_t) w->ne[0],
++        /*.nb  =*/ (int32_t) mm->ne[0],
++        /*.nc1 =*/ (int32_t) mm->ne[1],
++        /*.nc  =*/ (int32_t) (mm->ne[1]*mm->ne[2]),
++        /*.r1  =*/ r->nb[1],
++        /*.r2  =*/ r->nb[2],
++        /*.s1  =*/ s->ne[1] == 1 ? 0 : s->nb[1],
++        /*.s2  =*/ s->ne[2] == 1 ? 0 : s->nb[2],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mat_sub_bcast(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),   1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),   2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s),   3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sub), 4);
++
++    const int nth  = 128;
++    const int cols = 8; // MM_SUB_BCAST_COLS
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, (args.nb + nth - 1)/nth, (args.nc + cols - 1)/cols, 1, nth, 1, 1);
++
++    return 2;
++}
++
+ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -3017,6 +3061,11 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+ 
+     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+ 
++    if (op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= 64 &&
++        ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_SUB_BCAST) > 1) {
++        return ggml_metal_op_mul_mat_sub_bcast(ctx, idx);
++    }
++
+     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
+         return ggml_metal_op_fwht(ctx, idx);
+     }
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 798178a24..d8f7e4314 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -842,6 +842,53 @@ kernel void kernel_situ_f32_4(
+     d[i0] = m * v;
+ }
+ 
++// out[b, c] = W[:, b] . R[:, c] - s[c] for a small f32 weight W [K, NB] (K <= 64): one thread per
++// output row b keeps W[:, b] in registers and walks MM_SUB_BCAST_COLS columns, so W is read once
++// per threadgroup and the output is written in one coalesced pass
++#define MM_SUB_BCAST_COLS 8
++
++kernel void kernel_mul_mat_sub_bcast_f32(
++        constant ggml_metal_kargs_mul_mat_sub_bcast & args,
++        device const char * src_w,
++        device const char * src_r,
++        device const char * src_s,
++        device       char * dst,
++        uint3   tgpig [[threadgroup_position_in_grid]],
++        ushort3 tpitg [[thread_position_in_threadgroup]],
++        ushort3 ntg   [[threads_per_threadgroup]]) {
++    const int b = tgpig.x*ntg.x + tpitg.x;
++    if (b >= args.nb) {
++        return;
++    }
++
++    float4 w[16];
++    device const float4 * pw = (device const float4 *) (src_w + (uint64_t) b*args.K*sizeof(float));
++    for (int k = 0; k < args.K/4; ++k) {
++        w[k] = pw[k];
++    }
++
++    const int c0 = tgpig.y*MM_SUB_BCAST_COLS;
++    for (int j = 0; j < MM_SUB_BCAST_COLS; ++j) {
++        const int c = c0 + j;
++        if (c >= args.nc) {
++            break;
++        }
++        const int c1 = c % args.nc1;
++        const int c2 = c / args.nc1;
++
++        device const float4 * pr = (device const float4 *) (src_r + c1*args.r1 + c2*args.r2);
++
++        float acc = 0.0f;
++        for (int k = 0; k < args.K/4; ++k) {
++            acc += dot(w[k], pr[k]);
++        }
++
++        const float sv = *(device const float *) (src_s + c1*args.s1 + c2*args.s2);
++
++        ((device float *) dst)[(uint64_t) c*args.nb + b] = acc - sv;
++    }
++}
++
+ // SiTU epilogue (inkling2): out = (act*sig) * (lb*tanh_up), the exact MUL + SCALE + MUL
+ // chain in one pass; all muls, no transcendental, so the op order matches the unfused
+ // chain bit-identically
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 067b55527..05260dc56 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5301,6 +5301,53 @@ struct test_situ_fuse : public test_case {
+     }
+ };
+ 
++// the inkling2 relative-position table: mul_mat(pad(rel_bias) [K, n_bins], R [K, n_head, n_tokens]) less
++// the sink logit of each (head, token); R and the sinks are strided views of one batched projection.
++// The Metal backend fuses MUL_MAT + SUB into one pass (GGML_METAL_FUSION_MUL_MAT_SUB_BCAST)
++struct test_mul_mat_sub_bcast_fuse : public test_case {
++    const int64_t K;
++    const int64_t n_bins;
++    const int64_t n_head;
++    const int64_t n_tokens;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MUL_MAT_SUB_BCAST";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR4(K, n_bins, n_head, n_tokens);
++    }
++
++    double max_nmse_err() override {
++        return 1e-6;
++    }
++
++    test_mul_mat_sub_bcast_fuse(int64_t K = 16, int64_t n_bins = 1025, int64_t n_head = 24, int64_t n_tokens = 1)
++        : K(K), n_bins(n_bins), n_head(n_head), n_tokens(n_tokens) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_bins);
++        ggml_set_name(w, "w");
++
++        // [q (64 per head) | r (K per head) | sink (1 per head)] per token
++        const int64_t row = n_head*(64 + K + 1);
++        ggml_tensor * proj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row, n_tokens);
++        ggml_set_name(proj, "proj");
++
++        const size_t es = sizeof(float);
++        ggml_tensor * r = ggml_view_3d(ctx, proj, K, n_head, n_tokens, K*es, proj->nb[1], n_head*64*es);
++        ggml_tensor * s = ggml_view_3d(ctx, proj, 1, n_head, n_tokens, es, proj->nb[1], n_head*(64 + K)*es);
++
++        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat(ctx, w, r), s);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++};
++
+ // gated control blend (inkling2 control()): out = (cur - forget*cur) + gain*message.
+ // The Metal backend fuses the exact 4-op chain (either emission order) into one kernel.
+ // the inkling2 mix() chain: attention over the depth, fused on Metal as DEPTH_MIX
+@@ -12809,6 +12856,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_situ_fuse({1152, 1, 2}));
+     test_cases.emplace_back(new test_situ_fuse({1152, 8, 4}));   // a prefill MoE activation: [n_ff, n_used, n_tokens]
+     test_cases.emplace_back(new test_situ_fuse({1152, 8, 512}));
++    for (int64_t n_tokens : {1, 2, 7, 512}) {
++        test_cases.emplace_back(new test_mul_mat_sub_bcast_fuse(16, 1025, 24, n_tokens));
++    }
++    test_cases.emplace_back(new test_mul_mat_sub_bcast_fuse(64, 300, 4, 33));
+     // attention output gate (inkling2): one per layer visit
+     test_cases.emplace_back(new test_gate_mul_fuse({2304, 1, 1}));   // c1 gate
+     test_cases.emplace_back(new test_gate_mul_fuse({2304, 7, 1}));   // multi-row
+-- 
+2.54.0 (Apple Git-157)
+
