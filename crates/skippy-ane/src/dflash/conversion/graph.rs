@@ -734,15 +734,11 @@ fn build_ingest_spec(
     }
     b.outputs = vec![ack];
 
+    let taps = profile.target_layers.len() as i64;
     let inputs = vec![
         feature(
             "features",
-            &[
-                1,
-                profile.feature_width().expect("validated profile width") as i64,
-                1,
-                rows,
-            ],
+            &[1, profile.width as i64, 1, taps * rows],
             DType::Fp16,
             false,
         ),
@@ -906,11 +902,16 @@ fn build_propose_spec(
         }
     };
 
-    let feature_width = profile.feature_width().expect("validated profile width") as i64;
+    let taps = profile.target_layers.len() as i64;
     let rotary_width = profile.rotary_width as i64;
     let inputs = if b_lanes == 1 {
         vec![
-            feature("features", &[1, feature_width, 1, rows], DType::Fp16, false),
+            feature(
+                "features",
+                &[1, width as i64, 1, taps * rows],
+                DType::Fp16,
+                false,
+            ),
             feature("write", &[rows, context], DType::Fp16, false),
             feature("ctx_cos", &[rows, rotary_width], DType::Fp16, false),
             feature("ctx_sin", &[rows, rotary_width], DType::Fp16, false),
@@ -923,7 +924,7 @@ fn build_propose_spec(
         vec![
             feature(
                 "features",
-                &[1, feature_width, 1, total_rows],
+                &[1, width as i64, 1, taps * total_rows],
                 DType::Fp16,
                 false,
             ),
@@ -1059,10 +1060,25 @@ fn ingest(
     let width = profile.width;
     let head_width = profile.head_width as i64;
     let total_rows = batch_lanes * rows;
+    let taps = profile.target_layers.len() as i64;
+    let unpacked_features = if taps == 1 {
+        "features".to_string()
+    } else {
+        let split = b.reshape(
+            "features",
+            &[1, width as i64, taps, total_rows],
+            "features_4d",
+        );
+        b.transpose(
+            &split,
+            &[0, 2, 1, 3],
+            &[1, taps, width as i64, total_rows],
+            "features_tap_major",
+        )
+    };
     let features = if profile.decoder == DecoderContract::Laguna {
-        let taps = profile.target_layers.len() as i64;
         let shape = &[taps, width as i64, total_rows];
-        let reshaped = b.reshape("features", shape, "aux_features");
+        let reshaped = b.reshape(&unpacked_features, shape, "aux_features");
         let normed = rms(
             b,
             &reshaped,
@@ -1077,8 +1093,14 @@ fn ingest(
             &[1, taps * width as i64, 1, total_rows],
             "aux_flattened",
         )
+    } else if taps == 1 {
+        unpacked_features
     } else {
-        "features".to_string()
+        b.reshape(
+            &unpacked_features,
+            &[1, taps * width as i64, 1, total_rows],
+            "features_flat",
+        )
     };
     let fused = conv(
         b,

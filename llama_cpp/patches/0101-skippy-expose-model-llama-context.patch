@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e6b39a82c35359c754db20e4e546aa94e6ec3c9a Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Thu, 17 Dec 2026 04:23:37 +1100
 Subject: [PATCH] skippy: expose model llama context
@@ -9,11 +9,10 @@ Subject: [PATCH] skippy: expose model llama context
  2 files changed, 9 insertions(+)
 
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index 000000000..111111111 100644
+index 58b157319..b9059fa3d 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
-@@ -199,6 +199,10 @@ LLAMA_API enum skippy_status skippy_model_free(
- /** @brief Returns the underlying llama.cpp model for native read-only integrations. */
+@@ -200,6 +200,10 @@ LLAMA_API enum skippy_status skippy_model_free(
  LLAMA_API const struct llama_model * skippy_model_llama_model(
          const struct skippy_model * model);
  
@@ -23,13 +22,12 @@ index 000000000..111111111 100644
 +
  /** @brief Reads the configured stage graph's observed output boundary descriptor. */
  LLAMA_API bool skippy_model_output_activation_boundary(
+         const struct skippy_model * model,
 diff --git a/src/skippy/model_lifecycle.cpp b/src/skippy/model_lifecycle.cpp
-index 000000000..111111111 100644
+index caa9fcd6d..37030ce5d 100644
 --- a/src/skippy/model_lifecycle.cpp
 +++ b/src/skippy/model_lifecycle.cpp
-@@ -129,8 +129,13 @@ enum skippy_status skippy_model_free(
- const struct llama_model * skippy_model_llama_model(
-         const struct skippy_model * model) {
+@@ -131,6 +131,11 @@ const struct llama_model * skippy_model_llama_model(
      return model != nullptr ? model->model : nullptr;
  }
  
@@ -43,3 +41,4 @@ index 000000000..111111111 100644
          struct skippy_activation_boundary_desc * out_desc) {
 -- 
 2.54.0 (Apple Git-157)
+

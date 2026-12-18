@@ -143,7 +143,7 @@ pub(crate) struct StageModelInner {
     /// Initialised lazily under `output_head_projector_init`, read lock-free
     /// on the hot path, and cleared strictly before `skippy_model_free`.
     pub(crate) output_head_projector:
-        std::sync::OnceLock<crate::dflash::output_head::NativeOutputHeadProjector>,
+        std::sync::OnceLock<Option<crate::dflash::output_head::NativeOutputHeadProjector>>,
     pub(crate) output_head_projector_init: std::sync::Mutex<()>,
     receipt_recorder: receipts::InstalledRecorder,
 }

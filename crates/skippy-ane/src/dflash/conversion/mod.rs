@@ -256,7 +256,8 @@ fn build_manifest_with_hashes(
     let int8_all = args.head_mode == DFlashHeadMode::Baked(WeightQuant::Int8PerChannel)
         && args.body_quant == WeightQuant::Int8PerChannel;
     let mut manifest = json!({
-        "format_version": 4,
+        "format_version": 5,
+        "features_layout": "tap_packed_width",
         "draft_sha256": draft_sha256,
         "target_fingerprint": target_fingerprint,
         "embeddings_source": if embeddings_sha256.is_some() { "f16" } else { "gguf" },

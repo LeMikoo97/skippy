@@ -665,7 +665,7 @@ fn batched_propose_exports_b2_and_b4_shapes_rope_tiling_lane_isolation_and_manif
         let states = feature_map(&fd.msgs(6));
         let b = b_lanes as i64;
         let r = r_rows as i64;
-        assert_eq!(inputs["features"], vec![1, 16, 1, b * r]);
+        assert_eq!(inputs["features"], vec![1, 8, 1, 2 * b * r]);
         assert_eq!(outputs["tokens"], vec![1, 1, b * (r - 1)]);
         if b_lanes == 1 {
             assert_eq!(inputs["write"], vec![r, 16]);
@@ -923,11 +923,11 @@ fn width_1024_batched_propose_b2_places_on_ane_and_matches_isolated_lanes() {
     }
 
     // Build deterministic per-lane inputs for 2 sequential steps (testing KV state + RoPE + masks).
-    let feat_w = width * 2;
+    let taps = pair.profile.target_layers.len();
     let rotary_w = pair.profile.rotary_width;
     let out_rows = rows - 1;
     let make_lane_inputs = |seed: usize, write_slot_start: usize, valid_kv: usize| {
-        let features: Vec<f32> = (0..(feat_w * rows))
+        let features: Vec<f32> = (0..(width * taps * rows))
             .map(|i| (((i + seed * 13) % 41) as f32 - 20.0) * 0.03)
             .collect();
         let mut write = vec![0.0f32; rows * context];
@@ -983,7 +983,8 @@ fn width_1024_batched_propose_b2_places_on_ane_and_matches_isolated_lanes() {
             let run_step = |write_start: usize, valid_kv: usize| -> Vec<f32> {
                 let (features, write, ctx_cos, ctx_sin, anchor, q_cos, q_sin, mask_vals) =
                     make_lane_inputs(seed + write_start, write_start, valid_kv);
-                let a_feat = ReusableArray::new_fp16(&[1, feat_w, 1, rows], "features").unwrap();
+                let a_feat =
+                    ReusableArray::new_fp16(&[1, width, 1, taps * rows], "features").unwrap();
                 let a_write = ReusableArray::new_fp16(&[rows, context], "write").unwrap();
                 let a_ccos = ReusableArray::new_fp16(&[rows, rotary_w], "ctx_cos").unwrap();
                 let a_csin = ReusableArray::new_fp16(&[rows, rotary_w], "ctx_sin").unwrap();
@@ -1055,11 +1056,15 @@ fn width_1024_batched_propose_b2_places_on_ane_and_matches_isolated_lanes() {
             let la = make_lane_inputs(seed_a, ws_a, vk_a);
             let lb = make_lane_inputs(seed_b, ws_b, vk_b);
 
-            let mut features = vec![0.0f32; feat_w * 2 * rows];
-            for c in 0..feat_w {
-                for r in 0..rows {
-                    features[c * (2 * rows) + r] = la.0[c * rows + r];
-                    features[c * (2 * rows) + rows + r] = lb.0[c * rows + r];
+            let mut features = vec![0.0f32; width * taps * 2 * rows];
+            for h in 0..width {
+                for t in 0..taps {
+                    let src_off = h * (taps * rows) + t * rows;
+                    let dst_off = h * (taps * 2 * rows) + t * (2 * rows);
+                    for r in 0..rows {
+                        features[dst_off + r] = la.0[src_off + r];
+                        features[dst_off + rows + r] = lb.0[src_off + r];
+                    }
                 }
             }
             let write = [la.1, lb.1].concat();
@@ -1074,7 +1079,8 @@ fn width_1024_batched_propose_b2_places_on_ane_and_matches_isolated_lanes() {
             let q_sin = [la.6, lb.6].concat();
             let mask_vals = [la.7, lb.7].concat();
 
-            let a_feat = ReusableArray::new_fp16(&[1, feat_w, 1, 2 * rows], "features").unwrap();
+            let a_feat =
+                ReusableArray::new_fp16(&[1, width, 1, taps * 2 * rows], "features").unwrap();
             let a_write = ReusableArray::new_fp16(&[2, rows, context], "write").unwrap();
             let a_ccos = ReusableArray::new_fp16(&[2, rows, rotary_w], "ctx_cos").unwrap();
             let a_csin = ReusableArray::new_fp16(&[2, rows, rotary_w], "ctx_sin").unwrap();

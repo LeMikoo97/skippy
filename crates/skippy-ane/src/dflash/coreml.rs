@@ -5,6 +5,9 @@ use std::path::Path;
 use std::ptr::NonNull;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use block2::StackBlock;
@@ -13,13 +16,29 @@ use objc2_core_ml::{
     MLDictionaryFeatureProvider, MLModel, MLMultiArray, MLMultiArrayDataType, MLPredictionOptions,
     MLState,
 };
-use objc2_foundation::NSString;
+use objc2_foundation::{NSArray, NSNumber, NSString};
 
 use super::super::profile::DFlashProfile;
 use crate::coreml_common::{
     ReusableArray, build_input_provider, build_output_options, load_ane_function, provider_ref,
     validate_input_shapes,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FeaturesLayout {
+    #[default]
+    FlatChannels,
+    TapPackedWidth,
+}
+
+impl FeaturesLayout {
+    pub(super) fn input_shape(self, width: usize, taps: usize, total_rows: usize) -> [usize; 4] {
+        match self {
+            Self::FlatChannels => [1, width * taps, 1, total_rows],
+            Self::TapPackedWidth => [1, width, 1, taps * total_rows],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OutputKind {
@@ -80,11 +99,64 @@ struct IngestScratch {
     options: Retained<MLPredictionOptions>,
 }
 
+struct BatchedSlotResidency {
+    lane_state_id: Option<u64>,
+    synced_versions: Vec<u64>,
+}
+
+impl BatchedSlotResidency {
+    fn new(context: usize) -> Self {
+        Self {
+            lane_state_id: None,
+            synced_versions: vec![0; context],
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.lane_state_id = None;
+        self.synced_versions.fill(u64::MAX);
+    }
+
+    fn dirty_slots_for(&self, lane: &CoreMlLaneState, out: &mut Vec<usize>) {
+        out.clear();
+        if self.lane_state_id == Some(lane.id) {
+            for (slot, (&lane_ver, &synced_ver)) in lane
+                .slot_versions
+                .iter()
+                .zip(&self.synced_versions)
+                .enumerate()
+            {
+                if lane_ver != synced_ver {
+                    out.push(slot);
+                }
+            }
+        } else {
+            for (slot, (&lane_ver, &synced_ver)) in lane
+                .slot_versions
+                .iter()
+                .zip(&self.synced_versions)
+                .enumerate()
+            {
+                if lane_ver != 0 || synced_ver != 0 {
+                    out.push(slot);
+                }
+            }
+        }
+    }
+}
+
+struct BatchedStateSlot {
+    batch_lanes: usize,
+    state: Retained<MLState>,
+    residency: Vec<BatchedSlotResidency>,
+}
+
 /// Reusable pre-allocated Core ML input/output buffers and prediction options.
 pub(super) struct CoreMlExecScratch {
     propose: Vec<ProposeBucketScratch>,
     batched_propose: Vec<ProposeBucketScratch>,
-    batched_states: Vec<(usize, Retained<MLState>)>,
+    batched_states: Vec<BatchedStateSlot>,
+    dirty_slots_scratch: Vec<Vec<usize>>,
     state_staging: Vec<u16>,
     ingest: Option<IngestScratch>,
 }
@@ -94,8 +166,13 @@ pub(super) struct CoreMlExecScratch {
 // `&mut self` after exclusive pool or slot checkout.
 unsafe impl Send for CoreMlExecScratch {}
 
+static NEXT_LANE_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-lane mutable Core ML recurrent state (`MLState`).
 pub(super) struct CoreMlLaneState {
+    id: u64,
+    next_version: u64,
+    slot_versions: Vec<u64>,
     #[cfg(not(any(test, feature = "test-support")))]
     state: Retained<MLState>,
     #[cfg(any(test, feature = "test-support"))]
@@ -108,6 +185,20 @@ pub(super) struct CoreMlLaneState {
 unsafe impl Send for CoreMlLaneState {}
 
 impl CoreMlLaneState {
+    fn mark_written(&mut self, written_slots: &[usize]) -> u64 {
+        if written_slots.is_empty() {
+            return 0;
+        }
+        let version = self.next_version;
+        self.next_version = self.next_version.wrapping_add(1).max(1);
+        for &slot in written_slots {
+            if let Some(entry) = self.slot_versions.get_mut(slot) {
+                *entry = version;
+            }
+        }
+        version
+    }
+
     #[cfg(not(any(test, feature = "test-support")))]
     fn live_state(&self) -> Result<&MLState> {
         Ok(&self.state)
@@ -143,6 +234,10 @@ pub(super) struct LiveCoreMlModels {
     buckets: Vec<ProposeBucketModel>,
     batched_buckets: Vec<ProposeBucketModel>,
     ingest: Option<Retained<MLModel>>,
+    #[cfg(test)]
+    last_kv_sync_in_bytes: AtomicUsize,
+    #[cfg(test)]
+    last_kv_sync_out_bytes: AtomicUsize,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -192,14 +287,16 @@ impl CoreMlModels {
         bucket_specs: &[ProposeBucketSpec],
         ingest_rows: Option<usize>,
         output_kind: OutputKind,
+        features_layout: FeaturesLayout,
         profile: &DFlashProfile,
     ) -> Result<(Self, Vec<CoreMlExecScratch>, Vec<CoreMlLaneState>)> {
         if lanes == 0 || runner_pool_capacity == 0 || bucket_specs.is_empty() {
             bail!("invalid ANE draft model dimensions");
         }
-        let feature_width = profile
+        let _ = profile
             .feature_width()
             .context("invalid DFlash feature width")?;
+        let taps = profile.target_layers.len();
         let rotary_width = profile.rotary_width;
         let kv_heads: Vec<usize> = profile
             .kv_heads
@@ -240,6 +337,7 @@ impl CoreMlModels {
                     1,
                     spec.rows,
                     output_kind,
+                    features_layout,
                     profile,
                 )?);
             }
@@ -256,6 +354,7 @@ impl CoreMlModels {
                     spec.batch_lanes,
                     spec.rows,
                     output_kind,
+                    features_layout,
                     profile,
                 )?);
             }
@@ -265,7 +364,9 @@ impl CoreMlModels {
                     path,
                     context,
                     ing_rows,
-                    feature_width,
+                    profile.width,
+                    taps,
+                    features_layout,
                     rotary_width,
                 )?),
                 None => None,
@@ -301,6 +402,7 @@ impl CoreMlModels {
                         1,
                         bucket.rows,
                         output_kind,
+                        features_layout,
                         profile,
                     )?);
                 }
@@ -311,6 +413,7 @@ impl CoreMlModels {
                         bucket.batch_lanes,
                         bucket.rows,
                         output_kind,
+                        features_layout,
                         profile,
                     )?);
                 }
@@ -322,17 +425,32 @@ impl CoreMlModels {
                         .expect("distinct batch_lanes came from batched_buckets")
                         .model;
                     let state = unsafe { model.newState() };
-                    batched_states.push((batch_lanes, state));
+                    let residency = (0..batch_lanes)
+                        .map(|_| BatchedSlotResidency::new(context))
+                        .collect();
+                    batched_states.push(BatchedStateSlot {
+                        batch_lanes,
+                        state,
+                        residency,
+                    });
                 }
                 let ingest_scratch = ingest_rows
                     .map(|ing_rows| {
-                        allocate_ingest_scratch(context, ing_rows, feature_width, rotary_width)
+                        allocate_ingest_scratch(
+                            context,
+                            ing_rows,
+                            profile.width,
+                            taps,
+                            features_layout,
+                            rotary_width,
+                        )
                     })
                     .transpose()?;
                 scratches.push(CoreMlExecScratch {
                     propose: propose_scratch,
                     batched_propose,
                     batched_states,
+                    dirty_slots_scratch: vec![Vec::new(); max_batch],
                     state_staging: vec![0u16; staging_elems],
                     ingest: ingest_scratch,
                 });
@@ -371,6 +489,10 @@ impl CoreMlModels {
                 buckets,
                 batched_buckets,
                 ingest,
+                #[cfg(test)]
+                last_kv_sync_in_bytes: AtomicUsize::new(0),
+                #[cfg(test)]
+                last_kv_sync_out_bytes: AtomicUsize::new(0),
             });
             let states = (0..lanes).map(|_| models.new_lane_state()).collect();
             Ok((models, scratches, states))
@@ -390,6 +512,7 @@ impl CoreMlModels {
                 propose: Vec::new(),
                 batched_propose: Vec::new(),
                 batched_states: Vec::new(),
+                dirty_slots_scratch: Vec::new(),
                 state_staging: Vec::new(),
                 ingest: None,
             })
@@ -510,12 +633,27 @@ impl CoreMlModels {
         kind == OutputKind::HiddenStates
     }
 
+    #[cfg(test)]
+    pub(super) fn last_kv_sync_bytes(&self) -> (usize, usize) {
+        match self {
+            Self::Live(live) => (
+                live.last_kv_sync_in_bytes.load(Ordering::Relaxed),
+                live.last_kv_sync_out_bytes.load(Ordering::Relaxed),
+            ),
+            Self::Mock(_) => (0, 0),
+        }
+    }
+
     pub(super) fn new_lane_state(&self) -> CoreMlLaneState {
+        let id = NEXT_LANE_STATE_ID.fetch_add(1, Ordering::Relaxed);
         match self {
             Self::Live(live) => {
                 let state =
                     objc2::rc::autoreleasepool(|_| unsafe { live.buckets[0].model.newState() });
                 CoreMlLaneState {
+                    id,
+                    next_version: 1,
+                    slot_versions: vec![0; live.context],
                     #[cfg(not(any(test, feature = "test-support")))]
                     state,
                     #[cfg(any(test, feature = "test-support"))]
@@ -527,11 +665,20 @@ impl CoreMlModels {
                 if let Some(hook) = &mock.on_new_state {
                     hook();
                 }
-                CoreMlLaneState { state: None }
+                CoreMlLaneState {
+                    id,
+                    next_version: 1,
+                    slot_versions: Vec::new(),
+                    state: None,
+                }
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Core ML ingest inputs plus mutated ring slots for dirty-slot KV tracking"
+    )]
     pub(super) fn predict_ingest(
         &self,
         scratch: &mut CoreMlExecScratch,
@@ -540,6 +687,7 @@ impl CoreMlModels {
         write: &[u16],
         ctx_cos: &[u16],
         ctx_sin: &[u16],
+        written_slots: &[usize],
     ) -> Result<()> {
         match self {
             Self::Live(live) => {
@@ -567,8 +715,10 @@ impl CoreMlModels {
                     .map_err(|error| {
                         anyhow!("Core ML DFlash ingest prediction failed: {error:?}")
                     })?;
-                    Ok(())
-                })
+                    Ok::<(), anyhow::Error>(())
+                })?;
+                lane_state.mark_written(written_slots);
+                Ok(())
             }
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => {
@@ -578,6 +728,7 @@ impl CoreMlModels {
                 if let Some(hook) = &mock.on_ingest {
                     hook();
                 }
+                lane_state.mark_written(written_slots);
                 Ok(())
             }
         }
@@ -600,6 +751,7 @@ impl CoreMlModels {
         q_cos: &[u16],
         q_sin: &[u16],
         mask: &[u16],
+        written_slots: &[usize],
     ) -> Result<PredictOutput> {
         match self {
             Self::Live(live) => {
@@ -614,7 +766,7 @@ impl CoreMlModels {
                 let state = lane_state.live_state()?;
                 let rows = bucket.rows;
                 let width = bucket.width;
-                autoreleasepool(|_| {
+                let predicted = autoreleasepool(|_| {
                     bucket_scratch.input_features.write_fp16_bits(features)?;
                     bucket_scratch.input_write.write_fp16_bits(write)?;
                     bucket_scratch.input_ctx_cos.write_fp16_bits(ctx_cos)?;
@@ -645,7 +797,9 @@ impl CoreMlModels {
                             "ANE draft",
                         ),
                     }
-                })
+                })?;
+                lane_state.mark_written(written_slots);
+                Ok(predicted)
             }
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => {
@@ -655,6 +809,7 @@ impl CoreMlModels {
                 if let Some(hook) = &mock.on_predict {
                     hook();
                 }
+                lane_state.mark_written(written_slots);
                 Ok(mock.canned_output.clone())
             }
         }
@@ -677,6 +832,7 @@ impl CoreMlModels {
         q_cos: &[u16],
         q_sin: &[u16],
         mask: &[u16],
+        written_slots: &[&[usize]],
     ) -> Result<Vec<PredictOutput>> {
         match self {
             Self::Live(live) => {
@@ -689,28 +845,64 @@ impl CoreMlModels {
                     .get_mut(batched_bucket_index)
                     .context("ANE draft batched bucket scratch index is invalid")?;
                 let batch_lanes = bucket.batch_lanes;
-                if lane_states.len() != batch_lanes {
+                if lane_states.len() != batch_lanes || written_slots.len() != batch_lanes {
                     bail!(
                         "ANE draft batched lane count {} != bucket batch_lanes {batch_lanes}",
                         lane_states.len()
                     );
                 }
-                let batched_state = scratch
+                let batched_slot = scratch
                     .batched_states
-                    .iter()
-                    .find_map(|(b, state)| (*b == batch_lanes).then_some(state))
+                    .iter_mut()
+                    .find(|entry| entry.batch_lanes == batch_lanes)
                     .context("ANE draft batched MLState missing")?;
                 let rows = bucket.rows;
                 let width = bucket.width;
                 let out_rows = rows - 1;
-                autoreleasepool(|_| {
+                let dirty_slots = &mut scratch.dirty_slots_scratch[..batch_lanes];
+                for ((residency, lane_state), dirty) in batched_slot
+                    .residency
+                    .iter()
+                    .zip(lane_states.iter())
+                    .zip(dirty_slots.iter_mut())
+                {
+                    residency.dirty_slots_for(lane_state, dirty);
+                }
+                let sync_in_res = autoreleasepool(|_| {
                     sync_kv_states_in(
                         live,
                         lane_states,
-                        batched_state,
+                        &batched_slot.state,
                         batch_lanes,
+                        dirty_slots,
                         &mut scratch.state_staging,
-                    )?;
+                    )
+                });
+                let sync_in_bytes = match sync_in_res {
+                    Ok(bytes) => {
+                        for (residency, lane_state) in
+                            batched_slot.residency.iter_mut().zip(lane_states.iter())
+                        {
+                            residency.lane_state_id = Some(lane_state.id);
+                            residency
+                                .synced_versions
+                                .copy_from_slice(&lane_state.slot_versions);
+                        }
+                        bytes
+                    }
+                    Err(err) => {
+                        for residency in &mut batched_slot.residency {
+                            residency.invalidate();
+                        }
+                        return Err(err);
+                    }
+                };
+                #[cfg(test)]
+                live.last_kv_sync_in_bytes
+                    .store(sync_in_bytes, Ordering::Relaxed);
+                let _ = sync_in_bytes;
+
+                let run_res = autoreleasepool(|_| -> Result<(Vec<PredictOutput>, usize)> {
                     bucket_scratch.input_features.write_fp16_bits(features)?;
                     bucket_scratch.input_write.write_fp16_bits(write)?;
                     bucket_scratch.input_ctx_cos.write_fp16_bits(ctx_cos)?;
@@ -724,28 +916,60 @@ impl CoreMlModels {
                             .model
                             .predictionFromFeatures_usingState_options_error(
                                 provider_ref(&bucket_scratch.provider),
-                                batched_state,
+                                &batched_slot.state,
                                 &bucket_scratch.options,
                             )
                     }
                     .map_err(|error| {
                         anyhow!("Core ML DFlash batched prediction failed: {error:?}")
                     })?;
-                    sync_kv_states_out(
+                    let sync_out_bytes = sync_kv_states_out(
                         live,
-                        batched_state,
+                        &batched_slot.state,
                         lane_states,
                         batch_lanes,
+                        written_slots,
                         &mut scratch.state_staging,
                     )?;
-                    unpack_batched_outputs(
+                    let outputs = unpack_batched_outputs(
                         &bucket_scratch.output,
                         output.as_ref(),
                         batch_lanes,
                         out_rows,
                         width,
-                    )
-                })
+                    )?;
+                    Ok((outputs, sync_out_bytes))
+                });
+                match run_res {
+                    Ok((outputs, sync_out_bytes)) => {
+                        #[cfg(test)]
+                        live.last_kv_sync_out_bytes
+                            .store(sync_out_bytes, Ordering::Relaxed);
+                        let _ = sync_out_bytes;
+                        for ((residency, lane_state), &slots) in batched_slot
+                            .residency
+                            .iter_mut()
+                            .zip(lane_states.iter_mut())
+                            .zip(written_slots)
+                        {
+                            if !slots.is_empty() {
+                                let version = lane_state.mark_written(slots);
+                                for &slot in slots {
+                                    if let Some(entry) = residency.synced_versions.get_mut(slot) {
+                                        *entry = version;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(outputs)
+                    }
+                    Err(err) => {
+                        for residency in &mut batched_slot.residency {
+                            residency.invalidate();
+                        }
+                        Err(err)
+                    }
+                }
             }
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => {
@@ -753,7 +977,7 @@ impl CoreMlModels {
                     .batched_buckets
                     .get(batched_bucket_index)
                     .context("ANE draft batched bucket index is invalid")?;
-                if lane_states.len() != batch_lanes {
+                if lane_states.len() != batch_lanes || written_slots.len() != batch_lanes {
                     bail!(
                         "ANE draft batched lane count {} != mock batch_lanes {batch_lanes}",
                         lane_states.len()
@@ -763,6 +987,9 @@ impl CoreMlModels {
                     hook(batch_lanes, rows);
                 } else if let Some(hook) = &mock.on_predict {
                     hook();
+                }
+                for (lane_state, &slots) in lane_states.iter_mut().zip(written_slots) {
+                    lane_state.mark_written(slots);
                 }
                 if let Some(factory) = &mock.batched_canned_outputs {
                     return Ok(factory(batch_lanes, rows));
@@ -840,41 +1067,63 @@ fn sync_kv_states_in(
     lane_states: &[&mut CoreMlLaneState],
     batched_state: &MLState,
     batch_lanes: usize,
+    dirty_slots: &[Vec<usize>],
     staging: &mut [u16],
-) -> Result<()> {
+) -> Result<usize> {
+    if dirty_slots.iter().all(Vec::is_empty) {
+        return Ok(0);
+    }
     let batched_names = live
         .batched_kv_names
         .iter()
         .find_map(|(b, names)| (*b == batch_lanes).then_some(names.as_slice()))
         .context("ANE draft batched state names missing")?;
+    let mut total_bytes = 0usize;
+    let mut lane_offsets = vec![(0usize, 0usize); batch_lanes];
     for (layer_idx, &kv_heads) in live.kv_heads.iter().enumerate() {
-        let lane_elems = kv_heads * live.context * live.head_width;
-        let batched_elems = batch_lanes * lane_elems;
+        let slot_elems = kv_heads * live.head_width;
+        let mut cursor = 0usize;
+        for (slot, slots) in dirty_slots.iter().enumerate() {
+            let elems = slots.len() * slot_elems;
+            lane_offsets[slot] = (cursor, cursor + elems);
+            cursor += elems;
+        }
         let buf = staging
-            .get_mut(..batched_elems)
+            .get_mut(..cursor)
             .context("ANE draft batched state staging buffer too small")?;
         for (b1_name, batched_name) in live.b1_kv_names[layer_idx]
             .iter()
             .zip(&batched_names[layer_idx])
         {
             for (slot, lane_state) in lane_states.iter().enumerate() {
+                let slots = &dirty_slots[slot];
+                if slots.is_empty() {
+                    continue;
+                }
+                let (start, end) = lane_offsets[slot];
                 let state = lane_state.live_state()?;
-                read_state_fp16(
+                read_state_slots_fp16(
                     state,
                     b1_name,
                     &[kv_heads, live.context, live.head_width],
-                    &mut buf[slot * lane_elems..(slot + 1) * lane_elems],
+                    0,
+                    slots,
+                    &mut buf[start..end],
                 )?;
             }
-            write_state_fp16(
+            write_batched_state_slots_fp16(
                 batched_state,
                 batched_name,
                 &[batch_lanes * kv_heads, live.context, live.head_width],
+                kv_heads,
+                dirty_slots,
+                &lane_offsets,
                 buf,
             )?;
+            total_bytes += cursor * std::mem::size_of::<u16>();
         }
     }
-    Ok(())
+    Ok(total_bytes)
 }
 
 fn sync_kv_states_out(
@@ -882,48 +1131,81 @@ fn sync_kv_states_out(
     batched_state: &MLState,
     lane_states: &mut [&mut CoreMlLaneState],
     batch_lanes: usize,
+    written_slots: &[&[usize]],
     staging: &mut [u16],
-) -> Result<()> {
+) -> Result<usize> {
+    if written_slots.iter().all(|slots| slots.is_empty()) {
+        return Ok(0);
+    }
     let batched_names = live
         .batched_kv_names
         .iter()
         .find_map(|(b, names)| (*b == batch_lanes).then_some(names.as_slice()))
         .context("ANE draft batched state names missing")?;
+    let mut total_bytes = 0usize;
+    let mut lane_offsets = vec![(0usize, 0usize); batch_lanes];
     for (layer_idx, &kv_heads) in live.kv_heads.iter().enumerate() {
-        let lane_elems = kv_heads * live.context * live.head_width;
-        let batched_elems = batch_lanes * lane_elems;
+        let slot_elems = kv_heads * live.head_width;
+        let mut cursor = 0usize;
+        for (slot, slots) in written_slots.iter().enumerate() {
+            let elems = slots.len() * slot_elems;
+            lane_offsets[slot] = (cursor, cursor + elems);
+            cursor += elems;
+        }
         let buf = staging
-            .get_mut(..batched_elems)
+            .get_mut(..cursor)
             .context("ANE draft batched state staging buffer too small")?;
         for (b1_name, batched_name) in live.b1_kv_names[layer_idx]
             .iter()
             .zip(&batched_names[layer_idx])
         {
-            read_state_fp16(
+            read_batched_state_slots_fp16(
                 batched_state,
                 batched_name,
                 &[batch_lanes * kv_heads, live.context, live.head_width],
+                kv_heads,
+                written_slots,
+                &lane_offsets,
                 buf,
             )?;
             for (slot, lane_state) in lane_states.iter_mut().enumerate() {
+                let slots = written_slots[slot];
+                if slots.is_empty() {
+                    continue;
+                }
+                let (start, end) = lane_offsets[slot];
                 let state = lane_state.live_state()?;
-                write_state_fp16(
+                write_state_slots_fp16(
                     state,
                     b1_name,
                     &[kv_heads, live.context, live.head_width],
-                    &buf[slot * lane_elems..(slot + 1) * lane_elems],
+                    0,
+                    slots,
+                    &buf[start..end],
                 )?;
             }
+            total_bytes += cursor * std::mem::size_of::<u16>();
         }
     }
-    Ok(())
+    Ok(total_bytes)
 }
 
-fn read_3d_state_strides(
+fn parse_3d_strides(strides: &NSArray<NSNumber>, name: &str) -> Result<[usize; 3]> {
+    if strides.len() != 3 {
+        bail!("ANE draft state {name} stride rank mismatch");
+    }
+    Ok([
+        usize::try_from(strides.objectAtIndex(0).integerValue())?,
+        usize::try_from(strides.objectAtIndex(1).integerValue())?,
+        usize::try_from(strides.objectAtIndex(2).integerValue())?,
+    ])
+}
+
+fn validate_3d_state_array(
     array: &MLMultiArray,
     expected_shape: &[usize; 3],
     name: &str,
-) -> Result<[usize; 3]> {
+) -> Result<()> {
     if unsafe { array.dataType() } != MLMultiArrayDataType::Float16 {
         bail!("ANE draft state {name} is not Float16");
     }
@@ -936,25 +1218,19 @@ fn read_3d_state_strides(
     {
         bail!("ANE draft state {name} shape mismatch");
     }
-    let strides = unsafe { array.strides() };
-    if strides.len() != 3 {
-        bail!("ANE draft state {name} stride rank mismatch");
-    }
-    Ok([
-        usize::try_from(strides.objectAtIndex(0).integerValue())?,
-        usize::try_from(strides.objectAtIndex(1).integerValue())?,
-        usize::try_from(strides.objectAtIndex(2).integerValue())?,
-    ])
+    Ok(())
 }
 
-fn read_state_fp16(
+fn read_state_slots_fp16(
     state: &MLState,
     name: &StateName,
     expected_shape: &[usize; 3],
+    head_offset: usize,
+    slots: &[usize],
     dst: &mut [u16],
 ) -> Result<()> {
     let label = name.label.as_str();
-    let expected_count = expected_shape[0] * expected_shape[1] * expected_shape[2];
+    let expected_count = expected_shape[0] * slots.len() * expected_shape[2];
     if dst.len() != expected_count {
         bail!("ANE draft state {label} read destination length mismatch");
     }
@@ -963,7 +1239,8 @@ fn read_state_fp16(
     let state_block = StackBlock::new(|array_ptr: NonNull<MLMultiArray>| {
         let array = unsafe { array_ptr.as_ref() };
         let res = (|| -> Result<()> {
-            let strides = read_3d_state_strides(array, expected_shape, label)?;
+            validate_3d_state_array(array, expected_shape, label)?;
+            let strides = parse_3d_strides(&*unsafe { array.strides() }, label)?;
             let inner_ok = RefCell::new(false);
             let inner_ok_ref = &inner_ok;
             let dst_ref = &dst_cell;
@@ -985,8 +1262,15 @@ fn read_state_fp16(
                         )
                     };
                     let mut out = dst_ref.borrow_mut();
-                    *inner_ok_ref.borrow_mut() =
-                        copy_3d_read_u16(storage, expected_shape, &strides, &mut out);
+                    *inner_ok_ref.borrow_mut() = copy_3d_read_slots_u16(
+                        storage,
+                        expected_shape,
+                        &strides,
+                        head_offset,
+                        expected_shape[0],
+                        slots,
+                        &mut out,
+                    );
                 });
             unsafe { array.getBytesWithHandler(&bytes_block) };
             if !inner_ok.into_inner() {
@@ -1000,14 +1284,87 @@ fn read_state_fp16(
     result.into_inner()
 }
 
-fn write_state_fp16(
+fn read_batched_state_slots_fp16(
     state: &MLState,
     name: &StateName,
     expected_shape: &[usize; 3],
+    kv_heads: usize,
+    written_slots: &[&[usize]],
+    lane_offsets: &[(usize, usize)],
+    dst: &mut [u16],
+) -> Result<()> {
+    let label = name.label.as_str();
+    let result: RefCell<Result<()>> = RefCell::new(Ok(()));
+    let dst_cell = RefCell::new(dst);
+    let state_block = StackBlock::new(|array_ptr: NonNull<MLMultiArray>| {
+        let array = unsafe { array_ptr.as_ref() };
+        let res = (|| -> Result<()> {
+            validate_3d_state_array(array, expected_shape, label)?;
+            let strides = parse_3d_strides(&*unsafe { array.strides() }, label)?;
+            let inner_ok = RefCell::new(false);
+            let inner_ok_ref = &inner_ok;
+            let dst_ref = &dst_cell;
+            let bytes_block =
+                StackBlock::new(move |source: NonNull<std::ffi::c_void>, size: isize| {
+                    let Ok(size) = usize::try_from(size) else {
+                        return;
+                    };
+                    if size % std::mem::size_of::<u16>() != 0
+                        || size > isize::MAX as usize
+                        || !source.as_ptr().cast::<u16>().is_aligned()
+                    {
+                        return;
+                    }
+                    let storage = unsafe {
+                        std::slice::from_raw_parts(
+                            source.as_ptr().cast::<u16>(),
+                            size / std::mem::size_of::<u16>(),
+                        )
+                    };
+                    let mut out = dst_ref.borrow_mut();
+                    let mut all_ok = true;
+                    for (slot_idx, &slots) in written_slots.iter().enumerate() {
+                        if slots.is_empty() {
+                            continue;
+                        }
+                        let (start, end) = lane_offsets[slot_idx];
+                        if !copy_3d_read_slots_u16(
+                            storage,
+                            expected_shape,
+                            &strides,
+                            slot_idx * kv_heads,
+                            kv_heads,
+                            slots,
+                            &mut out[start..end],
+                        ) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    *inner_ok_ref.borrow_mut() = all_ok;
+                });
+            unsafe { array.getBytesWithHandler(&bytes_block) };
+            if !inner_ok.into_inner() {
+                bail!("ANE draft state {label} buffer shorter than strides require");
+            }
+            Ok(())
+        })();
+        *result.borrow_mut() = res;
+    });
+    unsafe { state.getMultiArrayForStateNamed_handler(&name.ns, &state_block) };
+    result.into_inner()
+}
+
+fn write_state_slots_fp16(
+    state: &MLState,
+    name: &StateName,
+    expected_shape: &[usize; 3],
+    head_offset: usize,
+    slots: &[usize],
     src: &[u16],
 ) -> Result<()> {
     let label = name.label.as_str();
-    let expected_count = expected_shape[0] * expected_shape[1] * expected_shape[2];
+    let expected_count = expected_shape[0] * slots.len() * expected_shape[2];
     if src.len() != expected_count {
         bail!("ANE draft state {label} write source length mismatch");
     }
@@ -1015,11 +1372,13 @@ fn write_state_fp16(
     let state_block = StackBlock::new(|array_ptr: NonNull<MLMultiArray>| {
         let array = unsafe { array_ptr.as_ref() };
         let res = (|| -> Result<()> {
-            let strides = read_3d_state_strides(array, expected_shape, label)?;
+            validate_3d_state_array(array, expected_shape, label)?;
             let inner_ok = RefCell::new(false);
             let inner_ok_ref = &inner_ok;
             let bytes_block = StackBlock::new(
-                move |destination: NonNull<std::ffi::c_void>, size: isize, _| {
+                move |destination: NonNull<std::ffi::c_void>,
+                      size: isize,
+                      strides_ptr: NonNull<NSArray<NSNumber>>| {
                     let Ok(size) = usize::try_from(size) else {
                         return;
                     };
@@ -1029,14 +1388,99 @@ fn write_state_fp16(
                     {
                         return;
                     }
+                    let Ok(strides) = parse_3d_strides(unsafe { strides_ptr.as_ref() }, label)
+                    else {
+                        return;
+                    };
                     let storage = unsafe {
                         std::slice::from_raw_parts_mut(
                             destination.as_ptr().cast::<u16>(),
                             size / std::mem::size_of::<u16>(),
                         )
                     };
-                    *inner_ok_ref.borrow_mut() =
-                        copy_3d_write_u16(storage, src, expected_shape, &strides);
+                    *inner_ok_ref.borrow_mut() = copy_3d_write_slots_u16(
+                        storage,
+                        src,
+                        expected_shape,
+                        &strides,
+                        head_offset,
+                        expected_shape[0],
+                        slots,
+                    );
+                },
+            );
+            unsafe { array.getMutableBytesWithHandler(&bytes_block) };
+            if !inner_ok.into_inner() {
+                bail!("ANE draft state {label} mutable buffer shorter than strides require");
+            }
+            Ok(())
+        })();
+        *result.borrow_mut() = res;
+    });
+    unsafe { state.getMultiArrayForStateNamed_handler(&name.ns, &state_block) };
+    result.into_inner()
+}
+
+fn write_batched_state_slots_fp16(
+    state: &MLState,
+    name: &StateName,
+    expected_shape: &[usize; 3],
+    kv_heads: usize,
+    dirty_slots: &[Vec<usize>],
+    lane_offsets: &[(usize, usize)],
+    src: &[u16],
+) -> Result<()> {
+    let label = name.label.as_str();
+    let result: RefCell<Result<()>> = RefCell::new(Ok(()));
+    let state_block = StackBlock::new(|array_ptr: NonNull<MLMultiArray>| {
+        let array = unsafe { array_ptr.as_ref() };
+        let res = (|| -> Result<()> {
+            validate_3d_state_array(array, expected_shape, label)?;
+            let inner_ok = RefCell::new(false);
+            let inner_ok_ref = &inner_ok;
+            let bytes_block = StackBlock::new(
+                move |destination: NonNull<std::ffi::c_void>,
+                      size: isize,
+                      strides_ptr: NonNull<NSArray<NSNumber>>| {
+                    let Ok(size) = usize::try_from(size) else {
+                        return;
+                    };
+                    if size % std::mem::size_of::<u16>() != 0
+                        || size > isize::MAX as usize
+                        || !destination.as_ptr().cast::<u16>().is_aligned()
+                    {
+                        return;
+                    }
+                    let Ok(strides) = parse_3d_strides(unsafe { strides_ptr.as_ref() }, label)
+                    else {
+                        return;
+                    };
+                    let storage = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            destination.as_ptr().cast::<u16>(),
+                            size / std::mem::size_of::<u16>(),
+                        )
+                    };
+                    let mut all_ok = true;
+                    for (slot_idx, slots) in dirty_slots.iter().enumerate() {
+                        if slots.is_empty() {
+                            continue;
+                        }
+                        let (start, end) = lane_offsets[slot_idx];
+                        if !copy_3d_write_slots_u16(
+                            storage,
+                            &src[start..end],
+                            expected_shape,
+                            &strides,
+                            slot_idx * kv_heads,
+                            kv_heads,
+                            slots,
+                        ) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    *inner_ok_ref.borrow_mut() = all_ok;
                 },
             );
             unsafe { array.getMutableBytesWithHandler(&bytes_block) };
@@ -1061,82 +1505,110 @@ fn max_3d_offset(shape: &[usize; 3], strides: &[usize; 3]) -> Option<usize> {
         .checked_add((shape[2] - 1).checked_mul(strides[2])?)
 }
 
-fn copy_3d_read_u16(
+fn copy_3d_read_slots_u16(
     storage: &[u16],
     shape: &[usize; 3],
     strides: &[usize; 3],
+    head_offset: usize,
+    head_count: usize,
+    slots: &[usize],
     dst: &mut [u16],
 ) -> bool {
     let Some(max_off) = max_3d_offset(shape, strides) else {
         return false;
     };
-    if max_off >= storage.len() {
+    if max_off >= storage.len() || head_offset.saturating_add(head_count) > shape[0] {
         return false;
     }
-    let [d0, d1, d2] = *shape;
-    let [s0, s1, s2] = *strides;
-    if s2 == 1 && s1 == d2 && s0 == d1 * d2 {
-        dst.copy_from_slice(&storage[..d0 * d1 * d2]);
-        return true;
+    let d1 = shape[1];
+    let d2 = shape[2];
+    if dst.len() != head_count * slots.len() * d2 {
+        return false;
     }
+    if slots.iter().any(|&slot| slot >= d1) {
+        return false;
+    }
+    let [s0, s1, s2] = *strides;
     if s2 == 1 {
-        for i0 in 0..d0 {
-            for i1 in 0..d1 {
-                let src_off = i0 * s0 + i1 * s1;
-                let dst_off = (i0 * d1 + i1) * d2;
+        let mut dst_off = 0usize;
+        for h in head_offset..head_offset + head_count {
+            let head_base = h * s0;
+            for &slot in slots {
+                let src_off = head_base + slot * s1;
                 dst[dst_off..dst_off + d2].copy_from_slice(&storage[src_off..src_off + d2]);
+                dst_off += d2;
             }
         }
         return true;
     }
-    for i0 in 0..d0 {
-        for i1 in 0..d1 {
+    let mut dst_off = 0usize;
+    for h in head_offset..head_offset + head_count {
+        let head_base = h * s0;
+        for &slot in slots {
+            let row_base = head_base + slot * s1;
             for i2 in 0..d2 {
-                dst[(i0 * d1 + i1) * d2 + i2] = storage[i0 * s0 + i1 * s1 + i2 * s2];
+                dst[dst_off + i2] = storage[row_base + i2 * s2];
             }
+            dst_off += d2;
         }
     }
     true
 }
 
-fn copy_3d_write_u16(
+fn copy_3d_write_slots_u16(
     storage: &mut [u16],
     src: &[u16],
     shape: &[usize; 3],
     strides: &[usize; 3],
+    head_offset: usize,
+    head_count: usize,
+    slots: &[usize],
 ) -> bool {
     let Some(max_off) = max_3d_offset(shape, strides) else {
         return false;
     };
-    if max_off >= storage.len() {
+    if max_off >= storage.len() || head_offset.saturating_add(head_count) > shape[0] {
         return false;
     }
-    let [d0, d1, d2] = *shape;
-    let [s0, s1, s2] = *strides;
-    if s2 == 1 && s1 == d2 && s0 == d1 * d2 {
-        storage[..d0 * d1 * d2].copy_from_slice(src);
-        return true;
+    let d1 = shape[1];
+    let d2 = shape[2];
+    if src.len() != head_count * slots.len() * d2 {
+        return false;
     }
+    if slots.iter().any(|&slot| slot >= d1) {
+        return false;
+    }
+    let [s0, s1, s2] = *strides;
     if s2 == 1 {
-        for i0 in 0..d0 {
-            for i1 in 0..d1 {
-                let src_off = (i0 * d1 + i1) * d2;
-                let dst_off = i0 * s0 + i1 * s1;
+        let mut src_off = 0usize;
+        for h in head_offset..head_offset + head_count {
+            let head_base = h * s0;
+            for &slot in slots {
+                let dst_off = head_base + slot * s1;
                 storage[dst_off..dst_off + d2].copy_from_slice(&src[src_off..src_off + d2]);
+                src_off += d2;
             }
         }
         return true;
     }
-    for i0 in 0..d0 {
-        for i1 in 0..d1 {
+    let mut src_off = 0usize;
+    for h in head_offset..head_offset + head_count {
+        let head_base = h * s0;
+        for &slot in slots {
+            let row_base = head_base + slot * s1;
             for i2 in 0..d2 {
-                storage[i0 * s0 + i1 * s1 + i2 * s2] = src[(i0 * d1 + i1) * d2 + i2];
+                storage[row_base + i2 * s2] = src[src_off + i2];
             }
+            src_off += d2;
         }
     }
     true
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bucket model loading validates geometry, output kind, and feature boundary layout"
+)]
 fn open_propose_bucket(
     path: &Path,
     function_name: Option<&str>,
@@ -1144,10 +1616,19 @@ fn open_propose_bucket(
     batch_lanes: usize,
     rows: usize,
     output_kind: OutputKind,
+    features_layout: FeaturesLayout,
     profile: &DFlashProfile,
 ) -> Result<ProposeBucketModel> {
     let model = load_ane_function(path, function_name, "ANE draft")?;
-    validate_shape(&model, context, batch_lanes, rows, output_kind, profile)?;
+    validate_shape(
+        &model,
+        context,
+        batch_lanes,
+        rows,
+        output_kind,
+        features_layout,
+        profile,
+    )?;
     Ok(ProposeBucketModel {
         batch_lanes,
         rows,
@@ -1161,15 +1642,18 @@ fn allocate_propose_scratch(
     batch_lanes: usize,
     rows: usize,
     output_kind: OutputKind,
+    features_layout: FeaturesLayout,
     profile: &DFlashProfile,
 ) -> Result<ProposeBucketScratch> {
-    let feature_width = profile
+    let _ = profile
         .feature_width()
         .context("invalid DFlash feature width")?;
+    let taps = profile.target_layers.len();
     let anchor_width = profile.width;
     let rotary_width = profile.rotary_width;
     let total_rows = batch_lanes * rows;
     let out_rows = batch_lanes * (rows - 1);
+    let features_shape = features_layout.input_shape(profile.width, taps, total_rows);
     let write_shape: Vec<usize> = if batch_lanes == 1 {
         vec![rows, context]
     } else {
@@ -1185,7 +1669,7 @@ fn allocate_propose_scratch(
     } else {
         vec![batch_lanes, rows, context + rows]
     };
-    let input_features = ReusableArray::new_fp16(&[1, feature_width, 1, total_rows], "features")?;
+    let input_features = ReusableArray::new_fp16(&features_shape, "features")?;
     let input_write = ReusableArray::new_fp16(&write_shape, "write")?;
     let input_ctx_cos = ReusableArray::new_fp16(&rope_shape, "ctx_cos")?;
     let input_ctx_sin = ReusableArray::new_fp16(&rope_shape, "ctx_sin")?;
@@ -1239,17 +1723,20 @@ fn open_ingest_model(
     path: &Path,
     context: usize,
     ingest_rows: usize,
-    feature_width: usize,
+    width: usize,
+    taps: usize,
+    features_layout: FeaturesLayout,
     rotary_width: usize,
 ) -> Result<Retained<MLModel>> {
     if context < ingest_rows || ingest_rows == 0 {
         bail!("invalid ANE draft ingest dimensions");
     }
     let model = load_ane_function(path, Some("ingest"), "ANE draft ingest")?;
+    let features_shape = features_layout.input_shape(width, taps, ingest_rows);
     validate_input_shapes(
         &model,
         &[
-            ("features", &[1, feature_width, 1, ingest_rows]),
+            ("features", &features_shape),
             ("write", &[ingest_rows, context]),
             ("ctx_cos", &[ingest_rows, rotary_width]),
             ("ctx_sin", &[ingest_rows, rotary_width]),
@@ -1262,11 +1749,13 @@ fn open_ingest_model(
 fn allocate_ingest_scratch(
     context: usize,
     ingest_rows: usize,
-    feature_width: usize,
+    width: usize,
+    taps: usize,
+    features_layout: FeaturesLayout,
     rotary_width: usize,
 ) -> Result<IngestScratch> {
-    let input_features =
-        ReusableArray::new_fp16(&[1, feature_width, 1, ingest_rows], "ingest features")?;
+    let features_shape = features_layout.input_shape(width, taps, ingest_rows);
+    let input_features = ReusableArray::new_fp16(&features_shape, "ingest features")?;
     let input_write = ReusableArray::new_fp16(&[ingest_rows, context], "ingest write")?;
     let input_ctx_cos = ReusableArray::new_fp16(&[ingest_rows, rotary_width], "ingest ctx_cos")?;
     let input_ctx_sin = ReusableArray::new_fp16(&[ingest_rows, rotary_width], "ingest ctx_sin")?;
@@ -1298,13 +1787,16 @@ fn validate_shape(
     batch_lanes: usize,
     rows: usize,
     output_kind: OutputKind,
+    features_layout: FeaturesLayout,
     profile: &DFlashProfile,
 ) -> Result<()> {
-    let feature_width = profile
+    let _ = profile
         .feature_width()
         .context("invalid DFlash feature width")?;
+    let taps = profile.target_layers.len();
     let total_rows = batch_lanes * rows;
     let out_rows = batch_lanes * (rows - 1);
+    let features_shape = features_layout.input_shape(profile.width, taps, total_rows);
     let write_shape: Vec<usize> = if batch_lanes == 1 {
         vec![rows, context]
     } else {
@@ -1323,7 +1815,7 @@ fn validate_shape(
     validate_input_shapes(
         model,
         &[
-            ("features", &[1, feature_width, 1, total_rows]),
+            ("features", &features_shape),
             ("write", &write_shape),
             ("ctx_cos", &rope_shape),
             ("ctx_sin", &rope_shape),
@@ -1415,5 +1907,119 @@ mod tests {
             assert_eq!(out, [0.0, 9.0, -1.5, 0.0]);
             Ok(())
         })
+    }
+
+    #[test]
+    fn batched_slot_residency_tracks_only_dirty_and_stale_slots() {
+        let context = 16;
+        let make_lane = |id: u64| CoreMlLaneState {
+            id,
+            next_version: 1,
+            slot_versions: vec![0; context],
+            state: None,
+        };
+
+        let mut lane_a = make_lane(10);
+        let mut lane_b = make_lane(20);
+        let mut residency = BatchedSlotResidency::new(context);
+        let mut dirty = Vec::new();
+
+        // Fresh empty lane against fresh residency copies nothing.
+        residency.dirty_slots_for(&lane_a, &mut dirty);
+        assert!(dirty.is_empty());
+
+        // Solo ingest writes slots [2, 5]; only those slots are dirty on first batched sync.
+        lane_a.mark_written(&[2, 5]);
+        residency.dirty_slots_for(&lane_a, &mut dirty);
+        assert_eq!(dirty, vec![2, 5]);
+
+        // After sync-in + batched write to [6], consecutive batched step copies 0 slots in.
+        residency.lane_state_id = Some(lane_a.id);
+        residency
+            .synced_versions
+            .copy_from_slice(&lane_a.slot_versions);
+        let ver = lane_a.mark_written(&[6]);
+        residency.synced_versions[6] = ver;
+        residency.dirty_slots_for(&lane_a, &mut dirty);
+        assert!(dirty.is_empty());
+
+        // Intervening solo ingest touches [7, 8]; only [7, 8] sync in.
+        lane_a.mark_written(&[7, 8]);
+        residency.dirty_slots_for(&lane_a, &mut dirty);
+        assert_eq!(dirty, vec![7, 8]);
+        residency
+            .synced_versions
+            .copy_from_slice(&lane_a.slot_versions);
+
+        // Switching to lane_b (only slot 1 populated) syncs union of old non-zero + new non-zero.
+        lane_b.mark_written(&[1]);
+        residency.dirty_slots_for(&lane_b, &mut dirty);
+        assert_eq!(dirty, vec![1, 2, 5, 6, 7, 8]);
+
+        // Clearing lane_b creates a new ID with all-zero versions; syncing resets previously dirty slots.
+        residency.lane_state_id = Some(lane_b.id);
+        residency
+            .synced_versions
+            .copy_from_slice(&lane_b.slot_versions);
+        let cleared_b = make_lane(30);
+        residency.dirty_slots_for(&cleared_b, &mut dirty);
+        assert_eq!(dirty, vec![1]);
+
+        // Error invalidation forces all context slots to resync.
+        residency.invalidate();
+        residency.dirty_slots_for(&cleared_b, &mut dirty);
+        assert_eq!(dirty, (0..context).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn copy_3d_slot_helpers_round_trip_padded_slices_without_touching_neighbors() {
+        let shape = [4, 6, 3]; // 2 lanes * 2 heads, context=6, head_width=3
+        let strides = [6 * 4, 4, 1]; // 1-element row padding
+        let mut batched = vec![0xAAAAu16; shape[0] * strides[0]];
+        let slots = [1usize, 4];
+        let src: Vec<u16> = (100..100 + 2 * slots.len() * 3).map(|v| v as u16).collect();
+
+        assert!(copy_3d_write_slots_u16(
+            &mut batched,
+            &src,
+            &shape,
+            &strides,
+            2,
+            2,
+            &slots,
+        ));
+        let mut read_back = vec![0u16; src.len()];
+        assert!(copy_3d_read_slots_u16(
+            &batched,
+            &shape,
+            &strides,
+            2,
+            2,
+            &slots,
+            &mut read_back,
+        ));
+        assert_eq!(read_back, src);
+
+        // Untouched lane (heads 0..2) and untouched slots (0, 2, 3, 5) remain untouched.
+        for h in 0..4 {
+            for s in 0..6 {
+                let touched = h >= 2 && slots.contains(&s);
+                for d in 0..3 {
+                    let val = batched[h * strides[0] + s * strides[1] + d];
+                    if !touched {
+                        assert_eq!(val, 0xAAAA);
+                    }
+                }
+            }
+        }
+        assert!(!copy_3d_read_slots_u16(
+            &batched,
+            &shape,
+            &strides,
+            2,
+            2,
+            &[6],
+            &mut [0u16; 6],
+        ));
     }
 }

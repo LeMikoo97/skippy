@@ -209,25 +209,26 @@ impl StageModelInner {
         &self,
         target_ctx: *mut Opaque,
     ) -> Result<bool> {
-        if self.output_head_projector.get().is_some() {
-            return Ok(true);
+        if let Some(cached) = self.output_head_projector.get() {
+            return Ok(cached.is_some());
         }
         let _guard = self
             .output_head_projector_init
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.output_head_projector.get().is_some() {
-            return Ok(true);
+        if let Some(cached) = self.output_head_projector.get() {
+            return Ok(cached.is_some());
         }
-        let Some(opened) = NativeOutputHeadProjector::try_open_for_target_ctx(target_ctx)? else {
-            return Ok(false);
-        };
+        let opened = NativeOutputHeadProjector::try_open_for_target_ctx(target_ctx)?;
+        let supported = opened.is_some();
         let _ = self.output_head_projector.set(opened);
-        Ok(true)
+        Ok(supported)
     }
 
     pub(crate) fn has_output_head_projector(&self) -> bool {
-        self.output_head_projector.get().is_some()
+        self.output_head_projector
+            .get()
+            .is_some_and(Option::is_some)
     }
 
     pub(crate) fn project_output_head_into(
@@ -240,6 +241,7 @@ impl StageModelInner {
         let projector = self
             .output_head_projector
             .get()
+            .and_then(Option::as_ref)
             .context("no native output-head projector attached for batched DFlash projection")?;
         if width != projector.hidden_width() {
             bail!(
@@ -259,6 +261,7 @@ impl StageModelInner {
         let projector = self
             .output_head_projector
             .get()
+            .and_then(Option::as_ref)
             .context("no native output-head projector attached for batched DFlash projection")?;
         projector.project_argmax_batch(hidden, rows, width)
     }
@@ -347,6 +350,14 @@ mod tests {
             let dim = v % TEST_EMBD;
             output_weight[v * TEST_EMBD + dim] = if v < TEST_EMBD { 4.0 } else { -4.0 };
         }
+        write_tiny_llama_gguf_with_output_weight(path, &output_weight)
+    }
+
+    fn write_tiny_llama_gguf_with_output_weight(
+        path: &std::path::Path,
+        output_weight: &[f32],
+    ) -> Result<()> {
+        assert_eq!(output_weight.len(), TEST_EMBD * TEST_VOCAB);
         let ones_embd = vec![1.0_f32; TEST_EMBD];
         let small_sq = vec![0.01_f32; TEST_EMBD * TEST_EMBD];
         let small_ff = vec![0.01_f32; TEST_EMBD * TEST_FF];
@@ -399,7 +410,7 @@ mod tests {
             (
                 "output.weight",
                 vec![TEST_EMBD as u64, TEST_VOCAB as u64],
-                &output_weight,
+                output_weight,
             ),
         ];
 
@@ -696,6 +707,70 @@ mod tests {
         // Explicitly drop session before model to exercise teardown ordering too.
         drop(session);
         drop(model);
+        Ok(())
+    }
+
+    #[test]
+    fn output_head_projector_rejects_post_mul_mat_nan_and_neg_inf_on_cpu_and_metal() -> Result<()> {
+        crate::test_support::require_native_runtime();
+        let dir = tempfile::tempdir()?;
+        let nan_gguf = dir.path().join("tiny-llama-nan.gguf");
+        let neg_inf_gguf = dir.path().join("tiny-llama-neg-inf.gguf");
+
+        let mut nan_weight = vec![0.0_f32; TEST_EMBD * TEST_VOCAB];
+        nan_weight[0] = f32::NAN;
+        write_tiny_llama_gguf_with_output_weight(&nan_gguf, &nan_weight)?;
+
+        let mut neg_inf_weight = vec![0.0_f32; TEST_EMBD * TEST_VOCAB];
+        for v in 0..TEST_VOCAB {
+            neg_inf_weight[v * TEST_EMBD + 2] = -1e25_f32;
+        }
+        write_tiny_llama_gguf_with_output_weight(&neg_inf_gguf, &neg_inf_weight)?;
+
+        let mut configs: Vec<(Option<String>, i32)> = vec![(Some("CPU".into()), 0)];
+        if let Ok(devices) = crate::backend_devices()
+            && let Some(gpu) = devices
+                .iter()
+                .find(|d| d.name != "CPU" && !d.name.is_empty())
+        {
+            configs.push((Some(gpu.name.clone()), 99));
+        }
+
+        let width = NonZeroUsize::new(TEST_EMBD).unwrap();
+        let rows1 = NonZeroUsize::new(1).unwrap();
+        let mut out = [0_i32; 1];
+
+        let mut nan_hidden = vec![0.0_f32; TEST_EMBD];
+        nan_hidden[0] = 1.0_f32;
+
+        let mut neg_inf_hidden = vec![0.0_f32; TEST_EMBD];
+        neg_inf_hidden[2] = 1e25_f32;
+
+        for (device, n_gpu_layers) in configs {
+            let nan_model = match open_tiny_model(&nan_gguf, device.as_deref(), n_gpu_layers) {
+                Ok(model) => model,
+                Err(_) if n_gpu_layers > 0 => continue,
+                Err(err) => return Err(err),
+            };
+            assert!(nan_model.ensure_output_head_projector()?);
+            let nan_err = nan_model
+                .dflash_project_output_head_into(&nan_hidden, rows1, width, &mut out)
+                .expect_err("post-mul_mat NaN logit must fail");
+            assert!(
+                nan_err.to_string().contains("NaN logit"),
+                "device={device:?}: unexpected NaN error: {nan_err:#}"
+            );
+
+            let inf_model = open_tiny_model(&neg_inf_gguf, device.as_deref(), n_gpu_layers)?;
+            assert!(inf_model.ensure_output_head_projector()?);
+            let inf_err = inf_model
+                .dflash_project_output_head_into(&neg_inf_hidden, rows1, width, &mut out)
+                .expect_err("all -inf logits must fail");
+            assert!(
+                inf_err.to_string().contains("no finite logits"),
+                "device={device:?}: unexpected -inf error: {inf_err:#}"
+            );
+        }
         Ok(())
     }
 }

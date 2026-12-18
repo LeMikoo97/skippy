@@ -212,6 +212,7 @@ pub(crate) struct ReusableArray {
     shape: Vec<usize>,
     strides: Vec<usize>,
     contiguous: bool,
+    is_iosurface: bool,
     count: usize,
     dtype: MLMultiArrayDataType,
 }
@@ -235,10 +236,24 @@ impl ReusableArray {
             .map(|&dim| NSNumber::new_usize(dim))
             .collect::<Vec<_>>();
         let dimensions = NSArray::from_retained_slice(&dimensions);
-        let array = if dtype == MLMultiArrayDataType::Float16 {
+        let (array, is_iosurface) = if dtype == MLMultiArrayDataType::Float16 {
             match try_alloc_iosurface_fp16_array(shape, &dimensions) {
-                Some(array) => array,
-                None => unsafe {
+                Some(array) => (array, true),
+                None => (
+                    unsafe {
+                        MLMultiArray::initWithShape_dataType_error(
+                            MLMultiArray::alloc(),
+                            &dimensions,
+                            dtype,
+                        )
+                    }
+                    .map_err(|error| anyhow!("allocate {label} array: {error:?}"))?,
+                    false,
+                ),
+            }
+        } else {
+            (
+                unsafe {
                     MLMultiArray::initWithShape_dataType_error(
                         MLMultiArray::alloc(),
                         &dimensions,
@@ -246,16 +261,8 @@ impl ReusableArray {
                     )
                 }
                 .map_err(|error| anyhow!("allocate {label} array: {error:?}"))?,
-            }
-        } else {
-            unsafe {
-                MLMultiArray::initWithShape_dataType_error(
-                    MLMultiArray::alloc(),
-                    &dimensions,
-                    dtype,
-                )
-            }
-            .map_err(|error| anyhow!("allocate {label} array: {error:?}"))?
+                false,
+            )
         };
         let strides = read_strides(&array, shape.len())?;
         let contiguous = is_row_major_contiguous(shape, &strides);
@@ -266,9 +273,15 @@ impl ReusableArray {
             shape: shape.to_vec(),
             strides,
             contiguous,
+            is_iosurface,
             count,
             dtype,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_iosurface(&self) -> bool {
+        self.is_iosurface
     }
 
     pub(crate) fn array(&self) -> &MLMultiArray {
@@ -1308,12 +1321,28 @@ mod tests {
             }
         }
 
-        // Height > 16384 (e.g. Qwen3-8B feature_width = 20480) falls back cleanly.
+        // Height > 16384 (legacy flat Qwen3-8B features = 20480) round-trips cleanly.
         let huge_shape = [1, 20_480, 1, 2];
         let huge = ReusableArray::new_fp16(&huge_shape, "test_fallback").unwrap();
         let huge_bits: Vec<u16> = (0..40_960)
             .map(|i| f16::from_f32((i % 17) as f32).to_bits())
             .collect();
         huge.write_fp16_bits(&huge_bits).unwrap();
+
+        // Tap-packed Qwen3-8B features (H=4096, T=5, B=4, R=7) stays IOSurface-backed
+        // whenever the host allows IOSurface allocation (i.e. outside Seatbelt sandbox).
+        let qwen3_8b_packed =
+            ReusableArray::new_fp16(&[1, 4_096, 1, 5 * 4 * 7], "qwen3_8b").unwrap();
+        if arr.is_iosurface() {
+            assert!(qwen3_8b_packed.is_iosurface());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires macOS IOSurface outside sandbox"]
+    fn qwen3_8b_packed_features_allocates_iosurface() {
+        let qwen3_8b_packed =
+            ReusableArray::new_fp16(&[1, 4_096, 1, 5 * 4 * 7], "qwen3_8b_features").unwrap();
+        assert!(qwen3_8b_packed.is_iosurface());
     }
 }

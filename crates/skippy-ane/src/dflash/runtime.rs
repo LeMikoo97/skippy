@@ -29,8 +29,11 @@ mod coreml;
 #[cfg(any(test, feature = "test-support"))]
 use coreml::{BatchedMockOutputs, MockCoreMlModels};
 use coreml::{
-    CoreMlExecScratch, CoreMlLaneState, CoreMlModels, OutputKind, PredictOutput, ProposeBucketSpec,
+    CoreMlExecScratch, CoreMlLaneState, CoreMlModels, FeaturesLayout, OutputKind, PredictOutput,
+    ProposeBucketSpec,
 };
+
+const MAX_RECYCLED_FEATURE_ROWS: usize = 64;
 
 /// Finite negative attention mask bias in FP16 (`-1e4`), avoiding `f16::MIN`
 /// (`-65504`) which overflows to `-Inf` when added to negative QK logits.
@@ -105,6 +108,12 @@ impl PendingFeatureQueue {
         self.rows.iter().take(count)
     }
 
+    fn recycle(recycled: &mut Vec<Vec<u16>>, values: Vec<u16>) {
+        if recycled.len() < MAX_RECYCLED_FEATURE_ROWS {
+            recycled.push(values);
+        }
+    }
+
     fn push_f32_row(&mut self, position: i32, values: &[f32], context: usize) {
         if context == 0 {
             return;
@@ -127,7 +136,7 @@ impl PendingFeatureQueue {
         });
         while self.rows.len() > context {
             if let Some(dropped) = self.rows.pop_front() {
-                self.recycled.push(dropped.values);
+                Self::recycle(&mut self.recycled, dropped.values);
             }
         }
     }
@@ -135,13 +144,13 @@ impl PendingFeatureQueue {
     fn consume_front(&mut self, count: usize) {
         let take = count.min(self.rows.len());
         for row in self.rows.drain(..take) {
-            self.recycled.push(row.values);
+            Self::recycle(&mut self.recycled, row.values);
         }
     }
 
     fn clear(&mut self) {
         for row in self.rows.drain(..) {
-            self.recycled.push(row.values);
+            Self::recycle(&mut self.recycled, row.values);
         }
     }
 
@@ -151,7 +160,7 @@ impl PendingFeatureQueue {
             if keep(&self.rows[i]) {
                 i += 1;
             } else if let Some(removed) = self.rows.remove(i) {
-                self.recycled.push(removed.values);
+                Self::recycle(&mut self.recycled, removed.values);
             }
         }
     }
@@ -788,6 +797,8 @@ struct PackageMetadata {
     embeddings_sha256: Option<String>,
     #[serde(default)]
     body_only: bool,
+    #[serde(default)]
+    features_layout: Option<String>,
     context: usize,
     rows: usize,
     #[serde(default)]
@@ -898,6 +909,7 @@ struct IngestScratchBuffers {
     ctx_positions: Vec<i32>,
     ctx_cos: Vec<u16>,
     ctx_sin: Vec<u16>,
+    written_slots: Vec<usize>,
 }
 
 impl IngestScratchBuffers {
@@ -912,6 +924,7 @@ impl IngestScratchBuffers {
             ctx_positions: vec![0i32; ingest_rows],
             ctx_cos: vec![0u16; ingest_rows * profile.rotary_width],
             ctx_sin: vec![0u16; ingest_rows * profile.rotary_width],
+            written_slots: Vec::with_capacity(ingest_rows),
         })
     }
 }
@@ -927,6 +940,7 @@ struct ProposeScratchBuffers {
     q_cos: Vec<u16>,
     q_sin: Vec<u16>,
     mask: Vec<u16>,
+    written_slots: Vec<usize>,
 }
 
 impl ProposeScratchBuffers {
@@ -945,6 +959,7 @@ impl ProposeScratchBuffers {
             q_cos: vec![0u16; rows * profile.rotary_width],
             q_sin: vec![0u16; rows * profile.rotary_width],
             mask: vec![ATTENTION_MASK_NEG_INF_F16; rows * (context + rows)],
+            written_slots: Vec::with_capacity(rows),
         })
     }
 }
@@ -961,6 +976,7 @@ struct BatchedProposeScratchBuffers {
     mask: Vec<u16>,
     lane_propose: ProposeScratchBuffers,
     staged_slots: Vec<Vec<Option<i32>>>,
+    staged_written_slots: Vec<Vec<usize>>,
 }
 
 impl BatchedProposeScratchBuffers {
@@ -986,6 +1002,7 @@ impl BatchedProposeScratchBuffers {
             mask: vec![ATTENTION_MASK_NEG_INF_F16; batch_lanes * rows * (context + rows)],
             lane_propose,
             staged_slots: vec![vec![None; context]; batch_lanes],
+            staged_written_slots: (0..batch_lanes).map(|_| Vec::with_capacity(rows)).collect(),
         })
     }
 }
@@ -1055,6 +1072,7 @@ pub struct AneDraft {
     #[cfg(feature = "conversion")]
     _package_dir: Option<tempfile::TempDir>,
     context: usize,
+    features_layout: FeaturesLayout,
     profile: DFlashProfile,
     max_proposals: usize,
     lanes: Vec<LaneSlot>,
@@ -1353,9 +1371,16 @@ impl AneDraft {
                 .with_context(|| format!("read ANE draft metadata {}", metadata_path.display()))?,
         )
         .with_context(|| format!("parse ANE draft metadata {}", metadata_path.display()))?;
-        if !matches!(metadata.format_version, 2..=4) {
+        if !matches!(metadata.format_version, 2..=5) {
             bail!("ANE DFlash package format is incompatible with this runtime");
         }
+        let features_layout = match metadata.features_layout.as_deref() {
+            Some("tap_packed_width") => FeaturesLayout::TapPackedWidth,
+            Some("flat_channels") => FeaturesLayout::FlatChannels,
+            Some(other) => bail!("ANE DFlash package has unsupported features_layout {other:?}"),
+            None if metadata.format_version >= 5 => FeaturesLayout::TapPackedWidth,
+            None => FeaturesLayout::FlatChannels,
+        };
         let context = metadata.context;
         let rows = metadata.rows;
         let mut bucket_specs: Vec<ProposeBucketSpec> = if metadata.propose_buckets.is_empty() {
@@ -1492,6 +1517,7 @@ impl AneDraft {
             &bucket_specs,
             ingest_rows,
             output_kind,
+            features_layout,
             &profile,
         )?;
         let bucket_rows = coreml.bucket_rows();
@@ -1558,6 +1584,7 @@ impl AneDraft {
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context,
+            features_layout,
             profile,
             max_proposals,
             lanes,
@@ -2279,11 +2306,33 @@ impl AneDraft {
             }
 
             let solo_propose = &batched_buf.lane_propose;
-            for c in 0..feature_width {
-                let src_off = c * bucket_rows;
-                let dst_off = c * (batch_b * bucket_rows) + slot_idx * bucket_rows;
-                batched_buf.features[dst_off..dst_off + bucket_rows]
-                    .copy_from_slice(&solo_propose.features[src_off..src_off + bucket_rows]);
+            batched_buf.staged_written_slots[slot_idx].clear();
+            batched_buf.staged_written_slots[slot_idx]
+                .extend_from_slice(&solo_propose.written_slots);
+            match self.features_layout {
+                FeaturesLayout::FlatChannels => {
+                    for c in 0..feature_width {
+                        let src_off = c * bucket_rows;
+                        let dst_off = c * (batch_b * bucket_rows) + slot_idx * bucket_rows;
+                        batched_buf.features[dst_off..dst_off + bucket_rows].copy_from_slice(
+                            &solo_propose.features[src_off..src_off + bucket_rows],
+                        );
+                    }
+                }
+                FeaturesLayout::TapPackedWidth => {
+                    let taps = self.profile.target_layers.len();
+                    for h in 0..width {
+                        for t in 0..taps {
+                            let src_off = h * (taps * bucket_rows) + t * bucket_rows;
+                            let dst_off = h * (taps * batch_b * bucket_rows)
+                                + t * (batch_b * bucket_rows)
+                                + slot_idx * bucket_rows;
+                            batched_buf.features[dst_off..dst_off + bucket_rows].copy_from_slice(
+                                &solo_propose.features[src_off..src_off + bucket_rows],
+                            );
+                        }
+                    }
+                }
             }
             let write_len = bucket_rows * self.context;
             batched_buf.write[slot_idx * write_len..(slot_idx + 1) * write_len]
@@ -2321,6 +2370,11 @@ impl AneDraft {
                 .map(|(_, lane)| &mut lane.coreml_state)
                 .collect();
             let batched_buf = &scratch.host.batched_propose[batched_idx];
+            let written_refs: Vec<&[usize]> = batched_buf
+                .staged_written_slots
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
             self.coreml.predict_batched(
                 &mut scratch.coreml,
                 &mut state_refs,
@@ -2333,6 +2387,7 @@ impl AneDraft {
                 &batched_buf.q_cos,
                 &batched_buf.q_sin,
                 &batched_buf.mask,
+                &written_refs,
             )
         });
 
@@ -2621,6 +2676,9 @@ impl AneDraft {
                 lane.pending.iter_prefix(take),
                 context,
                 ingest.rows,
+                self.features_layout,
+                self.profile.width,
+                self.profile.target_layers.len(),
                 rotary_width,
                 rope_base,
                 &mut scratch.host.slots,
@@ -2629,6 +2687,7 @@ impl AneDraft {
                 &mut ingest.ctx_positions,
                 &mut ingest.ctx_cos,
                 &mut ingest.ctx_sin,
+                &mut ingest.written_slots,
             )
         });
         prep_res?;
@@ -2646,6 +2705,7 @@ impl AneDraft {
                 &ingest.write,
                 &ingest.ctx_cos,
                 &ingest.ctx_sin,
+                &ingest.written_slots,
             )
         });
         if let Err(err) = predict_res {
@@ -2669,6 +2729,9 @@ impl AneDraft {
             rows,
             context,
             block_rows,
+            self.features_layout,
+            self.profile.width,
+            self.profile.target_layers.len(),
             self.profile.rotary_width,
             self.profile.rope_base,
             slots,
@@ -2677,6 +2740,7 @@ impl AneDraft {
             &mut propose.ctx_positions,
             &mut propose.ctx_cos,
             &mut propose.ctx_sin,
+            &mut propose.written_slots,
         )?;
         for (index, slot) in propose.query_positions.iter_mut().enumerate() {
             *slot = anchor_position + index as i32;
@@ -2746,6 +2810,7 @@ impl AneDraft {
                 &propose.q_cos,
                 &propose.q_sin,
                 &propose.mask,
+                &propose.written_slots,
             )
         });
         let predicted = match predict_res {
@@ -2959,6 +3024,7 @@ fn build_mock_draft_full(
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context,
+            features_layout: FeaturesLayout::TapPackedWidth,
             profile,
             max_proposals,
             lanes,
@@ -2994,6 +3060,9 @@ fn prepare_context_inputs<'a>(
     rows: impl Iterator<Item = &'a FeatureRow>,
     context: usize,
     block_rows: usize,
+    features_layout: FeaturesLayout,
+    width: usize,
+    taps: usize,
     rotary_width: usize,
     rope_base: f32,
     slots: &mut [Option<i32>],
@@ -3002,10 +3071,12 @@ fn prepare_context_inputs<'a>(
     ctx_positions: &mut [i32],
     ctx_cos: &mut [u16],
     ctx_sin: &mut [u16],
+    written_slots: &mut Vec<usize>,
 ) -> Result<()> {
     features.fill(0);
     write.fill(0);
     ctx_positions.fill(0);
+    written_slots.clear();
     // Keep at most one active `write = 1` per ring slot across the chunk so
     // MIL's `keep = 1.0 - reduce_sum(write)` stays in `{0, 1}` even when two
     // rows collide on `position % context`.
@@ -3016,12 +3087,26 @@ fn prepare_context_inputs<'a>(
         let slot = position % context;
         if let Some(prev_row) = last_row_for_slot[slot].replace(row) {
             write[prev_row * context + slot] = 0;
+        } else {
+            written_slots.push(slot);
         }
         ctx_positions[row] = feature.position;
         write[row * context + slot] = f16::ONE.to_bits();
         slots[slot] = Some(feature.position);
-        for (channel, &value) in feature.values.iter().enumerate() {
-            features[channel * block_rows + row] = value;
+        match features_layout {
+            FeaturesLayout::FlatChannels => {
+                for (channel, &value) in feature.values.iter().enumerate() {
+                    features[channel * block_rows + row] = value;
+                }
+            }
+            FeaturesLayout::TapPackedWidth => {
+                for t in 0..taps {
+                    let tap_slice = &feature.values[t * width..(t + 1) * width];
+                    for (h, &value) in tap_slice.iter().enumerate() {
+                        features[h * (taps * block_rows) + t * block_rows + row] = value;
+                    }
+                }
+            }
         }
     }
     rope_into(ctx_positions, rotary_width, rope_base, ctx_cos, ctx_sin);
@@ -4043,6 +4128,7 @@ mod runtime_tests {
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context: 8,
+            features_layout: FeaturesLayout::TapPackedWidth,
             profile,
             max_proposals: 2,
             lanes,
@@ -4213,6 +4299,7 @@ mod runtime_tests {
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context,
+            features_layout: FeaturesLayout::TapPackedWidth,
             profile,
             max_proposals: 6,
             lanes,
@@ -4713,7 +4800,7 @@ mod runtime_tests {
             keep_package: false,
         })?;
 
-        let pool_cfg = AnePoolConfig::new(std::num::NonZeroUsize::new(2).unwrap());
+        let pool_cfg = AnePoolConfig::new(std::num::NonZeroUsize::new(1).unwrap());
         let mut draft = AneDraft::from_compiled_with_pool_config(
             &model_out,
             None,
@@ -4825,6 +4912,85 @@ mod runtime_tests {
             "step1 lane B hidden drift"
         );
 
+        // Consecutive batched B=2 step without intervening solo ops must copy 0 bytes in
+        // `sync_kv_states_in` and only the newly written slots in `sync_kv_states_out`.
+        let step1b_a = make_feats(3, 2);
+        let step1b_b = make_feats(12, 2);
+        let solo_a_1b = draft
+            .ingest_and_propose_body(
+                0,
+                draft.lane_generation(0)?,
+                None,
+                Some((9, &[7, 8], &step1b_a)),
+                None,
+                5,
+                9,
+                3,
+                None,
+            )?
+            .unwrap();
+        let solo_b_1b = draft
+            .ingest_and_propose_body(
+                1,
+                draft.lane_generation(1)?,
+                None,
+                Some((9, &[7, 8], &step1b_b)),
+                None,
+                8,
+                9,
+                3,
+                None,
+            )?
+            .unwrap();
+        let batch_1b = draft.ingest_and_propose_body_batch(vec![
+            BatchedBodyRequest {
+                seq_id: 2,
+                expected_generation: draft.lane_generation(2)?,
+                clear_before_ingest: None,
+                pending_ingest: Some((9, vec![7, 8], step1b_a)),
+                clear_before_propose: None,
+                anchor: 5,
+                anchor_position: 9,
+                max_drafts: 3,
+                cancel: None,
+            },
+            BatchedBodyRequest {
+                seq_id: 3,
+                expected_generation: draft.lane_generation(3)?,
+                clear_before_ingest: None,
+                pending_ingest: Some((9, vec![7, 8], step1b_b)),
+                clear_before_propose: None,
+                anchor: 8,
+                anchor_position: 9,
+                max_drafts: 3,
+                cancel: None,
+            },
+        ]);
+        let (sync_in_bytes, sync_out_bytes) = draft.coreml.last_kv_sync_bytes();
+        assert_eq!(
+            sync_in_bytes, 0,
+            "consecutive B=2 step must not re-sync KV in"
+        );
+        let kv_heads_total: usize = draft.profile.kv_heads.iter().sum();
+        let expected_out_bytes = 2 * 2 * kv_heads_total * draft.profile.head_width * 2 * 2;
+        assert_eq!(sync_out_bytes, expected_out_bytes);
+        let bat_a_1b = batch_1b[0].as_ref().unwrap().as_ref().unwrap();
+        let bat_b_1b = batch_1b[1].as_ref().unwrap().as_ref().unwrap();
+        assert!(
+            max_diff(extract_hidden(&solo_a_1b), extract_hidden(bat_a_1b)) < 5e-3,
+            "consecutive B=2 lane A hidden drift"
+        );
+        assert!(
+            max_diff(extract_hidden(&solo_b_1b), extract_hidden(bat_b_1b)) < 5e-3,
+            "consecutive B=2 lane B hidden drift"
+        );
+
+        // Truncate + clear transitions across B=1 and B=2 must maintain zero KV drift.
+        draft.truncate(0, 7);
+        draft.truncate(2, 7);
+        draft.clear(1);
+        draft.clear(3);
+
         // Follow-up B=1 propose on lanes 2 and 3 after B=2 step must match solo lanes 0 and 1 (zero KV drift).
         let solo_a_2 = draft
             .ingest_and_propose_body(
@@ -4857,10 +5023,10 @@ mod runtime_tests {
                 1,
                 draft.lane_generation(1)?,
                 None,
-                Some((9, &[7, 8], &step2_b)),
+                Some((2, &[0, 1], &step2_b)),
                 None,
                 8,
-                9,
+                2,
                 3,
                 None,
             )?
@@ -4870,21 +5036,85 @@ mod runtime_tests {
                 3,
                 draft.lane_generation(3)?,
                 None,
-                Some((9, &[7, 8], &step2_b)),
+                Some((2, &[0, 1], &step2_b)),
                 None,
                 8,
-                9,
+                2,
                 3,
                 None,
             )?
             .unwrap();
         assert!(
             max_diff(extract_hidden(&solo_a_2), extract_hidden(&bat_a_2)) < 5e-3,
-            "post-B2 -> B1 lane A KV drift"
+            "post-B2 -> truncate -> B1 lane A KV drift"
         );
         assert!(
             max_diff(extract_hidden(&solo_b_2), extract_hidden(&bat_b_2)) < 5e-3,
-            "post-B2 -> B1 lane B KV drift"
+            "post-B2 -> clear -> B1 lane B KV drift"
+        );
+
+        // Follow-up B=2 step after clear/truncate must resync dirty/cleared slots accurately.
+        let step3_a = make_feats(19, 1);
+        let step3_b = make_feats(23, 1);
+        let solo_a_3 = draft
+            .ingest_and_propose_body(
+                0,
+                draft.lane_generation(0)?,
+                None,
+                Some((10, &[9], &step3_a)),
+                None,
+                6,
+                10,
+                3,
+                None,
+            )?
+            .unwrap();
+        let solo_b_3 = draft
+            .ingest_and_propose_body(
+                1,
+                draft.lane_generation(1)?,
+                None,
+                Some((3, &[2], &step3_b)),
+                None,
+                9,
+                3,
+                3,
+                None,
+            )?
+            .unwrap();
+        let batch_3 = draft.ingest_and_propose_body_batch(vec![
+            BatchedBodyRequest {
+                seq_id: 2,
+                expected_generation: draft.lane_generation(2)?,
+                clear_before_ingest: None,
+                pending_ingest: Some((10, vec![9], step3_a)),
+                clear_before_propose: None,
+                anchor: 6,
+                anchor_position: 10,
+                max_drafts: 3,
+                cancel: None,
+            },
+            BatchedBodyRequest {
+                seq_id: 3,
+                expected_generation: draft.lane_generation(3)?,
+                clear_before_ingest: None,
+                pending_ingest: Some((3, vec![2], step3_b)),
+                clear_before_propose: None,
+                anchor: 9,
+                anchor_position: 3,
+                max_drafts: 3,
+                cancel: None,
+            },
+        ]);
+        let bat_a_3 = batch_3[0].as_ref().unwrap().as_ref().unwrap();
+        let bat_b_3 = batch_3[1].as_ref().unwrap().as_ref().unwrap();
+        assert!(
+            max_diff(extract_hidden(&solo_a_3), extract_hidden(bat_a_3)) < 5e-3,
+            "post-truncate B=2 lane A KV drift"
+        );
+        assert!(
+            max_diff(extract_hidden(&solo_b_3), extract_hidden(bat_b_3)) < 5e-3,
+            "post-clear B=2 lane B KV drift"
         );
         Ok(())
     }
@@ -4914,10 +5144,14 @@ mod runtime_tests {
         let mut ctx_positions = vec![0i32; block_rows];
         let mut ctx_cos = vec![0u16; block_rows * 2];
         let mut ctx_sin = vec![0u16; block_rows * 2];
+        let mut written_slots = Vec::new();
         prepare_context_inputs(
             rows.iter(),
             context,
             block_rows,
+            FeaturesLayout::FlatChannels,
+            1,
+            2,
             2,
             10_000.0,
             &mut slots,
@@ -4926,11 +5160,13 @@ mod runtime_tests {
             &mut ctx_positions,
             &mut ctx_cos,
             &mut ctx_sin,
+            &mut written_slots,
         )?;
         // Row 0's write to slot 1 must be cleared so column sum across rows is <= 1.
         assert_eq!(write[1], 0);
         assert_eq!(write[context + 2], f16::ONE.to_bits());
         assert_eq!(write[2 * context + 1], f16::ONE.to_bits());
+        assert_eq!(written_slots, vec![1, 2]);
         assert_eq!(slots[1], Some(5));
         assert_eq!(slots[2], Some(2));
         for slot in 0..context {
@@ -4939,6 +5175,74 @@ mod runtime_tests {
                 .sum();
             assert!(sum <= 1.0, "slot {slot} write sum {sum} exceeds 1.0");
         }
+
+        // TapPackedWidth packs `[1, H, 1, T * R]` with `col = t * R + r`.
+        let packed_rows = [
+            FeatureRow {
+                position: 0,
+                values: [1.0f32, 2.0, 10.0, 20.0]
+                    .into_iter()
+                    .map(|v| f16::from_f32(v).to_bits())
+                    .collect(),
+            },
+            FeatureRow {
+                position: 1,
+                values: [3.0f32, 4.0, 30.0, 40.0]
+                    .into_iter()
+                    .map(|v| f16::from_f32(v).to_bits())
+                    .collect(),
+            },
+        ];
+        let mut packed_slots = vec![None; context];
+        let mut packed_features = vec![0u16; 2 * 2 * block_rows];
+        let mut packed_write = vec![0u16; block_rows * context];
+        let mut packed_written = Vec::new();
+        prepare_context_inputs(
+            packed_rows.iter(),
+            context,
+            block_rows,
+            FeaturesLayout::TapPackedWidth,
+            2,
+            2,
+            2,
+            10_000.0,
+            &mut packed_slots,
+            &mut packed_features,
+            &mut packed_write,
+            &mut ctx_positions,
+            &mut ctx_cos,
+            &mut ctx_sin,
+            &mut packed_written,
+        )?;
+        assert_eq!(packed_written, vec![0, 1]);
+        // h=0: t=0 rows [1, 3, 0], t=1 rows [10, 30, 0]
+        // h=1: t=0 rows [2, 4, 0], t=1 rows [20, 40, 0]
+        let decoded: Vec<f32> = packed_features
+            .iter()
+            .map(|&bits| f16::from_bits(bits).to_f32())
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![
+                1.0, 3.0, 0.0, 10.0, 30.0, 0.0, 2.0, 4.0, 0.0, 20.0, 40.0, 0.0
+            ]
+        );
         Ok(())
+    }
+
+    #[test]
+    fn pending_feature_queue_caps_recycled_slabs() {
+        let mut queue = PendingFeatureQueue::new();
+        let row = vec![1.0f32; 8];
+        for pos in 0..256i32 {
+            queue.push_f32_row(pos, &row, 512);
+        }
+        assert_eq!(queue.len(), 256);
+        queue.consume_front(200);
+        assert_eq!(queue.len(), 56);
+        assert_eq!(queue.recycled.len(), MAX_RECYCLED_FEATURE_ROWS);
+        queue.clear();
+        assert!(queue.is_empty());
+        assert_eq!(queue.recycled.len(), MAX_RECYCLED_FEATURE_ROWS);
     }
 }
