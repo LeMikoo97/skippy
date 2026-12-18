@@ -180,8 +180,7 @@ native-checkpoint-tests: llama-prepare
     #!/usr/bin/env bash
     set -euo pipefail
     export LLAMA_STAGE_BACKEND=cpu LLAMA_STAGE_LINK_MODE=static LLAMA_STAGE_BUILD_TESTS=ON
-    scripts/build-llama.sh --build-only --target skippy-sampling-history \
-      --target skippy-model-fixture-generator --target skippy-recurrent-retention
+    scripts/build-llama.sh --build-only
     build_dir="$(scripts/build-llama.sh --print-build-dir)"
     ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --timeout 900 \
       -R '^skippy_(checkpoint|sampling_history|recurrent_retention)'
