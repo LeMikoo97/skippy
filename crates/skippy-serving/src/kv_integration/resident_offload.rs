@@ -2,9 +2,11 @@
 use super::*;
 use crate::runtime_state::{CaptureStep, RuntimeState};
 
+mod flush;
 mod kv_chunks;
 mod work;
 
+pub(crate) use flush::{FlushLimits, ShutdownFlush};
 pub(in crate::kv_integration) use work::NativeCapturePayload;
 
 #[derive(Debug)]
@@ -123,7 +125,14 @@ impl KvStageIntegration {
             let Some(cache) = cache.upgrade() else {
                 return CaptureStep::Break { copied: 0 };
             };
-            match cache.advance_prefix_capture(runtime, session, &identity, &mut capture) {
+            match cache.advance_prefix_capture(
+                runtime,
+                session,
+                &identity.namespace,
+                &identity.token_ids,
+                &mut capture,
+                None,
+            ) {
                 Ok(std::ops::ControlFlow::Continue(progress)) => CaptureStep::Continue {
                     copied: progress.copied,
                     next: progress.next,
@@ -154,7 +163,14 @@ impl KvStageIntegration {
             }
         };
         let result = loop {
-            match self.advance_prefix_capture(runtime, session, identity, &mut capture) {
+            match self.advance_prefix_capture(
+                runtime,
+                session,
+                &identity.namespace,
+                &identity.token_ids,
+                &mut capture,
+                None,
+            ) {
                 Ok(std::ops::ControlFlow::Continue(_)) => {}
                 Ok(std::ops::ControlFlow::Break(committed)) => break Ok(committed),
                 Err(error) => break Err(error),

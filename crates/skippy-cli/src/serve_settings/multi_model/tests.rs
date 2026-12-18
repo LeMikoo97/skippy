@@ -206,3 +206,56 @@ fn serve_rejects_ambiguous_or_legacy_multi_model_sources() {
     .unwrap();
     assert!(error.to_string().contains("--model cannot be used"));
 }
+
+#[test]
+fn shutdown_flush_limits_are_per_model_settings() {
+    let (_directory, cli) = parse(
+        r#"
+version = 1
+bind_addr = "127.0.0.1:8080"
+
+[[models]]
+id = "small"
+model_path = "models/small.gguf"
+
+[models.settings]
+prefix_cache = "on"
+prefix_cache_flush_budget = "256MiB"
+prefix_cache_flush_timeout = 1000
+
+[[models]]
+id = "large"
+model_path = "models/large.gguf"
+
+[models.settings]
+prefix_cache = "on"
+prefix_cache_flush_on_shutdown = false
+"#,
+        &[],
+        |name| match name {
+            "SKIPPY_SERVE_BIND_ADDR" => Some("127.0.0.1:0".into()),
+            _ => None,
+        },
+    )
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve")
+    };
+    let patches: Vec<_> = args
+        .local_models
+        .iter()
+        .map(|model| model.settings.stage_patch().unwrap())
+        .collect();
+    assert_eq!(
+        patches[0]["kv_cache"]["persistence"]["shutdown_flush"],
+        serde_json::json!({
+            "mode": "bounded",
+            "budget_bytes": 256 * 1024 * 1024,
+            "timeout_ms": 1000,
+        })
+    );
+    assert_eq!(
+        patches[1]["kv_cache"]["persistence"]["shutdown_flush"],
+        serde_json::json!({ "mode": "disabled" })
+    );
+}

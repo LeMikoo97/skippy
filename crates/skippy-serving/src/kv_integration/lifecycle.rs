@@ -61,6 +61,20 @@ pub enum KvLifecycleEvent {
     /// releasable candidate. `admission_deficit_tokens` is the exact
     /// existing shortfall the capacity planner already computes.
     CapacityApproachingLimit { admission_deficit_tokens: u64 },
+    /// The shutdown flush offered resident prefixes to the durable writer
+    /// before the stage stopped: `captured` copies reached the writer's
+    /// queue, summing `bytes` of logical payload; the skips name why the
+    /// other entries were left alone, and `failed` copies did not reach the
+    /// writer. Emitted once per flush, after its last capture.
+    ShutdownFlush {
+        captured: usize,
+        skipped_durable: usize,
+        skipped_min_tokens: usize,
+        skipped_budget: usize,
+        failed: usize,
+        bytes: u64,
+        elapsed_ms: u64,
+    },
 }
 
 /// Optional sink for [`KvLifecycleEvent`]s. `try_observe` never returns an

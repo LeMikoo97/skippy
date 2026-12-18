@@ -203,6 +203,9 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
     )?;
     args.public
         .settings
+        .apply_default_shutdown_flush(&mut options.config, disk_cache.is_some());
+    args.public
+        .settings
         .validate_cache_dependencies(&options.config)?;
     args.public
         .settings

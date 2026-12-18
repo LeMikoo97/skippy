@@ -4,6 +4,7 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::ControlFlow;
+use std::time::Instant;
 
 use anyhow::{Context, bail, ensure};
 use skippy_cache::{ChainRef, L3Location, L3Tier};
@@ -15,11 +16,12 @@ use super::kv_chunks::AttentionCapture;
 use super::*;
 use crate::kv_integration::config::durable_spill::{
     DurableSpillPayload, DurableSpillReservation, DurableSpillSender, PendingDurableSpill,
+    SpillOffer,
 };
 use crate::kv_integration::config::{kv_page_geometry, kv_range_descriptor};
 
 const CAPTURE_STEP_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CAPTURE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(super) const MAX_CAPTURE_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub(super) struct NativePrefixCapture {
     entry: RadixResidentEntry,
@@ -120,18 +122,28 @@ impl NativeCapturePayload {
     }
 }
 impl KvStageIntegration {
+    /// One capture step. `wait_until` is the capture's deadline: an expired
+    /// one ends a probe as readily as a copy, and a finished copy whose queue
+    /// is full is kept for the next step while time remains. Without a
+    /// deadline the copy is dropped when the queue is full, as the idle path
+    /// wants: it never waits for the writer.
     pub(super) fn advance_prefix_capture(
         &self,
         runtime: &mut RuntimeState,
         session: &str,
-        identity: &PrefillKvIdentity,
+        namespace: &str,
+        token_ids: &[i32],
         state: &mut Option<PrefixCapture>,
+        wait_until: Option<Instant>,
     ) -> Result<ControlFlow<bool, CaptureProgress>> {
+        if wait_until.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(ControlFlow::Break(false));
+        }
         let entry = self
             .radix
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resident_exact(&identity.namespace, &identity.token_ids)
+            .resident_exact(namespace, token_ids)
             .map(|entry| entry.value);
         let Some(entry) = entry else {
             return Ok(ControlFlow::Break(false));
@@ -139,12 +151,42 @@ impl KvStageIntegration {
         match state.as_mut() {
             None => {
                 if self.durable_payload == Some(StagePrefixCachePayload::FullState) {
-                    return Ok(ControlFlow::Break(
-                        self.capture_resident_full_state(runtime, identity, entry)?,
-                    ));
+                    let Some((capabilities, claim, revalidate)) =
+                        self.prepare_native_offload_target(namespace, token_ids)
+                    else {
+                        return Ok(ControlFlow::Break(false));
+                    };
+                    if revalidate
+                        && let Some(result) = self.spawn_ancestor_probe(
+                            namespace,
+                            token_ids,
+                            true,
+                            capabilities.resident_attention,
+                            None,
+                        )
+                    {
+                        // The hint says the prefix may already be durable:
+                        // the probe confirms it before anything is exported.
+                        *state = Some(PrefixCapture::Probing(Box::new(AncestorProbe {
+                            entry,
+                            full_desc: None,
+                            recurrent_bytes: 0,
+                            claim,
+                            result,
+                        })));
+                        return Ok(nothing_copied());
+                    }
+                    let Some(finished) = self
+                        .export_resident_full_state(runtime, namespace, token_ids, entry, claim)?
+                    else {
+                        return Ok(ControlFlow::Break(false));
+                    };
+                    return Ok(self.offer_finished_capture(finished, state, wait_until));
                 }
                 return Ok(
-                    match self.describe_prefix_capture(runtime, session, identity, entry)? {
+                    match self
+                        .describe_prefix_capture(runtime, session, namespace, token_ids, entry)?
+                    {
                         CaptureStart::Probing(probe) => {
                             *state = Some(PrefixCapture::Probing(probe));
                             nothing_copied()
@@ -155,7 +197,7 @@ impl KvStageIntegration {
                             // storing the capture without an offer would run
                             // that copy outside the step policy and the cost
                             // model.
-                            let next = capture.offer(identity.token_ids.len());
+                            let next = capture.offer(token_ids.len());
                             *state = Some(PrefixCapture::Running(capture));
                             ControlFlow::Continue(CaptureProgress { copied: 0, next })
                         }
@@ -164,28 +206,56 @@ impl KvStageIntegration {
                     },
                 );
             }
+            Some(PrefixCapture::Pending(_)) => {
+                let Some(PrefixCapture::Pending(finished)) = state.take() else {
+                    bail!("pending durable prefix capture vanished");
+                };
+                return Ok(self.offer_finished_capture(*finished, state, wait_until));
+            }
             Some(PrefixCapture::Probing(probe)) => {
                 if probe.entry.seq_id != entry.seq_id || probe.entry.page_id != entry.page_id {
                     return Ok(ControlFlow::Break(false));
                 }
-                let ancestor = match probe.result.try_recv() {
-                    Ok(ancestor) => ancestor,
+                let ancestor_answer = match probe.result.try_recv() {
+                    Ok(answer) => answer,
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         return Ok(nothing_copied());
                     }
                     // The probe thread ended without an answer: capture whole.
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Ancestor::None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => AncestorProbeAnswer {
+                        covered: false,
+                        ancestor: Ancestor::None,
+                    },
                 };
                 let Some(PrefixCapture::Probing(probe)) = state.take() else {
                     bail!("probing capture vanished");
                 };
+                // The probe confirmed the checkpoint hint: the tier still
+                // holds the prefix, so there is nothing left to record.
+                if ancestor_answer.covered {
+                    return Ok(ControlFlow::Break(false));
+                }
+                if self.durable_payload == Some(StagePrefixCachePayload::FullState) {
+                    let AncestorProbe { entry, claim, .. } = *probe;
+                    return Ok(
+                        match self.export_resident_full_state(
+                            runtime, namespace, token_ids, entry, claim,
+                        )? {
+                            Some(finished) => {
+                                self.offer_finished_capture(finished, state, wait_until)
+                            }
+                            None => ControlFlow::Break(false),
+                        },
+                    );
+                }
                 return Ok(
                     match self.launch_prefix_capture(
                         runtime,
                         session,
-                        identity,
+                        namespace,
+                        token_ids,
                         probe.into(),
-                        ancestor,
+                        ancestor_answer.ancestor,
                     )? {
                         // The capture was described with its ancestor unknown only
                         // to wait for the probe; a launched capture never probes again.
@@ -193,7 +263,7 @@ impl KvStageIntegration {
                         CaptureStart::Running(capture) => {
                             // As in the setup arm: the first data copy is
                             // offered so the step policy prices it too.
-                            let next = capture.offer(identity.token_ids.len());
+                            let next = capture.offer(token_ids.len());
                             *state = Some(PrefixCapture::Running(capture));
                             ControlFlow::Continue(CaptureProgress { copied: 0, next })
                         }
@@ -210,7 +280,7 @@ impl KvStageIntegration {
                 if capture.payload.step(runtime, session, entry.seq_id)? {
                     return Ok(ControlFlow::Continue(CaptureProgress {
                         copied: capture.payload.copied_bytes() - copied_before,
-                        next: capture.offer(identity.token_ids.len()),
+                        next: capture.offer(token_ids.len()),
                     }));
                 }
             }
@@ -218,52 +288,87 @@ impl KvStageIntegration {
         let Some(PrefixCapture::Running(capture)) = state.take() else {
             bail!("missing durable prefix capture");
         };
-        // A paused capture must not keep the spill channel open. The cache
-        // can lose its last owner on this scheduler thread, and its drop
-        // joins the spill worker before the paused captures are dropped.
-        let sender = self
-            .exact_state_record_worker
-            .durable_sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(sender) = sender.as_ref() else {
-            return Ok(ControlFlow::Break(false));
-        };
-        Ok(ControlFlow::Break(sender.send_reserved(
-            PendingDurableSpill {
-                page_id: entry.page_id,
-                payload: DurableSpillPayload::Native(capture.payload),
-                extra: ExactStateExtra {
-                    kv_desc: capture.full_desc,
+        Ok(self.offer_finished_capture(
+            FinishedCapture {
+                pending: PendingDurableSpill {
+                    page_id: entry.page_id,
+                    payload: DurableSpillPayload::Native(capture.payload),
+                    extra: ExactStateExtra {
+                        kv_desc: capture.full_desc,
+                    },
+                    namespace: namespace.to_owned(),
+                    token_ids: token_ids.to_vec(),
+                    l3_cost: None,
+                    native_raw: true,
+                    chain: capture.chain,
                 },
-                namespace: identity.namespace.clone(),
-                token_ids: identity.token_ids.to_vec(),
-                l3_cost: None,
-                native_raw: true,
-                chain: capture.chain,
+                reservation: capture.reservation,
+                claim: Some(capture.claim),
             },
-            capture.reservation,
-            capture.claim,
-        )))
+            state,
+            wait_until,
+        ))
     }
 
+    /// Offer a finished copy to the durable writer once. The runtime lock is
+    /// held here, so a full queue is never waited for: with a deadline that
+    /// still has time the copy is kept as the capture's next step, otherwise
+    /// it is dropped and its reservation and claim released. The sender is
+    /// taken afresh and dropped at the end of the attempt: a paused capture
+    /// must not keep the spill channel open, because the cache can lose its
+    /// last owner on this scheduler thread and its drop joins the spill
+    /// worker before the paused captures are dropped.
+    fn offer_finished_capture(
+        &self,
+        finished: FinishedCapture,
+        state: &mut Option<PrefixCapture>,
+        wait_until: Option<Instant>,
+    ) -> ControlFlow<bool, CaptureProgress> {
+        let FinishedCapture {
+            pending,
+            reservation,
+            claim,
+        } = finished;
+        let offer = self
+            .durable_spill_sender()
+            .map_or(SpillOffer::Refused, |sender| {
+                sender.send_reserved(pending, reservation, claim)
+            });
+        match offer {
+            SpillOffer::Queued => ControlFlow::Break(true),
+            SpillOffer::Refused => ControlFlow::Break(false),
+            SpillOffer::Full(refused) => match wait_until {
+                None => ControlFlow::Break(false),
+                Some(deadline) if Instant::now() < deadline => {
+                    *state = Some(PrefixCapture::Pending(Box::new(FinishedCapture {
+                        pending: refused.pending,
+                        reservation: refused.reservation,
+                        claim: refused.claim,
+                    })));
+                    nothing_copied()
+                }
+                Some(_) => ControlFlow::Break(false),
+            },
+        }
+    }
+
+    /// The capture's target, prepared under the runtime lock: capabilities,
+    /// the record writer's presence, the tier, and the offload claim. The
+    /// recorded-checkpoint hint is resident metadata and is read here, but
+    /// the hint outlives L3 eviction, so a capture only skips a prefix the
+    /// tier still confirms — and the tier's confirmation is L3 I/O the
+    /// probe job answers off this lock (`true` in the third slot).
     fn prepare_native_offload_target(
         &self,
-        identity: &PrefillKvIdentity,
-    ) -> Option<(MemoryCacheCapabilities, NativeOffloadClaim)> {
+        namespace: &str,
+        token_ids: &[i32],
+    ) -> Option<(MemoryCacheCapabilities, NativeOffloadClaim, bool)> {
         let capabilities = self.loaded_memory_cache?;
         let sender = self.durable_spill_sender()?;
-        if self.l3.is_none()
-            || sender.has_native_checkpoint(&identity.namespace, &identity.token_ids)
-        {
-            return None;
-        }
-        let claim = NativeOffloadClaim::acquire(
-            &self.inflight_records,
-            &identity.namespace,
-            &identity.token_ids,
-        )?;
-        Some((capabilities, claim))
+        self.l3.as_ref()?;
+        let revalidate = sender.has_native_checkpoint(namespace, token_ids);
+        let claim = NativeOffloadClaim::acquire(&self.inflight_records, namespace, token_ids)?;
+        Some((capabilities, claim, revalidate))
     }
 
     /// The record writer's durable-spill sender, for the step that reserves
@@ -278,55 +383,75 @@ impl KvStageIntegration {
             .clone()
     }
 
-    fn capture_resident_full_state(
+    /// Length of the longest durable record covering `token_ids`, verified
+    /// against the L3 index. A record only covers the prefix when its payload
+    /// restores the representation the caller expects: a native-KV consumer
+    /// needs a native passthrough or cachegen page, not a recurrent-only one.
+    pub(super) fn durable_covering_len(
+        &self,
+        namespace: &str,
+        token_ids: &[i32],
+        expects_native_kv: bool,
+    ) -> Option<u64> {
+        durable_covering_len(self.l3.as_ref()?, namespace, token_ids, expects_native_kv)
+    }
+
+    /// Export a prefix's whole state in one copy, ready to offer to the
+    /// writer. Nothing is exported without the writer's reservation. The
+    /// offload claim comes prepared, so the checkpoint revalidation the
+    /// caller probed has already answered off the runtime lock.
+    fn export_resident_full_state(
         &self,
         runtime: &mut RuntimeState,
-        identity: &PrefillKvIdentity,
+        namespace: &str,
+        token_ids: &[i32],
         entry: RadixResidentEntry,
-    ) -> Result<bool> {
+        claim: NativeOffloadClaim,
+    ) -> Result<Option<FinishedCapture>> {
         let Some(sender) = self.durable_spill_sender() else {
-            return Ok(false);
-        };
-        let Some((_, claim)) = self.prepare_native_offload_target(identity) else {
-            return Ok(false);
+            return Ok(None);
         };
         // A page leaves out cell tiers beside the attention cells, so whole state is
         // the one complete export: a lane that borrows the prefix reads it.
         let Some((state, reservation)) =
-            runtime.export_resident_full_state(entry.seq_id, &identity.token_ids, |bytes| {
+            runtime.export_resident_full_state(entry.seq_id, token_ids, |bytes| {
                 sender.try_reserve(bytes)
             })?
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(sender.send_reserved(
-            PendingDurableSpill {
+        Ok(Some(FinishedCapture {
+            pending: PendingDurableSpill {
                 page_id: entry.page_id,
                 payload: ExactStatePayload::full_state(state).into(),
                 extra: ExactStateExtra::default(),
-                namespace: identity.namespace.clone(),
-                token_ids: identity.token_ids.to_vec(),
+                namespace: namespace.to_owned(),
+                token_ids: token_ids.to_vec(),
                 l3_cost: None,
                 native_raw: true,
                 chain: None,
             },
             reservation,
-            claim,
-        ))
+            claim: Some(claim),
+        }))
     }
 
-    /// Describe the prefix under the runtime lock and, when the record format
-    /// lets the capture extend a durable ancestor, start locating that
-    /// ancestor on its own thread: the disk tier's index and manifest reads
-    /// never run while the runtime is locked.
+    /// Describe the prefix under the runtime lock and hand the off-lock
+    /// questions to the probe thread: the checkpoint revalidation whenever
+    /// the hint fired, and the durable ancestor when the record format lets
+    /// the capture chain. The disk tier's index and manifest reads never
+    /// run while the runtime is locked.
     fn describe_prefix_capture(
         &self,
         runtime: &mut RuntimeState,
         session: &str,
-        identity: &PrefillKvIdentity,
+        namespace: &str,
+        token_ids: &[i32],
         entry: RadixResidentEntry,
     ) -> Result<CaptureStart> {
-        let Some((capabilities, claim)) = self.prepare_native_offload_target(identity) else {
+        let Some((capabilities, claim, revalidate)) =
+            self.prepare_native_offload_target(namespace, token_ids)
+        else {
             return Ok(CaptureStart::Stopped);
         };
         let sequence = entry.seq_id;
@@ -340,43 +465,49 @@ impl KvStageIntegration {
         } else {
             0
         };
-        if let Some(desc) = full_desc.as_ref()
+        // Only a single-component page chains: a composite page reuses rows
+        // as they fall out of the window, so a range of it is not a suffix
+        // of an earlier record. The revalidation runs whatever the page.
+        let delta = if let Some(desc) = full_desc.as_ref()
             && self.record_format == L3RecordFormat::AppendOnlyDelta
             && !desc.has_sliding_window_component()
-            && let Some((l3, geometry)) = self
+            && let Some((_, geometry)) = self
                 .l3
                 .as_ref()
                 .zip(kv_page_geometry(desc, desc.payload_bytes))
         {
-            let probe = AncestorProbeJob {
-                l3: l3.clone(),
-                namespace: identity.namespace.clone(),
-                token_ids: identity.token_ids.to_vec(),
+            Some(DeltaChain {
                 desc: desc.clone(),
                 min_tokens: self.checkpoint_policy.min_tokens,
                 window_rows: geometry.window_rows,
                 runs: geometry.blocks.len(),
-            };
-            let (result, receiver) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new()
-                .name("l3-ancestor-probe".into())
-                .spawn(move || {
-                    let _ = result.send(probe.run());
-                });
-            if spawned.is_ok() {
+            })
+        } else {
+            None
+        };
+        if delta.is_some() || revalidate {
+            let receiver = self.spawn_ancestor_probe(
+                namespace,
+                token_ids,
+                revalidate,
+                capabilities.resident_attention,
+                delta,
+            );
+            if let Some(result) = receiver {
                 return Ok(CaptureStart::Probing(Box::new(AncestorProbe {
                     entry,
                     full_desc,
                     recurrent_bytes,
                     claim,
-                    result: receiver,
+                    result,
                 })));
             }
         }
         self.launch_prefix_capture(
             runtime,
             session,
-            identity,
+            namespace,
+            token_ids,
             DescribedPrefix {
                 entry,
                 full_desc,
@@ -387,6 +518,34 @@ impl KvStageIntegration {
         )
     }
 
+    /// Start the probe thread that answers the checkpoint revalidation and,
+    /// when the capture can chain, the durable ancestor. `None` when the
+    /// thread could not start: the caller captures whole.
+    fn spawn_ancestor_probe(
+        &self,
+        namespace: &str,
+        token_ids: &[i32],
+        revalidate: bool,
+        expects_native_kv: bool,
+        delta: Option<DeltaChain>,
+    ) -> Option<std::sync::mpsc::Receiver<AncestorProbeAnswer>> {
+        let job = AncestorProbeJob {
+            l3: self.l3.clone()?,
+            namespace: namespace.to_owned(),
+            token_ids: token_ids.to_vec(),
+            revalidate,
+            expects_native_kv,
+            delta,
+        };
+        let (result, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("l3-ancestor-probe".into())
+            .spawn(move || {
+                let _ = result.send(job.run());
+            });
+        spawned.ok().map(|_| receiver)
+    }
+
     /// Finish preparing a described prefix once its ancestor is known: the
     /// range the capture takes is described under the lock, and the copy
     /// is queued with the record writer's reservation.
@@ -394,12 +553,13 @@ impl KvStageIntegration {
         &self,
         runtime: &mut RuntimeState,
         session: &str,
-        identity: &PrefillKvIdentity,
+        namespace: &str,
+        token_ids: &[i32],
         prefix: DescribedPrefix,
         ancestor: Ancestor,
     ) -> Result<CaptureStart> {
         let sequence = prefix.entry.seq_id;
-        let tokens = identity.token_ids.len() as u64;
+        let tokens = token_ids.len() as u64;
         let plan = match (ancestor, prefix.full_desc.as_ref()) {
             (Ancestor::Durable, _) => return Ok(CaptureStart::Durable),
             (Ancestor::None, _) => None,
@@ -418,7 +578,8 @@ impl KvStageIntegration {
                     Ok(range_desc) => range_desc,
                     Err(error) => {
                         tracing::debug!(%error, "durable capture range is not resident; capturing the whole prefix");
-                        return self.launch_whole_prefix(runtime, session, identity, prefix);
+                        return self
+                            .launch_whole_prefix(runtime, session, namespace, token_ids, prefix);
                     }
                 };
                 let expected = kv_range_descriptor(desc, from_token);
@@ -426,7 +587,8 @@ impl KvStageIntegration {
                     tracing::debug!(
                         "native KV layout changed during capture; capturing the whole prefix"
                     );
-                    return self.launch_whole_prefix(runtime, session, identity, prefix);
+                    return self
+                        .launch_whole_prefix(runtime, session, namespace, token_ids, prefix);
                 }
                 Some(DeltaCapturePlan {
                     from_token,
@@ -436,24 +598,26 @@ impl KvStageIntegration {
             }
             (Ancestor::Extend { .. }, None) => None,
         };
-        self.launch_with_plan(runtime, session, identity, prefix, plan)
+        self.launch_with_plan(runtime, session, namespace, token_ids, prefix, plan)
     }
 
     fn launch_whole_prefix(
         &self,
         runtime: &mut RuntimeState,
         session: &str,
-        identity: &PrefillKvIdentity,
+        namespace: &str,
+        token_ids: &[i32],
         prefix: DescribedPrefix,
     ) -> Result<CaptureStart> {
-        self.launch_with_plan(runtime, session, identity, prefix, None)
+        self.launch_with_plan(runtime, session, namespace, token_ids, prefix, None)
     }
 
     fn launch_with_plan(
         &self,
         _runtime: &mut RuntimeState,
         _session: &str,
-        _identity: &PrefillKvIdentity,
+        _namespace: &str,
+        _token_ids: &[i32],
         prefix: DescribedPrefix,
         plan: Option<DeltaCapturePlan>,
     ) -> Result<CaptureStart> {
@@ -536,10 +700,21 @@ fn nothing_copied() -> ControlFlow<bool, CaptureProgress> {
 }
 
 /// A durable capture in progress: the ancestor being located off the runtime
-/// lock, or the prefix being copied step by step.
+/// lock, the prefix being copied step by step, or the copy finished and
+/// waiting for room in the writer's queue.
 pub(super) enum PrefixCapture {
     Probing(Box<AncestorProbe>),
     Running(Box<NativePrefixCapture>),
+    Pending(Box<FinishedCapture>),
+}
+
+/// A copy the capture finished, with the credits it still holds. The writer
+/// takes them with the copy once it is queued; until then the capture keeps
+/// them so a later step can offer the copy again without exporting twice.
+pub(super) struct FinishedCapture {
+    pending: PendingDurableSpill,
+    reservation: DurableSpillReservation,
+    claim: Option<NativeOffloadClaim>,
 }
 
 impl NativePrefixCapture {
@@ -561,17 +736,17 @@ impl NativePrefixCapture {
     }
 }
 
-/// A capture whose durable ancestor is being located on another thread. The
-/// offload claim is held across the probe, so a second offer of the same
-/// prefix waits rather than racing it; the spill sender is not, so a probe
-/// still pending when the cache drops leaves the spill worker's channel
-/// closed.
+/// A capture whose durable ancestor — or whose checkpoint revalidation — is
+/// being answered on another thread. The offload claim is held across the
+/// probe, so a second offer of the same prefix waits rather than racing it;
+/// the spill sender is not, so a probe still pending when the cache drops
+/// leaves the spill worker's channel closed.
 pub(super) struct AncestorProbe {
     entry: RadixResidentEntry,
     full_desc: Option<RuntimeKvPageDesc>,
     recurrent_bytes: usize,
     claim: NativeOffloadClaim,
-    result: std::sync::mpsc::Receiver<Ancestor>,
+    result: std::sync::mpsc::Receiver<AncestorProbeAnswer>,
 }
 
 /// A prefix described under the runtime lock, waiting for its ancestor before
@@ -626,37 +801,69 @@ impl From<Box<AncestorProbe>> for DescribedPrefix {
     }
 }
 
-/// The durable ancestor a capture of `desc` extends. Only a single-component
-/// page is extended: its cells are position-stable, so the rows before the
-/// capture start are the bytes the ancestor holds. A composite page carries a
-/// sliding-window component that reuses rows as they fall out of the window,
-/// so its rows below a position do not stay resident and a range of it is
-/// not a suffix of an earlier record; that page is captured whole. So is any
-/// prefix whose ancestor is shorter than the checkpoint minimum, is not a
-/// native KV record of the same layout, or was cut on windows this page
-/// cannot continue.
+/// Length of the longest durable record covering `token_ids`, verified
+/// against the L3 index. A record only covers the prefix when its payload
+/// restores the representation the caller expects: a native-KV consumer
+/// needs a native passthrough or cachegen page, not a recurrent-only one.
+/// Free so the ancestor probe answers the same question off the runtime
+/// lock.
+fn durable_covering_len(
+    l3: &L3Tier,
+    namespace: &str,
+    token_ids: &[i32],
+    expects_native_kv: bool,
+) -> Option<u64> {
+    let location = l3.locate_longest(namespace, token_ids, 1).ok().flatten()?;
+    let restorable = !expects_native_kv || location.native_kv_passthrough || location.cachegen_kv;
+    (restorable && location.token_count >= token_ids.len() as u64).then_some(location.token_count)
+}
+
+/// The durable ancestor a capture can extend, and — when the
+/// recorded-checkpoint hint fired — whether the tier still holds the whole
+/// prefix in a restorable form. Runs on its own thread: the tier's index
+/// and manifest reads never wait for the runtime lock.
 struct AncestorProbeJob {
     l3: std::sync::Arc<L3Tier>,
     namespace: String,
     token_ids: Vec<i32>,
+    /// Confirm the checkpoint hint against the tier before the capture may
+    /// run: the hint outlives L3 eviction, so only the tier's own answer
+    /// skips the capture.
+    revalidate: bool,
+    expects_native_kv: bool,
+    /// What the capture would chain on; `None` when this capture cannot
+    /// extend an ancestor and the probe only revalidates the hint.
+    delta: Option<DeltaChain>,
+}
+
+/// What the ancestor probe found.
+struct AncestorProbeAnswer {
+    /// The durable tier already holds the prefix in a restorable form: the
+    /// capture has nothing left to record.
+    covered: bool,
+    ancestor: Ancestor,
+}
+
+/// The chaining inputs a delta capture probes with: the page it would cut,
+/// and the window geometry its segments must continue.
+struct DeltaChain {
     desc: RuntimeKvPageDesc,
     min_tokens: u64,
     window_rows: u64,
     runs: usize,
 }
 
-impl AncestorProbeJob {
-    fn run(self) -> Ancestor {
+impl DeltaChain {
+    /// The record whose rows the capture follows, and the first token it
+    /// takes.
+    fn resolve(self, l3: &L3Tier, namespace: &str, token_ids: &[i32]) -> Ancestor {
         let Self {
-            l3,
-            namespace,
-            token_ids,
             desc,
             min_tokens,
             window_rows,
             runs,
         } = self;
-        let ancestor = match l3.locate_longest(&namespace, &token_ids, 4) {
+        let ancestor = match l3.locate_longest(namespace, token_ids, 4) {
             Ok(ancestor) => ancestor,
             Err(error) => {
                 tracing::debug!(%error, "durable ancestor lookup failed; capturing the whole prefix");
@@ -702,6 +909,34 @@ impl AncestorProbeJob {
     }
 }
 
+impl AncestorProbeJob {
+    fn run(self) -> AncestorProbeAnswer {
+        let Self {
+            l3,
+            namespace,
+            token_ids,
+            revalidate,
+            expects_native_kv,
+            delta,
+        } = self;
+        if revalidate
+            && durable_covering_len(&l3, &namespace, &token_ids, expects_native_kv).is_some()
+        {
+            return AncestorProbeAnswer {
+                covered: true,
+                ancestor: Ancestor::None,
+            };
+        }
+        let ancestor = delta.map_or(Ancestor::None, |delta| {
+            delta.resolve(&l3, &namespace, &token_ids)
+        });
+        AncestorProbeAnswer {
+            covered: false,
+            ancestor,
+        }
+    }
+}
+
 /// A capture that extends a durable record: the attention rows from
 /// `from_token` and the record whose rows they follow.
 struct DeltaCapturePlan {
@@ -712,7 +947,7 @@ struct DeltaCapturePlan {
 
 /// Whether `ancestor` describes the same KV layout as `current`: every field
 /// but the rows each covers.
-fn same_kv_layout(ancestor: &RuntimeKvPageDesc, current: &RuntimeKvPageDesc) -> bool {
+pub(super) fn same_kv_layout(ancestor: &RuntimeKvPageDesc, current: &RuntimeKvPageDesc) -> bool {
     let mut ancestor = ancestor.clone();
     ancestor.token_start = current.token_start;
     ancestor.token_count = current.token_count;

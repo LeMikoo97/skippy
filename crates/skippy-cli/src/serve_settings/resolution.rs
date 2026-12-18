@@ -3,8 +3,10 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use skippy_protocol::{
-    L3RecordFormat, LowWaterPercent, StageConfig, StageKvCacheMode, StagePrefillAdmission,
+    L3RecordFormat, LowWaterPercent, ShutdownFlushPolicy, StageConfig, StageKvCacheMode,
+    StagePrefillAdmission,
 };
+use std::num::NonZeroU64;
 use std::path::Path;
 
 use skippy_serving::{
@@ -30,6 +32,19 @@ const SPLIT_PREFILL_CHUNKING: [&str; 7] = [
 /// Read only by a single-stage server's cooperative prefill.
 const COOPERATIVE_PREFILL_CHUNKING: [&str; 2] =
     ["batch-prefill-chunk", "batch-prefill-shared-tokens"];
+
+/// The flags that name one tagged `kv_cache.persistence.shutdown_flush`
+/// policy; the patch carries the composed policy, never the flags alone.
+const SHUTDOWN_FLUSH_SETTINGS: [&str; 3] = [
+    "prefix-cache-flush-on-shutdown",
+    "prefix-cache-flush-budget",
+    "prefix-cache-flush-timeout",
+];
+
+/// What a model flushes at unload when the disk tier is on and no flag says
+/// otherwise: serving defaults, where the protocol policy defaults to off.
+pub(crate) const DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES: u64 = 1 << 30;
+pub(crate) const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS: u64 = 5_000;
 
 impl ServeSettings {
     pub fn validate_mode(&self, args: &crate::cli::ServeCommandArgs) -> Result<()> {
@@ -169,6 +184,9 @@ impl ServeSettings {
             {
                 continue;
             }
+            if SHUTDOWN_FLUSH_SETTINGS.contains(&spec.name) {
+                continue;
+            }
             let Some(value) = self.values.get(spec.name) else {
                 continue;
             };
@@ -238,7 +256,82 @@ impl ServeSettings {
             };
             set(&mut patch, spec.target, value);
         }
+        if let Some(policy) = self.shutdown_flush_policy()? {
+            set(&mut patch, "kv_cache.persistence.shutdown_flush", policy);
+        }
         Ok(patch)
+    }
+
+    /// The shutdown flush policy as the flush flags name it:
+    /// `--prefix-cache-flush-on-shutdown=false` disables the flush, and any
+    /// other flag keeps it on with the documented default for a bound the
+    /// flags leave out. No flag leaves the policy to the serving defaults.
+    fn shutdown_flush_policy(&self) -> Result<Option<Value>> {
+        let flag = |name: &str| self.values.get(name);
+        let (on_shutdown, budget, timeout) = (
+            flag("prefix-cache-flush-on-shutdown"),
+            flag("prefix-cache-flush-budget"),
+            flag("prefix-cache-flush-timeout"),
+        );
+        if on_shutdown.is_none() && budget.is_none() && timeout.is_none() {
+            return Ok(None);
+        }
+        if on_shutdown == Some(&Value::Bool(false)) {
+            return Ok(Some(json!({ "mode": "disabled" })));
+        }
+        let budget_bytes = match budget {
+            Some(value) => bytes(value)?
+                .as_u64()
+                .filter(|bytes| *bytes > 0)
+                .context("prefix-cache-flush-budget requires a positive fixed IEC budget")?,
+            None => DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES,
+        };
+        let timeout_ms = match timeout {
+            Some(value) => value
+                .as_u64()
+                .filter(|ms| *ms > 0)
+                .context("prefix-cache-flush-timeout requires a positive number of milliseconds")?,
+            None => DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS,
+        };
+        let policy = ShutdownFlushPolicy::Bounded {
+            budget_bytes: NonZeroU64::new(budget_bytes)
+                .context("prefix-cache-flush-budget requires a positive fixed IEC budget")?,
+            timeout_ms: NonZeroU64::new(timeout_ms)
+                .context("prefix-cache-flush-timeout requires a positive number of milliseconds")?,
+        };
+        Ok(Some(
+            serde_json::to_value(policy).expect("a shutdown flush policy serializes"),
+        ))
+    }
+
+    /// The serving default for a model the flush flags leave alone: once the
+    /// node's disk tier is on, its hot prefixes flush at unload within
+    /// `DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES` and `DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS`.
+    /// A stage configuration that already bounds its flush keeps its bounds,
+    /// and without the disk tier there is nothing to flush to.
+    pub fn apply_default_shutdown_flush(&self, config: &mut StageConfig, disk_tier_on: bool) {
+        if !disk_tier_on
+            || SHUTDOWN_FLUSH_SETTINGS
+                .iter()
+                .any(|name| self.values.contains_key(*name))
+        {
+            return;
+        }
+        let Some(policy) = config
+            .kv_cache
+            .as_mut()
+            .map(|cache| cache.persistence.get_or_insert_with(Default::default))
+        else {
+            return;
+        };
+        if policy.shutdown_flush == ShutdownFlushPolicy::Disabled {
+            policy.shutdown_flush = ShutdownFlushPolicy::Bounded {
+                budget_bytes: NonZeroU64::new(DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES)
+                    .expect("the default flush budget is nonzero"),
+                timeout_ms: NonZeroU64::new(DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS)
+                    .expect("the default flush timeout is nonzero"),
+            };
+        }
     }
 
     pub fn apply_stage(&self, config: &mut StageConfig) -> Result<()> {

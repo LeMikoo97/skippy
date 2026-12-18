@@ -400,7 +400,8 @@ impl RuntimeState {
         self.sessions.len()
     }
 
-    #[cfg(test)]
+    /// The first active session, the lane a prefix capture reuses when it
+    /// needs an execution view on the shared model.
     pub(crate) fn active_session_id(&self) -> Option<String> {
         self.sessions.keys().next().cloned()
     }

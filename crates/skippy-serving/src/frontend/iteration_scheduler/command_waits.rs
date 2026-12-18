@@ -18,7 +18,7 @@ const CAPTURE_STEP_WAIT: Duration = Duration::from_millis(25);
 /// plans steps, as before otherwise. `Some(bytes)` says a step ran and what
 /// it copied; `None` says nothing ran — the policy held the step, or no
 /// capture work remains.
-fn step_prefix_capture(
+pub(super) fn step_prefix_capture(
     planner: Option<&mut StepPlannerState>,
     runtime: &mut RuntimeState,
     queue: &VecDeque<DirectIteration>,
@@ -38,12 +38,19 @@ impl SchedulerWorker {
         let Some(mut runtime) = try_lock_runtime(&self.runtime) else {
             return true;
         };
+        // Finished restores publish their cost even when no capture may run:
+        // sustained prompt work must not keep admitting restores at a rate
+        // the finished observations reject.
+        if let Some(planner) = self.step_planner.as_mut() {
+            planner.observe_restores(&mut runtime);
+        }
         if !runtime.has_prefix_capture_work() {
             return true;
         }
         match self.commands.try_recv() {
             Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
                 drop(runtime);
+                self.begin_shutdown();
                 self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                 false
             }
@@ -94,6 +101,7 @@ impl SchedulerWorker {
         loop {
             match self.commands.try_recv() {
                 Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
+                    self.begin_shutdown();
                     return false;
                 }
                 Ok(command) => {
@@ -124,7 +132,10 @@ impl SchedulerWorker {
         let command = self.commands.recv();
         span.end();
         match command {
-            Ok(SchedulerCommand::Shutdown) | Err(_) => false,
+            Ok(SchedulerCommand::Shutdown) | Err(_) => {
+                self.begin_shutdown();
+                false
+            }
             Ok(command) => {
                 self.handle_command(command);
                 true
@@ -144,6 +155,7 @@ impl SchedulerWorker {
         span.end();
         match command {
             Ok(SchedulerCommand::Shutdown) => {
+                self.begin_shutdown();
                 self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                 false
             }
@@ -152,7 +164,10 @@ impl SchedulerWorker {
                 true
             }
             Err(std_mpsc::RecvTimeoutError::Timeout) => true,
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => false,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                self.begin_shutdown();
+                false
+            }
         }
     }
 
@@ -192,6 +207,7 @@ impl SchedulerWorker {
             };
             match self.commands.recv_timeout(remaining) {
                 Ok(SchedulerCommand::Shutdown) => {
+                    self.begin_shutdown();
                     self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                     running = false;
                 }
@@ -200,7 +216,10 @@ impl SchedulerWorker {
                     self.admit_into_wave_while_coalescing();
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => timed_out = true,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => running = false,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    self.begin_shutdown();
+                    running = false;
+                }
             }
             if timed_out {
                 break;

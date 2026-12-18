@@ -96,6 +96,9 @@ run its full path, such as `skippy models download --help`.
 | `--prefix-cache-disk-budget SIZE` | Cap what this model's own records may occupy in the disk cache. Use `auto` (default) or a fixed IEC size. Requires `--kv-cache-disk`. |
 | `--prefix-cache-disk-low-water N` | Percent of the per-model disk budget a model evicts its own records down to, 1–99. Defaults to 75. |
 | `--mmproj PATH` | Select a multimodal projector GGUF. By default, Skippy looks for a matching installed projector. |
+| `--prefix-cache-flush-on-shutdown[=true\|false]` | Flush hot resident prefixes to the disk tier when the model unloads or the server stops. On by default; inert without `--kv-cache-disk`. |
+| `--prefix-cache-flush-budget SIZE` | Total capture bytes one shutdown flush may offer. Defaults to 1 GiB; `0` and `off` are rejected. |
+| `--prefix-cache-flush-timeout MS` | Wall-clock limit of one shutdown flush: capturing, the durable writer's drain and the scheduler join share it. Defaults to 5000 ms; `0` is rejected. |
 | `--speech-device DEVICE` | ggml backend device for a Whisper speech model: `auto` (default) uses the first GPU when one exists, `cpu` the CPU, or a backend name such as `MTL0`. |
 | `--speech-lanes N` | Maximum concurrent transcriptions for a Whisper speech model; each holds its own decoder state. Defaults to 2. |
 | `--on-demand` | Defer an unsplit model's native load until the first inference request. Eager loading is the default. |

@@ -51,6 +51,9 @@ pub(super) struct PrefixCaptureJob {
     session_id: String,
     preferred: bool,
     started: bool,
+    /// What the step policy may hold the capture for: a request's prompt
+    /// boundary, a grid boundary, or a shutdown flush nothing follows.
+    urgency: CacheCaptureUrgency,
     /// The capture's place in the order captures were offered, which ranks
     /// it among the offers the step policy sees.
     order: u64,
@@ -72,11 +75,19 @@ impl RuntimeState {
             session_id: session_id.to_owned(),
             preferred,
             started: false,
+            urgency: if preferred {
+                CacheCaptureUrgency::TurnEnd
+            } else {
+                CacheCaptureUrgency::Background
+            },
             order,
             shape: None,
             advance: Box::new(advance),
         };
         match self.prefix_capture.as_ref() {
+            // A flush in progress keeps the runtime until it ends: nothing
+            // scheduled after it has a capture to offer.
+            Some(current) if current.urgency == CacheCaptureUrgency::Shutdown => {}
             None => self.prefix_capture = Some(job),
             Some(current)
                 if (!current.preferred && preferred)
@@ -101,19 +112,58 @@ impl RuntimeState {
         }
     }
 
+    /// Offer the capture a shutdown flush runs. It outranks every capture a
+    /// request offered and does not wait for the runtime to go idle: the
+    /// stage has stopped scheduling, so this capture is the last work the
+    /// runtime does. Each step picks the lane a session still holds, or the
+    /// idle lane.
+    pub(crate) fn offer_shutdown_prefix_capture(
+        &mut self,
+        advance: impl FnMut(&mut Self, &str) -> CaptureStep + Send + 'static,
+    ) {
+        let order = self.prefix_capture_order;
+        self.prefix_capture_order = order.wrapping_add(1);
+        self.next_prefix_capture = None;
+        self.prefix_capture = Some(PrefixCaptureJob {
+            session_id: String::new(),
+            preferred: false,
+            started: false,
+            urgency: CacheCaptureUrgency::Shutdown,
+            order,
+            shape: None,
+            advance: Box::new(advance),
+        });
+    }
+
+    /// Whether a capture job is installed, laid out or not.
+    pub(crate) fn has_prefix_capture(&self) -> bool {
+        self.prefix_capture.is_some()
+    }
+
     pub(crate) fn has_prefix_capture_work(&self) -> bool {
-        self.parked_session_ends.is_empty()
-            && self.prefix_capture.as_ref().is_some_and(|job| {
-                // A grid boundary is a fallback. Wait for its canonical
-                // prompt boundary while requests are still using the runtime.
-                job.preferred || self.sessions.is_empty()
-            })
+        self.prefix_capture.as_ref().is_some_and(|job| {
+            if job.urgency == CacheCaptureUrgency::Shutdown {
+                return true;
+            }
+            // A grid boundary is a fallback. Wait for its canonical
+            // prompt boundary while requests are still using the runtime.
+            self.parked_session_ends.is_empty() && (job.preferred || self.sessions.is_empty())
+        })
+    }
+
+    /// Drop every queued capture, started or not. A shutdown flush offers
+    /// the same prefixes itself and must not run a half-finished copy after
+    /// them.
+    pub(crate) fn cancel_prefix_captures(&mut self) {
+        self.prefix_capture = None;
+        self.next_prefix_capture = None;
     }
 
     /// The pending capture as the step policy prices its next step: a request's
     /// prompt boundary is worth a turn's end, a grid boundary is background
-    /// work. None while no capture may run or its next step is not laid out
-    /// yet; those steps are bookkeeping and run unpriced.
+    /// work, and a shutdown flush outranks the prompts still waiting. None
+    /// while no capture may run or its next step is not laid out yet; those
+    /// steps are bookkeeping and run unpriced.
     pub(crate) fn prefix_capture_offer(&self) -> Option<CacheCaptureOffer> {
         if !self.has_prefix_capture_work() {
             return None;
@@ -124,11 +174,7 @@ impl RuntimeState {
             order: job.order,
             bytes: shape.bytes,
             tokens: shape.tokens,
-            urgency: if job.preferred {
-                CacheCaptureUrgency::TurnEnd
-            } else {
-                CacheCaptureUrgency::Background
-            },
+            urgency: job.urgency,
             // A delta the view would refuse is offered whole: the capture
             // must not wait forever on a plan the policy cannot validate.
             kind: shape
@@ -387,6 +433,7 @@ mod tests {
             session_id: "grid".to_owned(),
             preferred: false,
             started: false,
+            urgency: CacheCaptureUrgency::Background,
             order: 7,
             shape: Some(shape(Some(NonZeroUsize::new(512).unwrap()))),
             advance: Box::new(|_, _| CaptureStep::Break { copied: 0 }),
@@ -401,6 +448,43 @@ mod tests {
             "an ancestor holding every token leaves nothing to extend"
         );
         assert_eq!(grid.order, 7);
+    }
+
+    #[test]
+    fn a_shutdown_capture_runs_while_sessions_are_active() {
+        let mut runtime = runtime_with_active_lane();
+        let mut shapes = [shape(None), shape(None)].into_iter();
+        runtime.offer_shutdown_prefix_capture(move |_, _| {
+            let next = shapes.next();
+            match next {
+                Some(next) => CaptureStep::Continue {
+                    copied: 1 << 20,
+                    next: Some(next),
+                },
+                None => CaptureStep::Break { copied: 0 },
+            }
+        });
+        assert!(
+            runtime.has_prefix_capture_work(),
+            "a shutdown capture does not wait for the runtime to go idle"
+        );
+        assert!(!runtime.sessions.is_empty());
+        assert_eq!(runtime.run_prefix_capture_step(), Some(1 << 20));
+        let offer = runtime
+            .prefix_capture_offer()
+            .expect("a laid-out shutdown capture is offered");
+        assert_eq!(offer.urgency, CacheCaptureUrgency::Shutdown);
+        // A request's capture offered afterwards never displaces the flush.
+        runtime.offer_prefix_capture("late-request", true, |_, _| CaptureStep::Break {
+            copied: 0,
+        });
+        assert_eq!(
+            runtime.prefix_capture_offer().map(|offer| offer.urgency),
+            Some(CacheCaptureUrgency::Shutdown)
+        );
+        assert_eq!(runtime.run_prefix_capture_step(), Some(1 << 20));
+        assert_eq!(runtime.run_prefix_capture_step(), Some(0));
+        assert_eq!(runtime.prefix_capture_offer(), None);
     }
 
     #[test]

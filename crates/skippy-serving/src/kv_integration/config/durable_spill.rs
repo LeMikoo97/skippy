@@ -60,6 +60,7 @@ struct NativeCheckpoint {
     location: skippy_cache::L3Location,
 }
 
+#[derive(Debug)]
 pub(in crate::kv_integration) struct DurableSpillReservation {
     bytes: u64,
     held_bytes: Arc<std::sync::atomic::AtomicU64>,
@@ -76,6 +77,29 @@ struct QueuedDurableSpill {
     pending: PendingDurableSpill,
     _reservation: DurableSpillReservation,
     _native_claim: Option<super::super::resident_offload::NativeOffloadClaim>,
+}
+
+/// What became of a copy offered to the durable writer's queue in one attempt.
+#[derive(Debug)]
+pub(in crate::kv_integration) enum SpillOffer {
+    /// The copy is queued; the writer owns its reservation and claim.
+    Queued,
+    /// The queue is full. The copy comes back with the reservation and claim
+    /// it travelled with: dropping them releases both, keeping them lets a
+    /// later step offer the copy again.
+    Full(Box<RefusedSpill>),
+    /// Nothing will take the copy: the writer is gone, or the payload
+    /// outgrew its reservation. Both credits are released here.
+    Refused,
+}
+
+/// A finished copy the writer's queue had no room for, with the credits it
+/// still holds.
+#[derive(Debug)]
+pub(in crate::kv_integration) struct RefusedSpill {
+    pub(in crate::kv_integration) pending: PendingDurableSpill,
+    pub(in crate::kv_integration) reservation: DurableSpillReservation,
+    pub(in crate::kv_integration) claim: Option<super::super::resident_offload::NativeOffloadClaim>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,22 +175,41 @@ impl DurableSpillSender {
         }
     }
 
+    /// Queue a reserved copy for the durable writer to write.
+    ///
+    /// One attempt, never a wait: the caller holds the runtime lock, and a
+    /// full queue comes back as [`SpillOffer::Full`] with everything it handed
+    /// over, for the caller to try again from its next step or to drop.
     pub(in crate::kv_integration) fn send_reserved(
         &self,
         pending: PendingDurableSpill,
         reservation: DurableSpillReservation,
-        claim: super::super::resident_offload::NativeOffloadClaim,
-    ) -> bool {
+        claim: Option<super::super::resident_offload::NativeOffloadClaim>,
+    ) -> SpillOffer {
         if pending.payload.byte_len() > reservation.bytes {
-            return false;
+            return SpillOffer::Refused;
         }
-        self.tx
-            .try_send(QueuedDurableSpill {
-                pending,
-                _reservation: reservation,
-                _native_claim: Some(claim),
-            })
-            .is_ok()
+        let queued = QueuedDurableSpill {
+            pending,
+            _reservation: reservation,
+            _native_claim: claim,
+        };
+        match self.tx.try_send(queued) {
+            Ok(()) => SpillOffer::Queued,
+            Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                let QueuedDurableSpill {
+                    pending,
+                    _reservation: reservation,
+                    _native_claim: claim,
+                } = back;
+                SpillOffer::Full(Box::new(RefusedSpill {
+                    pending,
+                    reservation,
+                    claim,
+                }))
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => SpillOffer::Refused,
+        }
     }
 
     /// Queue one spill without ever blocking the serving worker.

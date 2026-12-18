@@ -139,6 +139,35 @@ pub struct L3Fill {
     pub kv_decoded_bytes: u64,
 }
 
+/// The shape of a durable record a restore would read, as its manifest
+/// tells: what a cost model needs to price the restore against the prefill
+/// it saves, without reading a segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L3RestoreShape {
+    /// Bytes the restore brings into memory: the assembled payload, or for
+    /// a CacheGen KV envelope the decoded KV plus the recurrent state.
+    pub bytes: u64,
+    /// How many records precede this one in its delta chain; zero for a
+    /// complete write.
+    pub chain_depth: u16,
+}
+
+impl L3RestoreShape {
+    fn of(manifest: &HandoffManifest) -> Self {
+        let bytes = if manifest.uses_cachegen_kv() {
+            manifest
+                .kv_decoded_bytes
+                .saturating_add(manifest.recurrent_bytes)
+        } else {
+            manifest.total_bytes
+        };
+        Self {
+            bytes,
+            chain_depth: manifest.chain_depth(),
+        }
+    }
+}
+
 /// The durable record a delta extends, as the capture side located it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChainRef {
@@ -905,18 +934,33 @@ impl L3Tier {
         result
     }
 
-    fn load_inner(&self, location: &L3Location) -> Result<L3Fill> {
+    /// The shape of the record at `location`, from its manifest alone: no
+    /// segment is read, so a caller can price the restore before paying for
+    /// it. As for [`Self::load`], the manifest must belong to this model and
+    /// state.
+    pub fn restore_shape(&self, location: &L3Location) -> Result<L3RestoreShape> {
         let manifest = self.store().load_manifest(&location.manifest_key)?;
+        self.check_identity(&manifest, &location.manifest_key)?;
+        Ok(L3RestoreShape::of(&manifest))
+    }
+
+    fn check_identity(&self, manifest: &HandoffManifest, manifest_key: &str) -> Result<()> {
         if manifest.model_identity != self.model_identity
             || manifest.state_identity != self.state_identity
         {
             bail!(
                 "L3 manifest {} was spilled under state identity {} but the tier serves {}",
-                location.manifest_key,
+                manifest_key,
                 manifest.state_identity,
                 self.state_identity
             );
         }
+        Ok(())
+    }
+
+    fn load_inner(&self, location: &L3Location) -> Result<L3Fill> {
+        let manifest = self.store().load_manifest(&location.manifest_key)?;
+        self.check_identity(&manifest, &location.manifest_key)?;
         let mut wire = self.store().assemble(&manifest)?;
         let payload_bytes = wire.len() as u64;
         let kv_bytes = usize::try_from(manifest.kv_bytes).context("kv bytes exceed usize")?;
@@ -1248,6 +1292,33 @@ mod tests {
     }
 
     #[test]
+    fn restore_shape_counts_the_assembled_payload_of_a_plain_record() {
+        let root = temp_root("restore-shape");
+        let tier =
+            L3Tier::open(root.clone(), 0, "blake3:shape".to_string(), 4096).expect("open tier");
+        let payload = ExactStatePayload::kv_recurrent(vec![1u8; 64], vec![2u8; 16]);
+        let bytes = payload.byte_len();
+        let digest = tier
+            .spill("ns", &tokens(4), &payload, None, None)
+            .expect("spill");
+        let location = tier
+            .locate_longest("ns", &tokens(4), 8)
+            .expect("locate")
+            .expect("location");
+        assert_eq!(location.manifest_key, digest);
+        assert_eq!(
+            tier.restore_shape(&location).expect("shape"),
+            L3RestoreShape {
+                bytes,
+                chain_depth: 0
+            }
+        );
+        // A manifest written for another state is refused as a load would be.
+        let other = L3Tier::open(root, 0, "blake3:other".to_string(), 4096).expect("open tier");
+        assert!(other.restore_shape(&location).is_err());
+    }
+
+    #[test]
     fn cachegen_archive_and_exact_recurrent_tail_round_trip_as_typed_envelope() {
         let tier = tier("cachegen-envelope", "blake3:cachegen");
         let rows = 4u64;
@@ -1300,6 +1371,15 @@ mod tests {
             .expect("locate")
             .expect("location");
         assert!(location.cachegen_kv);
+        let shape = tier
+            .restore_shape(&location)
+            .expect("shape from the manifest alone");
+        assert_eq!(
+            shape.bytes,
+            raw.len() as u64 + recurrent.len() as u64,
+            "a CacheGen envelope counts its decoded KV plus the recurrent state"
+        );
+        assert_eq!(shape.chain_depth, 0);
         let fill = tier.load(&location).expect("load");
         assert!(fill.cachegen_kv);
         assert_eq!(fill.kv_decoded_bytes, raw.len() as u64);

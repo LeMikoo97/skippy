@@ -235,7 +235,10 @@ plan names it in `SERVERS`, so a campaign keeps the same cells. Its flags reach
 Skippy arms only, never `llama-server`, and may not set what the harness sets
 itself (context, lanes, pool, speculation, telemetry). An arm whose build lacks
 one of them fails before any round, since without it the variant would measure
-the server it varies.
+the server it varies. A switch takes its value attached
+(`"prefix-cache-flush-on-shutdown": "false"` reaches Skippy as
+`--prefix-cache-flush-on-shutdown=false`), since Skippy reads a switch's value
+only in that form.
 
 A plan admitted without `BASELINE` compares servers instead of commits: the
 candidate alone, on two or more servers named in `SERVERS` that differ in their
@@ -391,7 +394,10 @@ with the job, when the run started, the host, the arm's commit and when it was
 committed, the model revision, the server's lanes and pool, the lane the model
 was served, the point's concurrency, dataset, depth, token counts, requests and
 duration (null where the point has none), the round, and each metric as its own
-column.
+column. A point that restarts the server first also carries `restart_stop_s`,
+the seconds its stop took (a shutdown prefix flush runs inside it), and
+`restart_ready_s`, the seconds until the restarted server was ready; every
+other point has null in both.
 A rejected point keeps its row, with null metrics and the `rejected` entry as JSON text.
 An arm taken from a pull request has `on_main` false and its number in
 `pull_request`; one taken from a branch has `on_main` false and its name in `branch`;

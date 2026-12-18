@@ -142,11 +142,36 @@ captured whole, because their rows do not stay position-stable. Set
 `prefix_cache_record_format = "full-snapshot"` to re-export whole prefixes.
 
 An L3 fill restores the complete state after a resident miss and can warm the
-native radix cache again. Completed durable records survive a process restart.
+native radix cache again. A fill is skipped when the scheduler's step cost
+model predicts the restore slower than prefilling the tokens the record
+covers; the record stays in place for a request it does help. Completed
+durable records survive a process restart.
 Entries still held only in native memory, and writes interrupted before their
-manifest commits, do not. Model unload and shutdown do not promise to flush
-every hot prefix. A refused or failed best-effort offload becomes a cache miss
-and cold prefill, rather than an inference failure.
+manifest commits, do not. A refused or failed best-effort offload becomes a
+cache miss and cold prefill, rather than an inference failure.
+
+When the model unloads or the server stops, the scheduler flushes the retained
+prefixes that are still hot before it releases the runtime. It first drops the
+prefixes a durable record already covers and those shorter than the record
+policy's minimum, then orders the rest the way the scheduler decides what to
+evict, inverted: the highest retention priority first, then the most recompute
+cost per token, then the most recently used. Only then does it measure each
+candidate's export size, in that order, and it offers at most
+`prefix_cache_flush_budget` (default 1 GiB) of those bytes; a smaller prefix
+behind one that does not fit still may. The flush is bounded. Each capture
+step runs under one hold of the runtime lock, offered to the step policy as
+shutdown work ahead of any prompt still waiting, and the lock is released
+between steps: nothing holds it across a disk read or while the writer's
+queue is full. One deadline, `prefix_cache_flush_timeout` (default 5000 ms)
+from the start of the stop, bounds the whole stop: the flush's steps, the
+durable writer's drain of the queued records and the wait for the scheduler
+to exit all end when it does, so a step already running finishes before the
+flush stops and a write still running when the bound passes is left behind
+with only its committed manifests surviving. The flush counts what it
+captured, skipped as durable, too short, or over budget, and what failed.
+The flush is on by default and inert without the disk tier;
+`--prefix-cache-flush-on-shutdown=false` turns it off, and a prefix evicted or
+superseded before its turn is still a cache miss.
 
 Every model served from one cache root shares the node-wide
 `--kv-cache-disk` budget. `--prefix-cache-disk-budget` additionally caps what

@@ -16,7 +16,7 @@ from lib import performance_arms, performance_backends, performance_load, perfor
 from lib.gguf_header import trained_context
 from lib.inference_checks import memory_figures
 from lib.inference_nightly_metrics import contract
-from lib.performance_arms import REQUIRED, capabilities, may_reject, server_args
+from lib.performance_arms import REQUIRED, capabilities, flag_arguments, may_reject, server_args
 from lib.performance_load import (DATASETS, conversation_args, measurements, profile_args, rejection,
                                   request_rate, run_point)
 from lib import performance_report
@@ -693,6 +693,27 @@ class ServerTests(unittest.TestCase):
             server_args(self.skippy, " ".join(REQUIRED) + " --prefill-chunk-size <N>", "/m.gguf",
                         "org/m@rev", 8192, variant)
 
+    def test_a_variant_attaches_a_switchs_value_to_its_flag(self):
+        # Skippy's `--flag[=<VALUE>]` switches refuse a loose value: clap reports it as an
+        # unexpected argument, and the server exits before its first request.
+        variant = dict(self.server, id="v", skippy_flags={
+            "kv-cache-disk": "auto", "prefix-cache-flush-on-shutdown": "false"})
+        help_text = (" ".join(REQUIRED) + " --kv-cache-disk <KV_CACHE_DISK>"
+                     " --prefix-cache-flush-on-shutdown[=<VALUE>]\n")
+        args, applied, missing = server_args(self.skippy, help_text, "/m.gguf", "org/m@rev", 8192, variant)
+        self.assertEqual(args[args.index("--kv-cache-disk") + 1], "auto")
+        self.assertIn("--prefix-cache-flush-on-shutdown=false", args)
+        self.assertNotIn("false", args)
+        self.assertEqual(applied, {"ctx_size": 8192, "kv_cache_disk": "auto",
+                                   "prefix_cache_flush_on_shutdown": "false"})
+        self.assertEqual(missing, ["--generation-concurrency", "--speculative-strategy", "--kv-pool-tokens",
+                                   "--debug"])
+        self.assertEqual(flag_arguments("--prefix-cache-flush-on-shutdown", "true"),
+                         ["--prefix-cache-flush-on-shutdown=true"])
+        self.assertEqual(flag_arguments("--prefix-cache-flush-budget", "1GiB"),
+                         ["--prefix-cache-flush-budget", "1GiB"])
+        self.assertEqual(flag_arguments("--prefill-chunk-size", 2048), ["--prefill-chunk-size", "2048"])
+
     def test_reference_optional_flags_are_probed_and_omissions_recorded(self):
         built = {"label": "reference", "kind": "llama-server", "binary": "/b/llama-server"}
         for help_text in ("", "-kvu", "--alias", "-kvu --alias"):
@@ -1304,7 +1325,7 @@ class CacheRunnerTests(unittest.TestCase):
             ["lanes4-pool32k-l3-disk-off", "lanes4-pool32k-l3-disk-auto"],
             ["lanes4-agentx-shared-disk-off", "lanes4-agentx-shared-disk-auto"],
             ["lanes4-pool32k-l3-disk-auto", "lanes4-pool32k-l3-disk-model-budget"],
-        ]
+            ["lanes4-pool32k-l3-disk-auto-flush-off", "lanes4-pool32k-l3-disk-auto"],        ]
         for group in groups:
             self.assertEqual(performance_plan.comparison(alone, group), "servers", group)
         # Default unnamed campaign remains untouched (all new servers are named-only).
@@ -1458,6 +1479,11 @@ class SplitFormationTests(unittest.TestCase):
                 if role == "leader":
                     self.assertEqual(len(samples), 2)
                     self.assertTrue(all(s["split_admissions_sha256"] == "e" * 64 for s in samples))
+                    self.assertIsNone(samples[0]["restart"])
+                    self.assertIn("stop_s", samples[1]["restart"])
+                    self.assertIn("ready_s", samples[1]["restart"])
+                    self.assertGreaterEqual(samples[1]["restart"]["stop_s"], 0.0)
+                    self.assertGreaterEqual(samples[1]["restart"]["ready_s"], 0.0)
                     self.assertIn(("complete",), actions)
                 else:
                     self.assertEqual(samples, [])

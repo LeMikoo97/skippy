@@ -71,8 +71,9 @@ pub use frontend::{
     LinearProposalSourceOutcome, LinearProposalSourceResponse, LinearProposalSourceTelemetry,
     NativeMtpProposalConfig, NgramExtensionConfig, NgramProposalConfig, NgramProposerKind,
     OpaqueProposalDecisionId, PreviousRequestDefaults, SpeculativeDecodeConfig,
-    SpeechRecognitionBackend, SpeechTranscriber, VerifyWindowConfig, capture_live_request_defaults,
-    embedded_openai_backend, replace_live_request_defaults, restore_live_request_defaults,
+    SpeechRecognitionBackend, SpeechTranscriber, StageShutdown, VerifyWindowConfig,
+    capture_live_request_defaults, embedded_openai_backend, replace_live_request_defaults,
+    restore_live_request_defaults,
 };
 #[cfg(feature = "test-support")]
 pub use frontend::{RegisteredRequestDefaultsProbe, register_request_defaults_probe};

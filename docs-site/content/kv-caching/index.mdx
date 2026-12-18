@@ -143,6 +143,9 @@ status, matched prefix tokens, suffix prefill tokens, and restore source.
 | `prefix_cache_retention_tokens` | Bound attention cells retained after requests finish |
 | `prefill_admission` | Cooperatively batch uncached suffixes, or serialize their prefill |
 | `prefix_cache_record_format` | How a prefix is written to the disk tier: `append-only-delta` (default) chains a capture onto its longest durable ancestor and writes only the tokens beyond it; `full-snapshot` re-exports the whole prefix. |
+| `prefix_cache_flush_on_shutdown` | Flush hot resident prefixes to the disk tier on unload or shutdown. On by default; inert without a disk tier |
+| `prefix_cache_flush_budget` | Capture bytes one shutdown flush may offer. Defaults to 1 GiB |
+| `prefix_cache_flush_timeout` | Milliseconds one shutdown flush may spend; capturing, the durable writer's drain and the scheduler join share the limit. Defaults to 5000 |
 | `prefix_cache_min_tokens` | Avoid recording prefixes below a token threshold |
 | `prefix_cache_stride_tokens` | Set shared-prefix checkpoint spacing |
 | `kv_cache_type_k`, `kv_cache_type_v` | Choose live key/value precision |

@@ -545,10 +545,17 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
                 # what this model needs beyond its weights on this server, so a later plan can size its host
                 memory = memory_figures(log, prefixes)
                 for point in server["points"]:
+                    # How long the stop took (a shutdown flush runs inside it) and how long the
+                    # server took to come back, for the restart point's sample.
+                    restart = None
                     if point.get("restart_before"):
+                        stopped = time.monotonic()
                         stop(process)
+                        stop_s = time.monotonic() - stopped
                         process = start(args, overrides, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream)
+                        opening = time.monotonic()
                         ready(process, 900)
+                        restart = {"stop_s": round(stop_s, 3), "ready_s": round(time.monotonic() - opening, 3)}
                         offload(log, prefixes)
                         memory = memory_figures(log, prefixes)
                     warmup = point.get("warmup_requests", shape["warmup_requests"])
@@ -566,7 +573,7 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
                                     "arm": built["label"],
                                     "server": server["id"], "point": point["id"], "applied": applied,
                                     "unsupported": missing, "metrics": metrics, "rejected": rejected,
-                                    "memory": sample_memory})
+                                    "restart": restart, "memory": sample_memory})
             finally:
                 stop(process)
     finally:

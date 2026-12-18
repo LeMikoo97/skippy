@@ -25,13 +25,21 @@ fn native_spill_queue_full_and_disconnect_release_bytes_and_claims() {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let sender = DurableSpillSender::new(tx, 64);
     let claims = Arc::new(Mutex::new(BTreeSet::new()));
-    for (token, accepted) in [(1, true), (2, false)] {
+    for (token, queued) in [(1, true), (2, false)] {
         let claim = NativeOffloadClaim::acquire(&claims, "native-test", &[token]).unwrap();
-        let reservation = sender.try_reserve(16).unwrap();
-        assert_eq!(
-            sender.send_reserved(pending(token, 16), reservation, claim),
-            accepted
+        let offer = sender.send_reserved(
+            pending(token, 16),
+            sender.try_reserve(16).unwrap(),
+            Some(claim),
         );
+        if queued {
+            assert!(matches!(offer, SpillOffer::Queued), "{offer:?}");
+        } else {
+            // A full queue hands the copy back with its credits; a caller with
+            // nowhere to retry from drops them here.
+            assert!(matches!(offer, SpillOffer::Full { .. }), "{offer:?}");
+        }
+        drop(offer);
         assert_eq!(sender.held_bytes.load(Ordering::Acquire), 16);
         assert_eq!(claims.lock().unwrap().len(), 1);
     }
@@ -41,10 +49,53 @@ fn native_spill_queue_full_and_disconnect_release_bytes_and_claims() {
     drop(active);
     drop(rx);
     let claim = NativeOffloadClaim::acquire(&claims, "native-test", &[1]).unwrap();
-    assert!(!sender.send_reserved(pending(1, 16), sender.try_reserve(16).unwrap(), claim));
+    assert!(matches!(
+        sender.send_reserved(pending(1, 16), sender.try_reserve(16).unwrap(), Some(claim)),
+        SpillOffer::Refused
+    ));
     assert_eq!(sender.held_bytes.load(Ordering::Acquire), 0);
     assert!(claims.lock().unwrap().is_empty());
     assert!(sender.try_reserve(64).is_some());
+}
+
+#[test]
+fn a_full_queue_hands_the_copy_back_without_sleeping_or_losing_its_credits() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let sender = DurableSpillSender::new(tx, 64);
+    let claims = Arc::new(Mutex::new(BTreeSet::new()));
+    let claim = NativeOffloadClaim::acquire(&claims, "native-test", &[1]).unwrap();
+    assert!(matches!(
+        sender.send_reserved(pending(1, 16), sender.try_reserve(16).unwrap(), Some(claim)),
+        SpillOffer::Queued
+    ));
+    let claim = NativeOffloadClaim::acquire(&claims, "native-test", &[2]).unwrap();
+    let started = std::time::Instant::now();
+    let held = sender.send_reserved(pending(2, 16), sender.try_reserve(16).unwrap(), Some(claim));
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "the attempt never waits for room"
+    );
+    let SpillOffer::Full(refused) = held else {
+        panic!("a full queue returns the copy: {held:?}");
+    };
+    let RefusedSpill {
+        pending,
+        reservation,
+        claim,
+    } = *refused;
+    // The returned copy still holds its credits until the caller decides.
+    assert_eq!(sender.held_bytes.load(Ordering::Acquire), 32);
+    assert_eq!(claims.lock().unwrap().len(), 2);
+    // Room appears as the writer takes the first copy; the second then
+    // queues with the same credits, which travel with it into the queue.
+    drop(rx.recv().unwrap());
+    assert_eq!(sender.held_bytes.load(Ordering::Acquire), 16);
+    assert!(matches!(
+        sender.send_reserved(pending, reservation, claim),
+        SpillOffer::Queued
+    ));
+    assert_eq!(sender.held_bytes.load(Ordering::Acquire), 16);
+    assert_eq!(claims.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -53,7 +104,10 @@ fn native_spill_underestimated_payload_releases_reservation_and_claim() {
     let sender = DurableSpillSender::new(tx, 64);
     let claims = Arc::new(Mutex::new(BTreeSet::new()));
     let claim = NativeOffloadClaim::acquire(&claims, "native-test", &[1]).unwrap();
-    assert!(!sender.send_reserved(pending(1, 17), sender.try_reserve(16).unwrap(), claim));
+    assert!(matches!(
+        sender.send_reserved(pending(1, 17), sender.try_reserve(16).unwrap(), Some(claim)),
+        SpillOffer::Refused
+    ));
     assert_eq!(sender.held_bytes.load(Ordering::Acquire), 0);
     assert!(claims.lock().unwrap().is_empty());
     assert!(matches!(
@@ -80,7 +134,10 @@ fn native_spill_blocked_and_refused_write_retains_then_releases_credits() {
     let sender = sender.unwrap();
     let claims = Arc::new(Mutex::new(BTreeSet::new()));
     let claim = NativeOffloadClaim::acquire(&claims, "native-test", &[1]).unwrap();
-    assert!(sender.send_reserved(pending(1, 64), sender.try_reserve(64).unwrap(), claim));
+    assert!(matches!(
+        sender.send_reserved(pending(1, 64), sender.try_reserve(64).unwrap(), Some(claim)),
+        SpillOffer::Queued
+    ));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while received.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(2));

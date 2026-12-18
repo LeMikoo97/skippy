@@ -279,6 +279,8 @@ pub fn local_openai_options(
         args.kv_cache_min_free.as_deref(),
         Some(&config),
     )?;
+    args.settings
+        .apply_default_shutdown_flush(&mut config, disk_cache.is_some());
     args.settings.validate_cache_dependencies(&config)?;
     args.settings.validate_prefill_chunking(&config)?;
     let trace = trace_options_from_otlp_http(args.metrics_otlp_http);

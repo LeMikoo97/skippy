@@ -153,6 +153,56 @@
       }
     },
     {
+      "name": "Native Spark KV cache tests",
+      "group": "Inference",
+      "target": {
+        "executor": "lab",
+        "selector": {
+          "os": {
+            "family": "linux"
+          },
+          "arch": {
+            "in": [
+              "aarch64"
+            ]
+          },
+          "accelerator": {
+            "backend": "cuda",
+            "model": {
+              "in": [
+                "NVIDIA GB10"
+              ]
+            }
+          },
+          "memory": {
+            "system_gib": {
+              "min": 120
+            }
+          },
+          "network": {
+            "in": [
+              "james-lab",
+              "dan-lab"
+            ]
+          }
+        }
+      },
+      "build": "cd ${repo_dir} && just inference-build",
+      "inputs": [],
+      "budget": {
+        "max_usd": 0,
+        "max_duration_s": 3600,
+        "grace_s": 60
+      },
+      "retain": "on_failure",
+      "key": "skippy-cache-tests",
+      "command": "cd \"$JIANYANG_REPO_DIR\" && cargo test --locked -p skippy-cache --lib && cargo test --locked -p skippy-serving --lib kv_integration && cargo test --locked -p skippy-cli --test kv_cache",
+      "env": {
+        "HF_HOME": "/mnt/model-store/huggingface",
+        "HF_HUB_CACHE": "/mnt/model-store/huggingface/hub"
+      }
+    },
+    {
       "name": "Native Spark inference qualification",
       "group": "Inference",
       "target": {

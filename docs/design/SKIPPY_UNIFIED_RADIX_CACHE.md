@@ -188,3 +188,13 @@ Status 2026-12-17: the per-model L3 budget is implemented on
 shared disk root and evict only that model's least recently used records, down
 to its low-water mark; the node-wide `--kv-cache-disk` budget remains the hard
 cap, and the per-model settings are inert while that disk tier is off.
+
+Status (2026-12-17, KV persistence PR1, `feat/kv-flush-on-shutdown`): a model
+unload or server stop now flushes hot resident prefixes to L3 once, on the
+scheduler thread, ordered by recompute cost and bounded by the stage's
+`kv_cache.persistence.shutdown_flush` policy (`bounded`, 1 GiB and 5 s in the
+serving defaults; the protocol policy itself defaults to `disabled`);
+the durable writer drains the queued records before the stage goes away.
+On by default with the disk tier; `--prefix-cache-flush-on-shutdown=false`
+turns it off. Delta capture and chained manifests (PR2), turn-end persistence
+(PR3) and the per-model L3 budget (PR4) remain open.

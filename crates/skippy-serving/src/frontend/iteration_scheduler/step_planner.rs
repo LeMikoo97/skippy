@@ -15,6 +15,7 @@ use skippy_scheduler::step_plan::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const LAST_TOKEN_PRUNE_THRESHOLD: usize = 256;
@@ -73,6 +74,10 @@ impl QueuedView {
 pub(super) struct StepPlannerState {
     policy: SetupAwarePartition,
     cost: OnlineStepCost,
+    /// A copy of `cost` for a reader off this thread, rewritten after every
+    /// observation. The stage's KV integration reads it to price a restore
+    /// against the prefill it saves.
+    published: Option<Arc<RwLock<OnlineStepCost>>>,
     last_token_at: BTreeMap<String, Instant>,
     /// Active shared-prefix checkpoint leaders across steps: `key -> (session_id, boundary, updated_at)`.
     in_flight_prefixes: BTreeMap<PrefixKey, (String, usize, Instant)>,
@@ -101,9 +106,27 @@ impl StepPlannerState {
         Some(Self {
             policy: SetupAwarePartition::new(params),
             cost: OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, ubatch),
+            published: None,
             last_token_at: BTreeMap::new(),
             in_flight_prefixes: BTreeMap::new(),
         })
+    }
+
+    /// Start publishing the cost model to a cell its readers may share,
+    /// now and after every observation from now on. They see the terms the
+    /// policy plans with.
+    pub(super) fn publish_cost(&mut self) -> Arc<RwLock<OnlineStepCost>> {
+        let cell = Arc::new(RwLock::new(self.cost.clone()));
+        self.published = Some(Arc::clone(&cell));
+        cell
+    }
+
+    fn publish(&self) {
+        if let Some(cell) = &self.published {
+            *cell
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = self.cost.clone();
+        }
     }
 
     /// The queued iterations as the step policy sees them, with where each of
@@ -287,6 +310,18 @@ impl StepPlannerState {
         (decision.class == StepClass::CacheCapture).then_some(decision)
     }
 
+    /// Drain the runtime's bounded restore samples into the cost model and
+    /// publish the refreshed restore rate. Called on every idle pass, not
+    /// only when a capture may run: under sustained prompt work no capture
+    /// step would publish, and the restore gate would keep admitting
+    /// restores at a rate the finished observations reject.
+    pub(super) fn observe_restores(&mut self, runtime: &mut RuntimeState) {
+        for sample in runtime.take_restore_samples() {
+            self.cost.observe_restore(&sample.shape, sample.took);
+            self.publish();
+        }
+    }
+
     /// Run the pending capture's next step when the policy admits it, and let
     /// the cost model learn from the restores finished since the last step
     /// and from the step itself. Returns the bytes the step copied; `None`
@@ -301,9 +336,7 @@ impl StepPlannerState {
         queue: &VecDeque<DirectIteration>,
         limits: BatchLimits,
     ) -> Option<u64> {
-        for sample in runtime.take_restore_samples() {
-            self.cost.observe_restore(&sample.shape, sample.took);
-        }
+        self.observe_restores(runtime);
         let Some(offer) = runtime.prefix_capture_offer() else {
             return runtime.run_prefix_capture_step();
         };
@@ -314,6 +347,7 @@ impl StepPlannerState {
         if let Some(copied) = copied {
             self.cost
                 .observe_capture(&CacheCaptureShape { bytes: copied }, took);
+            self.publish();
         }
         copied
     }
@@ -453,6 +487,7 @@ impl StepPlannerState {
             deepest_context: usize::try_from(max_context_tokens).unwrap_or(usize::MAX),
         };
         self.cost.observe(&shape, took);
+        self.publish();
         self.policy.observe(&shape, took);
     }
 
@@ -900,6 +935,42 @@ mod tests {
             planner
                 .run_capture_step(&mut runtime, &empty, limits(4, 2048))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn a_shutdown_capture_step_runs_ahead_of_a_waiting_prompt() {
+        let mut planner =
+            StepPlannerState::for_policy(BatchPolicyKind::ShortestFirst, Some(512), None)
+                .expect("shortest_first creates a step planner");
+        let mut runtime = RuntimeState::new_modelless_for_test(1);
+        runtime.insert_detached_lane_for_test("active");
+        runtime.offer_shutdown_prefix_capture(move |_, _| CaptureStep::Continue {
+            copied: 1 << 20,
+            next: Some(PrefixCaptureShape {
+                tokens: NonZeroUsize::new(512).unwrap(),
+                bytes: NonZeroU64::new(1 << 20).unwrap(),
+                parent_tokens: Some(NonZeroUsize::new(256).unwrap()),
+            }),
+        });
+        // A prompt is waiting and a session is active: either holds every
+        // other capture. The first step lays the capture out and the next
+        // one is priced; both run, and the prompt stays queued.
+        let queued = VecDeque::from([prompt_iter("waiting", 1, 1024, 0, 0, false, true)]);
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_some()
+        );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_some()
+        );
+        assert_eq!(
+            queued.len(),
+            1,
+            "the capture step takes nothing from the queue"
         );
     }
 }
