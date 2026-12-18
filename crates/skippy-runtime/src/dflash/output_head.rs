@@ -2,7 +2,6 @@
 
 use std::num::NonZeroUsize;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
 use skippy_ffi::Opaque;
@@ -12,11 +11,11 @@ use crate::native::StageModelInner;
 
 /// Projects target hidden states `[rows, hidden_width]` through the target
 /// model's output head and returns the argmax token ID per row.
-pub trait TargetOutputHeadProjector: Send {
+pub trait TargetOutputHeadProjector: Send + Sync {
     fn hidden_width(&self) -> NonZeroUsize;
     fn vocabulary_size(&self) -> NonZeroUsize;
     fn project_argmax_into(
-        &mut self,
+        &self,
         hidden: &[f32],
         rows: NonZeroUsize,
         out_tokens: &mut [i32],
@@ -29,11 +28,14 @@ struct NativeHeadHandle {
     argmax_fn: skippy_ffi::SkippyOutputHeadProjectorArgmaxFn,
 }
 
-// SAFETY: Access to `raw` is serialized by `StageModelInner`'s
-// `output_head_projector` mutex, and `StageModelInner::drop` clears
-// `output_head_projector` strictly before `skippy_model_free` releases the
-// target model.
+// SAFETY: `skippy_output_head_projector_argmax` reads only immutable dimensions
+// (`n_embd`, `n_vocab`) before locking `projector->mutex` around all mutable
+// C++ projector state (`graph_cache`, `active_graph`, `backend`, `gallocr`,
+// `host_logits`). `StageModelInner::drop` frees `output_head_projector` via
+// `OnceLock::take` strictly before `skippy_model_free` releases the target
+// model.
 unsafe impl Send for NativeHeadHandle {}
+unsafe impl Sync for NativeHeadHandle {}
 
 impl NativeHeadHandle {
     fn try_open(target_ctx: *const llama_context) -> Result<Option<Self>> {
@@ -62,7 +64,7 @@ impl NativeHeadHandle {
     }
 
     fn project_argmax_into(
-        &mut self,
+        &self,
         hidden: &[f32],
         rows: NonZeroUsize,
         hidden_width: NonZeroUsize,
@@ -141,7 +143,7 @@ impl NativeOutputHeadProjector {
     }
 
     pub(crate) fn project_argmax_batch(
-        &mut self,
+        &self,
         hidden: &[f32],
         rows: usize,
         width: usize,
@@ -174,7 +176,7 @@ impl TargetOutputHeadProjector for NativeOutputHeadProjector {
     }
 
     fn project_argmax_into(
-        &mut self,
+        &self,
         hidden: &[f32],
         rows: NonZeroUsize,
         out_tokens: &mut [i32],
@@ -207,25 +209,25 @@ impl StageModelInner {
         &self,
         target_ctx: *mut Opaque,
     ) -> Result<bool> {
-        let mut guard = self
-            .output_head_projector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_some() {
-            self.has_output_head_projector
-                .store(true, Ordering::Release);
+        if self.output_head_projector.get().is_some() {
             return Ok(true);
         }
-        let opened = NativeOutputHeadProjector::try_open_for_target_ctx(target_ctx)?;
-        let present = opened.is_some();
-        *guard = opened;
-        self.has_output_head_projector
-            .store(present, Ordering::Release);
-        Ok(present)
+        let _guard = self
+            .output_head_projector_init
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.output_head_projector.get().is_some() {
+            return Ok(true);
+        }
+        let Some(opened) = NativeOutputHeadProjector::try_open_for_target_ctx(target_ctx)? else {
+            return Ok(false);
+        };
+        let _ = self.output_head_projector.set(opened);
+        Ok(true)
     }
 
     pub(crate) fn has_output_head_projector(&self) -> bool {
-        self.has_output_head_projector.load(Ordering::Acquire)
+        self.output_head_projector.get().is_some()
     }
 
     pub(crate) fn project_output_head_into(
@@ -235,12 +237,9 @@ impl StageModelInner {
         width: NonZeroUsize,
         out_tokens: &mut [i32],
     ) -> Result<()> {
-        let mut guard = self
+        let projector = self
             .output_head_projector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let projector = guard
-            .as_mut()
+            .get()
             .context("no native output-head projector attached for batched DFlash projection")?;
         if width != projector.hidden_width() {
             bail!(
@@ -257,12 +256,9 @@ impl StageModelInner {
         rows: usize,
         width: usize,
     ) -> Result<Vec<i32>> {
-        let mut guard = self
+        let projector = self
             .output_head_projector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let projector = guard
-            .as_mut()
+            .get()
             .context("no native output-head projector attached for batched DFlash projection")?;
         projector.project_argmax_batch(hidden, rows, width)
     }

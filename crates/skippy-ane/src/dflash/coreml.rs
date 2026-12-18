@@ -18,7 +18,7 @@ use objc2_foundation::NSString;
 use super::super::profile::DFlashProfile;
 use crate::coreml_common::{
     ReusableArray, build_input_provider, build_output_options, load_ane_function, provider_ref,
-    read_fp16_output_as_f32, read_int32_output, validate_input_shapes,
+    validate_input_shapes,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,8 +38,8 @@ pub(super) enum PredictOutput {
 }
 
 enum BucketOutput {
-    Tokens(#[allow(dead_code)] ReusableArray),
-    HiddenStates(#[allow(dead_code)] ReusableArray),
+    Tokens(ReusableArray),
+    HiddenStates(ReusableArray),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +53,6 @@ struct ProposeBucketModel {
     batch_lanes: usize,
     rows: usize,
     width: usize,
-    output_kind: OutputKind,
     model: Retained<MLModel>,
 }
 
@@ -66,7 +65,7 @@ struct ProposeBucketScratch {
     input_q_cos: ReusableArray,
     input_q_sin: ReusableArray,
     input_mask: ReusableArray,
-    _output: BucketOutput,
+    output: BucketOutput,
     provider: Retained<MLDictionaryFeatureProvider>,
     options: Retained<MLPredictionOptions>,
 }
@@ -122,11 +121,25 @@ impl CoreMlLaneState {
     }
 }
 
+struct StateName {
+    label: String,
+    ns: Retained<NSString>,
+}
+
+impl StateName {
+    fn new(label: String) -> Self {
+        let ns = NSString::from_str(&label);
+        Self { label, ns }
+    }
+}
+
 pub(super) struct LiveCoreMlModels {
     output_kind: OutputKind,
     context: usize,
     kv_heads: Vec<usize>,
     head_width: usize,
+    b1_kv_names: Vec<[StateName; 2]>,
+    batched_kv_names: Vec<(usize, Vec<[StateName; 2]>)>,
     buckets: Vec<ProposeBucketModel>,
     batched_buckets: Vec<ProposeBucketModel>,
     ingest: Option<Retained<MLModel>>,
@@ -325,11 +338,36 @@ impl CoreMlModels {
                 });
             }
 
+            let b1_kv_names: Vec<[StateName; 2]> = (0..kv_heads.len())
+                .map(|layer_idx| {
+                    [
+                        StateName::new(format!("k{layer_idx}")),
+                        StateName::new(format!("v{layer_idx}")),
+                    ]
+                })
+                .collect();
+            let batched_kv_names: Vec<(usize, Vec<[StateName; 2]>)> = distinct_batches
+                .iter()
+                .map(|&batch_lanes| {
+                    let per_layer = (0..kv_heads.len())
+                        .map(|layer_idx| {
+                            [
+                                StateName::new(format!("k{layer_idx}_b{batch_lanes}")),
+                                StateName::new(format!("v{layer_idx}_b{batch_lanes}")),
+                            ]
+                        })
+                        .collect();
+                    (batch_lanes, per_layer)
+                })
+                .collect();
+
             let models = Self::Live(LiveCoreMlModels {
                 output_kind,
                 context,
                 kv_heads,
                 head_width: profile.head_width,
+                b1_kv_names,
+                batched_kv_names,
                 buckets,
                 batched_buckets,
                 ingest,
@@ -575,7 +613,6 @@ impl CoreMlModels {
                 let state = lane_state.live_state()?;
                 let rows = bucket.rows;
                 let width = bucket.width;
-                let output_kind = bucket.output_kind;
                 autoreleasepool(|_| {
                     bucket_scratch.input_features.write_fp16_bits(features)?;
                     bucket_scratch.input_write.write_fp16_bits(write)?;
@@ -595,16 +632,17 @@ impl CoreMlModels {
                             )
                     }
                     .map_err(|error| anyhow!("Core ML DFlash prediction failed: {error:?}"))?;
-                    match output_kind {
-                        OutputKind::Tokens => Ok(PredictOutput::Tokens(read_int32_output(
-                            &output,
-                            "tokens",
-                            &[1, 1, rows - 1],
+                    match &bucket_scratch.output {
+                        BucketOutput::Tokens(backing) => Ok(PredictOutput::Tokens(
+                            backing.read_int32_output(&output, "tokens", "ANE draft")?,
+                        )),
+                        BucketOutput::HiddenStates(backing) => read_hidden_output(
+                            backing,
+                            output.as_ref(),
+                            rows - 1,
+                            width,
                             "ANE draft",
-                        )?)),
-                        OutputKind::HiddenStates => {
-                            read_hidden_output(output.as_ref(), rows - 1, width, "ANE draft")
-                        }
+                        ),
                     }
                 })
             }
@@ -663,7 +701,6 @@ impl CoreMlModels {
                     .context("ANE draft batched MLState missing")?;
                 let rows = bucket.rows;
                 let width = bucket.width;
-                let output_kind = bucket.output_kind;
                 let out_rows = rows - 1;
                 autoreleasepool(|_| {
                     sync_kv_states_in(
@@ -701,8 +738,8 @@ impl CoreMlModels {
                         &mut scratch.state_staging,
                     )?;
                     unpack_batched_outputs(
+                        &bucket_scratch.output,
                         output.as_ref(),
-                        output_kind,
                         batch_lanes,
                         out_rows,
                         width,
@@ -736,25 +773,21 @@ impl CoreMlModels {
 }
 
 fn read_hidden_output(
+    backing: &ReusableArray,
     output: &objc2::runtime::ProtocolObject<dyn objc2_core_ml::MLFeatureProvider>,
     out_rows: usize,
     width: usize,
     label: &str,
 ) -> Result<PredictOutput> {
-    let mut planar = vec![0.0f32; width * out_rows];
-    read_fp16_output_as_f32(
+    let mut row_major = vec![0.0f32; out_rows * width];
+    backing.read_fp16_planar_to_row_major_f32(
         output,
         "draft_hidden",
-        &[1, width, 1, out_rows],
-        &mut planar,
+        out_rows,
+        width,
+        &mut row_major,
         label,
     )?;
-    let mut row_major = vec![0.0f32; out_rows * width];
-    for c in 0..width {
-        for r in 0..out_rows {
-            row_major[r * width + c] = planar[c * out_rows + r];
-        }
-    }
     Ok(PredictOutput::HiddenStates {
         rows: out_rows,
         width,
@@ -763,50 +796,40 @@ fn read_hidden_output(
 }
 
 fn unpack_batched_outputs(
+    backing: &BucketOutput,
     output: &objc2::runtime::ProtocolObject<dyn objc2_core_ml::MLFeatureProvider>,
-    output_kind: OutputKind,
     batch_lanes: usize,
     out_rows: usize,
     width: usize,
 ) -> Result<Vec<PredictOutput>> {
-    let total_out_rows = batch_lanes * out_rows;
-    match output_kind {
-        OutputKind::Tokens => {
-            let tokens = read_int32_output(
-                output,
-                "tokens",
-                &[1, 1, total_out_rows],
-                "ANE draft batched",
-            )?;
+    match backing {
+        BucketOutput::Tokens(arr) => {
+            let tokens = arr.read_int32_output(output, "tokens", "ANE draft batched")?;
             Ok(tokens
                 .chunks_exact(out_rows)
                 .map(|chunk| PredictOutput::Tokens(chunk.to_vec()))
                 .collect())
         }
-        OutputKind::HiddenStates => {
-            let mut planar = vec![0.0f32; width * total_out_rows];
-            read_fp16_output_as_f32(
+        BucketOutput::HiddenStates(arr) => {
+            let mut per_lane_bufs: Vec<Vec<f32>> = (0..batch_lanes)
+                .map(|_| vec![0.0f32; out_rows * width])
+                .collect();
+            arr.read_fp16_planar_to_row_major_f32_batched(
                 output,
                 "draft_hidden",
-                &[1, width, 1, total_out_rows],
-                &mut planar,
+                out_rows,
+                width,
+                &mut per_lane_bufs,
                 "ANE draft batched",
             )?;
-            let mut per_lane = Vec::with_capacity(batch_lanes);
-            for lane in 0..batch_lanes {
-                let mut row_major = vec![0.0f32; out_rows * width];
-                for c in 0..width {
-                    for r in 0..out_rows {
-                        row_major[r * width + c] = planar[c * total_out_rows + lane * out_rows + r];
-                    }
-                }
-                per_lane.push(PredictOutput::HiddenStates {
+            Ok(per_lane_bufs
+                .into_iter()
+                .map(|data| PredictOutput::HiddenStates {
                     rows: out_rows,
                     width,
-                    data: row_major,
-                });
-            }
-            Ok(per_lane)
+                    data,
+                })
+                .collect())
         }
     }
 }
@@ -818,27 +841,33 @@ fn sync_kv_states_in(
     batch_lanes: usize,
     staging: &mut [u16],
 ) -> Result<()> {
+    let batched_names = live
+        .batched_kv_names
+        .iter()
+        .find_map(|(b, names)| (*b == batch_lanes).then_some(names.as_slice()))
+        .context("ANE draft batched state names missing")?;
     for (layer_idx, &kv_heads) in live.kv_heads.iter().enumerate() {
         let lane_elems = kv_heads * live.context * live.head_width;
         let batched_elems = batch_lanes * lane_elems;
         let buf = staging
             .get_mut(..batched_elems)
             .context("ANE draft batched state staging buffer too small")?;
-        for kind in ["k", "v"] {
-            let b1_name = format!("{kind}{layer_idx}");
-            let batched_name = format!("{kind}{layer_idx}_b{batch_lanes}");
+        for (b1_name, batched_name) in live.b1_kv_names[layer_idx]
+            .iter()
+            .zip(&batched_names[layer_idx])
+        {
             for (slot, lane_state) in lane_states.iter().enumerate() {
                 let state = lane_state.live_state()?;
                 read_state_fp16(
                     state,
-                    &b1_name,
+                    b1_name,
                     &[kv_heads, live.context, live.head_width],
                     &mut buf[slot * lane_elems..(slot + 1) * lane_elems],
                 )?;
             }
             write_state_fp16(
                 batched_state,
-                &batched_name,
+                batched_name,
                 &[batch_lanes * kv_heads, live.context, live.head_width],
                 buf,
             )?;
@@ -854,18 +883,24 @@ fn sync_kv_states_out(
     batch_lanes: usize,
     staging: &mut [u16],
 ) -> Result<()> {
+    let batched_names = live
+        .batched_kv_names
+        .iter()
+        .find_map(|(b, names)| (*b == batch_lanes).then_some(names.as_slice()))
+        .context("ANE draft batched state names missing")?;
     for (layer_idx, &kv_heads) in live.kv_heads.iter().enumerate() {
         let lane_elems = kv_heads * live.context * live.head_width;
         let batched_elems = batch_lanes * lane_elems;
         let buf = staging
             .get_mut(..batched_elems)
             .context("ANE draft batched state staging buffer too small")?;
-        for kind in ["k", "v"] {
-            let b1_name = format!("{kind}{layer_idx}");
-            let batched_name = format!("{kind}{layer_idx}_b{batch_lanes}");
+        for (b1_name, batched_name) in live.b1_kv_names[layer_idx]
+            .iter()
+            .zip(&batched_names[layer_idx])
+        {
             read_state_fp16(
                 batched_state,
-                &batched_name,
+                batched_name,
                 &[batch_lanes * kv_heads, live.context, live.head_width],
                 buf,
             )?;
@@ -873,7 +908,7 @@ fn sync_kv_states_out(
                 let state = lane_state.live_state()?;
                 write_state_fp16(
                     state,
-                    &b1_name,
+                    b1_name,
                     &[kv_heads, live.context, live.head_width],
                     &buf[slot * lane_elems..(slot + 1) * lane_elems],
                 )?;
@@ -913,20 +948,21 @@ fn read_3d_state_strides(
 
 fn read_state_fp16(
     state: &MLState,
-    name: &str,
+    name: &StateName,
     expected_shape: &[usize; 3],
     dst: &mut [u16],
 ) -> Result<()> {
+    let label = name.label.as_str();
     let expected_count = expected_shape[0] * expected_shape[1] * expected_shape[2];
     if dst.len() != expected_count {
-        bail!("ANE draft state {name} read destination length mismatch");
+        bail!("ANE draft state {label} read destination length mismatch");
     }
     let result: RefCell<Result<()>> = RefCell::new(Ok(()));
     let dst_cell = RefCell::new(dst);
     let state_block = StackBlock::new(|array_ptr: NonNull<MLMultiArray>| {
         let array = unsafe { array_ptr.as_ref() };
         let res = (|| -> Result<()> {
-            let strides = read_3d_state_strides(array, expected_shape, name)?;
+            let strides = read_3d_state_strides(array, expected_shape, label)?;
             let inner_ok = RefCell::new(false);
             let inner_ok_ref = &inner_ok;
             let dst_ref = &dst_cell;
@@ -953,31 +989,32 @@ fn read_state_fp16(
                 });
             unsafe { array.getBytesWithHandler(&bytes_block) };
             if !inner_ok.into_inner() {
-                bail!("ANE draft state {name} buffer shorter than strides require");
+                bail!("ANE draft state {label} buffer shorter than strides require");
             }
             Ok(())
         })();
         *result.borrow_mut() = res;
     });
-    unsafe { state.getMultiArrayForStateNamed_handler(&NSString::from_str(name), &state_block) };
+    unsafe { state.getMultiArrayForStateNamed_handler(&name.ns, &state_block) };
     result.into_inner()
 }
 
 fn write_state_fp16(
     state: &MLState,
-    name: &str,
+    name: &StateName,
     expected_shape: &[usize; 3],
     src: &[u16],
 ) -> Result<()> {
+    let label = name.label.as_str();
     let expected_count = expected_shape[0] * expected_shape[1] * expected_shape[2];
     if src.len() != expected_count {
-        bail!("ANE draft state {name} write source length mismatch");
+        bail!("ANE draft state {label} write source length mismatch");
     }
     let result: RefCell<Result<()>> = RefCell::new(Ok(()));
     let state_block = StackBlock::new(|array_ptr: NonNull<MLMultiArray>| {
         let array = unsafe { array_ptr.as_ref() };
         let res = (|| -> Result<()> {
-            let strides = read_3d_state_strides(array, expected_shape, name)?;
+            let strides = read_3d_state_strides(array, expected_shape, label)?;
             let inner_ok = RefCell::new(false);
             let inner_ok_ref = &inner_ok;
             let bytes_block = StackBlock::new(
@@ -1003,13 +1040,13 @@ fn write_state_fp16(
             );
             unsafe { array.getMutableBytesWithHandler(&bytes_block) };
             if !inner_ok.into_inner() {
-                bail!("ANE draft state {name} mutable buffer shorter than strides require");
+                bail!("ANE draft state {label} mutable buffer shorter than strides require");
             }
             Ok(())
         })();
         *result.borrow_mut() = res;
     });
-    unsafe { state.getMultiArrayForStateNamed_handler(&NSString::from_str(name), &state_block) };
+    unsafe { state.getMultiArrayForStateNamed_handler(&name.ns, &state_block) };
     result.into_inner()
 }
 
@@ -1114,7 +1151,6 @@ fn open_propose_bucket(
         batch_lanes,
         rows,
         width: profile.width,
-        output_kind,
         model,
     })
 }
@@ -1192,7 +1228,7 @@ fn allocate_propose_scratch(
         input_q_cos,
         input_q_sin,
         input_mask,
-        _output: bucket_output,
+        output: bucket_output,
         provider,
         options,
     })
@@ -1323,6 +1359,7 @@ fn validate_shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coreml_common::read_fp16_output_as_f32;
     use half::f16;
 
     #[test]

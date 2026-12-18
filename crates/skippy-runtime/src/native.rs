@@ -140,10 +140,11 @@ pub(crate) struct StageModelInner {
     /// Target-layer capture for a split DFlash draft on a later stage.
     dflash_capture: Option<SharedDFlashCapture>,
     /// Native target output-head projector borrowing `raw`'s model weights.
-    /// Cleared strictly before `skippy_model_free`.
+    /// Initialised lazily under `output_head_projector_init`, read lock-free
+    /// on the hot path, and cleared strictly before `skippy_model_free`.
     pub(crate) output_head_projector:
-        std::sync::Mutex<Option<crate::dflash::output_head::NativeOutputHeadProjector>>,
-    pub(crate) has_output_head_projector: std::sync::atomic::AtomicBool,
+        std::sync::OnceLock<crate::dflash::output_head::NativeOutputHeadProjector>,
+    pub(crate) output_head_projector_init: std::sync::Mutex<()>,
     receipt_recorder: receipts::InstalledRecorder,
 }
 
@@ -279,8 +280,8 @@ impl StageModel {
                 bighead_lora: None,
                 dflash: None,
                 dflash_capture: None,
-                output_head_projector: std::sync::Mutex::new(None),
-                has_output_head_projector: std::sync::atomic::AtomicBool::new(false),
+                output_head_projector: std::sync::OnceLock::new(),
+                output_head_projector_init: std::sync::Mutex::new(()),
                 receipt_recorder: Default::default(),
             }),
             media: None,
@@ -456,8 +457,8 @@ impl StageModel {
                 bighead_lora: None,
                 dflash: None,
                 dflash_capture: None,
-                output_head_projector: std::sync::Mutex::new(None),
-                has_output_head_projector: std::sync::atomic::AtomicBool::new(false),
+                output_head_projector: std::sync::OnceLock::new(),
+                output_head_projector_init: std::sync::Mutex::new(()),
                 receipt_recorder: Default::default(),
             }),
             media: None,
@@ -1466,12 +1467,7 @@ impl Drop for StageModelInner {
         // model's context/model. Free them strictly before `skippy_model_free`.
         self.dflash.take();
         self.dflash_capture.take();
-        self.has_output_head_projector
-            .store(false, std::sync::atomic::Ordering::Release);
-        *self
-            .output_head_projector
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        drop(self.output_head_projector.take());
         // llama.cpp adapters are associated with their base model and must be
         // freed while it is still live.
         drop(self.bighead_lora.take());

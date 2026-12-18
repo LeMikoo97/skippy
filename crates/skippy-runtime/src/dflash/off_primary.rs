@@ -119,7 +119,7 @@ pub struct UncommittedOffPrimaryDraft {
     link_generation: u64,
     seq_id: i32,
     ane_lane_generation: u64,
-    abort: Arc<dyn OffPrimaryLaneAbort>,
+    abort: Option<Arc<dyn OffPrimaryLaneAbort>>,
     anchor_position: u64,
     can_propose: bool,
     consumed_pending: bool,
@@ -161,7 +161,7 @@ impl UncommittedOffPrimaryDraft {
             link_generation,
             seq_id,
             ane_lane_generation,
-            abort,
+            abort: Some(abort),
             anchor_position,
             can_propose,
             consumed_pending,
@@ -236,7 +236,10 @@ impl UncommittedOffPrimaryDraft {
     /// extracts its commit payload and abort handle.
     pub(crate) fn disarm_and_take(mut self) -> DisarmedOffPrimaryDraft {
         self.committed = true;
-        let abort = Arc::clone(&self.abort);
+        let abort = self
+            .abort
+            .take()
+            .expect("uncommitted off-primary draft holds abort handle until disarmed");
         let ingest_receipt = self.ingest_receipt.take();
         let output = std::mem::replace(&mut self.output, Ok(None));
         DisarmedOffPrimaryDraft {
@@ -256,8 +259,10 @@ impl UncommittedOffPrimaryDraft {
 
 impl Drop for UncommittedOffPrimaryDraft {
     fn drop(&mut self) {
-        if !self.committed {
-            self.abort.abort_lane(self.seq_id, self.ane_lane_generation);
+        if !self.committed
+            && let Some(abort) = self.abort.take()
+        {
+            abort.abort_lane(self.seq_id, self.ane_lane_generation);
         }
     }
 }

@@ -276,9 +276,8 @@ pub(super) struct PreparedAneDraft {
 }
 
 impl PreparedAneDraft {
-    fn stale_uncommitted(&self) -> UncommittedOffPrimaryDraft {
-        let abort: Arc<dyn OffPrimaryLaneAbort> =
-            Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
+    fn stale_uncommitted(self) -> UncommittedOffPrimaryDraft {
+        let abort: Arc<dyn OffPrimaryLaneAbort> = self.ane;
         UncommittedOffPrimaryDraft::new(
             self.link_id,
             self.expected_link_generation,
@@ -296,13 +295,11 @@ impl PreparedAneDraft {
     }
 
     fn ane_outcome_to_uncommitted(
-        &self,
+        self,
         pending_end: Option<u64>,
         raw: Result<Option<AneBodyOutcome>>,
         cancel: Option<&AtomicBool>,
     ) -> UncommittedOffPrimaryDraft {
-        let abort: Arc<dyn OffPrimaryLaneAbort> =
-            Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
         let mut ingest_receipt = None;
         let mut compute_us = 0;
         let output = raw.and_then(|maybe_outcome| match maybe_outcome {
@@ -367,6 +364,7 @@ impl PreparedAneDraft {
             }
             None => Ok(None),
         });
+        let abort: Arc<dyn OffPrimaryLaneAbort> = self.ane;
         UncommittedOffPrimaryDraft::new(
             self.link_id,
             self.expected_link_generation,
@@ -411,11 +409,9 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
 
     fn execute(self: Box<Self>, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft {
         if self.live_link_generation.load(Ordering::Acquire) != self.expected_link_generation {
-            return self.stale_uncommitted();
+            return (*self).stale_uncommitted();
         }
         if !self.can_propose {
-            let abort: Arc<dyn OffPrimaryLaneAbort> =
-                Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
             let mut ingest_receipt = None;
             let mut compute_us = 0;
             let output = if let Some(pending) = self.pending.as_ref() {
@@ -441,6 +437,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             } else {
                 Ok(None)
             };
+            let abort: Arc<dyn OffPrimaryLaneAbort> = self.ane;
             return UncommittedOffPrimaryDraft::new(
                 self.link_id,
                 self.expected_link_generation,
@@ -473,7 +470,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             self.max_drafts,
             cancel,
         );
-        self.ane_outcome_to_uncommitted(pending_end, raw, cancel)
+        (*self).ane_outcome_to_uncommitted(pending_end, raw, cancel)
     }
 
     fn execute_batch(
@@ -517,7 +514,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
         for (idx, mut draft, item_cancel) in ane_lanes {
             if draft.live_link_generation.load(Ordering::Acquire) != draft.expected_link_generation
             {
-                slots[idx] = Some(draft.stale_uncommitted());
+                slots[idx] = Some((*draft).stale_uncommitted());
                 continue;
             }
             if !draft.can_propose || !ptr::eq(Arc::as_ptr(&draft.ane), ane_ptr) {
@@ -554,7 +551,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
                 let raw = outcomes
                     .next()
                     .unwrap_or_else(|| Err(anyhow!("missing ANE batch lane outcome")));
-                let uncommitted = lane.draft.ane_outcome_to_uncommitted(
+                let uncommitted = (*lane.draft).ane_outcome_to_uncommitted(
                     lane.pending_end,
                     raw,
                     lane.cancel.as_deref(),

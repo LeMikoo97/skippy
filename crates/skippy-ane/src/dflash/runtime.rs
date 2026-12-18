@@ -56,6 +56,112 @@ struct FeatureRow {
     values: Vec<u16>,
 }
 
+struct PendingFeatureQueue {
+    rows: VecDeque<FeatureRow>,
+    recycled: Vec<Vec<u16>>,
+}
+
+impl PendingFeatureQueue {
+    fn new() -> Self {
+        Self {
+            rows: VecDeque::new(),
+            recycled: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn get(&self, index: usize) -> Option<&FeatureRow> {
+        self.rows.get(index)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, FeatureRow> {
+        self.rows.iter()
+    }
+
+    #[cfg(test)]
+    fn front(&self) -> Option<&FeatureRow> {
+        self.rows.front()
+    }
+
+    #[cfg(test)]
+    fn back(&self) -> Option<&FeatureRow> {
+        self.rows.back()
+    }
+
+    fn iter_prefix(&self, count: usize) -> impl Iterator<Item = &FeatureRow> {
+        self.rows.iter().take(count)
+    }
+
+    fn push_f32_row(&mut self, position: i32, values: &[f32], context: usize) {
+        if context == 0 {
+            return;
+        }
+        let mut buf = if self.rows.len() >= context {
+            self.rows
+                .pop_front()
+                .map(|row| row.values)
+                .unwrap_or_else(|| Vec::with_capacity(values.len()))
+        } else {
+            self.recycled
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(values.len()))
+        };
+        buf.clear();
+        buf.extend(values.iter().map(|&value| f16::from_f32(value).to_bits()));
+        self.rows.push_back(FeatureRow {
+            position,
+            values: buf,
+        });
+        while self.rows.len() > context {
+            if let Some(dropped) = self.rows.pop_front() {
+                self.recycled.push(dropped.values);
+            }
+        }
+    }
+
+    fn consume_front(&mut self, count: usize) {
+        let take = count.min(self.rows.len());
+        for row in self.rows.drain(..take) {
+            self.recycled.push(row.values);
+        }
+    }
+
+    fn clear(&mut self) {
+        for row in self.rows.drain(..) {
+            self.recycled.push(row.values);
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&FeatureRow) -> bool) {
+        let mut i = 0;
+        while i < self.rows.len() {
+            if keep(&self.rows[i]) {
+                i += 1;
+            } else if let Some(removed) = self.rows.remove(i) {
+                self.recycled.push(removed.values);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<usize> for PendingFeatureQueue {
+    type Output = FeatureRow;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.rows[index]
+    }
+}
+
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
 impl<'a> WaiterGuard<'a> {
@@ -207,7 +313,7 @@ impl<T: Send> Drop for DirectExecSlot<T> {
 }
 
 struct AneLane {
-    pending: VecDeque<FeatureRow>,
+    pending: PendingFeatureQueue,
     slots: Vec<Option<i32>>,
     coreml_state: CoreMlLaneState,
 }
@@ -823,6 +929,8 @@ struct BatchedProposeScratchBuffers {
     q_cos: Vec<u16>,
     q_sin: Vec<u16>,
     mask: Vec<u16>,
+    lane_propose: ProposeScratchBuffers,
+    staged_slots: Vec<Vec<Option<i32>>>,
 }
 
 impl BatchedProposeScratchBuffers {
@@ -835,6 +943,7 @@ impl BatchedProposeScratchBuffers {
         let feature_width = profile
             .feature_width()
             .context("invalid DFlash feature width")?;
+        let lane_propose = ProposeScratchBuffers::new(context, rows, profile)?;
         Ok(Self {
             rows,
             features: vec![0u16; feature_width * batch_lanes * rows],
@@ -845,6 +954,8 @@ impl BatchedProposeScratchBuffers {
             q_cos: vec![0u16; batch_lanes * rows * profile.rotary_width],
             q_sin: vec![0u16; batch_lanes * rows * profile.rotary_width],
             mask: vec![f16::MIN.to_bits(); batch_lanes * rows * (context + rows)],
+            lane_propose,
+            staged_slots: vec![vec![None; context]; batch_lanes],
         })
     }
 }
@@ -852,7 +963,6 @@ impl BatchedProposeScratchBuffers {
 struct ScratchBuffers {
     anchor: Vec<u16>,
     slots: Vec<Option<i32>>,
-    pending_rows: Vec<FeatureRow>,
     propose: Vec<ProposeScratchBuffers>,
     batched_propose: Vec<BatchedProposeScratchBuffers>,
     ingest: Option<IngestScratchBuffers>,
@@ -882,7 +992,6 @@ impl ScratchBuffers {
         Ok(Self {
             anchor: vec![0u16; profile.width],
             slots: vec![None; context],
-            pending_rows: Vec::with_capacity(context),
             propose,
             batched_propose,
             ingest,
@@ -1376,7 +1485,7 @@ impl AneDraft {
             .into_iter()
             .map(|coreml_state| {
                 LaneSlot::new(AneLane {
-                    pending: VecDeque::new(),
+                    pending: PendingFeatureQueue::new(),
                     slots: vec![None; context],
                     coreml_state,
                 })
@@ -2099,27 +2208,16 @@ impl AneDraft {
         };
         let width = self.profile.width;
         let rotary_width = self.profile.rotary_width;
-        let mut staged_slots = Vec::with_capacity(batch_b);
-        let mut solo_propose =
-            match ProposeScratchBuffers::new(self.context, bucket_rows, &self.profile) {
-                Ok(buf) => buf,
-                Err(err) => {
-                    let msg = format!("{err}");
-                    for (item, _) in active {
-                        results[item.idx] = Some(Err(anyhow!("{msg}")));
-                    }
-                    return;
-                }
-            };
+        let batched_buf = &mut scratch.host.batched_propose[batched_idx];
 
         for (slot_idx, (item, lane)) in active.iter_mut().enumerate() {
-            scratch.host.slots.copy_from_slice(&lane.slots);
-            let contiguous_pending = lane.pending.make_contiguous();
+            let slot_buf = &mut batched_buf.staged_slots[slot_idx];
+            slot_buf.copy_from_slice(&lane.slots);
             if let Err(err) = self.prepare_lane_propose_inputs(
-                &mut scratch.host.slots,
-                &mut solo_propose,
+                slot_buf,
+                &mut batched_buf.lane_propose,
                 item.anchor_position,
-                contiguous_pending,
+                lane.pending.iter_prefix(lane.pending.len()),
             ) {
                 results[item.idx] = Some(Err(err));
                 break;
@@ -2131,9 +2229,8 @@ impl AneDraft {
                 results[item.idx] = Some(Err(err));
                 break;
             }
-            staged_slots.push(scratch.host.slots.clone());
 
-            let batched_buf = &mut scratch.host.batched_propose[batched_idx];
+            let solo_propose = &batched_buf.lane_propose;
             for c in 0..feature_width {
                 let src_off = c * bucket_rows;
                 let dst_off = c * (batch_b * bucket_rows) + slot_idx * bucket_rows;
@@ -2195,12 +2292,13 @@ impl AneDraft {
                 #[cfg(feature = "ane-scheduler")]
                 self.resident_warm.store(true, Ordering::Relaxed);
                 let compute_elapsed = compute_started.elapsed();
+                let staged_slots = &scratch.host.batched_propose[batched_idx].staged_slots;
                 for (((item, mut lane), raw), (new_slots, ingest_elapsed)) in active
                     .into_iter()
                     .zip(raw_outputs)
-                    .zip(staged_slots.into_iter().zip(ingest_elapsed_per_lane))
+                    .zip(staged_slots.iter().zip(ingest_elapsed_per_lane))
                 {
-                    lane.slots.copy_from_slice(&new_slots);
+                    lane.slots.copy_from_slice(new_slots);
                     lane.pending.clear();
                     let pending = PendingAneProposal {
                         raw,
@@ -2232,29 +2330,21 @@ impl AneDraft {
         lane: &mut AneLane,
         bucket_rows: usize,
     ) -> Result<()> {
-        let mut pending_rows = std::mem::take(&mut scratch.host.pending_rows);
-        let res = crate::trace_span("ane.dflash.ingest", || -> Result<()> {
+        crate::trace_span("ane.dflash.ingest", || -> Result<()> {
             if let Some(chunk_rows) = scratch.host.ingest.as_ref().map(|ing| ing.rows) {
                 while lane.pending.len() > bucket_rows {
                     let take = lane.pending.len().min(chunk_rows);
-                    pending_rows.clear();
-                    pending_rows.extend(lane.pending.drain(..take));
-                    self.run_ingest_chunk(scratch, lane, &pending_rows)?;
+                    self.run_ingest_chunk(scratch, lane, take)?;
                 }
             } else {
                 let fallback_idx = self.coreml.bucket_index_for(bucket_rows.saturating_sub(1));
                 let fallback_rows = scratch.host.propose[fallback_idx].rows;
                 while lane.pending.len() > bucket_rows {
-                    pending_rows.clear();
-                    pending_rows.extend(lane.pending.drain(..fallback_rows));
-                    let _ = self.run_predict(scratch, lane, fallback_idx, 0, 0, &pending_rows)?;
+                    self.run_predict(scratch, lane, fallback_idx, 0, 0, fallback_rows)?;
                 }
             }
             Ok(())
-        });
-        pending_rows.clear();
-        scratch.host.pending_rows = pending_rows;
-        res
+        })
     }
 
     fn run_solo_request(&self, item: ValidBatchRequest) -> Result<Option<AneBodyProposal>> {
@@ -2352,56 +2442,47 @@ impl AneDraft {
             .min(self.max_proposals);
         let bucket_index = self.coreml.bucket_index_for(needed_tokens);
         let bucket_rows = scratch.host.propose[bucket_index].rows;
-        let mut pending_rows = std::mem::take(&mut scratch.host.pending_rows);
         let ingest_elapsed = if lane.pending.len() > bucket_rows {
             let started = Instant::now();
-            let ingest_res = crate::trace_span("ane.dflash.ingest", || -> Result<()> {
+            crate::trace_span("ane.dflash.ingest", || -> Result<()> {
                 if let Some(chunk_rows) = scratch.host.ingest.as_ref().map(|ing| ing.rows) {
                     while lane.pending.len() > bucket_rows {
                         let take = lane.pending.len().min(chunk_rows);
-                        pending_rows.clear();
-                        pending_rows.extend(lane.pending.drain(..take));
-                        self.run_ingest_chunk(scratch, lane, &pending_rows)?;
+                        self.run_ingest_chunk(scratch, lane, take)?;
                     }
                 } else {
                     while lane.pending.len() > bucket_rows {
-                        pending_rows.clear();
-                        pending_rows.extend(lane.pending.drain(..bucket_rows));
-                        let after = pending_rows.last().expect("nonempty chunk").position + 1;
+                        let after = lane
+                            .pending
+                            .get(bucket_rows - 1)
+                            .expect("nonempty chunk")
+                            .position
+                            + 1;
                         let _ = self.run_predict(
                             scratch,
                             lane,
                             bucket_index,
                             after,
                             self.profile.mask_token as i32,
-                            &pending_rows,
+                            bucket_rows,
                         )?;
                     }
                 }
                 Ok(())
-            });
-            if let Err(err) = ingest_res {
-                pending_rows.clear();
-                scratch.host.pending_rows = pending_rows;
-                return Err(err);
-            }
+            })?;
             started.elapsed()
         } else {
             Duration::ZERO
         };
-        pending_rows.clear();
-        pending_rows.extend(lane.pending.drain(..));
-        let outcome = self.run_predict(
+        let remaining = lane.pending.len();
+        let raw = self.run_predict(
             scratch,
             lane,
             bucket_index,
             anchor_position,
             anchor,
-            &pending_rows,
-        );
-        pending_rows.clear();
-        scratch.host.pending_rows = pending_rows;
-        let raw = outcome?;
+            remaining,
+        )?;
         Ok(PendingAneProposal {
             raw,
             output_projector: self.output_projector.clone(),
@@ -2434,12 +2515,12 @@ impl AneDraft {
         &self,
         scratch: &mut DraftExecScratch,
         lane: &mut AneLane,
-        rows: &[FeatureRow],
+        take: usize,
     ) -> Result<()> {
         let context = self.context;
         let rotary_width = self.profile.rotary_width;
         let rope_base = self.profile.rope_base;
-        crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
+        let prep_res = crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
             let ingest = scratch
                 .host
                 .ingest
@@ -2447,7 +2528,7 @@ impl AneDraft {
                 .context("ANE DFlash ingest scratch missing")?;
             scratch.host.slots.copy_from_slice(&lane.slots);
             prepare_context_inputs(
-                rows,
+                lane.pending.iter_prefix(take),
                 context,
                 ingest.rows,
                 rotary_width,
@@ -2459,7 +2540,9 @@ impl AneDraft {
                 &mut ingest.ctx_cos,
                 &mut ingest.ctx_sin,
             )
-        })?;
+        });
+        lane.pending.consume_front(take);
+        prep_res?;
         crate::trace_span("ane.dflash.coreml_predict", || {
             let ingest = scratch
                 .host
@@ -2479,12 +2562,12 @@ impl AneDraft {
         Ok(())
     }
 
-    fn prepare_lane_propose_inputs(
+    fn prepare_lane_propose_inputs<'a>(
         &self,
         slots: &mut [Option<i32>],
         propose: &mut ProposeScratchBuffers,
         anchor_position: i32,
-        rows: &[FeatureRow],
+        rows: impl Iterator<Item = &'a FeatureRow>,
     ) -> Result<()> {
         let context = self.context;
         let block_rows = propose.rows;
@@ -2538,18 +2621,20 @@ impl AneDraft {
         bucket_index: usize,
         anchor_position: i32,
         anchor: i32,
-        rows: &[FeatureRow],
+        take: usize,
     ) -> Result<PredictOutput> {
-        crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
+        let prep_res = crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
             let propose = &mut scratch.host.propose[bucket_index];
             scratch.host.slots.copy_from_slice(&lane.slots);
             self.prepare_lane_propose_inputs(
                 &mut scratch.host.slots,
                 propose,
                 anchor_position,
-                rows,
+                lane.pending.iter_prefix(take),
             )
-        })?;
+        });
+        lane.pending.consume_front(take);
+        prep_res?;
         crate::trace_span("ane.dflash.embed_read", || {
             self.embeddings.read_into(anchor, &mut scratch.host.anchor)
         })?;
@@ -2745,7 +2830,7 @@ fn build_mock_draft_full(
         .into_iter()
         .map(|coreml_state| {
             LaneSlot::new(AneLane {
-                pending: VecDeque::new(),
+                pending: PendingFeatureQueue::new(),
                 slots: vec![None; context],
                 coreml_state,
             })
@@ -2804,8 +2889,8 @@ fn build_mock_draft_with_lanes(
     clippy::too_many_arguments,
     reason = "packs shared DFlash context tensors cleanly across ingest and propose"
 )]
-fn prepare_context_inputs(
-    rows: &[FeatureRow],
+fn prepare_context_inputs<'a>(
+    rows: impl Iterator<Item = &'a FeatureRow>,
     context: usize,
     block_rows: usize,
     rotary_width: usize,
@@ -2820,7 +2905,7 @@ fn prepare_context_inputs(
     features.fill(0);
     write.fill(0);
     ctx_positions.fill(0);
-    for (row, feature) in rows.iter().enumerate() {
+    for (row, feature) in rows.enumerate() {
         let position =
             usize::try_from(feature.position).context("negative ANE feature position")?;
         let slot = position % context;
@@ -2848,7 +2933,7 @@ fn validate_pending_rows(width: usize, features: &[f32], positions: &[i32]) -> R
 }
 
 fn buffer_pending_rows(
-    pending: &mut VecDeque<FeatureRow>,
+    pending: &mut PendingFeatureQueue,
     context: usize,
     width: usize,
     features: &[f32],
@@ -2860,16 +2945,7 @@ fn buffer_pending_rows(
         .iter()
         .zip(features[keep_from * width..].chunks_exact(width))
     {
-        pending.push_back(FeatureRow {
-            position,
-            values: values
-                .iter()
-                .map(|&value| f16::from_f32(value).to_bits())
-                .collect(),
-        });
-    }
-    while pending.len() > context {
-        pending.pop_front();
+        pending.push_f32_row(position, values, context);
     }
     Ok(())
 }
@@ -3102,7 +3178,7 @@ mod runtime_tests {
 
     #[test]
     fn buffer_pending_rows_bounds_to_context_preserves_fp16_and_validates() -> Result<()> {
-        let mut pending = VecDeque::new();
+        let mut pending = PendingFeatureQueue::new();
         let width = 2usize;
         let context = 512usize;
 
@@ -3833,7 +3909,7 @@ mod runtime_tests {
             .into_iter()
             .map(|coreml_state| {
                 LaneSlot::new(AneLane {
-                    pending: VecDeque::new(),
+                    pending: PendingFeatureQueue::new(),
                     slots: vec![None; 8],
                     coreml_state,
                 })
@@ -4003,7 +4079,7 @@ mod runtime_tests {
             .into_iter()
             .map(|coreml_state| {
                 LaneSlot::new(AneLane {
-                    pending: VecDeque::new(),
+                    pending: PendingFeatureQueue::new(),
                     slots: vec![None; context],
                     coreml_state,
                 })
