@@ -1,4 +1,4 @@
-From 5300a1348f8b31cfcdb8de0ee0bc5ca3f55b3bd5 Mon Sep 17 00:00:00 2001
+From 9d379e3310eb5b99e99d21fcecf65304547b2c9d Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 14 Dec 2026 18:12:04 +1100
 Subject: [PATCH] skippy: share target forwards across speculative lanes
@@ -761,7 +761,7 @@ index 1d0a807cdcb4433f6e0c74eb21e6aac23f8ea1f0..939566c46df465eb4b8d6d76d455ad65
          skippy_session * session,
          skippy_error ** out_error);
 diff --git a/src/skippy/tests/backend_sample_capacity.cpp b/src/skippy/tests/backend_sample_capacity.cpp
-index 91bc3181c64df58dc385578b30571850f2a83bef..3bd5c95bcd1116e535f6a647ccf956d97ff8990c 100644
+index 91bc3181c64df58dc385578b30571850f2a83bef..7fe335395f900641200661a0756d381f24299f74 100644
 --- a/src/skippy/tests/backend_sample_capacity.cpp
 +++ b/src/skippy/tests/backend_sample_capacity.cpp
 @@ -3,6 +3,7 @@
@@ -825,15 +825,15 @@ index 91bc3181c64df58dc385578b30571850f2a83bef..3bd5c95bcd1116e535f6a647ccf956d9
  void verify_multi_row_backend_sampling(const char * fixture_path) {
      auto config = skippy_runtime_config_default();
      config.selected_backend_device = "CPU";
-@@ -566,6 +613,8 @@ void verify_multi_row_backend_sampling(const char * fixture_path) {
-         ok(skippy_session_free(session, &error), error);
+@@ -699,6 +746,8 @@ void verify_multi_row_backend_sampling(const char * fixture_path) {
+         }
      }
  
 +    shared_verify_retires_backend_sampling_only_for_logprobs(model);
 +
-     // 6. Out-of-range/duplicate logit_bias, non-finite/boundary floats, and
-     //    partial backend chains must stay cleanly on CPU without aborting or
-     //    triggering spurious scheduler reserves.
+     error = nullptr;
+     ok(skippy_model_free(model, &error), error);
+ 
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
 index 9a404e742e89ecfb4e688b934f14bc51c9eb458b..a2bcad0fd2d9e69bd42a3508548c479e2d34be51 100644
 --- a/src/skippy/tests/sampling_history.cpp
