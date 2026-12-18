@@ -1,16 +1,18 @@
-From 88589def2ac3a0721c0ec5db59bf253463874310 Mon Sep 17 00:00:00 2001
+From ed4b7db53f85e0ca5b86de781021d79bb233fe78 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 14 Dec 2026 18:07:22 +1100
 Subject: [PATCH] skippy: topological recurrent peer rollback copy
 
 ---
- src/CMakeLists.txt                  |   7 +
- src/llama-memory-recurrent-copy.cpp | 261 ++++++++++++++++++++++++++++
- src/llama-memory-recurrent-copy.h   |  27 +++
- src/llama-memory-recurrent.cpp      |  15 +-
- src/llama-memory-recurrent.h        |   6 +-
- src/skippy/tests/recurrent_copy.cpp |  75 ++++++++
- 6 files changed, 384 insertions(+), 7 deletions(-)
+ src/CMakeLists.txt                     |   7 +
+ src/llama-context.cpp                  |  19 +-
+ src/llama-memory-recurrent-copy.cpp    | 264 +++++++++++++++++++++++++
+ src/llama-memory-recurrent-copy.h      |  27 +++
+ src/llama-memory-recurrent.cpp         |  15 +-
+ src/llama-memory-recurrent.h           |  13 +-
+ src/skippy/tests/recurrent_copy.cpp    |  75 +++++++
+ src/skippy/tests/ubatch_sync_guard.cpp |  92 +++++++++
+ 8 files changed, 504 insertions(+), 8 deletions(-)
  create mode 100644 src/llama-memory-recurrent-copy.cpp
  create mode 100644 src/llama-memory-recurrent-copy.h
  create mode 100644 src/skippy/tests/recurrent_copy.cpp
@@ -40,12 +42,55 @@ index 36222d856..7fd2a645e 100644
      add_executable(skippy-verify-rollback skippy/tests/verify_rollback.cpp)
      target_include_directories(skippy-verify-rollback PRIVATE .)
      target_compile_features(skippy-verify-rollback PRIVATE cxx_std_17)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 94e537554..9760c273d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
++#include "llama-memory-recurrent.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -2623,13 +2624,29 @@ int llama_context::decode(
+     // a graph still running when decode() returns would race the caller's next use of the context
+     struct ubatch_sync_guard {
+         ggml_backend_sched_t sched;
++        llama_memory_recurrent * recurrent = nullptr;
+         bool pending = false;
++        void flush() {
++            if (pending) {
++                skippy_trace::scope sync_trace("llama.recurrent_sync");
++                ggml_backend_sched_synchronize(sched);
++                pending = false;
++            }
++        }
+         ~ubatch_sync_guard() {
++            if (recurrent != nullptr) {
++                recurrent->set_pre_host_copy_sync(nullptr);
++            }
+             if (pending) {
+                 ggml_backend_sched_synchronize(sched);
+             }
+         }
+-    } sync_guard{sched.get()};
++    } sync_guard{sched.get(), skippy_memory_recurrent_adapter(memory.get())};
++    if (sync_guard.recurrent != nullptr) {
++        sync_guard.recurrent->set_pre_host_copy_sync([&sync_guard]() {
++            sync_guard.flush();
++        });
++    }
+ 
+     bool has_next_ubatch;
+     do {
 diff --git a/src/llama-memory-recurrent-copy.cpp b/src/llama-memory-recurrent-copy.cpp
 new file mode 100644
-index 000000000..b0a691513
+index 000000000..f6d2aa104
 --- /dev/null
 +++ b/src/llama-memory-recurrent-copy.cpp
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,264 @@
 +#include "llama-memory-recurrent-copy.h"
 +#include "llama-memory-recurrent.h"
 +#include "ggml-backend.h"
@@ -274,6 +319,9 @@ index 000000000..b0a691513
 +    if (!preserve) {
 +        return;
 +    }
++    if (pre_host_copy_sync) {
++        pre_host_copy_sync();
++    }
 +
 +    // Moving an inactive lane's current state alone loses its live snapshots.
 +    // Materialize the whole working range first, including pending rollbacks,
@@ -393,10 +441,18 @@ index 09a2e4583..abcf590bd 100644
      head = min;
      n    = max - min + 1;
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index 7660107e9..8a165829e 100644
+index 7660107e9..ec18ebc47 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
-@@ -59,7 +59,7 @@ public:
+@@ -4,6 +4,7 @@
+ #include "llama-graph.h"
+ #include "llama-memory.h"
+ 
++#include <functional>
+ #include <map>
+ #include <set>
+ #include <vector>
+@@ -59,7 +60,7 @@ public:
      bool prepare(const std::vector<llama_ubatch> & ubatches);
  
      // find a contiguous slot of memory cells and emplace the ubatch there
@@ -405,10 +461,17 @@ index 7660107e9..8a165829e 100644
  
      // keep the state seq_src has after the token at pos under seq_dst, copied out of the pass that
      // reaches pos. The pass serves it if pos falls in a long enough ubatch and a free cell exists,
-@@ -169,6 +169,10 @@ public:
+@@ -168,7 +169,17 @@ public:
+     std::vector<ggml_tensor *> graph_spv_l;
      std::vector<ggml_tensor *> graph_spgb_l;
  
++    void set_pre_host_copy_sync(std::function<void()> sync_fn) {
++        pre_host_copy_sync = std::move(sync_fn);
++    }
++
  private:
++    // Invoked only before host-driven row relocation mutates device state.
++    std::function<void()> pre_host_copy_sync;
 +    // Reused only when a peer update relocates live snapshot rollback history with cycles.
 +    std::vector<uint8_t> rollback_copy_scratch;
 +    void preserve_peer_rollback(uint32_t first, uint32_t last, uint32_t n_seqs);
@@ -497,6 +560,126 @@ index 000000000..2aaf109e1
 +    check(buft, {{{0, 0}, {1, 1}}}, copy_expectation::dag_direct, 0);
 +    return 0;
 +}
+diff --git a/src/skippy/tests/ubatch_sync_guard.cpp b/src/skippy/tests/ubatch_sync_guard.cpp
+index 0fac5b585..e482c9598 100644
+--- a/src/skippy/tests/ubatch_sync_guard.cpp
++++ b/src/skippy/tests/ubatch_sync_guard.cpp
+@@ -1,7 +1,9 @@
+ #include "ggml-backend.h"
+ #include "llama-batch.h"
+ #include "llama-context.h"
++#include "llama-memory-recurrent.h"
+ #include "llama.h"
++#include "skippy/state_memory.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -225,6 +227,94 @@ void verify_abort_on_ubatch1(const char * model_path) {
+     require_close(read_logits(abort_ctx.get(), 3, n_vocab), ref_logits);
+ }
+ 
++void verify_pending_ubatch_peer_rollback(const char * model_path, ggml_backend_dev_t gpu_dev) {
++    auto mparams = llama_model_default_params();
++    ggml_backend_dev_t devs[2] = { gpu_dev, nullptr };
++    if (gpu_dev != nullptr) {
++        mparams.n_gpu_layers = 99;
++        mparams.devices      = devs;
++    } else {
++        mparams.n_gpu_layers = 0;
++    }
++    model_ptr model(llama_model_load_from_file(model_path, mparams));
++    REQUIRE(model != nullptr);
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++
++    auto make_ctx = [&](uint32_t n_ubatch) {
++        auto cparams = llama_context_default_params();
++        cparams.n_ctx           = 128;
++        cparams.n_batch         = 16;
++        cparams.n_ubatch        = n_ubatch;
++        cparams.n_seq_max       = 4;
++        cparams.n_rs_seq        = 2;
++        cparams.n_threads       = 2;
++        cparams.n_threads_batch = 2;
++        cparams.pooling_type    = LLAMA_POOLING_TYPE_NONE;
++        ctx_ptr ctx(llama_init_from_model(model.get(), cparams));
++        REQUIRE(ctx != nullptr);
++        return ctx;
++    };
++
++    auto add_seq_tokens = [](llama_batch_ext & batch, llama_seq_id seq_id,
++            const std::vector<llama_token> & toks, llama_pos pos0, const std::vector<int8_t> & out_flags) {
++        for (size_t i = 0; i < toks.size(); ++i) {
++            const int32_t idx = batch.add_token(seq_id);
++            REQUIRE(idx >= 0);
++            const llama_pos pos = pos0 + static_cast<llama_pos>(i);
++            REQUIRE(batch.set_token_id(idx, toks[i]));
++            REQUIRE(batch.set_token_pos(idx, &pos));
++            REQUIRE(batch.set_output(idx, out_flags[i] != 0));
++        }
++    };
++
++    ctx_ptr ref_ctx = make_ctx(8);
++    auto * ref_rec = skippy_memory_recurrent_adapter(ref_ctx->get_memory());
++    if (ref_rec == nullptr || ref_rec->rs_replay || ref_rec->n_rs_seq == 0) {
++        return;
++    }
++    // Reference decodes seq 1 only to pos 0, then decodes the rollback follow-up token.
++    {
++        auto b = make_batch(ref_ctx.get(), { 3 }, 0, { 1 });
++        REQUIRE(ref_ctx->decode(b) == 0);
++    }
++    {
++        auto b = make_batch(ref_ctx.get(), { 11 }, 1, { 1 });
++        REQUIRE(ref_ctx->decode(b) == 0);
++    }
++    const auto ref_seq1_logits = read_logits(ref_ctx.get(), 0, n_vocab);
++
++    ctx_ptr test_ctx = make_ctx(2);
++    auto * test_rec = skippy_memory_recurrent_adapter(test_ctx->get_memory());
++    REQUIRE(test_rec != nullptr && !test_rec->rs_replay);
++
++    auto run_seq = [&](llama_seq_id seq_id, const std::vector<llama_token> & toks, llama_pos pos0,
++            const std::vector<int8_t> & out_flags) {
++        llama_batch_ext b(test_ctx.get());
++        add_seq_tokens(b, seq_id, toks, pos0, out_flags);
++        REQUIRE(test_ctx->decode(b) == 0);
++    };
++    run_seq(0, { 1, 2 }, 0, { 1, 1 });
++    run_seq(1, { 3, 4, 5 }, 0, { 1, 1, 1 });
++    run_seq(2, { 6, 7 }, 0, { 1, 1 });
++    run_seq(3, { 8, 9 }, 0, { 1, 1 });
++    REQUIRE(test_rec->tails[1] == 1);
++    REQUIRE(test_rec->cells[1].rs_max >= 2);
++
++    // Ubatch 0 runs seq 3 (pending sync); ubatch 1 pairs seq 0 and seq 2,
++    // forcing preserve_peer_rollback to relocate seq 1's snapshot planes.
++    {
++        llama_batch_ext b(test_ctx.get());
++        add_seq_tokens(b, 3, { 10, 11 }, 2, { 1, 1 });
++        add_seq_tokens(b, 0, { 12 }, 2, { 1 });
++        add_seq_tokens(b, 2, { 13 }, 2, { 1 });
++        REQUIRE(test_ctx->decode(b) == 0);
++    }
++    REQUIRE(test_rec->tails[1] != 1);
++    REQUIRE(llama_memory_seq_rm(llama_get_memory(test_ctx.get()), 1, 1, -1));
++    run_seq(1, { 11 }, 1, { 1 });
++    require_close(read_logits(test_ctx.get(), 0, n_vocab), ref_seq1_logits);
++}
++
+ } // namespace
+ 
+ int skippy_test_ubatch_sync_guard(const char * model_path) {
+@@ -233,8 +323,10 @@ int skippy_test_ubatch_sync_guard(const char * model_path) {
+     int gpu_splits = 0;
+     if (gpu_dev != nullptr) {
+         gpu_splits = verify_multi_ubatch_with_ubatch0_outputs(model_path, gpu_dev);
++        verify_pending_ubatch_peer_rollback(model_path, gpu_dev);
+     }
+     verify_multi_ubatch_with_ubatch0_outputs(model_path, nullptr);
++    verify_pending_ubatch_peer_rollback(model_path, nullptr);
+     verify_abort_on_ubatch1(model_path);
+     std::printf("ubatch sync guard: ok (gpu=%s splits=%d)\n",
+             gpu_dev != nullptr ? ggml_backend_dev_name(gpu_dev) : "none", gpu_splits);
 -- 
 2.54.0 (Apple Git-157)
 
