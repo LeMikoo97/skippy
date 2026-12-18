@@ -1577,9 +1577,11 @@ impl StageSession {
         };
         let consumed_pending = pending.is_some();
         let consumed_clear = pending_clear_from.is_some() || propose_clear_from.is_some();
+        let supported_batch_lanes = ane.supported_batch_lanes();
         Ok(Some(OffPrimaryDraftJob::new(Box::new(
             ane::PreparedAneDraft {
                 ane,
+                supported_batch_lanes,
                 native_head_projection,
                 link_id: link.link_id,
                 expected_link_generation: link.current_generation(),

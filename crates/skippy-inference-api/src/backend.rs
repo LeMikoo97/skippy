@@ -32,7 +32,7 @@ pub type InferenceResult<T> = Result<T, InferenceError>;
 
 #[derive(Debug, Default)]
 struct CancellationState {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     notify: Notify,
 }
 
@@ -58,6 +58,10 @@ impl CancellationToken {
 
     pub fn as_atomic(&self) -> &AtomicBool {
         &self.state.cancelled
+    }
+
+    pub fn clone_atomic(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.state.cancelled)
     }
 
     pub async fn cancelled(&self) {

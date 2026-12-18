@@ -1,5 +1,6 @@
 //! ANE DFlash attachment and package selection.
 
+use std::any::{Any, TypeId};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr;
@@ -7,17 +8,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use skippy_ane::dflash::{
-    AneBodyOutcome, AneDraft, PairedGguf, PendingAneOutput, PendingAneProposal,
+    AneBodyOutcome, AneCancellationToken, AneDraft, BatchedBodyRequest, PairedGguf,
+    PendingAneOutput, PendingAneProposal,
 };
 use skippy_ffi::Opaque;
 use skippy_ffi::llama_draft::LlamaDraftApi;
 
 use super::off_primary::{
-    DraftExecutionMode, DraftHiddenBatch, OffPrimaryDraftBackend, OffPrimaryDraftOutput,
-    OffPrimaryIngestReceipt, OffPrimaryLaneAbort, OffPrimaryTelemetry, PreparedOffPrimaryDraft,
-    UncommittedOffPrimaryDraft,
+    DraftExecutionMode, DraftHiddenBatch, OffPrimaryDraftBackend, OffPrimaryDraftJob,
+    OffPrimaryDraftOutput, OffPrimaryIngestReceipt, OffPrimaryLaneAbort, OffPrimaryTelemetry,
+    PreparedOffPrimaryDraft, UncommittedOffPrimaryDraft,
 };
 use super::{
     BlockLayout, DEFAULT_BLOCK_SIZE, DFlashDraft, DFlashDraftInfo, DFlashDraftOptions,
@@ -242,9 +244,11 @@ impl OffPrimaryDraftBackend for AneDraft {
 
 pub(super) fn telemetry_from_arc(ane: &Arc<AneDraft>) -> OffPrimaryTelemetry {
     let weak = Arc::downgrade(ane);
-    OffPrimaryTelemetry::new(Arc::new(move || {
-        weak.upgrade().and_then(|draft| draft.queue_eta_snapshot())
-    }))
+    let supported_batch_lanes = ane.supported_batch_lanes();
+    OffPrimaryTelemetry::with_batch_lanes(
+        Arc::new(move || weak.upgrade().and_then(|draft| draft.queue_eta_snapshot())),
+        supported_batch_lanes,
+    )
 }
 
 fn duration_to_us(duration: Duration) -> u64 {
@@ -253,6 +257,7 @@ fn duration_to_us(duration: Duration) -> u64 {
 
 pub(super) struct PreparedAneDraft {
     pub(super) ane: Arc<AneDraft>,
+    pub(super) supported_batch_lanes: Vec<usize>,
     pub(super) native_head_projection: bool,
     pub(super) link_id: u64,
     pub(super) expected_link_generation: u64,
@@ -270,6 +275,115 @@ pub(super) struct PreparedAneDraft {
     pub(super) consumed_clear: bool,
 }
 
+impl PreparedAneDraft {
+    fn stale_uncommitted(&self) -> UncommittedOffPrimaryDraft {
+        let abort: Arc<dyn OffPrimaryLaneAbort> =
+            Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
+        UncommittedOffPrimaryDraft::new(
+            self.link_id,
+            self.expected_link_generation,
+            self.seq_id,
+            self.ane_lane_generation,
+            abort,
+            self.anchor_position,
+            false,
+            false,
+            false,
+            None,
+            Ok(None),
+            0,
+        )
+    }
+
+    fn ane_outcome_to_uncommitted(
+        &self,
+        pending_end: Option<u64>,
+        raw: Result<Option<AneBodyOutcome>>,
+        cancel: Option<&AtomicBool>,
+    ) -> UncommittedOffPrimaryDraft {
+        let abort: Arc<dyn OffPrimaryLaneAbort> =
+            Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
+        let mut ingest_receipt = None;
+        let mut compute_us = 0;
+        let output = raw.and_then(|maybe_outcome| match maybe_outcome {
+            Some(AneBodyOutcome {
+                output: PendingAneOutput::Tokens(proposal),
+                compute_elapsed,
+            }) => {
+                compute_us = duration_to_us(compute_elapsed);
+                if let Some(next_position) = pending_end {
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position,
+                        ingest_us: duration_to_us(proposal.ingest_elapsed),
+                    });
+                }
+                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
+            }
+            Some(AneBodyOutcome {
+                output: hidden @ PendingAneOutput::HiddenStates { .. },
+                compute_elapsed,
+            }) if !self.native_head_projection => {
+                let proj_started = Instant::now();
+                let proposal = self.ane.finish_pending_output(hidden, cancel)?;
+                compute_us = duration_to_us(compute_elapsed.saturating_add(proj_started.elapsed()));
+                if let Some(next_position) = pending_end {
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position,
+                        ingest_us: duration_to_us(proposal.ingest_elapsed),
+                    });
+                }
+                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
+            }
+            Some(AneBodyOutcome {
+                output:
+                    PendingAneOutput::HiddenStates {
+                        rows,
+                        width,
+                        data,
+                        vocabulary,
+                        ingest_elapsed,
+                    },
+                compute_elapsed,
+            }) => {
+                compute_us = duration_to_us(compute_elapsed);
+                if let Some(next_position) = pending_end {
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position,
+                        ingest_us: duration_to_us(ingest_elapsed),
+                    });
+                }
+                if rows == 0 {
+                    Ok(Some(OffPrimaryDraftOutput::Tokens(Vec::new())))
+                } else {
+                    let rows_nz = NonZeroUsize::new(rows)
+                        .context("ANE DFlash hidden rows must be non-zero")?;
+                    let width_nz = NonZeroUsize::new(width)
+                        .context("ANE DFlash hidden width must be non-zero")?;
+                    let vocab_nz = NonZeroUsize::new(vocabulary)
+                        .context("ANE DFlash vocabulary must be non-zero")?;
+                    let batch = DraftHiddenBatch::new(rows_nz, width_nz, vocab_nz, data)?;
+                    Ok(Some(OffPrimaryDraftOutput::Hidden(batch)))
+                }
+            }
+            None => Ok(None),
+        });
+        UncommittedOffPrimaryDraft::new(
+            self.link_id,
+            self.expected_link_generation,
+            self.seq_id,
+            self.ane_lane_generation,
+            abort,
+            self.anchor_position,
+            self.can_propose,
+            self.consumed_pending,
+            self.consumed_clear,
+            ingest_receipt,
+            output,
+            compute_us,
+        )
+    }
+}
+
 impl PreparedOffPrimaryDraft for PreparedAneDraft {
     fn draft_row_count(&self) -> usize {
         if self.can_propose { self.max_drafts } else { 0 }
@@ -279,26 +393,29 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
         self.max_drafts = max_drafts;
     }
 
+    fn supported_batch_lanes(&self) -> &[usize] {
+        &self.supported_batch_lanes
+    }
+
+    fn batch_group_id(&self) -> Option<u64> {
+        Some(Arc::as_ptr(&self.ane) as usize as u64)
+    }
+
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<Self>())
+    }
+
+    fn into_any(self: Box<Self>) -> Option<Box<dyn Any + Send>> {
+        Some(self)
+    }
+
     fn execute(self: Box<Self>, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft {
-        let abort: Arc<dyn OffPrimaryLaneAbort> =
-            Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
         if self.live_link_generation.load(Ordering::Acquire) != self.expected_link_generation {
-            return UncommittedOffPrimaryDraft::new(
-                self.link_id,
-                self.expected_link_generation,
-                self.seq_id,
-                self.ane_lane_generation,
-                abort,
-                self.anchor_position,
-                false,
-                false,
-                false,
-                None,
-                Ok(None),
-                0,
-            );
+            return self.stale_uncommitted();
         }
         if !self.can_propose {
+            let abort: Arc<dyn OffPrimaryLaneAbort> =
+                Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
             let mut ingest_receipt = None;
             let mut compute_us = 0;
             let output = if let Some(pending) = self.pending.as_ref() {
@@ -340,6 +457,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             );
         }
 
+        let pending_end = self.pending.as_ref().map(|p| p.end);
         let pending_arg = self
             .pending
             .as_ref()
@@ -355,84 +473,104 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             self.max_drafts,
             cancel,
         );
-        let mut ingest_receipt = None;
-        let mut compute_us = 0;
-        let output = raw.and_then(|maybe_outcome| match maybe_outcome {
-            Some(AneBodyOutcome {
-                output: PendingAneOutput::Tokens(proposal),
-                compute_elapsed,
-            }) => {
-                compute_us = duration_to_us(compute_elapsed);
-                if let Some(pending) = self.pending.as_ref() {
-                    ingest_receipt = Some(OffPrimaryIngestReceipt {
-                        next_position: pending.end,
-                        ingest_us: duration_to_us(proposal.ingest_elapsed),
-                    });
-                }
-                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
+        self.ane_outcome_to_uncommitted(pending_end, raw, cancel)
+    }
+
+    fn execute_batch(
+        self: Box<Self>,
+        cancel: Option<Arc<AtomicBool>>,
+        rest: Vec<(OffPrimaryDraftJob, Option<Arc<AtomicBool>>)>,
+    ) -> Vec<UncommittedOffPrimaryDraft> {
+        struct EligibleLane {
+            idx: usize,
+            draft: Box<PreparedAneDraft>,
+            pending_end: Option<u64>,
+            cancel: Option<Arc<AtomicBool>>,
+        }
+
+        let total = rest.len().saturating_add(1);
+        let mut slots: Vec<Option<UncommittedOffPrimaryDraft>> = (0..total).map(|_| None).collect();
+        let ane = Arc::clone(&self.ane);
+        let ane_ptr = Arc::as_ptr(&ane);
+
+        let mut eligible: Vec<EligibleLane> = Vec::with_capacity(total);
+        let mut requests: Vec<BatchedBodyRequest> = Vec::with_capacity(total);
+        let mut solo_fallback: Vec<(usize, OffPrimaryDraftJob, Option<Arc<AtomicBool>>)> =
+            Vec::new();
+
+        let mut ane_lanes: Vec<(usize, Box<PreparedAneDraft>, Option<Arc<AtomicBool>>)> =
+            Vec::with_capacity(total);
+        ane_lanes.push((0, self, cancel));
+        for (offset, (job, item_cancel)) in rest.into_iter().enumerate() {
+            let idx = offset + 1;
+            if job.concrete_type_id() == Some(TypeId::of::<PreparedAneDraft>()) {
+                let prepared = job
+                    .into_any()
+                    .and_then(|any| any.downcast::<PreparedAneDraft>().ok())
+                    .expect("PreparedAneDraft concrete_type_id matches downcast");
+                ane_lanes.push((idx, prepared, item_cancel));
+            } else {
+                solo_fallback.push((idx, job, item_cancel));
             }
-            Some(AneBodyOutcome {
-                output: hidden @ PendingAneOutput::HiddenStates { .. },
-                compute_elapsed,
-            }) if !self.native_head_projection => {
-                let proj_started = Instant::now();
-                let proposal = self.ane.finish_pending_output(hidden, cancel)?;
-                compute_us = duration_to_us(compute_elapsed.saturating_add(proj_started.elapsed()));
-                if let Some(pending) = self.pending.as_ref() {
-                    ingest_receipt = Some(OffPrimaryIngestReceipt {
-                        next_position: pending.end,
-                        ingest_us: duration_to_us(proposal.ingest_elapsed),
-                    });
-                }
-                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
+        }
+
+        for (idx, mut draft, item_cancel) in ane_lanes {
+            if draft.live_link_generation.load(Ordering::Acquire) != draft.expected_link_generation
+            {
+                slots[idx] = Some(draft.stale_uncommitted());
+                continue;
             }
-            Some(AneBodyOutcome {
-                output:
-                    PendingAneOutput::HiddenStates {
-                        rows,
-                        width,
-                        data,
-                        vocabulary,
-                        ingest_elapsed,
-                    },
-                compute_elapsed,
-            }) => {
-                compute_us = duration_to_us(compute_elapsed);
-                if let Some(pending) = self.pending.as_ref() {
-                    ingest_receipt = Some(OffPrimaryIngestReceipt {
-                        next_position: pending.end,
-                        ingest_us: duration_to_us(ingest_elapsed),
-                    });
-                }
-                if rows == 0 {
-                    Ok(Some(OffPrimaryDraftOutput::Tokens(Vec::new())))
-                } else {
-                    let rows_nz = NonZeroUsize::new(rows)
-                        .context("ANE DFlash hidden rows must be non-zero")?;
-                    let width_nz = NonZeroUsize::new(width)
-                        .context("ANE DFlash hidden width must be non-zero")?;
-                    let vocab_nz = NonZeroUsize::new(vocabulary)
-                        .context("ANE DFlash vocabulary must be non-zero")?;
-                    let batch = DraftHiddenBatch::new(rows_nz, width_nz, vocab_nz, data)?;
-                    Ok(Some(OffPrimaryDraftOutput::Hidden(batch)))
-                }
+            if !draft.can_propose || !ptr::eq(Arc::as_ptr(&draft.ane), ane_ptr) {
+                solo_fallback.push((idx, OffPrimaryDraftJob::new(draft), item_cancel));
+                continue;
             }
-            None => Ok(None),
-        });
-        UncommittedOffPrimaryDraft::new(
-            self.link_id,
-            self.expected_link_generation,
-            self.seq_id,
-            self.ane_lane_generation,
-            abort,
-            self.anchor_position,
-            self.can_propose,
-            self.consumed_pending,
-            self.consumed_clear,
-            ingest_receipt,
-            output,
-            compute_us,
-        )
+            let pending_end = draft.pending.as_ref().map(|p| p.end);
+            let pending_ingest = draft
+                .pending
+                .take()
+                .map(|p| (p.end, p.positions, p.features));
+            requests.push(BatchedBodyRequest {
+                seq_id: draft.seq_id,
+                expected_generation: draft.ane_lane_generation,
+                clear_before_ingest: draft.pending_clear_from,
+                pending_ingest,
+                clear_before_propose: draft.propose_clear_from,
+                anchor: draft.anchor,
+                anchor_position: draft.anchor_position,
+                max_drafts: draft.max_drafts,
+                cancel: item_cancel.clone().map(AneCancellationToken::from_atomic),
+            });
+            eligible.push(EligibleLane {
+                idx,
+                draft,
+                pending_end,
+                cancel: item_cancel,
+            });
+        }
+
+        if !requests.is_empty() {
+            let mut outcomes = ane.ingest_and_propose_body_batch(requests).into_iter();
+            for lane in eligible {
+                let raw = outcomes
+                    .next()
+                    .unwrap_or_else(|| Err(anyhow!("missing ANE batch lane outcome")));
+                let uncommitted = lane.draft.ane_outcome_to_uncommitted(
+                    lane.pending_end,
+                    raw,
+                    lane.cancel.as_deref(),
+                );
+                slots[lane.idx] = Some(uncommitted);
+            }
+        }
+
+        for (idx, job, item_cancel) in solo_fallback {
+            slots[idx] = Some(job.execute(item_cancel.as_deref()));
+        }
+
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("every off-primary batch lane produces an outcome"))
+            .collect()
     }
 }
 

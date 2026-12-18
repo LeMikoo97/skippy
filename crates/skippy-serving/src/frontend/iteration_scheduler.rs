@@ -9,6 +9,7 @@ mod direct_execution;
 mod direct_reply;
 mod direct_sessions;
 pub(crate) mod iteration_work;
+mod off_primary_batcher;
 pub(crate) mod readout;
 pub(crate) mod shared_drafts;
 pub(crate) mod shared_verification;
@@ -38,6 +39,7 @@ use self::direct_reply::{DirectDecodeContinuation, DirectDecodeEvent, DirectRepl
 pub(crate) use self::direct_sessions::{ConsumedWaveLease, DirectSession, OffPrimaryWaveLease};
 use self::direct_sessions::{DirectRole, DirectSessions};
 use self::iteration_work::{IterationWork, StepRequestMeta};
+use self::off_primary_batcher::OffPrimaryWaveBatcher;
 use self::step_planner::{StepPlanSummary, StepPlannerState};
 use self::step_telemetry::{StepTiming, sample_kv_used_cells};
 use crate::frontend::admission::DECODE_BATCH_HEADROOM_TOKENS;
@@ -151,6 +153,7 @@ struct IterationSchedulerShared {
     max_direct_iteration_tokens: usize,
     uses_step_planner: bool,
     direct_sessions: Arc<DirectSessions>,
+    off_primary_batcher: OffPrimaryWaveBatcher,
     owner_count: AtomicUsize,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -571,6 +574,16 @@ impl IterationScheduler {
         )
     }
 
+    pub(crate) fn execute_off_primary_draft(
+        &self,
+        job: skippy_runtime::OffPrimaryDraftJob,
+        cancel: Option<&skippy_inference_api::CancellationToken>,
+    ) -> InferenceResult<skippy_runtime::UncommittedOffPrimaryDraft> {
+        self.shared
+            .off_primary_batcher
+            .execute(job, cancel, &self.shared.direct_sessions)
+    }
+
     /// Queries the optional off-primary queue occupancy and ETA snapshot.
     pub(crate) fn off_primary_queue_eta(&self) -> Option<skippy_runtime::OffPrimaryQueueEta> {
         self.shared.direct_sessions.off_primary_queue_eta()
@@ -815,6 +828,7 @@ impl IterationScheduler {
                 max_direct_iteration_tokens,
                 uses_step_planner,
                 direct_sessions,
+                off_primary_batcher: OffPrimaryWaveBatcher::default(),
                 owner_count: AtomicUsize::new(1),
                 worker: Mutex::new(Some(worker)),
             }),

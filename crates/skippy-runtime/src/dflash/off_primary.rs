@@ -1,6 +1,7 @@
 //! Backend-neutral off-primary DFlash draft execution, telemetry, and RAII
 //! lane abort primitives.
 
+use std::any::{Any, TypeId};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -197,6 +198,40 @@ impl UncommittedOffPrimaryDraft {
         self.compute_us
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test(
+        seq_id: i32,
+        anchor_position: u64,
+        output: Result<Option<OffPrimaryDraftOutput>>,
+        compute_us: u64,
+    ) -> Self {
+        struct NoopAbort;
+        impl OffPrimaryLaneAbort for NoopAbort {
+            fn abort_lane(&self, _seq_id: i32, _generation: u64) {}
+        }
+        let mut draft = Self::new(
+            0,
+            0,
+            seq_id,
+            0,
+            Arc::new(NoopAbort),
+            anchor_position,
+            true,
+            false,
+            false,
+            None,
+            output,
+            compute_us,
+        );
+        draft.committed = true;
+        draft
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_err(&self) -> bool {
+        self.output.is_err()
+    }
+
     /// Marks the draft committed so `Drop` will not abort the lane, and
     /// extracts its commit payload and abort handle.
     pub(crate) fn disarm_and_take(mut self) -> DisarmedOffPrimaryDraft {
@@ -229,10 +264,39 @@ impl Drop for UncommittedOffPrimaryDraft {
 
 /// Prepared off-primary draft proposal ready to execute outside the primary
 /// GPU runtime mutex.
-pub trait PreparedOffPrimaryDraft: Send {
+pub trait PreparedOffPrimaryDraft: Send + 'static {
     fn draft_row_count(&self) -> usize;
     fn set_max_drafts(&mut self, max_drafts: usize);
     fn execute(self: Box<Self>, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft;
+
+    fn supported_batch_lanes(&self) -> &[usize] {
+        &[]
+    }
+
+    fn batch_group_id(&self) -> Option<u64> {
+        None
+    }
+
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        None
+    }
+
+    fn into_any(self: Box<Self>) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+
+    fn execute_batch(
+        self: Box<Self>,
+        cancel: Option<Arc<AtomicBool>>,
+        rest: Vec<(OffPrimaryDraftJob, Option<Arc<AtomicBool>>)>,
+    ) -> Vec<UncommittedOffPrimaryDraft> {
+        let mut out = Vec::with_capacity(rest.len().saturating_add(1));
+        out.push(self.execute(cancel.as_deref()));
+        for (job, item_cancel) in rest {
+            out.push(job.execute(item_cancel.as_deref()));
+        }
+        out
+    }
 }
 
 /// Backend-neutral handle for executing a prepared off-primary draft proposal.
@@ -251,8 +315,46 @@ impl OffPrimaryDraftJob {
         self.0.set_max_drafts(max_drafts);
     }
 
+    pub fn supported_batch_lanes(&self) -> &[usize] {
+        self.0.supported_batch_lanes()
+    }
+
+    pub fn batch_group_id(&self) -> Option<u64> {
+        self.0.batch_group_id()
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn concrete_type_id(&self) -> Option<TypeId> {
+        self.0.concrete_type_id()
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn into_any(self) -> Option<Box<dyn Any + Send>> {
+        self.0.into_any()
+    }
+
     pub fn execute(self, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft {
         self.0.execute(cancel)
+    }
+
+    pub fn execute_batch(
+        jobs: Vec<(OffPrimaryDraftJob, Option<Arc<AtomicBool>>)>,
+    ) -> Vec<UncommittedOffPrimaryDraft> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        let mut iter = jobs.into_iter();
+        let (first, first_cancel) = iter.next().expect("non-empty off-primary batch");
+        let rest: Vec<_> = iter.collect();
+        if rest.is_empty() || first.supported_batch_lanes().is_empty() {
+            let mut out = Vec::with_capacity(rest.len().saturating_add(1));
+            out.push(first.execute(first_cancel.as_deref()));
+            for (job, cancel) in rest {
+                out.push(job.execute(cancel.as_deref()));
+            }
+            return out;
+        }
+        first.0.execute_batch(first_cancel, rest)
     }
 }
 
@@ -276,15 +378,35 @@ pub struct PiggybackedOffPrimaryDraft {
 /// Backends wrap a `Weak` reference so consumers (such as `DirectSessions`)
 /// never extend the lifetime of the underlying draft backend.
 #[derive(Clone)]
-pub struct OffPrimaryTelemetry(Arc<dyn Fn() -> Option<OffPrimaryQueueEta> + Send + Sync>);
+pub struct OffPrimaryTelemetry {
+    provider: Arc<dyn Fn() -> Option<OffPrimaryQueueEta> + Send + Sync>,
+    supported_batch_lanes: Arc<[usize]>,
+}
 
 impl OffPrimaryTelemetry {
     pub fn new(provider: Arc<dyn Fn() -> Option<OffPrimaryQueueEta> + Send + Sync>) -> Self {
-        Self(provider)
+        Self {
+            provider,
+            supported_batch_lanes: Arc::from([]),
+        }
+    }
+
+    pub fn with_batch_lanes(
+        provider: Arc<dyn Fn() -> Option<OffPrimaryQueueEta> + Send + Sync>,
+        supported_batch_lanes: Vec<usize>,
+    ) -> Self {
+        Self {
+            provider,
+            supported_batch_lanes: Arc::from(supported_batch_lanes),
+        }
     }
 
     pub fn queue_eta(&self) -> Option<OffPrimaryQueueEta> {
-        (self.0)()
+        (self.provider)()
+    }
+
+    pub fn supported_batch_lanes(&self) -> &[usize] {
+        &self.supported_batch_lanes
     }
 }
 
@@ -463,5 +585,100 @@ mod tests {
         assert_eq!(job.draft_row_count(), 4);
         let outcome = job.execute(None);
         drop(outcome);
+    }
+
+    #[test]
+    fn off_primary_telemetry_exposes_supported_batch_lanes() {
+        let empty = OffPrimaryTelemetry::new(Arc::new(|| None));
+        assert!(empty.supported_batch_lanes().is_empty());
+
+        let with_lanes = OffPrimaryTelemetry::with_batch_lanes(Arc::new(|| None), vec![2, 4]);
+        assert_eq!(with_lanes.supported_batch_lanes(), &[2, 4]);
+    }
+
+    #[test]
+    fn off_primary_job_execute_batch_handles_empty_singleton_fallback_and_batch() {
+        struct BatchDummy {
+            seq_id: i32,
+            lanes: Vec<usize>,
+            execute_calls: Arc<AtomicUsize>,
+            batch_calls: Arc<AtomicUsize>,
+        }
+        impl PreparedOffPrimaryDraft for BatchDummy {
+            fn draft_row_count(&self) -> usize {
+                1
+            }
+            fn set_max_drafts(&mut self, _max_drafts: usize) {}
+            fn supported_batch_lanes(&self) -> &[usize] {
+                &self.lanes
+            }
+            fn execute(
+                self: Box<Self>,
+                _cancel: Option<&AtomicBool>,
+            ) -> UncommittedOffPrimaryDraft {
+                self.execute_calls.fetch_add(1, Ordering::SeqCst);
+                UncommittedOffPrimaryDraft::new_for_test(
+                    self.seq_id,
+                    self.seq_id as u64,
+                    Ok(Some(OffPrimaryDraftOutput::Tokens(vec![self.seq_id]))),
+                    1,
+                )
+            }
+            fn execute_batch(
+                self: Box<Self>,
+                cancel: Option<Arc<AtomicBool>>,
+                rest: Vec<(OffPrimaryDraftJob, Option<Arc<AtomicBool>>)>,
+            ) -> Vec<UncommittedOffPrimaryDraft> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                let mut out = Vec::with_capacity(rest.len() + 1);
+                out.push(UncommittedOffPrimaryDraft::new_for_test(
+                    self.seq_id,
+                    self.seq_id as u64,
+                    Ok(Some(OffPrimaryDraftOutput::Tokens(vec![self.seq_id]))),
+                    2,
+                ));
+                let _ = cancel;
+                for (job, item_cancel) in rest {
+                    out.push(job.execute(item_cancel.as_deref()));
+                }
+                out
+            }
+        }
+
+        assert!(OffPrimaryDraftJob::execute_batch(Vec::new()).is_empty());
+
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let mk = |seq_id: i32, lanes: Vec<usize>| {
+            OffPrimaryDraftJob::new(Box::new(BatchDummy {
+                seq_id,
+                lanes,
+                execute_calls: Arc::clone(&exec_calls),
+                batch_calls: Arc::clone(&batch_calls),
+            }))
+        };
+
+        // Singleton runs execute directly without entering execute_batch.
+        let single = OffPrimaryDraftJob::execute_batch(vec![(mk(1, vec![2, 4]), None)]);
+        assert_eq!(single.len(), 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 0);
+
+        // Unsupported lanes fall back to sequential execute.
+        let fallback =
+            OffPrimaryDraftJob::execute_batch(vec![(mk(2, vec![]), None), (mk(3, vec![]), None)]);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 0);
+
+        // Multi-lane supported jobs delegate to execute_batch.
+        let batched = OffPrimaryDraftJob::execute_batch(vec![
+            (mk(4, vec![2, 4]), None),
+            (mk(5, vec![2, 4]), None),
+        ]);
+        assert_eq!(batched.len(), 2);
+        assert_eq!(batched[0].anchor_position(), 4);
+        assert_eq!(batched[1].anchor_position(), 5);
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
     }
 }
