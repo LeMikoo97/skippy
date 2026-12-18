@@ -176,6 +176,263 @@ skippy-api-test:
     cmake --build "$build_dir" --parallel
     ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --stop-on-failure
 
+skippy-api-format-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cf="${SKIPPY_CLANG_FORMAT:-}"
+    if [[ -z "$cf" && -n "${SKIPPY_LLVM_PREFIX:-}" && -x "$SKIPPY_LLVM_PREFIX/bin/clang-format" ]]; then
+      cf="$SKIPPY_LLVM_PREFIX/bin/clang-format"
+    fi
+    if [[ -z "$cf" && -x /opt/homebrew/opt/llvm/bin/clang-format ]]; then
+      cf=/opt/homebrew/opt/llvm/bin/clang-format
+    fi
+    if [[ -z "$cf" ]]; then cf="$(command -v clang-format || true)"; fi
+    if [[ -z "$cf" ]]; then
+      printf '%s\n' 'clang-format not found; set SKIPPY_CLANG_FORMAT' >&2
+      exit 1
+    fi
+    "$cf" --version
+    files=()
+    while IFS= read -r f; do
+      files+=("$f")
+    done < <(find \
+      skippy_api/include skippy_api/src skippy_api/tests \
+      skippy_api/benchmarks skippy_api/tools skippy_api/tidy/checks \
+      skippy_api/fuzz skippy-api-rs/skippy-sys/cpp \
+      -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' \) | sort)
+    "$cf" --dry-run --Werror "${files[@]}"
+
+# Build the out-of-tree clang-tidy module in tidy/. The plugin must match the
+# LLVM that owns the clang-tidy binary, so both come from the same prefix.
+[unix]
+skippy-tidy-plugin-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    llvm="${SKIPPY_LLVM_PREFIX:-}"
+    if [[ -z "$llvm" ]]; then llvm="${SKIPPY_REWRITER_LLVM_PREFIX:-/opt/homebrew/opt/llvm}"; fi
+    if [[ ! -x "$llvm/bin/clang-tidy" && -x "$(command -v clang-tidy || true)" ]]; then
+      llvm="$(dirname "$(dirname "$(command -v clang-tidy)")")"
+    fi
+    cmake_args=(
+      -S skippy_api/tidy
+      -B target/skippy-tidy
+      -G Ninja
+      -DCMAKE_BUILD_TYPE=Release
+    )
+    if [[ -d "$llvm/lib/cmake/clang" ]]; then
+      cmake_args+=(-DClang_DIR="$llvm/lib/cmake/clang")
+    fi
+    if [[ -x "$llvm/bin/clang++" ]]; then
+      cmake_args+=(-DCMAKE_CXX_COMPILER="$llvm/bin/clang++")
+    fi
+    cmake "${cmake_args[@]}"
+    cmake --build target/skippy-tidy --parallel
+    ctest --test-dir target/skippy-tidy --output-on-failure --no-tests=error
+
+[positional-arguments]
+skippy-llama-api-tidy *CHECKS="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    repo_root="$(pwd)"
+    build_dir="${SKIPPY_LLAMA_API_TIDY_BUILD_DIR:-target/skippy-llama-api-tidy}"
+    case "$build_dir" in
+      /*) build_path="$build_dir" ;;
+      *) build_path="$repo_root/$build_dir" ;;
+    esac
+    llvm="${SKIPPY_LLVM_PREFIX:-}"
+    if [[ -z "$llvm" ]]; then llvm="${SKIPPY_REWRITER_LLVM_PREFIX:-/opt/homebrew/opt/llvm}"; fi
+    tidy="${SKIPPY_CLANG_TIDY:-$llvm/bin/clang-tidy}"
+    if [[ ! -x "$tidy" ]]; then tidy="$(command -v clang-tidy || true)"; fi
+    if [[ -z "$tidy" ]]; then
+      printf '%s\n' 'clang-tidy not found; set SKIPPY_CLANG_TIDY to its path' >&2
+      exit 1
+    fi
+    plugin="$repo_root/target/skippy-tidy/SkippyTidyChecks.so"
+    if [[ ! -f "$plugin" && -f "$repo_root/target/skippy-tidy/SkippyTidyChecks.dylib" ]]; then
+      plugin="$repo_root/target/skippy-tidy/SkippyTidyChecks.dylib"
+    fi
+    if [[ ! -f "$plugin" ]]; then
+      printf '%s\n' "plugin missing: $plugin (run: just skippy-tidy-plugin-build)" >&2
+      exit 1
+    fi
+    # Prove the plugin is live in THIS binary before trusting the run.
+    if ! "$tidy" --load="$plugin" -checks='-*,skippy-no-mutex' -list-checks 2>/dev/null \
+      | grep -q 'skippy-no-mutex'; then
+      printf '%s\n' "plugin failed to load in $tidy: $plugin" >&2
+      exit 1
+    fi
+    cargo_target="${CARGO_TARGET_DIR:-skippy-api-rs/target}"
+    find_cxxbridge() {
+      local hit
+      hit="$(find "$cargo_target" -path '*/cxxbridge/include' -type d -exec ls -td {} + 2>/dev/null | head -1 || true)"
+      if [[ -n "$hit" ]]; then
+        printf '%s\n' "$hit"
+        return
+      fi
+      find "$cargo_target" -maxdepth 3 -path '*/cxxbridge' -type d -exec ls -td {} + 2>/dev/null | head -1 || true
+    }
+    cxxbridge_dir="$(find_cxxbridge)"
+    if [[ -z "$cxxbridge_dir" ]]; then
+      cargo check --locked --manifest-path skippy-api-rs/Cargo.toml -p skippy -p skippy-sys
+      cxxbridge_dir="$(find_cxxbridge)"
+    fi
+    load_args=(--load="$plugin")
+    checks="${1:-}"
+    if [[ $# -gt 0 ]]; then shift; fi
+    check_args=()
+    wae_args=()
+    if [[ -n "$checks" ]]; then
+      if [[ "$checks" == -* ]]; then
+        check_args=("-checks=$checks")
+      else
+        check_args=("-checks=-*,$checks")
+      fi
+      wae_args=(--warnings-as-errors="$checks")
+    fi
+    tidy_cxx="$llvm/bin/clang++"
+    if [[ ! -x "$tidy_cxx" ]]; then tidy_cxx="$(command -v clang++ || true)"; fi
+    if [[ -z "$tidy_cxx" ]]; then
+      printf '%s\n' 'clang++ not found for skippy-llama-api-tidy compile_commands.json' >&2
+      exit 1
+    fi
+    cmake -S skippy_api -B "$build_dir" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_CXX_COMPILER="$tidy_cxx" \
+      -DSKIPPY_API_BUILD_TESTS=OFF \
+      -DSKIPPY_API_BUILD_BENCHMARKS=OFF \
+      -DSKIPPY_API_BUILD_FUZZERS=ON \
+      -DSKIPPY_API_BUILD_PLANNER_PROBE=ON \
+      -DSKIPPY_LINK_COMPILE_COMMANDS=OFF \
+      -DSKIPPY_LLAMA_SOURCE_DIR="{{absolute_path(llama_dir)}}"
+    # Check only sources present in compile_commands.json so OS-gated platform
+    # files (added in later waves) are never fed without compile flags, while
+    # fuzzers, probes, and core/llama sources all carry real compile commands.
+    selected_sources=()
+    while IFS= read -r source; do
+      selected_sources+=("$source")
+    done < <(jq -r '.[].file' "$build_path/compile_commands.json" \
+      | grep -E '/skippy_api/(src|tools|fuzz)/.*\.cpp$' | sort -u)
+    if [[ ${#selected_sources[@]} -eq 0 ]]; then
+      printf '%s\n' "no skippy_api src/, tools/, or fuzz/ sources in $build_path/compile_commands.json" >&2
+      exit 1
+    fi
+    if ! printf '%s\n' "${selected_sources[@]}" | grep -q '/skippy_api/fuzz/'; then
+      printf '%s\n' "fuzz/*.cpp missing from $build_path/compile_commands.json" >&2
+      exit 1
+    fi
+    log="$build_path/tidy-gate.log"
+    : > "$log"
+    cd skippy_api
+    "$tidy" -p "$build_path" ${check_args[@]+"${check_args[@]}"} ${wae_args[@]+"${wae_args[@]}"} \
+      "${load_args[@]+"${load_args[@]}"}" \
+      "${selected_sources[@]}" 2>&1 | tee -a "$log"
+    cd "$repo_root"
+    cxx_include="$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 4 -path '*/cxx-*/include' -type d | sort -V | tail -1)"
+    if [[ -z "$cxx_include" ]]; then
+      printf '%s\n' 'cxx include directory not found under Cargo registry; run cargo fetch/check first' >&2
+      exit 1
+    fi
+    "$tidy" ${check_args[@]+"${check_args[@]}"} ${wae_args[@]+"${wae_args[@]}"} \
+      "${load_args[@]+"${load_args[@]}"}" \
+      skippy-api-rs/skippy-sys/cpp/bridge.cpp -- \
+      -std=c++2b \
+      -I skippy-api-rs \
+      -I skippy_api/include \
+      -I "{{llama_dir}}/include" \
+      -I "{{llama_dir}}/ggml/include" \
+      -I "$cxxbridge_dir" \
+      -I "$cxx_include" 2>&1 | tee -a "$log"
+    if grep -q 'Compile command not found' "$log"; then
+      printf '%s\n' 'clang-tidy ran without a compile command (missing compile_commands.json entry):' >&2
+      grep -n 'Compile command not found' "$log" >&2
+      exit 1
+    fi
+    if [[ -z "$checks" && -f "$repo_root/skippy_api/tidy/debt.txt" ]]; then
+      debt="$repo_root/skippy_api/tidy/debt.txt"
+      observed="$({ grep -E ': warning: .*\[[a-z0-9.,-]+\]$' "$log" || true; } \
+        | sort -u | sed -E 's/.*\[([a-z0-9.-]+)[^]]*\]$/\1/' | sort | uniq -c \
+        | awk '{print $2, $1}')"
+      # Each recorded count is a ceiling, not an exact expectation. clang-tidy
+      # versions differ in how many findings a check emits (CI pins LLVM 22,
+      # while a newer Homebrew LLVM reports one more skippy-explicit-narrowing),
+      # so only a count above the ceiling fails; a lower count is reported as
+      # debt paid down and the ceiling can be lowered in the same commit.
+      drift="$(awk '
+        FILENAME == ARGV[1] {
+          if (NF >= 2 && $0 !~ /^[[:space:]]*#/) recorded[$1] = $2
+          next
+        }
+        NF >= 2 { seen[$1] = $2 }
+        END {
+          for (c in seen) {
+            limit = (c in recorded) ? recorded[c] : 0
+            if (seen[c] > limit) printf "over %s %d %d\n", c, seen[c], limit
+            else if (seen[c] < limit) printf "under %s %d %d\n", c, seen[c], limit
+          }
+          for (c in recorded) if (!(c in seen)) printf "under %s 0 %d\n", c, recorded[c]
+        }' "$debt" <(printf '%s\n' "$observed"))"
+      over="$(awk '$1 == "over" { print $2 " " $3 " > recorded " $4 }' <<< "$drift")"
+      paid="$(awk '$1 == "under" { print $2 " " $3 " < recorded " $4 }' <<< "$drift")"
+      if [[ -n "$over" ]]; then
+        printf '%s\n' 'tidy debt exceeds skippy_api/tidy/debt.txt:' "$over" \
+          'Pay the new findings, or raise the recorded ceiling in the same commit.' >&2
+        exit 1
+      fi
+      if [[ -n "$paid" ]]; then
+        printf '%s\n' 'tidy debt is below the recorded ceiling; lower skippy_api/tidy/debt.txt in the same commit:' "$paid" >&2
+      fi
+    fi
+    bare=$(grep -rnE 'NOLINT(NEXTLINE)?\(' skippy_api/include skippy_api/src skippy_api/tools skippy_api/fuzz skippy-api-rs/skippy-sys/cpp --include='*.h' --include='*.cpp' | grep -v ': ' || true)
+    if [[ -n "$bare" ]]; then
+      printf '%s\n' 'bare NOLINT (a NOLINT carries a reason):' "$bare" >&2
+      exit 1
+    fi
+
+skippy-api-asan:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    build_dir="${SKIPPY_API_ASAN_BUILD_DIR:-target/skippy-api-asan}"
+    cxx="${SKIPPY_ASAN_CXX:-}"
+    if [[ -z "$cxx" && -n "${SKIPPY_LLVM_PREFIX:-}" && -x "$SKIPPY_LLVM_PREFIX/bin/clang++" ]]; then
+      cxx="$SKIPPY_LLVM_PREFIX/bin/clang++"
+    fi
+    if [[ -z "$cxx" && -x /opt/homebrew/opt/llvm/bin/clang++ ]]; then
+      cxx=/opt/homebrew/opt/llvm/bin/clang++
+    fi
+    if [[ -z "$cxx" ]]; then cxx="$(command -v clang++ || command -v c++ || true)"; fi
+    build_fuzzers=OFF
+    if [[ -d skippy_api/fuzz/corpus && -n "$cxx" ]] && ! "$cxx" --version 2>/dev/null | grep -qi 'Apple clang'; then
+      if "$cxx" --version 2>/dev/null | grep -qi 'clang'; then
+        build_fuzzers=ON
+      fi
+    fi
+    cmake_args=(
+      -S skippy_api
+      -B "$build_dir"
+      -G Ninja
+      -DCMAKE_BUILD_TYPE=Debug
+      -DSKIPPY_BUILD_LLAMA=OFF
+      -DSKIPPY_API_BUILD_TESTS=ON
+      -DSKIPPY_API_BUILD_FUZZERS="$build_fuzzers"
+      -DSKIPPY_LINK_COMPILE_COMMANDS=OFF
+      -DSKIPPY_SANITIZERS="address;undefined"
+      -DCMAKE_CXX_FLAGS="-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG -D_GLIBCXX_ASSERTIONS"
+    )
+    if [[ -n "$cxx" ]]; then
+      cmake_args+=(-DCMAKE_CXX_COMPILER="$cxx")
+    fi
+    cmake "${cmake_args[@]}"
+    cmake --build "$build_dir" --parallel
+    ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --stop-on-failure
+    if [[ "$build_fuzzers" == "ON" ]]; then
+      for target in fuzz_inventory fuzz_arena_slice fuzz_stage_plan_chain; do
+        if [[ -x "$build_dir/$target" && -d "skippy_api/fuzz/corpus/$target" ]]; then
+          echo "Replaying fuzz corpus: $target"
+          "$build_dir/$target" -runs=0 "skippy_api/fuzz/corpus/$target"
+        fi
+      done
+    fi
+
 llama-check: skippy-ffi-bindgen-check
     #!/usr/bin/env bash
     set -euo pipefail
