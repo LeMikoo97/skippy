@@ -1,0 +1,919 @@
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -64,6 +64,10 @@
+     GGML_METAL_FUSION_CONV_STORE_PLAIN, // CONCAT + VIEW + VIEW + CPY + SSM_CONV (the same conv with the plain state store of the single-token path)
+     GGML_METAL_FUSION_L2_SCALE,         // L2_NORM + SCALE (the inkling2 clip of k)
+     GGML_METAL_FUSION_MUL_L2_SCALE,     // MUL + L2_NORM + SCALE (the inkling2 clip of q and r, with the per-channel weight)
++    // Skippy FK round 6: dormant unless the process sets GGML_METAL_MIX_DEPTH (the check answers false
++    // first); appended so the indices of the entries above (the fusion stats) do not move
++    GGML_METAL_FUSION_MIX_DEPTH,        // RMS_NORM + CONCAT + MUL_MAT + SOFT_MAX + CONT + MUL_MAT (inkling2 mix() of one token: the states, their scores, the softmax and the weighted sum in one kernel)
++    GGML_METAL_FUSION_MIX_DEPTH_SHARED, // CONCAT + MUL_MAT + SOFT_MAX + CONT + MUL_MAT (the same mix when the norm of cur is shared by several mixes and stays on its own: both states segments are already normalised)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+@@ -74,6 +78,10 @@
+ // patterns above, their kernels and the dispatch proof line stay dormant otherwise
+ bool ggml_metal_c6_dispatch_enabled(void);
+ 
++// Skippy FK round 6: true when the process set GGML_METAL_MIX_DEPTH to a non-zero value. the two mix
++// pattern, its kernel and its alloc deps stay dormant otherwise
++bool ggml_metal_mix_depth_enabled(void);
++
+ // access the fusion identifier without exposing the full pattern definition
+ ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * fusion);
+ 
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -22,6 +22,21 @@
+ bool ggml_metal_c6_dispatch_enabled(void) {
+     static const int on = []() {
+         const char * env = getenv("GGML_METAL_C6_DISPATCH");
++        return env ? atoi(env) : 0;
++    }();
++    return on != 0;
++}
++
++// ------------------------------------------------------------------------------------------
++
++// ---- Skippy FK round 6: the depth-mix switch ----------------------------------------------
++
++// read once per process: the mix() fusion of one token (pattern, kernel, alloc deps) runs only
++// when the variable is set to a non-zero value, so a process without it dispatches exactly as
++// the build without this patch
++bool ggml_metal_mix_depth_enabled(void) {
++    static const int on = []() {
++        const char * env = getenv("GGML_METAL_MIX_DEPTH");
+         return env ? atoi(env) : 0;
+     }();
+     return on != 0;
+@@ -2211,6 +2226,293 @@
+     }
+ 
+     return true;
++}
++
++// Skippy FK round 6 (GGML_METAL_FUSION_MIX_DEPTH): the inkling2 depth mix of one token as one
++// kernel. the model's mix() builds, per mix: norm(cur) (RMS_NORM), the states CONCAT (the shared
++// normalized stack of the earlier blocks ++ norm(cur)), the scores MUL_MAT against the queries,
++// the SOFT_MAX over the state rows, the transposed CONT of the states and the weighted-sum
++// MUL_MAT. the chain is a tree (the concat feeds the scores matmul and, transposed, the weighted
++// sum), so the pattern is unsafe and this check is the sole validator. the fused kernel reads
++// cur, the stack and the queries and writes the weighted sum; the states, the scores and the
++// transposed copy are never materialised. dormant unless GGML_METAL_MIX_DEPTH is set
++//
++// when the norm of cur is shared by several mixes of the same layer (the attention mix scores the
++// same states against the query of every head), it stays on its own and the second pattern
++// (GGML_METAL_FUSION_MIX_DEPTH_SHARED) starts at the concat: both its sources are already
++// normalised state segments and the kernel reads them as such
++//
++// the part of the check from the states on, shared by both patterns: the scores, the softmax, the
++// transposed cont, the weighted sum, the single uses of the inner nodes and (FULL) the memory
++// ranges of the kernel's inputs (cur, the stack and the queries, or the two segments and the
++// queries). norm is null for the shared pattern
++static bool ggml_metal_fusion_check_mix_depth_tail(
++        const ggml_tensor * norm,
++        const ggml_tensor * concat,
++        const ggml_tensor * scores,
++        const ggml_tensor * softmax,
++        const ggml_tensor * cont,
++        const ggml_tensor * out,
++        const ggml_cgraph * gf,
++        ggml_metal_fusion_mode mode,
++        const ggml_tensor * const * inputs,
++        int                         n_inputs) {
++    const int64_t ne00 = concat->ne[0];
++    const int     k    = (int) concat->ne[1];
++
++    // scores: mul_mat(states, queries) -> [k x nq]; the queries: one f32 [ne00 x nq] with contiguous rows
++    if (scores->type != GGML_TYPE_F32 || scores->src[2] || scores->src[3] ||
++            ggml_metal_fusion_through_views(scores->src[0]) != concat) {
++        return false;
++    }
++    const ggml_tensor * queries = scores->src[1];
++    if (!queries || queries->type != GGML_TYPE_F32 || queries->nb[0] != sizeof(float) ||
++            queries->ne[0] != ne00 || queries->ne[2]*queries->ne[3] != 1 ||
++            (queries->ne[1] > 1 && queries->nb[1] != (uint64_t) ne00*sizeof(float))) {
++        return false;
++    }
++    const int nq = (int) queries->ne[1];
++    if (nq < 1 || nq > 4) {
++        return false;
++    }
++    if (scores->ne[0] != k || scores->ne[1] != nq || scores->ne[2]*scores->ne[3] != 1) {
++        return false;
++    }
++    // the kernel repeats the thread layouts of the unfused kernels for these shapes only: the
++    // scores matmul takes the kernel_mul_mv_f32_f32_4 path (ne00 >= 32, at most 4096 floats so a
++    // threadgroup holds one thread per float4), the weighted sum the _short path (k < 32), the
++    // softmax one simdgroup (nq <= 4) over k % 4 != 0 rows (k % 4 == 0 takes the float4 softmax,
++    // whose sum the kernel does not reproduce bit for bit); the row groups of the scores must fit
++    // the threadgroup
++    if (ne00 < 32 || ne00 > 4096 || ne00 % 4 != 0 || k % 4 == 0 ||
++            (ne00/4 + 31)/32 < ((k + 1)/2)*std::min(4, (int) ((ne00 + 127)/128))) {
++        return false;
++    }
++
++    // softmax over the k state rows: no mask, no sinks, no ALiBi
++    float max_bias;
++    memcpy(&max_bias, (const char *) softmax->op_params + sizeof(float), sizeof(float));
++    if (softmax->src[1] || softmax->src[2] || max_bias != 0.0f || softmax->type != GGML_TYPE_F32 ||
++            ggml_metal_fusion_through_views(softmax->src[0]) != scores ||
++            !(softmax->ne[0] == k && softmax->ne[1] == nq && softmax->ne[2] == 1 && softmax->ne[3] == 1)) {
++        return false;
++    }
++
++    // cont: the dense transpose (or (1, 0, 2, 3) permute) of the states
++    const ggml_tensor * p = cont->src[0];
++    if (!p || (p->op != GGML_OP_TRANSPOSE && p->op != GGML_OP_PERMUTE) || !p->src[0] ||
++            cont->type != GGML_TYPE_F32 || !ggml_is_contiguous(cont) ||
++            ggml_metal_fusion_through_views(p->src[0]) != concat) {
++        return false;
++    }
++    if (p->op == GGML_OP_PERMUTE) {
++        const int32_t * np = (const int32_t *) p->op_params;
++        if (!(np[0] == 1 && np[1] == 0 && np[2] == 2 && np[3] == 3)) {
++            return false;
++        }
++    }
++    if (!(p->nb[0] == concat->nb[1] && p->nb[1] == concat->nb[0] && p->nb[2] == concat->nb[2] && p->nb[3] == concat->nb[3]) ||
++            !(cont->ne[0] == k && cont->ne[1] == ne00 && cont->ne[2] == 1 && cont->ne[3] == 1)) {
++        return false;
++    }
++
++    // out: mul_mat(softmax, states_t) -> [nq x ne00]
++    if (out->type != GGML_TYPE_F32 || out->src[2] || out->src[3] || !ggml_is_contiguous(out) ||
++            ggml_metal_fusion_through_views(out->src[0]) != softmax ||
++            ggml_metal_fusion_through_views(out->src[1]) != cont ||
++            out->ne[0] != nq || out->ne[1] != ne00 || out->ne[2]*out->ne[3] != 1) {
++        return false;
++    }
++
++    for (int j = 0; j < 5; ++j) {
++        const ggml_tensor * t = j == 0 ? concat : j == 1 ? scores : j == 2 ? softmax : j == 3 ? cont : out;
++        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return false;
++        }
++    }
++    if (norm && ((norm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (norm->flags & GGML_TENSOR_FLAG_OUTPUT))) {
++        return false;
++    }
++
++    // every node is consumed inside the group only: the norm, the scores, the softmax, the cont,
++    // the transpose and the views between them once, the states twice (the scores matmul and the transpose)
++    const ggml_tensor * links[32];
++    int n_links = 0;
++    if (norm) {
++        links[n_links++] = norm;
++    }
++    links[n_links++] = scores;
++    links[n_links++] = softmax;
++    links[n_links++] = cont;
++    links[n_links++] = p;
++    auto chain = [&](const ggml_tensor * from, const ggml_tensor * to) {
++        for (const ggml_tensor * v = from; v && v != to && ggml_op_is_empty(v->op) && v->src[0]; v = v->src[0]) {
++            if (n_links >= 30) {
++                return false;
++            }
++            links[n_links++] = v;
++        }
++        return true;
++    };
++    if (!chain(scores->src[0], concat) || !chain(p->src[0], concat) || !chain(softmax->src[0], scores) ||
++            !chain(out->src[0], softmax) || !chain(out->src[1], cont)) {
++        return false;
++    }
++    for (int j = 0; j < n_links; ++j) {
++        if (ggml_metal_fusion_use_count(gf, links[j]) != 1) {
++            return false;
++        }
++    }
++    if (ggml_metal_fusion_use_count(gf, concat) != 2) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        // float4 loads: every input must be 16-byte aligned, and nothing the kernel reads may
++        // live in its output
++        for (int j = 0; j < n_inputs; ++j) {
++            const ggml_tensor * t = inputs[j];
++            if (!t->data || (uintptr_t) t->data % 16 != 0 || ggml_metal_fusion_overlap(out, t)) {
++                return false;
++            }
++        }
++        if (!out->data) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++static bool ggml_metal_fusion_check_mix_depth(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++        ggml_metal_fusion_mode         mode) {
++    if (!ggml_metal_mix_depth_enabled()) {
++        return false;
++    }
++
++    GGML_ASSERT((int) fusion->ops.size() == 6);
++
++    const ggml_tensor * norm    = nodes[0];
++    const ggml_tensor * concat  = nodes[1];
++    const ggml_tensor * scores  = nodes[2];
++    const ggml_tensor * softmax = nodes[3];
++    const ggml_tensor * cont    = nodes[4];
++    const ggml_tensor * out     = nodes[5];
++
++    // the raw span holds the six nodes and views only
++    const int first = node_idxs[idx];
++    const int last  = node_idxs[idx + 5];
++    for (int i = first; i <= last; ++i) {
++        const ggml_tensor * t = gf->nodes[i];
++        bool known = false;
++        for (int j = 0; j < 6 && !known; ++j) {
++            known = (t == nodes[j]);
++        }
++        if (!known && !ggml_op_is_empty(t->op)) {
++            return false;
++        }
++    }
++
++    // norm: the rms_norm of one row (cur), no weight; consumed by the concat only
++    const ggml_tensor * cur = norm->src[0];
++    if (!cur || norm->src[1] || norm->type != GGML_TYPE_F32 ||
++            !(cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) && cur->ne[1]*cur->ne[2]*cur->ne[3] == 1)) {
++        return false;
++    }
++    const int64_t ne00 = cur->ne[0];
++    if (ne00 < 4 || ne00 % 4 != 0) {
++        return false;
++    }
++
++    // concat: axis 1, [ne00 x k], one source the norm, the other the stack of normalized rows
++    if (concat->type != GGML_TYPE_F32 || !ggml_is_contiguous(concat) || ggml_get_op_params_i32(concat, 0) != 1 ||
++            concat->ne[0] != ne00 || concat->ne[2] != 1 || concat->ne[3] != 1) {
++        return false;
++    }
++    const int k = (int) concat->ne[1];
++    if (k < 2 || k > 8) {
++        return false;
++    }
++    if (concat->src[0] != norm && concat->src[1] != norm) {
++        return false;
++    }
++    const ggml_tensor * stack = concat->src[0] == norm ? concat->src[1] : concat->src[0];
++    if (!stack || stack->type != GGML_TYPE_F32 || stack->nb[0] != sizeof(float) ||
++            stack->ne[0] != ne00 || stack->ne[1] != k - 1 || stack->ne[2]*stack->ne[3] != 1 ||
++            stack->nb[1] < (uint64_t) ne00*sizeof(float) || stack->nb[1] % 16 != 0) {
++        return false;
++    }
++
++    const ggml_tensor * inputs[3] = { cur, stack, scores->src[1] };
++
++    return ggml_metal_fusion_check_mix_depth_tail(norm, concat, scores, softmax, cont, out, gf, mode, inputs, 3);
++}
++
++// the same mix when the norm of cur is shared: the group starts at the concat and both of its
++// sources are already normalised state segments ([ne00 x k0] and [ne00 x k1], k0 + k1 = k)
++static bool ggml_metal_fusion_check_mix_depth_shared(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++        ggml_metal_fusion_mode         mode) {
++    if (!ggml_metal_mix_depth_enabled()) {
++        return false;
++    }
++
++    GGML_ASSERT((int) fusion->ops.size() == 5);
++
++    const ggml_tensor * concat  = nodes[0];
++    const ggml_tensor * scores  = nodes[1];
++    const ggml_tensor * softmax = nodes[2];
++    const ggml_tensor * cont    = nodes[3];
++    const ggml_tensor * out     = nodes[4];
++
++    // the raw span holds the five nodes and views only
++    const int first = node_idxs[idx];
++    const int last  = node_idxs[idx + 4];
++    for (int i = first; i <= last; ++i) {
++        const ggml_tensor * t = gf->nodes[i];
++        bool known = false;
++        for (int j = 0; j < 5 && !known; ++j) {
++            known = (t == nodes[j]);
++        }
++        if (!known && !ggml_op_is_empty(t->op)) {
++            return false;
++        }
++    }
++
++    // concat: axis 1, [ne00 x k], both sources normalised state segments with float4 rows
++    if (concat->type != GGML_TYPE_F32 || !ggml_is_contiguous(concat) || ggml_get_op_params_i32(concat, 0) != 1 ||
++            concat->ne[0] < 4 || concat->ne[0] % 4 != 0 || concat->ne[2] != 1 || concat->ne[3] != 1) {
++        return false;
++    }
++    const int64_t ne00 = concat->ne[0];
++    const int k = (int) concat->ne[1];
++    if (k < 2 || k > 8) {
++        return false;
++    }
++    if ((int) (concat->src[0]->ne[1] + concat->src[1]->ne[1]) != k) {
++        return false;
++    }
++    for (int j = 0; j < 2; ++j) {
++        const ggml_tensor * s = concat->src[j];
++        if (!s || s->type != GGML_TYPE_F32 || s->nb[0] != sizeof(float) || s->ne[0] != ne00 || s->ne[1] < 1 ||
++                s->ne[2]*s->ne[3] != 1 ||
++                (s->ne[1] > 1 && (s->nb[1] < (uint64_t) ne00*sizeof(float) || s->nb[1] % 16 != 0))) {
++            return false;
++        }
++    }
++
++    const ggml_tensor * inputs[3] = { concat->src[0], concat->src[1], scores->src[1] };
++
++    return ggml_metal_fusion_check_mix_depth_tail(nullptr, concat, scores, softmax, cont, out, gf, mode, inputs, 3);
+ }
+ 
+ // set by the check: whether the ssm conv of the group uses the batched (multi-token) reference
+@@ -2605,6 +2907,17 @@
+ };
+ static const std::vector<ggml_op> ops_l2_scale     = { GGML_OP_L2_NORM, GGML_OP_SCALE };
+ static const std::vector<ggml_op> ops_mul_l2_scale = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
++
++// Skippy FK round 6: the inkling2 depth mix of one token. the build visits the output's parents
++// depth-first, so the order is the norm, the states concat, the scores matmul, the softmax, the
++// transposed cont and the weighted-sum matmul; the transpose between them is a view
++static const std::vector<ggml_op> ops_mix_depth = {
++    GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_CONT, GGML_OP_MUL_MAT
++};
++// the same mix when the norm of cur is shared by several mixes and stays on its own
++static const std::vector<ggml_op> ops_mix_depth_shared = {
++    GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_CONT, GGML_OP_MUL_MAT
++};
+ static const std::vector<ggml_op> ops_rel_bias_mask = { GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY };// the tail of the same chain for the layer executions whose sub output aliases the bias matmul
+ // output (then the six-op pattern is rejected by its overlap check): the dense permute, the
+ // mask add and the f16 cast, the gathered rows being read through the permute strides
+@@ -2806,6 +3119,13 @@
+     { GGML_METAL_FUSION_CONV_STORE_PLAIN, ops_conv_store_plain, {}, true, ggml_metal_fusion_check_conv_store_plain },
+     { GGML_METAL_FUSION_L2_SCALE,         ops_l2_scale,         {}, false, ggml_metal_fusion_check_l2_scale },
+     { GGML_METAL_FUSION_MUL_L2_SCALE,     ops_mul_l2_scale,     {}, false, ggml_metal_fusion_check_l2_scale },
++
++    // Skippy FK round 6: appended, so the indices of the entries above (the fusion stats) do not
++    // move; dormant unless GGML_METAL_MIX_DEPTH is set (the check answers false first). the graph
++    // optimizer interleaves views between the nodes, so the alloc deps of this pattern are
++    // collected from the filtered sequence (ggml_metal_fusion_add_alloc_deps)
++    { GGML_METAL_FUSION_MIX_DEPTH,        ops_mix_depth,        {}, true, ggml_metal_fusion_check_mix_depth },
++    { GGML_METAL_FUSION_MIX_DEPTH_SHARED, ops_mix_depth_shared, {}, true, ggml_metal_fusion_check_mix_depth_shared },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+@@ -2868,6 +3188,50 @@
+         if (best) {
+             ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, best, i);
+             i += best_raw - 1;
++        }
++    }
++
++    // Skippy FK round 6: the depth mix matches on the filtered sequence (the graph optimizer
++    // interleaves views between its nodes), so its alloc deps are collected the same way: every
++    // source of every node of the raw span stays alive until the group's last node, which is
++    // where the fused kernel's output is allocated. dormant with the switch, so a process without
++    // it plans its memory exactly as the build without this patch
++    if (ggml_metal_mix_depth_enabled()) {
++        for (int i = 0; i < gf->n_nodes; ++i) {
++            if (ggml_op_is_empty(gf->nodes[i]->op)) {
++                continue;
++            }
++
++            int idxs[GGML_METAL_FUSION_MAX];
++            int n_idxs = 0;
++            for (int j = i; j < gf->n_nodes && n_idxs < GGML_METAL_FUSION_MAX; ++j) {
++                if (!ggml_op_is_empty(gf->nodes[j]->op)) {
++                    idxs[n_idxs++] = j;
++                }
++            }
++
++            int len = 1;
++            const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, n_idxs, 0, GGML_METAL_FUSION_STRUCTURAL, &len);
++            if (!fusion || (ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MIX_DEPTH &&
++                            ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MIX_DEPTH_SHARED)) {
++                continue;
++            }
++
++            const int last = idxs[len - 1];
++
++            std::set<ggml_tensor *> seen;
++            for (int j = i; j <= last; ++j) {
++                ggml_tensor * node = gf->nodes[j];
++                for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                    ggml_tensor * src = node->src[s];
++                    if (src && seen.insert(src).second) {
++                        add_alloc_dep(user_data, src, gf->nodes[last]);
++                    }
++                }
++                seen.insert(node);
++            }
++
++            i = last;
+         }
+     }
+ }
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -912,6 +912,27 @@
+     uint64_t nbd_t;     // transposed output token stride (bytes)
+ } ggml_metal_kargs_mix_tail;
+ 
++// Skippy FK round 6: the inkling2 depth mix of one token (kernel_mix_depth_f32). the kernel repeats
++// the arithmetic and the thread layouts of the four kernels it replaces bit for bit: the norm of
++// cur (kernel_rms_norm_f32_4: nth_norm threads, one float4 each), the scores (kernel_mul_mv_f32_f32_4:
++// nsg simdgroups per two rows), the softmax (kernel_soft_max_f32 or _4: one simdgroup) and the
++// weighted sum (kernel_mul_mv_f32_f32_short: one thread per output element, a sequential sum)
++typedef struct {
++    int32_t  ne00;      // state row length (multiple of 4, at most 4096)
++    int32_t  k;         // state rows (2 .. 8)
++    int32_t  nq;        // queries (1 .. 4)
++    int32_t  cur_row;   // the state row holding the rms_norm of cur (the norm's place in the concat), -1 when every row is already normalised
++    int32_t  ka;        // rows of the first segment (cur_row < 0: rows [0, ka) of src1, the rest of src3)
++    int32_t  nsg;       // the simdgroups kernel_mul_mv_f32_f32_4 uses for ne00: min(4, (ne00 + 127)/128)
++    int32_t  nth_norm;  // the threads kernel_rms_norm_f32_4 uses for ne00 (cur_row < 0: unused)
++    float    eps;       // the norm eps
++    float    scale;     // the softmax scale
++    uint64_t nb11;      // stack / first segment: row stride (bytes)
++    uint64_t nb31;      // second segment: row stride (bytes)
++    uint64_t nb21;      // queries: row stride (bytes)
++    uint64_t nb1;       // output: row stride (bytes)
++} ggml_metal_kargs_mix_depth;
++
+ // the inkling2 short conv: the state store and the depthwise conv of one convolve() call
+ typedef struct {
+     int32_t  ne00;      // history columns (first concat half)
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -119,6 +124,7 @@
+ int ggml_metal_op_rel_bias_mask_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rel_bias_tail_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
++int ggml_metal_op_mix_depth_fused(ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy FK round 6
+ int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_conv_store_plain_fused(ggml_metal_op_t ctx, int idx); // Skippy c6
+ int ggml_metal_op_l2_scale_fused   (ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy c6
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -350,6 +411,11 @@
+                         // Skippy c6: the same conv with the plain state store of the single-token path
+                         ctx->count_fusions(fusion);
+                         n_fuse = ggml_metal_op_conv_store_plain_fused(ctx, idx);
++                    } else if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MIX_DEPTH_SHARED) {
++                        // Skippy FK round 6: the depth mix whose norm of cur is shared by several
++                        // mixes anchors at its concat (both states segments are normalised)
++                        ctx->count_fusions(fusion);
++                        n_fuse = ggml_metal_op_mix_depth_fused(ctx, idx, n_fuse);
+                     } else {
+                         n_fuse = 1;
+                     }
+@@ -5213,6 +5297,13 @@
+         int n = 1;
+         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+ 
++        // Skippy FK round 6: the depth mix anchors at its norm; one kernel covers the whole mix
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MIX_DEPTH) {
++            ctx->count_fusions(fusion);
++
++            return ggml_metal_op_mix_depth_fused(ctx, idx, n);
++        }
++
+         if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_MUL || ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_MUL_ADD)) {
+             n_fuse = n;
+ 
+@@ -6723,6 +6814,110 @@
+     return n_fuse;
+ }
+ 
++// Skippy FK round 6 (GGML_METAL_FUSION_MIX_DEPTH, GGML_METAL_FUSION_MIX_DEPTH_SHARED): the
++// inkling2 depth mix of one token as one dispatch. the group is the norm of cur (when it is not
++// shared; six nodes), the states concat, the scores matmul, the softmax, the transposed cont and
++// the weighted-sum matmul; the kernel reads cur, the states and the queries and writes the
++// weighted sum (the last node's output, allocated at its own position: the alloc deps keep every
++// input alive until there). the states, the scores and the transposed copy are never materialised
++int ggml_metal_op_mix_depth_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
++    GGML_ASSERT(n_fuse == 6 || n_fuse == 5);
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    // the norm of cur leads the group when it is not shared, else the concat does
++    const int               base    = n_fuse == 6 ? 1 : 0;
++    const ggml_tensor *     norm    = n_fuse == 6 ? ctx->node(idx) : nullptr;
++    const ggml_tensor *     concat  = ctx->node(idx + base);
++    const ggml_tensor *     scores  = ctx->node(idx + base + 1);
++    const ggml_tensor *     softmax = ctx->node(idx + base + 2);
++    const ggml_tensor *     out     = ctx->node(idx + base + 4);
++
++    // the encode loop pre-checked the leading node only, check the rest of the chain
++    for (int i = 1; i < n_fuse; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    const ggml_tensor * queries = scores->src[1];
++
++    // the states: the stack of the earlier blocks and cur (normalised here, at row cur_row), or
++    // two already normalised segments
++    const ggml_tensor * cur    = nullptr;
++    const ggml_tensor * stack  = concat->src[0];
++    const ggml_tensor * seg_b  = nullptr;
++    int32_t cur_row = -1;
++    int32_t ka      = 0;
++    float   eps     = 0.0f;
++    if (norm) {
++        cur     = norm->src[0];
++        stack   = concat->src[0] == norm ? concat->src[1] : concat->src[0];
++        cur_row = concat->src[0] == norm ? 0 : (int32_t) concat->ne[1] - 1;
++        memcpy(&eps, norm->op_params, sizeof(float));
++    } else {
++        ka     = (int32_t) concat->src[0]->ne[1];
++        seg_b  = concat->src[1];
++    }
++
++    float scale;
++    memcpy(&scale, softmax->op_params, sizeof(float));
++
++    // the layouts of the kernels the fused kernel repeats: the simdgroups of the scores matmul
++    // (kernel_mul_mv_f32_f32_4) and the threads of the norm (kernel_rms_norm_f32_4); the
++    // threadgroup holds one thread per float4 of a state row, rounded up to a simdgroup
++    const int ne00    = (int) concat->ne[0];
++    const int n4      = ne00/4;
++    const int nsg     = std::min(4, (ne00 + 127)/128);
++    int       nth_nrm = 0;
++    if (norm) {
++        const int nth_max = ggml_metal_pipeline_max_theads_per_threadgroup(ggml_metal_library_get_pipeline_norm(lib, norm, 1));
++        nth_nrm = 32;
++        while (nth_nrm < n4 && nth_nrm < nth_max) {
++            nth_nrm *= 2;
++        }
++        nth_nrm = std::min(nth_nrm, nth_max);
++        nth_nrm = std::min(nth_nrm, (n4 + 31)/32*32);
++    }
++    const int nth     = (n4 + 31)/32*32;
++
++    ggml_metal_kargs_mix_depth args = {
++        /*.ne00     =*/ (int32_t) concat->ne[0],
++        /*.k        =*/ (int32_t) concat->ne[1],
++        /*.nq       =*/ (int32_t) queries->ne[1],
++        /*.cur_row  =*/ cur_row,
++        /*.ka       =*/ ka,
++        /*.nsg      =*/ (int32_t) nsg,
++        /*.nth_norm =*/ (int32_t) nth_nrm,
++        /*.eps      =*/ eps,
++        /*.scale    =*/ scale,
++        /*.nb11     =*/ stack->nb[1],
++        /*.nb31     =*/ seg_b ? seg_b->nb[1] : 0,
++        /*.nb21     =*/ queries->nb[1],
++        /*.nb1      =*/ out->nb[1],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_mix_depth(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur ? cur : stack),   1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(stack),               2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(queries),             3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(seg_b ? seg_b : stack), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(out),                 5);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++    // one threadgroup per mix: the norm layout over all its threads, the scores layout of the
++    // unfused matmul on the row groups of simdgroups, the first simdgroup takes the softmax, all
++    // the threads write the weighted sum
++    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, nth, 1, 1);
++
++    return n_fuse;
++}
++
+ int ggml_metal_op_ctl_tanh_fused(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -183,6 +183,7 @@
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_tail       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_tail            (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_depth            (ggml_metal_library_t lib); // Skippy FK round 6
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2909,7 +2909,25 @@
+     }
+ 
+     res.smem = 32*sizeof(float);
++
++    return res;
++}
++
++// Skippy FK round 6: the inkling2 depth mix of one token
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_depth(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_mix_depth_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
+ 
++    res.smem = 352*sizeof(float);   // the norm partials and the reduce rows of up to four row groups
++
+     return res;
+ }
+ 
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -520,3 +520,274 @@
+         z[i00*4*args.k + 3*args.k] = v[3];
+     }
+ }
++
++// Skippy FK round 6 (inkling2 mix(), one token): the depth mix as one kernel that repeats the
++// arithmetic and the thread layouts of the four kernels it replaces, bit for bit:
++//   1. the rms_norm of cur as kernel_rms_norm_f32_4 runs it (nth_norm threads, each the float4s at
++//      its own index, simd_sum per simdgroup, simd_sum over the partials of the lanes)
++//   2. the scores as kernel_mul_mv_f32_f32_4 runs them (nsg simdgroups per two state rows, a lane
++//      covering 16 floats of every 32-float block of its simdgroup's 16-block slice, the simdgroup
++//      partials summed by simd_sum over 32 slots, as helper_mv_reduce_and_write)
++//   3. the softmax as kernel_soft_max_f32 runs it (one simdgroup: lane r the row r); k % 4 == 0
++//      takes kernel_soft_max_f32_4 in the unfused graph and is not fused (its float4 sum does not
++//      reproduce bit for bit)
++//   4. the weighted sum as kernel_mul_mv_f32_f32_short runs it (every thread its own output
++//      element, a sequential sum over the rows)
++// the state rows are the rms_norm of cur (row cur_row, normalised here) and the stack of the
++// normalised earlier block outputs; when the norm of cur is shared by several mixes it is computed
++// on its own and the rows are two already normalised segments (cur_row < 0). the states, the scores
++// and the transposed copy are never materialised
++
++// state row r: the rms_norm of cur (row cur_row, written by the first step of this kernel into the
++// first row of dst, one rounded float per element exactly as kernel_rms_norm_f32_4 writes it), else
++// a stack row (the stack skips the cur row); or a row of the first or the second segment
++static inline device const float4 * mix_depth_row(
++        constant ggml_metal_kargs_mix_depth & args,
++        device const char    * src1,
++        device const char    * src3,
++        device const char    * dst,
++        const int              r) {
++    if (args.cur_row >= 0) {
++        if (r == args.cur_row) {
++            return (device const float4 *) dst;
++        }
++        return (device const float4 *) (src1 + (r < args.cur_row ? r : r - 1)*args.nb11);
++    } else if (r < args.ka) {
++        return (device const float4 *) (src1 + r*args.nb11);
++    }
++    return (device const float4 *) (src3 + (r - args.ka)*args.nb31);
++}
++
++// threadgroup memory (floats): [8, 8 + k*nq) the scores, then the softmax weights; [64, 96) the norm
++// partials; [96 + 64*g, 160 + 64*g) the two reduce rows of row group g (g < 4)
++constant constexpr int MIX_DEPTH_W  = 8;
++constant constexpr int MIX_DEPTH_NP = 64;
++constant constexpr int MIX_DEPTH_RG = 96;
++
++kernel void kernel_mix_depth_f32(
++        constant ggml_metal_kargs_mix_depth & args,
++        device const char * src0,   // cur: [ne00] floats (cur_row >= 0; unused otherwise)
++        device const char * src1,   // the stack [ne00 x (k-1)] (cur_row >= 0) or the first segment [ne00 x ka]: normalised rows, row stride nb11
++        device const char * src2,   // the queries: [ne00 x nq], row stride nb21
++        device const char * src3,   // the second segment [ne00 x (k-ka)], row stride nb31 (cur_row < 0; unused otherwise)
++        device       char * dst,    // [nq x ne00], row stride nb1
++        threadgroup float * shmem [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiitg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int     k    = args.k;
++    const int     nq   = args.nq;
++    const int     n4   = args.ne00/4;
++    const int     nth  = ntg.x;
++    const int     nsgt = nth/32;
++    const int     t    = tpitg.x;
++
++    device const float4 * cur = (device const float4 *) src0;
++
++    float scale = 1.0f;
++
++    device float4 * nrm4 = (device float4 *) dst;   // the rms_norm of cur, the first row of dst
++
++    // 1. the norm of cur: kernel_rms_norm_f32_4 with nth_norm threads (the threads of this
++    //    threadgroup beyond that count hold no element and add nothing); its output, the rounded
++    //    floats the concat would hold, is kept in threadgroup memory
++    if (args.cur_row >= 0) {
++        if (sgitg == 0 && tiitg >= nsgt) {
++            shmem[MIX_DEPTH_NP + tiitg] = 0.0f;
++        }
++
++        float sumf = 0.0f;
++        if (t < args.nth_norm) {
++            for (int i00 = t; i00 < n4; i00 += args.nth_norm) {
++                sumf += dot(cur[i00], cur[i00]);
++            }
++        }
++        sumf = simd_sum(sumf);
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        if (tiitg == 0) {
++            shmem[MIX_DEPTH_NP + sgitg] = sumf;
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        sumf = (tiitg < nsgt) ? shmem[MIX_DEPTH_NP + tiitg] : 0.0f;
++        sumf = simd_sum(sumf);
++
++        const float mean = sumf/args.ne00;
++        scale = 1.0f/sqrt(mean + args.eps);
++
++        if (t < args.nth_norm) {
++            for (int i00 = t; i00 < n4; i00 += args.nth_norm) {
++                nrm4[i00] = (cur[i00]*scale);
++            }
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
++
++    // 2. the scores: kernel_mul_mv_f32_f32_4 over the state rows, row group g = rows 2g and 2g+1 on
++    //    the simdgroups [g*nsg, (g+1)*nsg); a simdgroup beyond the row groups holds no element and
++    //    adds nothing
++    const int nrg    = (k + 1)/2;
++    const int g      = sgitg/args.nsg;
++    const int sg     = sgitg%args.nsg;
++    const int r0     = 2*g;
++    const int ix     = tiitg/2;
++    const int il     = tiitg%2;
++    const int nb     = args.ne00/32;
++    const int ib0    = sg*16 + ix;
++    const bool holds = g < nrg;
++
++    threadgroup float * red = shmem + MIX_DEPTH_RG + 64*g;   // [0, 32): row r0, [32, 64): row r0 + 1
++
++    for (int j = 0; j < nq; ++j) {
++        float sumf[2] = { 0.f, 0.f };
++
++        if (holds) {
++            device const float  * y  = (device const float  *) (src2 + j*args.nb21);
++            device const float4 * y4 = (device const float4 *) (src2 + j*args.nb21);
++
++            // pointers to the state rows
++            device const float  * ax [2];
++            device const float4 * ax4[2];
++            FOR_UNROLL (short row = 0; row < 2; ++row) {
++                ax4[row] = mix_depth_row(args, src1, src3, dst, r0 + row < k ? r0 + row : 0);
++                ax[row]  = (device const float *) ax4[row];
++            }
++
++            const short ix = tiitg/2;
++            const short il = tiitg%2;
++
++            const int ib0 = sg*16 + ix;
++
++            float4 yl4[4];
++
++            device const float4 * yb4 = y4 + (ib0*32 + il*16)/4;
++
++            for (int ib = ib0; ib < nb; ib += args.nsg*16) {
++                for (short i = 0; i < 4; ++i) {
++                    yl4[i] = yb4[i];
++                }
++
++                for (short row = 0; row < 2; row++) {
++                    device const float4 * xb4 = ax4[row] + (ib*32 + il*16)/4;
++
++                    float sumq = 0.f;
++                    FOR_UNROLL (short i = 0; i < 4; ++i) {
++                        sumq += dot(xb4[i], yl4[i]);
++                    }
++
++                    sumf[row] += sumq;
++                }
++
++                yb4 += args.nsg*16*32/4;
++            }
++
++            for (int i = nb*32 + sg*32 + tiitg; i < args.ne00; i += 32*args.nsg) {
++                for (short row = 0; row < 2; row++) {
++                    sumf[row] += ax[row][i] * y[i];
++                }
++            }
++        }
++
++        for (int row = 0; row < 2; ++row) {
++            if (holds && sg == 0) {
++                red[32*row + tiitg] = 0.0f;
++            }
++
++            sumf[row] = simd_sum(sumf[row]);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (int row = 0; row < 2; ++row) {
++            if (holds && tiitg == 0) {
++                red[32*row + sg] = sumf[row];
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (int row = 0; row < 2 && r0 + row < k; ++row) {
++            const float tot = simd_sum(red[32*row + tiitg]);
++
++            if (tiitg == 0 && sg == 0) {
++                shmem[MIX_DEPTH_W + (r0 + row)*nq + j] = tot;
++            }
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // 3. the softmax over the rows for every query, the first simdgroup as the unfused threadgroup:
++    //    lane r holds row r, the others stay at -inf / 0
++    if (sgitg == 0) {
++        for (int j = 0; j < nq; ++j) {
++            threadgroup float * w = shmem + MIX_DEPTH_W + j;   // w[row*nq] = the row's score, then its weight
++
++            // kernel_soft_max_f32: a lane holds one score
++            const bool has = tiitg < k;
++
++            float lmax = -INFINITY;
++            if (has) {
++                lmax = MAX(lmax, w[tiitg*nq]*args.scale + 0.0f);
++            }
++
++            const float max_val = simd_max(lmax);
++
++            float lsum = 0.0f;
++            if (has) {
++                const float e = exp((w[tiitg*nq]*args.scale + 0.0f) - max_val);
++                lsum += e;
++                w[tiitg*nq] = e;
++            }
++
++            const float sum     = simd_sum(lsum);
++            const float inv_sum = 1.0f/sum;
++
++            if (has) {
++                w[tiitg*nq] *= inv_sum;
++            }
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // 4. the weighted sum: kernel_mul_mv_f32_f32_short, every thread its own output elements with a
++    //    sequential sum over the rows
++    // dst is [nq x ne00] contiguous: the element of query j and column i sits at j + nq*i floats
++    const int cs = nq > 1 ? (int) (args.nb1/sizeof(float)) : 1;
++
++    for (int j = 0; j < nq; ++j) {
++        for (int i00 = t; i00 < n4; i00 += nth) {
++            float4 acc = 0.0f;
++
++            for (int r = 0; r < k; ++r) {
++                device const float4 * xb4 = mix_depth_row(args, src1, src3, dst, r);
++
++                acc += shmem[MIX_DEPTH_W + r*nq + j] * xb4[i00];
++            }
++
++            if (cs == 1) {
++                device float * o = (device float *) dst + i00*4;
++
++                o[0] = acc[0];
++                o[1] = acc[1];
++                o[2] = acc[2];
++                o[3] = acc[3];
++            } else {
++                device float * o = (device float *) dst + j + i00*4*cs;
++
++                o[0]      = acc[0];
++                o[cs]     = acc[1];
++                o[2*cs]   = acc[2];
++                o[3*cs]   = acc[3];
++            }
++        }
++    }
++
++}

@@ -1,0 +1,116 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 436c46601..e61ef4d55 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1032,7 +1032,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
+ // The suffix is written into buf; smem is grown to the variant's threadgroup need. Returns false
+ // (no suffix) when the variant does not fit the shape, so the caller keeps the reference kernel.
+ // The firing proof line lets a sweep confirm that its knob reached the build.
+-static bool ggml_metal_iq2xxs_mv_variant(char * buf, size_t cap, size_t * smem, bool split, int64_t ne00, int nsg, int nr0) {
++static bool ggml_metal_iq2xxs_mv_variant(char * buf, size_t cap, size_t * smem, bool split, int64_t ne00, int nsg, int nr0, ggml_metal_device_t dev) {
+     buf[0] = 0;
+     // residency probe: pad the reference kernel's (unused) threadgroup memory
+     if (const char * pad = getenv("GGML_METAL_IQ2XXS_MV_PAD")) {
+@@ -1042,8 +1042,24 @@ static bool ggml_metal_iq2xxs_mv_variant(char * buf, size_t cap, size_t * smem,
+         }
+     }
+     const char * v = getenv("GGML_METAL_IQ2XXS_MV");
+-    if (!v || !v[0]) v = "cg_oh";   // Skippy M5 Pro climb round 2: default since job_vh2jhmp54hps0qr (+3.2% in situ)
+-    if (!strcmp(v, "off")) return false;   // "off" restores the reference kernel
++    if (!v || !v[0]) {
++        // Skippy M5 Pro climb round 2: default since job_vh2jhmp54hps0qr (+3.2% in situ) on every generation but the M1.
++        // Skippy fleet round 23, measured in situ through the knob above on an M1 Ultra (Inkling 2 Mini, draft depth 7):
++        // there the reference kernel is about 5% faster in tokens/s than cg_oh with identical output, so the M1 generation keeps it.
++        const enum ggml_metal_device_id dev_id = dev ? ggml_metal_device_get_props(dev)->device_id : GGML_METAL_DEVICE_GENERIC;
++        const bool m1 = dev_id == GGML_METAL_DEVICE_M1 || dev_id == GGML_METAL_DEVICE_M1_PRO ||
++                        dev_id == GGML_METAL_DEVICE_M1_MAX || dev_id == GGML_METAL_DEVICE_M1_ULTRA;
++        v = m1 ? "off" : "cg_oh";
++    }
++    if (!strcmp(v, "off")) {
++        // the firing proof of the reference kernel (Skippy fleet round 25): a default must be able to prove itself
++        static bool once_off = false;
++        if (!once_off) {
++            once_off = true;
++            fprintf(stderr, "IQ2XXS_MV_TUNING variant=off smem=%zu selected=0\n", *smem);
++        }
++        return false;   // "off" restores the reference kernel
++    }
+     // (any other value selects a variant of the kernel family below)
+     std::string mode(v);
+     int bal = 0;   // 0 = reference mapping, 1 = round-robin handoff (_bal), 2 = owner/helper handoff (_oh)
+@@ -1098,7 +1114,7 @@ static bool ggml_metal_iq2xxs_mv_variant(char * buf, size_t cap, size_t * smem,
+     return ok && buf[0] != 0;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op, ggml_metal_device_t dev) {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+ 
+@@ -1218,7 +1234,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+ 
+                 // offline tuning knob: the v1 GEMV kernel (tuner/same-binary A/B only), read per call so a
+                 // tuner can switch kernels between computes of one process
+-                ggml_metal_iq2xxs_mv_variant(suffix_buf, sizeof(suffix_buf), &smem, split, ne00, nsg, nr0);
++                ggml_metal_iq2xxs_mv_variant(suffix_buf, sizeof(suffix_buf), &smem, split, ne00, nsg, nr0, dev);
+             } break;
+         case GGML_TYPE_IQ2_XS:
+             {
+@@ -1409,7 +1425,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
+     return res;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op) {
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op, ggml_metal_device_t dev) {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+ 
+@@ -1522,7 +1538,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                 }
+ 
+                 // offline tuning knob: the v1 GEMV kernel (tuner/same-binary A/B only)
+-                ggml_metal_iq2xxs_mv_variant(suffix_buf, sizeof(suffix_buf), &smem, split, ne00, nsg, nr0);
++                ggml_metal_iq2xxs_mv_variant(suffix_buf, sizeof(suffix_buf), &smem, split, ne00, nsg, nr0, dev);
+             } break;
+         case GGML_TYPE_IQ2_XS:
+             {
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 8675e2fd4..30b99eb7a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -140,11 +140,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ex
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, ggml_metal_device_t dev);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op, ggml_metal_device_t dev);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 1e45e07f8..d26e3910f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2870,7 +2870,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+     const int16_t r2 = ne12/ne02;
+     const int16_t r3 = ne13/ne03;
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op);
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op, ctx->dev);
+ 
+     const int nr0 = pipeline.nr0;
+     const int nr1 = pipeline.nr1;
+@@ -3284,7 +3284,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+         }
+     } else {
+-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
++        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op, ctx->dev);
+ 
+         const int nr0 = pipeline.nr0;
+         const int nr1 = pipeline.nr1;

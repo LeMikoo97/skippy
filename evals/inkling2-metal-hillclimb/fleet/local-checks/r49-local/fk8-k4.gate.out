@@ -1,0 +1,3 @@
+harness-local fk8-k4 rc=0: {"ttft_s": 4.40079525, "n": 64, "tps": 57.353282565057285, "prompt_ms": 4399.69, "draft_n": null, "draft_n_accepted": null, "ids_sha": "280359ac9279c7e0"}
+   1 step_nodes=11473 step_dispatches=3004 step_elided=3335 step_c6_groups=336 step_c6_elided=608 step_chunks=45
+0

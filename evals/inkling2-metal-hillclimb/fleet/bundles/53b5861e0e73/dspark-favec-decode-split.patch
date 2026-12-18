@@ -1,0 +1,117 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-tuning.cpp b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-tuning.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+@@ -1,8 +1,11 @@
+ #include "ggml-metal-tuning.h"
+ 
+ #include <cstddef>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <iterator>
++#include <mutex>
+ 
+ namespace ggml_metal_tuning {
+ 
+@@ -1137,18 +1140,58 @@ static const fa_vec_cfg_t * find_cfg(const fa_vec_entry_t * tbl, size_t n, const
+     return nullptr;
+ }
+ 
++// Skippy fleet round 47 (M6B-NS c15): the measurement switch GGML_METAL_FA_VEC_CFG=<Q>,<NE>. It acts on ONE lookup
++// key - the DECODE key of this climb: q4_0, head 128, KV-length bucket 2, batch bucket 0 - and replaces the pick
++// there; every other lookup keeps the table's answer. Unset or empty: nothing changes (no pick differs from the
++// table's). Q and NE must be one of the instantiated values (1, 2, 4).
++struct fa_vec_switch_t {
++    bool         set = false;
++    fa_vec_cfg_t cfg = { 1, 1 };
++
++    fa_vec_switch_t() {   // read once per process
++        const char * e = getenv("GGML_METAL_FA_VEC_CFG");
++        if (!e || !e[0]) {
++            return;
++        }
++        int q = 0, ne = 0;
++        char tail = 0;
++        if (sscanf(e, " %d , %d %c", &q, &ne, &tail) == 2 &&
++            (q == 1 || q == 2 || q == 4) && (ne == 1 || ne == 2 || ne == 4)) {
++            cfg = { (int8_t) q, (int8_t) ne };
++            set = true;
++        } else {
++            fprintf(stderr, "FA_VEC_SWITCH_INVALID value='%s' (ignored: expected <Q>,<NE>, each one of 1, 2, 4)\n", e);
++        }
++    }
++};
++
++// One line per distinct lookup key and process: the configuration a run picked and by which rule. Print-only
++// evidence, so that a default in the table can prove itself (it carries no knob and so no knob line).
++static void fa_vec_log_pick(const fa_vec_key_t & k, const fa_vec_cfg_t & c, const char * src) {
++    static std::mutex                mu;
++    static std::vector<fa_vec_key_t> seen;   // a process looks up a handful of keys
++    std::lock_guard<std::mutex>      lock(mu);
++    for (const auto & s : seen) {
++        if (memcmp(&s, &k, sizeof(k)) == 0) {
++            return;
++        }
++    }
++    seen.push_back(k);
++    fprintf(stderr, "FA_VEC_PICK fam=%d type=%s dk=%d dv=%d kvb=%d qb=%d q=%d ne=%d src=%s\n",
++            (int) k.family, ggml_type_name((enum ggml_type) k.dtype), (int) k.dk, (int) k.dv,
++            (int) k.ne11_b, (int) k.ne01_b, (int) c.Q, (int) c.NE, src);
++}
++
+ fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01) {
+     if (g_override_set) {
+         return g_override_cfg;
+     }
+ 
++    static const fa_vec_switch_t sw;   // GGML_METAL_FA_VEC_CFG, read once per process
++
+     const fa_vec_cfg_t baseline = fa_vec_baseline_cfg(dk, dv);
+ 
+     const int ne11_b = fa_vec_ne11_bucket(ne11);
+-    if (ne11_b == 0) {
+-        return baseline;  // short KV: attention is a small slice of the step, left to baseline
+-    }
+-
+     const int ne01_b = fa_vec_ne01_bucket(ne01);
+ 
+     fa_vec_key_t k{};
+@@ -1159,16 +1202,35 @@ fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11
+     k.ne11_b = (int8_t) ne11_b;
+     k.ne01_b = (int8_t) ne01_b;
+ 
++    if (ne11_b == 0) {
++        fa_vec_log_pick(k, baseline, "baseline");
++        return baseline;  // short KV: attention is a small slice of the step, left to baseline
++    }
++
++    if (sw.set && dtype == GGML_TYPE_Q4_0 && dk == 128 && dv == 128 && ne11_b == 2 && ne01_b == 0) {
++        static bool once = false;   // the proof line of the switch, the first time it acts in the process
++        if (!once) {
++            once = true;
++            fprintf(stderr, "FA_VEC_CFG q=%d ne=%d ne11=%lld\n", (int) sw.cfg.Q, (int) sw.cfg.NE, (long long) ne11);
++        }
++        fa_vec_log_pick(k, sw.cfg, "switch");
++        return sw.cfg;
++    }
++
+     // exact bucket, then the ne01 domain default (ne11 collapsed)
+     if (auto * c = find_cfg(fa_vec_tuned_table, std::size(fa_vec_tuned_table), k)) {
++        fa_vec_log_pick(k, *c, "row");
+         return *c;
+     }
+-    k.ne11_b = FA_VEC_NE11_DEFAULT;
+-    k.ne01_b = (ne01_b == 0) ? FA_VEC_DOMAIN_DECODE : FA_VEC_DOMAIN_BATCH;
+-    if (auto * c = find_cfg(fa_vec_tuned_table, std::size(fa_vec_tuned_table), k)) {
++    fa_vec_key_t kd = k;
++    kd.ne11_b = FA_VEC_NE11_DEFAULT;
++    kd.ne01_b = (ne01_b == 0) ? FA_VEC_DOMAIN_DECODE : FA_VEC_DOMAIN_BATCH;
++    if (auto * c = find_cfg(fa_vec_tuned_table, std::size(fa_vec_tuned_table), kd)) {
++        fa_vec_log_pick(k, *c, "default");
+         return *c;
+     }
+ 
++    fa_vec_log_pick(k, baseline, "baseline");
+     return baseline;
+ }
+ 

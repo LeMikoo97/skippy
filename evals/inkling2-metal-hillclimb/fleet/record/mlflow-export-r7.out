@@ -1,0 +1,65 @@
+fk-r7-m6-53b5861e0e73.json              34 metrics  artifacts result.json + job.log
+experiment skippy-inkling2-fleet-hillclimb | 1 runs planned | tracking URI set: True
+urllib3.exceptions.ResponseError: too many 500 error responses
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/requests/adapters.py", line 696, in send
+    resp = conn.urlopen(
+           ^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/urllib3/connectionpool.py", line 974, in urlopen
+    return self.urlopen(
+           ^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/urllib3/connectionpool.py", line 974, in urlopen
+    return self.urlopen(
+           ^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/urllib3/connectionpool.py", line 974, in urlopen
+    return self.urlopen(
+           ^^^^^^^^^^^^^
+  [Previous line repeated 4 more times]
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/urllib3/connectionpool.py", line 964, in urlopen
+    retries = retries.increment(method, url, response=response, _pool=self)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/urllib3/util/retry.py", line 555, in increment
+    raise MaxRetryError(_pool, url, reason) from reason  # type: ignore[arg-type]
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+urllib3.exceptions.MaxRetryError: HTTPSConnectionPool(host='mlflow.internal.generalinference.xyz', port=443): Max retries exceeded with url: /api/2.0/mlflow-artifacts/artifacts/46/9d9aa92dbd5c4e309a206900af416c76/artifacts/result/fk-r7-m6-53b5861e0e73.json (Caused by ResponseError('too many 500 error responses'))
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/mlflow/utils/rest_utils.py", line 373, in http_request
+    return _get_http_response_with_retries(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/mlflow/utils/request_utils.py", line 322, in _get_http_response_with_retries
+    return session.request(method, url, allow_redirects=allow_redirects, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/requests/sessions.py", line 651, in request
+    resp = self.send(prep, **send_kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/requests/sessions.py", line 784, in send
+    r = adapter.send(request, **kwargs)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/requests/adapters.py", line 720, in send
+    raise RetryError(e, request=request)
+requests.exceptions.RetryError: HTTPSConnectionPool(host='mlflow.internal.generalinference.xyz', port=443): Max retries exceeded with url: /api/2.0/mlflow-artifacts/artifacts/46/9d9aa92dbd5c4e309a206900af416c76/artifacts/result/fk-r7-m6-53b5861e0e73.json (Caused by ResponseError('too many 500 error responses'))
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/jdumay/skippy-fleet-hillclimb/tools/mlflow_export.py", line 731, in <module>
+    main()
+  File "/Users/jdumay/skippy-fleet-hillclimb/tools/mlflow_export.py", line 708, in main
+    client.log_artifact(rid.info.run_id, R + x['file'], artifact_path='result')
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/mlflow/tracking/client.py", line 2890, in log_artifact
+    self._tracking_client.log_artifact(run_id, local_path, artifact_path)
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/mlflow/tracking/_tracking_service/client.py", line 677, in log_artifact
+    artifact_repo.log_artifact(local_path, artifact_path)
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/mlflow/store/artifact/http_artifact_repo.py", line 182, in log_artifact
+    resp = http_request(
+           ^^^^^^^^^^^^^
+  File "/Users/jdumay/skippy-fleet-hillclimb/.venv-mlflow/lib/python3.12/site-packages/mlflow/utils/rest_utils.py", line 398, in http_request
+    raise MlflowException(f"API request to {url} failed with exception {e}")
+mlflow.exceptions.MlflowException: API request to https://mlflow.internal.generalinference.xyz/api/2.0/mlflow-artifacts/artifacts/46/9d9aa92dbd5c4e309a206900af416c76/artifacts/result/fk-r7-m6-53b5861e0e73.json failed with exception HTTPSConnectionPool(host='mlflow.internal.generalinference.xyz', port=443): Max retries exceeded with url: /api/2.0/mlflow-artifacts/artifacts/46/9d9aa92dbd5c4e309a206900af416c76/artifacts/result/fk-r7-m6-53b5861e0e73.json (Caused by ResponseError('too many 500 error responses'))
+rc=1

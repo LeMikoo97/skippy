@@ -1,0 +1,3 @@
+harness-local fk8-gate rc=0: {"ttft_s": 4.046346375000001, "n": 64, "tps": 57.62897914379802, "prompt_ms": 4045.305, "draft_n": null, "draft_n_accepted": null, "ids_sha": "280359ac9279c7e0"}
+   1 step_nodes=11473 step_dispatches=3078 step_elided=3261 step_c6_groups=336 step_c6_elided=608 step_chunks=45
+0
