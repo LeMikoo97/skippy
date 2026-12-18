@@ -95,13 +95,13 @@ use crate::plan::{
     UpcomingDispatch, WaitingDispatch, assign_workers,
 };
 pub use crate::plan::{
-    BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedOffloadCost, HintEta,
-    HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy, MaxWait,
-    NoHostMetrics, OffloadCostModel, OffloadCostSource, OffloadCostTerms, OffloadCostUnits,
-    OffloadHint, OffloadLimits, OffloadModelKey, OffloadPlanError, OffloadPolicy, OffloadPriority,
-    OffloadShape, OffloadShare, OffloadSlots, OffloadTarget, OffloadViewError, OnlineOffloadCost,
-    PrimaryDeviceActivity, PrimaryDeviceDeferral, ReservationSlack, SharedCostTerms,
-    WorkBalancedPolicy,
+    BackgroundGap, BackgroundPacing, ContentionCap, FallbackPolicy, FallbackWait, FixedOffloadCost,
+    HintEta, HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy,
+    MaxWait, ModelConcurrency, NoHostMetrics, OffloadCostModel, OffloadCostSource,
+    OffloadCostTerms, OffloadCostUnits, OffloadHint, OffloadLimits, OffloadModelKey,
+    OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadShape, OffloadShare, OffloadSlots,
+    OffloadTarget, OffloadViewError, OnlineOffloadCost, PrimaryDeviceActivity,
+    PrimaryDeviceDeferral, ProgramResidency, ReservationSlack, SharedCostTerms, WorkBalancedPolicy,
 };
 use crate::pool::{OffloadPool, OffloadPoolError};
 
@@ -147,9 +147,9 @@ pub struct OffloadRequest<D: OffloadDevice> {
     pub workload: D::Workload,
     pub priority: OffloadPriority,
     pub units: OffloadCostUnits,
-    pub exclusive_model: bool,
-    pub can_fallback: bool,
-    pub resident_warm: bool,
+    pub model_concurrency: ModelConcurrency,
+    pub fallback_policy: FallbackPolicy,
+    pub program_residency: ProgramResidency,
     pub residency: ResidencyTier,
     pub transfer_bytes: TransferBytes,
 }
@@ -170,9 +170,9 @@ impl<D: OffloadDevice> fmt::Debug for OffloadRequest<D> {
             .field("workload", &self.workload)
             .field("priority", &self.priority)
             .field("units", &self.units)
-            .field("exclusive_model", &self.exclusive_model)
-            .field("can_fallback", &self.can_fallback)
-            .field("resident_warm", &self.resident_warm)
+            .field("model_concurrency", &self.model_concurrency)
+            .field("fallback_policy", &self.fallback_policy)
+            .field("program_residency", &self.program_residency)
             .field("residency", &self.residency)
             .field("transfer_bytes", &self.transfer_bytes)
             .finish()
@@ -188,9 +188,9 @@ impl<D: OffloadDevice> OffloadRequest<D> {
             workload,
             priority: OffloadPriority::Normal,
             units: OffloadCostUnits::ONE,
-            exclusive_model: true,
-            can_fallback: false,
-            resident_warm: true,
+            model_concurrency: ModelConcurrency::Exclusive,
+            fallback_policy: FallbackPolicy::DeviceOnly,
+            program_residency: ProgramResidency::Warm,
             residency: ResidencyTier::DeviceLocal,
             transfer_bytes: TransferBytes::ZERO,
         }
@@ -206,18 +206,18 @@ impl<D: OffloadDevice> OffloadRequest<D> {
         self
     }
 
-    pub const fn with_exclusive_model(mut self, exclusive: bool) -> Self {
-        self.exclusive_model = exclusive;
+    pub const fn with_model_concurrency(mut self, model_concurrency: ModelConcurrency) -> Self {
+        self.model_concurrency = model_concurrency;
         self
     }
 
-    pub const fn with_fallback(mut self, can_fallback: bool) -> Self {
-        self.can_fallback = can_fallback;
+    pub const fn with_fallback_policy(mut self, fallback_policy: FallbackPolicy) -> Self {
+        self.fallback_policy = fallback_policy;
         self
     }
 
-    pub const fn with_resident_warm(mut self, resident_warm: bool) -> Self {
-        self.resident_warm = resident_warm;
+    pub const fn with_program_residency(mut self, program_residency: ProgramResidency) -> Self {
+        self.program_residency = program_residency;
         self
     }
 
@@ -370,8 +370,8 @@ struct ActiveEntry<D: OffloadDevice> {
     priority: OffloadPriority,
     units: OffloadCostUnits,
     started: Instant,
-    exclusive_model: bool,
-    resident_warm: bool,
+    model_concurrency: ModelConcurrency,
+    program_residency: ProgramResidency,
     residency: ResidencyTier,
     transfer_bytes: TransferBytes,
 }
@@ -1015,21 +1015,21 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         workload: D::Workload,
         costs: &[f32],
         max_workers: usize,
-        resident_warm: bool,
+        program_residency: ProgramResidency,
     ) -> (Vec<OffloadGrant<D>>, Vec<Vec<usize>>) {
         let max_workers = max_workers.min(costs.len()).max(1);
         let Ok(mut state) = self.inner.state.lock() else {
             return (Vec::new(), vec![(0..costs.len()).collect()]);
         };
         state.refresh_external_sources();
-        let predicted = state.predict_batch_costs(model, workload, costs, resident_warm);
+        let predicted = state.predict_batch_costs(model, workload, costs, program_residency);
         let (extra_grants, woken) = state.reserve_extra_workers(
             &self.inner,
             model,
             workload,
             costs,
             max_workers.saturating_sub(1),
-            resident_warm,
+            program_residency,
         );
         self.inner.refresh_queue_eta(&state);
         drop(state);
@@ -1239,7 +1239,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
         let deadlines = self.policy.wake_deadlines();
         for entry in self.waiting.values() {
             let waited = now.saturating_duration_since(entry.arrived);
-            if entry.request.can_fallback
+            if entry.request.fallback_policy.allows_fallback()
                 && let Some(fallback_wait) = deadlines.fallback_wait
                 && waited < fallback_wait
             {
@@ -1295,7 +1295,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
             entry.workload,
             entry.units,
             total_conc,
-            !entry.resident_warm,
+            entry.program_residency,
         )
         .with_model(entry.model)
         .with_transfer_bytes(entry.transfer_bytes)
@@ -1346,13 +1346,13 @@ impl<D: OffloadDevice> SchedulerState<D> {
         model: OffloadModelKey,
         workload: D::Workload,
         costs: &[f32],
-        resident_warm: bool,
+        program_residency: ProgramResidency,
     ) -> Vec<Duration> {
         costs
             .iter()
             .map(|&raw| {
                 self.cost.predict(
-                    &OffloadShape::solo(workload, batch_cost_units(raw), !resident_warm)
+                    &OffloadShape::solo(workload, batch_cost_units(raw), program_residency)
                         .with_model(model),
                 )
             })
@@ -1374,18 +1374,15 @@ impl<D: OffloadDevice> SchedulerState<D> {
         let active_or_waiting_cap = self
             .active
             .values()
-            .map(|entry| (entry.model, entry.exclusive_model))
+            .map(|entry| (entry.model, entry.model_concurrency))
             .chain(
                 self.waiting
                     .values()
-                    .map(|entry| (entry.request.model, entry.request.exclusive_model)),
+                    .map(|entry| (entry.request.model, entry.request.model_concurrency)),
             )
-            .map(|(model, exclusive)| {
-                if exclusive {
-                    1
-                } else {
-                    self.effective_max_per_model(model).min(max_in_flight)
-                }
+            .map(|(model, concurrency)| match concurrency {
+                ModelConcurrency::Exclusive => 1,
+                ModelConcurrency::Shared => self.effective_max_per_model(model).min(max_in_flight),
             })
             .min();
         if let Some(cap) = active_or_waiting_cap {
@@ -1434,7 +1431,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
         workload: D::Workload,
         costs: &[f32],
         wanted_extra: usize,
-        resident_warm: bool,
+        program_residency: ProgramResidency,
     ) -> (Vec<OffloadGrant<D>>, Vec<Arc<WaiterSlot<D>>>) {
         let active_for_model = self
             .active
@@ -1464,8 +1461,8 @@ impl<D: OffloadDevice> SchedulerState<D> {
         let now = Instant::now();
         let request = OffloadRequest::new(model, workload)
             .with_units(mean_units)
-            .with_exclusive_model(false)
-            .with_resident_warm(resident_warm);
+            .with_model_concurrency(ModelConcurrency::Shared)
+            .with_program_residency(program_residency);
         let orders: Vec<u64> = (0..available)
             .map(|_| self.enqueue(request, now, None))
             .collect();
@@ -1555,7 +1552,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
                 workload: entry.workload,
                 units: entry.units,
                 elapsed: now.saturating_duration_since(entry.started),
-                exclusive_model: entry.exclusive_model,
+                model_concurrency: entry.model_concurrency,
                 residency: entry.residency,
                 transfer_bytes: entry.transfer_bytes,
             })
@@ -1576,9 +1573,9 @@ impl<D: OffloadDevice> SchedulerState<D> {
                 priority: entry.request.priority,
                 units: entry.request.units,
                 waited: now.saturating_duration_since(entry.arrived),
-                exclusive_model: entry.request.exclusive_model,
-                can_fallback: entry.request.can_fallback,
-                resident_warm: entry.request.resident_warm,
+                model_concurrency: entry.request.model_concurrency,
+                fallback_policy: entry.request.fallback_policy,
+                program_residency: entry.request.program_residency,
                 residency,
                 transfer_bytes: entry.request.transfer_bytes,
             });
@@ -1602,8 +1599,8 @@ impl<D: OffloadDevice> SchedulerState<D> {
                     priority: entry.hint.priority,
                     units: entry.hint.units,
                     remaining_eta: target_arrival.saturating_duration_since(now),
-                    exclusive_model: entry.hint.exclusive_model,
-                    resident_warm: entry.hint.resident_warm,
+                    model_concurrency: entry.hint.model_concurrency,
+                    program_residency: entry.hint.program_residency,
                     residency,
                     transfer_bytes: entry.hint.transfer_bytes,
                 }
@@ -1642,7 +1639,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
                         entry.request.workload,
                         entry.request.units,
                         total_conc,
-                        !entry.request.resident_warm,
+                        entry.request.program_residency,
                     )
                     .with_model(entry.request.model)
                     .with_transfer_bytes(entry.request.transfer_bytes)
@@ -1655,8 +1652,8 @@ impl<D: OffloadDevice> SchedulerState<D> {
                             priority: entry.request.priority,
                             units: entry.request.units,
                             started: now,
-                            exclusive_model: entry.request.exclusive_model,
-                            resident_warm: entry.request.resident_warm,
+                            model_concurrency: entry.request.model_concurrency,
+                            program_residency: entry.request.program_residency,
                             residency,
                             transfer_bytes: entry.request.transfer_bytes,
                         },
@@ -1797,7 +1794,7 @@ mod tests {
         let fallback_req =
             OffloadRequest::new(OffloadModelKey::from_name("m2"), MockWorkload::Sequence)
                 .with_units(OffloadCostUnits::new(5.0).unwrap())
-                .with_fallback(true);
+                .with_fallback_policy(FallbackPolicy::CpuFallback);
 
         let first = scheduler.try_schedule_sync(strict_req).unwrap();
         assert!(matches!(first, Some(OffloadAssignment::Device(_))));
@@ -1826,8 +1823,13 @@ mod tests {
 
         let rec_key = OffloadModelKey::from_name("batch-worker");
         let costs = [1.0, 9.0, 4.0, 6.0, 2.0, 5.0];
-        let (extra_grants, batches) =
-            scheduler.plan_batches(rec_key, MockWorkload::Batch, &costs, 4, true);
+        let (extra_grants, batches) = scheduler.plan_batches(
+            rec_key,
+            MockWorkload::Batch,
+            &costs,
+            4,
+            ProgramResidency::Warm,
+        );
         assert_eq!(extra_grants.len(), 2);
         assert_eq!(batches.len(), 3);
         assert_eq!(scheduler.snapshot().active, 3);
@@ -1994,7 +1996,7 @@ mod tests {
             MockWorkload::Graph,
             &[1.0, 1.0],
             2,
-            true,
+            ProgramResidency::Warm,
         );
         assert_eq!(extra_grants.len(), 1);
         assert_eq!(batches.len(), 2);
@@ -2049,7 +2051,7 @@ mod tests {
             MockWorkload::Graph,
             &[1.0, 1.0],
             2,
-            true,
+            ProgramResidency::Warm,
         );
         assert_eq!(extra_grants.len(), 1);
 
@@ -2103,7 +2105,7 @@ mod tests {
             MockWorkload::Graph,
             &[1.0, 1.0],
             2,
-            true,
+            ProgramResidency::Warm,
         );
         assert_eq!(extra_grants.len(), 1);
 
@@ -2212,8 +2214,13 @@ mod tests {
         let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig::default());
         let model = OffloadModelKey::from_name("batch-worker");
 
-        let (extra_max, batches_max) =
-            scheduler.plan_batches(model, MockWorkload::Batch, &[f32::MAX, 1.0], 2, true);
+        let (extra_max, batches_max) = scheduler.plan_batches(
+            model,
+            MockWorkload::Batch,
+            &[f32::MAX, 1.0],
+            2,
+            ProgramResidency::Warm,
+        );
         assert_eq!(batches_max.iter().map(Vec::len).sum::<usize>(), 2);
         drop(extra_max);
 
@@ -2222,7 +2229,7 @@ mod tests {
             MockWorkload::Batch,
             &[f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0, 2.0],
             2,
-            true,
+            ProgramResidency::Warm,
         );
         assert_eq!(batches_bad.iter().map(Vec::len).sum::<usize>(), 5);
         drop(extra_bad);
@@ -2388,7 +2395,7 @@ mod tests {
             .try_schedule_sync(
                 OffloadRequest::new(m1, MockWorkload::Graph)
                     .with_units(OffloadCostUnits::new(20.0).unwrap())
-                    .with_exclusive_model(false),
+                    .with_model_concurrency(ModelConcurrency::Shared),
             )
             .unwrap()
         {
@@ -2399,7 +2406,7 @@ mod tests {
             .try_schedule_sync(
                 OffloadRequest::new(m1, MockWorkload::Graph)
                     .with_units(OffloadCostUnits::new(4.0).unwrap())
-                    .with_exclusive_model(false),
+                    .with_model_concurrency(ModelConcurrency::Shared),
             )
             .unwrap()
         {
@@ -2420,7 +2427,7 @@ mod tests {
                 .schedule_blocking(
                     OffloadRequest::new(m1, MockWorkload::Graph)
                         .with_units(OffloadCostUnits::new(6.0).unwrap())
-                        .with_exclusive_model(false),
+                        .with_model_concurrency(ModelConcurrency::Shared),
                     None,
                 )
                 .unwrap()
@@ -2650,7 +2657,11 @@ mod tests {
 
         for i in 0..120 {
             let req = OffloadRequest::new(model, MockWorkload::Graph)
-                .with_exclusive_model(i % 2 == 0)
+                .with_model_concurrency(if i % 2 == 0 {
+                    ModelConcurrency::Exclusive
+                } else {
+                    ModelConcurrency::Shared
+                })
                 .with_units(OffloadCostUnits::new(10.0).unwrap());
             let g1 = scheduler.try_schedule_sync(req).unwrap();
             let g2 = scheduler.try_schedule_sync(req).unwrap();
@@ -2683,7 +2694,8 @@ mod tests {
         let m_shared = OffloadModelKey::from_name("shared");
         let excl_grant = scheduler
             .try_schedule_sync(
-                OffloadRequest::new(m_excl, MockWorkload::Graph).with_exclusive_model(true),
+                OffloadRequest::new(m_excl, MockWorkload::Graph)
+                    .with_model_concurrency(ModelConcurrency::Exclusive),
             )
             .unwrap()
             .unwrap();
@@ -2704,7 +2716,8 @@ mod tests {
         );
         let shared_grant = scheduler
             .try_schedule_sync(
-                OffloadRequest::new(m_shared, MockWorkload::Graph).with_exclusive_model(false),
+                OffloadRequest::new(m_shared, MockWorkload::Graph)
+                    .with_model_concurrency(ModelConcurrency::Shared),
             )
             .unwrap()
             .unwrap();
@@ -2855,7 +2868,8 @@ mod tests {
         let now = Instant::now();
         {
             let mut state = fallback_scheduler.inner.lock_state().unwrap();
-            let req = OffloadRequest::new(model, MockWorkload::Graph).with_fallback(true);
+            let req = OffloadRequest::new(model, MockWorkload::Graph)
+                .with_fallback_policy(FallbackPolicy::CpuFallback);
             state.enqueue(req, now, None);
             assert_eq!(state.next_wake_timeout(now), Duration::from_millis(8));
             state.waiting.clear();
@@ -2879,8 +2893,13 @@ mod tests {
         let scheduler = test_scheduler(4);
         let model = OffloadModelKey::from_name("batch-rls");
         let before_terms = scheduler.snapshot().terms.expect("online cost terms");
-        let (extra_grants, batches) =
-            scheduler.plan_batches(model, MockWorkload::Batch, &[1.0, 2.0, 3.0, 4.0], 4, true);
+        let (extra_grants, batches) = scheduler.plan_batches(
+            model,
+            MockWorkload::Batch,
+            &[1.0, 2.0, 3.0, 4.0],
+            4,
+            ProgramResidency::Warm,
+        );
         assert_eq!(extra_grants.len(), 3);
         assert_eq!(batches.len(), 4);
         thread::sleep(Duration::from_millis(5));

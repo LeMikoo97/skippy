@@ -42,9 +42,17 @@ impl OffloadSlots {
 
 /// Stable identity for a compiled model or graph family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OffloadModelKey(pub u64);
+pub struct OffloadModelKey(u64);
 
 impl OffloadModelKey {
+    pub const fn from_u64(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
     /// Deterministic FNV-1a 64-bit key from a model identifier.
     pub fn from_name(name: &str) -> Self {
         const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -92,15 +100,66 @@ pub enum OffloadPriority {
     Interactive = 2,
 }
 
+/// Whether a model's runtime handle requires exclusive execution or supports
+/// concurrent dispatches on the target device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ModelConcurrency {
+    #[default]
+    Exclusive,
+    Shared,
+}
+
+impl ModelConcurrency {
+    pub const fn is_exclusive(self) -> bool {
+        matches!(self, Self::Exclusive)
+    }
+
+    pub const fn is_shared(self) -> bool {
+        matches!(self, Self::Shared)
+    }
+}
+
+/// Whether a waiting dispatch may shed to a CPU fallback path when the target
+/// device is saturated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FallbackPolicy {
+    #[default]
+    DeviceOnly,
+    CpuFallback,
+}
+
+impl FallbackPolicy {
+    pub const fn allows_fallback(self) -> bool {
+        matches!(self, Self::CpuFallback)
+    }
+}
+
+/// Whether the compiled program for a dispatch is already resident on the
+/// target device or incurs first-compile / load overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProgramResidency {
+    Cold = 0,
+    #[default]
+    Warm = 1,
+}
+
+impl ProgramResidency {
+    pub const fn is_warm(self) -> bool {
+        matches!(self, Self::Warm)
+    }
+
+    pub const fn is_cold(self) -> bool {
+        matches!(self, Self::Cold)
+    }
+}
+
 /// A dispatch currently occupying a device slot.
 pub struct ActiveDispatch<D: OffloadDevice> {
     pub model: OffloadModelKey,
     pub workload: D::Workload,
     pub units: OffloadCostUnits,
     pub elapsed: Duration,
-    /// True when the model's runtime handle cannot overlap with another
-    /// dispatch for the same model.
-    pub exclusive_model: bool,
+    pub model_concurrency: ModelConcurrency,
     pub residency: ResidencyTier,
     pub transfer_bytes: TransferBytes,
 }
@@ -119,7 +178,7 @@ impl<D: OffloadDevice> PartialEq for ActiveDispatch<D> {
             && self.workload == other.workload
             && self.units == other.units
             && self.elapsed == other.elapsed
-            && self.exclusive_model == other.exclusive_model
+            && self.model_concurrency == other.model_concurrency
             && self.residency == other.residency
             && self.transfer_bytes == other.transfer_bytes
     }
@@ -133,7 +192,7 @@ impl<D: OffloadDevice> fmt::Debug for ActiveDispatch<D> {
             .field("workload", &self.workload)
             .field("units", &self.units)
             .field("elapsed", &self.elapsed)
-            .field("exclusive_model", &self.exclusive_model)
+            .field("model_concurrency", &self.model_concurrency)
             .field("residency", &self.residency)
             .field("transfer_bytes", &self.transfer_bytes)
             .finish()
@@ -149,9 +208,9 @@ pub struct WaitingDispatch<D: OffloadDevice> {
     pub priority: OffloadPriority,
     pub units: OffloadCostUnits,
     pub waited: Duration,
-    pub exclusive_model: bool,
-    pub can_fallback: bool,
-    pub resident_warm: bool,
+    pub model_concurrency: ModelConcurrency,
+    pub fallback_policy: FallbackPolicy,
+    pub program_residency: ProgramResidency,
     pub residency: ResidencyTier,
     pub transfer_bytes: TransferBytes,
 }
@@ -172,9 +231,9 @@ impl<D: OffloadDevice> PartialEq for WaitingDispatch<D> {
             && self.priority == other.priority
             && self.units == other.units
             && self.waited == other.waited
-            && self.exclusive_model == other.exclusive_model
-            && self.can_fallback == other.can_fallback
-            && self.resident_warm == other.resident_warm
+            && self.model_concurrency == other.model_concurrency
+            && self.fallback_policy == other.fallback_policy
+            && self.program_residency == other.program_residency
             && self.residency == other.residency
             && self.transfer_bytes == other.transfer_bytes
     }
@@ -190,9 +249,9 @@ impl<D: OffloadDevice> fmt::Debug for WaitingDispatch<D> {
             .field("priority", &self.priority)
             .field("units", &self.units)
             .field("waited", &self.waited)
-            .field("exclusive_model", &self.exclusive_model)
-            .field("can_fallback", &self.can_fallback)
-            .field("resident_warm", &self.resident_warm)
+            .field("model_concurrency", &self.model_concurrency)
+            .field("fallback_policy", &self.fallback_policy)
+            .field("program_residency", &self.program_residency)
             .field("residency", &self.residency)
             .field("transfer_bytes", &self.transfer_bytes)
             .finish()
@@ -262,8 +321,8 @@ pub struct OffloadHint<D: OffloadDevice> {
     pub units: OffloadCostUnits,
     pub eta: HintEta,
     pub ttl: HintTtl,
-    pub exclusive_model: bool,
-    pub resident_warm: bool,
+    pub model_concurrency: ModelConcurrency,
+    pub program_residency: ProgramResidency,
     pub residency: ResidencyTier,
     pub transfer_bytes: TransferBytes,
 }
@@ -284,8 +343,8 @@ impl<D: OffloadDevice> PartialEq for OffloadHint<D> {
             && self.units == other.units
             && self.eta == other.eta
             && self.ttl == other.ttl
-            && self.exclusive_model == other.exclusive_model
-            && self.resident_warm == other.resident_warm
+            && self.model_concurrency == other.model_concurrency
+            && self.program_residency == other.program_residency
             && self.residency == other.residency
             && self.transfer_bytes == other.transfer_bytes
     }
@@ -301,8 +360,8 @@ impl<D: OffloadDevice> fmt::Debug for OffloadHint<D> {
             .field("units", &self.units)
             .field("eta", &self.eta)
             .field("ttl", &self.ttl)
-            .field("exclusive_model", &self.exclusive_model)
-            .field("resident_warm", &self.resident_warm)
+            .field("model_concurrency", &self.model_concurrency)
+            .field("program_residency", &self.program_residency)
             .field("residency", &self.residency)
             .field("transfer_bytes", &self.transfer_bytes)
             .finish()
@@ -319,8 +378,8 @@ impl<D: OffloadDevice> OffloadHint<D> {
             units: OffloadCostUnits::ONE,
             eta,
             ttl: HintTtl::DEFAULT,
-            exclusive_model: true,
-            resident_warm: true,
+            model_concurrency: ModelConcurrency::Exclusive,
+            program_residency: ProgramResidency::Warm,
             residency: ResidencyTier::DeviceLocal,
             transfer_bytes: TransferBytes::ZERO,
         }
@@ -341,13 +400,13 @@ impl<D: OffloadDevice> OffloadHint<D> {
         self
     }
 
-    pub const fn with_exclusive_model(mut self, exclusive: bool) -> Self {
-        self.exclusive_model = exclusive;
+    pub const fn with_model_concurrency(mut self, model_concurrency: ModelConcurrency) -> Self {
+        self.model_concurrency = model_concurrency;
         self
     }
 
-    pub const fn with_resident_warm(mut self, resident_warm: bool) -> Self {
-        self.resident_warm = resident_warm;
+    pub const fn with_program_residency(mut self, program_residency: ProgramResidency) -> Self {
+        self.program_residency = program_residency;
         self
     }
 
@@ -370,8 +429,8 @@ pub struct UpcomingDispatch<D: OffloadDevice> {
     pub priority: OffloadPriority,
     pub units: OffloadCostUnits,
     pub remaining_eta: Duration,
-    pub exclusive_model: bool,
-    pub resident_warm: bool,
+    pub model_concurrency: ModelConcurrency,
+    pub program_residency: ProgramResidency,
     pub residency: ResidencyTier,
     pub transfer_bytes: TransferBytes,
 }
@@ -392,8 +451,8 @@ impl<D: OffloadDevice> PartialEq for UpcomingDispatch<D> {
             && self.priority == other.priority
             && self.units == other.units
             && self.remaining_eta == other.remaining_eta
-            && self.exclusive_model == other.exclusive_model
-            && self.resident_warm == other.resident_warm
+            && self.model_concurrency == other.model_concurrency
+            && self.program_residency == other.program_residency
             && self.residency == other.residency
             && self.transfer_bytes == other.transfer_bytes
     }
@@ -409,8 +468,8 @@ impl<D: OffloadDevice> fmt::Debug for UpcomingDispatch<D> {
             .field("priority", &self.priority)
             .field("units", &self.units)
             .field("remaining_eta", &self.remaining_eta)
-            .field("exclusive_model", &self.exclusive_model)
-            .field("resident_warm", &self.resident_warm)
+            .field("model_concurrency", &self.model_concurrency)
+            .field("program_residency", &self.program_residency)
             .field("residency", &self.residency)
             .field("transfer_bytes", &self.transfer_bytes)
             .finish()
@@ -558,7 +617,7 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
         }
         let mut exclusive_models = HashSet::new();
         for item in active {
-            if item.exclusive_model && !exclusive_models.insert(item.model) {
+            if item.model_concurrency.is_exclusive() && !exclusive_models.insert(item.model) {
                 return Err(OffloadViewError::DuplicateExclusiveActive);
             }
         }

@@ -8,13 +8,14 @@ pub mod scheduler;
 
 pub use device::{DraftExecutionMode, OffloadDevice, OffloadWorkload};
 pub use plan::{
-    ActiveDispatch, BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedOffloadCost,
-    HintEta, HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy,
-    MaxWait, ModelPoolInfo, NoHostMetrics, OffloadCostModel, OffloadCostSource, OffloadCostTerms,
-    OffloadCostUnits, OffloadDecision, OffloadHeld, OffloadHint, OffloadHoldReason, OffloadLimits,
-    OffloadModelKey, OffloadPlan, OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadShape,
-    OffloadShare, OffloadSlots, OffloadTarget, OffloadView, OffloadViewError, OnlineOffloadCost,
-    PlannedDispatch, PolicyWakeDeadlines, PrimaryDeviceActivity, PrimaryDeviceDeferral,
+    ActiveDispatch, BackgroundGap, BackgroundPacing, ContentionCap, FallbackPolicy, FallbackWait,
+    FixedOffloadCost, HintEta, HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams,
+    LatencyBoundedPolicy, MaxWait, ModelConcurrency, ModelPoolInfo, NoHostMetrics,
+    OffloadCostModel, OffloadCostSource, OffloadCostTerms, OffloadCostUnits, OffloadDecision,
+    OffloadHeld, OffloadHint, OffloadHoldReason, OffloadLimits, OffloadModelKey, OffloadPlan,
+    OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadShape, OffloadShare, OffloadSlots,
+    OffloadTarget, OffloadView, OffloadViewError, OnlineOffloadCost, PlannedDispatch,
+    PolicyWakeDeadlines, PrimaryDeviceActivity, PrimaryDeviceDeferral, ProgramResidency,
     PublishedCostTerms, ReservationSlack, ResidencyTier, SharedCostTerms, TransferBytes,
     UpcomingDispatch, WaitingDispatch, WorkBalancedPolicy, assign_workers,
 };

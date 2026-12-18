@@ -10,21 +10,21 @@ fn waiting(order: u64, model: &str, units: f64) -> WaitingDispatch {
         priority: AnePriority::Normal,
         units: AneCostUnits::new(units).unwrap(),
         waited: Duration::ZERO,
-        exclusive_model: true,
-        can_fallback_cpu: false,
-        resident_warm: true,
+        model_concurrency: ModelConcurrency::Exclusive,
+        fallback_policy: FallbackPolicy::DeviceOnly,
+        program_residency: ProgramResidency::Warm,
         residency: AneResidencyTier::DeviceLocal,
         transfer_bytes: AneTransferBytes::ZERO,
     }
 }
 
-fn active(model: &str, exclusive_model: bool) -> ActiveDispatch {
+fn active(model: &str, model_concurrency: ModelConcurrency) -> ActiveDispatch {
     ActiveDispatch {
         model: AneModelKey::from_name(model),
         workload: AneWorkload::CoreMlGraph,
         units: AneCostUnits::ONE,
         elapsed: Duration::from_millis(5),
-        exclusive_model,
+        model_concurrency,
         residency: AneResidencyTier::DeviceLocal,
         transfer_bytes: AneTransferBytes::ZERO,
     }
@@ -52,13 +52,20 @@ fn view_rejects_invalid_inputs() {
         AneViewError::OrderTwice
     );
 
-    let too_many_active = [active("a", true), active("b", true), active("c", true)];
+    let too_many_active = [
+        active("a", ModelConcurrency::Exclusive),
+        active("b", ModelConcurrency::Exclusive),
+        active("c", ModelConcurrency::Exclusive),
+    ];
     assert_eq!(
         AneView::new(&too_many_active, &[waiting(1, "d", 1.0)], lim).unwrap_err(),
         AneViewError::OverInFlight
     );
 
-    let dup_exclusive = [active("a", true), active("a", true)];
+    let dup_exclusive = [
+        active("a", ModelConcurrency::Exclusive),
+        active("a", ModelConcurrency::Exclusive),
+    ];
     assert_eq!(
         AneView::new(&dup_exclusive, &[waiting(1, "b", 1.0)], lim).unwrap_err(),
         AneViewError::DuplicateExclusiveActive
@@ -68,11 +75,11 @@ fn view_rejects_invalid_inputs() {
 #[test]
 fn plan_enforces_every_invariant() {
     let mut w0 = waiting(0, "a", 1.0);
-    w0.exclusive_model = true;
+    w0.model_concurrency = ModelConcurrency::Exclusive;
     let mut w1 = waiting(1, "a", 1.0);
-    w1.exclusive_model = true;
+    w1.model_concurrency = ModelConcurrency::Exclusive;
     let mut w2 = waiting(2, "b", 1.0);
-    w2.can_fallback_cpu = true;
+    w2.fallback_policy = FallbackPolicy::CpuFallback;
     let queue = [w0, w1, w2];
     let view = AneView::new(&[], &queue, limits(1, 1, 1)).unwrap();
 
@@ -236,7 +243,7 @@ fn latency_bounded_respects_priority_aging_contention_and_fallback() {
 
     let mut heavy_fallback = waiting(2, "whisper", 3.0);
     heavy_fallback.workload = AneWorkload::PackedSequence;
-    heavy_fallback.can_fallback_cpu = true;
+    heavy_fallback.fallback_policy = FallbackPolicy::CpuFallback;
 
     let queue = [bg_aged, interactive, heavy_fallback];
     let view = AneView::new(&[], &queue, limits(3, 3, 2)).unwrap();
@@ -281,7 +288,12 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
     for step in 0..400u64 {
         let units = AneCostUnits::new(1.0 + (step % 5) as f64).unwrap();
         let conc = NonZeroUsize::new(1 + (step as usize % 3)).unwrap();
-        let shape = AneShape::at_concurrency(AneWorkload::CoreMlGraph, units, conc, false);
+        let shape = AneShape::at_concurrency(
+            AneWorkload::CoreMlGraph,
+            units,
+            conc,
+            ProgramResidency::Warm,
+        );
         let actual = FixedAneCost { terms: truth }.predict(&shape);
         model.observe(&shape, actual);
     }
@@ -290,7 +302,7 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
         AneWorkload::CoreMlGraph,
         AneCostUnits::new(3.0).unwrap(),
         NonZeroUsize::new(2).unwrap(),
-        false,
+        ProgramResidency::Warm,
     );
     let expected = FixedAneCost { terms: truth }.predict(&probe).as_secs_f64();
     let got = model.predict(&probe).as_secs_f64();
@@ -346,7 +358,11 @@ fn assign_workers_balances_heaviest_first() {
 #[test]
 fn cost_models_saturate_extreme_and_non_finite_predictions() {
     let huge_units = AneCostUnits::new(f64::from(f32::MAX)).unwrap();
-    let huge_shape = AneShape::solo(AneWorkload::OcrLineBatch, huge_units, false);
+    let huge_shape = AneShape::solo(
+        AneWorkload::OcrLineBatch,
+        huge_units,
+        ProgramResidency::Warm,
+    );
     assert_eq!(FixedAneCost::default().predict(&huge_shape), Duration::MAX);
     assert_eq!(OnlineAneCost::default().predict(&huge_shape), Duration::MAX);
 
@@ -372,7 +388,7 @@ fn cost_models_saturate_extreme_and_non_finite_predictions() {
             model.predict(&AneShape::solo(
                 AneWorkload::CoreMlGraph,
                 AneCostUnits::ONE,
-                false
+                ProgramResidency::Warm,
             )),
             expected
         );

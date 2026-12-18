@@ -1661,12 +1661,19 @@ impl AneDraft {
 
     #[cfg(feature = "ane-scheduler")]
     pub fn ane_request(&self) -> AneRequest {
+        use skippy_ane_scheduler::ane_scheduler::{FallbackPolicy, ProgramResidency};
+
+        let program_residency = if self.resident_warm.load(Ordering::Relaxed) {
+            ProgramResidency::Warm
+        } else {
+            ProgramResidency::Cold
+        };
         AneRequest::new(self.model_key, AneWorkload::SpeculativeDraft)
             .with_priority(AnePriority::Interactive)
             .with_units(self.cost_units)
-            .with_exclusive_model(self.pool_config.is_exclusive_model())
-            .with_cpu_fallback(false)
-            .with_resident_warm(self.resident_warm.load(Ordering::Relaxed))
+            .with_model_concurrency(self.pool_config.model_concurrency())
+            .with_fallback_policy(FallbackPolicy::DeviceOnly)
+            .with_program_residency(program_residency)
     }
 
     pub fn lane_generation(&self, seq_id: i32) -> Result<u64> {
@@ -3323,9 +3330,11 @@ mod runtime_tests {
             })),
             ..AneSchedulerConfig::default()
         });
+        use skippy_ane_scheduler::ane_scheduler::FallbackPolicy;
+
         let req = AneRequest::new(AneModelKey::from_name("dflash"), AneWorkload::CoreMlGraph)
             .with_priority(AnePriority::Interactive)
-            .with_cpu_fallback(false);
+            .with_fallback_policy(FallbackPolicy::DeviceOnly);
         let grant = schedule_ane_grant(&scheduler, req, None)?;
         assert_eq!(scheduler.snapshot().active, 1);
 
@@ -3334,7 +3343,7 @@ mod runtime_tests {
         assert!(cancelled.is_err());
         assert_eq!(scheduler.snapshot().waiting, 0);
 
-        let fallback_req = req.with_cpu_fallback(true);
+        let fallback_req = req.with_fallback_policy(FallbackPolicy::CpuFallback);
         let fallback_err = schedule_ane_grant(&scheduler, fallback_req, None)
             .err()
             .expect("cpu fallback should surface error");
@@ -4380,6 +4389,8 @@ mod runtime_tests {
     #[cfg(feature = "ane-scheduler")]
     #[test]
     fn pool_config_wires_exclusive_model_and_speculative_draft_workload() -> Result<()> {
+        use skippy_ane_scheduler::ane_scheduler::ModelConcurrency;
+
         let (_dir1, draft1) = build_mock_draft_full(
             2,
             AnePoolConfig::default(),
@@ -4392,7 +4403,7 @@ mod runtime_tests {
         )?;
         let req1 = draft1.ane_request();
         assert_eq!(req1.workload, AneWorkload::SpeculativeDraft);
-        assert!(req1.exclusive_model);
+        assert_eq!(req1.model_concurrency, ModelConcurrency::Exclusive);
         assert_eq!(draft1.exec_pool.capacity(), 1);
 
         let dual = AnePoolConfig::new(std::num::NonZeroUsize::new(2).unwrap());
@@ -4408,7 +4419,7 @@ mod runtime_tests {
         )?;
         let req2 = draft2.ane_request();
         assert_eq!(req2.workload, AneWorkload::SpeculativeDraft);
-        assert!(!req2.exclusive_model);
+        assert_eq!(req2.model_concurrency, ModelConcurrency::Shared);
         assert_eq!(draft2.exec_pool.capacity(), 2);
         Ok(())
     }

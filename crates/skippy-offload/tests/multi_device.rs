@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use skippy_offload::{
-    ContentionCap, FallbackWait, FixedOffloadCost, LatencyBoundedParams, LatencyBoundedPolicy,
-    MaxWait, OffloadAssignment, OffloadCostModel, OffloadCostTerms, OffloadCostUnits,
-    OffloadDecision, OffloadDevice, OffloadLimits, OffloadModelKey, OffloadPlanError,
-    OffloadPolicy, OffloadPriority, OffloadRequest, OffloadScheduleError, OffloadScheduler,
-    OffloadSchedulerConfig, OffloadShape, OffloadSlots, OffloadView, OffloadWorkload,
-    OnlineOffloadCost, WorkBalancedPolicy,
+    ContentionCap, FallbackPolicy, FallbackWait, FixedOffloadCost, LatencyBoundedParams,
+    LatencyBoundedPolicy, MaxWait, OffloadAssignment, OffloadCostModel, OffloadCostTerms,
+    OffloadCostUnits, OffloadDecision, OffloadDevice, OffloadLimits, OffloadModelKey,
+    OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadRequest, OffloadScheduleError,
+    OffloadScheduler, OffloadSchedulerConfig, OffloadShape, OffloadSlots, OffloadView,
+    OffloadWorkload, OnlineOffloadCost, ProgramResidency, WorkBalancedPolicy,
 };
 #[cfg(feature = "async")]
 use skippy_offload::{OffloadHeld, OffloadHoldReason, OffloadPlan};
@@ -128,12 +128,20 @@ fn distinct_devices_use_independent_defaults_and_online_cost_learning() {
         let units = OffloadCostUnits::new(1.0 + (step % 4) as f64).unwrap();
         let conc = NonZeroUsize::new(1 + (step % 2)).unwrap();
 
-        let npu_shape =
-            OffloadShape::at_concurrency(MockNpuWorkload::ConvGraph, units, conc, false);
+        let npu_shape = OffloadShape::at_concurrency(
+            MockNpuWorkload::ConvGraph,
+            units,
+            conc,
+            ProgramResidency::Warm,
+        );
         npu_online.observe(&npu_shape, npu_ref.predict(&npu_shape));
 
-        let gpu_shape =
-            OffloadShape::at_concurrency(MockGpuWorkload::ComputeKernel, units, conc, false);
+        let gpu_shape = OffloadShape::at_concurrency(
+            MockGpuWorkload::ComputeKernel,
+            units,
+            conc,
+            ProgramResidency::Warm,
+        );
         gpu_online.observe(&gpu_shape, gpu_ref.predict(&gpu_shape));
     }
 
@@ -141,13 +149,13 @@ fn distinct_devices_use_independent_defaults_and_online_cost_learning() {
         MockNpuWorkload::ConvGraph,
         OffloadCostUnits::new(3.0).unwrap(),
         NonZeroUsize::new(2).unwrap(),
-        false,
+        ProgramResidency::Warm,
     );
     let gpu_probe = OffloadShape::at_concurrency(
         MockGpuWorkload::ComputeKernel,
         OffloadCostUnits::new(3.0).unwrap(),
         NonZeroUsize::new(2).unwrap(),
-        false,
+        ProgramResidency::Warm,
     );
     let npu_err = (npu_online.predict(&npu_probe).as_secs_f64()
         - npu_ref.predict(&npu_probe).as_secs_f64())
@@ -198,7 +206,7 @@ fn policies_and_overflow_clamping_work_across_devices() {
                 MockNpuWorkload::TransformerSeq,
             )
             .with_priority(OffloadPriority::Background)
-            .with_fallback(true),
+            .with_fallback_policy(FallbackPolicy::CpuFallback),
         )
         .unwrap()
         .unwrap();
@@ -215,7 +223,7 @@ fn policies_and_overflow_clamping_work_across_devices() {
         MockGpuWorkload::TileBatch,
         &[f32::MAX, 2.0, 4.0, 1.0, 3.0],
         4,
-        true,
+        ProgramResidency::Warm,
     );
     assert_eq!(grants.len(), 3);
     assert_eq!(batches.len(), 4);
@@ -229,7 +237,7 @@ fn policies_and_overflow_clamping_work_across_devices() {
     let extreme_shape = OffloadShape::solo(
         MockGpuWorkload::ComputeKernel,
         OffloadCostUnits::new(f64::from(f32::MAX)).unwrap(),
-        true,
+        ProgramResidency::Cold,
     );
     assert_eq!(extreme_cost.predict(&extreme_shape), Duration::MAX);
 }

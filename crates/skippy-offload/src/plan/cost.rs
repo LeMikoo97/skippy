@@ -10,7 +10,9 @@ use std::time::Duration;
 use crate::device::{OffloadDevice, OffloadWorkload};
 
 use super::sources::HostSample;
-use super::view::{OffloadCostUnits, OffloadModelKey, ResidencyTier, TransferBytes};
+use super::view::{
+    OffloadCostUnits, OffloadModelKey, ProgramResidency, ResidencyTier, TransferBytes,
+};
 
 /// Feature summary of one device dispatch as far as its wall time depends on it.
 pub struct OffloadShape<D: OffloadDevice> {
@@ -19,7 +21,7 @@ pub struct OffloadShape<D: OffloadDevice> {
     pub units: OffloadCostUnits,
     /// Total device dispatches in flight concurrently with this one (>= 1).
     pub concurrency: NonZeroUsize,
-    pub cold_compile: bool,
+    pub program_residency: ProgramResidency,
     pub transfer_bytes: TransferBytes,
     pub residency: ResidencyTier,
 }
@@ -38,7 +40,7 @@ impl<D: OffloadDevice> PartialEq for OffloadShape<D> {
             && self.workload == other.workload
             && self.units == other.units
             && self.concurrency == other.concurrency
-            && self.cold_compile == other.cold_compile
+            && self.program_residency == other.program_residency
             && self.transfer_bytes == other.transfer_bytes
             && self.residency == other.residency
     }
@@ -52,7 +54,7 @@ impl<D: OffloadDevice> fmt::Debug for OffloadShape<D> {
             .field("workload", &self.workload)
             .field("units", &self.units)
             .field("concurrency", &self.concurrency)
-            .field("cold_compile", &self.cold_compile)
+            .field("program_residency", &self.program_residency)
             .field("transfer_bytes", &self.transfer_bytes)
             .field("residency", &self.residency)
             .finish()
@@ -60,13 +62,17 @@ impl<D: OffloadDevice> fmt::Debug for OffloadShape<D> {
 }
 
 impl<D: OffloadDevice> OffloadShape<D> {
-    pub fn solo(workload: D::Workload, units: OffloadCostUnits, cold_compile: bool) -> Self {
+    pub fn solo(
+        workload: D::Workload,
+        units: OffloadCostUnits,
+        program_residency: ProgramResidency,
+    ) -> Self {
         Self {
             model: None,
             workload,
             units,
             concurrency: NonZeroUsize::MIN,
-            cold_compile,
+            program_residency,
             transfer_bytes: TransferBytes::ZERO,
             residency: ResidencyTier::DeviceLocal,
         }
@@ -76,14 +82,14 @@ impl<D: OffloadDevice> OffloadShape<D> {
         workload: D::Workload,
         units: OffloadCostUnits,
         concurrency: NonZeroUsize,
-        cold_compile: bool,
+        program_residency: ProgramResidency,
     ) -> Self {
         Self {
             model: None,
             workload,
             units,
             concurrency,
-            cold_compile,
+            program_residency,
             transfer_bytes: TransferBytes::ZERO,
             residency: ResidencyTier::DeviceLocal,
         }
@@ -141,7 +147,7 @@ impl OffloadCostTerms {
     fn features<D: OffloadDevice>(shape: &OffloadShape<D>) -> [f64; Self::COUNT] {
         let units = shape.units.get();
         let extra_concurrent = shape.concurrency.get().saturating_sub(1) as f64;
-        let cold = f64::from(u8::from(shape.cold_compile));
+        let cold = f64::from(u8::from(shape.program_residency.is_cold()));
         let sequence = f64::from(u8::from(shape.workload.is_sequence()));
         let transfer_mib = shape.transfer_bytes.as_mib();
         [
@@ -200,6 +206,21 @@ impl OffloadCostTerms {
             sequence_overhead_ms,
             per_mib_ms,
         }
+    }
+
+    /// Returns a finite, non-negative copy of these terms, or `None` if any
+    /// term is `NaN` or infinite. Negative finite terms clamp to `0.0`.
+    pub fn try_clamp_non_negative(&self) -> Option<Self> {
+        let mut values = self.as_array();
+        for value in &mut values {
+            if !value.is_finite() {
+                return None;
+            }
+            if *value < 0.0 {
+                *value = 0.0;
+            }
+        }
+        Some(Self::from_array(values))
     }
 
     fn millis<D: OffloadDevice>(&self, shape: &OffloadShape<D>) -> f64 {

@@ -287,7 +287,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
             .enumerate()
             .map(|(index, item)| {
                 let solo = predict(
-                    &OffloadShape::solo(item.workload, item.units, !item.resident_warm)
+                    &OffloadShape::solo(item.workload, item.units, item.program_residency)
                         .with_model(item.model)
                         .with_transfer_bytes(item.transfer_bytes)
                         .with_residency(item.residency),
@@ -311,7 +311,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                     }
                 })
                 .then_with(|| right.priority.cmp(&left.priority))
-                .then_with(|| right.resident_warm.cmp(&left.resident_warm))
+                .then_with(|| right.program_residency.cmp(&left.program_residency))
                 .then_with(|| left_solo.cmp(&right_solo))
                 .then_with(|| left.order.cmp(&right.order))
         });
@@ -358,8 +358,8 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                 .unwrap_or(NonZeroUsize::MIN);
         for hint in overlapping {
             if hint.model == item.model
-                && (hint.exclusive_model
-                    || item.exclusive_model
+                && (hint.model_concurrency.is_exclusive()
+                    || item.model_concurrency.is_exclusive()
                     || occupancy
                         .model_counts
                         .get(&item.model)
@@ -371,7 +371,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                 return Some(OffloadHoldReason::ReservedForHigherPriority);
             }
             let hint_solo = predict(
-                &OffloadShape::solo(hint.workload, hint.units, !hint.resident_warm)
+                &OffloadShape::solo(hint.workload, hint.units, hint.program_residency)
                     .with_model(hint.model)
                     .with_transfer_bytes(hint.transfer_bytes)
                     .with_residency(hint.residency),
@@ -381,7 +381,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                     hint.workload,
                     hint.units,
                     conc_after_both,
-                    !hint.resident_warm,
+                    hint.program_residency,
                 )
                 .with_model(hint.model)
                 .with_transfer_bytes(hint.transfer_bytes)
@@ -447,7 +447,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                 item.workload,
                 item.units,
                 next_conc,
-                !item.resident_warm,
+                item.program_residency,
             )
             .with_model(item.model)
             .with_transfer_bytes(item.transfer_bytes)
@@ -497,7 +497,9 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
             if let Some(reason) =
                 self.check_block_reason(&occupancy, view, device_picks, item, solo, &predict)
             {
-                if item.can_fallback && item.waited >= self.params.fallback_wait.get() {
+                if item.fallback_policy.allows_fallback()
+                    && item.waited >= self.params.fallback_wait.get()
+                {
                     dispatches.push(PlannedDispatch {
                         waiting: index,
                         target: OffloadTarget::Fallback,
@@ -518,7 +520,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                 item.workload,
                 item.units,
                 next_conc,
-                !item.resident_warm,
+                item.program_residency,
             )
             .with_model(item.model)
             .with_transfer_bytes(item.transfer_bytes)
@@ -563,7 +565,7 @@ impl ActiveOccupancy {
         let mut exclusive_models = HashSet::new();
         for active in view.active() {
             *model_counts.entry(active.model).or_default() += 1;
-            if active.exclusive_model {
+            if active.model_concurrency.is_exclusive() {
                 exclusive_models.insert(active.model);
             }
         }
@@ -580,10 +582,12 @@ impl ActiveOccupancy {
         max_per_model: usize,
     ) -> bool {
         let count = self.model_counts.get(&item.model).copied().unwrap_or(0);
-        if self.exclusive_models.contains(&item.model) || (item.exclusive_model && count > 0) {
+        if self.exclusive_models.contains(&item.model)
+            || (item.model_concurrency.is_exclusive() && count > 0)
+        {
             return true;
         }
-        !item.exclusive_model && count >= max_per_model
+        item.model_concurrency.is_shared() && count >= max_per_model
     }
 
     fn base_block_reason<D: OffloadDevice>(
@@ -606,7 +610,7 @@ impl ActiveOccupancy {
 
     fn admit<D: OffloadDevice>(&mut self, item: &WaitingDispatch<D>) {
         *self.model_counts.entry(item.model).or_default() += 1;
-        if item.exclusive_model {
+        if item.model_concurrency.is_exclusive() {
             self.exclusive_models.insert(item.model);
         }
         self.in_flight += 1;
@@ -722,7 +726,7 @@ impl<D: OffloadDevice> WorkBalancedPolicy<D> {
             .enumerate()
             .map(|(index, item)| {
                 let solo = predict(
-                    &OffloadShape::solo(item.workload, item.units, !item.resident_warm)
+                    &OffloadShape::solo(item.workload, item.units, item.program_residency)
                         .with_model(item.model)
                         .with_transfer_bytes(item.transfer_bytes)
                         .with_residency(item.residency),
@@ -764,7 +768,7 @@ impl<D: OffloadDevice> WorkBalancedPolicy<D> {
                 item.workload,
                 item.units,
                 next_conc,
-                !item.resident_warm,
+                item.program_residency,
             )
             .with_model(item.model)
             .with_transfer_bytes(item.transfer_bytes)

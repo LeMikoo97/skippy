@@ -159,6 +159,15 @@ impl AnePoolConfig {
     pub const fn is_exclusive_model(self) -> bool {
         self.runner_pool_capacity.get() == 1
     }
+
+    #[cfg(feature = "ane-scheduler")]
+    pub const fn model_concurrency(self) -> ModelConcurrency {
+        if self.is_exclusive_model() {
+            ModelConcurrency::Exclusive
+        } else {
+            ModelConcurrency::Shared
+        }
+    }
 }
 
 fn capacity_for_brand(brand: &str) -> NonZeroUsize {
@@ -208,6 +217,7 @@ use anyhow::Result;
 #[cfg(feature = "ane-scheduler")]
 use skippy_ane_scheduler::ane_scheduler::{
     AneAssignment, AneCostUnits, AneModelKey, AnePriority, AneRequest, AneScheduler, AneWorkload,
+    FallbackPolicy, ModelConcurrency, ProgramResidency,
 };
 
 /// Execution backend selected by `AneScheduler`.
@@ -226,8 +236,8 @@ pub(crate) fn dispatch_with_scheduler<T>(
     priority: AnePriority,
     cost_units: AneCostUnits,
     pool_config: AnePoolConfig,
-    allow_cpu_fallback: bool,
-    resident_warm: bool,
+    fallback_policy: FallbackPolicy,
+    program_residency: ProgramResidency,
     output: &mut [f32],
     run_ane: impl FnOnce(&mut [f32]) -> Result<T>,
     run_cpu: impl FnOnce(&mut [f32]) -> Result<T>,
@@ -235,9 +245,9 @@ pub(crate) fn dispatch_with_scheduler<T>(
     let request = AneRequest::new(model_key, AneWorkload::CoreMlGraph)
         .with_priority(priority)
         .with_units(cost_units)
-        .with_exclusive_model(pool_config.is_exclusive_model())
-        .with_cpu_fallback(allow_cpu_fallback)
-        .with_resident_warm(resident_warm);
+        .with_model_concurrency(pool_config.model_concurrency())
+        .with_fallback_policy(fallback_policy)
+        .with_program_residency(program_residency);
     match scheduler.schedule_blocking(request, None)? {
         AneAssignment::Ane(grant) => {
             // Scheduler lock is not held while executing Core ML; run() scopes grant drop.

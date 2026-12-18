@@ -32,9 +32,10 @@ pub use sources::{
     SharedCostTerms,
 };
 pub use view::{
-    ActiveDispatch, HintEta, HintId, HintTtl, ModelPoolInfo, OffloadCostUnits, OffloadHint,
-    OffloadLimits, OffloadModelKey, OffloadPriority, OffloadShare, OffloadSlots, OffloadView,
-    OffloadViewError, ResidencyTier, TransferBytes, UpcomingDispatch, WaitingDispatch,
+    ActiveDispatch, FallbackPolicy, HintEta, HintId, HintTtl, ModelConcurrency, ModelPoolInfo,
+    OffloadCostUnits, OffloadHint, OffloadLimits, OffloadModelKey, OffloadPriority, OffloadShare,
+    OffloadSlots, OffloadView, OffloadViewError, ProgramResidency, ResidencyTier, TransferBytes,
+    UpcomingDispatch, WaitingDispatch,
 };
 
 /// Policy time thresholds that can change scheduling eligibility as waiting

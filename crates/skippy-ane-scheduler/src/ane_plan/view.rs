@@ -3,20 +3,17 @@
 
 use std::time::Duration;
 
-use skippy_offload::{
-    OffloadCostTerms, OffloadDevice, OffloadSlots, OffloadView, OffloadWorkload,
-    WaitingDispatch as OffloadWaitingDispatch,
-};
+use skippy_offload::{OffloadCostTerms, OffloadDevice, OffloadSlots, OffloadView, OffloadWorkload};
 
 use super::cost::AneCostTerms;
 use super::sources::AneHostSample;
 
 pub use skippy_offload::plan::{
-    HintEta as AneHintEta, HintId as AneHintId, HintTtl as AneHintTtl,
-    ModelPoolInfo as AneModelPoolInfo, OffloadCostUnits as AneCostUnits,
+    FallbackPolicy, HintEta as AneHintEta, HintId as AneHintId, HintTtl as AneHintTtl,
+    ModelConcurrency, ModelPoolInfo as AneModelPoolInfo, OffloadCostUnits as AneCostUnits,
     OffloadLimits as AneLimits, OffloadModelKey as AneModelKey, OffloadPriority as AnePriority,
     OffloadShare as AneShare, OffloadSlots as AneSlots, OffloadViewError as AneViewError,
-    ResidencyTier as AneResidencyTier, TransferBytes as AneTransferBytes,
+    ProgramResidency, ResidencyTier as AneResidencyTier, TransferBytes as AneTransferBytes,
 };
 
 /// Apple Neural Engine [`OffloadDevice`] specialisation.
@@ -74,55 +71,7 @@ pub type AneHint = skippy_offload::plan::OffloadHint<AppleNeuralEngine>;
 pub type AneUpcomingDispatch = skippy_offload::plan::UpcomingDispatch<AppleNeuralEngine>;
 
 /// A dispatch waiting for an ANE decision.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WaitingDispatch {
-    /// Strictly unique arrival sequence number.
-    pub order: u64,
-    pub model: AneModelKey,
-    pub workload: AneWorkload,
-    pub priority: AnePriority,
-    pub units: AneCostUnits,
-    pub waited: Duration,
-    pub exclusive_model: bool,
-    pub can_fallback_cpu: bool,
-    pub resident_warm: bool,
-    pub residency: AneResidencyTier,
-    pub transfer_bytes: AneTransferBytes,
-}
-
-impl WaitingDispatch {
-    pub(crate) fn to_offload(self) -> OffloadWaitingDispatch<AppleNeuralEngine> {
-        OffloadWaitingDispatch {
-            order: self.order,
-            model: self.model,
-            workload: self.workload,
-            priority: self.priority,
-            units: self.units,
-            waited: self.waited,
-            exclusive_model: self.exclusive_model,
-            can_fallback: self.can_fallback_cpu,
-            resident_warm: self.resident_warm,
-            residency: self.residency,
-            transfer_bytes: self.transfer_bytes,
-        }
-    }
-
-    pub(crate) fn from_offload(waiting: OffloadWaitingDispatch<AppleNeuralEngine>) -> Self {
-        Self {
-            order: waiting.order,
-            model: waiting.model,
-            workload: waiting.workload,
-            priority: waiting.priority,
-            units: waiting.units,
-            waited: waiting.waited,
-            exclusive_model: waiting.exclusive_model,
-            can_fallback_cpu: waiting.can_fallback,
-            resident_warm: waiting.resident_warm,
-            residency: waiting.residency,
-            transfer_bytes: waiting.transfer_bytes,
-        }
-    }
-}
+pub type WaitingDispatch = skippy_offload::plan::WaitingDispatch<AppleNeuralEngine>;
 
 /// Everything an [`super::AnePolicy`] may read at one scheduling tick.
 #[derive(Clone, Copy, Debug)]
@@ -142,12 +91,7 @@ impl<'a> AneView<'a> {
         waiting: &'a [WaitingDispatch],
         limits: AneLimits,
     ) -> Result<Self, AneViewError> {
-        let offload_waiting: Vec<_> = waiting
-            .iter()
-            .copied()
-            .map(WaitingDispatch::to_offload)
-            .collect();
-        OffloadView::new(active, &offload_waiting, limits)?;
+        OffloadView::new(active, waiting, limits)?;
         Ok(Self {
             active,
             waiting,
@@ -234,13 +178,7 @@ impl<'a> AneView<'a> {
         &self,
         f: impl FnOnce(&OffloadView<'_, AppleNeuralEngine>) -> R,
     ) -> R {
-        let offload_waiting: Vec<_> = self
-            .waiting
-            .iter()
-            .copied()
-            .map(WaitingDispatch::to_offload)
-            .collect();
-        let view = OffloadView::new(self.active, &offload_waiting, self.limits)
+        let view = OffloadView::new(self.active, self.waiting, self.limits)
             .expect("AneView invariants were verified by AneView::new")
             .with_upcoming(self.upcoming)
             .with_model_pools(self.model_pools)

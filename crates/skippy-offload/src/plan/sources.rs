@@ -35,7 +35,12 @@ impl SharedCostTerms {
         Self::default()
     }
 
-    pub fn publish(&self, terms: &OffloadCostTerms) {
+    /// Publishes finite cost terms (clamping negative finite terms to `0.0`).
+    /// Returns `false` without updating the seqlock if any term is non-finite.
+    pub fn try_publish(&self, terms: &OffloadCostTerms) -> bool {
+        let Some(sanitized) = terms.try_clamp_non_negative() else {
+            return false;
+        };
         let cell = &self.0;
         let _guard = cell
             .publish_lock
@@ -47,9 +52,14 @@ impl SharedCostTerms {
         fence(Ordering::Release);
         cell.terms
             .iter()
-            .zip(terms.as_array())
+            .zip(sanitized.as_array())
             .for_each(|(slot, term)| slot.store(term.to_bits(), Ordering::Relaxed));
         cell.sequence.store(seq.wrapping_add(2), Ordering::Release);
+        true
+    }
+
+    pub fn publish(&self, terms: &OffloadCostTerms) {
+        let _ = self.try_publish(terms);
     }
 
     pub fn read(&self) -> Option<PublishedCostTerms> {

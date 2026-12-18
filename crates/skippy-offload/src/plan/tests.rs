@@ -38,21 +38,21 @@ fn waiting(order: u64, model: &str, units: f64) -> WaitingDispatch<TestDevice> {
         priority: OffloadPriority::Normal,
         units: OffloadCostUnits::new(units).unwrap(),
         waited: Duration::ZERO,
-        exclusive_model: true,
-        can_fallback: false,
-        resident_warm: true,
+        model_concurrency: ModelConcurrency::Exclusive,
+        fallback_policy: FallbackPolicy::DeviceOnly,
+        program_residency: ProgramResidency::Warm,
         residency: ResidencyTier::DeviceLocal,
         transfer_bytes: TransferBytes::ZERO,
     }
 }
 
-fn active(model: &str, exclusive_model: bool) -> ActiveDispatch<TestDevice> {
+fn active(model: &str, model_concurrency: ModelConcurrency) -> ActiveDispatch<TestDevice> {
     ActiveDispatch {
         model: OffloadModelKey::from_name(model),
         workload: TestWorkload::Kernel,
         units: OffloadCostUnits::ONE,
         elapsed: Duration::from_millis(5),
-        exclusive_model,
+        model_concurrency,
         residency: ResidencyTier::DeviceLocal,
         transfer_bytes: TransferBytes::ZERO,
     }
@@ -80,13 +80,20 @@ fn view_rejects_invalid_inputs() {
         OffloadViewError::OrderTwice
     );
 
-    let too_many_active = [active("a", true), active("b", true), active("c", true)];
+    let too_many_active = [
+        active("a", ModelConcurrency::Exclusive),
+        active("b", ModelConcurrency::Exclusive),
+        active("c", ModelConcurrency::Exclusive),
+    ];
     assert_eq!(
         OffloadView::new(&too_many_active, &[waiting(1, "d", 1.0)], lim).unwrap_err(),
         OffloadViewError::OverInFlight
     );
 
-    let dup_exclusive = [active("a", true), active("a", true)];
+    let dup_exclusive = [
+        active("a", ModelConcurrency::Exclusive),
+        active("a", ModelConcurrency::Exclusive),
+    ];
     assert_eq!(
         OffloadView::new(&dup_exclusive, &[waiting(1, "b", 1.0)], lim).unwrap_err(),
         OffloadViewError::DuplicateExclusiveActive
@@ -96,11 +103,11 @@ fn view_rejects_invalid_inputs() {
 #[test]
 fn plan_enforces_every_invariant() {
     let mut w0 = waiting(0, "a", 1.0);
-    w0.exclusive_model = true;
+    w0.model_concurrency = ModelConcurrency::Exclusive;
     let mut w1 = waiting(1, "a", 1.0);
-    w1.exclusive_model = true;
+    w1.model_concurrency = ModelConcurrency::Exclusive;
     let mut w2 = waiting(2, "b", 1.0);
-    w2.can_fallback = true;
+    w2.fallback_policy = FallbackPolicy::CpuFallback;
     let queue = [w0, w1, w2];
     let view = OffloadView::new(&[], &queue, limits(1, 1, 1)).unwrap();
 
@@ -262,7 +269,7 @@ fn latency_bounded_respects_priority_aging_contention_and_fallback() {
 
     let mut heavy_fallback = waiting(2, "seq", 3.0);
     heavy_fallback.workload = TestWorkload::Sequence;
-    heavy_fallback.can_fallback = true;
+    heavy_fallback.fallback_policy = FallbackPolicy::CpuFallback;
 
     let queue = [bg_aged, interactive, heavy_fallback];
     let view = OffloadView::new(&[], &queue, limits(3, 3, 2)).unwrap();
@@ -305,7 +312,8 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
     for step in 0..400u64 {
         let units = OffloadCostUnits::new(1.0 + (step % 5) as f64).unwrap();
         let conc = NonZeroUsize::new(1 + (step as usize % 3)).unwrap();
-        let shape = OffloadShape::at_concurrency(TestWorkload::Kernel, units, conc, false);
+        let shape =
+            OffloadShape::at_concurrency(TestWorkload::Kernel, units, conc, ProgramResidency::Warm);
         let actual = FixedOffloadCost::new(truth).predict(&shape);
         model.observe(&shape, actual);
     }
@@ -314,7 +322,7 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
         TestWorkload::Kernel,
         OffloadCostUnits::new(3.0).unwrap(),
         NonZeroUsize::new(2).unwrap(),
-        false,
+        ProgramResidency::Warm,
     );
     let expected = FixedOffloadCost::new(truth).predict(&probe).as_secs_f64();
     let got = model.predict(&probe).as_secs_f64();
@@ -420,7 +428,8 @@ fn assign_workers_balances_heaviest_first() {
 #[test]
 fn cost_models_saturate_extreme_and_non_finite_predictions() {
     let huge_units = OffloadCostUnits::new(f64::from(f32::MAX)).unwrap();
-    let huge_shape = OffloadShape::<TestDevice>::solo(TestWorkload::Kernel, huge_units, false);
+    let huge_shape =
+        OffloadShape::<TestDevice>::solo(TestWorkload::Kernel, huge_units, ProgramResidency::Warm);
     assert_eq!(
         FixedOffloadCost::<TestDevice>::default().predict(&huge_shape),
         Duration::MAX
@@ -450,7 +459,7 @@ fn cost_models_saturate_extreme_and_non_finite_predictions() {
             model.predict(&OffloadShape::solo(
                 TestWorkload::Kernel,
                 OffloadCostUnits::ONE,
-                false
+                ProgramResidency::Warm,
             )),
             expected
         );
@@ -483,8 +492,8 @@ fn anticipation_holds_long_low_priority_for_imminent_high_priority_hint() {
         priority: OffloadPriority::Interactive,
         units: OffloadCostUnits::ONE,
         remaining_eta: Duration::from_millis(5),
-        exclusive_model: true,
-        resident_warm: true,
+        model_concurrency: ModelConcurrency::Exclusive,
+        program_residency: ProgramResidency::Warm,
         residency: ResidencyTier::DeviceLocal,
         transfer_bytes: TransferBytes::ZERO,
     }];
@@ -532,8 +541,8 @@ fn anticipation_admits_short_low_priority_finishing_before_hint_eta_plus_slack()
         priority: OffloadPriority::Interactive,
         units: OffloadCostUnits::ONE,
         remaining_eta: Duration::from_millis(5),
-        exclusive_model: true,
-        resident_warm: true,
+        model_concurrency: ModelConcurrency::Exclusive,
+        program_residency: ProgramResidency::Warm,
         residency: ResidencyTier::DeviceLocal,
         transfer_bytes: TransferBytes::ZERO,
     }];
@@ -572,8 +581,8 @@ fn anticipation_respects_max_wait_starvation_aging() {
         priority: OffloadPriority::Interactive,
         units: OffloadCostUnits::ONE,
         remaining_eta: Duration::from_millis(2),
-        exclusive_model: true,
-        resident_warm: true,
+        model_concurrency: ModelConcurrency::Exclusive,
+        program_residency: ProgramResidency::Warm,
         residency: ResidencyTier::DeviceLocal,
         transfer_bytes: TransferBytes::ZERO,
     }];
@@ -598,10 +607,18 @@ fn online_cost_isolates_per_model_buckets_caps_lru_and_resets_on_set_terms() {
     let slow = OffloadModelKey::from_name("depth-anything");
     let fast = OffloadModelKey::from_name("minilm");
 
-    let slow_shape =
-        OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false).with_model(slow);
-    let fast_shape =
-        OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false).with_model(fast);
+    let slow_shape = OffloadShape::solo(
+        TestWorkload::Kernel,
+        OffloadCostUnits::ONE,
+        ProgramResidency::Warm,
+    )
+    .with_model(slow);
+    let fast_shape = OffloadShape::solo(
+        TestWorkload::Kernel,
+        OffloadCostUnits::ONE,
+        ProgramResidency::Warm,
+    )
+    .with_model(fast);
 
     for _ in 0..25 {
         model.observe(&slow_shape, Duration::from_millis(120));
@@ -617,8 +634,12 @@ fn online_cost_isolates_per_model_buckets_caps_lru_and_resets_on_set_terms() {
 
     for i in 0..(OnlineOffloadCost::<TestDevice>::MAX_BUCKETS + 10) {
         let key = OffloadModelKey::from_name(&format!("model-{i}"));
-        let shape =
-            OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false).with_model(key);
+        let shape = OffloadShape::solo(
+            TestWorkload::Kernel,
+            OffloadCostUnits::ONE,
+            ProgramResidency::Warm,
+        )
+        .with_model(key);
         model.observe(&shape, Duration::from_millis(5));
     }
     assert_eq!(
@@ -750,9 +771,9 @@ fn primary_device_deferral_matrix_and_max_wait_aging() {
             units: OffloadCostUnits::ONE,
             priority: OffloadPriority::Interactive,
             waited: Duration::from_millis(5),
-            exclusive_model: true,
-            can_fallback: false,
-            resident_warm: true,
+            model_concurrency: ModelConcurrency::Exclusive,
+            fallback_policy: FallbackPolicy::DeviceOnly,
+            program_residency: ProgramResidency::Warm,
             transfer_bytes: TransferBytes::ZERO,
             residency: ResidencyTier::UnifiedMemorySpill,
         }];
@@ -810,21 +831,33 @@ fn online_cost_learns_transfer_bandwidth_slope_without_perturbing_zero_transfer(
         per_mib_ms: 0.05,
     };
     let mut model = OnlineOffloadCost::<TestDevice>::seeded(OffloadCostTerms::GENERIC_DEFAULT);
-    let zero_probe = OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false);
+    let zero_probe = OffloadShape::solo(
+        TestWorkload::Kernel,
+        OffloadCostUnits::ONE,
+        ProgramResidency::Warm,
+    );
     let kv_model = OffloadModelKey::from_name("kv-stage");
 
     for step in 0..300u64 {
         let mib = 8 + (step % 16) * 8;
-        let shape = OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false)
-            .with_model(kv_model)
-            .with_transfer_bytes(TransferBytes::from_mib(mib));
+        let shape = OffloadShape::solo(
+            TestWorkload::Kernel,
+            OffloadCostUnits::ONE,
+            ProgramResidency::Warm,
+        )
+        .with_model(kv_model)
+        .with_transfer_bytes(TransferBytes::from_mib(mib));
         let actual = FixedOffloadCost::new(truth).predict(&shape);
         model.observe(&shape, actual);
     }
 
-    let transfer_probe = OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false)
-        .with_model(kv_model)
-        .with_transfer_bytes(TransferBytes::from_mib(128));
+    let transfer_probe = OffloadShape::solo(
+        TestWorkload::Kernel,
+        OffloadCostUnits::ONE,
+        ProgramResidency::Warm,
+    )
+    .with_model(kv_model)
+    .with_transfer_bytes(TransferBytes::from_mib(128));
     let expected = FixedOffloadCost::new(truth)
         .predict(&transfer_probe)
         .as_secs_f64();
@@ -845,4 +878,32 @@ fn online_cost_learns_transfer_bandwidth_slope_without_perturbing_zero_transfer(
         .as_secs_f64();
     let zero_got = model.predict(&zero_probe).as_secs_f64();
     assert!((zero_got - zero_expected).abs() < 0.001);
+}
+
+#[test]
+fn shared_cost_terms_clamps_negatives_and_rejects_non_finite() {
+    let shared = SharedCostTerms::new();
+    let baseline = OffloadCostTerms::GENERIC_DEFAULT;
+    assert!(shared.try_publish(&baseline));
+    assert_eq!(shared.read().unwrap().version, 1);
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut invalid = baseline;
+        invalid.fixed_ms = bad;
+        assert!(!shared.try_publish(&invalid));
+        let current = shared.read().unwrap();
+        assert_eq!(current.version, 1);
+        assert_eq!(current.terms, baseline);
+    }
+
+    let mut negative = baseline;
+    negative.per_concurrent_ms = -2.5;
+    assert!(shared.try_publish(&negative));
+    let published = shared.read().unwrap();
+    assert_eq!(published.version, 2);
+    assert_eq!(published.terms.per_concurrent_ms, 0.0);
+    assert_eq!(published.terms.fixed_ms, baseline.fixed_ms);
+
+    let key = OffloadModelKey::from_u64(0x1234_5678_9abc_def0);
+    assert_eq!(key.as_u64(), 0x1234_5678_9abc_def0);
 }

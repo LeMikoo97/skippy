@@ -371,8 +371,8 @@ mod tests {
 
     use crate::device::OffloadWorkload;
     use crate::plan::{
-        FallbackWait, LatencyBoundedParams, LatencyBoundedPolicy, OffloadCostTerms, OffloadLimits,
-        OffloadModelKey, OffloadSlots,
+        FallbackPolicy, FallbackWait, LatencyBoundedParams, LatencyBoundedPolicy, ModelConcurrency,
+        OffloadCostTerms, OffloadLimits, OffloadModelKey, OffloadSlots,
     };
     use crate::scheduler::{
         OffloadAssignment, OffloadRequest, OffloadScheduler, OffloadSchedulerConfig,
@@ -412,10 +412,10 @@ mod tests {
     fn next_grant(
         scheduler: &OffloadScheduler<TestDevice>,
         model: &str,
-        exclusive_model: bool,
+        model_concurrency: ModelConcurrency,
     ) -> OffloadGrant<TestDevice> {
         let req = OffloadRequest::new(OffloadModelKey::from_name(model), TestWorkload::Graph)
-            .with_exclusive_model(exclusive_model);
+            .with_model_concurrency(model_concurrency);
         match scheduler.try_schedule_sync(req).unwrap() {
             Some(OffloadAssignment::Device(grant)) => grant,
             other => panic!(
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(pool.capacity(), 1);
         assert_eq!(pool.model_key(), model);
 
-        let grant = next_grant(&scheduler, "m1", true);
+        let grant = next_grant(&scheduler, "m1", ModelConcurrency::Exclusive);
         let out = pool
             .run_with(grant, |slot, g| {
                 assert_eq!(scheduler.snapshot().active, 1);
@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(out, 15);
         assert_eq!(scheduler.snapshot().active, 0);
 
-        let grant_panic = next_grant(&scheduler, "m1", true);
+        let grant_panic = next_grant(&scheduler, "m1", ModelConcurrency::Exclusive);
         let panicked = catch_unwind(AssertUnwindSafe(|| {
             let _ = pool.run_with(grant_panic, |slot, _| {
                 assert_eq!(scheduler.snapshot().active, 1);
@@ -465,7 +465,7 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(scheduler.snapshot().active, 0);
 
-        let grant_after = next_grant(&scheduler, "m1", true);
+        let grant_after = next_grant(&scheduler, "m1", ModelConcurrency::Exclusive);
         let restored = pool.run_with(grant_after, |slot, _| *slot).unwrap();
         assert_eq!(restored, 18);
         assert_eq!(scheduler.snapshot().active, 0);
@@ -478,7 +478,7 @@ mod tests {
         let model_m1 = OffloadModelKey::from_name("m1");
         let pool = sched_a.pool(model_m1, vec![42usize]).unwrap();
 
-        let wrong_sched_grant = next_grant(&sched_b, "m1", false);
+        let wrong_sched_grant = next_grant(&sched_b, "m1", ModelConcurrency::Shared);
         assert_eq!(sched_b.snapshot().active, 1);
         assert_eq!(
             pool.run_with(wrong_sched_grant, |_, _| ()).err(),
@@ -486,7 +486,7 @@ mod tests {
         );
         assert_eq!(sched_b.snapshot().active, 0);
 
-        let wrong_model_grant = next_grant(&sched_a, "m2", false);
+        let wrong_model_grant = next_grant(&sched_a, "m2", ModelConcurrency::Shared);
         assert_eq!(sched_a.snapshot().active, 1);
         assert_eq!(
             pool.run_with(wrong_model_grant, |_, _| ()).err(),
@@ -501,9 +501,10 @@ mod tests {
         let model = OffloadModelKey::from_name("m");
         let pool = scheduler.pool(model, vec![1usize, 2]).unwrap();
 
-        let grant1 = next_grant(&scheduler, "m", false);
-        let grant2 = next_grant(&scheduler, "m", false);
-        let req3 = OffloadRequest::new(model, TestWorkload::Graph).with_exclusive_model(false);
+        let grant1 = next_grant(&scheduler, "m", ModelConcurrency::Shared);
+        let grant2 = next_grant(&scheduler, "m", ModelConcurrency::Shared);
+        let req3 = OffloadRequest::new(model, TestWorkload::Graph)
+            .with_model_concurrency(ModelConcurrency::Shared);
         assert!(scheduler.try_schedule_sync(req3).unwrap().is_none());
         assert_eq!(scheduler.snapshot().active, 2);
 
@@ -513,7 +514,7 @@ mod tests {
         // After pool drops, the scheduler limit of 4 applies again.
         let mut grants = Vec::new();
         for _ in 0..4 {
-            grants.push(next_grant(&scheduler, "m", false));
+            grants.push(next_grant(&scheduler, "m", ModelConcurrency::Shared));
         }
         assert_eq!(scheduler.snapshot().active, 4);
     }
@@ -532,8 +533,8 @@ mod tests {
             let active_checkouts = Arc::clone(&active_checkouts);
             let peak_checkouts = Arc::clone(&peak_checkouts);
             handles.push(thread::spawn(move || {
-                let req =
-                    OffloadRequest::new(model, TestWorkload::Graph).with_exclusive_model(false);
+                let req = OffloadRequest::new(model, TestWorkload::Graph)
+                    .with_model_concurrency(ModelConcurrency::Shared);
                 pool.schedule_and_run(req, None, |slot, _| {
                     let cur = active_checkouts.fetch_add(1, Ordering::AcqRel) + 1;
                     peak_checkouts.fetch_max(cur, Ordering::AcqRel);
@@ -579,8 +580,9 @@ mod tests {
             Some(OffloadPoolRunError::Pool(OffloadPoolError::WrongModel))
         );
 
-        let active_grant = next_grant(&scheduler, "m2", true);
-        let fallback_req = OffloadRequest::new(model, TestWorkload::Graph).with_fallback(true);
+        let active_grant = next_grant(&scheduler, "m2", ModelConcurrency::Exclusive);
+        let fallback_req = OffloadRequest::new(model, TestWorkload::Graph)
+            .with_fallback_policy(FallbackPolicy::CpuFallback);
         let outcome = pool
             .schedule_and_run(fallback_req, None, |_, _| 99usize)
             .unwrap();
@@ -612,7 +614,8 @@ mod tests {
         );
         assert_eq!(pool.residency(), ResidencyTier::UnifiedMemorySpill);
 
-        let fallback_req = OffloadRequest::new(model, TestWorkload::Graph).with_fallback(true);
+        let fallback_req = OffloadRequest::new(model, TestWorkload::Graph)
+            .with_fallback_policy(FallbackPolicy::CpuFallback);
         let outcome = pool
             .schedule_and_run(fallback_req, None, |_, _| 1usize)
             .unwrap();
@@ -653,7 +656,7 @@ mod tests {
                 handles.push(thread::spawn(move || {
                     for _ in 0..40 {
                         let req = OffloadRequest::new(model, TestWorkload::Graph)
-                            .with_exclusive_model(false);
+                            .with_model_concurrency(ModelConcurrency::Shared);
                         let outcome = pool
                             .schedule_and_run(req, None, |slot, _| {
                                 let prev = *slot;
@@ -675,13 +678,13 @@ mod tests {
                 held.push(pool.checkout_slot().unwrap());
             }
             assert!(pool.checkout_slot().is_none());
-            let grant = next_grant(&scheduler, "pool-fast-path", false);
+            let grant = next_grant(&scheduler, "pool-fast-path", ModelConcurrency::Shared);
             assert_eq!(
                 pool.run_with(grant, |_, _| ()).err(),
                 Some(OffloadPoolError::Exhausted)
             );
             drop(held);
-            let grant = next_grant(&scheduler, "pool-fast-path", false);
+            let grant = next_grant(&scheduler, "pool-fast-path", ModelConcurrency::Shared);
             assert!(pool.run_with(grant, |slot, _| *slot).is_ok());
         }
     }
@@ -703,8 +706,8 @@ mod tests {
             let completed = Arc::clone(&completed);
             handles.push(thread::spawn(move || {
                 for _ in 0..ITERS_PER_THREAD {
-                    let req =
-                        OffloadRequest::new(model, TestWorkload::Graph).with_exclusive_model(false);
+                    let req = OffloadRequest::new(model, TestWorkload::Graph)
+                        .with_model_concurrency(ModelConcurrency::Shared);
                     let outcome = pool
                         .schedule_and_run(req, None, |slot, _| {
                             *slot += 1;

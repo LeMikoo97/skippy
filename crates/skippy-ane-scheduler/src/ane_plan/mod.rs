@@ -29,7 +29,7 @@ pub use view::{
     ActiveDispatch, AneCostUnits, AneHint, AneHintEta, AneHintId, AneHintTtl, AneLimits,
     AneModelKey, AneModelPoolInfo, AnePriority, AneResidencyTier, AneShare, AneSlots,
     AneTransferBytes, AneUpcomingDispatch, AneView, AneViewError, AneWorkload, AppleNeuralEngine,
-    WaitingDispatch,
+    FallbackPolicy, ModelConcurrency, ProgramResidency, WaitingDispatch,
 };
 
 use std::time::Duration;

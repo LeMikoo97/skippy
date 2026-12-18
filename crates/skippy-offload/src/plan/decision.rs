@@ -103,7 +103,7 @@ impl OffloadPlan {
         let mut exclusive_models: HashSet<OffloadModelKey> = HashSet::new();
         for active in view.active() {
             *model_counts.entry(active.model).or_default() += 1;
-            if active.exclusive_model {
+            if active.model_concurrency.is_exclusive() {
                 exclusive_models.insert(active.model);
             }
         }
@@ -117,7 +117,7 @@ impl OffloadPlan {
             }
             match planned.target {
                 OffloadTarget::Fallback => {
-                    if !item.can_fallback {
+                    if !item.fallback_policy.allows_fallback() {
                         return Err(OffloadPlanError::FallbackNotAllowed);
                     }
                 }
@@ -131,12 +131,12 @@ impl OffloadPlan {
                     }
                     let count = model_counts.entry(item.model).or_default();
                     if exclusive_models.contains(&item.model)
-                        || (item.exclusive_model && *count > 0)
+                        || (item.model_concurrency.is_exclusive() && *count > 0)
                     {
                         return Err(OffloadPlanError::ExclusiveModelConflict);
                     }
                     *count += 1;
-                    if item.exclusive_model {
+                    if item.model_concurrency.is_exclusive() {
                         exclusive_models.insert(item.model);
                     } else if *count > view.max_per_model_for(item.model).get() {
                         return Err(OffloadPlanError::OverPerModel);

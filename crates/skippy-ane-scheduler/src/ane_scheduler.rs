@@ -21,12 +21,12 @@ pub use crate::ane_plan::{
     AneHintId, AneHintTtl, AneHostMetrics, AneHostSample, AneLimits, AneModelKey, AneModelPoolInfo,
     AnePlanError, AnePolicy, AnePriority, AneResidencyTier, AneShape, AneShare, AneSlots,
     AneTarget, AneTransferBytes, AneUpcomingDispatch, AneViewError, AneWorkload, AppleNeuralEngine,
-    BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedAneCost,
-    LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait, NoAneHostMetrics, OnlineAneCost,
-    PlannedDispatch, PrimaryDeviceActivity, PublishedAneTerms, ReservationSlack,
-    SharedAneCostTerms, WorkBalancedAnePolicy, assign_workers,
+    BackgroundGap, BackgroundPacing, ContentionCap, FallbackPolicy, FallbackWait, FixedAneCost,
+    LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait, ModelConcurrency, NoAneHostMetrics,
+    OnlineAneCost, PlannedDispatch, PrimaryDeviceActivity, ProgramResidency, PublishedAneTerms,
+    ReservationSlack, SharedAneCostTerms, WorkBalancedAnePolicy, assign_workers,
 };
-use crate::ane_plan::{AneView, OffloadSharedCost, WaitingDispatch};
+use crate::ane_plan::{AneView, OffloadSharedCost};
 
 /// Error returned when waiting for an ANE dispatch grant cannot complete.
 pub type AneScheduleError = OffloadScheduleError;
@@ -59,9 +59,9 @@ pub struct AneRequest {
     pub workload: AneWorkload,
     pub priority: AnePriority,
     pub units: AneCostUnits,
-    pub exclusive_model: bool,
-    pub can_fallback_cpu: bool,
-    pub resident_warm: bool,
+    pub model_concurrency: ModelConcurrency,
+    pub fallback_policy: FallbackPolicy,
+    pub program_residency: ProgramResidency,
     pub residency: AneResidencyTier,
     pub transfer_bytes: AneTransferBytes,
 }
@@ -75,9 +75,9 @@ impl AneRequest {
             workload,
             priority: AnePriority::Normal,
             units: AneCostUnits::ONE,
-            exclusive_model: true,
-            can_fallback_cpu: false,
-            resident_warm: true,
+            model_concurrency: ModelConcurrency::Exclusive,
+            fallback_policy: FallbackPolicy::DeviceOnly,
+            program_residency: ProgramResidency::Warm,
             residency: AneResidencyTier::DeviceLocal,
             transfer_bytes: AneTransferBytes::ZERO,
         }
@@ -93,18 +93,18 @@ impl AneRequest {
         self
     }
 
-    pub const fn with_exclusive_model(mut self, exclusive: bool) -> Self {
-        self.exclusive_model = exclusive;
+    pub const fn with_model_concurrency(mut self, model_concurrency: ModelConcurrency) -> Self {
+        self.model_concurrency = model_concurrency;
         self
     }
 
-    pub const fn with_cpu_fallback(mut self, can_fallback: bool) -> Self {
-        self.can_fallback_cpu = can_fallback;
+    pub const fn with_fallback_policy(mut self, fallback_policy: FallbackPolicy) -> Self {
+        self.fallback_policy = fallback_policy;
         self
     }
 
-    pub const fn with_resident_warm(mut self, resident_warm: bool) -> Self {
-        self.resident_warm = resident_warm;
+    pub const fn with_program_residency(mut self, program_residency: ProgramResidency) -> Self {
+        self.program_residency = program_residency;
         self
     }
 
@@ -122,9 +122,9 @@ impl AneRequest {
         OffloadRequest::new(self.model, self.workload)
             .with_priority(self.priority)
             .with_units(self.units)
-            .with_exclusive_model(self.exclusive_model)
-            .with_fallback(self.can_fallback_cpu)
-            .with_resident_warm(self.resident_warm)
+            .with_model_concurrency(self.model_concurrency)
+            .with_fallback_policy(self.fallback_policy)
+            .with_program_residency(self.program_residency)
             .with_residency(self.residency)
             .with_transfer_bytes(self.transfer_bytes)
     }
@@ -275,13 +275,7 @@ impl OffloadPolicy<AppleNeuralEngine> for AnePolicyBridge {
         view: &OffloadView<'_, AppleNeuralEngine>,
         _cost: &dyn OffloadCostModel<AppleNeuralEngine>,
     ) -> Result<OffloadDecision, AnePlanError> {
-        let ane_waiting: Vec<_> = view
-            .waiting()
-            .iter()
-            .copied()
-            .map(WaitingDispatch::from_offload)
-            .collect();
-        let ane_view = AneView::new(view.active(), &ane_waiting, view.limits())
+        let ane_view = AneView::new(view.active(), view.waiting(), view.limits())
             .map_err(|_| AnePlanError::UnaccountedWaiting)?
             .with_upcoming(view.upcoming())
             .with_model_pools(view.model_pools())
@@ -460,11 +454,11 @@ impl AneScheduler {
         workload: AneWorkload,
         costs: &[f32],
         max_workers: usize,
-        resident_warm: bool,
+        program_residency: ProgramResidency,
     ) -> (Vec<AneGrant>, Vec<Vec<usize>>) {
         let (grants, batches) =
             self.inner
-                .plan_batches(model, workload, costs, max_workers, resident_warm);
+                .plan_batches(model, workload, costs, max_workers, program_residency);
         (grants.into_iter().map(AneGrant).collect(), batches)
     }
 
@@ -573,7 +567,7 @@ mod tests {
             AneWorkload::PackedSequence,
         )
         .with_units(AneCostUnits::new(5.0).unwrap())
-        .with_cpu_fallback(true);
+        .with_fallback_policy(FallbackPolicy::CpuFallback);
 
         let first = scheduler.try_schedule_sync(strict_req).unwrap();
         assert!(matches!(first, Some(AneAssignment::Ane(_))));
@@ -602,8 +596,13 @@ mod tests {
 
         let rec_key = AneModelKey::from_name("indra:ocr-lines");
         let costs = [1.0, 9.0, 4.0, 6.0, 2.0, 5.0];
-        let (extra_grants, batches) =
-            scheduler.plan_batches(rec_key, AneWorkload::OcrLineBatch, &costs, 4, true);
+        let (extra_grants, batches) = scheduler.plan_batches(
+            rec_key,
+            AneWorkload::OcrLineBatch,
+            &costs,
+            4,
+            ProgramResidency::Warm,
+        );
         assert_eq!(extra_grants.len(), 2);
         assert_eq!(batches.len(), 3);
         assert_eq!(scheduler.snapshot().active, 3);
@@ -770,7 +769,7 @@ mod tests {
             AneWorkload::CoreMlGraph,
             &[1.0, 1.0],
             2,
-            true,
+            ProgramResidency::Warm,
         );
         assert_eq!(extra_grants.len(), 1);
         assert_eq!(batches.len(), 2);
@@ -825,7 +824,7 @@ mod tests {
             AneWorkload::CoreMlGraph,
             &[1.0, 1.0],
             2,
-            true,
+            ProgramResidency::Warm,
         );
         assert_eq!(extra_grants.len(), 1);
 
@@ -879,7 +878,7 @@ mod tests {
             AneWorkload::CoreMlGraph,
             &[1.0, 1.0],
             2,
-            true,
+            ProgramResidency::Warm,
         );
         assert_eq!(extra_grants.len(), 1);
 
@@ -984,8 +983,13 @@ mod tests {
         let scheduler = AneScheduler::new(AneSchedulerConfig::default());
         let model = AneModelKey::from_name("ocr-rec");
 
-        let (extra_max, batches_max) =
-            scheduler.plan_batches(model, AneWorkload::OcrLineBatch, &[f32::MAX, 1.0], 2, true);
+        let (extra_max, batches_max) = scheduler.plan_batches(
+            model,
+            AneWorkload::OcrLineBatch,
+            &[f32::MAX, 1.0],
+            2,
+            ProgramResidency::Warm,
+        );
         assert_eq!(batches_max.iter().map(Vec::len).sum::<usize>(), 2);
         drop(extra_max);
 
@@ -994,7 +998,7 @@ mod tests {
             AneWorkload::OcrLineBatch,
             &[f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0, 2.0],
             2,
-            true,
+            ProgramResidency::Warm,
         );
         assert_eq!(batches_bad.iter().map(Vec::len).sum::<usize>(), 5);
         drop(extra_bad);
@@ -1141,7 +1145,8 @@ mod tests {
         let model = AneModelKey::from_name("depth");
         let pool = scheduler.pool(model, vec![1usize, 2]).unwrap();
 
-        let req = AneRequest::new(model, AneWorkload::CoreMlGraph).with_exclusive_model(false);
+        let req = AneRequest::new(model, AneWorkload::CoreMlGraph)
+            .with_model_concurrency(ModelConcurrency::Shared);
         let AneAssignment::Ane(g1) = scheduler.try_schedule_sync(req).unwrap().unwrap() else {
             panic!("expected 1st ANE grant");
         };
@@ -1170,7 +1175,8 @@ mod tests {
             NonZeroUsize::new(1)
         );
 
-        let req = AneRequest::new(model, AneWorkload::SpeculativeDraft).with_exclusive_model(true);
+        let req = AneRequest::new(model, AneWorkload::SpeculativeDraft)
+            .with_model_concurrency(ModelConcurrency::Exclusive);
         let AneAssignment::Ane(grant) = scheduler.try_schedule_sync(req).unwrap().unwrap() else {
             panic!("expected ANE grant");
         };
