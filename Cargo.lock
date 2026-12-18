@@ -6482,6 +6482,7 @@ dependencies = [
 name = "skippy-scheduler"
 version = "0.80.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "skippy-cache",

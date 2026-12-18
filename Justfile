@@ -627,6 +627,39 @@ process-supervision-test:
 tierbench backend="" cuda_arch="" rocm_arch="":
     @scripts/build-tierbench.sh --backend "{{ backend }}" --cuda-arch "{{ cuda_arch }}" --rocm-arch "{{ rocm_arch }}"
 
+# Fast CI-safe smoke checks for the L3/SLC cache-residency regression suite.
+cache-residency-ci *args:
+    @cargo test --locked -p skippy-scheduler --no-default-features --test cache_residency_regression -- {{ args }}
+
+# Full hardware-scale L3/SLC cache-residency microbenchmarks (release build, serial execution).
+[positional-arguments]
+cache-residency-bench *args:
+    @cargo test --release --locked -p skippy-scheduler --no-default-features --test cache_residency_regression -- --ignored --nocapture --test-threads=1 "$@"
+
+# Full hardware-scale cache-residency microbenchmarks wrapped in OS PMU counters (xctrace on macOS, perf stat on Linux).
+[unix]
+[positional-arguments]
+cache-residency-bench-counters *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin="$(cargo test --release --locked -p skippy-scheduler --no-default-features --test cache_residency_regression --no-run --message-format=json \
+      | "{{ automation_python }}" -c 'import json, sys; exes = [m.get("executable") for line in sys.stdin for m in [json.loads(line)] if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "cache_residency_regression" and m.get("executable")]; print(exes[-1] if exes else "")')"
+    if [[ -z "$bin" || ! -x "$bin" ]]; then
+      printf '%s\n' 'failed to locate cache_residency_regression test binary' >&2
+      exit 1
+    fi
+    if [[ "$(uname -s)" == Darwin ]] && command -v xctrace >/dev/null 2>&1; then
+      trace_out="${SKIPPY_BENCH_TRACE_OUT:-${CARGO_TARGET_DIR:-target}/cache-residency-counters.trace}"
+      rm -rf "$trace_out"
+      xctrace record --template 'CPU Counters' --output "$trace_out" --launch -- "$bin" --ignored --nocapture --test-threads=1 "$@"
+      printf 'xctrace saved to %s\n' "$trace_out"
+    elif command -v perf >/dev/null 2>&1; then
+      perf stat -e LLC-loads,LLC-load-misses,instructions,cycles -- "$bin" --ignored --nocapture --test-threads=1 "$@"
+    else
+      printf '%s\n' 'no OS PMU wrapper (xctrace/perf) available; running directly' >&2
+      "$bin" --ignored --nocapture --test-threads=1 "$@"
+    fi
+
 # Linux diagnostic: retain all MiMo2 graph assertions and report peak memory.
 native-contract-build: llama-prepare
     @LLAMA_STAGE_BACKEND=cpu LLAMA_STAGE_LINK_MODE=static LLAMA_STAGE_BUILD_TESTS=ON scripts/build-llama.sh --build-only
