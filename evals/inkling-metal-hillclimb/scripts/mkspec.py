@@ -8,6 +8,9 @@ name, node, rev, script = sys.argv[1:5]
 env = dict(a.split("=", 1) for a in sys.argv[5:])
 cmd = f"""set +e
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+# the job work dir is deep: sccache sockets under it exceed the macOS socket path limit
+export TMPDIR=/tmp SKIPPY_USE_SCCACHE=0
+unset RUSTC_WRAPPER
 cd skippy || exit 1
 A="${{JIANYANG_ARTIFACT_DIR:-/tmp}}"
 git rev-parse HEAD
