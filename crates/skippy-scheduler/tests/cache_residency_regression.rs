@@ -15,6 +15,8 @@ mod l2_tier;
 mod l3_tier;
 #[path = "cache_residency/metrics.rs"]
 mod metrics;
+#[path = "cache_residency/mooncake_trace.rs"]
+mod mooncake_trace;
 #[path = "cache_residency/noisy_neighbor.rs"]
 mod noisy_neighbor;
 #[path = "cache_residency/platform.rs"]
@@ -137,6 +139,27 @@ fn l3_tier_microbenchmarks_ci_smoke() {
             .len(),
         4
     );
+}
+
+#[test]
+fn mooncake_trace_replay_ci_smoke() {
+    let report = mooncake_trace::run(mooncake_trace::MooncakeReplayParams::ci_smoke());
+    assert_eq!(report.arms.len(), 2);
+    assert_eq!(report.deltas.len(), 1);
+    assert_eq!(
+        report.arms[0].detail["requests_replayed"]
+            .as_u64()
+            .unwrap_or(0),
+        20
+    );
+}
+
+#[test]
+#[ignore = "Mooncake trace replay benchmark; override via SKIPPY_BENCH_MOONCAKE_TRACE"]
+fn bench_mooncake_trace_replay() {
+    let report = mooncake_trace::run(mooncake_trace::MooncakeReplayParams::full_hardware());
+    assert_eq!(report.arms.len(), 2);
+    report.assert_thresholds();
 }
 
 #[test]
