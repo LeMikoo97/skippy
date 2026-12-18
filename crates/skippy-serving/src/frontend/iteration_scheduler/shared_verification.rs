@@ -31,6 +31,10 @@ impl VerificationTiming {
             verify_share_ms: 0.0,
         }
     }
+
+    fn lane_hold_ms(self, finish: Duration) -> f64 {
+        self.verify_share_ms + finish.as_secs_f64() * 1000.0
+    }
 }
 
 type Completion = Box<dyn FnOnce(Option<&mut RuntimeState>, Verified, VerificationTiming) + Send>;
@@ -73,7 +77,7 @@ impl IterationScheduler {
                         })
                         .transpose()
                 });
-                let own_finish_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
+                let own_finish = finish_started.elapsed();
                 let outcome = value.map(|value| SchedulerRuntimeOutcome {
                     value,
                     queue_wait_ms: timing
@@ -86,7 +90,7 @@ impl IterationScheduler {
                         .duration_since(timing.lock_started)
                         .as_secs_f64()
                         * 1000.0,
-                    runtime_lock_hold_ms: timing.verify_share_ms + own_finish_ms,
+                    runtime_lock_hold_ms: timing.lane_hold_ms(own_finish),
                 });
                 let _ = reply.send(outcome);
             }),
@@ -212,7 +216,8 @@ impl SchedulerWorker {
             // Useful draft/repair work may execute here. Charge only idle
             // waiting to this budget, not model work on another lane.
             match received {
-                Ok(SchedulerCommand::Shutdown) => {
+                Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    self.begin_shutdown();
                     self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                     return false;
                 }
@@ -224,7 +229,6 @@ impl SchedulerWorker {
                     self.run_draft_batch();
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
         true
@@ -301,6 +305,20 @@ impl SchedulerWorker {
                 );
             } else {
                 for operation in valid {
+                    if let Err(error) =
+                        ensure_direct_iteration_active(None, operation.cancellation.as_ref())
+                    {
+                        (operation.complete)(
+                            None,
+                            Err(error),
+                            VerificationTiming {
+                                lock_started,
+                                hold_started,
+                                verify_share_ms: 0.0,
+                            },
+                        );
+                        continue;
+                    }
                     let request = &operation.request;
                     let lane_started = Instant::now();
                     let output = runtime

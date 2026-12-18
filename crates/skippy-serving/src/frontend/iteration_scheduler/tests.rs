@@ -1554,6 +1554,44 @@ fn shutdown_flush_events(
 }
 
 #[test]
+fn stopping_during_speculative_coalescing_flushes_prefixes() {
+    for verify in [false, true] {
+        for send_shutdown in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let observer = Arc::new(RecordingFlushObserver::default());
+            let kv = flush_integration(root.path(), Arc::clone(&observer)).unwrap();
+            let mut worker = shared_verification::tests::worker();
+            worker.shutdown_flush = Arc::new(Mutex::new(Some(kv)));
+            let (commands, receiver) = std_mpsc::channel();
+            worker.commands = receiver;
+            let _speculating = [
+                DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating),
+                DirectSession::enter(&worker.direct_sessions, DirectRole::Speculating),
+            ];
+            if send_shutdown {
+                commands.send(SchedulerCommand::Shutdown).unwrap();
+            }
+            drop(commands);
+
+            if verify {
+                worker
+                    .verifications
+                    .push_back(shared_verification::tests::operation("verify", 4));
+                assert!(!worker.coalesce_verifications());
+                assert!(worker.verifications.is_empty());
+            } else {
+                let (draft, result) = shared_drafts::tests::operation("draft", 4);
+                worker.drafts.push_back(draft);
+                assert!(!worker.coalesce_drafts());
+                assert!(result.recv().unwrap().is_err());
+            }
+            assert!(worker.stopping);
+            assert_eq!(shutdown_flush_events(&observer).len(), 1);
+        }
+    }
+}
+
+#[test]
 fn shutdown_runs_the_prefix_flush_once_and_reports_it() {
     let root = tempfile::tempdir().unwrap();
     let observer = Arc::new(RecordingFlushObserver::default());

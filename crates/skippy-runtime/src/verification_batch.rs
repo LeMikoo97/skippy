@@ -68,11 +68,17 @@ impl VerifyBatchPlan {
             .checked_mul(lanes)
             .context("verification batch row count overflow")?;
         let mut seen = BTreeSet::new();
+        let mut session_count = 0;
         for ptr in session_ptrs {
+            session_count += 1;
             if ptr != 0 && !seen.insert(ptr) {
                 bail!("verification batch cannot repeat a session");
             }
         }
+        ensure!(
+            session_count == lanes,
+            "verification batch requires one session per window"
+        );
         Ok(Self { width, lanes })
     }
 
@@ -232,6 +238,9 @@ mod tests {
         assert!(VerifyBatchPlan::validate([0], [1]).is_err());
         assert!(VerifyBatchPlan::validate([4, 3], [1, 2]).is_err());
         assert!(VerifyBatchPlan::validate([4, 4], [7, 7]).is_err());
+        assert!(VerifyBatchPlan::validate([4, 4], [7]).is_err());
+        assert!(VerifyBatchPlan::validate([4, 4], [7, 8, 9]).is_err());
+        assert!(VerifyBatchPlan::validate([4, 4], [0, 0]).is_ok());
         let plan = VerifyBatchPlan::validate([5, 5, 5], [1, 2, 3]).unwrap();
         assert_eq!(plan.width().get(), 5);
         assert_eq!(plan.lanes(), 3);

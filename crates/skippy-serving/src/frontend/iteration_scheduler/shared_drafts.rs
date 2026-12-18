@@ -8,7 +8,7 @@ use skippy_runtime::{DraftKind, DraftProposal};
 use skippy_scheduler::{DraftCandidate, DraftPlan, should_yield_draft_coalesce};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 type DraftResult = InferenceResult<SchedulerRuntimeOutcome<Option<DraftProposal>>>;
 
@@ -193,7 +193,8 @@ impl SchedulerWorker {
             span.end();
             idle_budget = idle_budget.saturating_sub(started.elapsed());
             match received {
-                Ok(SchedulerCommand::Shutdown) => {
+                Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    self.begin_shutdown();
                     self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                     return false;
                 }
@@ -202,7 +203,6 @@ impl SchedulerWorker {
                     self.prune_cancelled_drafts();
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
         true

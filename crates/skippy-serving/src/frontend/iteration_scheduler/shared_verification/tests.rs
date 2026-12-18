@@ -126,6 +126,39 @@ fn cancelled_and_stale_windows_never_activate_a_runtime_lane() {
 }
 
 #[test]
+fn serial_verification_checks_cancellation_before_each_lane() {
+    let mut worker = worker();
+    for id in ["first", "second"] {
+        lock_runtime(&worker.runtime).track_session_tokens_for_test(id, 0);
+    }
+    let cancellation = skippy_inference_api::CancellationToken::new();
+    let first_cancellation = cancellation.clone();
+    let mut first = operation("first", 4);
+    first.complete = Box::new(move |runtime, _, _| {
+        assert!(runtime.is_some());
+        first_cancellation.cancel();
+    });
+    let mut second = operation("second", 4);
+    second.cancellation = Some(cancellation);
+    let (send, receive) = std_mpsc::channel();
+    second.complete = Box::new(move |runtime, result, timing| {
+        assert!(runtime.is_none());
+        let Err(error) = result else {
+            panic!("a cancelled lane must return an error");
+        };
+        assert_eq!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert_eq!(timing.verify_share_ms, 0.0);
+        send.send(()).unwrap();
+    });
+    worker.verifications.extend([first, second]);
+    worker.run_verification_batch();
+    receive.try_recv().unwrap();
+}
+
+#[test]
 fn runtime_mutation_is_a_barrier_after_queued_verification() {
     let mut worker = worker();
     let (send, receive) = std_mpsc::channel();
@@ -251,41 +284,32 @@ fn verification_coalesce_ignores_non_speculative_active_runtime_sessions() {
 
 #[test]
 fn shared_verification_timing_isolates_each_lanes_finish_duration() {
+    let mut runtime = RuntimeState::new_modelless_for_test(4);
     let now = Instant::now();
-    let timing = VerificationTiming {
-        lock_started: now,
-        hold_started: now,
-        verify_share_ms: 2.5,
+    let (send, receive) = std_mpsc::channel();
+    let lane = |id, finish| {
+        let mut op = operation(id, 3);
+        let reply = send.clone();
+        op.complete =
+            Box::new(move |_, _, timing| reply.send(timing.lane_hold_ms(finish)).unwrap());
+        op
     };
-    let (reply_fast, rx_fast) = std_mpsc::sync_channel(1);
-    let (reply_slow, rx_slow) = std_mpsc::sync_channel(1);
-    let make_op = |reply: std_mpsc::SyncSender<SchedulerRuntimeOutcome<()>>, sleep: Duration| {
-        Box::new(
-            move |_runtime: Option<&mut RuntimeState>,
-                  _verified: Verified,
-                  timing: VerificationTiming| {
-                let finish_started = Instant::now();
-                if !sleep.is_zero() {
-                    std::thread::sleep(sleep);
-                }
-                let own_finish_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
-                let _ = reply.send(SchedulerRuntimeOutcome {
-                    value: (),
-                    queue_wait_ms: 0.0,
-                    runtime_lock_wait_ms: 0.0,
-                    runtime_lock_hold_ms: timing.verify_share_ms + own_finish_ms,
-                });
-            },
-        )
-    };
-    let slow = make_op(reply_slow, Duration::from_millis(8));
-    let fast = make_op(reply_fast, Duration::ZERO);
-    slow(None, Ok(None), timing);
-    fast(None, Ok(None), timing);
-    let slow_outcome = rx_slow.recv().unwrap();
-    let fast_outcome = rx_fast.recv().unwrap();
-    assert!(slow_outcome.runtime_lock_hold_ms >= 9.0);
-    assert!(fast_outcome.runtime_lock_hold_ms < 6.0);
+    let batch_size = complete_shared_verification_batch(
+        &mut runtime,
+        vec![
+            lane("slow", Duration::from_millis(8)),
+            lane("fast", Duration::ZERO),
+        ],
+        Ok(vec![Ok(vec![1]), Ok(vec![2])]),
+        now,
+        now,
+        2.5,
+    );
+    assert_eq!(batch_size, 2);
+    assert_eq!(
+        [receive.try_recv().unwrap(), receive.try_recv().unwrap()],
+        [10.5, 2.5]
+    );
 }
 
 // Telemetry capture exists only in the tracing build; the disabled build has no events to assert on.

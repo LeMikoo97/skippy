@@ -26,7 +26,10 @@ fn operation_with_kind(
     )
 }
 
-fn operation(id: &str, width: usize) -> (DraftOperation, std_mpsc::Receiver<DraftResult>) {
+pub(in crate::frontend::iteration_scheduler) fn operation(
+    id: &str,
+    width: usize,
+) -> (DraftOperation, std_mpsc::Receiver<DraftResult>) {
     operation_with_kind(id, width, DraftKind::DFlash)
 }
 
