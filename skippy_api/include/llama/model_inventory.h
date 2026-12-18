@@ -656,6 +656,7 @@ inline std::optional<Value> memoised_file_result(const std::string& stamp, Compu
     // are properties of the file version, not of any runtime or backend, so
     // two backends sharing them is correct.
     using index_type = const std::unordered_map<std::string, Value>;
+    // NOLINTNEXTLINE(skippy-no-process-wide-state): content-addressed file-version memo shared across backends; free-function callers do not hold a LlamaBackend
     static skippy::detail::atomic_shared_ptr<index_type> index{std::make_shared<index_type>()};
     std::shared_ptr<index_type> current = index.load(std::memory_order_acquire);
     if (const auto found = current->find(stamp); found != current->end()) {

@@ -1,14 +1,19 @@
 ---
 name: strong-types
-description: Use when a value in Skippy's Rust crates carries a meaning its type does not state — a 0 or None that means auto or unbounded, two counts that can be swapped, a bound checked by hand — to choose the type, keep the wire stable and parse it once at the edge it enters by.
+description: Use when a value in Skippy's C++23 domain modules (`skippy_api/include/`) or Rust crates (`crates/`) carries a meaning its type does not state — a 0 or None that means auto or unbounded, two counts that can be swapped, a bound checked by hand — to choose the type, keep the wire stable and parse it once at the edge it enters by.
 ---
 
-# Strong types in Skippy's Rust crates
+# Strong types in Skippy (C++23 and Rust)
 
-For `skippy_api` and `skippy-api-rs`, the rules and boundaries are already
-written down: `skippy_api/AGENTS.md`, `skippy_api/TYPE-RULES.md` (start at §0,
-which currently defers new C++ strong types) and the `.clang-tidy` files in
-each boundary directory. This skill covers `crates/`, which those do not.
+Strong types are actively enforced across **both** pure C++23 domain modules in
+`skippy_api/include/` and Rust crates in `crates/`: private constructors with
+fallible `make()` / `NonZero*` invariants, zero `-1`/`0` sentinels, zero `bool`
+outcome or capacity returns, zero `is_*_arch` family booleans, and zero dead
+error enumerators. For `skippy_api` and `skippy-api-rs`, read
+`skippy_api/AGENTS.md`, `skippy_api/TYPE-RULES.md` (§0 and §3–§6 — only legacy
+C-ABI wrappers pinned by `skippy_api/docs/TYPE_DESIGN.md` await their scheduled
+cutover card), and the zero-debt `.clang-tidy` files (`WarningsAsErrors: '*'`)
+in each boundary directory.
 
 ## Signs
 
@@ -31,6 +36,11 @@ each boundary directory. This skill covers `crates/`, which those do not.
 
 If `0` and `None` mean the same thing, the type makes one of them
 unrepresentable.
+
+- **No `bool` returns for capacity or backpressure failures.** Return a typed enum, `Result`, or `std::expected` so failure modes cannot be collapsed or ignored.
+- **No `-1` or `0` sentinels or model-family `bool` flags (`is_*_arch`) in shared planners.** Represent absence with `Option` / `std::optional` and dispatch on explicit capability fields.
+- **Every error enum variant must have a reachable producer and a test.** Dead error variants rot silently.
+- **Mark every pure factory, query, admission, and fallible/outcome-returning function `[[nodiscard]]` (C++23) or `#[must_use]` (Rust).** Ignored factories, queries, capacity verdicts, or `std::expected` / `Result` values must fail to build under `-Werror` / `-D warnings`.
 
 ## The edges a value crosses
 
