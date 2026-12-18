@@ -337,9 +337,10 @@ skippy-llama-api-tidy *CHECKS="":
       -DSKIPPY_API_BUILD_PLANNER_PROBE=ON \
       -DSKIPPY_LINK_COMPILE_COMMANDS=OFF \
       -DSKIPPY_LLAMA_SOURCE_DIR="{{absolute_path(llama_dir)}}"
-    # Check only sources present in compile_commands.json so OS-gated platform
-    # files (added in later waves) are never fed without compile flags, while
-    # fuzzers, probes, and core/llama sources all carry real compile commands.
+    # Only the sources this configure compiled. src/platform/ holds one file
+    # per OS and CMake selects exactly one, so a bare `find src` would hand
+    # clang-tidy the unselected ones with no compile command to read; fuzzers,
+    # probes, and core/llama sources all carry real compile commands.
     selected_sources=()
     while IFS= read -r source; do
       selected_sources+=("$source")
@@ -385,12 +386,34 @@ skippy-llama-api-tidy *CHECKS="":
       observed="$({ grep -E ': warning: .*\[[a-z0-9.,-]+\]$' "$log" || true; } \
         | sort -u | sed -E 's/.*\[([a-z0-9.-]+)[^]]*\]$/\1/' | sort | uniq -c \
         | awk '{print $2, $1}')"
-      recorded="$({ grep -Ev '^[[:space:]]*(#|$)' "$debt" 2>/dev/null || true; } | sort)"
-      if [[ "$observed" != "$recorded" ]]; then
-        printf '%s\n' 'tidy debt moved. skippy_api/tidy/debt.txt records:' \
-          "${recorded:-(nothing)}" 'this run found:' "${observed:-(nothing)}" \
-          'Pay the new findings, or record the change in the same commit.' >&2
+      # Each recorded count is a ceiling, not an exact expectation. clang-tidy
+      # versions differ in how many findings a check emits (CI pins LLVM 22,
+      # while a newer Homebrew LLVM reports one more skippy-explicit-narrowing),
+      # so only a count above the ceiling fails; a lower count is reported as
+      # debt paid down and the ceiling can be lowered in the same commit.
+      drift="$(awk '
+        FILENAME == ARGV[1] {
+          if (NF >= 2 && $0 !~ /^[[:space:]]*#/) recorded[$1] = $2
+          next
+        }
+        NF >= 2 { seen[$1] = $2 }
+        END {
+          for (c in seen) {
+            limit = (c in recorded) ? recorded[c] : 0
+            if (seen[c] > limit) printf "over %s %d %d\n", c, seen[c], limit
+            else if (seen[c] < limit) printf "under %s %d %d\n", c, seen[c], limit
+          }
+          for (c in recorded) if (!(c in seen)) printf "under %s 0 %d\n", c, recorded[c]
+        }' "$debt" <(printf '%s\n' "$observed"))"
+      over="$(awk '$1 == "over" { print $2 " " $3 " > recorded " $4 }' <<< "$drift")"
+      paid="$(awk '$1 == "under" { print $2 " " $3 " < recorded " $4 }' <<< "$drift")"
+      if [[ -n "$over" ]]; then
+        printf '%s\n' 'tidy debt exceeds skippy_api/tidy/debt.txt:' "$over" \
+          'Pay the new findings, or raise the recorded ceiling in the same commit.' >&2
         exit 1
+      fi
+      if [[ -n "$paid" ]]; then
+        printf '%s\n' 'tidy debt is below the recorded ceiling; lower skippy_api/tidy/debt.txt in the same commit:' "$paid" >&2
       fi
     fi
     bare=$(grep -rnE 'NOLINT(NEXTLINE)?\(' skippy_api/include skippy_api/src skippy_api/tools skippy_api/fuzz skippy-api-rs/skippy-sys/cpp --include='*.h' --include='*.cpp' | grep -v ': ' || true)

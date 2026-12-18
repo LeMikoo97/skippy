@@ -90,6 +90,14 @@ def supports(help_text, flag):
     return re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", help_text) is not None
 
 
+def flag_arguments(flag, value):
+    """A flag and its value as command-line tokens. A Skippy switch is on when present and reads
+    `true` or `false` only from a value attached with `=`: given as its own token, the value is an
+    unexpected argument and the server exits before its first request. Every other option accepts
+    its value as the next token, as the harness has always passed it."""
+    return [f"{flag}={value}"] if str(value).lower() in ("true", "false") else [flag, str(value)]
+
+
 def require_capabilities(built, help_text):
     missing = [flag for flag in REQUIRED if not supports(help_text, flag)] if built["kind"] == "skippy" else []
     if missing:
@@ -141,7 +149,7 @@ def server_args(built, help_text, model, coordinate, context, server, *, kv_cach
         args += [flag] if value is None else [flag, str(value)]
         applied[flag.removeprefix("--").replace("-", "_")] = True if value is None else value
     for flag, value in server_flags(built, help_text, server):
-        args += [flag, str(value)]
+        args += flag_arguments(flag, value)
         applied[flag.removeprefix("--").replace("-", "_")] = value
     if kv_cache_dir is not None and supports(help_text, "--kv-cache-disk-dir"):
         args += ["--kv-cache-disk-dir", str(kv_cache_dir)]
@@ -179,7 +187,7 @@ def split_server_args(built, help_text, stage_path, server, *, worker=False, kv_
         args += [flag] if value is None else [flag, str(value)]
         applied[flag.removeprefix("--").replace("-", "_")] = True if value is None else value
     for flag, value in server_flags(built, help_text, server):
-        args += [flag, str(value)]
+        args += flag_arguments(flag, value)
         applied[flag.removeprefix("--").replace("-", "_")] = value
     if kv_cache_dir is not None and supports(help_text, "--kv-cache-disk-dir"):
         args += ["--kv-cache-disk-dir", str(kv_cache_dir)]

@@ -7,18 +7,50 @@ use super::*;
 use crate::runtime_state::panic_recovery::try_lock_runtime;
 use skippy_protocol::WaitSessions;
 
+/// How long the idle loop waits for a command while a capture step ran
+/// without copying: an ancestor probe pending on its thread is progress not
+/// yet visible, and polling it hot would spin a core for the probe's whole
+/// duration. Long enough to stay off the CPU, short enough to start the
+/// copy as soon as the probe answers.
+const CAPTURE_STEP_WAIT: Duration = Duration::from_millis(25);
+
+/// One capture step under the runtime lock: through the step policy when one
+/// plans steps, as before otherwise. `Some(bytes)` says a step ran and what
+/// it copied; `None` says nothing ran — the policy held the step, or no
+/// capture work remains.
+pub(super) fn step_prefix_capture(
+    planner: Option<&mut StepPlannerState>,
+    runtime: &mut RuntimeState,
+    queue: &VecDeque<DirectIteration>,
+    limits: BatchLimits,
+) -> Option<u64> {
+    match planner {
+        Some(planner) => planner.run_capture_step(runtime, queue, limits),
+        None => runtime.run_prefix_capture_step(),
+    }
+}
+
 impl SchedulerWorker {
-    /// Give already-queued requests priority over the next checkpoint copy.
+    /// Give already-queued requests priority over the next checkpoint copy:
+    /// a command is handled first, and a queued prompt runs before a capture
+    /// step, as the step policy would hold a background capture for it anyway.
     pub(super) fn run_prefix_capture_after_work(&mut self) -> bool {
         let Some(mut runtime) = try_lock_runtime(&self.runtime) else {
             return true;
         };
+        // Finished restores publish their cost even when no capture may run:
+        // sustained prompt work must not keep admitting restores at a rate
+        // the finished observations reject.
+        if let Some(planner) = self.step_planner.as_mut() {
+            planner.observe_restores(&mut runtime);
+        }
         if !runtime.has_prefix_capture_work() {
             return true;
         }
         match self.commands.try_recv() {
             Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
                 drop(runtime);
+                self.begin_shutdown();
                 self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                 false
             }
@@ -28,30 +60,68 @@ impl SchedulerWorker {
                 true
             }
             Err(std_mpsc::TryRecvError::Empty) => {
-                runtime.run_prefix_capture_step();
+                if self
+                    .direct_iterations
+                    .iter()
+                    .any(|request| matches!(request.work, IterationWork::Prompt(_)))
+                {
+                    return true;
+                }
+                let limits = self.batch_limits();
+                let _ = step_prefix_capture(
+                    self.step_planner.as_mut(),
+                    &mut runtime,
+                    &self.direct_iterations,
+                    limits,
+                );
                 true
             }
         }
     }
 
-    fn advance_prefix_capture(&mut self) -> bool {
-        try_lock_runtime(&self.runtime).is_some_and(|mut runtime| runtime.run_prefix_capture_step())
+    fn advance_prefix_capture(&mut self) -> Option<u64> {
+        let mut runtime = try_lock_runtime(&self.runtime)?;
+        let limits = self.batch_limits();
+        step_prefix_capture(
+            self.step_planner.as_mut(),
+            &mut runtime,
+            &self.direct_iterations,
+            limits,
+        )
     }
 
     /// Advance pending checkpoint copies while idle, checking for requests
-    /// before every bounded step. When no copy can run, block for commands.
+    /// before every bounded step. A copying step repeats without pausing; a
+    /// step that ran without copying — an ancestor probe pending on its
+    /// thread — waits briefly for a command and hands control back to the
+    /// scheduler either way, so a command received while waiting runs
+    /// before the next probe check. When no copy can run at all, block for
+    /// commands.
     pub(super) fn wait_idle(&mut self) -> bool {
         loop {
             match self.commands.try_recv() {
                 Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
+                    self.begin_shutdown();
                     return false;
                 }
                 Ok(command) => {
                     self.handle_command(command);
                     return true;
                 }
-                Err(std_mpsc::TryRecvError::Empty) if self.advance_prefix_capture() => {}
-                Err(std_mpsc::TryRecvError::Empty) => break,
+                Err(std_mpsc::TryRecvError::Empty) => match self.advance_prefix_capture() {
+                    Some(copied) if copied > 0 => {}
+                    // Returning here is what runs a command the wait received:
+                    // handling it queued work the scheduler owes, and staying in
+                    // this loop would leave it queued until another command
+                    // happened to arrive.
+                    Some(_) => {
+                        return self.wait_for_scheduler_command(
+                            "stage.scheduler_capture_wait",
+                            CAPTURE_STEP_WAIT,
+                        );
+                    }
+                    None => break,
+                },
             }
         }
         let span = ActiveSpan::start(
@@ -62,7 +132,10 @@ impl SchedulerWorker {
         let command = self.commands.recv();
         span.end();
         match command {
-            Ok(SchedulerCommand::Shutdown) | Err(_) => false,
+            Ok(SchedulerCommand::Shutdown) | Err(_) => {
+                self.begin_shutdown();
+                false
+            }
             Ok(command) => {
                 self.handle_command(command);
                 true
@@ -82,6 +155,7 @@ impl SchedulerWorker {
         span.end();
         match command {
             Ok(SchedulerCommand::Shutdown) => {
+                self.begin_shutdown();
                 self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                 false
             }
@@ -90,7 +164,10 @@ impl SchedulerWorker {
                 true
             }
             Err(std_mpsc::RecvTimeoutError::Timeout) => true,
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => false,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                self.begin_shutdown();
+                false
+            }
         }
     }
 
@@ -135,6 +212,7 @@ impl SchedulerWorker {
             };
             match self.commands.recv_timeout(remaining) {
                 Ok(SchedulerCommand::Shutdown) => {
+                    self.begin_shutdown();
                     self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                     running = false;
                 }
@@ -143,7 +221,10 @@ impl SchedulerWorker {
                     self.admit_into_wave_while_coalescing();
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => timed_out = true,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => running = false,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    self.begin_shutdown();
+                    running = false;
+                }
             }
             if timed_out {
                 break;

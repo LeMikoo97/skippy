@@ -13,6 +13,8 @@ mod grammar_bounds;
 pub mod kv_integration;
 pub mod kv_proto;
 mod listener;
+#[doc(hidden)]
+pub mod local_stream_link;
 pub mod readiness;
 pub mod receipts;
 pub mod runtime_state;
@@ -70,11 +72,14 @@ pub use frontend::{
     LinearProposalSourceOutcome, LinearProposalSourceResponse, LinearProposalSourceTelemetry,
     NativeMtpProposalConfig, NgramExtensionConfig, NgramProposalConfig, NgramProposerKind,
     OpaqueProposalDecisionId, PreviousRequestDefaults, SpeculativeDecodeConfig,
-    SpeechRecognitionBackend, SpeechTranscriber, VerifyWindowConfig, capture_live_request_defaults,
-    embedded_openai_backend, replace_live_request_defaults, restore_live_request_defaults,
+    SpeechRecognitionBackend, SpeechTranscriber, StageShutdown, VerifyWindowConfig,
+    capture_live_request_defaults, embedded_openai_backend, replace_live_request_defaults,
+    restore_live_request_defaults,
 };
 #[cfg(feature = "test-support")]
 pub use frontend::{RegisteredRequestDefaultsProbe, register_request_defaults_probe};
+#[doc(hidden)]
+pub use local_stream_link::LocalStreamLink;
 pub use skippy_protocol::StageConfig;
 pub use skippy_runtime::{
     AttachedDFlashProposer, DraftBatchOutput, DraftBatchRequest, DraftKind, DraftProposal,

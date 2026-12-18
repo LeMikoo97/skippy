@@ -283,3 +283,13 @@ let app = onnx::managed_router(models.clone(), None, onnx::DEFAULT_MAX_BYTES);
 Use `models.backend()` for typed embedding and transcription calls in the same
 process. For HTTP, clients discover task model IDs at `GET /skippy/v1/models`
 and send requests to the endpoint for that model's task.
+
+### ANE dispatch scheduling
+
+`skippy_api::ane` re-exports [`AneScheduler`](src/ane.rs) and the underlying
+`skippy_scheduler::ane_plan` types so sibling crates and embedding hosts can
+coordinate concurrent Apple Neural Engine dispatches under a shared slot budget,
+learned `OnlineAneCost` model, and bounded-contention or work-balanced policy.
+Callers acquire an RAII `AneGrant` via `schedule_blocking`, `schedule_async`,
+`try_schedule_sync`, or `plan_batches` and drop it upon completion without
+holding scheduler locks across ANE execution.

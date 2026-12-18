@@ -132,6 +132,51 @@ impl RuntimeState {
         exported
     }
 
+    /// Bytes [`Self::export_resident_full_state`] would copy for `sequence`
+    /// and `tokens`, without materializing the export. `None` when the export
+    /// would decline an empty state.
+    pub(crate) fn resident_full_state_export_bytes(
+        &mut self,
+        sequence: i32,
+        tokens: &[i32],
+    ) -> Result<Option<u64>> {
+        let layers = (
+            i32::try_from(self.model_layer_start())?,
+            i32::try_from(self.model_layer_end())?,
+        );
+        let bytes = if skippy_runtime::supports_resident_full_state_export() {
+            let bytes = if let Some(lane) = self
+                .sessions
+                .values_mut()
+                .next()
+                .or_else(|| self.idle_sessions.first_mut())
+            {
+                lane.session
+                    .resident_full_state_bytes(sequence, tokens, layers)?
+            } else {
+                let Some(bytes) = self.with_clean_lane(|lane| {
+                    Ok(Some(
+                        lane.resident_full_state_bytes(sequence, tokens, layers)?,
+                    ))
+                })?
+                else {
+                    return Ok(None);
+                };
+                bytes
+            };
+            u64::try_from(bytes)?
+        } else {
+            let Some(bytes) = self.with_resident_prefix_copy(sequence, tokens, |lane| {
+                Ok(Some(lane.full_state_size(layers.0, layers.1)?))
+            })?
+            else {
+                return Ok(None);
+            };
+            bytes
+        };
+        Ok((bytes > 0).then_some(bytes))
+    }
+
     pub fn export_full_state(&mut self, session_id: &str) -> Result<Vec<u8>> {
         let layer_start = i32::try_from(self.model_layer_start())?;
         let layer_end = i32::try_from(self.model_layer_end())?;

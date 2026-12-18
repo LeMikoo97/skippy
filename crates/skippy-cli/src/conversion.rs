@@ -272,11 +272,15 @@ pub fn local_openai_options(
         }
     }
 
-    let disk_cache = crate::disk_cache::from_public_settings(
+    // After `apply_stage`: a per-model disk budget is a stage setting.
+    let disk_cache = crate::disk_cache::from_public_settings_for_model(
         args.kv_cache_disk.as_deref(),
         args.kv_cache_disk_dir.clone(),
         args.kv_cache_min_free.as_deref(),
+        Some(&config),
     )?;
+    args.settings
+        .apply_default_shutdown_flush(&mut config, disk_cache.is_some());
     args.settings.validate_cache_dependencies(&config)?;
     args.settings.validate_prefill_chunking(&config)?;
     let trace = trace_options_from_otlp_http(args.metrics_otlp_http);

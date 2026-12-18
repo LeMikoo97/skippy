@@ -8,7 +8,9 @@ use std::{
 use anyhow::{Context, Result};
 use axum::Router;
 use skippy_config::validate_config;
-use skippy_inference_api::{InferenceBackend, InferenceFrontendConfig, InferenceLifecycleObserver};
+use skippy_inference_api::{
+    InferenceBackend, InferenceFrontendConfig, InferenceLifecycleObserver, LocalStreamMode,
+};
 use skippy_protocol::{StageConfig, StageTopology};
 use skippy_runtime::{ActivationBoundaryDesc, MtpSource, WorkloadInfo};
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -86,6 +88,8 @@ pub struct EmbeddedServerStatus {
     pub split_dflash_feature_encodings: Vec<String>,
 }
 
+/// Embedded runtime configuration. Set `local_stream_mode` to
+/// `Default::default()` to leave experimental pressure reporting disabled.
 #[derive(Clone)]
 pub struct EmbeddedRuntimeOptions {
     pub config: StageConfig,
@@ -105,6 +109,9 @@ pub struct EmbeddedRuntimeOptions {
     pub session_lifecycle_observer: Option<Arc<dyn crate::runtime_state::SessionLifecycleObserver>>,
     /// Issue inference receipts for the turns this runtime serves.
     pub receipts: Option<crate::receipts::ReceiptsOptions>,
+    /// Enable pressure reporting independently of the chat transport.
+    #[doc(hidden)]
+    pub local_stream_mode: LocalStreamMode,
 }
 
 pub struct SkippyRuntimeHandle {
@@ -123,6 +130,7 @@ pub struct SkippyRuntimeHandle {
     /// travels with the value so a stalled runtime is distinguishable from an
     /// idle one.
     last_session_stats: Arc<Mutex<Captured<RuntimeSessionStats>>>,
+    local_stream_link: Option<Arc<crate::local_stream_link::LocalStreamLink>>,
 }
 
 /// A value together with when it was actually read from its source.
@@ -177,10 +185,18 @@ impl SkippyRuntimeHandle {
         topology: Option<StageTopology>,
         runtime: Arc<Mutex<RuntimeState>>,
         telemetry: Telemetry,
+        local_stream_mode: LocalStreamMode,
     ) -> Self {
-        let initial_session_stats = Captured {
-            value: lock_runtime(&runtime).session_stats(),
-            captured_at_unix_nanos: now_unix_nanos(),
+        let local_stream_link = local_stream_mode
+            .is_experimental_streaming()
+            .then(|| Arc::new(crate::local_stream_link::LocalStreamLink::new()));
+        let initial_session_stats = {
+            let mut guard = lock_runtime(&runtime);
+            guard.local_stream_link = local_stream_link.clone();
+            Captured {
+                value: guard.session_stats(),
+                captured_at_unix_nanos: now_unix_nanos(),
+            }
         };
         Self {
             config: Arc::new(config),
@@ -196,6 +212,7 @@ impl SkippyRuntimeHandle {
             tokenizer_active: Arc::new(AtomicBool::new(true)),
             tokenizer_capability: OnceLock::new(),
             last_session_stats: Arc::new(Mutex::new(initial_session_stats)),
+            local_stream_link,
         }
     }
 
@@ -250,6 +267,7 @@ impl SkippyRuntimeHandle {
             options.topology,
             runtime,
             telemetry,
+            options.local_stream_mode,
         ))
     }
 
@@ -311,6 +329,7 @@ impl SkippyRuntimeHandle {
             options.topology,
             runtime,
             telemetry,
+            options.local_stream_mode,
         ))
     }
 
@@ -324,6 +343,12 @@ impl SkippyRuntimeHandle {
 
     pub fn runtime(&self) -> Arc<Mutex<RuntimeState>> {
         self.runtime.clone()
+    }
+
+    /// Subscribe to local pressure in experimental mode. Legacy mode has no link.
+    #[doc(hidden)]
+    pub fn local_stream_link(&self) -> Option<Arc<crate::local_stream_link::LocalStreamLink>> {
+        self.local_stream_link.clone()
     }
 
     /// The receipts route for the OpenAI surface, when this runtime issues
@@ -1040,6 +1065,10 @@ mod tests {
     /// [`SkippyRuntimeHandle::ready`] rather than by hand, so these tests cover
     /// the real cache-priming path both loaders use.
     fn test_handle(lane_count: u32) -> SkippyRuntimeHandle {
+        test_handle_with_mode(lane_count, LocalStreamMode::Legacy)
+    }
+
+    fn test_handle_with_mode(lane_count: u32, mode: LocalStreamMode) -> SkippyRuntimeHandle {
         let config = StageConfig {
             run_id: "run".to_string(),
             topology_id: "topology".to_string(),
@@ -1091,7 +1120,7 @@ mod tests {
         };
         let telemetry = Telemetry::new(None, 1, config.clone(), TelemetryLevel::Off);
         let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(lane_count)));
-        SkippyRuntimeHandle::ready(config, None, runtime, telemetry)
+        SkippyRuntimeHandle::ready(config, None, runtime, telemetry, mode)
     }
 
     #[test]
@@ -1282,6 +1311,19 @@ mod tests {
         let read = read_without_blocking(&source, &cache, |v| *v);
         assert_eq!(read.value, 0, "recovery resets the state before the read");
         assert!(!source.is_poisoned());
+    }
+
+    #[test]
+    fn local_stream_link_allocated_only_in_experimental_streaming_mode() {
+        let legacy = test_handle_with_mode(2, LocalStreamMode::default());
+        assert!(legacy.local_stream_link().is_none());
+        assert!(lock_runtime(&legacy.runtime).local_stream_link.is_none());
+
+        let experimental = test_handle_with_mode(2, LocalStreamMode::ExperimentalStreaming);
+        let link = experimental.local_stream_link().expect("handle link");
+        let runtime = lock_runtime(&experimental.runtime);
+        let publisher = runtime.local_stream_link.as_ref().expect("runtime link");
+        assert!(Arc::ptr_eq(&link, publisher));
     }
 }
 

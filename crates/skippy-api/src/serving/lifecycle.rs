@@ -1,5 +1,6 @@
 //! Model loading and backend composition shared by embedding applications.
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use skippy_inference_api::model_dispatch::BackendLease;
@@ -9,7 +10,7 @@ use skippy_inference_api::{
 };
 use skippy_protocol::{LoadMode, StageConfig};
 use skippy_serving::{
-    EmbeddedRuntimeOptions, InferenceGuardrailsConfig, SkippyRuntimeHandle,
+    EmbeddedRuntimeOptions, InferenceGuardrailsConfig, SkippyRuntimeHandle, StageShutdown,
     binary_transport::{PredictionReturnListener, WireCondition},
     embedded_openai_backend,
     frontend::{GenerationLifecycleConfig, GenerationLifecycleIngress},
@@ -48,7 +49,33 @@ pub struct LoadedModelBackend {
     /// [`skippy_serving::thinking_probe`] for what they can and cannot claim.
     pub thinking: Option<ThinkingControls>,
     telemetry: Telemetry,
+    /// Stops the stage scheduler with its shutdown prefix flush. Every unload
+    /// path ends in this type's drop, so the flush runs before the fields
+    /// release the backend and its durable record worker.
+    stage_shutdown: StageShutdown,
     _device_reservation: Option<crate::placement::DeviceReservation>,
+}
+
+/// The longest an unload waits for the scheduler to stop when its worker
+/// published no deadline of its own, as when no shutdown flush is configured.
+/// Once a flush begins, the scheduler publishes its deadline
+/// (`kv_cache.persistence.shutdown_flush.timeout_ms`, 5 s by default) and the
+/// wait ends there: the flush, the durable writer's drain and this join share
+/// that one budget instead of adding a bound each.
+const STAGE_SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl Drop for LoadedModelBackend {
+    fn drop(&mut self) {
+        if !self
+            .stage_shutdown
+            .flush_and_join(STAGE_SHUTDOWN_JOIN_TIMEOUT)
+        {
+            tracing::warn!(
+                "stage scheduler did not stop within its shutdown deadline (at most {:?}); the prefix flush may be incomplete",
+                STAGE_SHUTDOWN_JOIN_TIMEOUT
+            );
+        }
+    }
 }
 
 /// A loaded model as a listener or registry serves it. The model's GGUF picks
@@ -232,6 +259,7 @@ impl ModelLoadRequest {
         .context("construct Skippy OpenAI backend")?;
         // Skippy owns the probe; the host only carries the observation through.
         let thinking = binding.thinking.clone();
+        let stage_shutdown = binding.stage_shutdown;
         let backend = match self.guardrails {
             Some(guardrails) => guardrails.wrap_backend_with_telemetry(
                 binding.backend,
@@ -247,6 +275,7 @@ impl ModelLoadRequest {
             prediction_return_listener,
             thinking,
             telemetry,
+            stage_shutdown,
             _device_reservation: None,
         })
     }
@@ -314,6 +343,8 @@ impl LoadedModelBackend {
             shutdown,
         )
         .await;
+        // The drop stops the scheduler with its prefix flush before the
+        // backend and its durable record worker go away.
         drop(self);
         result
     }
@@ -399,6 +430,7 @@ mod tests {
                 telemetry_level: skippy_serving::telemetry::TelemetryLevel::Off,
                 session_lifecycle_observer: None,
                 receipts: None,
+                local_stream_mode: skippy_inference_api::LocalStreamMode::Legacy,
             },
             open_events: ModelOpenEvents::Disabled,
             hooks_factory: None,

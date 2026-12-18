@@ -215,7 +215,7 @@ RC_GTEST_PROP(NormalizeEmbedding, UnitNormIdempotentZeroUnchanged,
         if (!std::isfinite(value)) value = 0.5F;
     }
     std::vector<float> normalized(source.size(), 0.0F);
-    skippy::detail::normalize_embedding(source.data(), normalized.data(), source.size());
+    skippy::detail::normalize_embedding(source, normalized);
 
     bool all_zero = true;
     for (const float value : source) {
@@ -231,7 +231,7 @@ RC_GTEST_PROP(NormalizeEmbedding, UnitNormIdempotentZeroUnchanged,
     }
     RC_ASSERT(std::abs(std::sqrt(squared) - 1.0) < 1e-3);
     std::vector<float> again(normalized.size(), 0.0F);
-    skippy::detail::normalize_embedding(normalized.data(), again.data(), normalized.size());
+    skippy::detail::normalize_embedding(normalized, again);
     for (std::size_t index = 0; index < again.size(); ++index) {
         RC_ASSERT(std::abs(again[index] - normalized[index]) < 1e-6F);
     }

@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import unittest
 from pathlib import Path
 from runpy import run_path
@@ -195,6 +196,128 @@ class OutcomeTests(unittest.TestCase):
     def test_interrupted_controller_judges_nothing(self):
         self.assertEqual(classify(KeyboardInterrupt("received signal 15")), INFRASTRUCTURE)
         self.assertEqual(classify(ValueError("JY result source SHA mismatch")), FAILED)
+
+
+class QueuedSplitTests(unittest.TestCase):
+    def setUp(self):
+        self.module = run_path(str(ROOT / "scripts/inference-dispatch.py"))
+        self.dispatch = self.module["dispatch"]
+        self.now = 0
+        self.enterContext(patch("time.monotonic", side_effect=lambda: self.now))
+        self.enterContext(patch("time.sleep", side_effect=self.advance))
+        self.enterContext(patch("sys.stdout", io.StringIO()))
+        self.enterContext(patch("sys.stderr", io.StringIO()))
+        self.enterContext(patch.dict(os.environ, RUNNER_NAME="jy-agt_runner"))
+        self.pilot = Mock(spec=Pilot)
+        self.pilot.api.side_effect = self.api
+        self.row = {"id": "fixture-split", "model": "Fixture/Model", "mode": "split"}
+        self.verify = Mock()
+        self.enterContext(patch.dict(self.dispatch.__globals__, {
+            "plan": lambda *_: {"rows": [self.row]}, "collect": Mock(), "NativeLogs": Mock(),
+            "verify_split_peer": self.verify,
+        }))
+        self.output = Path(self.enterContext(TemporaryDirectory()))
+        self.requests = []
+        self.inventory_reads = 0
+        self.placed = 0
+        self.completed = 0
+        self.native_result = "succeeded"
+        self.stop_waiting = "waiting"
+        self.lose_launch_ack = False
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def group(self):
+        group = {"id": "frm_fixture", "wait": {"detail": "lab occupied", "holds": []}, "members": []}
+        if self.now < self.placed:
+            return {**group, "status": self.stop_waiting}
+        status = self.native_result if self.now >= self.completed else "running"
+        return {**group, "status": status, "members": [
+            {"role": "leader", "job_id": "job_fixture", "node": "spark-a", "status": status},
+            {"role": "worker", "job_id": "job_worker", "node": "spark-b",
+             "status": "succeeded" if status == "failed" else status},
+        ]}
+
+    def api(self, method, path, body=None, *, replayable=False, **_):
+        if path == "/v1/agents":
+            self.inventory_reads += 1
+            agent = {"host": {"gpu": "NVIDIA GB10"}, "network": "james-lab",
+                     "online": True, "enabled": True, "drain": False,
+                     "active_runs": [{"job_name": "another job"}]}
+            return {"agents": [
+                {**agent, "id": "agt_a", "node": "spark-a"},
+                {**agent, "id": "agt_b", "node": "spark-b"},
+                {**agent, "id": "agt_runner", "node": "spark-runner"},
+                {**agent, "id": "agt_c", "node": "spark-c", "network": "other-lab"},
+                {**agent, "id": "agt_d", "node": "other-gpu", "host": {"gpu": "NVIDIA RTX 5080"}},
+            ]}
+        if method == "POST":
+            self.assertTrue(replayable)
+            self.assertEqual(path, "/v1/repos/skippy/templates/inference-pr-split-queued/launch")
+            self.requests.append(json.dumps(body, sort_keys=True))
+            if self.lose_launch_ack and len(self.requests) == 1:
+                raise TimeoutError("launch response lost")
+            return {"formation_id": "frm_fixture", "job_id": "frm_fixture",
+                    "formation_status": "starting" if self.lose_launch_ack else "waiting"}
+        if path == "/v1/formations/frm_fixture":
+            self.assertEqual(json.loads((self.output / "jobs.json").read_text()), ["frm_fixture"])
+            return self.group()
+        self.assertEqual(path, "/v1/jobs/job_fixture")
+        self.assertGreaterEqual(self.now, self.placed, "leader must exist before it is read")
+        status = self.native_result if self.now >= self.completed else "queued"
+        return {"id": "job_fixture", "formation_id": "frm_fixture", "repo_rev": SHA, "status": status,
+                "attempts": 1, "runs": [{"exit_code": 1}] if status == "failed" else []}
+
+    def run_dispatch(self):
+        self.dispatch(self.pilot, "pr", SHA, self.output, self.row["id"], queue_pr_split=True)
+
+    def evidence(self, name):
+        return json.loads((self.output / name).read_text())
+
+    def test_busy_sparks_can_queue_and_a_replay_recovers_the_formation(self):
+        self.lose_launch_ack = True
+        self.placed, self.completed = 5370, 6000
+        self.run_dispatch()
+        body = json.loads(self.requests[0])
+        self.assertEqual(self.requests, [self.requests[0]] * 2)
+        self.assertEqual(self.inventory_reads, 1)
+        self.assertEqual(body["nodes"], ["spark-a", "spark-b"])
+        self.assertEqual(body["wait"], {"timeout_s": 5400, "same_network": True})
+        self.assertEqual(body["ref"], SHA)
+        self.assertEqual(body["inputs"], {"profile": "pr", "model": "Model", "model_key": "fixture"})
+        self.assertEqual(self.evidence("fixture-split-placement.json")["nodes"], ["spark-a", "spark-b"])
+        self.assertEqual(self.evidence("outcome.json")["outcome"], "passed")
+        self.assertEqual(self.now, 6000)
+        self.verify.assert_called_once()
+
+    def test_unplaced_terminal_statuses_produce_infrastructure_outcomes(self):
+        self.placed = float("inf")
+        for status in ("expired", "cancelled", "failed"):
+            with self.subTest(status=status):
+                self.stop_waiting = status
+                with self.assertRaisesRegex(InfrastructureError, f"without members \\({status}\\)"):
+                    self.run_dispatch()
+                self.assertEqual(self.evidence("outcome.json")["outcome"], INFRASTRUCTURE)
+        self.verify.assert_not_called()
+
+    def test_cleanup_cancels_the_formation_while_waiting_or_after_placement(self):
+        ledger = self.output / "jobs.json"
+        ledger.write_text('["frm_fixture"]')
+        for group in ({"status": "waiting", "members": []},
+                      {"status": "running", "members": [{"status": "running"}]}):
+            with self.subTest(group=group):
+                pilot = Mock(spec=Pilot)
+                pilot.api.return_value = group
+                self.module["cancel"](pilot, ledger)
+                pilot.api.assert_called_with("POST", "/v1/formations/frm_fixture/cancel", replayable=True)
+
+    def test_a_placed_split_native_failure_still_fails_the_candidate(self):
+        self.native_result = "failed"
+        with self.assertRaisesRegex(RuntimeError, "fixture-split failed: failed"):
+            self.run_dispatch()
+        self.assertEqual(self.evidence("outcome.json")["outcome"], FAILED)
+        self.verify.assert_not_called()
 
 
 class SignInTests(unittest.TestCase):

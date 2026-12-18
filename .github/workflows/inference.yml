@@ -101,11 +101,13 @@ jobs:
         run: just inference-admit
       - id: matrix
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.admission.outputs.source }}
           PROFILE: ${{ steps.admission.outputs.profile }}
           NIGHTLY_PUBLICATION: ${{ steps.admission.outputs.profile == 'nightly' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.repository == 'Mesh-LLM/skippy' }}
         run: |
           flags=()
+          if [[ "$PROFILE" == pr ]]; then flags+=(--detect-queued-pr-split); fi
           if [[ "$NIGHTLY_PUBLICATION" == true ]]; then flags+=(--include-smoke); fi
           just inference-matrix "$PROFILE" "$SOURCE_SHA" "${flags[@]}"
   qualification:
@@ -131,10 +133,12 @@ jobs:
           SOURCE_SHA: ${{ needs.plan.outputs.source }}
           PROFILE: ${{ matrix.profile }}
           CONFIGURATION: ${{ matrix.configuration }}
+          QUEUE_PR_SPLIT: ${{ matrix.queue_pr_split == true }}
           NIGHTLY_PUBLICATION: ${{ needs.plan.outputs.profile == 'nightly' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.repository == 'Mesh-LLM/skippy' }}
           JIANYANG_INFERENCE_SSH_KEY: ${{ secrets.JIANYANG_INFERENCE_SSH_KEY }}
         run: |
           flags=()
+          if [[ "$QUEUE_PR_SPLIT" == true ]]; then flags+=(--queue-pr-split); fi
           if [[ "$NIGHTLY_PUBLICATION" == true ]]; then flags+=(--collect-public); fi
           just inference-dispatch "$PROFILE" "$SOURCE_SHA" "$EVIDENCE" "$CONFIGURATION" "${flags[@]}"
       - name: Cancel outstanding JY jobs and formations

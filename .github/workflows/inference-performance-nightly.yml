@@ -89,7 +89,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: 'false'
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
           # A rerun of the lanes that failed keeps what earlier attempts uploaded for the others.
@@ -131,13 +131,13 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: 'false'
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         # A night on which no lane uploaded evidence still records its verdict.
         continue-on-error: true
         with:
           pattern: inference-performance-*-${{ github.run_id }}-*
           path: ${{ env.EVIDENCE }}
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: nightly-inference-performance-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.EVIDENCE }}/nightly
@@ -179,12 +179,12 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: 'false'
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
           pattern: inference-performance-*-${{ github.run_id }}-*
           path: ${{ env.EVIDENCE }}
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: nightly-inference-performance-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.EVIDENCE }}/nightly
