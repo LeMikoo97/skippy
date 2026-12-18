@@ -211,8 +211,8 @@ index 6991e5ad4..da067f3d5 100644
      uint32_t graph_nodes_per_tensor() const override { return 32; }
 +    ~llama_model_inkling2() override;
  
-     // the layers stored in the file
-     virtual int n_layer_phys() const { return hparams.n_layer(); }
+     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
+     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
 @@ -2855,6 +2856,13 @@ struct llama_model_inkling2 : public llama_model_base {
          mutable ggml_tensor * ctrl_gf[LOOP_CTRL_COUNT] = {};
      };
