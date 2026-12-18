@@ -3,17 +3,20 @@
 //! async wakeups across distinct `OffloadDevice` implementations.
 
 use std::num::{NonZeroU32, NonZeroUsize};
+#[cfg(feature = "async")]
 use std::sync::Arc;
 use std::time::Duration;
 
 use skippy_offload::{
     ContentionCap, FallbackWait, FixedOffloadCost, LatencyBoundedParams, LatencyBoundedPolicy,
     MaxWait, OffloadAssignment, OffloadCostModel, OffloadCostTerms, OffloadCostUnits,
-    OffloadDecision, OffloadDevice, OffloadHeld, OffloadHoldReason, OffloadLimits, OffloadModelKey,
-    OffloadPlan, OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadRequest,
-    OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig, OffloadShape, OffloadSlots,
-    OffloadView, OffloadWorkload, OnlineOffloadCost, WorkBalancedPolicy,
+    OffloadDecision, OffloadDevice, OffloadLimits, OffloadModelKey, OffloadPlanError,
+    OffloadPolicy, OffloadPriority, OffloadRequest, OffloadScheduleError, OffloadScheduler,
+    OffloadSchedulerConfig, OffloadShape, OffloadSlots, OffloadView, OffloadWorkload,
+    OnlineOffloadCost, WorkBalancedPolicy,
 };
+#[cfg(feature = "async")]
+use skippy_offload::{OffloadHeld, OffloadHoldReason, OffloadPlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MockNpuWorkload {
@@ -253,8 +256,10 @@ impl OffloadPolicy<MockNpuDevice> for FailingPolicy {
     }
 }
 
+#[cfg(feature = "async")]
 struct HoldThenFailPolicy(bool);
 
+#[cfg(feature = "async")]
 impl OffloadPolicy<MockGpuDevice> for HoldThenFailPolicy {
     fn name(&self) -> &'static str {
         "hold_then_fail"
