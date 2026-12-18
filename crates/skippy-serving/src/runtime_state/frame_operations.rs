@@ -560,6 +560,17 @@ impl RuntimeState {
             .dflash_prepare_off_primary_propose(anchor, max_drafts)
     }
 
+    pub(crate) fn dflash_prepare_off_primary_propose_at(
+        &mut self,
+        session_id: &str,
+        anchor: i32,
+        anchor_position: u64,
+        max_drafts: usize,
+    ) -> Result<Option<skippy_runtime::OffPrimaryDraftJob>> {
+        self.active_session(session_id)?
+            .dflash_prepare_off_primary_propose_at(anchor, anchor_position, max_drafts)
+    }
+
     pub(crate) fn dflash_commit_off_primary_draft(
         &mut self,
         session_id: &str,
@@ -739,6 +750,14 @@ impl RuntimeState {
     pub(crate) fn dflash_defer_next_ingest(&mut self, session_id: &str) {
         if let Ok(session) = self.session(session_id) {
             session.dflash_defer_next_ingest();
+        }
+    }
+
+    /// Controls whether decode target rows skip host/ANE feature capture while
+    /// adaptive block speculation is paused.
+    pub(crate) fn dflash_set_capture_paused(&mut self, session_id: &str, paused: bool) {
+        if let Ok(session) = self.session(session_id) {
+            session.dflash_set_capture_paused(paused);
         }
     }
 

@@ -1,14 +1,34 @@
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use skippy_inference_api::{InferenceError, InferenceResult};
-use skippy_runtime::SamplingConfig;
+use skippy_runtime::{NextOffPrimaryPrepare, PiggybackedOffPrimaryDraft, SamplingConfig};
 
+use crate::frontend::iteration_scheduler::shared_verification::{
+    ResolvedPendingProjection, SpeculativeSessionChannel, VerifyBatchShare,
+};
+use crate::frontend::iteration_scheduler::{ConsumedWaveLease, OffPrimaryWaveLease};
 use crate::frontend::{
     LinearProposalDisposition, NativeMtpVerifyWindowDecision, StageOpenAiBackend, TokenControl,
     classify_native_mtp_verify_window, openai_backend_error,
 };
 
 use super::{LinearProposalReceipt, QueriedLinearProposal};
+
+/// Internal per-window verify/commit payload produced under `&mut RuntimeState`.
+pub(crate) struct LinearProposalVerifyValue {
+    verify_inputs_len: usize,
+    predictions: Vec<i32>,
+    decision: NativeMtpVerifyWindowDecision,
+    position_after_verification: u64,
+    folded_canonical: Option<u64>,
+    is_dense: bool,
+    verify_share_us: u64,
+    head_project_us: u64,
+    own_finish_us: u64,
+    overlap_waves: Option<NonZeroUsize>,
+    piggybacked_off_primary: Option<(PiggybackedOffPrimaryDraft, OffPrimaryWaveLease)>,
+}
 
 /// A verified, committed, and repaired linear proposal span.
 pub(crate) struct LinearProposalExecution {
@@ -22,7 +42,12 @@ pub(crate) struct LinearProposalExecution {
     pub(crate) repair_elapsed_us: u64,
     pub(crate) runtime_lock_wait_us: u64,
     pub(crate) runtime_lock_hold_us: u64,
-    pub(crate) compute_share_us: u64,
+    pub(crate) verify_share_us: u64,
+    pub(crate) head_project_us: u64,
+    pub(crate) coalesce_wait_us: u64,
+    pub(crate) finish_repair_us: u64,
+    pub(crate) overlap_waves: Option<NonZeroUsize>,
+    pub(crate) piggybacked_off_primary: Option<(PiggybackedOffPrimaryDraft, OffPrimaryWaveLease)>,
     pub(crate) runtime_lock_acquires: usize,
 }
 
@@ -115,6 +140,7 @@ impl StageOpenAiBackend {
             params,
             &queried.proposal.token_ids,
             &verify_inputs,
+            None,
             cancellation,
             on_token,
         )?
@@ -191,6 +217,7 @@ impl StageOpenAiBackend {
         params: LinearProposalExecutionParams<'_>,
         proposal_tokens: &[i32],
         verify_inputs: &[i32],
+        verify_channel: Option<&SpeculativeSessionChannel<LinearProposalVerifyValue>>,
         cancellation: Option<&skippy_inference_api::CancellationToken>,
         on_token: &mut (impl FnMut(i32) -> InferenceResult<TokenControl> + ?Sized),
     ) -> InferenceResult<Option<LinearProposalExecution>> {
@@ -200,6 +227,8 @@ impl StageOpenAiBackend {
                 proposal_tokens: proposal_tokens.to_vec(),
                 verify_inputs: verify_inputs.to_vec(),
             },
+            NextOffPrimaryPrepare::Skip,
+            verify_channel,
             cancellation,
             on_token,
         )
@@ -212,12 +241,16 @@ impl StageOpenAiBackend {
         &self,
         params: LinearProposalExecutionParams<'_>,
         pending: crate::frontend::iteration_scheduler::shared_verification::PendingDraftProjection,
+        next_prepare: NextOffPrimaryPrepare,
+        verify_channel: Option<&SpeculativeSessionChannel<LinearProposalVerifyValue>>,
         cancellation: Option<&skippy_inference_api::CancellationToken>,
         on_token: &mut (impl FnMut(i32) -> InferenceResult<TokenControl> + ?Sized),
     ) -> InferenceResult<Option<LinearProposalExecution>> {
         self.execute_local_linear_proposal_with_input(
             params,
             VerificationInput::Pending(pending),
+            next_prepare,
+            verify_channel,
             cancellation,
             on_token,
         )
@@ -227,6 +260,8 @@ impl StageOpenAiBackend {
         &self,
         params: LinearProposalExecutionParams<'_>,
         input: VerificationInput,
+        next_prepare: NextOffPrimaryPrepare,
+        verify_channel: Option<&SpeculativeSessionChannel<LinearProposalVerifyValue>>,
         cancellation: Option<&skippy_inference_api::CancellationToken>,
         on_token: &mut (impl FnMut(i32) -> InferenceResult<TokenControl> + ?Sized),
     ) -> InferenceResult<Option<LinearProposalExecution>> {
@@ -245,7 +280,9 @@ impl StageOpenAiBackend {
         let finish = move |runtime: &mut crate::runtime_state::RuntimeState,
                            proposal_tokens: Vec<i32>,
                            predictions: Vec<i32>,
-                           batch_size: usize| {
+                           share: VerifyBatchShare,
+                           wave_lease: Option<ConsumedWaveLease>| {
+            let finish_started = Instant::now();
             let verify_inputs_len = proposal_tokens.len().saturating_add(1);
             let decision = classify_native_mtp_verify_window(
                 &proposal_tokens,
@@ -332,33 +369,90 @@ impl StageOpenAiBackend {
             } else {
                 None
             };
-            Ok((
+            let remaining_after =
+                max_new_tokens.saturating_sub(generated_len.saturating_add(decision.commit_count));
+            let next_draft_limit = match next_prepare {
+                NextOffPrimaryPrepare::Skip => 0,
+                NextOffPrimaryPrepare::Prepare { max_drafts } => {
+                    max_drafts.get().min(remaining_after.saturating_sub(1))
+                }
+            };
+            let last_committed_is_eog = stop_contract.stops_on_eog()
+                && decision.commit_count > 0
+                && predictions
+                    .get(decision.commit_count - 1)
+                    .copied()
+                    .is_some_and(|token| runtime.model.token_is_eog(token).unwrap_or(false));
+            let piggybacked_off_primary = if can_fold
+                && !last_committed_is_eog
+                && next_draft_limit > 0
+                && decision.commit_count > 0
+                && let Some(lease) = wave_lease
+                && let Some(&next_anchor) = predictions.get(decision.commit_count - 1)
+            {
+                match runtime.dflash_prepare_off_primary_propose_at(
+                    &finish_session_id,
+                    next_anchor,
+                    expected_canonical,
+                    next_draft_limit,
+                ) {
+                    Ok(Some(job)) => Some((
+                        PiggybackedOffPrimaryDraft {
+                            anchor: next_anchor,
+                            anchor_position: expected_canonical,
+                            job,
+                        },
+                        lease.into_next_wave(),
+                    )),
+                    Ok(None) | Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let own_finish_us = elapsed_us(finish_started);
+            Ok(LinearProposalVerifyValue {
                 verify_inputs_len,
                 predictions,
                 decision,
                 position_after_verification,
                 folded_canonical,
                 is_dense,
-                batch_size,
-            ))
+                verify_share_us: millis_to_micros(share.verify_share_ms),
+                head_project_us: millis_to_micros(share.head_project_share_ms),
+                own_finish_us,
+                overlap_waves: share.overlap_waves,
+                piggybacked_off_primary,
+            })
         };
         let verification = if crate::frontend::iteration_scheduler::shared_verification::enabled() {
             let (token_ids, pending_projection) = match input {
                 VerificationInput::Ready { verify_inputs, .. } => (verify_inputs, None),
                 VerificationInput::Pending(pending) => (Vec::new(), Some(pending)),
             };
-            self.iteration_scheduler
-                .execute_verification_with_projection_timed(
-                    crate::runtime_state::RuntimeVerificationRequest {
-                        session_id,
-                        token_ids,
-                        sampling,
-                        base_position,
-                    },
-                    pending_projection,
-                    cancellation,
-                    finish,
-                )?
+            let request = crate::runtime_state::RuntimeVerificationRequest {
+                session_id,
+                token_ids,
+                sampling,
+                base_position,
+            };
+            if let Some(channel) = verify_channel {
+                self.iteration_scheduler
+                    .execute_verification_with_projection_on_channel_timed(
+                        channel,
+                        request,
+                        pending_projection,
+                        cancellation,
+                        finish,
+                    )?
+            } else {
+                self.iteration_scheduler
+                    .execute_verification_with_projection_timed(
+                        request,
+                        pending_projection,
+                        cancellation,
+                        finish,
+                    )?
+            }
         } else {
             self.iteration_scheduler.execute_runtime_timed(
                 "linear-proposal-verify",
@@ -373,43 +467,64 @@ impl StageOpenAiBackend {
                         }
                         return Ok(None);
                     }
-                    let (proposal_tokens, verify_inputs) = match input {
+                    let (proposal_tokens, verify_inputs, head_project_ms, wave_lease) = match input {
                         VerificationInput::Ready {
                             proposal_tokens,
                             verify_inputs,
-                        } => (proposal_tokens, verify_inputs),
-                        VerificationInput::Pending(pending) => {
-                            let Some(resolved) =
-                                crate::frontend::iteration_scheduler::shared_verification::resolve_single_pending_projection(
-                                    runtime,
-                                    &session_id,
-                                    pending,
-                                )?
+                        } => (proposal_tokens, verify_inputs, 0.0, None),
+                        VerificationInput::Pending(mut pending) => {
+                            let wave_lease = pending.wave_lease.take();
+                            let Some(ResolvedPendingProjection {
+                                proposal_tokens,
+                                verify_inputs,
+                                head_project_ms,
+                            }) = crate::frontend::iteration_scheduler::shared_verification::resolve_single_pending_projection(
+                                runtime,
+                                &session_id,
+                                pending,
+                            )?
                             else {
                                 return Ok(None);
                             };
-                            resolved
+                            (proposal_tokens, verify_inputs, head_project_ms, wave_lease)
                         }
                     };
+                    let verify_started = Instant::now();
                     let predictions = runtime
                         .verify_tokens_sampled(&session_id, &verify_inputs, sampling.as_ref())
                         .map_err(openai_backend_error)?;
-                    finish(runtime, proposal_tokens, predictions, 1).map(Some)
+                    let verify_share_ms = verify_started.elapsed().as_secs_f64() * 1000.0;
+                    finish(
+                        runtime,
+                        proposal_tokens,
+                        predictions,
+                        VerifyBatchShare {
+                            verify_share_ms,
+                            head_project_share_ms: head_project_ms,
+                            overlap_waves: None,
+                        },
+                        wave_lease,
+                    )
+                    .map(Some)
                 },
             )?
         };
+        let coalesce_wait_us = millis_to_micros(verification.queue_wait_ms);
         let verification_lock_wait_us = millis_to_micros(verification.runtime_lock_wait_ms);
         let verification_lock_hold_us = millis_to_micros(verification.runtime_lock_hold_ms);
-        let execution = verification.value;
-        let Some((
+        let Some(LinearProposalVerifyValue {
             verify_inputs_len,
             predictions,
             decision,
             position_after_verification,
             folded_canonical,
             is_dense,
-            _batch_size,
-        )) = execution
+            verify_share_us,
+            head_project_us,
+            own_finish_us,
+            overlap_waves,
+            mut piggybacked_off_primary,
+        }) = verification.value
         else {
             return Ok(None);
         };
@@ -500,8 +615,12 @@ impl StageOpenAiBackend {
             ));
         }
 
+        if reached_stop || folded_canonical != Some(canonical_position) {
+            piggybacked_off_primary = None;
+        }
         let runtime_lock_hold_us =
             verification_lock_hold_us.saturating_add(repair.runtime_lock_hold_us);
+        let finish_repair_us = own_finish_us.saturating_add(repair.runtime_lock_hold_us);
         Ok(Some(LinearProposalExecution {
             decision,
             predictions,
@@ -514,7 +633,12 @@ impl StageOpenAiBackend {
             runtime_lock_wait_us: verification_lock_wait_us
                 .saturating_add(repair.runtime_lock_wait_us),
             runtime_lock_hold_us,
-            compute_share_us: runtime_lock_hold_us,
+            verify_share_us,
+            head_project_us,
+            coalesce_wait_us,
+            finish_repair_us,
+            overlap_waves,
+            piggybacked_off_primary,
             runtime_lock_acquires: 1usize.saturating_add(repair.runtime_lock_acquires),
         }))
     }

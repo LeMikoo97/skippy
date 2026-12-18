@@ -20,8 +20,9 @@ pub(in crate::frontend::iteration_scheduler) fn operation(
             base_position: 0,
         },
         pending_projection: None,
+        wave_lease: None,
         cancellation: None,
-        complete: Box::new(|_, _, _| Box::new(|| {})),
+        complete: Box::new(|_, _, _, _| Box::new(|| {})),
     }
 }
 
@@ -117,12 +118,12 @@ fn cancelled_and_stale_windows_never_activate_a_runtime_lane() {
     cancellation.cancel();
     cancelled.cancellation = Some(cancellation);
     let sender = send.clone();
-    cancelled.complete = Box::new(move |_, result, _| {
+    cancelled.complete = Box::new(move |_, result, _, _| {
         let failed = result.is_err();
         Box::new(move || sender.send(failed).unwrap())
     });
     let mut stale = operation("stale", 4);
-    stale.complete = Box::new(move |_, result, _| {
+    stale.complete = Box::new(move |_, result, _, _| {
         let is_none = matches!(result, Ok(None));
         Box::new(move || send.send(is_none).unwrap())
     });
@@ -139,7 +140,7 @@ fn runtime_mutation_is_a_barrier_after_queued_verification() {
     let (send, receive) = std_mpsc::channel();
     let mut stale = operation("stale", 4);
     let sender = send.clone();
-    stale.complete = Box::new(move |_, _, _| Box::new(move || sender.send("verify").unwrap()));
+    stale.complete = Box::new(move |_, _, _, _| Box::new(move || sender.send("verify").unwrap()));
     worker.verifications.push_back(stale);
     worker.handle_command(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
         kind: RuntimeOperationKind::Mutation,
@@ -161,7 +162,7 @@ fn shutdown_completes_waiting_verification_with_an_error() {
     let mut worker = worker();
     let (send, receive) = std_mpsc::channel();
     let mut operation = operation("waiting", 4);
-    operation.complete = Box::new(move |_, result, _| {
+    operation.complete = Box::new(move |_, result, _, _| {
         let failed = result.is_err();
         Box::new(move || send.send(failed).unwrap())
     });
@@ -214,7 +215,8 @@ fn repairs_on_other_lanes_do_not_flush_waiting_verification() {
     let (send, receive) = std_mpsc::channel();
     let mut waiting = operation("a", 4);
     let sender = send.clone();
-    waiting.complete = Box::new(move |_, _, _| Box::new(move || sender.send("verify-a").unwrap()));
+    waiting.complete =
+        Box::new(move |_, _, _, _| Box::new(move || sender.send("verify-a").unwrap()));
     worker.verifications.push_back(waiting);
     let sender = send.clone();
     worker.handle_command(SchedulerCommand::ExecuteLaneRuntime(
@@ -314,6 +316,8 @@ fn shared_verification_timing_isolates_each_lanes_finish_duration() {
         lock_started: now,
         hold_started: now,
         verify_share_ms: 2.5,
+        head_project_share_ms: 0.0,
+        overlap_waves: None,
     };
     let (reply_fast, rx_fast) = std_mpsc::sync_channel(1);
     let (reply_slow, rx_slow) = std_mpsc::sync_channel(1);
@@ -322,7 +326,8 @@ fn shared_verification_timing_isolates_each_lanes_finish_duration() {
             Box::new(
                 move |_runtime: Option<&mut RuntimeState>,
                       _verified: Verified,
-                      timing: VerificationTiming| {
+                      timing: VerificationTiming,
+                      _lease: Option<super::direct_sessions::ConsumedWaveLease>| {
                     let finish_started = Instant::now();
                     if !sleep.is_zero() {
                         std::thread::sleep(sleep);
@@ -342,8 +347,8 @@ fn shared_verification_timing_isolates_each_lanes_finish_duration() {
         };
     let slow = make_op(reply_slow, Duration::from_millis(8));
     let fast = make_op(reply_fast, Duration::ZERO);
-    slow(None, Ok(None), timing)();
-    fast(None, Ok(None), timing)();
+    slow(None, Ok(None), timing, None)();
+    fast(None, Ok(None), timing, None)();
     let slow_outcome = rx_slow.recv().unwrap();
     let fast_outcome = rx_fast.recv().unwrap();
     assert!(slow_outcome.runtime_lock_hold_ms >= 9.0);
@@ -628,7 +633,7 @@ fn verification_reply_runs_after_runtime_state_unlock() {
     let runtime = Arc::clone(&worker.runtime);
     let (tx, rx) = std_mpsc::channel();
     let mut op = operation("lane-1", 4);
-    op.complete = Box::new(move |_, _, _| {
+    op.complete = Box::new(move |_, _, _, _| {
         let rt = Arc::clone(&runtime);
         Box::new(move || {
             let unlocked = rt.try_lock().is_ok();
@@ -641,4 +646,71 @@ fn verification_reply_runs_after_runtime_state_unlock() {
         rx.recv().unwrap(),
         "verification reply must execute after RuntimeState mutex is dropped"
     );
+}
+
+#[test]
+fn off_primary_wave_lease_never_dips_across_verify_commit_to_next_prepare() {
+    use super::super::direct_sessions::OffPrimaryWaveLease;
+
+    let mut worker = worker();
+    let (send, _receive) = std_mpsc::sync_channel(4);
+    let initial_lease = OffPrimaryWaveLease::mint(&worker.direct_sessions, send);
+    assert_eq!(worker.direct_sessions.off_primary_cycling(), 1);
+
+    let consumed = initial_lease.into_verify_submission();
+    assert_eq!(worker.direct_sessions.off_primary_cycling(), 1);
+
+    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+    let sessions = Arc::clone(&worker.direct_sessions);
+    let mut op = operation("lane-1", 4);
+    op.wave_lease = Some(consumed);
+    op.complete = Box::new(move |_runtime, _verified, _timing, lease| {
+        assert_eq!(
+            sessions.off_primary_cycling(),
+            1,
+            "cycling count must stay elevated inside verify completion"
+        );
+        let next_lease = lease.expect("consumed lease").into_next_wave();
+        assert_eq!(
+            sessions.off_primary_cycling(),
+            1,
+            "cycling count must stay elevated across into_next_wave"
+        );
+        Box::new(move || {
+            let _ = reply_tx.send(next_lease);
+        })
+    });
+    worker.verifications.push_back(op);
+    worker.run_verification_batch();
+    assert_eq!(worker.direct_sessions.off_primary_cycling(), 1);
+
+    let next_lease = reply_rx.recv().unwrap();
+    assert_eq!(worker.direct_sessions.off_primary_cycling(), 1);
+    drop(next_lease);
+    assert_eq!(worker.direct_sessions.off_primary_cycling(), 0);
+}
+
+#[test]
+fn speculative_session_channel_reuses_single_channel_across_verify_windows() {
+    let mut worker = worker();
+    let channel = SpeculativeSessionChannel::<usize>::new();
+
+    for window in 1..=3usize {
+        let reply = channel.reply.clone();
+        let mut op = operation("lane-1", 4);
+        op.complete = Box::new(move |_runtime, _verified, _timing, _lease| {
+            Box::new(move || {
+                let _ = reply.send(Ok(SchedulerRuntimeOutcome {
+                    value: Some(window),
+                    queue_wait_ms: 0.0,
+                    runtime_lock_wait_ms: 0.0,
+                    runtime_lock_hold_ms: 0.0,
+                }));
+            })
+        });
+        worker.verifications.push_back(op);
+        worker.run_verification_batch();
+        let outcome = channel.result.recv().unwrap().unwrap();
+        assert_eq!(outcome.value, Some(window));
+    }
 }

@@ -29,6 +29,7 @@ struct AdmissionCounters {
 
 #[derive(Default)]
 pub(super) struct InFlightWaveState {
+    #[cfg(test)]
     off_primary_drafting: AtomicUsize,
     off_primary_cycling: AtomicUsize,
     gather_parked: AtomicBool,
@@ -49,44 +50,45 @@ pub(crate) struct DirectSessions {
 
 impl fmt::Debug for DirectSessions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DirectSessions")
-            .field(
-                "prefilling",
-                &self.counters.0.prefilling.load(Ordering::Relaxed),
-            )
-            .field(
-                "generating",
-                &self.counters.0.generating.load(Ordering::Relaxed),
-            )
-            .field(
-                "speculating",
-                &self.counters.0.speculating.load(Ordering::Relaxed),
-            )
-            .field(
-                "off_primary_speculating",
-                &self
-                    .counters
-                    .0
-                    .off_primary_speculating
-                    .load(Ordering::Relaxed),
-            )
-            .field(
-                "off_primary_drafting",
-                &self
-                    .in_flight
-                    .0
-                    .off_primary_drafting
-                    .load(Ordering::Relaxed),
-            )
-            .field(
-                "off_primary_cycling",
-                &self.in_flight.0.off_primary_cycling.load(Ordering::Relaxed),
-            )
-            .field(
-                "gather_parked",
-                &self.in_flight.0.gather_parked.load(Ordering::Relaxed),
-            )
-            .finish()
+        let mut dbg = f.debug_struct("DirectSessions");
+        dbg.field(
+            "prefilling",
+            &self.counters.0.prefilling.load(Ordering::Relaxed),
+        )
+        .field(
+            "generating",
+            &self.counters.0.generating.load(Ordering::Relaxed),
+        )
+        .field(
+            "speculating",
+            &self.counters.0.speculating.load(Ordering::Relaxed),
+        )
+        .field(
+            "off_primary_speculating",
+            &self
+                .counters
+                .0
+                .off_primary_speculating
+                .load(Ordering::Relaxed),
+        )
+        .field(
+            "off_primary_cycling",
+            &self.in_flight.0.off_primary_cycling.load(Ordering::Relaxed),
+        )
+        .field(
+            "gather_parked",
+            &self.in_flight.0.gather_parked.load(Ordering::Relaxed),
+        );
+        #[cfg(test)]
+        dbg.field(
+            "off_primary_drafting",
+            &self
+                .in_flight
+                .0
+                .off_primary_drafting
+                .load(Ordering::Relaxed),
+        );
+        dbg.finish()
     }
 }
 
@@ -119,6 +121,7 @@ impl DirectSessions {
     }
 
     /// Sessions currently executing an off-primary draft call.
+    #[cfg(test)]
     pub(super) fn off_primary_drafting(&self) -> usize {
         self.in_flight.0.off_primary_drafting.load(Ordering::SeqCst)
     }
@@ -128,10 +131,17 @@ impl DirectSessions {
         self.in_flight.0.off_primary_cycling.load(Ordering::SeqCst)
     }
 
-    /// Total off-primary peers in flight (explicit drafting guards plus wave leases).
+    /// Total off-primary peers in flight (active wave leases, plus legacy test guards).
     pub(super) fn in_flight_off_primary(&self) -> usize {
-        self.off_primary_drafting()
-            .saturating_add(self.off_primary_cycling())
+        #[cfg(test)]
+        {
+            self.off_primary_drafting()
+                .saturating_add(self.off_primary_cycling())
+        }
+        #[cfg(not(test))]
+        {
+            self.off_primary_cycling()
+        }
     }
 
     /// Records whether the scheduler worker is parked gathering a verify cohort.
@@ -200,12 +210,12 @@ impl DirectSessions {
             DirectRole::Generating => &self.counters.0.generating,
             DirectRole::Speculating => &self.counters.0.speculating,
             DirectRole::OffPrimarySpeculating => &self.counters.0.off_primary_speculating,
+            #[cfg(test)]
             DirectRole::OffPrimaryDrafting => &self.in_flight.0.off_primary_drafting,
         }
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn release_cycling_peer(
     sessions: &DirectSessions,
     wake_tx: &std_mpsc::SyncSender<SchedulerCommand>,
@@ -222,7 +232,6 @@ fn release_cycling_peer(
 
 /// RAII lease keeping an off-primary peer counted in `off_primary_cycling`
 /// across prepare, execution, and verify submission.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct OffPrimaryWaveLease {
     sessions: Arc<DirectSessions>,
     wake_tx: std_mpsc::SyncSender<SchedulerCommand>,
@@ -237,9 +246,8 @@ impl fmt::Debug for OffPrimaryWaveLease {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl OffPrimaryWaveLease {
-    pub(crate) fn mint(
+    pub(super) fn mint(
         sessions: &Arc<DirectSessions>,
         wake_tx: std_mpsc::SyncSender<SchedulerCommand>,
     ) -> Self {
@@ -275,7 +283,6 @@ impl Drop for OffPrimaryWaveLease {
 
 /// Verification-owned portion of [`OffPrimaryWaveLease`] that keeps
 /// `off_primary_cycling` elevated while a verify waits in the queue.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ConsumedWaveLease {
     sessions: Arc<DirectSessions>,
     wake_tx: std_mpsc::SyncSender<SchedulerCommand>,
@@ -290,7 +297,6 @@ impl fmt::Debug for ConsumedWaveLease {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl ConsumedWaveLease {
     pub(crate) fn into_next_wave(mut self) -> OffPrimaryWaveLease {
         self.armed = false;
@@ -321,7 +327,8 @@ pub(super) enum DirectRole {
     Speculating,
     /// Speculative lanes backed by an off-primary draft accelerator.
     OffPrimarySpeculating,
-    /// Off-primary draft execution currently in flight outside the runtime lock.
+    /// Off-primary draft execution guard used by gather unit tests.
+    #[cfg(test)]
     OffPrimaryDrafting,
 }
 

@@ -61,9 +61,10 @@ use types::{DraftContextPtr, SeqId, TargetContextPtr};
 mod ane;
 
 pub use off_primary::{
-    DraftExecutionMode, DraftHiddenBatch, OffPrimaryDraftBackend, OffPrimaryDraftJob,
-    OffPrimaryDraftOutput, OffPrimaryLaneAbort, OffPrimaryQueueEta, OffPrimaryTelemetry,
-    PreparedOffPrimaryDraft, UncommittedOffPrimaryDraft,
+    DraftExecutionMode, DraftHiddenBatch, NextOffPrimaryPrepare, OffPrimaryDraftBackend,
+    OffPrimaryDraftJob, OffPrimaryDraftOutput, OffPrimaryLaneAbort, OffPrimaryQueueEta,
+    OffPrimaryTelemetry, PiggybackedOffPrimaryDraft, PreparedOffPrimaryDraft,
+    UncommittedOffPrimaryDraft,
 };
 pub use output_head::TargetOutputHeadProjector;
 
@@ -1111,6 +1112,8 @@ pub(crate) struct DFlashSessionLink {
     stats: DFlashDraftStats,
     /// Hold back the next decode's feature rows until the next proposal.
     defer_next_ingest: bool,
+    /// Skip host/ANE feature capture during paused serial calibration steps.
+    capture_paused: bool,
     pending: Option<PendingIngest>,
     last_known_generation: Option<u64>,
 }
@@ -1154,6 +1157,7 @@ impl DFlashSessionLink {
             context: DraftContext::empty(),
             stats: DFlashDraftStats::default(),
             defer_next_ingest: false,
+            capture_paused: false,
             pending: None,
             last_known_generation,
         })
@@ -1178,6 +1182,7 @@ impl DFlashSessionLink {
             context: DraftContext::empty(),
             stats: DFlashDraftStats::default(),
             defer_next_ingest: false,
+            capture_paused: false,
             pending: None,
             last_known_generation: None,
         }
@@ -1513,6 +1518,28 @@ impl StageSession {
         }
     }
 
+    /// Prepares an off-primary draft proposal job anchored at a caller-verified
+    /// `anchor_position` (for example right after verify/repair commits).
+    pub fn dflash_prepare_off_primary_propose_at(
+        &mut self,
+        anchor: i32,
+        anchor_position: u64,
+        max_drafts: usize,
+    ) -> Result<Option<OffPrimaryDraftJob>> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.dflash_execution_mode() != DraftExecutionMode::OffPrimary {
+                return Ok(None);
+            }
+            self.dflash_prepare_off_primary_propose_from(anchor, anchor_position, max_drafts)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (anchor, anchor_position, max_drafts);
+            Ok(None)
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn dflash_prepare_off_primary_propose_from(
         &mut self,
@@ -1782,6 +1809,14 @@ impl StageSession {
         }
     }
 
+    /// Controls whether decode target rows skip host/ANE feature capture while
+    /// adaptive block speculation is paused.
+    pub fn dflash_set_capture_paused(&mut self, paused: bool) {
+        if let Some(link) = self.dflash.as_mut() {
+            link.capture_paused = paused;
+        }
+    }
+
     /// Whether feature rows are waiting for the next proposal.
     pub fn dflash_ingest_pending(&self) -> bool {
         self.dflash
@@ -1808,7 +1843,10 @@ impl StageSession {
     }
 
     fn dflash_after_target(&mut self, rows: DecodedRows<'_>, phase: TargetPhase) {
-        if self.dflash_unattended() {
+        if self.dflash_unattended()
+            || (phase == TargetPhase::Decode
+                && self.dflash.as_ref().is_some_and(|link| link.capture_paused))
+        {
             let end = self.native_position().ok();
             self.dflash_after_unattended(rows.span().1, end);
             return;
@@ -1935,6 +1973,7 @@ impl StageSession {
             }
             link.flush_pending(Some(entry.base));
             link.defer_next_ingest = false;
+            link.capture_paused = false;
             let count = u64::try_from(entry.accepted_rows).unwrap_or(u64::MAX);
             let Some(end) = entry.base.checked_add(count) else {
                 link.with_draft(|draft, seq_id| draft.clear(seq_id));

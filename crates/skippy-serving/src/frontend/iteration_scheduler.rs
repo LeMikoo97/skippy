@@ -35,7 +35,7 @@ use self::direct_batch::{
 #[cfg(test)]
 use self::direct_batch::{direct_coalesce_target, take_direct_iteration_batch};
 use self::direct_reply::{DirectDecodeContinuation, DirectDecodeEvent, DirectReply};
-pub(crate) use self::direct_sessions::DirectSession;
+pub(crate) use self::direct_sessions::{ConsumedWaveLease, DirectSession, OffPrimaryWaveLease};
 use self::direct_sessions::{DirectRole, DirectSessions};
 use self::iteration_work::{IterationWork, StepRequestMeta};
 use self::step_planner::{StepPlanSummary, StepPlannerState};
@@ -457,7 +457,6 @@ where
 enum SchedulerCommand {
     Draft(DraftOperation),
     Verify(VerificationOperation),
-    #[cfg_attr(not(test), allow(dead_code))]
     OffPrimaryPeerExited,
     ExecuteLaneRuntime(String, RuntimeOperation),
     Submit(ScheduledRequest),
@@ -563,9 +562,18 @@ impl IterationScheduler {
         )
     }
 
-    /// Count an off-primary draft currently executing outside the runtime lock.
-    pub(crate) fn off_primary_drafting(&self) -> DirectSession {
-        DirectSession::enter(&self.shared.direct_sessions, DirectRole::OffPrimaryDrafting)
+    /// Acquires an RAII off-primary wave lease across draft prepare, execution,
+    /// and verify submission.
+    pub(crate) fn mint_off_primary_wave_lease(&self) -> direct_sessions::OffPrimaryWaveLease {
+        direct_sessions::OffPrimaryWaveLease::mint(
+            &self.shared.direct_sessions,
+            self.shared.commands.clone(),
+        )
+    }
+
+    /// Queries the optional off-primary queue occupancy and ETA snapshot.
+    pub(crate) fn off_primary_queue_eta(&self) -> Option<skippy_runtime::OffPrimaryQueueEta> {
+        self.shared.direct_sessions.off_primary_queue_eta()
     }
 
     /// Whether an off-primary draft telemetry provider is currently installed.

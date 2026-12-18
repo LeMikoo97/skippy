@@ -16,7 +16,6 @@ pub(super) mod tests;
 struct VerifiedWindow {
     proposal_tokens: Vec<i32>,
     predictions: Vec<i32>,
-    batch_size: usize,
 }
 type Verified = InferenceResult<Option<VerifiedWindow>>;
 
@@ -25,6 +24,35 @@ type Verified = InferenceResult<Option<VerifiedWindow>>;
 pub(crate) struct PendingDraftProjection {
     pub(crate) anchor: i32,
     pub(crate) draft: skippy_runtime::UncommittedOffPrimaryDraft,
+    pub(crate) wave_lease: Option<direct_sessions::ConsumedWaveLease>,
+}
+
+/// Reusable reply channel for one speculative decode stream across verify windows.
+pub(crate) struct SpeculativeSessionChannel<T> {
+    reply: std_mpsc::SyncSender<InferenceResult<SchedulerRuntimeOutcome<Option<T>>>>,
+    result: std_mpsc::Receiver<InferenceResult<SchedulerRuntimeOutcome<Option<T>>>>,
+}
+
+impl<T> SpeculativeSessionChannel<T> {
+    pub(crate) fn new() -> Self {
+        let (reply, result) = std_mpsc::sync_channel(1);
+        Self { reply, result }
+    }
+}
+
+/// Per-lane primary-GPU verification and output-head projection shares.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifyBatchShare {
+    pub(crate) verify_share_ms: f64,
+    pub(crate) head_project_share_ms: f64,
+    pub(crate) overlap_waves: Option<NonZeroUsize>,
+}
+
+/// Resolved single-lane off-primary draft body for the unshared verification fallback.
+pub(crate) struct ResolvedPendingProjection {
+    pub(crate) proposal_tokens: Vec<i32>,
+    pub(crate) verify_inputs: Vec<i32>,
+    pub(crate) head_project_ms: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +60,8 @@ pub(super) struct VerificationTiming {
     lock_started: Instant,
     hold_started: Instant,
     verify_share_ms: f64,
+    head_project_share_ms: f64,
+    overlap_waves: Option<NonZeroUsize>,
 }
 
 impl VerificationTiming {
@@ -40,13 +70,21 @@ impl VerificationTiming {
             lock_started: now,
             hold_started: now,
             verify_share_ms: 0.0,
+            head_project_share_ms: 0.0,
+            overlap_waves: None,
         }
     }
 }
 
 type DeferredReply = Box<dyn FnOnce() + Send>;
 type Completion = Box<
-    dyn FnOnce(Option<&mut RuntimeState>, Verified, VerificationTiming) -> DeferredReply + Send,
+    dyn FnOnce(
+            Option<&mut RuntimeState>,
+            Verified,
+            VerificationTiming,
+            Option<direct_sessions::ConsumedWaveLease>,
+        ) -> DeferredReply
+        + Send,
 >;
 
 const COST_EWMA_ALPHA: f64 = 0.25;
@@ -199,6 +237,7 @@ impl Drop for GatherParkedGuard {
 pub(super) struct VerificationOperation {
     request: RuntimeVerificationRequest,
     pending_projection: Option<PendingDraftProjection>,
+    wave_lease: Option<direct_sessions::ConsumedWaveLease>,
     cancellation: Option<skippy_inference_api::CancellationToken>,
     complete: Completion,
 }
@@ -228,17 +267,54 @@ impl IterationScheduler {
         request: RuntimeVerificationRequest,
         pending_projection: Option<PendingDraftProjection>,
         cancellation: Option<&skippy_inference_api::CancellationToken>,
-        finish: impl FnOnce(&mut RuntimeState, Vec<i32>, Vec<i32>, usize) -> InferenceResult<T>
+        finish: impl FnOnce(
+            &mut RuntimeState,
+            Vec<i32>,
+            Vec<i32>,
+            VerifyBatchShare,
+            Option<direct_sessions::ConsumedWaveLease>,
+        ) -> InferenceResult<T>
         + Send
         + 'static,
     ) -> InferenceResult<SchedulerRuntimeOutcome<Option<T>>> {
-        let (reply, result) = std_mpsc::sync_channel(1);
+        let channel = SpeculativeSessionChannel::new();
+        self.execute_verification_with_projection_on_channel_timed(
+            &channel,
+            request,
+            pending_projection,
+            cancellation,
+            finish,
+        )
+    }
+
+    pub(crate) fn execute_verification_with_projection_on_channel_timed<T: Send + 'static>(
+        &self,
+        channel: &SpeculativeSessionChannel<T>,
+        request: RuntimeVerificationRequest,
+        mut pending_projection: Option<PendingDraftProjection>,
+        cancellation: Option<&skippy_inference_api::CancellationToken>,
+        finish: impl FnOnce(
+            &mut RuntimeState,
+            Vec<i32>,
+            Vec<i32>,
+            VerifyBatchShare,
+            Option<direct_sessions::ConsumedWaveLease>,
+        ) -> InferenceResult<T>
+        + Send
+        + 'static,
+    ) -> InferenceResult<SchedulerRuntimeOutcome<Option<T>>> {
+        while channel.result.try_recv().is_ok() {}
+        let reply = channel.reply.clone();
         let enqueued_at = Instant::now();
+        let wave_lease = pending_projection
+            .as_mut()
+            .and_then(|pending| pending.wave_lease.take());
         let operation = VerificationOperation {
             request,
             pending_projection,
+            wave_lease,
             cancellation: cancellation.cloned(),
-            complete: Box::new(move |runtime, predictions, timing| {
+            complete: Box::new(move |runtime, predictions, timing, wave_lease| {
                 let finish_started = Instant::now();
                 let value = predictions.and_then(|predictions| {
                     predictions
@@ -249,7 +325,12 @@ impl IterationScheduler {
                                 runtime,
                                 window.proposal_tokens,
                                 window.predictions,
-                                window.batch_size,
+                                VerifyBatchShare {
+                                    verify_share_ms: timing.verify_share_ms,
+                                    head_project_share_ms: timing.head_project_share_ms,
+                                    overlap_waves: timing.overlap_waves,
+                                },
+                                wave_lease,
                             )
                         })
                         .transpose()
@@ -267,7 +348,9 @@ impl IterationScheduler {
                         .duration_since(timing.lock_started)
                         .as_secs_f64()
                         * 1000.0,
-                    runtime_lock_hold_ms: timing.verify_share_ms + own_finish_ms,
+                    runtime_lock_hold_ms: timing.verify_share_ms
+                        + timing.head_project_share_ms
+                        + own_finish_ms,
                 });
                 Box::new(move || {
                     let _ = reply.send(outcome);
@@ -281,7 +364,7 @@ impl IterationScheduler {
                 cancellation,
             },
         )?;
-        result.recv().map_err(|error| {
+        channel.result.recv().map_err(|error| {
             InferenceError::backend(format!("iteration scheduler stopped: {error}"))
         })?
     }
@@ -293,19 +376,22 @@ pub(crate) fn resolve_single_pending_projection(
     runtime: &mut RuntimeState,
     session_id: &str,
     pending: PendingDraftProjection,
-) -> InferenceResult<Option<(Vec<i32>, Vec<i32>)>> {
+) -> InferenceResult<Option<ResolvedPendingProjection>> {
     let (body, _) = runtime
         .dflash_commit_off_primary_draft(session_id, pending.draft)
         .map_err(openai_backend_error)?;
+    let mut head_project_ms = 0.0;
     let proposal_tokens = match body {
         Some(skippy_runtime::OffPrimaryDraftOutput::Tokens(tokens)) => tokens,
         Some(skippy_runtime::OffPrimaryDraftOutput::Hidden(batch)) => {
             let rows = batch.rows().get();
             let width = batch.width().get();
             let vocabulary = batch.vocabulary().get();
+            let started = Instant::now();
             let tokens = runtime
                 .dflash_project_output_head_batch(batch.as_slice(), rows, width)
                 .map_err(openai_backend_error)?;
+            head_project_ms = started.elapsed().as_secs_f64() * 1000.0;
             if tokens
                 .iter()
                 .any(|&token| token < 0 || token as usize >= vocabulary)
@@ -324,7 +410,11 @@ pub(crate) fn resolve_single_pending_projection(
     let mut verify_inputs = Vec::with_capacity(proposal_tokens.len() + 1);
     verify_inputs.push(pending.anchor);
     verify_inputs.extend_from_slice(&proposal_tokens);
-    Ok(Some((proposal_tokens, verify_inputs)))
+    Ok(Some(ResolvedPendingProjection {
+        proposal_tokens,
+        verify_inputs,
+        head_project_ms,
+    }))
 }
 
 fn take_batch(
@@ -410,10 +500,12 @@ impl SchedulerWorker {
                         pending.draft,
                     );
                 }
+                let lease = operation.wave_lease.take();
                 deferred_replies.push((operation.complete)(
                     None,
                     Err(error),
                     VerificationTiming::zero(now),
+                    lease,
                 ));
             } else {
                 live.push_back(operation);
@@ -438,7 +530,15 @@ impl SchedulerWorker {
             .speculating()
             .max(self.direct_sessions.off_primary_speculating())
             .max(queued);
-        let in_flight_off_primary = self.direct_sessions.in_flight_off_primary();
+        let queued_cycling = self
+            .verifications
+            .iter()
+            .filter(|op| op.wave_lease.is_some())
+            .count();
+        let in_flight_off_primary = self
+            .direct_sessions
+            .in_flight_off_primary()
+            .saturating_sub(queued_cycling);
         let mode =
             if self.direct_sessions.off_primary_speculating() > 0 || in_flight_off_primary > 0 {
                 DraftExecutionMode::OffPrimary
@@ -620,6 +720,7 @@ impl SchedulerWorker {
                         pending.draft,
                     );
                 }
+                let lease = operation.wave_lease.take();
                 deferred_replies.push((operation.complete)(
                     None,
                     Err(error),
@@ -627,7 +728,10 @@ impl SchedulerWorker {
                         lock_started,
                         hold_started,
                         verify_share_ms: 0.0,
+                        head_project_share_ms: 0.0,
+                        overlap_waves: None,
                     },
+                    lease,
                 ));
             } else if runtime.session_token_count(&operation.request.session_id)
                 != Some(operation.request.base_position)
@@ -638,6 +742,7 @@ impl SchedulerWorker {
                         pending.draft,
                     );
                 }
+                let lease = operation.wave_lease.take();
                 deferred_replies.push((operation.complete)(
                     None,
                     Ok(None),
@@ -645,7 +750,10 @@ impl SchedulerWorker {
                         lock_started,
                         hold_started,
                         verify_share_ms: 0.0,
+                        head_project_share_ms: 0.0,
+                        overlap_waves: None,
                     },
+                    lease,
                 ));
             } else {
                 live.push_back(operation);
@@ -799,15 +907,29 @@ impl SchedulerWorker {
                 lock_started,
                 hold_started,
                 verify_share_ms: 0.0,
+                head_project_share_ms: 0.0,
+                overlap_waves: None,
             };
-            for (index, operation) in valid.into_iter().enumerate() {
+            for (index, mut operation) in valid.into_iter().enumerate() {
                 if ready_mask[index] {
                     ready.push(operation);
                     ready_project_ms.push(lane_head_project_ms[index]);
                 } else if let Some(error) = lane_errors[index].take() {
-                    deferred_replies.push((operation.complete)(None, Err(error), fallback_timing));
+                    let lease = operation.wave_lease.take();
+                    deferred_replies.push((operation.complete)(
+                        None,
+                        Err(error),
+                        fallback_timing,
+                        lease,
+                    ));
                 } else {
-                    deferred_replies.push((operation.complete)(None, Ok(None), fallback_timing));
+                    let lease = operation.wave_lease.take();
+                    deferred_replies.push((operation.complete)(
+                        None,
+                        Ok(None),
+                        fallback_timing,
+                        lease,
+                    ));
                 }
             }
             valid = ready;
@@ -823,6 +945,13 @@ impl SchedulerWorker {
                         .collect::<Vec<_>>(),
                 );
             let batch_size = valid.len();
+            let speculating_for_waves = self
+                .direct_sessions
+                .speculating()
+                .max(self.direct_sessions.off_primary_speculating())
+                .max(batch_size);
+            let overlap_waves =
+                NonZeroUsize::new(speculating_for_waves.div_ceil(batch_size).max(1));
             if shared {
                 let requests: Vec<_> = valid.iter().map(|operation| &operation.request).collect();
                 let total_rows: usize = requests.iter().map(|r| r.token_ids.len()).sum();
@@ -839,7 +968,7 @@ impl SchedulerWorker {
                             verify_elapsed,
                         );
                         shared_batch_size = batch_size;
-                        for (index, (operation, output)) in
+                        for (index, (mut operation, output)) in
                             valid.into_iter().zip(outputs).enumerate()
                         {
                             let head_project_share =
@@ -847,18 +976,21 @@ impl SchedulerWorker {
                             let timing = VerificationTiming {
                                 lock_started,
                                 hold_started,
-                                verify_share_ms: verify_share_ms + head_project_share,
+                                verify_share_ms,
+                                head_project_share_ms: head_project_share,
+                                overlap_waves,
                             };
                             let proposal_tokens =
                                 operation.request.token_ids.get(1..).unwrap_or(&[]).to_vec();
+                            let lease = operation.wave_lease.take();
                             deferred_replies.push((operation.complete)(
                                 Some(&mut runtime),
                                 Ok(Some(VerifiedWindow {
                                     proposal_tokens,
                                     predictions: output,
-                                    batch_size,
                                 })),
                                 timing,
+                                lease,
                             ));
                         }
                     }
@@ -868,18 +1000,22 @@ impl SchedulerWorker {
                             lock_started,
                             hold_started,
                             verify_share_ms: 0.0,
+                            head_project_share_ms: 0.0,
+                            overlap_waves: None,
                         };
-                        for operation in valid {
+                        for mut operation in valid {
+                            let lease = operation.wave_lease.take();
                             deferred_replies.push((operation.complete)(
                                 None,
                                 Err(error.clone()),
                                 timing,
+                                lease,
                             ));
                         }
                     }
                 }
             } else {
-                for (index, operation) in valid.into_iter().enumerate() {
+                for (index, mut operation) in valid.into_iter().enumerate() {
                     let request = &operation.request;
                     let total_rows = request.token_ids.len();
                     let lane_started = Instant::now();
@@ -894,7 +1030,6 @@ impl SchedulerWorker {
                             Some(VerifiedWindow {
                                 proposal_tokens,
                                 predictions,
-                                batch_size: 1,
                             })
                         })
                         .map_err(openai_backend_error);
@@ -905,8 +1040,8 @@ impl SchedulerWorker {
                     }
                     let head_project_share =
                         lane_head_project_ms.get(index).copied().unwrap_or(0.0);
-                    let verify_share_ms =
-                        verify_elapsed.as_secs_f64() * 1000.0 + head_project_share;
+                    let verify_share_ms = verify_elapsed.as_secs_f64() * 1000.0;
+                    let lease = operation.wave_lease.take();
                     deferred_replies.push((operation.complete)(
                         Some(&mut runtime),
                         output,
@@ -914,7 +1049,10 @@ impl SchedulerWorker {
                             lock_started,
                             hold_started,
                             verify_share_ms,
+                            head_project_share_ms: head_project_share,
+                            overlap_waves,
                         },
+                        lease,
                     ));
                 }
             }
@@ -967,8 +1105,14 @@ impl SchedulerWorker {
 
     pub(super) fn fail_verifications(&mut self, error: &InferenceError) {
         let now = Instant::now();
-        for operation in self.verifications.drain(..) {
-            (operation.complete)(None, Err(error.clone()), VerificationTiming::zero(now))();
+        for mut operation in self.verifications.drain(..) {
+            let lease = operation.wave_lease.take();
+            (operation.complete)(
+                None,
+                Err(error.clone()),
+                VerificationTiming::zero(now),
+                lease,
+            )();
         }
     }
 }

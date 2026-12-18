@@ -1,7 +1,8 @@
 mod execution;
 
 pub(crate) use execution::{
-    LinearProposalExecution, LinearProposalExecutionParams, VerifyStopContract, elapsed_us,
+    LinearProposalExecution, LinearProposalExecutionParams, LinearProposalVerifyValue,
+    VerifyStopContract, elapsed_us,
 };
 
 use std::{

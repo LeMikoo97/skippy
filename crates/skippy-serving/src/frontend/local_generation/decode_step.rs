@@ -13,6 +13,25 @@ use crate::frontend::{NativeMtpDraft, NativeMtpDraftOrigin};
 
 use super::token_generation::{DecodeState, decode_native_mtp};
 
+fn compose_before_decode(
+    before_headroom: Option<crate::frontend::iteration_scheduler::DirectBeforeExecute>,
+    capture_paused: Option<(bool, String)>,
+) -> Option<crate::frontend::iteration_scheduler::DirectBeforeExecute> {
+    match (before_headroom, capture_paused) {
+        (None, None) => None,
+        (Some(headroom), None) => Some(headroom),
+        (None, Some((paused, sid))) => Some(Box::new(move |runtime| {
+            runtime.dflash_set_capture_paused(&sid, paused);
+            Ok(())
+        })),
+        (Some(headroom), Some((paused, sid))) => Some(Box::new(move |runtime| {
+            headroom(runtime)?;
+            runtime.dflash_set_capture_paused(&sid, paused);
+            Ok(())
+        })),
+    }
+}
+
 impl StageOpenAiBackend {
     pub(in crate::frontend) fn generation_signal_window_tokens(&self) -> u32 {
         match &self.mode {
@@ -39,7 +58,13 @@ impl StageOpenAiBackend {
             .then(|| self.enter_openai_phase(&token_timer))
             .flatten();
         let decode_call_timer = PhaseTimer::start();
-        let before_decode = self.take_pending_decode_headroom(session_id, state);
+        let before_headroom = self.take_pending_decode_headroom(session_id, state);
+        let capture_paused = state
+            .dflash
+            .as_mut()
+            .and_then(super::dflash_decode::DFlashDecodeState::take_capture_paused_update)
+            .map(|paused| (paused, session_id.to_string()));
+        let before_decode = compose_before_decode(before_headroom, capture_paused);
         let (
             predicted,
             mut native_mtp_draft,
@@ -122,6 +147,7 @@ impl StageOpenAiBackend {
         if let Some(dflash) = state.dflash.as_mut() {
             dflash.finish_serial_compute(
                 self.generation_limit.generation_load(),
+                token_batch_size,
                 token_runtime_lock_hold_ms * 1000.0 / token_batch_size.max(1) as f64,
             );
         }
@@ -265,7 +291,13 @@ impl StageOpenAiBackend {
         if max_steps == 0 {
             return Ok(());
         }
-        let before_decode = self.take_pending_decode_headroom(session_id, state);
+        let before_headroom = self.take_pending_decode_headroom(session_id, state);
+        let capture_paused = state
+            .dflash
+            .as_mut()
+            .and_then(super::dflash_decode::DFlashDecodeState::take_capture_paused_update)
+            .map(|paused| (paused, session_id.to_string()));
+        let before_decode = compose_before_decode(before_headroom, capture_paused);
         let step_meta = StepRequestMeta {
             produced_tokens: u32::try_from(state.decoded_tokens).unwrap_or(u32::MAX),
             context_tokens: request

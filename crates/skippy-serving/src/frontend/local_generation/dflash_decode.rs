@@ -11,14 +11,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use skippy_inference_api::{InferenceError, InferenceResult};
+use skippy_runtime::{NextOffPrimaryPrepare, PiggybackedOffPrimaryDraft};
 use skippy_scheduler::{
-    AdaptiveBlockSession, DraftExecutionMode, SpeculativeBlockPolicy, SpeculativeCostDomain,
-    SpeculativeCycleCosts, SpeculativeLoad, SpeculativeModelKey, VerifyObservation,
+    AdaptiveBlockSession, DraftExecutionMode, OffPrimaryCycleContext, SpeculativeBlockPolicy,
+    SpeculativeCostDomain, SpeculativeCycleCosts, SpeculativeLoad, SpeculativeModelKey,
+    VerifyObservation,
 };
 
 use crate::frontend::generation::{LocalGeneration, StageOpenAiBackend, TokenControl};
-use crate::frontend::iteration_scheduler::DirectSession;
-use crate::frontend::linear_proposal::{LinearProposalExecution, LinearProposalExecutionParams};
+use crate::frontend::iteration_scheduler::shared_verification::{
+    PendingDraftProjection, SpeculativeSessionChannel,
+};
+use crate::frontend::iteration_scheduler::{DirectSession, OffPrimaryWaveLease};
+use crate::frontend::linear_proposal::{
+    LinearProposalExecution, LinearProposalExecutionParams, LinearProposalVerifyValue,
+};
 use crate::frontend::speculative::InferenceSpeculativeStats;
 use crate::frontend::util::openai_backend_error;
 
@@ -50,6 +57,10 @@ pub(super) struct DFlashDecodeState {
     adaptive: Option<AdaptiveBlocks>,
     speculating_guard: Option<DirectSession>,
     off_primary_guard: Option<DirectSession>,
+    verify_channel: SpeculativeSessionChannel<LinearProposalVerifyValue>,
+    pending_off_primary: Option<(PiggybackedOffPrimaryDraft, OffPrimaryWaveLease)>,
+    last_overlap_waves: Option<NonZeroUsize>,
+    capture_paused_sent: bool,
     pub(super) stats: InferenceSpeculativeStats,
 }
 
@@ -184,12 +195,23 @@ impl AdaptiveBlocks {
             .record_serial_compute(&mut policy, load, micros);
     }
 
-    pub(super) fn finish_serial_compute(&mut self, load: SpeculativeLoad, micros: f64) {
+    pub(super) fn finish_serial_compute(
+        &mut self,
+        load: SpeculativeLoad,
+        batch_size: usize,
+        micros: f64,
+    ) {
         if !self.service_cost {
             return;
         }
         if self.session.load() != load {
             self.update_load(load);
+            return;
+        }
+        // Staggered 1-lane probes under multi-lane load carry unamortized
+        // fixed step overhead and must not poison the cohort serial baseline.
+        if batch_size != load.lanes.get() {
+            self.serial_started = None;
             return;
         }
         if self.serial_started.take().is_some() {
@@ -200,6 +222,13 @@ impl AdaptiveBlocks {
             self.session
                 .record_serial_compute(&mut policy, load, micros);
         }
+    }
+
+    pub(in crate::frontend) fn set_cycle_context(
+        &mut self,
+        context: Option<OffPrimaryCycleContext>,
+    ) {
+        self.session.set_cycle_context(context);
     }
 
     /// Drafts for the next window, or 0 to decode this token serially.
@@ -238,9 +267,11 @@ impl AdaptiveBlocks {
             draft_micros,
             drafts,
             accepted,
+            SpeculativeCycleCosts::default(),
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_at_load(
         &mut self,
         load: SpeculativeLoad,
@@ -249,6 +280,7 @@ impl AdaptiveBlocks {
         draft_micros: f64,
         drafts: usize,
         accepted: usize,
+        cycle_costs: SpeculativeCycleCosts,
     ) {
         let mut policy = self
             .policy
@@ -263,7 +295,7 @@ impl AdaptiveBlocks {
                 draft_micros,
                 drafts,
                 accepted,
-                cycle_costs: SpeculativeCycleCosts::default(),
+                cycle_costs,
             },
         );
     }
@@ -317,9 +349,27 @@ impl DFlashBackoff {
 }
 
 impl DFlashDecodeState {
-    pub(super) fn finish_serial_compute(&mut self, load: SpeculativeLoad, micros: f64) {
+    pub(super) fn finish_serial_compute(
+        &mut self,
+        load: SpeculativeLoad,
+        batch_size: usize,
+        micros: f64,
+    ) {
         if let Some(adaptive) = &mut self.adaptive {
-            adaptive.finish_serial_compute(load, micros);
+            adaptive.finish_serial_compute(load, batch_size, micros);
+        }
+    }
+
+    pub(super) fn take_capture_paused_update(&mut self) -> Option<bool> {
+        let paused = self
+            .adaptive
+            .as_ref()
+            .is_some_and(AdaptiveBlocks::drafting_paused);
+        if paused != self.capture_paused_sent {
+            self.capture_paused_sent = paused;
+            Some(paused)
+        } else {
+            None
         }
     }
 
@@ -346,6 +396,10 @@ impl DFlashDecodeState {
             }),
             speculating_guard: None,
             off_primary_guard: None,
+            verify_channel: SpeculativeSessionChannel::new(),
+            pending_off_primary: None,
+            last_overlap_waves: None,
+            capture_paused_sent: false,
             stats: InferenceSpeculativeStats::default(),
         })
     }
@@ -486,6 +540,7 @@ impl StageOpenAiBackend {
         }
         // The adaptive chooser already weighs misses against serial steps.
         if dflash.adaptive.is_none() && dflash.backoff.take_serial_token() {
+            dflash.pending_off_primary = None;
             dflash.clear_speculating_guards();
             return Ok(DFlashSpanProgress::NotUsed);
         }
@@ -493,14 +548,36 @@ impl StageOpenAiBackend {
         let draft_mode = dflash.draft_mode;
         let remaining = (request.max_tokens as usize).saturating_sub(state.decoded_tokens);
         let mut limit = dflash_block_limit(max_draft_tokens, remaining);
+        let last_overlap_waves = dflash.last_overlap_waves;
         if let Some(adaptive) = dflash.adaptive.as_mut() {
+            let mut context = OffPrimaryCycleContext::default_for(draft_mode, load.lanes);
+            if draft_mode == DraftExecutionMode::OffPrimary {
+                if let Some(waves) = last_overlap_waves {
+                    context.overlap_waves = waves;
+                }
+                if let Some(eta) = self.iteration_scheduler.off_primary_queue_eta()
+                    && let Some(slots) = eta.effective_model_slots
+                {
+                    context.effective_model_slots = slots;
+                }
+            }
+            adaptive.set_cycle_context(Some(context));
             limit = adaptive.next_drafts(limit);
         }
         if limit == 0 {
-            dflash.clear_speculating_guards();
+            dflash.pending_off_primary = None;
+            if remaining <= 1
+                || dflash
+                    .adaptive
+                    .as_ref()
+                    .is_none_or(AdaptiveBlocks::drafting_paused)
+            {
+                dflash.clear_speculating_guards();
+            }
             return Ok(DFlashSpanProgress::NotUsed);
         }
         dflash.ensure_speculating_guards(&self.iteration_scheduler);
+        let prepared_off_primary = dflash.pending_off_primary.take();
 
         // Prefill leaves the final prompt token undecoded.
         let base_position = request
@@ -526,135 +603,173 @@ impl StageOpenAiBackend {
             prompt_token_count: request.prompt_token_ids.len(),
             stop_contract: request.stop_contract,
         };
-        let (draft_tokens, verify_rows, draft_compute_us, draft_micros, execution) =
-            match draft_mode {
-                DraftExecutionMode::OffPrimary => {
-                    let prepare_session_id = owned_session_id.clone();
-                    let job = self.iteration_scheduler.execute_independent_draft(
-                        "dflash-off-primary-prepare",
-                        move |runtime| {
-                            runtime
-                                .dflash_prepare_off_primary_propose(
-                                    &prepare_session_id,
-                                    anchor,
-                                    limit,
-                                )
-                                .map_err(openai_backend_error)
-                        },
-                    )?;
-                    let Some(job) = job else {
-                        return Ok(DFlashSpanProgress::NotUsed);
-                    };
-                    let off_primary_draft = self.iteration_scheduler.off_primary_drafting();
-                    let draft = job.execute(
-                        request
-                            .cancellation
-                            .map(skippy_inference_api::CancellationToken::as_atomic),
-                    );
-                    drop(off_primary_draft);
-                    let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
-                    if let Some(dflash) = state.dflash.as_mut() {
-                        dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
-                    }
-                    let draft_tokens = draft.draft_row_count();
-                    let compute_us = draft.compute_us();
-                    if draft_tokens == 0 {
-                        let finish_session_id = owned_session_id;
-                        let _ = self.iteration_scheduler.execute_independent_draft(
-                            "dflash-off-primary-empty",
+        let (
+            draft_tokens,
+            verify_rows,
+            draft_compute_us,
+            draft_micros,
+            off_primary_queue_micros,
+            mut execution,
+        ) = match draft_mode {
+            DraftExecutionMode::OffPrimary => {
+                let (mut job, lease) = match prepared_off_primary.filter(|(p, _)| {
+                    p.anchor == anchor
+                        && p.anchor_position == base_position
+                        && p.job.draft_row_count() > 0
+                }) {
+                    Some((prepared, lease)) => (prepared.job, lease),
+                    None => {
+                        let lease = self.iteration_scheduler.mint_off_primary_wave_lease();
+                        let prepare_session_id = owned_session_id.clone();
+                        let job = self.iteration_scheduler.execute_independent_draft(
+                            "dflash-off-primary-prepare",
                             move |runtime| {
                                 runtime
-                                    .dflash_commit_off_primary_draft(&finish_session_id, draft)
+                                    .dflash_prepare_off_primary_propose(
+                                        &prepare_session_id,
+                                        anchor,
+                                        limit,
+                                    )
                                     .map_err(openai_backend_error)
                             },
                         )?;
-                        return Ok(DFlashSpanProgress::NotUsed);
+                        let Some(job) = job else {
+                            return Ok(DFlashSpanProgress::NotUsed);
+                        };
+                        (job, lease)
                     }
-                    let verify_rows = draft_tokens.saturating_add(1);
-                    let Some(execution) = self.execute_local_linear_proposal_pending(
+                };
+                job.set_max_drafts(limit);
+                let execute_started = Instant::now();
+                let draft = job.execute(
+                    request
+                        .cancellation
+                        .map(skippy_inference_api::CancellationToken::as_atomic),
+                );
+                let execute_elapsed_micros = execute_started.elapsed().as_secs_f64() * 1_000_000.0;
+                let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
+                if let Some(dflash) = state.dflash.as_mut() {
+                    dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
+                }
+                let draft_tokens = draft.draft_row_count();
+                let compute_us = draft.compute_us();
+                if draft_tokens == 0 {
+                    let finish_session_id = owned_session_id;
+                    let _ = self.iteration_scheduler.execute_independent_draft(
+                        "dflash-off-primary-empty",
+                        move |runtime| {
+                            runtime
+                                .dflash_commit_off_primary_draft(&finish_session_id, draft)
+                                .map_err(openai_backend_error)
+                        },
+                    )?;
+                    return Ok(DFlashSpanProgress::NotUsed);
+                }
+                let verify_rows = draft_tokens.saturating_add(1);
+                let off_primary_queue_micros =
+                    (execute_elapsed_micros - compute_us as f64).max(0.0);
+                let next_prepare = NonZeroUsize::new(max_draft_tokens)
+                    .map_or(NextOffPrimaryPrepare::Skip, |max_drafts| {
+                        NextOffPrimaryPrepare::Prepare { max_drafts }
+                    });
+                let verify_channel = state.dflash.as_ref().map(|d| &d.verify_channel);
+                let Some(execution) = self.execute_local_linear_proposal_pending(
                     exec_params,
-                    crate::frontend::iteration_scheduler::shared_verification::PendingDraftProjection {
+                    PendingDraftProjection {
                         anchor,
                         draft,
+                        wave_lease: Some(lease.into_verify_submission()),
                     },
+                    next_prepare,
+                    verify_channel,
                     request.cancellation,
                     emit_token,
                 )?
                 else {
                     return Ok(DFlashSpanProgress::NotUsed);
                 };
-                    (
-                        draft_tokens,
-                        verify_rows,
-                        compute_us,
-                        draft_micros,
-                        execution,
-                    )
+                (
+                    draft_tokens,
+                    verify_rows,
+                    compute_us,
+                    draft_micros,
+                    off_primary_queue_micros,
+                    execution,
+                )
+            }
+            DraftExecutionMode::InBand => {
+                let proposal = if crate::frontend::iteration_scheduler::shared_drafts::enabled() {
+                    self.iteration_scheduler
+                        .execute_draft_timed(
+                            crate::runtime_state::draft_batch::RuntimeDraftRequest::dflash(
+                                owned_session_id,
+                                anchor,
+                                limit,
+                                base_position,
+                            ),
+                            request.cancellation,
+                        )?
+                        .value
+                } else {
+                    self.iteration_scheduler
+                        .execute_independent_draft("dflash-propose", move |runtime| {
+                            runtime
+                                .dflash_propose(&owned_session_id, anchor, limit)
+                                .map_err(openai_backend_error)
+                        })?
+                        .map(skippy_runtime::DraftProposal::from)
+                };
+                let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
+                if let Some(dflash) = state.dflash.as_mut() {
+                    dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
                 }
-                DraftExecutionMode::InBand => {
-                    let proposal = if crate::frontend::iteration_scheduler::shared_drafts::enabled()
-                    {
-                        self.iteration_scheduler
-                            .execute_draft_timed(
-                                crate::runtime_state::draft_batch::RuntimeDraftRequest::dflash(
-                                    owned_session_id,
-                                    anchor,
-                                    limit,
-                                    base_position,
-                                ),
-                                request.cancellation,
-                            )?
-                            .value
-                    } else {
-                        self.iteration_scheduler
-                            .execute_independent_draft("dflash-propose", move |runtime| {
-                                runtime
-                                    .dflash_propose(&owned_session_id, anchor, limit)
-                                    .map_err(openai_backend_error)
-                            })?
-                            .map(skippy_runtime::DraftProposal::from)
-                    };
-                    let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
-                    if let Some(dflash) = state.dflash.as_mut() {
-                        dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
-                    }
-                    let Some(proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty())
-                    else {
-                        return Ok(DFlashSpanProgress::NotUsed);
-                    };
-                    let mut verify_inputs = Vec::with_capacity(proposal.tokens.len() + 1);
-                    verify_inputs.push(state.current);
-                    verify_inputs.extend_from_slice(&proposal.tokens);
-                    let Some(execution) = self.execute_local_linear_proposal_inner(
-                        exec_params,
-                        &proposal.tokens,
-                        &verify_inputs,
-                        request.cancellation,
-                        emit_token,
-                    )?
-                    else {
-                        return Ok(DFlashSpanProgress::NotUsed);
-                    };
-                    (
-                        proposal.tokens.len(),
-                        verify_inputs.len(),
-                        proposal.compute_us,
-                        draft_micros,
-                        execution,
-                    )
-                }
-            };
+                let Some(proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty()) else {
+                    return Ok(DFlashSpanProgress::NotUsed);
+                };
+                let mut verify_inputs = Vec::with_capacity(proposal.tokens.len() + 1);
+                verify_inputs.push(state.current);
+                verify_inputs.extend_from_slice(&proposal.tokens);
+                let verify_channel = state.dflash.as_ref().map(|d| &d.verify_channel);
+                let Some(execution) = self.execute_local_linear_proposal_inner(
+                    exec_params,
+                    &proposal.tokens,
+                    &verify_inputs,
+                    verify_channel,
+                    request.cancellation,
+                    emit_token,
+                )?
+                else {
+                    return Ok(DFlashSpanProgress::NotUsed);
+                };
+                (
+                    proposal.tokens.len(),
+                    verify_inputs.len(),
+                    proposal.compute_us,
+                    draft_micros,
+                    0.0,
+                    execution,
+                )
+            }
+        };
         if let Some(dflash) = state.dflash.as_mut() {
+            dflash.last_overlap_waves = execution.overlap_waves;
+            dflash.pending_off_primary = execution.piggybacked_off_primary.take();
+            dflash.capture_paused_sent = false;
             let accepted = record_window(&mut dflash.stats, draft_tokens, verify_rows, &execution);
             dflash.backoff.record_window(accepted);
             if let Some(adaptive) = dflash.adaptive.as_mut() {
                 let current_load = self.generation_limit.generation_load();
-                let (verify_cost, draft_cost) = if adaptive.service_cost {
-                    (execution.compute_share_us as f64, draft_compute_us as f64)
+                let (verify_cost, draft_cost, repair_cost) = if adaptive.service_cost {
+                    (
+                        execution.verify_share_us as f64,
+                        draft_compute_us as f64,
+                        execution.finish_repair_us as f64,
+                    )
                 } else {
                     (
-                        (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
+                        execution.verification_elapsed_us as f64,
                         draft_micros,
+                        execution.repair_elapsed_us as f64,
                     )
                 };
                 adaptive.record_at_load(
@@ -664,11 +779,20 @@ impl StageOpenAiBackend {
                     draft_cost,
                     draft_tokens,
                     accepted,
+                    SpeculativeCycleCosts {
+                        off_primary_queue_micros,
+                        head_project_micros: execution.head_project_us as f64,
+                        coalesce_wait_micros: execution.coalesce_wait_us as f64,
+                        repair_micros: repair_cost,
+                    },
                 );
             }
         }
         apply_committed_tokens(state, &execution)?;
         if execution.reached_stop || state.decoded_tokens >= request.max_tokens as usize {
+            if let Some(dflash) = state.dflash.as_mut() {
+                dflash.pending_off_primary = None;
+            }
             Ok(DFlashSpanProgress::Stop)
         } else {
             Ok(DFlashSpanProgress::Continue)
@@ -742,7 +866,7 @@ mod tests {
             blocks.serial_started.is_some(),
             "wall time must not consume a service sample"
         );
-        blocks.finish_serial_compute(load(1, 0), 100.0);
+        blocks.finish_serial_compute(load(1, 0), 1, 100.0);
         assert!(blocks.serial_started.is_none());
         assert!(
             !policy
@@ -752,7 +876,7 @@ mod tests {
                 .is_some_and(skippy_scheduler::BlockCost::serial_measured)
         );
         blocks.serial_started = Some(Instant::now());
-        blocks.finish_serial_compute(load(1, 0), 100.0);
+        blocks.finish_serial_compute(load(1, 0), 1, 100.0);
         assert!(
             policy
                 .lock()
@@ -761,7 +885,7 @@ mod tests {
                 .is_some_and(skippy_scheduler::BlockCost::serial_measured)
         );
         blocks.serial_started = Some(Instant::now());
-        blocks.finish_serial_compute(load(2, 1), 5000.0);
+        blocks.finish_serial_compute(load(2, 1), 2, 5000.0);
         assert!(blocks.serial_started.is_none());
         assert!(
             !policy
@@ -964,6 +1088,10 @@ mod tests {
             adaptive: None,
             speculating_guard: None,
             off_primary_guard: None,
+            verify_channel: SpeculativeSessionChannel::new(),
+            pending_off_primary: None,
+            last_overlap_waves: None,
+            capture_paused_sent: false,
             stats: InferenceSpeculativeStats::default(),
         };
 
@@ -972,6 +1100,128 @@ mod tests {
         let uncapped = state(15).capped_to_batch(2048).expect("block fits");
         assert_eq!(uncapped.max_draft_tokens, 15);
         assert!(state(15).capped_to_batch(1).is_none());
+    }
+
+    #[test]
+    fn cohort_pure_serial_baseline_ignores_staggered_single_lane_probes() {
+        let policy = test_policy();
+        let path = PathBuf::from("/test/cohort-pure-serial.gguf");
+        let bucket = skippy_scheduler::SpeculativeBucketKey::new(
+            SpeculativeModelKey::new(path.clone()),
+            SpeculativeCostDomain::OffPrimaryWave,
+            nz(4),
+        );
+        let mut blocks = AdaptiveBlocks::new(
+            path,
+            SpeculativeCostDomain::OffPrimaryWave,
+            Arc::clone(&policy),
+            load(4, 0),
+            true,
+            true,
+            DraftExecutionMode::OffPrimary,
+        );
+
+        blocks.serial_started = Some(Instant::now());
+        blocks.finish_serial_compute(load(4, 0), 1, 5_000.0);
+        assert!(blocks.serial_started.is_none());
+        assert!(
+            !policy
+                .lock()
+                .unwrap()
+                .cost_for_bucket(&bucket)
+                .is_some_and(skippy_scheduler::BlockCost::serial_measured),
+            "1-lane probe must not enter lanes=4 serial baseline"
+        );
+
+        for _ in 0..4 {
+            blocks.serial_started = Some(Instant::now());
+            blocks.finish_serial_compute(load(4, 0), 4, 250.0);
+        }
+        assert!(
+            policy
+                .lock()
+                .unwrap()
+                .cost_for_bucket(&bucket)
+                .is_some_and(skippy_scheduler::BlockCost::serial_measured),
+            "cohort-pure batch_size=4 samples should measure lanes=4 serial baseline"
+        );
+    }
+
+    #[test]
+    fn paused_capture_gating_and_full_cycle_cost_wiring() {
+        let policy = test_policy();
+        let path = PathBuf::from("/test/paused-capture-cycle-costs.gguf");
+        let bucket = skippy_scheduler::SpeculativeBucketKey::new(
+            SpeculativeModelKey::new(path.clone()),
+            SpeculativeCostDomain::OffPrimaryWave,
+            nz(2),
+        );
+        let mut blocks = AdaptiveBlocks::new(
+            path,
+            SpeculativeCostDomain::OffPrimaryWave,
+            Arc::clone(&policy),
+            load(2, 0),
+            true,
+            true,
+            DraftExecutionMode::OffPrimary,
+        );
+        blocks.set_cycle_context(Some(OffPrimaryCycleContext {
+            effective_model_slots: nz(2),
+            overlap_waves: nz(2),
+        }));
+        for rows in [3, 5, 3, 5] {
+            blocks.record_at_load(
+                load(2, 0),
+                rows,
+                90_000.0,
+                1_500.0,
+                rows - 1,
+                0,
+                SpeculativeCycleCosts {
+                    off_primary_queue_micros: 400.0,
+                    head_project_micros: 200.0,
+                    coalesce_wait_micros: 300.0,
+                    repair_micros: 100.0,
+                },
+            );
+        }
+        for _ in 0..4 {
+            blocks.serial_started = Some(Instant::now());
+            blocks.finish_serial_compute(load(2, 0), 2, 10_000.0);
+        }
+
+        let guard = policy.lock().unwrap();
+        let cost = guard.cost_for_bucket(&bucket).expect("bucket recorded");
+        assert!((cost.off_primary_queue_micros() - 400.0).abs() < 1e-6);
+        assert!((cost.head_project_micros() - 200.0).abs() < 1e-6);
+        assert!((cost.coalesce_wait_micros() - 300.0).abs() < 1e-6);
+        assert!((cost.repair_micros() - 100.0).abs() < 1e-6);
+        drop(guard);
+
+        let mut state = DFlashDecodeState {
+            max_draft_tokens: 4,
+            draft_mode: DraftExecutionMode::OffPrimary,
+            backoff: DFlashBackoff::default(),
+            adaptive: Some(blocks),
+            speculating_guard: None,
+            off_primary_guard: None,
+            verify_channel: SpeculativeSessionChannel::new(),
+            pending_off_primary: None,
+            last_overlap_waves: None,
+            capture_paused_sent: false,
+            stats: InferenceSpeculativeStats::default(),
+        };
+
+        assert_eq!(state.adaptive.as_mut().unwrap().next_drafts(4), 0);
+        assert_eq!(state.take_capture_paused_update(), Some(true));
+        assert_eq!(state.take_capture_paused_update(), None);
+
+        let pre_probe_step = ADAPTIVE_PROBE_INTERVAL as usize - 1;
+        for _ in 1..pre_probe_step {
+            assert_eq!(state.adaptive.as_mut().unwrap().next_drafts(4), 0);
+        }
+        assert!(!state.adaptive.as_ref().unwrap().drafting_paused());
+        assert_eq!(state.take_capture_paused_update(), Some(false));
     }
 
     fn serial_run(backoff: &mut DFlashBackoff) -> usize {
@@ -1020,7 +1270,12 @@ mod tests {
             repair_elapsed_us: 0,
             runtime_lock_wait_us: 0,
             runtime_lock_hold_us: 0,
-            compute_share_us: 0,
+            verify_share_us: 0,
+            head_project_us: 0,
+            coalesce_wait_us: 0,
+            finish_repair_us: 0,
+            overlap_waves: None,
+            piggybacked_off_primary: None,
             runtime_lock_acquires: 1,
         }
     }

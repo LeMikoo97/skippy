@@ -231,6 +231,7 @@ impl Drop for UncommittedOffPrimaryDraft {
 /// GPU runtime mutex.
 pub trait PreparedOffPrimaryDraft: Send {
     fn draft_row_count(&self) -> usize;
+    fn set_max_drafts(&mut self, max_drafts: usize);
     fn execute(self: Box<Self>, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft;
 }
 
@@ -246,9 +247,28 @@ impl OffPrimaryDraftJob {
         self.0.draft_row_count()
     }
 
+    pub fn set_max_drafts(&mut self, max_drafts: usize) {
+        self.0.set_max_drafts(max_drafts);
+    }
+
     pub fn execute(self, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft {
         self.0.execute(cancel)
     }
+}
+
+/// Directive for whether post-verify commit should also prepare the next
+/// off-primary draft proposal while `&mut RuntimeState` is still held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextOffPrimaryPrepare {
+    Skip,
+    Prepare { max_drafts: NonZeroUsize },
+}
+
+/// Off-primary draft proposal prepared immediately after a verify window commits.
+pub struct PiggybackedOffPrimaryDraft {
+    pub anchor: i32,
+    pub anchor_position: u64,
+    pub job: OffPrimaryDraftJob,
 }
 
 /// Lock-free telemetry provider reporting off-primary queue occupancy and ETA.
@@ -402,5 +422,46 @@ mod tests {
         assert_eq!(ok.width(), width);
         assert_eq!(ok.vocabulary(), vocab);
         assert_eq!(ok.as_slice().len(), 6);
+    }
+
+    #[test]
+    fn off_primary_job_set_max_drafts_updates_draft_row_count() {
+        struct DummyPrepared {
+            max_drafts: usize,
+        }
+        impl PreparedOffPrimaryDraft for DummyPrepared {
+            fn draft_row_count(&self) -> usize {
+                self.max_drafts
+            }
+            fn set_max_drafts(&mut self, max_drafts: usize) {
+                self.max_drafts = max_drafts;
+            }
+            fn execute(
+                self: Box<Self>,
+                _cancel: Option<&AtomicBool>,
+            ) -> UncommittedOffPrimaryDraft {
+                UncommittedOffPrimaryDraft::new(
+                    1,
+                    1,
+                    0,
+                    0,
+                    Arc::new(CountingAbort::new()),
+                    0,
+                    true,
+                    false,
+                    false,
+                    None,
+                    Ok(None),
+                    0,
+                )
+            }
+        }
+
+        let mut job = OffPrimaryDraftJob::new(Box::new(DummyPrepared { max_drafts: 8 }));
+        assert_eq!(job.draft_row_count(), 8);
+        job.set_max_drafts(4);
+        assert_eq!(job.draft_row_count(), 4);
+        let outcome = job.execute(None);
+        drop(outcome);
     }
 }

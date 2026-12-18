@@ -275,6 +275,10 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
         if self.can_propose { self.max_drafts } else { 0 }
     }
 
+    fn set_max_drafts(&mut self, max_drafts: usize) {
+        self.max_drafts = max_drafts;
+    }
+
     fn execute(self: Box<Self>, cancel: Option<&AtomicBool>) -> UncommittedOffPrimaryDraft {
         let abort: Arc<dyn OffPrimaryLaneAbort> =
             Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
