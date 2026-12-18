@@ -188,10 +188,11 @@ jobs:
       code: ${{ steps.release.outputs.verified != 'true' && (github.event_name == 'workflow_run' && steps.fork.outputs.code == 'true' || github.event_name != 'workflow_run' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id) && (!github.event.pull_request || steps.paths.outputs.code == 'true' || (github.event_name == 'pull_request' && steps.paths.outputs.packages == 'true'))) }}
       packages: ${{ steps.release.outputs.verified != 'true' && ((github.event_name == 'workflow_run' && steps.fork.outputs.packages == 'true') || (github.event_name == 'pull_request_target' && steps.paths.outputs.packages == 'true') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.main_base.outputs.force == 'true' || steps.paths.outputs.packages == 'true' || steps.paths.outputs.inference == 'true' || steps.paths.outputs.packaging == 'true' || steps.paths.outputs.native == 'true'))) }}
       # The quality canary runs the CPU checkpoint CTest subset for a
-      # same-repository PR that changes native paths, and for an approved fork
+      # same-repository PR that changes native paths that also count as code
+      # (Quality canary only runs when code is true), and for an approved fork
       # PR that changes code: fork routes carry no native decision. The full
       # native contract job stays on main and full profiles.
-      native_tests: ${{ steps.release.outputs.verified != 'true' && ((github.event_name == 'pull_request_target' && steps.paths.outputs.native == 'true') || (github.event_name == 'workflow_run' && steps.fork.outputs.code == 'true')) }}
+      native_tests: ${{ steps.release.outputs.verified != 'true' && ((github.event_name == 'pull_request_target' && steps.paths.outputs.native == 'true' && steps.paths.outputs.code == 'true') || (github.event_name == 'workflow_run' && steps.fork.outputs.code == 'true')) }}
       native: ${{ steps.release.outputs.verified != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.main_base.outputs.force == 'true' || steps.paths.outputs.native == 'true') }}
     steps:
       - name: Verify the approved-fork caller and current source
