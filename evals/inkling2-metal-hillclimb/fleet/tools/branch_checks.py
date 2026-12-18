@@ -81,7 +81,7 @@ def main():
     ok = True
     core = [p for p in listing('llama_cpp/patches') if p.endswith('.patch')]
     err = numbered(core, r'^([0-9]{4})-.+\.patch$') or series('llama_cpp/patches/model_support', r'^([0-9]{4})-[a-z0-9][a-z0-9.-]*\.patch$') \
-        or series('llama_cpp/patches/generated', r'^([0-9]{4})-family-[a-z0-9.-]+(--[a-z0-9.-]*)*\.patch$')
+        or series('llama_cpp/patches/generated', r'^([0-9]{4})-family-[a-z0-9.-]+\.patch$')
     n_ms = sum(p.endswith('.patch') for p in listing('llama_cpp/patches/model_support'))
     n_gen = sum(p.endswith('.patch') for p in listing('llama_cpp/patches/generated'))
     print('1 queue numbering       %s - core %d (0001-%04d), model_support %d, generated %d%s' % (

@@ -13,7 +13,9 @@ The co-tenant of the M6 a (a resident colima VM of another workstream) is never 
 own V3/V4 business. Every job carries its own old-d0 arm, so a node's numbers are self-contained.
 """
 import json
+from pathlib import Path
 import sys
+import tempfile
 
 M6_NODES = ['macmini-2x4jx1', 'macmini-gq7vhw']       # the M6 b first (round 33, 37), then the M6 a
 M6_HW = 'M6-24GB'                                     # both are Mac mini Mac18,5 with 24 GB
@@ -43,14 +45,10 @@ def selftest():
     view = {'jobs': [{'id': 'job_a', 'status': 'running', 'machine_node': 'macmini-gq7vhw', 'started_at': '2026-12-14T11:45:50.1Z', 'name': 'CI x' * 30, 'env': {'SECRET': 'x'}},
                      {'id': 'job_b', 'status': 'queued', 'machine_node': None, 'name': 'unplaced'},
                      {'id': 'job_c', 'status': 'running', 'machine_node': 'macmini-2x4jx1', 'started_at': '2026-12-14T11:46:18.9Z', 'name': 'skippy-inkling2-m6bns-c7-m6b'}]}
-    import tempfile
-    import os
-    p = tempfile.mktemp()
-    open(p, 'w').write(json.dumps(view))
-    try:
+    with tempfile.TemporaryDirectory() as directory:
+        p = Path(directory) / 'view.json'
+        p.write_text(json.dumps(view), encoding='utf-8')
         rows = node_rows(p)
-    finally:
-        os.unlink(p)
     assert [n for n in rows if rows[n]] == M6_NODES and [r[0] for r in rows['macmini-gq7vhw']] == ['job_a'], 'one row per M6 node'
     assert len(rows['macmini-gq7vhw'][0][3]) == 60 and rows['macmini-2x4jx1'][0][2] == '2026-12-14T11:46:18', 'name cut, time cut'
     assert all(len(r) == 4 for n in rows for r in rows[n]), 'whitelisted fields only'
