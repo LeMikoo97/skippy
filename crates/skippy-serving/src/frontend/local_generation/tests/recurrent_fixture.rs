@@ -256,7 +256,9 @@ fn recurrent_prefill_can_use_its_context_without_a_decode_batch_reserve() -> Res
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |token| {
             output.push(token);

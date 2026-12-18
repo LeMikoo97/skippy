@@ -34,9 +34,10 @@ pub(crate) struct VerifyStopContract {
 }
 
 impl VerifyStopContract {
-    pub(crate) const fn conservative() -> Self {
+    #[cfg(test)]
+    pub(crate) const fn conservative_for(sampling: &SamplingConfig) -> Self {
         Self {
-            stop_on_eog: true,
+            stop_on_eog: !sampling.ignore_eos,
             can_stop_on_non_eog: true,
         }
     }
@@ -47,12 +48,6 @@ impl VerifyStopContract {
 
     pub(crate) const fn allows_folded_recurrent_trim(self) -> bool {
         !self.can_stop_on_non_eog
-    }
-}
-
-impl Default for VerifyStopContract {
-    fn default() -> Self {
-        Self::conservative()
     }
 }
 

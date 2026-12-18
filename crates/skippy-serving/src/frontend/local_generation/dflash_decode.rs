@@ -569,7 +569,7 @@ impl StageOpenAiBackend {
                         )?;
                         return Ok(DFlashSpanProgress::NotUsed);
                     }
-                    let verify_rows = draft_tokens + 1;
+                    let verify_rows = draft_tokens.saturating_add(1);
                     let Some(execution) = self.execute_local_linear_proposal_pending(
                     exec_params,
                     crate::frontend::iteration_scheduler::shared_verification::PendingDraftProjection {

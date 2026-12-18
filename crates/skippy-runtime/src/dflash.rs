@@ -223,6 +223,8 @@ pub(crate) struct DFlashDraft {
     batch: DraftBatch,
     #[cfg(target_os = "macos")]
     ane: Option<Arc<AneDraft>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    native_head_projection: bool,
     backend_readout: Option<backend_readout::BackendReadout>,
     device_features: Option<device_features::DeviceFeatures>,
 }
@@ -306,6 +308,7 @@ impl DFlashDraft {
             device_features: None,
             #[cfg(target_os = "macos")]
             ane: None,
+            native_head_projection: false,
         };
         // From here the Drop impl owns the native handles.
         draft.configure(
@@ -1078,16 +1081,25 @@ pub(crate) struct DFlashSessionLink {
     /// Hold back the next decode's feature rows until the next proposal.
     defer_next_ingest: bool,
     pending: Option<PendingIngest>,
+    last_known_generation: Option<u64>,
 }
 
 impl DFlashSessionLink {
     pub(crate) fn new(draft: &Arc<Mutex<DFlashDraft>>, seq_id: i32) -> Option<Self> {
-        let (owns_lane, input_layer, feature_width) = {
+        let (owns_lane, input_layer, feature_width, last_known_generation) = {
             let draft = lock_draft(draft);
+            #[cfg(target_os = "macos")]
+            let lane_generation = draft
+                .ane
+                .as_ref()
+                .and_then(|ane| ane.lane_generation(seq_id).ok());
+            #[cfg(not(target_os = "macos"))]
+            let lane_generation = None;
             (
                 draft.owns_lane(seq_id),
                 draft.input_layer.map(|layer| (layer, draft.n_embd_target)),
                 draft.n_embd_target,
+                lane_generation,
             )
         };
         owns_lane.then(|| Self {
@@ -1099,6 +1111,7 @@ impl DFlashSessionLink {
             stats: DFlashDraftStats::default(),
             defer_next_ingest: false,
             pending: None,
+            last_known_generation,
         })
     }
 
@@ -1114,6 +1127,7 @@ impl DFlashSessionLink {
             stats: DFlashDraftStats::default(),
             defer_next_ingest: false,
             pending: None,
+            last_known_generation: None,
         }
     }
 
@@ -1123,10 +1137,50 @@ impl DFlashSessionLink {
         Some(operation(&mut draft, self.seq_id))
     }
 
+    #[cfg(target_os = "macos")]
+    fn current_ane_generation(&self) -> Option<u64> {
+        let draft = self.draft.upgrade()?;
+        let ane = lock_draft(&draft).ane.clone()?;
+        ane.lane_generation(self.seq_id).ok()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn current_ane_generation(&self) -> Option<u64> {
+        None
+    }
+
+    fn refresh_ane_generation(&mut self) {
+        self.last_known_generation = self.current_ane_generation();
+    }
+
+    fn reconcile_ane_generation_with(&mut self, current_gen: u64, target_position: u64) -> bool {
+        let changed = self
+            .last_known_generation
+            .is_some_and(|known| known != current_gen);
+        if changed {
+            self.pending = None;
+            self.context.cleared(target_position);
+        }
+        self.last_known_generation = Some(current_gen);
+        changed
+    }
+
+    fn reconcile_ane_generation(&mut self, target_position: u64) -> bool {
+        let Some(current_gen) = self.current_ane_generation() else {
+            return false;
+        };
+        self.reconcile_ane_generation_with(current_gen, target_position)
+    }
+
     /// Injects held-back feature rows. Every operation that reads or changes
     /// the draft cache calls this first, so the cache always sees the rows in
     /// decode order.
-    fn flush_pending(&mut self) {
+    fn flush_pending(&mut self, target_position: Option<u64>) {
+        if let Some(position) = target_position
+            && self.reconcile_ane_generation(position)
+        {
+            return;
+        }
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -1142,6 +1196,7 @@ impl DFlashSessionLink {
             }
             injected
         });
+        self.refresh_ane_generation();
         // Only decode rows are deferred.
         self.record_ingest(started);
         self.finish_ingest(injected, pending.end);
@@ -1321,10 +1376,15 @@ impl StageSession {
             let Some(draft) = link.draft.upgrade() else {
                 return Ok(None);
             };
-            let Some(ane) = lock_draft(&draft).ane.clone() else {
-                return Ok(None);
+            let (ane, native_head_projection) = {
+                let locked = lock_draft(&draft);
+                let Some(ane) = locked.ane.clone() else {
+                    return Ok(None);
+                };
+                (ane, locked.native_head_projection)
             };
             let lane_generation = ane.lane_generation(link.seq_id)?;
+            link.reconcile_ane_generation_with(lane_generation, anchor_position);
             let pending = link.pending.take();
             let pending_clear_from = pending
                 .as_ref()
@@ -1341,6 +1401,7 @@ impl StageSession {
             Ok(Some(OffPrimaryDraftJob::new(Box::new(
                 ane::PreparedAneDraft {
                     ane,
+                    native_head_projection,
                     seq_id: link.seq_id,
                     lane_generation,
                     anchor,
@@ -1373,8 +1434,16 @@ impl StageSession {
             drop(draft);
             return (None, compute_us);
         };
-        let (seq_id, generation, abort, anchor_position, ingest_receipt, output, compute_us) =
-            draft.disarm_and_take();
+        let (
+            seq_id,
+            generation,
+            abort,
+            anchor_position,
+            had_pending_ingest,
+            ingest_receipt,
+            output,
+            compute_us,
+        ) = draft.disarm_and_take();
         if let Some(receipt) = ingest_receipt {
             link.stats.ingests += 1;
             link.stats.ingest_us = link.stats.ingest_us.saturating_add(receipt.ingest_us);
@@ -1394,9 +1463,12 @@ impl StageSession {
                 Some(body)
             }
             Ok(None) => {
-                if ingest_receipt.is_none() && link.context.can_propose(anchor_position) {
+                if ingest_receipt.is_none()
+                    && (had_pending_ingest || link.context.can_propose(anchor_position))
+                {
                     abort.abort_lane(seq_id, generation);
                     link.context.cleared(anchor_position);
+                    link.refresh_ane_generation();
                 }
                 None
             }
@@ -1406,6 +1478,7 @@ impl StageSession {
                 ));
                 abort.abort_lane(seq_id, generation);
                 link.context.cleared(anchor_position);
+                link.refresh_ane_generation();
                 None
             }
         };
@@ -1413,14 +1486,30 @@ impl StageSession {
         (committed_output, compute_us)
     }
 
-    /// Aborts an uncommitted off-primary draft, marking the session's draft
-    /// context dirty from its anchor position before dropping the RAII guard so
-    /// the backend lane is cleared for its captured generation.
+    /// Aborts an uncommitted off-primary draft. Drops the RAII guard first and
+    /// clears session pending/context only when the abort cleared the lane,
+    /// an external generation mismatch is detected, or the draft is non-ANE.
     pub fn dflash_abort_off_primary_draft(&mut self, draft: UncommittedOffPrimaryDraft) {
-        if let Some(link) = self.dflash.as_mut() {
-            link.context.mark_dirty_from(draft.anchor_position());
-        }
+        let anchor_position = draft.anchor_position();
+        let gen_before = self
+            .dflash
+            .as_ref()
+            .and_then(DFlashSessionLink::current_ane_generation);
         drop(draft);
+        if let Some(link) = self.dflash.as_mut() {
+            let gen_after = link.current_ane_generation();
+            let should_clear = match (gen_before, gen_after) {
+                (Some(before), Some(after)) => {
+                    before != after || link.last_known_generation != Some(after)
+                }
+                _ => true,
+            };
+            if should_clear {
+                link.pending = None;
+                link.context.cleared(anchor_position);
+            }
+            link.last_known_generation = gen_after;
+        }
     }
 
     /// Drafts tokens that follow `anchor` at `anchor_position`, for a split
@@ -1448,7 +1537,7 @@ impl StageSession {
         let started = Instant::now();
         // Rows held back for this proposal go in first; their time is part
         // of this block's draft time.
-        link.flush_pending();
+        link.flush_pending(Some(anchor_position));
         link.stats.proposals += 1;
         // A draft missing any earlier target row proposes noise; the target
         // decodes this step serially instead.
@@ -1479,6 +1568,7 @@ impl StageSession {
             }
             tokens
         });
+        link.refresh_ane_generation();
         let tokens = match tokens {
             Some(Ok(tokens)) => {
                 link.context.truncated(anchor_position);
@@ -1571,12 +1661,13 @@ impl StageSession {
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
-        link.flush_pending();
+        link.flush_pending(end);
         let defer = std::mem::take(&mut link.defer_next_ingest);
         let count = u64::try_from(span_count).unwrap_or(u64::MAX);
         let Some(end) = end.filter(|end| *end >= count) else {
             write_native_log_note("dflash feature injection skipped: target position unknown");
             link.with_draft(|draft, seq_id| draft.clear(seq_id));
+            link.refresh_ane_generation();
             link.context.lose(count);
             return;
         };
@@ -1626,6 +1717,7 @@ impl StageSession {
                 }
                 Some(Err(error)) => {
                     link.with_draft(|draft, seq_id| draft.clear(seq_id));
+                    link.refresh_ane_generation();
                     link.finish_ingest(Some(Err(error)), end);
                     return;
                 }
@@ -1644,6 +1736,7 @@ impl StageSession {
             }
             injected
         });
+        link.refresh_ane_generation();
         if phase == TargetPhase::Decode {
             link.record_ingest(started);
         }
@@ -1668,6 +1761,7 @@ impl StageSession {
         link.pending = None;
         link.defer_next_ingest = false;
         link.with_draft(|draft, seq_id| draft.clear(seq_id));
+        link.refresh_ane_generation();
         let count = u64::try_from(rows).unwrap_or(u64::MAX);
         match end.filter(|end| *end >= count) {
             Some(end) => link.context.restarted_at(end),
@@ -1687,17 +1781,19 @@ impl StageSession {
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
-        link.flush_pending();
+        link.flush_pending(position);
         match position.and_then(|position| i32::try_from(position).ok().map(|p| (position, p))) {
             Some((position, _native)) => {
                 if let Some(clear_from) = link.context.take_clear_for_rewind(position) {
                     let clear_native = i32::try_from(clear_from).unwrap_or(i32::MAX);
                     link.with_draft(|draft, seq_id| draft.truncate(seq_id, clear_native));
                 }
+                link.refresh_ane_generation();
                 link.context.truncated(position);
             }
             None => {
                 link.with_draft(|draft, seq_id| draft.clear(seq_id));
+                link.refresh_ane_generation();
                 link.context.lose(0);
             }
         }
@@ -1738,11 +1834,12 @@ impl StageSession {
             if !Arc::ptr_eq(&draft_arc, &lane_draft) {
                 continue;
             }
-            link.flush_pending();
+            link.flush_pending(Some(entry.base));
             link.defer_next_ingest = false;
             let count = u64::try_from(entry.accepted_rows).unwrap_or(u64::MAX);
             let Some(end) = entry.base.checked_add(count) else {
                 link.with_draft(|draft, seq_id| draft.clear(seq_id));
+                link.refresh_ane_generation();
                 link.context.lose(count);
                 continue;
             };
@@ -1753,11 +1850,13 @@ impl StageSession {
             let clear_from = link.context.take_clear_for_ingest(truncate_from);
             let Ok(start_i32) = i32::try_from(entry.base) else {
                 link.with_draft(|draft, seq_id| draft.clear(seq_id));
+                link.refresh_ane_generation();
                 link.context.lose(count);
                 continue;
             };
             let Ok(end_i32) = i32::try_from(end) else {
                 link.with_draft(|draft, seq_id| draft.clear(seq_id));
+                link.refresh_ane_generation();
                 link.context.lose(count);
                 continue;
             };
@@ -1775,52 +1874,83 @@ impl StageSession {
             return;
         }
         let started = Instant::now();
-        let injected: Result<()> = {
+        let lane_results: Vec<Result<()>> = {
             let mut draft = lock_draft(&draft_arc);
-            for lane in &planned {
-                if let Some(from) = lane.clear_from {
-                    draft.truncate(lane.seq_id, i32::try_from(from).unwrap_or(i32::MAX));
-                }
-            }
-            let result = if let Some(device) = draft.device_features.as_mut() {
-                let device_lanes: Result<Vec<_>> = planned
+            #[cfg(target_os = "macos")]
+            let is_ane = draft.ane.is_some();
+            #[cfg(not(target_os = "macos"))]
+            let is_ane = false;
+            if is_ane {
+                planned
                     .iter()
                     .map(|lane| {
-                        Ok(device_features::DeviceIngestLane {
-                            seq_id: SeqId::new(lane.seq_id)
-                                .context("draft seq_id must be non-negative")?,
-                            first_row: lane.first_row,
-                            positions: &lane.positions,
-                        })
+                        if let Some(from) = lane.clear_from {
+                            draft.truncate(lane.seq_id, i32::try_from(from).unwrap_or(i32::MAX));
+                        }
+                        let res = if lane.positions.is_empty() {
+                            Ok(())
+                        } else {
+                            draft.ingest(lane.seq_id, lane.first_row, &lane.positions, None)
+                        };
+                        if res.is_err() {
+                            draft.clear(lane.seq_id);
+                        }
+                        res
                     })
-                    .collect();
-                device_lanes.and_then(|lanes| device.ingest_batch(&lanes).map(|_| ()))
+                    .collect()
             } else {
-                let host_lanes: Vec<(i32, usize, Vec<i32>)> = planned
-                    .iter()
-                    .map(|lane| (lane.seq_id, lane.first_row, lane.positions.clone()))
-                    .collect();
-                draft.ingest_host_batch(&host_lanes)
-            };
-            if result.is_err() {
                 for lane in &planned {
-                    draft.clear(lane.seq_id);
+                    if let Some(from) = lane.clear_from {
+                        draft.truncate(lane.seq_id, i32::try_from(from).unwrap_or(i32::MAX));
+                    }
                 }
+                let result = if let Some(device) = draft.device_features.as_mut() {
+                    let device_lanes: Result<Vec<_>> = planned
+                        .iter()
+                        .map(|lane| {
+                            Ok(device_features::DeviceIngestLane {
+                                seq_id: SeqId::new(lane.seq_id)
+                                    .context("draft seq_id must be non-negative")?,
+                                first_row: lane.first_row,
+                                positions: &lane.positions,
+                            })
+                        })
+                        .collect();
+                    device_lanes.and_then(|lanes| device.ingest_batch(&lanes).map(|_| ()))
+                } else {
+                    let host_lanes: Vec<(i32, usize, Vec<i32>)> = planned
+                        .iter()
+                        .map(|lane| (lane.seq_id, lane.first_row, lane.positions.clone()))
+                        .collect();
+                    draft.ingest_host_batch(&host_lanes)
+                };
+                if result.is_err() {
+                    for lane in &planned {
+                        draft.clear(lane.seq_id);
+                    }
+                }
+                planned
+                    .iter()
+                    .map(|_| match &result {
+                        Ok(()) => Ok(()),
+                        Err(error) => Err(anyhow!("{error:#}")),
+                    })
+                    .collect()
             }
-            result
         };
         let elapsed_share = elapsed_us(started) / planned.len().max(1) as u64;
-        for lane in planned {
+        for (lane, lane_result) in planned.into_iter().zip(lane_results) {
             let link = entries[lane.entry_index]
                 .session
                 .dflash
                 .as_mut()
                 .expect("checked attached draft");
+            link.refresh_ane_generation();
             link.stats.ingests += 1;
             link.stats.ingest_us = link.stats.ingest_us.saturating_add(elapsed_share);
-            match &injected {
+            match lane_result {
                 Ok(()) => link.finish_ingest(Some(Ok(())), lane.end),
-                Err(error) => link.finish_ingest(Some(Err(anyhow!("{error:#}"))), lane.end),
+                Err(error) => link.finish_ingest(Some(Err(error)), lane.end),
             }
         }
     }
@@ -1844,6 +1974,7 @@ impl StageSession {
         link.pending = None;
         link.defer_next_ingest = false;
         link.with_draft(|draft, seq_id| draft.clear(seq_id));
+        link.refresh_ane_generation();
         match position {
             Some(position) => {
                 if position > 0 {
@@ -2066,13 +2197,7 @@ impl StageModel {
                     .ensure_output_head_projector_with_ctx(target_ctx.cast_mut().cast());
             }
         }
-        let probe = self.create_session()?;
-        let target_ctx: *mut Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(probe.raw) }.cast();
-        if target_ctx.is_null() {
-            bail!("target session has no llama context");
-        }
-        self.inner.ensure_output_head_projector_with_ctx(target_ctx)
+        Ok(false)
     }
 
     /// Projects `[rows, width]` hidden states from a body-only draft into

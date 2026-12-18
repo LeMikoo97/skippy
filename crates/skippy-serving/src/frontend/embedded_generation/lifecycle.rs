@@ -430,7 +430,7 @@ impl StageOpenAiBackend {
                 hook_runtime: request.hook_runtime,
                 cancellation: request.cancellation,
                 ids: request.ids,
-                stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+                stop_contract: request.stop_contract,
             },
             on_token,
         )

@@ -104,6 +104,7 @@ pub struct UncommittedOffPrimaryDraft {
     generation: u64,
     abort: Arc<dyn OffPrimaryLaneAbort>,
     anchor_position: u64,
+    had_pending_ingest: bool,
     ingest_receipt: Option<OffPrimaryIngestReceipt>,
     output: Result<Option<OffPrimaryDraftOutput>>,
     compute_us: u64,
@@ -113,11 +114,16 @@ pub struct UncommittedOffPrimaryDraft {
 
 impl UncommittedOffPrimaryDraft {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "crate-internal constructor capturing all RAII-guarded off-primary outcome fields"
+    )]
     pub(crate) fn new(
         seq_id: i32,
         generation: u64,
         abort: Arc<dyn OffPrimaryLaneAbort>,
         anchor_position: u64,
+        had_pending_ingest: bool,
         ingest_receipt: Option<OffPrimaryIngestReceipt>,
         output: Result<Option<OffPrimaryDraftOutput>>,
         compute_us: u64,
@@ -132,6 +138,7 @@ impl UncommittedOffPrimaryDraft {
             generation,
             abort,
             anchor_position,
+            had_pending_ingest,
             ingest_receipt,
             output,
             compute_us,
@@ -165,6 +172,7 @@ impl UncommittedOffPrimaryDraft {
         u64,
         Arc<dyn OffPrimaryLaneAbort>,
         u64,
+        bool,
         Option<OffPrimaryIngestReceipt>,
         Result<Option<OffPrimaryDraftOutput>>,
         u64,
@@ -178,6 +186,7 @@ impl UncommittedOffPrimaryDraft {
             self.generation,
             abort,
             self.anchor_position,
+            self.had_pending_ingest,
             ingest_receipt,
             output,
             self.compute_us,
@@ -277,6 +286,7 @@ mod tests {
             42,
             abort.clone(),
             10,
+            false,
             None,
             Ok(Some(OffPrimaryDraftOutput::Tokens(vec![1, 2]))),
             150,
@@ -294,14 +304,22 @@ mod tests {
             99,
             abort2.clone(),
             20,
+            true,
             None,
             Ok(Some(OffPrimaryDraftOutput::Tokens(vec![7]))),
             80,
         );
-        let (seq_id, generation, _, anchor_pos, _, _, compute_us) = draft2.disarm_and_take();
+        let (seq_id, generation, _, anchor_pos, had_pending_ingest, _, _, compute_us) =
+            draft2.disarm_and_take();
         assert_eq!(
-            (seq_id, generation, anchor_pos, compute_us),
-            (5, 99, 20, 80)
+            (
+                seq_id,
+                generation,
+                anchor_pos,
+                had_pending_ingest,
+                compute_us
+            ),
+            (5, 99, 20, true, 80)
         );
         assert_eq!(abort2.calls.load(Ordering::Relaxed), 0);
     }

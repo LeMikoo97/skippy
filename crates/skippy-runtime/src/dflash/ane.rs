@@ -153,8 +153,10 @@ pub(super) fn open_ane_draft(
     let causal = profile.causal;
 
     let mut head_backend = "embedded";
+    let mut native_head_projection = false;
     if ane.is_body_only() {
-        head_backend = if model_inner.ensure_output_head_projector_with_ctx(target_ctx)? {
+        native_head_projection = model_inner.ensure_output_head_projector_with_ctx(target_ctx)?;
+        head_backend = if native_head_projection {
             "native"
         } else {
             write_native_log_note(
@@ -210,6 +212,7 @@ pub(super) fn open_ane_draft(
         noise_batch_layout: super::heads::NoiseBatchLayout::Independent,
         batch: DraftBatch::default(),
         ane: Some(Arc::new(ane)),
+        native_head_projection,
         backend_readout: None,
         device_features: None,
     })
@@ -244,6 +247,7 @@ pub(super) fn telemetry_from_arc(ane: &Arc<AneDraft>) -> OffPrimaryTelemetry {
 
 pub(super) struct PreparedAneDraft {
     pub(super) ane: Arc<AneDraft>,
+    pub(super) native_head_projection: bool,
     pub(super) seq_id: i32,
     pub(super) lane_generation: u64,
     pub(super) anchor: i32,
@@ -264,30 +268,27 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
         let total_started = Instant::now();
         let abort: Arc<dyn OffPrimaryLaneAbort> =
             Arc::clone(&self.ane) as Arc<dyn OffPrimaryLaneAbort>;
+        let had_pending_ingest = self.pending.is_some();
         if !self.can_propose {
             let mut ingest_receipt = None;
             let output = if let Some(pending) = self.pending.as_ref() {
-                if self.ane.lane_generation(self.seq_id).ok() != Some(self.lane_generation) {
-                    Ok(None)
-                } else {
-                    let ingest_started = Instant::now();
-                    if let Some(from) = self.pending_clear_from {
-                        self.ane
-                            .truncate(self.seq_id, i32::try_from(from).unwrap_or(i32::MAX));
+                let ingest_started = Instant::now();
+                match self.ane.ingest_fenced(
+                    self.seq_id,
+                    self.lane_generation,
+                    self.pending_clear_from,
+                    &pending.features,
+                    &pending.positions,
+                ) {
+                    Ok(true) => {
+                        ingest_receipt = Some(OffPrimaryIngestReceipt {
+                            next_position: pending.end,
+                            ingest_us: elapsed_us(ingest_started),
+                        });
+                        Ok(None)
                     }
-                    match self
-                        .ane
-                        .ingest(self.seq_id, &pending.features, &pending.positions)
-                    {
-                        Ok(()) => {
-                            ingest_receipt = Some(OffPrimaryIngestReceipt {
-                                next_position: pending.end,
-                                ingest_us: elapsed_us(ingest_started),
-                            });
-                            Ok(None)
-                        }
-                        Err(error) => Err(error),
-                    }
+                    Ok(false) => Ok(None),
+                    Err(error) => Err(error),
                 }
             } else {
                 Ok(None)
@@ -297,6 +298,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
                 self.lane_generation,
                 abort,
                 self.anchor_position,
+                had_pending_ingest,
                 ingest_receipt,
                 output,
                 elapsed_us(total_started),
@@ -321,6 +323,19 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
         let mut ingest_receipt = None;
         let output = raw.and_then(|maybe_output| match maybe_output {
             Some(PendingAneOutput::Tokens(proposal)) => {
+                if let Some(pending) = self.pending.as_ref() {
+                    ingest_receipt = Some(OffPrimaryIngestReceipt {
+                        next_position: pending.end,
+                        ingest_us: u64::try_from(proposal.ingest_elapsed.as_micros())
+                            .unwrap_or(u64::MAX),
+                    });
+                }
+                Ok(Some(OffPrimaryDraftOutput::Tokens(proposal.tokens)))
+            }
+            Some(hidden @ PendingAneOutput::HiddenStates { .. })
+                if !self.native_head_projection =>
+            {
+                let proposal = self.ane.finish_pending_output(hidden, cancel)?;
                 if let Some(pending) = self.pending.as_ref() {
                     ingest_receipt = Some(OffPrimaryIngestReceipt {
                         next_position: pending.end,
@@ -363,6 +378,7 @@ impl PreparedOffPrimaryDraft for PreparedAneDraft {
             self.lane_generation,
             abort,
             self.anchor_position,
+            had_pending_ingest,
             ingest_receipt,
             output,
             elapsed_us(total_started),
@@ -374,6 +390,9 @@ pub(super) fn finish_pending_ane_proposal(
     pending: PendingAneProposal,
     model_owner: Option<&StageModelInner>,
 ) -> Result<Vec<i32>> {
+    let Some(model_inner) = model_owner.filter(|m| m.has_output_head_projector()) else {
+        return Ok(pending.finish()?.tokens);
+    };
     match pending.into_output()? {
         PendingAneOutput::Tokens(proposal) => Ok(proposal.tokens),
         PendingAneOutput::HiddenStates {
@@ -386,9 +405,6 @@ pub(super) fn finish_pending_ane_proposal(
             if rows == 0 {
                 return Ok(Vec::new());
             }
-            let model_inner = model_owner.context(
-                "body-only ANE DFlash requires a live target StageModel to project logits",
-            )?;
             let tokens = model_inner.project_output_head_batch(&data, rows, width)?;
             if tokens
                 .iter()

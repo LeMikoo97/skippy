@@ -211,6 +211,7 @@ pub(in crate::frontend) struct LocalGeneration<'a> {
 
 pub(in crate::frontend) struct EmbeddedStageZeroGeneration<'a> {
     pub(in crate::frontend) execution: &'a crate::frontend::stage_execution::StageExecution,
+    pub(in crate::frontend) stop_contract: crate::frontend::linear_proposal::VerifyStopContract,
     pub(in crate::frontend) config: &'a StageConfig,
     pub(in crate::frontend) prefill_chunk_policy: &'a PrefillChunkPolicy,
     pub(in crate::frontend) activation_width: i32,

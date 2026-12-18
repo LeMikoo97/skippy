@@ -433,7 +433,9 @@ fn recurrent_post_decode_checkpoint_reuses_a_growing_prompt() -> Result<()> {
             hook_runtime: None,
             cancellation: None,
             ids: &first_ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |token_id| {
             first_output.push(token_id);
@@ -496,7 +498,9 @@ fn recurrent_post_decode_checkpoint_reuses_a_growing_prompt() -> Result<()> {
             hook_runtime: None,
             cancellation: None,
             ids: &second_ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |_| Ok(TokenControl::Continue),
     )?;
@@ -880,7 +884,9 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |token_id| {
             emitted.push(token_id);
@@ -937,7 +943,9 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
             hook_runtime: None,
             cancellation: None,
             ids: &failing_ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |_| Ok(TokenControl::Continue),
     )?;
@@ -1451,7 +1459,9 @@ fn resumed_scheduler_decode_does_not_count_as_direct_generating_session() {
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         };
         let mut cache_stats = crate::frontend::generation::GenerationCacheStats::default();
         let mut receipt_cancelled = false;

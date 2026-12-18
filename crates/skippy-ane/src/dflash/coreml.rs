@@ -125,6 +125,7 @@ pub(super) struct MockCoreMlModels {
     pub canned_output: PredictOutput,
     pub on_predict: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_ingest: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_new_state: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Immutable compiled Core ML draft models shared across lanes and predictions.
@@ -278,7 +279,12 @@ impl CoreMlModels {
                 }
             }
             #[cfg(test)]
-            Self::Mock(_) => CoreMlLaneState { state: None },
+            Self::Mock(mock) => {
+                if let Some(hook) = &mock.on_new_state {
+                    hook();
+                }
+                CoreMlLaneState { state: None }
+            }
         }
     }
 

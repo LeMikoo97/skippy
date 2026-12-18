@@ -66,7 +66,9 @@ fn prefill_only_resident_recurrent_request_retains_shared_grid_checkpoint() -> R
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |_| {
             emitted += 1;
@@ -132,7 +134,9 @@ fn recurrent_decode_evicts_idle_prefixes_rather_than_run_the_pool_dry() -> Resul
                     cancellation: None,
                     ids: &ids,
                     stop_contract:
-                        crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+                        crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                            &sampling,
+                        ),
                 },
                 |_| {
                     emitted += 1;
@@ -214,7 +218,10 @@ fn resident_checkpoint_prefill_yields_to_decode_and_cancels_without_losing_check
                 hook_runtime: None,
                 cancellation: Some(&worker_cancel),
                 ids: &ids,
-                stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+                stop_contract:
+                    crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                        &sampling,
+                    ),
             },
             |_| Ok(TokenControl::Continue),
         );

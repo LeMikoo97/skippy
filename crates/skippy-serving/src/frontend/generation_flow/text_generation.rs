@@ -311,6 +311,7 @@ impl StageOpenAiBackend {
                 self.generate_embedded_stage_zero_tokens(
                     EmbeddedStageZeroGeneration {
                         execution: &execution,
+                        stop_contract,
                         config: &config,
                         prefill_chunk_policy: &prefill_chunk_policy,
                         activation_width,

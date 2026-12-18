@@ -15,6 +15,7 @@ default = []
 async = ["dep:tokio"]
 
 [dependencies]
+sha2.workspace = true
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "time"], optional = true }
 

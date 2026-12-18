@@ -484,7 +484,9 @@ mod tests {
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         };
         let mut state = DecodeState {
             decoded_tokens: 0,

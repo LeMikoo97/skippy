@@ -54,6 +54,17 @@ impl OffloadModelKey {
         });
         Self(hash)
     }
+
+    /// Deterministic SHA-256 64-bit key truncated from raw identity bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::digest(bytes);
+        let prefix: [u8; 8] = digest[..8]
+            .try_into()
+            .expect("SHA-256 digest must contain at least 8 bytes");
+        Self(u64::from_le_bytes(prefix))
+    }
 }
 
 /// Strictly positive, finite relative work estimate for a device dispatch.

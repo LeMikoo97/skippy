@@ -131,8 +131,8 @@ impl StageSession {
                 .dflash
                 .as_mut()
                 .expect("checked attached draft");
-            link.flush_pending();
             let pos = positions[index] as u64;
+            link.flush_pending(Some(pos));
             if link.context.can_propose(pos) {
                 let clear_from = link
                     .context
@@ -205,6 +205,7 @@ impl StageSession {
                         .dflash
                         .as_mut()
                         .expect("checked attached draft");
+                    link.refresh_ane_generation();
                     link.context.truncated(positions[index] as u64);
                     if !tokens.is_empty() {
                         link.context.mark_dirty_from(positions[index] as u64);
@@ -226,6 +227,7 @@ impl StageSession {
                         .dflash
                         .as_mut()
                         .expect("checked attached draft");
+                    link.refresh_ane_generation();
                     link.context.cleared(positions[index] as u64);
                     link.stats.propose_us = link.stats.propose_us.saturating_add(compute_share);
                 }

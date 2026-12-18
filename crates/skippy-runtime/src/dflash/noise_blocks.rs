@@ -77,26 +77,13 @@ impl DFlashDraft {
     pub(super) fn plan_noise_batch(&self, blocks: &[NoiseBlock]) -> Option<PlannedNoiseBatch> {
         #[cfg(target_os = "macos")]
         if self.ane.is_some() {
-            if blocks.len() != 1
-                || !self.owns_lane(blocks[0].seq_id.get())
-                || blocks[0].position < 0
-            {
-                return None;
-            }
-            let drafts = blocks[0].max_tokens.min(self.info.max_draft_tokens);
-            let rows = if drafts == 0 {
-                0
-            } else {
-                self.layout.block_tokens(drafts)
-            };
-            return Some(PlannedNoiseBatch {
-                spans: vec![BlockSpan {
-                    offset: 0,
-                    drafts,
-                    rows,
-                }],
-                total_rows: rows,
-            });
+            return plan_blocks(
+                blocks,
+                self.info.max_draft_tokens,
+                self.layout,
+                self.lanes,
+                usize::MAX,
+            );
         }
         self.native_ctx?;
         let planned = plan_blocks(
@@ -143,25 +130,30 @@ impl DFlashDraft {
     ) -> Result<Vec<Vec<i32>>> {
         #[cfg(target_os = "macos")]
         if let Some(ane) = self.ane.as_ref() {
-            let block = &blocks[0];
-            let drafts = planned.spans[0].drafts;
-            if drafts == 0 {
-                return Ok(vec![Vec::new()]);
+            let mut outputs = Vec::with_capacity(blocks.len());
+            for (block, span) in blocks.iter().zip(&planned.spans) {
+                if span.drafts == 0 {
+                    outputs.push(Vec::new());
+                    continue;
+                }
+                if let Some(clear_from) = block.clear_from {
+                    ane.truncate(block.seq_id.get(), clear_from);
+                }
+                let pending = ane
+                    .propose_ane_direct(
+                        None,
+                        block.seq_id.get(),
+                        block.position,
+                        block.anchor,
+                        span.drafts,
+                    )?
+                    .context("ANE DFlash lane state changed during proposal")?;
+                outputs.push(super::ane::finish_pending_ane_proposal(
+                    pending,
+                    model_owner,
+                )?);
             }
-            if let Some(clear_from) = block.clear_from {
-                ane.truncate(block.seq_id.get(), clear_from);
-            }
-            let pending = ane
-                .propose_ane_direct(
-                    None,
-                    block.seq_id.get(),
-                    block.position,
-                    block.anchor,
-                    drafts,
-                )?
-                .context("ANE DFlash lane state changed during proposal")?;
-            let tokens = super::ane::finish_pending_ane_proposal(pending, model_owner)?;
-            return Ok(vec![tokens]);
+            return Ok(outputs);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = model_owner;

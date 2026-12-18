@@ -40,10 +40,14 @@ fn ane_model_key_for_package(
     max_bucket_rows: usize,
 ) -> AneModelKey {
     let canonical = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
-    AneModelKey::from_name(&format!(
-        "dflash-l{layers}-w{width}-c{context}-r{max_bucket_rows}-{}",
-        canonical.display()
-    ))
+    let path_bytes = canonical.as_os_str().as_encoded_bytes();
+    let mut key_bytes = Vec::with_capacity(8 + path_bytes.len() + 32);
+    key_bytes.extend_from_slice(&(path_bytes.len() as u64).to_le_bytes());
+    key_bytes.extend_from_slice(path_bytes);
+    for dim in [layers, width, context, max_bucket_rows] {
+        key_bytes.extend_from_slice(&(dim as u64).to_le_bytes());
+    }
+    AneModelKey::from_bytes(&key_bytes)
 }
 
 struct FeatureRow {
@@ -218,15 +222,31 @@ impl DerefMut for CheckedOutLane<'_> {
 
 impl Drop for CheckedOutLane<'_> {
     fn drop(&mut self) {
+        struct NotifyWaiters<'a>(&'a LaneSlot);
+
+        impl Drop for NotifyWaiters<'_> {
+            fn drop(&mut self) {
+                if self.0.waiters.load(Ordering::SeqCst) > 0 {
+                    let _guard = self
+                        .0
+                        .wait_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    self.0.wait_cv.notify_all();
+                }
+            }
+        }
+
+        let _notify = NotifyWaiters(self.slot);
+        // Preserve Dekker ordering: store `ptr` with `SeqCst` before draining or
+        // reading `waiters` in `NotifyWaiters`.
         self.slot.ptr.store(self.ptr.as_ptr(), Ordering::SeqCst);
-        self.slot.drain_pending(self.coreml);
-        if self.slot.waiters.load(Ordering::SeqCst) > 0 {
-            let _guard = self
-                .slot
-                .wait_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.slot.wait_cv.notify_all();
+        if std::thread::panicking() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.slot.drain_pending(self.coreml);
+            }));
+        } else {
+            self.slot.drain_pending(self.coreml);
         }
     }
 }
@@ -303,14 +323,25 @@ impl LaneSlot {
     }
 
     fn drain_pending(&self, coreml: &CoreMlModels) {
+        struct PtrGuard<'a> {
+            slot: &'a LaneSlot,
+            ptr: NonNull<AneLane>,
+        }
+
+        impl Drop for PtrGuard<'_> {
+            fn drop(&mut self) {
+                self.slot.ptr.store(self.ptr.as_ptr(), Ordering::SeqCst);
+            }
+        }
+
         while self.has_pending() {
-            let Some(mut ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::AcqRel))
-            else {
+            let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::AcqRel)) else {
                 return;
             };
+            let mut guard = PtrGuard { slot: self, ptr };
             // SAFETY: `ptr` was atomically taken from `self.ptr`, giving exclusive access.
-            unsafe { self.apply_pending(ptr.as_mut(), coreml) };
-            self.ptr.store(ptr.as_ptr(), Ordering::SeqCst);
+            unsafe { self.apply_pending(guard.ptr.as_mut(), coreml) };
+            drop(guard);
         }
     }
 
@@ -383,6 +414,36 @@ pub struct PendingAneProposal {
     ingest_elapsed: Duration,
 }
 
+fn validate_ane_tokens(tokens: &[i32], vocabulary: usize) -> Result<()> {
+    if tokens
+        .iter()
+        .any(|&token| token < 0 || token as usize >= vocabulary)
+    {
+        bail!("ANE DFlash returned a token outside the target vocabulary");
+    }
+    Ok(())
+}
+
+fn project_and_validate_tokens(
+    data: &[f32],
+    rows: usize,
+    width: usize,
+    max_tokens: Option<usize>,
+    vocabulary: usize,
+    projector: Option<&dyn OutputHeadProjector>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<i32>> {
+    let projector = projector.context("body_only ANE draft requires an OutputHeadProjector")?;
+    let mut tokens = crate::trace_span("ane.dflash.head_project", || {
+        projector.project_argmax_cancellable(data, rows, width, cancel)
+    })?;
+    if let Some(limit) = max_tokens {
+        tokens.truncate(limit);
+    }
+    validate_ane_tokens(&tokens, vocabulary)?;
+    Ok(tokens)
+}
+
 impl PendingAneProposal {
     /// Extracts raw hidden states (truncated to `max_tokens` rows) or validated
     /// tokens so callers can batch output-head projection across multiple lanes.
@@ -390,12 +451,7 @@ impl PendingAneProposal {
         match self.raw {
             PredictOutput::Tokens(mut tokens) => {
                 tokens.truncate(self.max_tokens);
-                if tokens
-                    .iter()
-                    .any(|&token| token < 0 || token as usize >= self.vocabulary)
-                {
-                    bail!("ANE DFlash returned a token outside the target vocabulary");
-                }
+                validate_ane_tokens(&tokens, self.vocabulary)?;
                 Ok(PendingAneOutput::Tokens(AneProposal {
                     tokens,
                     ingest_elapsed: self.ingest_elapsed,
@@ -439,25 +495,22 @@ impl PendingAneProposal {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             bail!("ANE DFlash output head projection cancelled");
         }
-        let mut tokens = match self.raw {
-            PredictOutput::Tokens(tokens) => tokens,
-            PredictOutput::HiddenStates { rows, width, data } => {
-                let projector = self
-                    .output_projector
-                    .as_ref()
-                    .context("body_only ANE draft requires an OutputHeadProjector")?;
-                crate::trace_span("ane.dflash.head_project", || {
-                    projector.project_argmax_cancellable(&data, rows, width, cancel)
-                })?
+        let tokens = match self.raw {
+            PredictOutput::Tokens(mut tokens) => {
+                tokens.truncate(self.max_tokens);
+                validate_ane_tokens(&tokens, self.vocabulary)?;
+                tokens
             }
+            PredictOutput::HiddenStates { rows, width, data } => project_and_validate_tokens(
+                &data,
+                rows,
+                width,
+                Some(self.max_tokens),
+                self.vocabulary,
+                self.output_projector.as_deref(),
+                cancel,
+            )?,
         };
-        tokens.truncate(self.max_tokens);
-        if tokens
-            .iter()
-            .any(|&token| token < 0 || token as usize >= self.vocabulary)
-        {
-            bail!("ANE DFlash returned a token outside the target vocabulary");
-        }
         Ok(AneProposal {
             tokens,
             ingest_elapsed: self.ingest_elapsed,
@@ -466,9 +519,9 @@ impl PendingAneProposal {
 }
 
 fn clear_lane(lane: &mut AneLane, coreml: &CoreMlModels) {
-    lane.coreml_state = coreml.new_lane_state();
     lane.pending.clear();
     lane.slots.fill(None);
+    lane.coreml_state = coreml.new_lane_state();
 }
 
 fn truncate_lane(lane: &mut AneLane, truncate_pos: i32) {
@@ -1190,7 +1243,90 @@ impl AneDraft {
         validate_pending_rows(width, features, positions)?;
         let lane_idx = self.lane_index(seq_id)?;
         let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
-        buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)
+        buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
+        self.lanes[lane_idx]
+            .generation
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Runs optional pre-ingest truncation and feature buffering under one
+    /// `CheckedOutLane` checkout fenced on `expected_generation` without bumping
+    /// the lane generation. Returns `Ok(false)` if the lane is absent or its
+    /// generation no longer matches `expected_generation`.
+    pub fn ingest_fenced(
+        &self,
+        seq_id: i32,
+        expected_generation: u64,
+        clear_before_ingest: Option<u64>,
+        features: &[f32],
+        positions: &[i32],
+    ) -> Result<bool> {
+        let Ok(lane_idx) = self.lane_index(seq_id) else {
+            return Ok(false);
+        };
+        if self.lanes[lane_idx].generation() != expected_generation {
+            return Ok(false);
+        }
+        let width = self
+            .profile
+            .feature_width()
+            .context("invalid DFlash feature width")?;
+        validate_pending_rows(width, features, positions)?;
+        let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
+        if self.lanes[lane_idx].generation() != expected_generation {
+            return Ok(false);
+        }
+        if let Some(from) = clear_before_ingest {
+            truncate_lane(&mut lane, i32::try_from(from).unwrap_or(i32::MAX));
+        }
+        if !positions.is_empty() {
+            buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)?;
+        }
+        Ok(true)
+    }
+
+    /// Projects raw body hidden states through this draft's `OutputHeadProjector`
+    /// or validates already-projected tokens with cooperative cancellation.
+    pub fn finish_pending_output(
+        &self,
+        output: PendingAneOutput,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<AneProposal> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("ANE DFlash output head projection cancelled");
+        }
+        match output {
+            PendingAneOutput::Tokens(proposal) => {
+                validate_ane_tokens(&proposal.tokens, self.profile.vocabulary)?;
+                Ok(proposal)
+            }
+            PendingAneOutput::HiddenStates {
+                rows,
+                width,
+                data,
+                vocabulary,
+                ingest_elapsed,
+            } => {
+                let tokens = if rows == 0 {
+                    Vec::new()
+                } else {
+                    project_and_validate_tokens(
+                        &data,
+                        rows,
+                        width,
+                        None,
+                        vocabulary,
+                        self.output_projector.as_deref(),
+                        cancel,
+                    )?
+                };
+                Ok(AneProposal {
+                    tokens,
+                    ingest_elapsed,
+                })
+            }
+        }
     }
 
     pub fn propose(
@@ -2204,6 +2340,7 @@ mod runtime_tests {
                 },
                 on_predict,
                 on_ingest: None,
+                on_new_state: None,
             },
             lanes,
         );
@@ -2540,30 +2677,30 @@ mod runtime_tests {
         let (_dir, draft) = build_mock_draft(None, Some(Arc::new(DummyProjector)))?;
 
         draft.ingest(0, &[0.1, 0.2, 0.3, 0.4], &[0, 1])?;
-        assert_eq!(draft.lane_generation(0)?, 0);
+        assert_eq!(draft.lane_generation(0)?, 1);
 
         // Stale generation and missing lane must be no-ops.
-        draft.clear_if_generation(0, 1);
-        draft.clear_if_generation(99, 0);
-        assert_eq!(draft.lane_generation(0)?, 0);
+        draft.clear_if_generation(0, 0);
+        draft.clear_if_generation(99, 1);
+        assert_eq!(draft.lane_generation(0)?, 1);
         {
             let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
             assert_eq!(lane.pending.len(), 2);
         }
 
         // Matching generation clears pending/slots and increments generation.
-        draft.clear_if_generation(0, 0);
-        assert_eq!(draft.lane_generation(0)?, 1);
+        draft.clear_if_generation(0, 1);
+        assert_eq!(draft.lane_generation(0)?, 2);
         {
             let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
             assert!(lane.pending.is_empty());
             assert!(lane.slots.iter().all(Option::is_none));
         }
 
-        // Repeated clear with now-stale generation 0 must remain a no-op.
+        // Repeated clear with now-stale generation 1 must remain a no-op after ingest bumps generation.
         draft.ingest(0, &[0.5, 0.6], &[0])?;
-        draft.clear_if_generation(0, 0);
-        assert_eq!(draft.lane_generation(0)?, 1);
+        draft.clear_if_generation(0, 1);
+        assert_eq!(draft.lane_generation(0)?, 3);
         {
             let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
             assert_eq!(lane.pending.len(), 1);
@@ -2657,6 +2794,201 @@ mod runtime_tests {
                 vec![Some(0), Some(1), Some(2), None, None, None, None, None]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ingest_fenced_checks_generation_and_preserves_generation() -> Result<()> {
+        #[cfg(feature = "ane-scheduler")]
+        let (_dir, draft) = build_mock_draft(None, None, test_scheduler())?;
+        #[cfg(not(feature = "ane-scheduler"))]
+        let (_dir, draft) = build_mock_draft(None, None)?;
+
+        draft.ingest(0, &[0.1, 0.2, 0.3, 0.4], &[0, 1])?;
+        let gen0 = draft.lane_generation(0)?;
+
+        assert!(!draft.ingest_fenced(99, gen0, None, &[0.5, 0.6], &[2])?);
+        assert!(!draft.ingest_fenced(0, gen0 + 1, Some(0), &[0.5, 0.6], &[2])?);
+        assert!(draft.ingest_fenced(0, gen0, Some(1), &[0.5, 0.6], &[1])?);
+        assert_eq!(draft.lane_generation(0)?, gen0);
+        {
+            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            assert_eq!(
+                lane.pending
+                    .iter()
+                    .map(|row| row.position)
+                    .collect::<Vec<_>>(),
+                vec![0, 1]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finish_pending_output_projects_hidden_and_respects_cancel() -> Result<()> {
+        struct TokenProjector;
+        impl OutputHeadProjector for TokenProjector {
+            fn project_argmax(
+                &self,
+                _hidden: &[f32],
+                rows: usize,
+                _width: usize,
+            ) -> Result<Vec<i32>> {
+                Ok(vec![3; rows])
+            }
+        }
+
+        #[cfg(feature = "ane-scheduler")]
+        let (_dir, draft) =
+            build_mock_draft(None, Some(Arc::new(TokenProjector)), test_scheduler())?;
+        #[cfg(not(feature = "ane-scheduler"))]
+        let (_dir, draft) = build_mock_draft(None, Some(Arc::new(TokenProjector)))?;
+
+        let output = PendingAneOutput::HiddenStates {
+            rows: 2,
+            width: 2,
+            data: vec![0.0; 4],
+            vocabulary: 4,
+            ingest_elapsed: Duration::from_millis(5),
+        };
+        let proposal = draft.finish_pending_output(output, None)?;
+        assert_eq!(proposal.tokens, vec![3, 3]);
+        assert_eq!(proposal.ingest_elapsed, Duration::from_millis(5));
+
+        let cancel = AtomicBool::new(true);
+        let err = draft
+            .finish_pending_output(
+                PendingAneOutput::HiddenStates {
+                    rows: 1,
+                    width: 2,
+                    data: vec![0.0; 2],
+                    vocabulary: 4,
+                    ingest_elapsed: Duration::ZERO,
+                },
+                Some(&cancel),
+            )
+            .expect_err("cancelled finish_pending_output must fail");
+        assert!(err.to_string().contains("cancelled"));
+        Ok(())
+    }
+
+    #[test]
+    fn drain_pending_panic_restores_lane_ptr_and_wakes_waiters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let embeddings_path = dir.path().join("embeddings.f16");
+        std::fs::write(&embeddings_path, vec![0u8; 4 * 2 * 2])?;
+        let embeddings = EmbeddingTable::open(&embeddings_path, 4, 2)?;
+        let profile = test_profile(2, 4, 3)?;
+        let panic_on_new_state = Arc::new(AtomicBool::new(false));
+        let panic_flag = Arc::clone(&panic_on_new_state);
+        let (coreml, coreml_scratch, coreml_states) = CoreMlModels::from_mock(
+            MockCoreMlModels {
+                output_kind: OutputKind::HiddenStates,
+                bucket_rows: vec![3],
+                ingest_rows: None,
+                canned_output: PredictOutput::HiddenStates {
+                    rows: 2,
+                    width: 2,
+                    data: vec![0.25; 4],
+                },
+                on_predict: None,
+                on_ingest: None,
+                on_new_state: Some(Arc::new(move || {
+                    if panic_flag.load(Ordering::SeqCst) {
+                        panic!("simulated new_lane_state panic");
+                    }
+                })),
+            },
+            1,
+        );
+        let host_scratch = ScratchBuffers::new(8, &[3], None, &profile)?;
+        let exec_scratch = DraftExecScratch {
+            host: host_scratch,
+            coreml: coreml_scratch,
+        };
+        #[cfg(feature = "ane-scheduler")]
+        let scheduler = test_scheduler();
+        #[cfg(feature = "ane-scheduler")]
+        let model_key = AneModelKey::from_name("mock-panic-restore");
+        #[cfg(feature = "ane-scheduler")]
+        let exec_pool = scheduler.pool(model_key, vec![exec_scratch])?;
+        let lanes = coreml_states
+            .into_iter()
+            .map(|coreml_state| {
+                LaneSlot::new(AneLane {
+                    pending: VecDeque::new(),
+                    slots: vec![None; 8],
+                    coreml_state,
+                })
+            })
+            .collect();
+        let draft = Arc::new(AneDraft {
+            coreml,
+            embeddings,
+            output_projector: None,
+            #[cfg(feature = "ane-scheduler")]
+            scheduler,
+            #[cfg(feature = "ane-scheduler")]
+            model_key,
+            #[cfg(feature = "ane-scheduler")]
+            cost_units: AneCostUnits::ONE,
+            #[cfg(feature = "ane-scheduler")]
+            resident_warm: AtomicBool::new(false),
+            #[cfg(feature = "ane-scheduler")]
+            exec_pool,
+            #[cfg(not(feature = "ane-scheduler"))]
+            exec_slot: DirectExecSlot::new(exec_scratch),
+            #[cfg(feature = "conversion")]
+            _package_dir: None,
+            context: 8,
+            profile,
+            max_proposals: 2,
+            lanes,
+        });
+
+        draft.ingest(0, &[0.1, 0.2], &[0])?;
+        panic_on_new_state.store(true, Ordering::SeqCst);
+
+        // Hold lane checkout while issuing a waiter and a pending clear, then unwind the holder.
+        let draft_holder = Arc::clone(&draft);
+        let holder = std::thread::spawn(move || {
+            let _checked_out = draft_holder.lanes[0].checkout_blocking(&draft_holder.coreml);
+            draft_holder.clear(0);
+            panic!("holder unwinding with pending clear");
+        });
+        assert!(holder.join().is_err());
+
+        // Disable panic hook and verify lane ptr is restored, pending was cleared, and waiters do not deadlock.
+        panic_on_new_state.store(false, Ordering::SeqCst);
+        let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+        assert!(lane.pending.is_empty());
+        assert!(lane.slots.iter().all(Option::is_none));
+        drop(lane);
+
+        // Also verify normal (non-unwinding) drop where drain_pending panics still restores ptr and wakes waiters.
+        draft.ingest(0, &[0.3, 0.4], &[1])?;
+        panic_on_new_state.store(true, Ordering::SeqCst);
+        let waiter_draft = Arc::clone(&draft);
+        let panic_off = Arc::clone(&panic_on_new_state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            let checked_out = waiter_draft.lanes[0].checkout_blocking(&waiter_draft.coreml);
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            waiter_draft.clear(0);
+            drop(checked_out);
+        });
+        rx.recv().unwrap();
+        let waiter = std::thread::spawn({
+            let waiter_draft = Arc::clone(&draft);
+            move || {
+                let lane = waiter_draft.lanes[0].checkout_blocking(&waiter_draft.coreml);
+                assert!(lane.pending.is_empty());
+            }
+        });
+        assert!(dropper.join().is_err());
+        panic_off.store(false, Ordering::SeqCst);
+        waiter.join().expect("waiter must not deadlock");
         Ok(())
     }
 }

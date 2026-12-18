@@ -169,7 +169,9 @@ fn failed_long_l3_import_rolls_back_then_reuses_the_short_native_owner() -> Resu
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
-            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative(),
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |_| Ok(TokenControl::Continue),
     )?;

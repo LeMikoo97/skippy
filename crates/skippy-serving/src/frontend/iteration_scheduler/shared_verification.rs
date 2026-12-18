@@ -58,7 +58,7 @@ impl VerificationOperation {
         self.pending_projection
             .as_ref()
             .map_or(self.request.token_ids.len(), |p| {
-                p.draft.draft_row_count() + 1
+                p.draft.draft_row_count().saturating_add(1)
             })
     }
 }
@@ -245,10 +245,18 @@ impl SchedulerWorker {
         }
         let now = Instant::now();
         let mut live = VecDeque::with_capacity(self.verifications.len());
-        for operation in std::mem::take(&mut self.verifications) {
+        let mut runtime = None;
+        for mut operation in std::mem::take(&mut self.verifications) {
             if let Err(error) =
                 ensure_direct_iteration_active(None, operation.cancellation.as_ref())
             {
+                if let Some(pending) = operation.pending_projection.take() {
+                    let guard = runtime.get_or_insert_with(|| lock_runtime(&self.runtime));
+                    guard.dflash_abort_off_primary_draft(
+                        &operation.request.session_id,
+                        pending.draft,
+                    );
+                }
                 (operation.complete)(None, Err(error), VerificationTiming::zero(now));
             } else {
                 live.push_back(operation);
