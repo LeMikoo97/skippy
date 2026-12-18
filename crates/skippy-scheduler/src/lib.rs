@@ -4,11 +4,15 @@
 //! the same [`IterationPlan`], while `skippy-serving` translates work items into
 //! native ABI requests.
 
+pub mod ane_plan;
+pub mod ane_scheduler;
 mod cache_policy;
 mod capacity;
 mod config;
+#[cfg(feature = "runtime")]
 mod engine;
 pub mod resource_plan;
+#[cfg(feature = "runtime")]
 mod sequence;
 pub mod step_plan;
 mod telemetry;
@@ -23,7 +27,9 @@ pub use capacity::{
     plan_component_capacity, rank_eviction_candidates,
 };
 pub use config::{MemoryComponent, SchedulerConfig};
+#[cfg(feature = "runtime")]
 pub use engine::{AdmissionError, Scheduler, SchedulerSnapshot};
+#[cfg(feature = "runtime")]
 pub use sequence::{
     IterationPhase, IterationPlan, IterationPrediction, IterationWork, PrefixRestore,
     PrefixRestoreKind, Sequence, SequenceStatus,

@@ -5921,6 +5921,7 @@ dependencies = [
  "skippy-protocol",
  "skippy-runtime",
  "skippy-runtime-install",
+ "skippy-scheduler",
  "skippy-serving",
  "skippy-subprocess",
  "skippy-topology",
@@ -6486,6 +6487,7 @@ dependencies = [
  "skippy-cache",
  "skippy-runtime",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
