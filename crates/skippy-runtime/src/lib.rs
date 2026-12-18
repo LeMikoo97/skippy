@@ -48,9 +48,9 @@ pub use checkpoint_shape::CheckpointShape;
 pub use clef::{ClefModel, ClefModelInfo};
 pub use config::{
     FlashAttentionType, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_Q4_0,
-    GGML_TYPE_Q8_0, GlmDsaPolicy, HostExpertLayers, LLAMA_SERVER_DEFAULT_N_BATCH,
-    LLAMA_SERVER_DEFAULT_N_UBATCH, MtpSource, RuntimeConfig, SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH,
-    SplitMode, parse_cache_type,
+    GGML_TYPE_Q8_0, GlmDsaPolicy, HostExpertLayers, KvLazyClear, KvPageRelease, KvRowAttention,
+    LLAMA_SERVER_DEFAULT_N_BATCH, LLAMA_SERVER_DEFAULT_N_UBATCH, MtpSource, RuntimeConfig,
+    SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH, SplitMode, StageLayerRange, parse_cache_type,
 };
 pub use decision::{
     DecisionCancellation, DecisionError, DecisionModel, DecisionOutput, DecisionQuestion,

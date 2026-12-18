@@ -116,7 +116,7 @@ impl StageOpenAiBackend {
                     .prompt_token_ids
                     .len()
                     .saturating_add(state.decoded_tokens),
-                output_bound: std::num::NonZeroU32::new(request.max_tokens),
+                output_bound: request.token_limit().decode_bound(),
                 ..StepRequestMeta::default()
             };
             let outcome = self

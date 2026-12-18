@@ -29,8 +29,9 @@ use crate::frontend::linear_proposal::{
 use crate::frontend::speculative::InferenceSpeculativeStats;
 use crate::frontend::util::openai_backend_error;
 
-use super::dflash_block_size::adaptive_enabled;
+use super::dflash_block_size::AdaptiveBlockMode;
 use super::token_generation::DecodeState;
+use skippy_protocol::{SharedDraftPolicy, SharedVerifyPolicy};
 
 /// Outcome of one DFlash block attempt.
 pub(super) enum DFlashSpanProgress {
@@ -110,8 +111,10 @@ impl AdaptiveBlocks {
         policy: Arc<Mutex<SpeculativeBlockPolicy>>,
         load: SpeculativeLoad,
         execution_mode: DraftExecutionMode,
+        shared_verify: SharedVerifyPolicy,
+        shared_draft: SharedDraftPolicy,
     ) -> Self {
-        let shared_verify = crate::frontend::iteration_scheduler::shared_verification::enabled();
+        let shared_verify = shared_verify.is_enabled();
         match execution_mode {
             DraftExecutionMode::OffPrimary => Self::new(
                 draft_model_path,
@@ -123,7 +126,7 @@ impl AdaptiveBlocks {
                 DraftExecutionMode::OffPrimary,
             ),
             DraftExecutionMode::InBand => {
-                if !crate::frontend::iteration_scheduler::shared_drafts::enabled() {
+                if !shared_draft.is_enabled() {
                     return Self::new(
                         draft_model_path,
                         SpeculativeCostDomain::LocalSerial,
@@ -153,8 +156,9 @@ impl AdaptiveBlocks {
     pub(in crate::frontend) fn for_split(
         draft_model_path: &Path,
         policy: Arc<Mutex<SpeculativeBlockPolicy>>,
+        adaptive_mode: AdaptiveBlockMode,
     ) -> Option<Self> {
-        adaptive_enabled().then(|| {
+        adaptive_mode.is_adaptive().then(|| {
             Self::new(
                 draft_model_path.to_path_buf(),
                 SpeculativeCostDomain::SplitStageZero,
@@ -385,14 +389,24 @@ impl DFlashDecodeState {
         policy: Arc<Mutex<SpeculativeBlockPolicy>>,
         load: SpeculativeLoad,
         draft_mode: DraftExecutionMode,
+        shared_verify: SharedVerifyPolicy,
+        shared_draft: SharedDraftPolicy,
+        adaptive_mode: AdaptiveBlockMode,
     ) -> Option<Self> {
         let dflash = request.speculative.dflash.as_ref()?;
         (speculation_admitted && !generation_hooks_active).then(|| Self {
             max_draft_tokens: dflash.max_draft_tokens.unwrap_or(usize::MAX),
             draft_mode,
             backoff: DFlashBackoff::default(),
-            adaptive: adaptive_enabled().then(|| {
-                AdaptiveBlocks::for_local(dflash.draft_model_path.clone(), policy, load, draft_mode)
+            adaptive: adaptive_mode.is_adaptive().then(|| {
+                AdaptiveBlocks::for_local(
+                    dflash.draft_model_path.clone(),
+                    policy,
+                    load,
+                    draft_mode,
+                    shared_verify,
+                    shared_draft,
+                )
             }),
             speculating_guard: None,
             off_primary_guard: None,
@@ -510,6 +524,9 @@ impl StageOpenAiBackend {
             Arc::clone(&self.speculative_block_policy),
             self.generation_limit.generation_load(),
             draft_mode,
+            self.iteration_scheduler.shared_verify_policy(),
+            self.iteration_scheduler.shared_draft_policy(),
+            self.iteration_scheduler.adaptive_block_mode(),
         ) else {
             return Ok(None);
         };
@@ -722,7 +739,7 @@ impl StageOpenAiBackend {
                 )
             }
             DraftExecutionMode::InBand => {
-                let proposal = if crate::frontend::iteration_scheduler::shared_drafts::enabled() {
+                let proposal = if self.iteration_scheduler.shared_draft_policy().is_enabled() {
                     self.iteration_scheduler
                         .execute_draft_timed(
                             crate::runtime_state::draft_batch::RuntimeDraftRequest::dflash(
@@ -1340,34 +1357,49 @@ mod tests {
             Arc::clone(&policy),
             load(1, 0),
             DraftExecutionMode::OffPrimary,
+            SharedVerifyPolicy::Enabled,
+            SharedDraftPolicy::Enabled,
         );
-        let in_band = AdaptiveBlocks::for_local(
+        let in_band_shared = AdaptiveBlocks::for_local(
             path.clone(),
             Arc::clone(&policy),
             load(1, 0),
             DraftExecutionMode::InBand,
+            SharedVerifyPolicy::Enabled,
+            SharedDraftPolicy::Enabled,
         );
-        let expected_in_band = if crate::frontend::iteration_scheduler::shared_drafts::enabled() {
-            SpeculativeCostDomain::SharedInBand
-        } else {
-            SpeculativeCostDomain::LocalSerial
-        };
+        let in_band_serial = AdaptiveBlocks::for_local(
+            path.clone(),
+            Arc::clone(&policy),
+            load(1, 0),
+            DraftExecutionMode::InBand,
+            SharedVerifyPolicy::Enabled,
+            SharedDraftPolicy::Disabled,
+        );
         assert_eq!(
             off_primary.session.domain(),
             SpeculativeCostDomain::OffPrimaryWave
         );
-        assert_eq!(in_band.session.domain(), expected_in_band);
+        assert_eq!(
+            in_band_shared.session.domain(),
+            SpeculativeCostDomain::SharedInBand
+        );
+        assert_eq!(
+            in_band_serial.session.domain(),
+            SpeculativeCostDomain::LocalSerial
+        );
         assert_eq!(
             off_primary.session.bucket_key().model.as_path(),
             path.as_path()
         );
-        if adaptive_enabled() {
-            let split = AdaptiveBlocks::for_split(&path, policy).expect("adaptive enabled");
-            assert_eq!(
-                split.session.domain(),
-                SpeculativeCostDomain::SplitStageZero
-            );
-            assert_eq!(split.session.bucket_key().model.as_path(), path.as_path());
-        }
+        let split =
+            AdaptiveBlocks::for_split(&path, Arc::clone(&policy), AdaptiveBlockMode::Adaptive)
+                .expect("adaptive enabled");
+        assert_eq!(
+            split.session.domain(),
+            SpeculativeCostDomain::SplitStageZero
+        );
+        assert_eq!(split.session.bucket_key().model.as_path(), path.as_path());
+        assert!(AdaptiveBlocks::for_split(&path, policy, AdaptiveBlockMode::FixedMax).is_none());
     }
 }

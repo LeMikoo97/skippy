@@ -204,9 +204,9 @@ pub fn single_stage_config(
         kv_unified: options.kv_unified,
         swa_full: options.swa_full,
         kv_pool_tokens: None,
-        kv_lazy_clear: None,
-        kv_release_pages: None,
-        kv_row_attention: None,
+        kv_lazy_clear: skippy_protocol::KvLazyClear::Auto,
+        kv_release_pages: skippy_protocol::KvPageRelease::Auto,
+        kv_row_attention: skippy_protocol::KvRowAttention::Auto,
         sample_threads: SampleThreads::Auto,
         prefill_coalesce_max_ms: None,
         batch: Default::default(),
@@ -225,6 +225,7 @@ pub fn single_stage_config(
         upstream: None,
         downstream: None,
         max_request_tier: None,
+        speculative_policy: Default::default(),
     };
     config.kv_cache = options
         .kv_cache

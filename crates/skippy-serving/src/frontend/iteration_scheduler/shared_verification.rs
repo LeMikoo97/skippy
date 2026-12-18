@@ -262,13 +262,9 @@ impl VerificationOperation {
     }
 }
 
-pub(crate) fn enabled() -> bool {
-    enabled_by(env::var("SKIPPY_SHARED_VERIFY").ok().as_deref())
-}
-
-/// Complete causal targets share compatible windows unless explicitly disabled.
+#[cfg(test)]
 fn enabled_by(setting: Option<&str>) -> bool {
-    setting != Some("0")
+    skippy_protocol::SharedVerifyPolicy::from_env_value(setting).is_enabled()
 }
 
 impl IterationScheduler {

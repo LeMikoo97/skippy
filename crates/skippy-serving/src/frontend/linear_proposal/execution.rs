@@ -425,7 +425,7 @@ impl StageOpenAiBackend {
                 piggybacked_off_primary,
             })
         };
-        let verification = if crate::frontend::iteration_scheduler::shared_verification::enabled() {
+        let verification = if self.iteration_scheduler.shared_verify_policy().is_enabled() {
             let (token_ids, pending_projection) = match input {
                 VerificationInput::Ready { verify_inputs, .. } => (verify_inputs, None),
                 VerificationInput::Pending(pending) => (Vec::new(), Some(pending)),

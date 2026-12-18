@@ -3,16 +3,7 @@
 //! Block cost regression, per-position acceptance tracking, and concurrent
 //! width alignment live in [`skippy_scheduler::SpeculativeBlockPolicy`].
 
-/// Whether DFlash block lengths adapt instead of using the configured maximum.
-/// On by default: on every machine measured, adaptive matched or beat the best
-/// fixed length. `SKIPPY_DFLASH_ADAPTIVE=0` pins blocks at the maximum.
-pub(super) fn adaptive_enabled() -> bool {
-    adaptive_enabled_by(std::env::var("SKIPPY_DFLASH_ADAPTIVE").ok().as_deref())
-}
-
-fn adaptive_enabled_by(setting: Option<&str>) -> bool {
-    setting != Some("0")
-}
+pub(super) use skippy_protocol::AdaptiveBlockMode;
 
 #[cfg(test)]
 mod tests {
@@ -20,8 +11,17 @@ mod tests {
 
     #[test]
     fn adaptive_is_on_unless_turned_off() {
-        assert!(adaptive_enabled_by(None));
-        assert!(adaptive_enabled_by(Some("1")));
-        assert!(!adaptive_enabled_by(Some("0")));
+        assert_eq!(
+            AdaptiveBlockMode::from_env_value(None),
+            AdaptiveBlockMode::Adaptive
+        );
+        assert_eq!(
+            AdaptiveBlockMode::from_env_value(Some("1")),
+            AdaptiveBlockMode::Adaptive
+        );
+        assert_eq!(
+            AdaptiveBlockMode::from_env_value(Some("0")),
+            AdaptiveBlockMode::FixedMax
+        );
     }
 }

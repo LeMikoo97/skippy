@@ -966,6 +966,7 @@ impl StageOpenAiBackend {
                 crate::frontend::local_generation::AdaptiveBlocks::for_split(
                     path,
                     std::sync::Arc::clone(&self.speculative_block_policy),
+                    self.iteration_scheduler.adaptive_block_mode(),
                 )
             });
             // A block length chosen while no draft was in hand, applied to the

@@ -192,6 +192,28 @@ pub(in crate::frontend) struct PreparedTextPrompt {
     pub(in crate::frontend) max_tokens: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::frontend) enum LocalTokenLimit {
+    PrefillOnly,
+    Bounded(std::num::NonZeroU32),
+}
+
+impl LocalTokenLimit {
+    pub(in crate::frontend) const fn from_max_tokens(max_tokens: u32) -> Self {
+        match std::num::NonZeroU32::new(max_tokens) {
+            Some(limit) => Self::Bounded(limit),
+            None => Self::PrefillOnly,
+        }
+    }
+
+    pub(in crate::frontend) const fn decode_bound(self) -> Option<std::num::NonZeroU32> {
+        match self {
+            Self::PrefillOnly => None,
+            Self::Bounded(limit) => Some(limit),
+        }
+    }
+}
+
 pub(in crate::frontend) struct LocalGeneration<'a> {
     pub(in crate::frontend) prompt_token_ids: &'a [i32],
     pub(in crate::frontend) recurrent_cache_prefix_token_ids: Option<&'a [i32]>,
@@ -207,6 +229,12 @@ pub(in crate::frontend) struct LocalGeneration<'a> {
     pub(in crate::frontend) cancellation: Option<&'a skippy_inference_api::CancellationToken>,
     pub(in crate::frontend) ids: &'a InferenceGenerationIds,
     pub(in crate::frontend) stop_contract: crate::frontend::linear_proposal::VerifyStopContract,
+}
+
+impl LocalGeneration<'_> {
+    pub(in crate::frontend) const fn token_limit(&self) -> LocalTokenLimit {
+        LocalTokenLimit::from_max_tokens(self.max_tokens)
+    }
 }
 
 pub(in crate::frontend) struct EmbeddedStageZeroGeneration<'a> {

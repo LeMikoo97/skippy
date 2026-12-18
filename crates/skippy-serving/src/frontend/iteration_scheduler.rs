@@ -160,6 +160,9 @@ struct IterationSchedulerShared {
     commands: std_mpsc::SyncSender<SchedulerCommand>,
     max_direct_iteration_tokens: usize,
     uses_step_planner: bool,
+    shared_verify: skippy_protocol::SharedVerifyPolicy,
+    shared_draft: skippy_protocol::SharedDraftPolicy,
+    adaptive_block_mode: skippy_protocol::AdaptiveBlockMode,
     direct_sessions: Arc<DirectSessions>,
     off_primary_batcher: OffPrimaryWaveBatcher,
     owner_count: AtomicUsize,
@@ -666,6 +669,18 @@ impl IterationScheduler {
         self.shared.uses_step_planner
     }
 
+    pub(crate) fn shared_verify_policy(&self) -> skippy_protocol::SharedVerifyPolicy {
+        self.shared.shared_verify
+    }
+
+    pub(crate) fn shared_draft_policy(&self) -> skippy_protocol::SharedDraftPolicy {
+        self.shared.shared_draft
+    }
+
+    pub(crate) fn adaptive_block_mode(&self) -> skippy_protocol::AdaptiveBlockMode {
+        self.shared.adaptive_block_mode
+    }
+
     pub(crate) fn new(
         runtime: Arc<Mutex<RuntimeState>>,
         config: &StageConfig,
@@ -682,7 +697,28 @@ impl IterationScheduler {
                 runtime.compute_meter(),
             )
         };
-        let safe_mode = scheduler_safe_mode_from_value(env::var(SAFE_MODE_ENV).ok().as_deref());
+        let safe_mode = config.speculative_policy.safe_mode.map_or_else(
+            || scheduler_safe_mode_from_value(env::var(SAFE_MODE_ENV).ok().as_deref()),
+            skippy_protocol::SchedulerSafeMode::is_safe,
+        );
+        let shared_verify = config.speculative_policy.shared_verify.unwrap_or_else(|| {
+            skippy_protocol::SharedVerifyPolicy::from_env_value(
+                env::var("SKIPPY_SHARED_VERIFY").ok().as_deref(),
+            )
+        });
+        let shared_draft = config.speculative_policy.shared_draft.unwrap_or_else(|| {
+            skippy_protocol::SharedDraftPolicy::from_env_value(
+                env::var("SKIPPY_SHARED_DRAFT").ok().as_deref(),
+            )
+        });
+        let adaptive_block_mode = config
+            .speculative_policy
+            .adaptive_block_mode
+            .unwrap_or_else(|| {
+                skippy_protocol::AdaptiveBlockMode::from_env_value(
+                    env::var("SKIPPY_DFLASH_ADAPTIVE").ok().as_deref(),
+                )
+            });
         let batch_platform = BatchPlatform::detect();
         let batch_tuning = BatchTuning::resolve(
             batch_platform,
@@ -886,6 +922,9 @@ impl IterationScheduler {
                 commands,
                 max_direct_iteration_tokens,
                 uses_step_planner,
+                shared_verify,
+                shared_draft,
+                adaptive_block_mode,
                 direct_sessions,
                 off_primary_batcher: OffPrimaryWaveBatcher::default(),
                 owner_count: AtomicUsize::new(1),

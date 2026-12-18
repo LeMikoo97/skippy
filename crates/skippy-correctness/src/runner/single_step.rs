@@ -154,9 +154,9 @@ pub(in crate::runner) fn run_full_model_decode(args: &RuntimeArgs) -> Result<Ful
         kv_unified: None,
         swa_full: None,
         kv_pool_tokens: None,
-        kv_lazy_clear: None,
-        kv_release_pages: None,
-        kv_row_attention: None,
+        kv_lazy_clear: skippy_runtime::KvLazyClear::Auto,
+        kv_release_pages: skippy_runtime::KvPageRelease::Auto,
+        kv_row_attention: skippy_runtime::KvRowAttention::Auto,
         sample_threads: None,
     };
     let model = StageModel::open(&args.model, &config).context("failed to open full model")?;
@@ -271,9 +271,9 @@ pub(in crate::runner) fn run_binary_split(args: BinarySplitConfig) -> Result<Bin
         kv_unified: None,
         swa_full: None,
         kv_pool_tokens: None,
-        kv_lazy_clear: None,
-        kv_release_pages: None,
-        kv_row_attention: None,
+        kv_lazy_clear: skippy_runtime::KvLazyClear::Auto,
+        kv_release_pages: skippy_runtime::KvPageRelease::Auto,
+        kv_row_attention: skippy_runtime::KvRowAttention::Auto,
         sample_threads: None,
     };
     let stage0 = StageModel::open(&stage0_resolution.path, &stage0_config)

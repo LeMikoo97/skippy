@@ -37,13 +37,9 @@ impl DraftOperation {
     }
 }
 
-pub(crate) fn enabled() -> bool {
-    enabled_by(env::var("SKIPPY_SHARED_DRAFT").ok().as_deref())
-}
-
-/// Sharing is capability checked at submission; zero retains independent work.
+#[cfg(test)]
 fn enabled_by(setting: Option<&str>) -> bool {
-    setting != Some("0")
+    skippy_protocol::SharedDraftPolicy::from_env_value(setting).is_enabled()
 }
 
 impl IterationScheduler {
