@@ -32,7 +32,7 @@ fn absent_weight_identity_disables_disk_without_disabling_native_cache() {
 }
 
 #[test]
-fn l3_admission_rejects_unenforced_persistence_policies() {
+fn l3_admission_takes_the_record_format_from_the_persistence_policy() {
     let root = tempfile::tempdir().unwrap();
     let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1_000_000, 0)).unwrap();
     let mut config = enabled_auto_config("persistence-policy");
@@ -51,19 +51,41 @@ fn l3_admission_rejects_unenforced_persistence_policies() {
             None,
         )
     };
-    assert!(admit(&config).unwrap().unwrap().l3.is_some());
+    let stage = admit(&config).unwrap().unwrap();
+    assert!(stage.l3.is_some());
+    assert_eq!(
+        stage.record_format,
+        skippy_protocol::L3RecordFormat::default(),
+        "a stage without a policy writes the default record format"
+    );
 
     config.kv_cache.as_mut().unwrap().persistence = Some(skippy_protocol::CachePersistencePolicy {
+        record_format: skippy_protocol::L3RecordFormat::FullSnapshot,
+        ..Default::default()
+    });
+    let stage = admit(&config)
+        .expect("L3 admission refused an enforced persistence policy")
+        .expect("L3 admission disabled the disk tier under an enforced policy");
+    assert_eq!(
+        stage.record_format,
+        skippy_protocol::L3RecordFormat::FullSnapshot,
+        "the stage writes the format the policy names"
+    );
+
+    // The per-model budget rides on the same policy. The stage admits it and
+    // keeps the disk tier; the api and cli layers that own the disk root
+    // register its limits on the shared manager.
+    config.kv_cache.as_mut().unwrap().persistence = Some(skippy_protocol::CachePersistencePolicy {
         model_disk_budget: Some(skippy_protocol::ModelDiskBudget {
-            budget_bytes: NonZeroU64::new(4_096).unwrap(),
+            budget_bytes: std::num::NonZeroU64::new(4_096).unwrap(),
             low_water: skippy_protocol::LowWaterPercent::DEFAULT,
         }),
         ..Default::default()
     });
-    let Err(error) = admit(&config) else {
-        panic!("L3 admission accepted an unenforced persistence policy");
-    };
-    assert!(error.to_string().contains("kv_cache.persistence"));
+    let stage = admit(&config)
+        .expect("L3 admission refused a policy with a per-model disk budget")
+        .expect("L3 admission disabled the disk tier under a per-model disk budget");
+    assert!(stage.l3.is_some());
 }
 
 #[test]

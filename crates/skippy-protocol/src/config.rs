@@ -929,26 +929,58 @@ pub struct StageKvCacheConfig {
     /// What finished requests may keep resident in the KV pool for reuse.
     #[serde(default)]
     pub retention: StageKvRetention,
-    /// Reserved for L3 persistence. Serving rejects a configured policy at
-    /// cache admission until the runtime can enforce it.
+    /// How durable captures of this model's prefixes are written to the L3
+    /// disk tier. An unset policy uses the default record format; whether
+    /// durable prefixes reach the L3 tier at all is decided when the cache
+    /// tiers are admitted, so unset does not keep prefixes in process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistence: Option<CachePersistencePolicy>,
+}
+
+impl StageKvCacheConfig {
+    /// The format durable captures of this model's prefixes are written in:
+    /// the policy's record format, or the default when no policy is set.
+    pub fn record_format(&self) -> L3RecordFormat {
+        self.persistence
+            .map_or(L3RecordFormat::default(), |policy| policy.record_format)
+    }
+
+    /// When finished requests' resident prefixes are captured into the disk
+    /// tier: the policy's trigger, or the default when no policy is set.
+    pub fn turn_persistence(&self) -> TurnPersistenceTrigger {
+        self.persistence
+            .map_or(TurnPersistenceTrigger::default(), |policy| {
+                policy.turn_persistence
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum L3RecordFormat {
-    #[default]
+    /// Every capture writes the whole prefix as one complete record.
     FullSnapshot,
+    /// A capture of a prefix a durable record already covers in part writes
+    /// only the tokens beyond that ancestor, as a record chained onto it.
+    #[default]
     AppendOnlyDelta,
 }
 
+/// When a finished request's resident prefix is captured into the disk tier.
+/// Restoring from the disk tier works the same under every trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TurnPersistenceTrigger {
+    /// Never capture a resident prefix: resident offers and the shutdown
+    /// flush are off. A runtime without resident capability still writes
+    /// its exact-state checkpoint through to the tier.
     Off,
+    /// Capture only while the runtime is idle, between requests.
     #[default]
     IdleOnly,
+    /// Also offer the prefix a finished turn leaves at once. The step policy
+    /// runs it ahead of idle work, so the next turn of the same conversation
+    /// can restore from disk even when the resident entry is evicted first.
     TurnEnd,
 }
 
@@ -1000,7 +1032,14 @@ impl From<LowWaterPercent> for u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDiskBudget {
+    /// Byte cap this model's own records may occupy inside the node's disk
+    /// cache root. Only the bytes no other model references count, and the
+    /// node-wide disk budget stays the hard cap over every model. Inert
+    /// unless the node-wide disk tier is active.
     pub budget_bytes: NonZeroU64,
+    /// How far this model's own records are evicted once they reach
+    /// `budget_bytes`, as a percentage of that budget, so a full model does
+    /// not pay the eviction pass on every write.
     #[serde(default)]
     pub low_water: LowWaterPercent,
 }
@@ -1023,6 +1062,8 @@ pub struct CachePersistencePolicy {
     pub record_format: L3RecordFormat,
     #[serde(default)]
     pub turn_persistence: TurnPersistenceTrigger,
+    /// Cap on this model's own records inside the node's disk cache root;
+    /// `None` leaves only the node-wide disk budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_disk_budget: Option<ModelDiskBudget>,
     #[serde(default)]
@@ -1334,6 +1375,45 @@ mod operator_cache_config_tests {
             "mode": "lookup-record", "max_entries": 32, "max_bytes": 1024,
         });
         assert!(serde_json::from_value::<StageConfig>(resources).is_ok());
+    }
+
+    #[test]
+    fn shutdown_flush_policy_is_off_by_default_and_bounded_on_the_wire() {
+        let default: StageKvCacheConfig =
+            serde_json::from_str(r#"{"mode":"lookup-record"}"#).unwrap();
+        assert_eq!(default.persistence, None);
+        let disabled: StageKvCacheConfig = serde_json::from_value(serde_json::json!({
+            "mode": "lookup-record",
+            "persistence": {"shutdown_flush": {"mode": "disabled"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            disabled.persistence.unwrap().shutdown_flush,
+            ShutdownFlushPolicy::Disabled
+        );
+        let bounded: StageKvCacheConfig = serde_json::from_value(serde_json::json!({
+            "mode": "lookup-record",
+            "persistence": {
+                "shutdown_flush": {
+                    "mode": "bounded",
+                    "budget_bytes": 1 << 30,
+                    "timeout_ms": 5_000
+                }
+            }
+        }))
+        .unwrap();
+        let policy = bounded.persistence.unwrap();
+        assert_eq!(
+            policy.shutdown_flush,
+            ShutdownFlushPolicy::Bounded {
+                budget_bytes: NonZeroU64::new(1 << 30).unwrap(),
+                timeout_ms: NonZeroU64::new(5_000).unwrap(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(policy).unwrap()["shutdown_flush"],
+            serde_json::json!({"mode": "bounded", "budget_bytes": 1 << 30, "timeout_ms": 5_000})
+        );
     }
 }
 

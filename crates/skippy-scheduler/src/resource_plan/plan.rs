@@ -54,6 +54,10 @@ pub enum ResourcePlanError {
         min_context: NonZeroU32,
         max_allowed_context: u32,
     },
+    #[error(
+        "the declared layer layout is one the runtime refuses to load, so there is no KV to price"
+    )]
+    LayoutRefused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

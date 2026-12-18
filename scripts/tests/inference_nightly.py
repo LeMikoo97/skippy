@@ -72,7 +72,7 @@ class NightlyTests(unittest.TestCase):
         for profile in ("pr", "nightly", "release"):
             for valid in (True, False):
                 with self.subTest(profile=profile, valid=valid), TemporaryDirectory() as temporary:
-                    def plan_split(args, *, timeout):
+                    def plan_split(args, *, timeout, stderr):
                         plan_dir = Path(args[args.index("--output-dir") + 1])
                         plan_dir.mkdir()
                         write_json(plan_dir / "admissions.json", admissions_fixture() if valid else {})
@@ -86,6 +86,35 @@ class NightlyTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "native stage admissions"):
                                 prepare_split(*args)
                     self.assertNotIn("--allow-uncertified-split", command.call_args.args[0])
+
+    def test_split_planner_only_treats_cuda_context_oom_as_host_unavailable(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from subprocess import CalledProcessError
+        from lib.inference_host import HostUnavailable
+
+        prepare_split = run_path(str(PR_PATH.with_name("inference-execute.py")))["prepare_split"]
+        peers = json.dumps([{"role": "leader", "host": "192.0.2.1", "node": "leader"},
+                            {"role": "worker", "host": "192.0.2.2", "node": "worker"}])
+        failures = [
+            ("CUDA error: out of memory (device 0; ggml_cuda_init at ggml-cuda.cu:498; cudaSetDevice(physical_id))",
+             HostUnavailable),
+            ("CUDA error: out of memory (device 0; ggml_cuda_compute at ggml-cuda.cu:512; cudaMalloc(ptr, size))",
+             CalledProcessError),
+        ]
+        for message, expected in failures:
+            with self.subTest(message=message), TemporaryDirectory() as temporary:
+                def fail(args, *, timeout, stderr):
+                    stderr.write(message.encode())
+                    raise CalledProcessError(1, args)
+
+                with (patch.dict(prepare_split.__globals__, command=fail),
+                      patch.dict(os.environ, JIANYANG_PEERS=peers),
+                      redirect_stderr(StringIO()) as diagnostics):
+                    with self.assertRaises(expected):
+                        prepare_split(Path("model.gguf"), "test-model", "pr", 4096, Path(temporary), False)
+                self.assertEqual((Path(temporary) / "split-plan.stderr.log").read_text(), message)
+                self.assertIn(message, diagnostics.getvalue())
 
     def test_nightly_split_retains_native_admission_after_valid_agentx_trials(self):
         key = "qwen38-27b"

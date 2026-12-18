@@ -72,7 +72,6 @@ fn plan_enforces_every_invariant() {
     let queue = [w0, w1, w2];
     let view = AneView::new(&[], &queue, limits(1, 1, 1)).unwrap();
 
-    // Unaccounted waiting item
     assert_eq!(
         AnePlan::new(
             &view,
@@ -89,7 +88,6 @@ fn plan_enforces_every_invariant() {
         AnePlanError::UnaccountedWaiting
     );
 
-    // CPU fallback forbidden
     assert_eq!(
         AnePlan::new(
             &view,
@@ -112,7 +110,6 @@ fn plan_enforces_every_invariant() {
         AnePlanError::FallbackNotAllowed
     );
 
-    // Over slot limit
     assert_eq!(
         AnePlan::new(
             &view,
@@ -135,7 +132,6 @@ fn plan_enforces_every_invariant() {
         AnePlanError::OverSlots
     );
 
-    // Exclusive conflict even with 2 slots available
     let view2 = AneView::new(&[], &queue, limits(3, 3, 2)).unwrap();
     assert_eq!(
         AnePlan::new(
@@ -159,7 +155,6 @@ fn plan_enforces_every_invariant() {
         AnePlanError::ExclusiveModelConflict
     );
 
-    // Held and planned overlap
     assert_eq!(
         AnePlan::new(
             &view2,
@@ -186,7 +181,6 @@ fn plan_enforces_every_invariant() {
         AnePlanError::HeldAndPlanned
     );
 
-    // Valid mixed ANE + CPU fallback plan succeeds
     let valid = AnePlan::new(
         &view,
         vec![
@@ -227,7 +221,6 @@ fn latency_bounded_respects_priority_aging_contention_and_fallback() {
         fallback_wait: FallbackWait::IMMEDIATE,
     });
 
-    // Interactive beats normal; aged background beats interactive.
     let mut bg_aged = waiting(0, "depth", 4.0);
     bg_aged.priority = AnePriority::Background;
     bg_aged.waited = Duration::from_millis(600);
@@ -243,8 +236,8 @@ fn latency_bounded_respects_priority_aging_contention_and_fallback() {
     let view = AneView::new(&[], &queue, limits(3, 3, 2)).unwrap();
     let decision = policy.plan(&view, &cost).unwrap();
 
-    // Aged background runs first on ANE; interactive (units=1, conc=2 -> delta=9ms <= 10ms)
-    // also fits; heavy_fallback (units=3, conc=3 -> delta=2*(5+12)=34ms > 10ms) sheds to CPU!
+    // Aged background runs first; interactive (units=1, conc=2 -> delta=9ms <= 10ms)
+    // fits; heavy_fallback (units=3, conc=3 -> delta=34ms > 10ms) sheds to CPU.
     assert_eq!(
         decision.plan.dispatches(),
         &[
@@ -275,9 +268,9 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
         cold_ms: 25.0,
         sequence_overhead_ms: 6.0,
     };
-    let mut model = OnlineAneCost::seeded(AneCostTerms::APPLE_SILICON_DEFAULT);
+    let seed = AneCostTerms::APPLE_SILICON_DEFAULT;
+    let mut model = OnlineAneCost::seeded(seed);
 
-    // Excite only fixed + units + concurrency; leave cold and sequence unexcited for 400 steps.
     for step in 0..400u64 {
         let units = AneCostUnits::new(1.0 + (step % 5) as f64).unwrap();
         let conc = NonZeroUsize::new(1 + (step as usize % 3)).unwrap();
@@ -299,10 +292,9 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
         "expected {expected:.6}s, got {got:.6}s"
     );
 
-    // Unexcited cold/sequence directions must remain finite and well-behaved after 400 steps.
     let learned = model.terms();
-    assert!(learned.cold_ms.is_finite());
-    assert!(learned.sequence_overhead_ms.is_finite());
+    assert!((learned.cold_ms - seed.cold_ms).abs() < 1e-9);
+    assert!((learned.sequence_overhead_ms - seed.sequence_overhead_ms).abs() < 1e-9);
     assert_eq!(model.observed(), 400);
 }
 
@@ -342,4 +334,39 @@ fn assign_workers_balances_heaviest_first() {
         totals,
         vec![Duration::from_millis(11), Duration::from_millis(11)]
     );
+}
+
+#[test]
+fn cost_models_saturate_extreme_and_non_finite_predictions() {
+    let huge_units = AneCostUnits::new(f64::from(f32::MAX)).unwrap();
+    let huge_shape = AneShape::solo(AneWorkload::OcrLineBatch, huge_units, false);
+    assert_eq!(FixedAneCost::default().predict(&huge_shape), Duration::MAX);
+    assert_eq!(OnlineAneCost::default().predict(&huge_shape), Duration::MAX);
+
+    let cases = [
+        (f64::NAN, Duration::ZERO),
+        (f64::NEG_INFINITY, Duration::ZERO),
+        (-5.0, Duration::ZERO),
+        (f64::INFINITY, Duration::MAX),
+    ];
+    for (fixed_ms, expected) in cases {
+        let model = FixedAneCost {
+            terms: AneCostTerms {
+                fixed_ms,
+                per_unit_ms: 0.0,
+                per_concurrent_ms: 0.0,
+                concurrent_per_unit_ms: 0.0,
+                cold_ms: 0.0,
+                sequence_overhead_ms: 0.0,
+            },
+        };
+        assert_eq!(
+            model.predict(&AneShape::solo(
+                AneWorkload::CoreMlGraph,
+                AneCostUnits::ONE,
+                false
+            )),
+            expected
+        );
+    }
 }

@@ -62,7 +62,7 @@ pub struct AneCostTerms {
 impl AneCostTerms {
     pub(super) const COUNT: usize = 6;
 
-    /// Baseline seed anchored to M5 Max ANE warm measurements from PR #352
+    /// Baseline seed anchored to Apple Silicon warm ANE dispatch measurements
     /// (~0.8 ms floor for MiniLM/MobileNetV2 up to ~12-25 ms for Whisper/CLIP/Indra).
     pub const APPLE_SILICON_DEFAULT: Self = Self {
         fixed_ms: 0.5,
@@ -141,10 +141,10 @@ impl AneCostTerms {
 }
 
 fn duration_from_millis(millis: f64) -> Duration {
-    if !millis.is_finite() || millis <= 0.0 {
+    if millis.is_nan() || millis <= 0.0 {
         Duration::ZERO
     } else {
-        Duration::from_secs_f64(millis / 1_000.0)
+        Duration::try_from_secs_f64(millis / 1_000.0).unwrap_or(Duration::MAX)
     }
 }
 
@@ -190,7 +190,7 @@ impl AneCostModel for FixedAneCost {
 }
 
 /// Online linear ANE cost model updated per dispatch via recursive least squares
-/// with exponential forgetting and per-direction covariance bounds.
+/// with directional forgetting and per-direction covariance bounds.
 #[derive(Clone, Debug)]
 pub struct OnlineAneCost {
     terms: [f64; AneCostTerms::COUNT],
@@ -273,10 +273,14 @@ impl AneCostModel for OnlineAneCost {
         let predicted: f64 = x.iter().zip(self.terms).map(|(a, b)| a * b).sum();
         let error = actual.as_secs_f64() * 1_000.0 - predicted;
         (0..N).for_each(|i| self.terms[i] += gain[i] * error);
+        // Stretch only directions this dispatch excited so unexcited features
+        // retain their seed covariance without drifting on unrelated noise.
+        let stretch = (1.0 / self.forgetting).sqrt();
+        let d: [f64; N] = std::array::from_fn(|i| if x[i] != 0.0 { stretch } else { 1.0 });
         let covariance = self.covariance;
         (0..N).for_each(|i| {
             (0..N).for_each(|j| {
-                self.covariance[i][j] = (covariance[i][j] - gain[i] * px[j]) / self.forgetting;
+                self.covariance[i][j] = (covariance[i][j] - gain[i] * px[j]) * d[i] * d[j];
             });
         });
         (0..N).for_each(|i| {
@@ -286,8 +290,6 @@ impl AneCostModel for OnlineAneCost {
                 self.covariance[j][i] = mean;
             });
         });
-        // Directions not excited by traffic grow by 1/forgetting each step;
-        // clamp each diagonal independently so excited terms keep adapting.
         let shrink: [f64; N] = std::array::from_fn(|i| {
             let diagonal = self.covariance[i][i];
             if diagonal > Self::MAX_VARIANCE {

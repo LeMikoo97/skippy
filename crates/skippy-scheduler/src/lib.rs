@@ -5,6 +5,7 @@
 //! native ABI requests.
 
 pub mod ane_plan;
+pub mod ane_scheduler;
 mod cache_policy;
 mod capacity;
 mod config;

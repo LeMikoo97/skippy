@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use skippy_api::serving::LocalDiskCacheOptions;
 use skippy_cache::{
     L3CacheManager,
-    disk_policy::{DiskCacheBudget, acquire_disk_cache, parse_disk_budget},
+    disk_policy::{DiskCacheBudget, acquire_disk_cache_with_eviction_ranker, parse_disk_budget},
 };
 use skippy_commands::console;
 
@@ -200,10 +200,13 @@ fn exact_identity(value: &str) -> Result<String> {
 }
 
 fn offline(settings: LocalDiskCacheOptions, operation: Operation) -> Result<Report> {
-    let manager = acquire_disk_cache(
+    // The same eviction policy the server ranks a budget pass with, so an
+    // offline prune gives up what serving would have given up.
+    let manager = acquire_disk_cache_with_eviction_ranker(
         &settings.directory,
         settings.budget,
         settings.minimum_free_bytes,
+        std::sync::Arc::new(skippy_serving::kv_integration::SchedulerL3EvictionRanker),
     )
     .and_then(|manager| manager.context("automatic cache budget is zero"))
     .with_context(|| {

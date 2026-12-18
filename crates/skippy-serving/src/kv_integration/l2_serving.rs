@@ -405,6 +405,7 @@ mod tests {
             native_kv_passthrough: false,
             cachegen_kv: false,
             kv_decoded_bytes: 0,
+            manifest_version: skippy_cache::MANIFEST_VERSION,
         }
     }
 

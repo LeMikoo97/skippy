@@ -265,9 +265,12 @@ impl StageOpenAiBackend {
                     session_id,
                     request.ids,
                     request.prompt_token_ids[..boundary].to_vec(),
-                    kind.decision_prefix(),
-                    true,
-                    ExactStateKvExport::Now,
+                    ExactStateCheckpoint {
+                        decision_prefix: kind.decision_prefix(),
+                        write_through_l3: true,
+                        kv_export: ExactStateKvExport::Now,
+                        turn_end: false,
+                    },
                 ) {
                     record.resident_enqueued_checkpoints =
                         record.resident_enqueued_checkpoints.saturating_add(1);
@@ -485,11 +488,15 @@ impl StageOpenAiBackend {
             session_id,
             ids,
             prompt_tokens,
-            "final_prefill_state",
-            self.kv
-                .as_ref()
-                .is_some_and(|kv| kv.full_exact_state_writes_through_l3(token_count)),
-            ExactStateKvExport::Now,
+            ExactStateCheckpoint {
+                decision_prefix: "final_prefill_state",
+                write_through_l3: self
+                    .kv
+                    .as_ref()
+                    .is_some_and(|kv| kv.full_exact_state_writes_through_l3(token_count)),
+                kv_export: ExactStateKvExport::Now,
+                turn_end: false,
+            },
         );
         let queued = self.enqueue_exact_state_operation(
             ids,
@@ -741,9 +748,12 @@ impl StageOpenAiBackend {
                     session_id,
                     ids,
                     checkpoint_tokens,
-                    "chat_prefix_checkpoint",
-                    true,
-                    ExactStateKvExport::Now,
+                    ExactStateCheckpoint {
+                        decision_prefix: "chat_prefix_checkpoint",
+                        write_through_l3: true,
+                        kv_export: ExactStateKvExport::Now,
+                        turn_end: false,
+                    },
                 );
                 prefill_cache_chunks(
                     runtime,

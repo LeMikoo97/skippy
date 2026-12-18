@@ -262,6 +262,7 @@ pub(in crate::frontend) struct GenerationAdmissionQueue {
     state: Mutex<GenerationAdmissionQueueState>,
     election: Mutex<()>,
     changed: Notify,
+    local_stream_observer: std::sync::OnceLock<Arc<super::concurrency::LocalStreamObserver>>,
 }
 
 impl GenerationAdmissionQueue {
@@ -270,6 +271,16 @@ impl GenerationAdmissionQueue {
             state: Mutex::new(GenerationAdmissionQueueState::default()),
             election: Mutex::new(()),
             changed: Notify::new(),
+            local_stream_observer: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(in crate::frontend) fn set_local_stream_observer(
+        &self,
+        observer: Option<Arc<super::concurrency::LocalStreamObserver>>,
+    ) {
+        if let Some(observer) = observer {
+            let _ = self.local_stream_observer.set(observer);
         }
     }
 
@@ -299,7 +310,13 @@ impl GenerationAdmissionQueue {
             return Ok(GenerationAdmissionClaim::Acquired(resources));
         }
         let reservation = tier_has_queue_room(&state, scheduling.tier, generation_queue_limit)
-            .then(|| reserve_generation_queue(generation_queue_depth, usize::MAX))
+            .then(|| {
+                reserve_generation_queue_with_observer(
+                    generation_queue_depth,
+                    usize::MAX,
+                    self.local_stream_observer.get().cloned(),
+                )
+            })
             .flatten()
             .ok_or_else(generation_queue_full_error)?;
         let id = state.next_id;
@@ -641,11 +658,15 @@ use tokio::sync::TryAcquireError;
 
 pub(in crate::frontend) struct GenerationQueueReservation {
     pub(in crate::frontend) depth: Arc<AtomicUsize>,
+    observer: Option<Arc<super::concurrency::LocalStreamObserver>>,
 }
 
 impl Drop for GenerationQueueReservation {
     fn drop(&mut self) {
         self.depth.fetch_sub(1, Ordering::AcqRel);
+        if let Some(observer) = &self.observer {
+            observer.publish();
+        }
     }
 }
 
@@ -730,9 +751,18 @@ fn tier_has_queue_room(
         < generation_queue_limit
 }
 
+#[cfg(test)]
 pub(in crate::frontend) fn reserve_generation_queue(
     generation_queue_depth: Arc<AtomicUsize>,
     generation_queue_limit: usize,
+) -> Option<GenerationQueueReservation> {
+    reserve_generation_queue_with_observer(generation_queue_depth, generation_queue_limit, None)
+}
+
+fn reserve_generation_queue_with_observer(
+    generation_queue_depth: Arc<AtomicUsize>,
+    generation_queue_limit: usize,
+    observer: Option<Arc<super::concurrency::LocalStreamObserver>>,
 ) -> Option<GenerationQueueReservation> {
     let mut current = generation_queue_depth.load(Ordering::Acquire);
     loop {
@@ -748,6 +778,7 @@ pub(in crate::frontend) fn reserve_generation_queue(
             Ok(_) => {
                 return Some(GenerationQueueReservation {
                     depth: generation_queue_depth,
+                    observer,
                 });
             }
             Err(next) => current = next,

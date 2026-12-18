@@ -2,6 +2,7 @@
 """Validate the inference ladder and admit source revisions to qualification."""
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -11,8 +12,8 @@ from pathlib import Path
 
 from lib.ci_artifacts import read_json, write_json
 from lib.ci_process import command
-
 from lib.inference_ladder import matrix, plan
+from lib.jy_qualification import QUEUED_PR_SPLIT_TEMPLATE
 
 REPO = "Mesh-LLM/skippy"
 
@@ -20,6 +21,19 @@ REPO = "Mesh-LLM/skippy"
 def github(path):
     return json.loads(command(["gh", "api", path], overrides={"GH_TOKEN": os.environ["GH_TOKEN"]},
                               capture_stdout=True))
+
+
+def detect_queued_pr_split(rows, sha):
+    splits = [row for row in rows if row["profile"] == "pr" and row["mode"] == "split"]
+    if not splits:
+        return
+    file = github(f"repos/{REPO}/contents/.gi/templates.yaml?ref={sha}")
+    if file["encoding"] != "base64":
+        raise ValueError("invalid qualification template encoding")
+    templates = json.loads(base64.b64decode(file["content"]))["templates"]
+    if any(template["key"] == QUEUED_PR_SPLIT_TEMPLATE for template in templates):
+        for row in splits:
+            row["queue_pr_split"] = True
 
 
 DEPENDABOT_BOT_ID = "49699333"
@@ -148,12 +162,15 @@ def main():
             action.add_argument("output", type=Path)
         else:
             action.add_argument("--include-smoke", action="store_true")
+            action.add_argument("--detect-queued-pr-split", action="store_true")
     args = parser.parse_args()
     if args.action == "admit":
         admit()
         return
     if args.action == "matrix":
         rows = matrix(args.profile, args.sha, args.include_smoke)
+        if args.detect_queued_pr_split:
+            detect_queued_pr_split(rows, args.sha)
         output(matrix=json.dumps({"include": rows}, separators=(",", ":")))
     else:
         result = plan(args.profile, args.sha)

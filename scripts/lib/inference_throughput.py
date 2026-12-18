@@ -8,6 +8,7 @@ from pathlib import Path
 from .ci_artifacts import read_json, write_json
 from .jy_qualification import PilotHTTPError
 from .inference_inputs import fixture
+from .inference_pr_trace import trace_digest, validate_pr_trace
 from .inference_probe import WORKLOAD, validate_evidence
 
 ARTIFACT_RETRIES = 6
@@ -71,6 +72,12 @@ def collect(pilot, job, row, sha, output, key):
         "decode_tokens": d_tokens, "decode_ms": d_ms,
     }
     write_json(output / f'{row["id"]}-throughput.json', receipt)
+    if qualification.get("pr_trace") is True:
+        pr_trace = fetch_artifact(pilot, run_id, "pr-trace.json")
+        validate_pr_trace(pr_trace, sha, row["id"], trace_digest())
+        pr_trace_receipt = {**pr_trace, "job_id": job["id"], "run_id": run_id}
+        validate_pr_trace(pr_trace_receipt, sha, row["id"], trace_digest(), with_job=True)
+        write_json(output / f'{row["id"]}-pr-trace.json', pr_trace_receipt)
     return qualification, receipt
 
 

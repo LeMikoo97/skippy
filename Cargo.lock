@@ -5921,6 +5921,7 @@ dependencies = [
  "skippy-protocol",
  "skippy-runtime",
  "skippy-runtime-install",
+ "skippy-scheduler",
  "skippy-serving",
  "skippy-subprocess",
  "skippy-topology",
@@ -5942,6 +5943,7 @@ dependencies = [
  "serde",
  "serde_json",
  "skippy-protocol",
+ "tracing",
  "windows-sys 0.101.0",
 ]
 
@@ -6486,6 +6488,7 @@ dependencies = [
  "skippy-cache",
  "skippy-runtime",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

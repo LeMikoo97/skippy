@@ -173,3 +173,44 @@ publish, integrity verification, quota/eviction, async backup/load, restart
 recovery, and explicit write/prefetch policies behind the component interface.
 It benchmarks L1 hits, file-L3 hits, and true cold recompute separately. The
 file format must not prevent a later host-memory L2 or remote storage backend.
+
+2026-12-17: append-only records are implemented on `feat/kv-append-only-records`.
+L3 manifests chain onto a durable ancestor (format v5; v4 records stay
+readable), the idle capture exports only the attention rows beyond the longest
+ancestor when `kv_cache.persistence.record_format` is `append-only-delta`
+(the default), and a chained
+record skips L2 promotion because L2 admits fills under a whole-payload
+digest. Pages with a sliding-window component are captured whole.
+Status 2026-12-17: the per-model L3 budget is implemented on
+`feat/kv-l3-per-model-budget`. `kv_cache.persistence.model_disk_budget`
+(`budget_bytes`, `low_water`; `--prefix-cache-disk-budget`,
+`--prefix-cache-disk-low-water`) caps what one model's own records occupy in the
+shared disk root and evict only that model's least recently used records, down
+to its low-water mark; the node-wide `--kv-cache-disk` budget remains the hard
+cap, and the per-model settings are inert while that disk tier is off.
+
+Status (2026-12-17, KV persistence PR1, `feat/kv-flush-on-shutdown`): a model
+unload or server stop now flushes hot resident prefixes to L3 once, on the
+scheduler thread, ordered by recompute cost and bounded by the stage's
+`kv_cache.persistence.shutdown_flush` policy (`bounded`, 1 GiB and 5 s in the
+serving defaults; the protocol policy itself defaults to `disabled`);
+the durable writer drains the queued records before the stage goes away.
+On by default with the disk tier; `--prefix-cache-flush-on-shutdown=false`
+turns it off. Delta capture and chained manifests (PR2), turn-end persistence
+(PR3) and the per-model L3 budget (PR4) remain open.
+
+2026-12-17: turn-end persistence is implemented on `feat/kv-persist-on-turn`
+(stacked on the flush, delta-record and per-model budget PRs).
+`kv_cache.persistence.turn_persistence` (`--prefix-cache-turn-persistence`)
+selects `idle-only` (the default: captures only between requests), `turn-end`
+(the last post-decode checkpoint of a turn that completed normally also offers
+its resident prefix as the step policy's `TurnEnd` work, which runs ahead of
+idle captures and while the session still holds its lane, but behind waiting
+prompts and under the stall cap), or `off` (no capture is offered on any path,
+the shutdown flush included; restore is unchanged). The offer reads nothing
+from disk: the capture's own ancestor probe, off the runtime lock, finds
+whether a durable record already covers the prefix (then nothing is written)
+or whether it extends a shorter one as a delta. Only the record policy's
+`min_tokens` gates the offer. A turn the client cancelled records its state
+but is not offered. Device tests cover the first capture, the chained second
+turn, the already-durable repeat and the cancelled turn.

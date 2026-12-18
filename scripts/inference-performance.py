@@ -26,7 +26,7 @@ from lib.gguf_header import trained_context
 from lib.inference_checks import ENDPOINT, memory_figures, offload
 from lib.inference_inputs import admit as admit_model
 from lib.inference_inputs import fixture
-from lib.jy_qualification import ORIGIN, Pilot
+from lib.jy_qualification import CONTROL_ERRORS, ORIGIN, Pilot, PilotHTTPError, transient
 from lib.performance_arms import (build, capabilities, may_reject, require_split_capabilities,
                                     server_args, server_flags, supports)
 from lib.performance_backends import BACKENDS
@@ -165,7 +165,7 @@ def _is_formation(entry_or_id):
     return isinstance(entry_or_id, str) and entry_or_id.startswith("frm_")
 
 
-def _resolve_formation(pilot, identifier, formation, evidence=None):
+def _resolve_formation(pilot, identifier, formation, evidence=None, *, deadline=None):
     if evidence is not None:
         write_json(evidence / f"{identifier}-formation.json", formation)
     members = formation.get("members") or []
@@ -173,7 +173,7 @@ def _resolve_formation(pilot, identifier, formation, evidence=None):
     for member in members:
         job_id = member.get("job_id")
         if job_id:
-            member_job = pilot.api("GET", f"/v1/jobs/{resource_id(job_id)}")
+            member_job = pilot.api("GET", f"/v1/jobs/{resource_id(job_id)}", status_deadline=deadline)
             if evidence is not None:
                 write_json(evidence / f"{job_id}-job.json", member_job)
             jobs_by_role[member.get("role")] = member_job
@@ -201,19 +201,24 @@ def cancel(pilot, ledger, observed=None, evidence=None):
             if identifier is None:
                 # JY replays the existing job or formation for a project-scoped idempotency key.
                 recovered = pilot.api("POST", route, {
-                    "spec": entry["spec"], "idempotency_key": entry["idempotency_key"]})
+                    "spec": entry["spec"], "idempotency_key": entry["idempotency_key"]}, replayable=True)
                 identifier = resource_id(recovered["id"])
                 entry["id"] = identifier
                 save_ledger(ledger, entries)
-            resource = pilot.api("GET", f"{route}/{resource_id(identifier)}")
-            if resource.get("status") in TERMINAL:
-                if observed is not None:
-                    observed[identifier] = (
-                        _resolve_formation(pilot, identifier, resource, evidence)
-                        if is_formation else resource
-                    )
-            else:
-                pilot.api("POST", f"{route}/{identifier}/cancel")
+            path = f"{route}/{resource_id(identifier)}"
+            resource = pilot.api("GET", path)
+            if resource.get("status") not in TERMINAL:
+                try:
+                    pilot.api("POST", f"{path}/cancel", replayable=True)
+                except PilotHTTPError as error:
+                    if error.status != 409 or "already_terminal" not in str(error):
+                        raise
+                    resource = pilot.api("GET", path)
+            if observed is not None and resource.get("status") in TERMINAL:
+                observed[identifier] = (
+                    _resolve_formation(pilot, identifier, resource, evidence)
+                    if is_formation else resource
+                )
         except CONTROLLER_ERRORS as error:
             failures.append(f"{identifier or entry.get('idempotency_key')}: {error}")
     if failures:
@@ -221,22 +226,23 @@ def cancel(pilot, ledger, observed=None, evidence=None):
 
 
 def wait(pilot, identifier, evidence, deadline, *, kind="job"):
-    if kind == "formation" or identifier.startswith("frm_"):
-        while time.monotonic() < deadline:
-            formation = pilot.api("GET", f"/v1/formations/{identifier}")
-            write_json(evidence / f"{identifier}-formation.json", formation)
-            members = formation.get("members") or []
-            if formation.get("status") in TERMINAL and (
-                    not members or all(member.get("status") in TERMINAL for member in members)):
-                return _resolve_formation(pilot, identifier, formation, evidence)
-            time.sleep(30)
-        raise RuntimeError(f"{identifier} did not finish before the controller deadline")
+    kind = "formation" if kind == "formation" or identifier.startswith("frm_") else "job"
     while time.monotonic() < deadline:
-        job = pilot.api("GET", f"/v1/jobs/{identifier}")
-        write_json(evidence / f"{identifier}-job.json", job)
-        if job["status"] in TERMINAL:
-            return job
-        time.sleep(30)
+        delay = 30
+        try:
+            resource = pilot.api("GET", f"/v1/{kind}s/{identifier}", status_deadline=deadline)
+            write_json(evidence / f"{identifier}-{kind}.json", resource)
+            members = resource.get("members") or []
+            if resource["status"] in TERMINAL and all(member.get("status") in TERMINAL for member in members):
+                if kind == "formation":
+                    return _resolve_formation(pilot, identifier, resource, evidence, deadline=deadline)
+                return resource
+        except CONTROL_ERRORS as error:
+            if not transient(error):
+                raise
+            print(f"{identifier}: JY status unavailable; still waiting: {error}", flush=True)
+            delay = max(delay, getattr(error, "retry_after", None) or 0)
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
     raise RuntimeError(f"{identifier} did not finish before the controller deadline")
 
 
@@ -343,7 +349,8 @@ def dispatch(evidence):
                 entry["kind"] = "formation"
             submissions.append(entry)
             save_ledger(ledger, submissions)
-            created = pilot.api("POST", route, {key: entry[key] for key in ("spec", "idempotency_key")})
+            created = pilot.api("POST", route, {key: entry[key] for key in ("spec", "idempotency_key")},
+                                replayable=True)
             entry["id"] = resource_id(created["id"])
             identifiers.append((entry["id"], kind))
             save_ledger(ledger, submissions)
@@ -538,10 +545,17 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
                 # what this model needs beyond its weights on this server, so a later plan can size its host
                 memory = memory_figures(log, prefixes)
                 for point in server["points"]:
+                    # How long the stop took (a shutdown flush runs inside it) and how long the
+                    # server took to come back, for the restart point's sample.
+                    restart = None
                     if point.get("restart_before"):
+                        stopped = time.monotonic()
                         stop(process)
+                        stop_s = time.monotonic() - stopped
                         process = start(args, overrides, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream)
+                        opening = time.monotonic()
                         ready(process, 900)
+                        restart = {"stop_s": round(stop_s, 3), "ready_s": round(time.monotonic() - opening, 3)}
                         offload(log, prefixes)
                         memory = memory_figures(log, prefixes)
                     warmup = point.get("warmup_requests", shape["warmup_requests"])
@@ -559,7 +573,7 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
                                     "arm": built["label"],
                                     "server": server["id"], "point": point["id"], "applied": applied,
                                     "unsupported": missing, "metrics": metrics, "rejected": rejected,
-                                    "memory": sample_memory})
+                                    "restart": restart, "memory": sample_memory})
             finally:
                 stop(process)
     finally:

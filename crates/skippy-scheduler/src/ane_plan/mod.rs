@@ -2,9 +2,9 @@
 //! at one scheduling tick, chosen by an [`AnePolicy`] from an [`AneView`] and
 //! priced by an [`AneCostModel`].
 //!
-//! Mirrors the pure policy seam design: the policy is a function of the view and
-//! cost model, assumes nothing about Core ML or E5RT handles, and emits an
-//! [`AnePlan`] that cannot violate slot, exclusivity, or fallback invariants.
+//! The policy is a function of the view and cost model, assumes nothing about
+//! Core ML or E5RT handles, and emits an [`AnePlan`] that cannot violate slot,
+//! exclusivity, or fallback invariants.
 
 mod cost;
 mod plan;
