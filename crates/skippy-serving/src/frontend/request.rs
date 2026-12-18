@@ -56,6 +56,11 @@ pub(super) const MAX_MEDIA_PARTS_PER_REQUEST: usize = 16;
 /// deployment setting still overrides this default.
 const DEFAULT_REASONING_ENABLED: bool = false;
 
+/// Built-in reasoning-token cap for each reasoning block when the operator sets
+/// no `reasoning_budget`. An operator setting or an explicit request budget
+/// overrides it; a reasoning effort level never does.
+pub(super) const DEFAULT_REASONING_BUDGET_TOKENS: u32 = 8_192;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RequestDefaultsDiagnostics {
     pub(super) selected_package_profile: Option<String>,
@@ -537,10 +542,7 @@ fn completion_field_sources(
 }
 
 fn reasoning_budget_enables_thinking(budget: ReasoningBudget) -> bool {
-    !matches!(
-        budget,
-        ReasoningBudget::Explicit(0) | ReasoningBudget::Resolved(0)
-    )
+    !matches!(budget, ReasoningBudget::Explicit(0))
 }
 
 fn operator_reasoning_mode(defaults: &EmbeddedOpenAiRequestDefaults) -> Option<bool> {
@@ -549,12 +551,9 @@ fn operator_reasoning_mode(defaults: &EmbeddedOpenAiRequestDefaults) -> Option<b
         Some(EmbeddedReasoningEnabled::Disabled) => return Some(false),
         Some(EmbeddedReasoningEnabled::Auto) | None => {}
     }
-    defaults.reasoning_budget.and_then(|budget| match budget {
-        EmbeddedReasoningBudget::Tokens(0) => Some(false),
-        EmbeddedReasoningBudget::Auto => None,
-        EmbeddedReasoningBudget::Unrestricted | EmbeddedReasoningBudget::Tokens(_) => Some(true),
-        EmbeddedReasoningBudget::Effort(skippy_inference_api::ReasoningEffort::None) => Some(false),
-        EmbeddedReasoningBudget::Effort(_) => Some(true),
+    defaults.reasoning_budget.map(|budget| match budget {
+        EmbeddedReasoningBudget::Tokens(0) => false,
+        EmbeddedReasoningBudget::Unrestricted | EmbeddedReasoningBudget::Tokens(_) => true,
     })
 }
 
@@ -646,28 +645,64 @@ fn apply_package_profile(
             });
         }
         if resolved.reasoning_budget.is_none() {
-            resolved.reasoning_budget = reasoning.budget.as_ref().map(|budget| match budget {
-                GenerationReasoningBudget::Tokens(tokens) => {
-                    EmbeddedReasoningBudget::Tokens(*tokens)
+            match reasoning.budget.as_ref() {
+                Some(GenerationReasoningBudget::Tokens(tokens)) => {
+                    resolved.reasoning_budget = Some(EmbeddedReasoningBudget::Tokens(*tokens));
                 }
-                GenerationReasoningBudget::Level(level) => match level {
-                    GenerationReasoningBudgetLevel::Auto => EmbeddedReasoningBudget::Auto,
-                    GenerationReasoningBudgetLevel::Low => {
-                        EmbeddedReasoningBudget::Effort(skippy_inference_api::ReasoningEffort::Low)
+                Some(GenerationReasoningBudget::Level(
+                    GenerationReasoningBudgetLevel::Unrestricted,
+                )) => {
+                    resolved.reasoning_budget = Some(EmbeddedReasoningBudget::Unrestricted);
+                }
+                Some(GenerationReasoningBudget::Level(level)) => {
+                    // A package level selects the template's own effort
+                    // setting. It never chooses a token count: the operator's
+                    // reasoning budget applies to the turn.
+                    if let Some(effort) = package_reasoning_effort(*level) {
+                        set_package_reasoning_effort(resolved, effort);
                     }
-                    GenerationReasoningBudgetLevel::Medium => EmbeddedReasoningBudget::Effort(
-                        skippy_inference_api::ReasoningEffort::Medium,
-                    ),
-                    GenerationReasoningBudgetLevel::High => {
-                        EmbeddedReasoningBudget::Effort(skippy_inference_api::ReasoningEffort::High)
-                    }
-                    GenerationReasoningBudgetLevel::Unrestricted => {
-                        EmbeddedReasoningBudget::Unrestricted
-                    }
-                },
-            });
+                }
+                None => {}
+            }
         }
     }
+}
+
+/// The chat-template effort a published reasoning level names. `Auto` keeps the
+/// template's own choice; `Unrestricted` is a budget, not a level.
+fn package_reasoning_effort(
+    level: GenerationReasoningBudgetLevel,
+) -> Option<skippy_inference_api::ReasoningEffort> {
+    use skippy_inference_api::ReasoningEffort;
+    match level {
+        GenerationReasoningBudgetLevel::Auto | GenerationReasoningBudgetLevel::Unrestricted => None,
+        GenerationReasoningBudgetLevel::Low => Some(ReasoningEffort::Low),
+        GenerationReasoningBudgetLevel::Medium => Some(ReasoningEffort::Medium),
+        GenerationReasoningBudgetLevel::High => Some(ReasoningEffort::High),
+    }
+}
+
+/// Fills a package's level into the template arguments without overriding an
+/// operator-provided value.
+fn set_package_reasoning_effort(
+    resolved: &mut EmbeddedOpenAiRequestDefaults,
+    effort: skippy_inference_api::ReasoningEffort,
+) {
+    if resolved.reasoning_enabled == Some(EmbeddedReasoningEnabled::Disabled) {
+        return;
+    }
+    let mut kwargs = match resolved.chat_template_kwargs.take() {
+        None => serde_json::Map::new(),
+        Some(Value::Object(object)) => object,
+        Some(other) => {
+            resolved.chat_template_kwargs = Some(other);
+            return;
+        }
+    };
+    kwargs
+        .entry("reasoning_effort")
+        .or_insert_with(|| Value::from(effort.as_str()));
+    resolved.chat_template_kwargs = Some(Value::Object(kwargs));
 }
 
 struct SharedRequestFields<'a> {
@@ -1194,21 +1229,7 @@ fn merged_chat_template_kwargs(
                 merged.insert("reasoning_budget".to_string(), Value::from(tokens));
                 merged.insert("thinking_budget".to_string(), Value::from(tokens));
             }
-            EmbeddedReasoningBudget::Effort(effort) => {
-                merged.insert(
-                    "reasoning_effort".to_string(),
-                    Value::from(match effort {
-                        skippy_inference_api::ReasoningEffort::None => "none",
-                        skippy_inference_api::ReasoningEffort::Minimal => "minimal",
-                        skippy_inference_api::ReasoningEffort::Low => "low",
-                        skippy_inference_api::ReasoningEffort::Medium => "medium",
-                        skippy_inference_api::ReasoningEffort::High => "high",
-                        skippy_inference_api::ReasoningEffort::Xhigh => "xhigh",
-                        skippy_inference_api::ReasoningEffort::Max => "max",
-                    }),
-                );
-            }
-            EmbeddedReasoningBudget::Auto | EmbeddedReasoningBudget::Unrestricted => {}
+            EmbeddedReasoningBudget::Unrestricted => {}
         }
     }
     merged.extend(reasoning.chat_template_kwargs.clone());
@@ -1258,14 +1279,8 @@ fn request_reasoning_budget(
     {
         return Ok(Some(ReasoningBudget::Explicit(max_tokens)));
     }
-    if let Some(effort) = request.reasoning_effort.or_else(|| {
-        request
-            .reasoning
-            .as_ref()
-            .and_then(|reasoning| reasoning.effort)
-    }) {
-        return Ok(Some(reasoning_effort_budget(effort)));
-    }
+    // A client-facing effort level steers the chat template only. It never
+    // chooses a reasoning-token cap, so the operator's budget applies.
     for field in [
         "reasoning_budget_tokens",
         "thinking_budget_tokens",
@@ -1285,26 +1300,13 @@ fn request_reasoning_budget(
     Ok(None)
 }
 
-fn reasoning_effort_budget(effort: skippy_inference_api::ReasoningEffort) -> ReasoningBudget {
-    use skippy_inference_api::ReasoningEffort;
-    match effort {
-        ReasoningEffort::None => ReasoningBudget::Explicit(0),
-        ReasoningEffort::Minimal | ReasoningEffort::Low => ReasoningBudget::Capped(1_024),
-        ReasoningEffort::Medium => ReasoningBudget::Capped(4_096),
-        ReasoningEffort::High | ReasoningEffort::Xhigh | ReasoningEffort::Max => {
-            ReasoningBudget::Capped(8_192)
-        }
-    }
-}
-
 fn embedded_reasoning_budget(defaults: &EmbeddedOpenAiRequestDefaults) -> ReasoningBudget {
     match defaults.reasoning_budget {
         Some(EmbeddedReasoningBudget::Unrestricted) => ReasoningBudget::Unrestricted,
         Some(EmbeddedReasoningBudget::Tokens(tokens)) => ReasoningBudget::Explicit(tokens),
-        Some(EmbeddedReasoningBudget::Effort(effort)) => reasoning_effort_budget(effort),
-        Some(EmbeddedReasoningBudget::Auto) | None => match defaults.reasoning_enabled {
+        None => match defaults.reasoning_enabled {
             Some(EmbeddedReasoningEnabled::Disabled) => ReasoningBudget::Explicit(0),
-            _ => ReasoningBudget::Capped(4_096),
+            _ => ReasoningBudget::Explicit(DEFAULT_REASONING_BUDGET_TOKENS),
         },
     }
 }
@@ -1412,16 +1414,10 @@ fn default_reasoning_enabled(value: Option<EmbeddedReasoningEnabled>) -> Option<
 }
 
 fn default_reasoning_budget_enabled(value: Option<EmbeddedReasoningBudget>) -> Option<bool> {
-    match value {
-        Some(EmbeddedReasoningBudget::Tokens(0)) => Some(false),
-        Some(EmbeddedReasoningBudget::Tokens(_)) => Some(true),
-        Some(EmbeddedReasoningBudget::Effort(skippy_inference_api::ReasoningEffort::None)) => {
-            Some(false)
-        }
-        Some(EmbeddedReasoningBudget::Effort(_)) => Some(true),
-        Some(EmbeddedReasoningBudget::Unrestricted) => Some(true),
-        Some(EmbeddedReasoningBudget::Auto) | None => None,
-    }
+    value.map(|budget| match budget {
+        EmbeddedReasoningBudget::Tokens(0) => false,
+        EmbeddedReasoningBudget::Tokens(_) | EmbeddedReasoningBudget::Unrestricted => true,
+    })
 }
 
 fn chat_reasoning_format(value: Option<EmbeddedReasoningFormat>) -> ChatReasoningFormat {
@@ -1971,8 +1967,6 @@ pub(super) fn wire_sampling_config(sampling: &SamplingConfig) -> Option<WireSamp
         reasoning_budget_tokens: match sampling.reasoning_budget {
             ReasoningBudget::Unrestricted => -1,
             ReasoningBudget::Explicit(tokens) => i32::try_from(tokens).unwrap_or(i32::MAX),
-            ReasoningBudget::Capped(_) => return None,
-            ReasoningBudget::Resolved(tokens) => tokens,
         },
         ignore_eos: sampling.ignore_eos,
         ..WireSamplingConfig::default()

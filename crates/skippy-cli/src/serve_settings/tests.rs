@@ -159,6 +159,59 @@ fn structured_values_and_text_files_are_relative_to_settings_file() {
 }
 
 #[test]
+fn reasoning_budget_setting_takes_an_integer_token_count() {
+    let tuning = |value: &str| {
+        let Command::Serve(args) = parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--reasoning-budget",
+            value,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        args.public.settings.tuning(args.public.openai_guardrails)
+    };
+
+    for (value, expected) in [
+        (
+            "8192",
+            skippy_serving::EmbeddedReasoningBudget::Tokens(8_192),
+        ),
+        (
+            "2048",
+            skippy_serving::EmbeddedReasoningBudget::Tokens(2_048),
+        ),
+        ("0", skippy_serving::EmbeddedReasoningBudget::Tokens(0)),
+        ("-1", skippy_serving::EmbeddedReasoningBudget::Unrestricted),
+    ] {
+        assert_eq!(
+            tuning(value).unwrap().request_defaults.reasoning_budget,
+            Some(expected),
+            "--reasoning-budget {value}"
+        );
+    }
+
+    assert!(tuning("-2").is_err(), "a negative budget other than -1");
+    assert!(
+        parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--reasoning-budget",
+            "auto"
+        ])
+        .is_err(),
+        "an effort-shaped budget value"
+    );
+}
+
+#[test]
 fn file_rejects_unknown_keys_and_wrong_sections() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.toml");
@@ -1873,7 +1926,7 @@ fn documented_example_is_a_valid_complete_settings_file() {
     assert_eq!(tuning.n_threads, Some(4));
     assert_eq!(
         tuning.request_defaults.reasoning_budget,
-        Some(skippy_serving::EmbeddedReasoningBudget::Auto)
+        Some(skippy_serving::EmbeddedReasoningBudget::Tokens(8_192))
     );
     for spec in OPTIONS {
         assert!(

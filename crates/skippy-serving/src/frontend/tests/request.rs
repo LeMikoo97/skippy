@@ -236,7 +236,9 @@ fn package_profile_fills_fields_without_overriding_request_or_operator_values() 
         Some("thinking")
     );
     assert_eq!(diagnostics.max_tokens_source, "package");
-    assert_eq!(diagnostics.reasoning_budget_source, "request");
+    // A reasoning level steers the template; it does not select a budget, so
+    // the built-in default supplies one.
+    assert_eq!(diagnostics.reasoning_budget_source, "fallback");
     assert_eq!(diagnostics.field_sources["top_k"], "request");
     assert_eq!(diagnostics.field_sources["temperature"], "deployment");
     assert_eq!(diagnostics.field_sources["presence_penalty"], "package");
@@ -245,6 +247,13 @@ fn package_profile_fills_fields_without_overriding_request_or_operator_values() 
     assert_eq!(request.temperature, Some(0.4));
     assert_eq!(request.extra.get("top_k"), Some(&json!(7)));
     assert_eq!(request.presence_penalty, Some(1.5));
+    // The package's reasoning level steers the template; it does not choose a
+    // token budget.
+    assert_eq!(resolved.reasoning_budget, None);
+    assert_eq!(
+        resolved.chat_template_kwargs.as_ref().unwrap()["reasoning_effort"],
+        "high"
+    );
 }
 
 #[test]
@@ -274,6 +283,10 @@ fn resolved_reasoning_mode_selects_direct_package_profile() {
         );
         assert_eq!(resolved.max_tokens, Some(4096));
         assert_eq!(resolved.temperature, Some(0.7));
+        assert_eq!(
+            resolved.reasoning_budget,
+            Some(EmbeddedReasoningBudget::Tokens(0))
+        );
     }
 
     let request: GenerationRequest = serde_json::from_value::<ChatCompletionRequest>(json!({
@@ -464,11 +477,10 @@ fn ignore_eos_is_accepted_and_forwarded() {
     .unwrap()
     .into();
 
-    let mut sampling =
+    let sampling =
         chat_sampling_config(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
     assert!(sampling.enabled);
     assert!(sampling.ignore_eos);
-    sampling.resolve_reasoning_budget(4_096);
     let wire = wire_sampling_config(&sampling).unwrap();
     assert_ne!(
         wire.flags & skippy_protocol::binary::sampling_flags::IGNORE_EOS,
@@ -848,26 +860,80 @@ fn request_default_reasoning_budget_controls_chat_template() {
     .into();
 
     for (configured, expected) in [
-        (EmbeddedReasoningBudget::Tokens(0), Some(false)),
-        (EmbeddedReasoningBudget::Tokens(256), Some(true)),
-        (
-            EmbeddedReasoningBudget::Effort(skippy_inference_api::ReasoningEffort::None),
-            Some(false),
-        ),
-        (
-            EmbeddedReasoningBudget::Effort(skippy_inference_api::ReasoningEffort::Low),
-            Some(true),
-        ),
-        // Auto leaves the decision to the built-in default, which is off.
-        (EmbeddedReasoningBudget::Auto, Some(false)),
+        (Some(EmbeddedReasoningBudget::Tokens(0)), Some(false)),
+        (Some(EmbeddedReasoningBudget::Tokens(256)), Some(true)),
+        (Some(EmbeddedReasoningBudget::Unrestricted), Some(true)),
+        // An unset budget leaves the decision to the built-in default, which
+        // is off.
+        (None, Some(false)),
     ] {
         let defaults = EmbeddedOpenAiRequestDefaults {
-            reasoning_budget: Some(configured),
+            reasoning_budget: configured,
             ..EmbeddedOpenAiRequestDefaults::default()
         };
         let options = chat_template_options(&request, &defaults).expect("template options");
         assert_eq!(options.enable_thinking, expected);
     }
+}
+
+#[test]
+fn reasoning_budget_defaults_to_8192_and_an_operator_overrides_it() {
+    use skippy_runtime::ReasoningBudget;
+
+    let request = chat_request_with(&json!({
+        "messages": [{"role": "user", "content": "hello"}]
+    }));
+    let sampling =
+        chat_sampling_config(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
+    assert_eq!(sampling.reasoning_budget, ReasoningBudget::Explicit(8_192));
+
+    let defaults = EmbeddedOpenAiRequestDefaults {
+        reasoning_budget: Some(EmbeddedReasoningBudget::Tokens(2_048)),
+        ..EmbeddedOpenAiRequestDefaults::default()
+    };
+    let sampling = chat_sampling_config(&request, &defaults).unwrap();
+    assert_eq!(sampling.reasoning_budget, ReasoningBudget::Explicit(2_048));
+
+    let defaults = EmbeddedOpenAiRequestDefaults {
+        reasoning_budget: Some(EmbeddedReasoningBudget::Unrestricted),
+        ..EmbeddedOpenAiRequestDefaults::default()
+    };
+    let sampling = chat_sampling_config(&request, &defaults).unwrap();
+    assert_eq!(sampling.reasoning_budget, ReasoningBudget::Unrestricted);
+}
+
+#[test]
+fn thinking_levels_do_not_choose_a_reasoning_token_budget() {
+    use skippy_runtime::ReasoningBudget;
+
+    let mut budgets = Vec::new();
+    for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        let request = chat_request_with(&json!({"reasoning_effort": effort}));
+        let sampling =
+            chat_sampling_config(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
+        budgets.push(sampling.reasoning_budget);
+    }
+    assert_eq!(
+        budgets,
+        vec![ReasoningBudget::Explicit(8_192); 6],
+        "every thinking level uses the same configured budget"
+    );
+
+    // A level still steers the template.
+    let request = chat_request_with(&json!({"reasoning_effort": "high"}));
+    let options = chat_template_options(&request, &EmbeddedOpenAiRequestDefaults::default())
+        .expect("template options");
+    assert_eq!(options.enable_thinking, Some(true));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            options
+                .chat_template_kwargs
+                .as_deref()
+                .expect("chat template kwargs")
+        )
+        .unwrap()["reasoning_effort"],
+        "high"
+    );
 }
 
 #[test]
@@ -1106,7 +1172,7 @@ fn logit_bias_is_enabled() {
 }
 
 #[test]
-fn manual_thinking_budget_takes_precedence_over_effort_and_legacy_budgets() {
+fn an_explicit_reasoning_budget_takes_precedence_over_legacy_budgets() {
     use skippy_runtime::ReasoningBudget;
 
     let request = chat_request_with(&json!({
@@ -1120,13 +1186,15 @@ fn manual_thinking_budget_takes_precedence_over_effort_and_legacy_budgets() {
     assert_eq!(sampling.reasoning_budget, ReasoningBudget::Explicit(1024));
     assert_eq!(request.effective_max_tokens(), Some(2048));
 
+    // An effort level does not choose a budget, so the request's legacy
+    // budget is the one it states.
     let request = chat_request_with(&json!({
         "reasoning_effort": "medium",
         "reasoning_budget_tokens": 512
     }));
     let sampling =
         chat_sampling_config(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
-    assert_eq!(sampling.reasoning_budget, ReasoningBudget::Capped(4096));
+    assert_eq!(sampling.reasoning_budget, ReasoningBudget::Explicit(512));
 }
 
 #[test]
