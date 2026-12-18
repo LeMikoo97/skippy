@@ -1,7 +1,8 @@
-//! Built-in trace sinks (OTLP HTTP/gRPC/JSONL, LangSmith, stderr, Tracy).
+//! Built-in trace sinks (OTLP HTTP/gRPC/JSONL, LangSmith, OS profiler, stderr, Tracy).
 
 #[cfg(feature = "otlp-http")]
 pub mod langsmith;
+pub mod os_profiler;
 #[cfg(feature = "otlp-proto")]
 pub mod otlp_encoding;
 #[cfg(feature = "otlp-file")]
@@ -16,6 +17,7 @@ pub mod tracy;
 
 #[cfg(feature = "otlp-http")]
 pub use langsmith::{LangSmithConfig, LangSmithError, LangSmithSink};
+pub use os_profiler::{OsProfilerBackend, OsProfilerConfig, OsProfilerSink};
 #[cfg(feature = "otlp-file")]
 pub use otlp_file::{OtlpFileSink, OtlpFileTraceSink};
 #[cfg(feature = "otlp-grpc")]

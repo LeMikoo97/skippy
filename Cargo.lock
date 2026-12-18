@@ -6574,6 +6574,7 @@ dependencies = [
 name = "skippy-trace"
 version = "0.80.0"
 dependencies = [
+ "libc",
  "opentelemetry-proto",
  "prost",
  "reqwest 0.13.5",

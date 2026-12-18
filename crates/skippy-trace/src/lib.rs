@@ -3,9 +3,11 @@
 
 pub mod context;
 pub mod genai;
+pub mod pmu;
 pub mod sink;
 pub mod sinks;
 pub mod span;
+pub mod system_counters;
 pub mod tracer;
 pub mod w3c;
 
@@ -22,6 +24,7 @@ pub use genai::{
     GenAiUsage, GpuBackend, ModelName, NonEmptyString, ProviderName, SpanPayload, ToolCallId,
     ToolName, ToolType, TypedStringError, semconv,
 };
+pub use pmu::{PmuBackend, PmuSession, PmuSnapshot};
 pub use sink::{
     LanePolicy, LevelFilterSink, OpenSpan, SpanKind, SpanLevel, SpanRecord, SpanStart, SpanStatus,
     TelemetryLevel, TraceSink,
@@ -32,10 +35,11 @@ pub use sinks::OtlpGrpcSink;
 pub use sinks::TracySink;
 #[cfg(feature = "otlp-http")]
 pub use sinks::{LangSmithConfig, LangSmithError, LangSmithSink, OtlpHttpConfig, OtlpHttpSink};
+pub use sinks::{OsProfilerBackend, OsProfilerConfig, OsProfilerSink, StderrSink, StderrTraceSink};
 #[cfg(feature = "otlp-file")]
 pub use sinks::{OtlpFileSink, OtlpFileTraceSink};
-pub use sinks::{StderrSink, StderrTraceSink};
 pub use span::ActiveSpan;
+pub use system_counters::{ThreadResourceDelta, ThreadResourceSnapshot};
 pub use tracer::{
     ResourceConfig, TelemetryCounters, TelemetryStats, Tracer, now_unix_nanos,
     operator_resource_attributes, parse_resource_attributes,
