@@ -369,6 +369,14 @@ just skippy-llama-api-planner-probe <model.gguf>      # plan/probe a model
 
 ## Traps that have already bitten us
 
+- **A rounded log-sum-exp can erase the probability split.** At `2^60`,
+  adding `ln(2)` to a double leaves it unchanged. Subtracting that result
+  assigns probability one to both tied tokens and gives zero scalar entropy.
+  Use `LogitNormalization::log_probability` to subtract the maximum first.
+  Rung 4 covers the numerical behavior that the return type cannot express in
+  `LogprobsTest.TranslationPreservesSampledAndTopScoresAndEntropy`,
+  `LogitMath.EqualLargeLogitsHaveOneBitOfEntropy` and
+  `SignalsTest.EqualLargeLogitsSplitTheMassBetweenBothTokens`.
 - **An invalid fixture span aborts before the rejection path runs.** Hosted
   Ubuntu 26.04's GCC 15 caught `output(7)` and `output(8)` taking `first(n)`
   from the embedding fixture's six-element buffer in PR #48. Earlier standard

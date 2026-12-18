@@ -10,7 +10,9 @@
 /// defined once in src/llama/model_inventory.cpp against ggml, so the
 /// mocked tests can link a stub and stay native-free.
 
+#include "../../src/platform/file_mapping.h"
 #include "atomic_shared.h"
+#include "skippy/narrow.h"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +28,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,19 +36,25 @@
 #include <utility>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 namespace skippy::probe {
+
+/// Converts a UTF-8 byte sequence to a `std::filesystem::path` via
+/// `std::u8string` so Windows decodes UTF-8 instead of `CP_ACP`.
+[[nodiscard]] inline std::filesystem::path utf8_to_path(std::string_view utf8) {
+    std::u8string u8;
+    u8.reserve(utf8.size());
+    std::ranges::transform(utf8, std::back_inserter(u8),
+                           [](char ch) noexcept { return std::bit_cast<char8_t>(ch); });
+    return std::filesystem::path{u8};
+}
 
 /// Identity of a file version: a plan is only reusable while these hold.
 inline std::string file_stamp(const std::string& path) {
+    const std::filesystem::path fs_path = utf8_to_path(path);
     std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
+    const auto size = std::filesystem::file_size(fs_path, error);
     if (error) return path;
-    const auto modified = std::filesystem::last_write_time(path, error);
+    const auto modified = std::filesystem::last_write_time(fs_path, error);
     const auto bytes = std::to_string(static_cast<std::uintmax_t>(size));
     if (error) return path + ":" + bytes;
     const auto ticks = std::format("{}", modified.time_since_epoch().count());
@@ -79,89 +88,29 @@ struct TensorInfo {
 
 /// Owns a read-only mapping of the whole file. Only the pages the parser
 /// touches fault in, so mapping a multi-gigabyte shard costs the header.
-class Mapping {
-public:
-    Mapping() = default;
-    explicit Mapping(const std::string& path) {
-        const int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) return;
-        struct stat status{};
-        const bool stated = ::fstat(fd, &status) == 0;
-        if (stated && status.st_size > 0) {
-            size_ = static_cast<std::size_t>(status.st_size);
-            data_ = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-            if (data_ == MAP_FAILED) {
-                // A failed mapping is no mapping: a directory stats with a
-                // size but cannot be mapped, and leaving size_ set made the
-                // object look like a live window onto nothing — how a digest
-                // came to hash a null pointer.
-                data_ = nullptr;
-                size_ = 0;
-                ::close(fd);
-                return;
-            }
-            mapped_ = true;
-        } else if (stated) {
-            // A zero-byte file opened and statted fine: it maps nothing and
-            // is valid, so an empty file digests as the empty digest rather
-            // than failing as unmappable.
-            mapped_ = true;
-        }
-        ::close(fd);
-    }
-    ~Mapping() {
-        if (data_ != nullptr) ::munmap(data_, size_);
-    }
-    Mapping(const Mapping&) = delete;
-    Mapping& operator=(const Mapping&) = delete;
-    Mapping(Mapping&& other) noexcept { adopt(other); }
-    Mapping& operator=(Mapping&& other) noexcept {
-        if (this != &other) {
-            if (data_ != nullptr) ::munmap(data_, size_);
-            adopt(other);
-        }
-        return *this;
-    }
-    [[nodiscard]] bool valid() const { return mapped_; }
-    [[nodiscard]] const void* data() const { return data_; }
-    [[nodiscard]] std::size_t size() const { return size_; }
-
-private:
-    void adopt(Mapping& other) {
-        data_ = std::exchange(other.data_, nullptr);
-        size_ = std::exchange(other.size_, std::size_t{0});
-        mapped_ = std::exchange(other.mapped_, false);
-    }
-    void* data_ = nullptr;
-    std::size_t size_ = 0;
-    bool mapped_ = false;
-};
+using Mapping = skippy::platform::FileMapping;
 
 /// A bounds-checked cursor over the mapped bytes. Every operation is one
-/// comparison and a pointer bump: no stream machinery, no per-field
+/// comparison and a slice advance: no stream machinery, no per-field
 /// syscalls, no allocation. Instruments blamed the per-element seekg (one
 /// flockfile/fseeko/ftello each) for 62% of parse time; this is the fix.
 class Reader {
 public:
-    explicit Reader(const Mapping& mapping)
-        : base_(static_cast<const std::uint8_t*>(mapping.data())), pos_(base_),
-          end_(base_ + mapping.size()) {}
+    explicit Reader(const Mapping& mapping) : bytes_(mapping.bytes()) {}
 
-    [[nodiscard]] std::uint64_t tell() const { return static_cast<std::uint64_t>(pos_ - base_); }
-    [[nodiscard]] std::uint64_t remaining() const {
-        return static_cast<std::uint64_t>(end_ - pos_);
-    }
+    [[nodiscard]] std::uint64_t tell() const { return offset_; }
+    [[nodiscard]] std::uint64_t remaining() const { return bytes_.size() - offset_; }
 
     template <typename T> std::expected<void, std::string> read(T& value) {
         if (remaining() < sizeof(T)) return std::unexpected("truncated header");
-        std::memcpy(&value, pos_, sizeof(T));
-        pos_ += sizeof(T);
+        std::memcpy(&value, bytes_.subspan(offset_, sizeof(T)).data(), sizeof(T));
+        offset_ += sizeof(T);
         return {};
     }
 
     std::expected<void, std::string> skip(std::uint64_t count) {
         if (remaining() < count) return std::unexpected("truncated header");
-        pos_ += count;
+        offset_ += static_cast<std::size_t>(count); // bounded by: count <= remaining() <= SIZE_MAX
         return {};
     }
 
@@ -172,9 +121,11 @@ public:
         if (auto ok = read(length); !ok) return std::unexpected(ok.error());
         if (length > kMaxMetadataString) return std::unexpected("implausible string length");
         if (remaining() < length) return std::unexpected("truncated string");
-        const auto* begin = reinterpret_cast<const char*>(pos_);
-        pos_ += length;
-        return std::string_view{begin, static_cast<std::size_t>(length)};
+        const auto len =
+            static_cast<std::size_t>(length); // bounded by: length <= kMaxMetadataString
+        const auto slice = bytes_.subspan(offset_, len);
+        offset_ += len;
+        return std::string_view{reinterpret_cast<const char*>(slice.data()), slice.size()};
     }
 
     /// Advances past one length-prefixed string without viewing its bytes.
@@ -186,9 +137,8 @@ public:
     }
 
 private:
-    const std::uint8_t* base_;
-    const std::uint8_t* pos_;
-    const std::uint8_t* end_;
+    std::span<const std::byte> bytes_;
+    std::size_t offset_ = 0;
 };
 
 /// Counts come from the file: cap them so a malformed GGUF is a typed
@@ -240,13 +190,15 @@ inline constexpr std::string_view kLayerPrefix = "blk.";
 [[nodiscard]] inline std::optional<std::uint64_t>
 checked_tensor_bytes(std::uint64_t row_bytes, const std::array<std::int64_t, 4>& dimensions,
                      std::uint32_t rank) {
-    for (std::uint32_t dim = 1U; dim < rank && dim < dimensions.size(); ++dim) {
-        if (dimensions[dim] < 0) return std::nullopt;
-        const auto extent = static_cast<std::uint64_t>(dimensions[dim]);
-        if (extent != 0U && row_bytes > std::numeric_limits<std::uint64_t>::max() / extent) {
+    if (rank <= 1U) return row_bytes;
+    for (const std::int64_t value :
+         std::span{dimensions}.subspan(1U, std::min<std::size_t>(rank, dimensions.size()) - 1U)) {
+        const auto extent = skippy::narrow<std::uint64_t>(value);
+        if (!extent) return std::nullopt;
+        if (*extent != 0U && row_bytes > std::numeric_limits<std::uint64_t>::max() / *extent) {
             return std::nullopt;
         }
-        row_bytes *= extent;
+        row_bytes *= *extent;
     }
     return row_bytes;
 }
@@ -302,7 +254,7 @@ inline std::expected<void, std::string> skip_array(Reader& reader, std::uint32_t
         return reader.skip(count * *width);
     }
     if (element_type == kTypeString) { // string array: walk lengths, not bytes
-        for (std::uint64_t index = 0; index < count; ++index) {
+        for ([[maybe_unused]] const auto index : std::views::iota(std::uint64_t{0}, count)) {
             if (auto ok = reader.skip_string(); !ok) return ok;
         }
         return {};
@@ -310,7 +262,7 @@ inline std::expected<void, std::string> skip_array(Reader& reader, std::uint32_t
     if (element_type != kTypeArray) {
         return std::unexpected("unknown metadata type " + std::to_string(element_type));
     }
-    for (std::uint64_t index = 0; index < count; ++index) {
+    for ([[maybe_unused]] const auto index : std::views::iota(std::uint64_t{0}, count)) {
         if (auto ok = skip_value(reader, element_type, depth + 1); !ok) return ok;
     }
     return {};
@@ -337,7 +289,7 @@ skip_value(Reader& reader,
 inline std::expected<void, std::string> skip_metadata(Reader& reader, std::uint64_t count,
                                                       std::uint64_t& alignment) {
     if (count > kMaxInventoryEntries) return std::unexpected("implausible metadata count");
-    for (std::uint64_t index = 0; index < count; ++index) {
+    for ([[maybe_unused]] const auto index : std::views::iota(std::uint64_t{0}, count)) {
         auto key = reader.read_string_view();
         if (!key) return std::unexpected(key.error());
         std::uint32_t type = 0;
@@ -367,10 +319,9 @@ inline std::expected<void, std::string> skip_metadata(Reader& reader, std::uint6
 inline std::expected<std::int64_t, std::string> read_extent(Reader& reader) {
     std::uint64_t extent = 0;
     if (auto ok = reader.read(extent); !ok) return std::unexpected(ok.error());
-    if (extent > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-        return std::unexpected("tensor dimension not representable");
-    }
-    return static_cast<std::int64_t>(extent);
+    const auto signed_extent = skippy::narrow<std::int64_t>(extent);
+    if (!signed_extent) return std::unexpected("tensor dimension not representable");
+    return *signed_extent;
 }
 
 /// A parse record borrows the mapping: sorting happens over trivially
@@ -388,14 +339,15 @@ struct TensorRecord {
 /// product that wraps silently disables every downstream size check.
 inline std::expected<void, std::string> read_extents(Reader& reader, TensorRecord& record) {
     std::uint64_t elements = 1;
-    for (std::uint32_t dim = 0; dim < record.dimension_count; ++dim) {
+    for (const auto dim : std::views::iota(std::uint32_t{0}, record.dimension_count)) {
         auto extent = read_extent(reader);
         if (!extent) return std::unexpected(extent.error());
-        if (*extent != 0 && elements > std::numeric_limits<std::uint64_t>::max() /
-                                           static_cast<std::uint64_t>(*extent)) {
+        const auto u_extent = skippy::narrow<std::uint64_t>(*extent);
+        if (!u_extent) return std::unexpected("tensor dimension not representable");
+        if (*u_extent != 0 && elements > std::numeric_limits<std::uint64_t>::max() / *u_extent) {
             return std::unexpected("tensor extent product overflows");
         }
-        elements *= static_cast<std::uint64_t>(*extent);
+        elements *= *u_extent;
         record.dimensions[dim] = *extent;
     }
     return {};
@@ -410,7 +362,7 @@ inline std::expected<std::vector<TensorInfo>, std::string> read_tensors(Reader& 
     // parse allocate entries for tensors it never actually carries, and the
     // vector grows naturally once real records arrive.
     records.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(count, 8192)));
-    for (std::uint64_t index = 0; index < count; ++index) {
+    for ([[maybe_unused]] const auto index : std::views::iota(std::uint64_t{0}, count)) {
         TensorRecord record;
         auto name = reader.read_string_view();
         if (!name) return std::unexpected(name.error());
@@ -444,7 +396,7 @@ inline std::expected<std::vector<TensorInfo>, std::string> read_tensors(Reader& 
 }
 
 inline std::expected<std::vector<TensorInfo>, std::string> read_inventory(const std::string& path) {
-    const Mapping mapping(path);
+    const Mapping mapping(utf8_to_path(path));
     if (!mapping.valid()) return std::unexpected("cannot open " + path);
     Reader reader(mapping);
 
@@ -500,10 +452,10 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
     // an unchecked mapping. read_inventory checks validity and rejects early;
     // this used to hash whatever the mapping held, null included (pinned by
     // fuzz_inventory's directory seed).
-    const Mapping mapping(path);
+    const Mapping mapping(utf8_to_path(path));
     if (!mapping.valid()) return std::unexpected("cannot open " + path);
-    const auto* data = static_cast<const std::uint8_t*>(mapping.data());
-    const std::size_t size = mapping.size();
+    const std::span<const std::byte> bytes = mapping.bytes();
+    const std::size_t size = bytes.size();
     static constexpr std::array<std::uint32_t, 64> k = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -520,31 +472,31 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     };
-    const auto rotr = [](std::uint32_t value, int bits) {
-        const auto width = static_cast<std::uint32_t>(32 - bits);
-        return (value >> static_cast<std::uint32_t>(bits)) | (value << width);
+    const auto rotr = [](std::uint32_t value, unsigned bits) {
+        return (value >> bits) | (value << (32U - bits));
     };
-    const auto compress = [&](const std::uint8_t* block) {
+    const auto compress = [&](std::span<const std::byte, 64> block) {
         std::array<std::uint32_t, 64> w{};
-        for (std::size_t index = 0; index < 16; ++index) {
+        for (const auto index : std::views::iota(std::size_t{0}, std::size_t{16})) {
             const std::size_t base = index * 4;
-            w[index] = (static_cast<std::uint32_t>(block[base]) << 24U) |
-                       (static_cast<std::uint32_t>(block[base + 1]) << 16U) |
-                       (static_cast<std::uint32_t>(block[base + 2]) << 8U) |
-                       static_cast<std::uint32_t>(block[base + 3]);
+            w[index] = (std::to_integer<std::uint32_t>(block[base]) << 24U) |
+                       (std::to_integer<std::uint32_t>(block[base + 1]) << 16U) |
+                       (std::to_integer<std::uint32_t>(block[base + 2]) << 8U) |
+                       std::to_integer<std::uint32_t>(block[base + 3]);
         }
-        for (std::size_t index = 16; index < 64; ++index) {
+        for (const auto index : std::views::iota(std::size_t{16}, std::size_t{64})) {
             const auto s0 =
-                rotr(w[index - 15], 7) ^ rotr(w[index - 15], 18) ^ (w[index - 15] >> 3U);
-            const auto s1 = rotr(w[index - 2], 17) ^ rotr(w[index - 2], 19) ^ (w[index - 2] >> 10U);
+                rotr(w[index - 15], 7U) ^ rotr(w[index - 15], 18U) ^ (w[index - 15] >> 3U);
+            const auto s1 =
+                rotr(w[index - 2], 17U) ^ rotr(w[index - 2], 19U) ^ (w[index - 2] >> 10U);
             w[index] = w[index - 16] + s0 + w[index - 7] + s1;
         }
         auto [a, b, c, d, e, f, g, hh] = h;
-        for (std::size_t index = 0; index < 64; ++index) {
-            const auto s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        for (const auto index : std::views::iota(std::size_t{0}, std::size_t{64})) {
+            const auto s1 = rotr(e, 6U) ^ rotr(e, 11U) ^ rotr(e, 25U);
             const auto ch = (e & f) ^ (~e & g);
             const auto t1 = hh + s1 + ch + k[index] + w[index];
-            const auto s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const auto s0 = rotr(a, 2U) ^ rotr(a, 13U) ^ rotr(a, 22U);
             const auto maj = (a & b) ^ (a & c) ^ (b & c);
             const auto t2 = s0 + maj;
             hh = g;
@@ -568,26 +520,29 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
     // Whole blocks compress straight off the mapping; only the final
     // partial block is padded, in a fixed 128-byte tail.
     const std::size_t whole = size / 64U * 64U;
-    for (std::size_t offset = 0; offset < whole; offset += 64U) {
-        compress(data + offset);
+    for (const auto block_idx : std::views::iota(std::size_t{0}, whole / 64U)) {
+        compress(bytes.subspan(block_idx * 64U, 64U).first<64>());
     }
     const std::size_t tail = size - whole;
-    std::array<std::uint8_t, 128> last{};
-    std::copy_n(data + whole, tail, last.begin());
-    last[tail] = 0x80U;
+    std::array<std::byte, 128> last{};
+    std::ranges::copy(bytes.subspan(whole, tail), last.begin());
+    last[tail] = std::byte{0x80U};
     const std::size_t padded = tail < 56U ? 64U : 128U;
     const std::uint64_t bit_length = static_cast<std::uint64_t>(size) * 8U;
-    for (std::size_t index = 0; index < 8U; ++index) {
-        last[padded - 8U + index] = static_cast<std::uint8_t>(bit_length >> (56U - (index * 8U)));
+    for (const auto index : std::views::iota(std::size_t{0}, std::size_t{8})) {
+        const auto byte_bits = (bit_length >> (56U - (index * 8U))) & 0xffU;
+        last[padded - 8U + index] =
+            static_cast<std::byte>(byte_bits); // bounded by: byte_bits <= 0xffU
     }
-    for (std::size_t offset = 0; offset < padded; offset += 64U) {
-        compress(last.data() + offset);
+    for (const auto block_idx : std::views::iota(std::size_t{0}, padded / 64U)) {
+        compress(std::span<const std::byte>{last}.subspan(block_idx * 64U, 64U).first<64>());
     }
     static constexpr std::string_view kHex = "0123456789abcdef";
     std::string digest = "sha256:";
     for (const std::uint32_t word : h) {
-        for (int shift = 28; shift >= 0; shift -= 4) {
-            digest.push_back(kHex[(word >> static_cast<unsigned>(shift)) & 0xfU]);
+        for (const auto nibble : std::views::iota(0U, 8U)) {
+            const unsigned shift = 28U - (nibble * 4U);
+            digest.push_back(kHex[(word >> shift) & 0xfU]);
         }
     }
     return digest;
@@ -595,7 +550,7 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
 
 /// Reads `general.architecture`, the one metadata value the facade types.
 inline std::expected<std::string, std::string> model_architecture(const std::string& path) {
-    const Mapping mapping(path);
+    const Mapping mapping(utf8_to_path(path));
     if (!mapping.valid()) return std::unexpected("cannot open " + path);
     Reader reader(mapping);
 
@@ -616,7 +571,7 @@ inline std::expected<std::string, std::string> model_architecture(const std::str
     }
 
     std::string architecture;
-    for (std::uint64_t index = 0; index < metadata_count; ++index) {
+    for ([[maybe_unused]] const auto index : std::views::iota(std::uint64_t{0}, metadata_count)) {
         auto key = reader.read_string_view();
         if (!key) return std::unexpected(key.error());
         std::uint32_t type = 0;
@@ -654,17 +609,34 @@ inline std::int32_t layer_count_from(std::span<const TensorInfo> tensors) {
         const auto separator = remainder.find('.');
         const std::string_view digits =
             separator == std::string_view::npos ? remainder : remainder.substr(0, separator);
-        const char* first = digits.data();
-        const char* last = first + digits.size();
         std::int64_t block = 0;
-        const auto [pointer, code] = std::from_chars(first, last, block);
-        if (code != std::errc{} || pointer != last || block < 0 ||
+        const auto [pointer, code] =
+            std::from_chars(digits.data(), digits.data() + digits.size(), block);
+        if (code != std::errc{} || pointer != digits.data() + digits.size() || block < 0 ||
             block >= std::numeric_limits<std::int32_t>::max()) {
             continue;
         }
-        layers = std::max<std::int32_t>(layers, static_cast<std::int32_t>(block) + 1);
+        if (const auto block_i32 = skippy::narrow<std::int32_t>(block)) {
+            layers = std::max<std::int32_t>(layers, *block_i32 + 1);
+        }
     }
     return layers;
+}
+
+/// The model's embedding width: `token_embd.weight`'s first dimension, which
+/// is the size every embed output buffer must hold. A file without that
+/// tensor, or with a non-positive or `int32`-overflowing width, yields 0,
+/// which callers treat as "cannot embed" rather than guessing a size — the
+/// names and dimensions are file-controlled and never trusted to be sane.
+inline std::int32_t embedding_size_from(std::span<const TensorInfo> tensors) {
+    for (const TensorInfo& tensor : tensors) {
+        if (tensor.name != "token_embd.weight") continue;
+        if (tensor.dimension_count < 1) break;
+        const auto width = skippy::narrow<std::int32_t>(tensor.dimensions.front());
+        if (!width || *width <= 0) break;
+        return *width;
+    }
+    return 0;
 }
 
 /// Memoises a per-file-version computation without a mutex: readers snapshot
@@ -692,6 +664,7 @@ inline std::optional<Value> memoised_file_result(const std::string& stamp, Compu
 
     std::optional<Value> computed = compute(); // outside any lock; may be slow
     if (!computed) return std::nullopt;
+    // NOLINTNEXTLINE(skippy-no-raw-loops): lock-free CAS retry loop
     for (;;) {
         auto next = std::make_shared<std::unordered_map<std::string, Value>>(*current);
         next->emplace(stamp, *computed);

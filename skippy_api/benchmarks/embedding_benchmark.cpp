@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <random>
+#include <span>
 #include <vector>
 
 // Keep the baseline out of line, like the library function.
@@ -48,7 +49,7 @@ template <auto Normalize> static void BM_Normalize(benchmark::State& state) {
         benchmark::DoNotOptimize(source.data());
         benchmark::DoNotOptimize(output.data());
 
-        Normalize(source.data(), output.data(), dimensions);
+        Normalize(source, output);
 
         benchmark::ClobberMemory();
     }
@@ -56,7 +57,12 @@ template <auto Normalize> static void BM_Normalize(benchmark::State& state) {
     state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(dimensions));
 }
 
-BENCHMARK_TEMPLATE(BM_Normalize, normalize_original)
+SKIPPY_NOINLINE
+void normalize_original_span(std::span<const float> source, std::span<float> output) {
+    normalize_original(source.data(), output.data(), source.size());
+}
+
+BENCHMARK_TEMPLATE(BM_Normalize, normalize_original_span)
     ->Name("Embedding/Original")
     ->Arg(2)
     ->Arg(4)
