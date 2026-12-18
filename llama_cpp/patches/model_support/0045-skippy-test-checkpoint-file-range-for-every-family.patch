@@ -6,15 +6,15 @@ Subject: [PATCH] skippy: test checkpoint file-range round trips for every
 
 Run the client-range checkpoint round trip on the Gemma, Qwen 3.5, Granite hybrid, Qwen4exp and Inkling 2 fixtures too, so a cache/file layer mismatch in any family fails CI instead of silently disabling prefix reuse.
 ---
- src/CMakeLists.txt | 16 ++++++++++++++++
+ src/CMakeLists.txt | 17 +++++++++++++++++
  1 file changed, 17 insertions(+)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index dc1a1008e..360ee1bd7 100644
+index 714111d..41840fa 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -663,6 +663,23 @@ if (LLAMA_STAGE_BUILD_TESTS)
-         COMMAND skippy-sampling-history client-range "${SKIPPY_MODEL_FIXTURE_DIR}/inkling2_loop-moe.gguf")
+         COMMAND skippy-sampling-history client-range "${SKIPPY_MODEL_FIXTURE_DIR}/inkling2_loop-moe.gguf" --require-expanded-cache)
      set_tests_properties(skippy_checkpoint_client_range_inkling2_loop PROPERTIES
          FIXTURES_REQUIRED skippy-inkling2-loop-fixture)
 +    # Same round trip for every family serving checkpoints, so a cache/file

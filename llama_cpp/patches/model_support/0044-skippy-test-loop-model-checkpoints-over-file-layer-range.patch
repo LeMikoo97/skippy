@@ -5,13 +5,13 @@ Subject: [PATCH] skippy: test loop model checkpoints over the file layer range
 
 Serving requests full-model state in GGUF block_count layers. inkling2_loop keeps a cache slot for each repeated pass, so its session holds more layers than its file. Generate a small loop fixture and check that a checkpoint exported over the file range imports into a fresh session and continues with the same greedy token as an uninterrupted prefill.
 ---
- src/CMakeLists.txt                    | 10 ++++
- src/skippy/tests/sampling_history.cpp | 83 +++++++++++++++++++++++++++
+ src/CMakeLists.txt                    | 10 +++
+ src/skippy/tests/sampling_history.cpp | 91 +++++++++++++++++++++++++++
  tests/test-llama-archs.cpp            | 22 ++++++-
- 3 files changed, 113 insertions(+), 2 deletions(-)
+ 3 files changed, 121 insertions(+), 2 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index c613854ea..dc1a1008e 100644
+index c613854..714111d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -653,6 +653,16 @@ if (LLAMA_STAGE_BUILD_TESTS)
@@ -25,14 +25,14 @@ index c613854ea..dc1a1008e 100644
 +    set_tests_properties(skippy_generate_inkling2_loop_fixture PROPERTIES
 +        FIXTURES_SETUP skippy-inkling2-loop-fixture)
 +    add_test(NAME skippy_checkpoint_client_range_inkling2_loop
-+        COMMAND skippy-sampling-history client-range "${SKIPPY_MODEL_FIXTURE_DIR}/inkling2_loop-moe.gguf")
++        COMMAND skippy-sampling-history client-range "${SKIPPY_MODEL_FIXTURE_DIR}/inkling2_loop-moe.gguf" --require-expanded-cache)
 +    set_tests_properties(skippy_checkpoint_client_range_inkling2_loop PROPERTIES
 +        FIXTURES_REQUIRED skippy-inkling2-loop-fixture)
      add_test(NAME skippy_async_host_input COMMAND skippy-sampling-history async-host-input)
      add_test(NAME skippy_async_host_input_no_pinned COMMAND skippy-sampling-history async-host-input)
      set_tests_properties(skippy_async_host_input_no_pinned PROPERTIES
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 746810e9e..74307bcb9 100644
+index 746810e..ec976b8 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -23,6 +23,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -43,7 +43,7 @@ index 746810e9e..74307bcb9 100644
  #include <vector>
  #include <limits>
  #include <iterator>
-@@ -1458,6 +1459,75 @@ void dense_resident_configuration(const char * path, skippy_runtime_config confi
+@@ -1458,6 +1459,81 @@ void dense_resident_configuration(const char * path, skippy_runtime_config confi
  
  } // namespace
  
@@ -53,7 +53,7 @@ index 746810e9e..74307bcb9 100644
 +// for each pass, so its cache can hold more layers than the file has. The
 +// checkpoint must still export over the file range, import into a fresh
 +// session, and continue with the same greedy token as an uninterrupted prefill.
-+int32_t gguf_block_count(skippy_model * model) {
++static int32_t gguf_block_count(skippy_model * model) {
 +    char arch[64] = {};
 +    CHECK(llama_model_meta_val_str(model->model, "general.architecture", arch, sizeof(arch)) > 0);
 +    char value[32] = {};
@@ -62,10 +62,14 @@ index 746810e9e..74307bcb9 100644
 +    return static_cast<int32_t>(std::strtol(value, nullptr, 10));
 +}
 +
-+void client_range_round_trip(skippy_model * model) {
++static void client_range_round_trip(skippy_model * model, bool require_expanded_cache) {
 +    const int32_t layers = gguf_block_count(model);
-+    std::fprintf(stderr, "client range: file layers %d, cache layers %u\n",
-+            layers, model->model->hparams.n_layer());
++    CHECK(layers > 0);
++    const uint32_t cache_layers = model->model->hparams.n_layer();
++    std::fprintf(stderr, "client range: file layers %d, cache layers %u\n", layers, cache_layers);
++    if (require_expanded_cache) {
++        CHECK(cache_layers > static_cast<uint32_t>(layers) && "fixture must have more cache layers than file layers");
++    }
 +    const std::vector<llama_token> prefix(96, 1);
 +    const std::vector<llama_token> suffix(4, 2);
 +
@@ -103,13 +107,15 @@ index 746810e9e..74307bcb9 100644
 +    const auto warm_logits = decode_logits(warm, suffix.back());
 +    release(warm);
 +
++    CHECK(!cold_logits.empty());
 +    CHECK(cold_logits.size() == warm_logits.size());
-+    const auto cold_top = std::max_element(cold_logits.begin(), cold_logits.end()) - cold_logits.begin();
-+    const auto warm_top = std::max_element(warm_logits.begin(), warm_logits.end()) - warm_logits.begin();
 +    float max_delta = 0.0f;
 +    for (size_t i = 0; i < cold_logits.size(); ++i) {
++        CHECK(std::isfinite(cold_logits[i]) && std::isfinite(warm_logits[i]));
 +        max_delta = std::max(max_delta, std::fabs(cold_logits[i] - warm_logits[i]));
 +    }
++    const auto cold_top = std::max_element(cold_logits.begin(), cold_logits.end()) - cold_logits.begin();
++    const auto warm_top = std::max_element(warm_logits.begin(), warm_logits.end()) - warm_logits.begin();
 +    std::fprintf(stderr, "client range: greedy %td vs %td, max|dlogit| = %.9g\n", cold_top, warm_top, max_delta);
 +    // Backends may reorder reductions; the greedy token must agree exactly.
 +    CHECK(cold_top == warm_top);
@@ -119,11 +125,13 @@ index 746810e9e..74307bcb9 100644
  int main(int argc, char ** argv) {
      // Keep this CPU-only serialization regression in the existing canonical
      // sampling/resident fixture roster as well as its focused invocation.
-@@ -1471,6 +1541,19 @@ int main(int argc, char ** argv) {
+@@ -1471,6 +1547,21 @@ int main(int argc, char ** argv) {
      if (argc == 2 && std::strcmp(argv[1], "async-host-input") == 0) {
          return skippy_test_async_host_input();
      }
-+    if (argc == 3 && std::strcmp(argv[1], "client-range") == 0) {
++    if ((argc == 3 || argc == 4) && std::strcmp(argv[1], "client-range") == 0) {
++        const bool require_expanded_cache = argc == 4;
++        CHECK(!require_expanded_cache || std::strcmp(argv[3], "--require-expanded-cache") == 0);
 +        auto config = skippy_runtime_config_default();
 +        config.selected_backend_device = "CPU";
 +        configure_test_gpu(config);
@@ -131,7 +139,7 @@ index 746810e9e..74307bcb9 100644
 +        skippy_model * model = nullptr;
 +        skippy_error * error = nullptr;
 +        ok(skippy_model_open(argv[2], &config, &model, &error), error);
-+        client_range_round_trip(model);
++        client_range_round_trip(model, require_expanded_cache);
 +        error = nullptr;
 +        ok(skippy_model_free(model, &error), error);
 +        return 0;
@@ -140,7 +148,7 @@ index 746810e9e..74307bcb9 100644
          return skippy_test_ubatch_sync_guard(argv[2]);
      }
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index b428f464d..1d4ea25c6 100644
+index b428f46..1d4ea25 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -8,6 +8,7 @@
