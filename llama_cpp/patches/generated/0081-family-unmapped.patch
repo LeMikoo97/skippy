@@ -732,10 +732,10 @@ index 59adc46fa6c66854257f0756dfdcc12d85e1ec88..127dc2236eb6a9089762302b345f8fc8
      return cur;
  }
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index e1e49545d822604d82914b85597f6f024dac77ac..fdca0cb3d1c659eb9db98045487395da7cc3620d 100644
+index 2ec9838d834a48fd22c4c1a3fb44f5f30b57563e..ddf8ae4804f20efe9602de03443450a48037700b 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -660,9 +660,12 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
+@@ -664,9 +664,12 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
  
      std::vector<ggml_tensor *> blocks;
      for (int il = 0; il < n_layer; ++il) {
