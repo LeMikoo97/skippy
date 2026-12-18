@@ -22,7 +22,7 @@ from lib.inference_inputs import admit, fixture, input_hashes, record
 from lib.inference_ladder import plan
 from lib.inference_admission import split_admissions_digest
 from lib.inference_probe import measure
-from lib.inference_failure import failure_diagnostics, record_failure
+from lib.inference_failure import failure_diagnostics, read_evidence, record_failure
 from lib.inference_host import (HOST_UNAVAILABLE_EXIT, HostUnavailable, cuda_init_failed, reset_memory,
                                 wait_until_ready)
 from lib.inference_peer import PeerControl, port_available
@@ -57,7 +57,17 @@ def prepare_split(model, coordinate, profile, context, output, worker):
             coordinate, "--worker", address(leader, 9400), "--worker", address(follower, 9401),
             "--ctx-size", str(context), "--n-gpu-layers", "999", "--output-dir", str(directory),
         ]
-        command(args, timeout=900)
+        log = output / "split-plan.stderr.log"
+        try:
+            with log.open("wb") as stderr:
+                command(args, timeout=900, stderr=stderr)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            diagnostic = read_evidence(log, tail=True).get("text")
+            if diagnostic:
+                print(diagnostic, file=sys.stderr, flush=True)
+            if isinstance(error, subprocess.CalledProcessError) and cuda_init_failed(log):
+                raise HostUnavailable("CUDA could not initialise during split planning") from error
+            raise
         admissions = output / "split-admissions.json"
         shutil.copyfile(directory / "admissions.json", admissions)
         split_admissions_digest(read_json(admissions))
