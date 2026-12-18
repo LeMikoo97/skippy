@@ -13,7 +13,10 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    l3::{HandoffSegmentStore, StoreLimits, StoreReconciliation, StoreUsage, WriteRefusal},
+    l3::{
+        HandoffSegmentStore, L3EvictionRanker, ModelLimits, StoreLimits, StoreReconciliation,
+        StoreUsage, WriteRefusal,
+    },
     policy::{
         AdmissionDecisionKind, BenefitPolicy, CostSample, EntryKey, PolicyConfig, PolicyEntryState,
         SegmentId,
@@ -195,12 +198,31 @@ impl L3CacheManager {
         acquisition::acquire(root.as_ref(), limits)
     }
 
+    /// [`Self::acquire`] with the store's eviction ranker. A live owner of
+    /// the root keeps the ranker it was opened with.
+    pub fn acquire_with_eviction_ranker(
+        root: impl AsRef<Path>,
+        limits: StoreLimits,
+        ranker: Arc<dyn L3EvictionRanker>,
+    ) -> Result<Self> {
+        acquisition::acquire_with_ranker(root.as_ref(), limits, Some(ranker))
+    }
+
     /// Reuse the live owner's budget, estimating capacity only for a new root owner.
     pub(crate) fn acquire_auto(
         root: impl AsRef<Path>,
         minimum_free_bytes: u64,
     ) -> Result<Option<Self>> {
         acquisition::acquire_auto(root.as_ref(), minimum_free_bytes)
+    }
+
+    /// [`Self::acquire_auto`] with the store's eviction ranker.
+    pub(crate) fn acquire_auto_with_eviction_ranker(
+        root: impl AsRef<Path>,
+        minimum_free_bytes: u64,
+        ranker: Arc<dyn L3EvictionRanker>,
+    ) -> Result<Option<Self>> {
+        acquisition::acquire_auto_with_ranker(root.as_ref(), minimum_free_bytes, Some(ranker))
     }
 
     pub(crate) fn benefit_tracks(&self, key: EntryKey) -> bool {
@@ -452,6 +474,26 @@ impl L3CacheManager {
     pub fn update_limits(&self, limits: StoreLimits) -> Result<StoreLimits> {
         let _lifecycle = self.lifecycle_guard();
         self.inner.store.update_limits(limits)
+    }
+
+    /// The cap registered for one model's own records, if any.
+    pub fn model_limits(&self, model_identity: &str) -> Option<ModelLimits> {
+        self.inner.store.model_limits(model_identity)
+    }
+
+    /// Register or replace the cap on one model's own records in this root.
+    ///
+    /// The manager is shared by every model the node serves from the root, so
+    /// each model registers its cap here after acquiring the manager; a cap
+    /// below the model's current usage evicts its inactive records at once.
+    /// Returns the previous limits.
+    pub fn update_model_limits(
+        &self,
+        model_identity: &str,
+        limits: ModelLimits,
+    ) -> Result<Option<ModelLimits>> {
+        let _lifecycle = self.lifecycle_guard();
+        self.inner.store.update_model_limits(model_identity, limits)
     }
 
     pub fn reconciliation(&self) -> StoreReconciliation {

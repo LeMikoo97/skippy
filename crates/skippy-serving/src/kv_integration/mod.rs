@@ -38,6 +38,7 @@ pub(crate) use exact_state::{
 };
 mod identity;
 mod l2_serving;
+mod l3_eviction;
 pub mod lifecycle;
 mod output_tokens;
 mod record_worker;
@@ -49,6 +50,7 @@ mod tier_metrics;
 use record_worker::ExactStateRecordWorker;
 mod resident_prefix;
 
+pub use l3_eviction::SchedulerL3EvictionRanker;
 pub use lifecycle::{KvLifecycleEvent, KvLifecycleObserver};
 pub use records::{
     AttachedPage, ExactStateRecord, ExactStateRestore, ExactStateRetentionPriority,

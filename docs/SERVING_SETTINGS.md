@@ -73,7 +73,8 @@ prefix_cache_budget = "auto"
 prefix_cache_ram = "off"
 kv_cache_disk = "off"
 prefix_cache_record_format = "append-only-delta"
-
+prefix_cache_disk_budget = "auto"
+prefix_cache_disk_low_water = 75
 [scheduling]
 generation_concurrency = 2
 continuous_batching = true
@@ -453,6 +454,8 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--kv-cache-disk` | `kv_cache_disk` | `off` (default), `auto` (up to 64 GiB), or a fixed IEC size. |
 | `--kv-cache-disk-dir` | `kv_cache_disk_dir` | See `skippy serve --help` for values and defaults. |
 | `--kv-cache-min-free` | `kv_cache_min_free` | See `skippy serve --help` for values and defaults. |
+| `--prefix-cache-disk-budget` | `prefix_cache_disk_budget` | Cap on this model's own records in the disk cache: `auto` (default) or a fixed IEC size. Requires `--kv-cache-disk`; never evicts another model's records. |
+| `--prefix-cache-disk-low-water` | `prefix_cache_disk_low_water` | Percent of the per-model disk budget a model evicts its own records down to, 1-99. Default 75. |
 
 ### [scheduling]
 

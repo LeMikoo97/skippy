@@ -5942,6 +5942,7 @@ dependencies = [
  "serde",
  "serde_json",
  "skippy-protocol",
+ "tracing",
  "windows-sys 0.101.0",
 ]
 

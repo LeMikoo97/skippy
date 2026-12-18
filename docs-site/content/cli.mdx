@@ -93,6 +93,8 @@ run its full path, such as `skippy models download --help`.
 | `--prefix-cache-checkpoint-ram SIZE` | Set the native L1 recurrent-checkpoint budget. The default is 1 GiB. |
 | `--prefix-cache-ram SIZE` | Set the separate L2 host-RAM budget for disk fills. Use `off` to disable L2. |
 | `--prefix-cache-record-format FORMAT` | How a prefix is written to the disk tier: `append-only-delta` (default) chains a capture onto its longest durable ancestor and writes only the tokens beyond it; `full-snapshot` re-exports the whole prefix. |
+| `--prefix-cache-disk-budget SIZE` | Cap what this model's own records may occupy in the disk cache. Use `auto` (default) or a fixed IEC size. Requires `--kv-cache-disk`. |
+| `--prefix-cache-disk-low-water N` | Percent of the per-model disk budget a model evicts its own records down to, 1–99. Defaults to 75. |
 | `--mmproj PATH` | Select a multimodal projector GGUF. By default, Skippy looks for a matching installed projector. |
 | `--speech-device DEVICE` | ggml backend device for a Whisper speech model: `auto` (default) uses the first GPU when one exists, `cpu` the CPU, or a backend name such as `MTL0`. |
 | `--speech-lanes N` | Maximum concurrent transcriptions for a Whisper speech model; each holds its own decoder state. Defaults to 2. |

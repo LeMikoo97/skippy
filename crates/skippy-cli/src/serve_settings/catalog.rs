@@ -302,6 +302,20 @@ pub const OPTIONS: &[OptionSpec] = &[
         "How a prefix is written to the disk tier: append-only-delta chains a capture onto its longest durable ancestor, full-snapshot re-exports the whole prefix",
     ),
     option(
+        "prefix-cache-disk-budget",
+        "cache",
+        "kv_cache.persistence.model_disk_budget.budget_bytes",
+        Kind::Bytes,
+        "Cap on this model's own records in the disk cache: auto or a fixed IEC size; requires --kv-cache-disk",
+    ),
+    option(
+        "prefix-cache-disk-low-water",
+        "cache",
+        "kv_cache.persistence.model_disk_budget.low_water",
+        Kind::Unsigned,
+        "Percent of --prefix-cache-disk-budget this model evicts its own records down to: 1-99 (default 75)",
+    ),
+    option(
         "continuous-batching",
         "scheduling",
         "tuning.continuous_batching",

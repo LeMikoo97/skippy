@@ -9,6 +9,8 @@
 //! not the parent is still stored. The parent is read while the chained record
 //! is written, which is when every inherited ref is checked against it.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +162,87 @@ impl HandoffManifest {
     }
 }
 
+/// Order `victims`, given in eviction preference order, so a chain leaves
+/// from its tip: each record takes the descendants it has among the victims
+/// with it, tip first, at the position of the member the preference ranks
+/// first. A record with a descendant that is not a victim — pinned, or kept
+/// for another reason — is held back rather than evicted, and so is every
+/// record above it, since removing them would free little while the chain
+/// they began stays. `children_of` names, for any record in the root, the
+/// records whose chain extends it, whether or not they are victims.
+///
+/// Returns the victims to evict in order and the ones to hold back.
+pub(crate) fn evict_chains_from_their_tips<'a>(
+    victims: &[&'a str],
+    children_of: &dyn Fn(&str) -> Vec<String>,
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let position: HashMap<&str, usize> = victims
+        .iter()
+        .enumerate()
+        .map(|(index, digest)| (*digest, index))
+        .collect();
+    // For each victim, where each child stands, in preference order: `None`
+    // when it lives on.
+    let children: Vec<Vec<Option<usize>>> = victims
+        .iter()
+        .map(|digest| {
+            let mut positions: Vec<Option<usize>> = children_of(digest)
+                .iter()
+                .map(|child| position.get(child.as_str()).copied())
+                .collect();
+            positions.sort();
+            positions
+        })
+        .collect();
+    let mut held = vec![false; victims.len()];
+    loop {
+        let mut changed = false;
+        for index in 0..victims.len() {
+            let descendant_stays = children[index]
+                .iter()
+                .any(|child| child.is_none_or(|child| held[child]));
+            if descendant_stays && !held[index] {
+                held[index] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Walk each remaining chain from its most-preferred member, emitting a
+    // record once every descendant of it is emitted. None of their children
+    // is held by then: a held child holds its whole ancestry.
+    let mut scheduled = vec![false; victims.len()];
+    let mut order = Vec::with_capacity(victims.len());
+    for start in 0..victims.len() {
+        if held[start] || scheduled[start] {
+            continue;
+        }
+        let mut stack = vec![(start, false)];
+        while let Some((index, descendants_done)) = stack.pop() {
+            if descendants_done {
+                order.push(victims[index]);
+                continue;
+            }
+            scheduled[index] = true;
+            stack.push((index, true));
+            for child in children[index].iter().flatten().rev() {
+                if !scheduled[*child] {
+                    stack.push((*child, false));
+                }
+            }
+        }
+    }
+    let held = victims
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| held[*index])
+        .map(|(_, digest)| *digest)
+        .collect();
+    (order, held)
+}
+
 /// Read the parent of a chained manifest and check that the chain describes
 /// it: same tokens and version, same model, state and payload kind, and every
 /// inherited ref held by the parent, in the parent's order. A parent that is
@@ -215,4 +298,58 @@ pub(crate) fn load_chain_parent(
         remaining = &remaining[position + 1..];
     }
     Ok(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn children_of(tree: &[(&str, &[&str])]) -> impl Fn(&str) -> Vec<String> {
+        let tree: HashMap<&str, Vec<String>> = tree
+            .iter()
+            .map(|(parent, children)| {
+                (
+                    *parent,
+                    children
+                        .iter()
+                        .map(|child| child.to_string())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        move |digest| tree.get(digest).cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_chain_leaves_from_its_tip_where_its_root_was_preferred() {
+        // Preference: root, middle of the chain, unrelated; the tip is last.
+        let tree = [("root", &["middle"][..]), ("middle", &["tip"][..])];
+        let (order, held) = evict_chains_from_their_tips(
+            &["root", "middle", "tip", "unrelated"],
+            &children_of(&tree),
+        );
+        assert_eq!(order, ["tip", "middle", "root", "unrelated"]);
+        assert!(held.is_empty());
+        // Two chains branch from a root: each leaves from its own tip, in
+        // preference order, before the root they share.
+        let tree = [("root", &["left", "right"][..])];
+        let (order, held) =
+            evict_chains_from_their_tips(&["right", "root", "left"], &children_of(&tree));
+        assert_eq!(order, ["right", "left", "root"]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_record_with_a_descendant_that_lives_on_is_held_with_its_ancestry() {
+        // `tip` is not a victim: its parent and grandparent stay as well.
+        let tree = [
+            ("root", &["middle"][..]),
+            ("middle", &["tip"][..]),
+            ("tip", &[][..]),
+        ];
+        let (order, held) =
+            evict_chains_from_their_tips(&["root", "middle", "unrelated"], &children_of(&tree));
+        assert_eq!(order, ["unrelated"]);
+        assert_eq!(held, ["root", "middle"]);
+    }
 }

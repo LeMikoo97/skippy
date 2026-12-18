@@ -181,3 +181,10 @@ ancestor when `kv_cache.persistence.record_format` is `append-only-delta`
 (the default), and a chained
 record skips L2 promotion because L2 admits fills under a whole-payload
 digest. Pages with a sliding-window component are captured whole.
+Status 2026-12-17: the per-model L3 budget is implemented on
+`feat/kv-l3-per-model-budget`. `kv_cache.persistence.model_disk_budget`
+(`budget_bytes`, `low_water`; `--prefix-cache-disk-budget`,
+`--prefix-cache-disk-low-water`) caps what one model's own records occupy in the
+shared disk root and evict only that model's least recently used records, down
+to its low-water mark; the node-wide `--kv-cache-disk` budget remains the hard
+cap, and the per-model settings are inert while that disk tier is off.

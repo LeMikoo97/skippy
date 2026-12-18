@@ -23,8 +23,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::l3::{
-    HandoffManifest, HandoffSegmentRef, HandoffSegmentStore, MANIFEST_VERSION, PayloadCodec,
-    PayloadGeometry, StoreLimits, StoreUsage, segment_digest,
+    HandoffManifest, HandoffSegmentRef, HandoffSegmentStore, MANIFEST_VERSION, ModelCharge,
+    PayloadCodec, PayloadGeometry, StoreLimits, StoreUsage, segment_digest,
 };
 use crate::manager::{
     BenefitRestoreObservation, L3ActivitySnapshot, L3CacheManager, L3EffectiveStatus,
@@ -590,8 +590,15 @@ impl L3Tier {
         if !self.admit_benefit(benefit_key, &manifest, cost, wire.len() as u64)? {
             return Ok(None);
         }
-        let stored_segments = match self.store().try_put_segments(&segment_slices) {
-            Ok(Ok(stored)) => stored,
+        // The charge stays alive until the manifest has committed, like the
+        // holds below, so this model's other writers see the pack against
+        // its cap in the meantime; the commit then settles it as the model's
+        // own bytes, and a commit that does not land releases it.
+        let (stored_segments, mut model_charge) = match self
+            .store()
+            .try_put_segments_for_model(&segment_slices, &self.model_identity)
+        {
+            Ok(Ok(split)) => split,
             Ok(Err(refusal)) => {
                 self.manager.record_write_refusal(refusal);
                 bail!("cannot store packed segments: {}", refusal.reason());
@@ -617,7 +624,7 @@ impl L3Tier {
         // that removed the just-committed manifest in that gap would leave
         // the link pointing at nothing.
         let manifest_pin = self.store().pin(&manifest.payload_digest);
-        self.commit_manifest(&manifest)?;
+        self.commit_manifest(&manifest, &mut model_charge)?;
         if let Err(error) = self.store().link_prefix(
             &l3_namespace_key(namespace),
             token_count,
@@ -704,11 +711,22 @@ impl L3Tier {
             .benefit_prepare_write(benefit_key, write_bytes.saturating_add(exclusive_bytes))
     }
 
-    /// Commit the manifest, and record a refusal or a storage error against
-    /// the manager's effective state. The caller holds the pin that keeps the
-    /// manifest from being evicted while it lands and is linked.
-    fn commit_manifest(&self, manifest: &HandoffManifest) -> Result<()> {
-        match self.store().try_commit(manifest) {
+    /// Commit the manifest together with the charge for the pack it names,
+    /// and record a refusal or a storage error against the manager's
+    /// effective state. The caller holds the pin that keeps the manifest
+    /// from being evicted while it lands and is linked. The charge is
+    /// released when this returns anything but success; after a successful
+    /// commit the manifest's bytes are on disk whether or not its prefix
+    /// link lands, so they count as the model's.
+    fn commit_manifest(
+        &self,
+        manifest: &HandoffManifest,
+        model_charge: &mut ModelCharge<'_>,
+    ) -> Result<()> {
+        match self
+            .store()
+            .try_commit_with_model_charge(manifest, model_charge)
+        {
             Ok(Ok(())) => Ok(()),
             Ok(Err(refusal)) => {
                 self.manager.record_write_refusal(refusal);

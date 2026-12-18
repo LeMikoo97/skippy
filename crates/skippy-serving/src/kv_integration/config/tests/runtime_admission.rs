@@ -71,6 +71,21 @@ fn l3_admission_takes_the_record_format_from_the_persistence_policy() {
         skippy_protocol::L3RecordFormat::FullSnapshot,
         "the stage writes the format the policy names"
     );
+
+    // The per-model budget rides on the same policy. The stage admits it and
+    // keeps the disk tier; the api and cli layers that own the disk root
+    // register its limits on the shared manager.
+    config.kv_cache.as_mut().unwrap().persistence = Some(skippy_protocol::CachePersistencePolicy {
+        model_disk_budget: Some(skippy_protocol::ModelDiskBudget {
+            budget_bytes: std::num::NonZeroU64::new(4_096).unwrap(),
+            low_water: skippy_protocol::LowWaterPercent::DEFAULT,
+        }),
+        ..Default::default()
+    });
+    let stage = admit(&config)
+        .expect("L3 admission refused a policy with a per-model disk budget")
+        .expect("L3 admission disabled the disk tier under a per-model disk budget");
+    assert!(stage.l3.is_some());
 }
 
 #[test]

@@ -3,13 +3,28 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use skippy_api::serving::LocalDiskCacheOptions;
+use skippy_api::serving::{LocalDiskCacheOptions, LocalModelDiskLimits};
+use skippy_cache::ModelLimits;
 use skippy_cache::disk_policy::{DiskCacheBudget, parse_disk_budget};
 
 pub(crate) fn from_public_settings(
     mode: Option<&str>,
     directory: Option<PathBuf>,
     minimum_free: Option<&str>,
+) -> Result<Option<LocalDiskCacheOptions>> {
+    from_public_settings_for_model(mode, directory, minimum_free, None)
+}
+
+/// As [`from_public_settings`], for a model whose resolved stage configuration
+/// is `config`: its `kv_cache.persistence.model_disk_budget` is registered on
+/// the shared manager once the node's disk tier is acquired. Without the disk
+/// tier there is no manager to register on, so a per-model budget is inert and
+/// comes back as part of no options at all.
+pub(crate) fn from_public_settings_for_model(
+    mode: Option<&str>,
+    directory: Option<PathBuf>,
+    minimum_free: Option<&str>,
+    config: Option<&skippy_protocol::StageConfig>,
 ) -> Result<Option<LocalDiskCacheOptions>> {
     let public_mode = mode
         .map(str::to_owned)
@@ -62,7 +77,26 @@ pub(crate) fn from_public_settings(
         directory,
         budget,
         minimum_free_bytes,
+        model_limits: config.and_then(model_disk_limits),
     }))
+}
+
+/// The model's cap on its own records, keyed by the identity its manifests
+/// carry. The policy's low-water mark is always set: a budget without one
+/// deserializes with the protocol default, so the store never falls back to
+/// the node-wide mark for a model's own records.
+fn model_disk_limits(config: &skippy_protocol::StageConfig) -> Option<LocalModelDiskLimits> {
+    let cache = config.kv_cache.as_ref()?;
+    let budget = cache.persistence.as_ref()?.model_disk_budget?;
+    // `LowWaterPercent` only constructs from 1..=99, which is never zero.
+    let low_water_percent = Some(std::num::NonZeroU8::new(budget.low_water.get()).unwrap());
+    Some(LocalModelDiskLimits {
+        model_identity: skippy_cache::numerical_model_identity_for_stage(config),
+        limits: ModelLimits {
+            budget_bytes: Some(budget.budget_bytes),
+            low_water_percent,
+        },
+    })
 }
 
 fn env_utf8(name: &str) -> Result<Option<String>> {
@@ -94,5 +128,91 @@ mod tests {
             DiskCacheBudget::Fixed(32 * 1024 * 1024 * 1024)
         );
         assert_eq!(settings.minimum_free_bytes, 1024 * 1024 * 1024);
+        assert_eq!(settings.model_limits, None);
+    }
+
+    #[test]
+    fn a_per_model_budget_is_only_a_limit_with_the_disk_tier() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config: skippy_protocol::StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        config.kv_cache = Some(skippy_protocol::StageKvCacheConfig {
+            persistence: Some(skippy_protocol::CachePersistencePolicy {
+                record_format: skippy_protocol::L3RecordFormat::FullSnapshot,
+                model_disk_budget: Some(skippy_protocol::ModelDiskBudget {
+                    budget_bytes: std::num::NonZeroU64::new(2 * 1024 * 1024 * 1024).unwrap(),
+                    low_water: skippy_protocol::LowWaterPercent::new(50).unwrap(),
+                }),
+                ..Default::default()
+            }),
+            ..serde_json::from_str("{}").unwrap()
+        });
+        let settings = from_public_settings_for_model(
+            Some("auto"),
+            Some(directory.path().to_path_buf()),
+            Some("1GiB"),
+            Some(&config),
+        )
+        .unwrap()
+        .unwrap();
+        let model = settings.model_limits.unwrap();
+        assert_eq!(
+            model.model_identity,
+            skippy_cache::numerical_model_identity_for_stage(&config)
+        );
+        assert_eq!(
+            model.limits,
+            ModelLimits {
+                budget_bytes: std::num::NonZeroU64::new(2 * 1024 * 1024 * 1024),
+                low_water_percent: std::num::NonZeroU8::new(50),
+            }
+        );
+
+        // A budget without a low-water mark of its own carries the protocol
+        // default through to the store.
+        let policy = config
+            .kv_cache
+            .as_mut()
+            .unwrap()
+            .persistence
+            .as_mut()
+            .unwrap();
+        policy.record_format = skippy_protocol::L3RecordFormat::AppendOnlyDelta;
+        policy.model_disk_budget.as_mut().unwrap().low_water =
+            skippy_protocol::LowWaterPercent::default();
+        let settings = from_public_settings_for_model(
+            Some("auto"),
+            Some(directory.path().to_path_buf()),
+            Some("1GiB"),
+            Some(&config),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            settings.model_limits.unwrap().limits.low_water_percent,
+            std::num::NonZeroU8::new(skippy_protocol::LowWaterPercent::DEFAULT.get())
+        );
+
+        // The node-wide disk tier off: no manager, so the budget is inert.
+        let inert = from_public_settings_for_model(
+            Some("off"),
+            Some(directory.path().to_path_buf()),
+            Some("1GiB"),
+            Some(&config),
+        )
+        .unwrap();
+        assert!(inert.is_none());
+
+        // A policy without a budget caps nothing.
+        config.kv_cache.as_mut().unwrap().persistence = None;
+        let settings = from_public_settings_for_model(
+            Some("auto"),
+            Some(directory.path().to_path_buf()),
+            Some("1GiB"),
+            Some(&config),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.model_limits, None);
     }
 }

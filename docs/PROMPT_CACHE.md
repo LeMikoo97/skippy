@@ -148,6 +148,14 @@ manifest commits, do not. Model unload and shutdown do not promise to flush
 every hot prefix. A refused or failed best-effort offload becomes a cache miss
 and cold prefill, rather than an inference failure.
 
+Every model served from one cache root shares the node-wide
+`--kv-cache-disk` budget. `--prefix-cache-disk-budget` additionally caps what
+one model's own records occupy, and `--prefix-cache-disk-low-water` (default
+75 percent) sets how far that model evicts its own records, cheapest to
+recompute per byte first and a chain from its tip, once it reaches the cap. A
+per-model cap never evicts another model's records, is inert without the disk
+tier, and does not apply to writes that name no model.
+
 Durable identity includes the native ABI and state layout. Older serialized
 entries are not imported into the new runtime; they miss and are recomputed.
 No migration of the superseded cache representation is required.

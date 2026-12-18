@@ -2,7 +2,9 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use skippy_protocol::{L3RecordFormat, StageConfig, StageKvCacheMode, StagePrefillAdmission};
+use skippy_protocol::{
+    L3RecordFormat, LowWaterPercent, StageConfig, StageKvCacheMode, StagePrefillAdmission,
+};
 use std::path::Path;
 
 use skippy_serving::{
@@ -173,6 +175,15 @@ impl ServeSettings {
             if matches!(spec.kind, Kind::Bytes) && value.as_str() == Some("auto") {
                 continue;
             }
+            anyhow::ensure!(
+                spec.name != "prefix-cache-disk-low-water"
+                    || value
+                        .as_u64()
+                        .and_then(|percent| u8::try_from(percent).ok())
+                        .and_then(LowWaterPercent::new)
+                        .is_some(),
+                "prefix-cache-disk-low-water must be a percentage from 1 to 99"
+            );
             let value = if matches!(spec.kind, Kind::Bytes) {
                 anyhow::ensure!(
                     spec.name != "prefix-cache-ram"
@@ -188,6 +199,14 @@ impl ServeSettings {
                     spec.name != "prefix-cache-checkpoint-ram"
                         || budget.as_u64().is_some_and(|bytes| bytes > 0),
                     "prefix-cache-checkpoint-ram requires auto or a positive fixed IEC budget"
+                );
+                anyhow::ensure!(
+                    spec.name != "prefix-cache-disk-budget"
+                        || budget
+                            .as_u64()
+                            .and_then(std::num::NonZeroU64::new)
+                            .is_some(),
+                    "prefix-cache-disk-budget requires auto or a positive fixed IEC size"
                 );
                 budget
             } else if spec.name == "prefix-cache-record-format" {

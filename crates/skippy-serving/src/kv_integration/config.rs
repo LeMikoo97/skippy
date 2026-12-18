@@ -18,8 +18,8 @@ use skippy_runtime::{ModelStateKind, RuntimeKvPageDesc};
 use super::{
     EXACT_STATE_RECORD_CAPACITY, EXACT_STATE_RECORD_QUEUE_BYTES, ExactStateAdmissionBudget,
     ExactStateByteLimits, KvLifecycleEvent, KvLifecycleObserver, KvStageIntegration,
-    PendingExactStateRecord, RadixExactEntry, ResidentSequencePool, StageKvMode,
-    StagePrefixCachePayload, output_tokens::OutputTokenCache,
+    PendingExactStateRecord, RadixExactEntry, ResidentSequencePool, SchedulerL3EvictionRanker,
+    StageKvMode, StagePrefixCachePayload, output_tokens::OutputTokenCache,
 };
 
 use super::cache_payload::{durable_cache_payload, effective_cache_payload};
@@ -139,6 +139,24 @@ impl KvStageIntegration {
                     message: "Skippy L2 host-RAM cache disabled for this model stage".to_string(),
                     context: Some(format!(
                         "stage_id={} model_id={} reason=L2 requires an active L3 cache",
+                        config.stage_id, config.model_id
+                    )),
+                },
+            );
+        }
+        // The per-model budget caps a model's share of the L3 root; with no
+        // disk tier there is no root and nothing for it to bound.
+        let model_disk_budget = cache_config
+            .persistence
+            .as_ref()
+            .and_then(|policy| policy.model_disk_budget);
+        if model_disk_budget.is_some() && l3_manager.is_none() {
+            let _ = skippy_events::diagnostics::emit(
+                skippy_events::diagnostics::ServingDiagnostic::Warning {
+                    message: "Skippy per-model disk cache budget inert for this model stage"
+                        .to_string(),
+                    context: Some(format!(
+                        "stage_id={} model_id={} reason=the per-model disk budget requires the disk tier (--kv-cache-disk)",
                         config.stage_id, config.model_id
                     )),
                 },
@@ -474,9 +492,10 @@ fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
         Some(bytes) => bytes,
         None => DEFAULT_L3_BUDGET_BYTES,
     };
-    let manager = match L3CacheManager::acquire(
+    let manager = match L3CacheManager::acquire_with_eviction_ranker(
         &root,
         StoreLimits::new(budget_bytes, DEFAULT_L3_MINIMUM_FREE_BYTES),
+        Arc::new(SchedulerL3EvictionRanker),
     ) {
         Ok(manager) => manager,
         Err(error) => {

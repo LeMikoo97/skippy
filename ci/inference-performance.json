@@ -279,6 +279,16 @@
       ]
     },
     {
+      "id": "lanes4-pool32k-l3-disk-model-budget",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"kv-cache-disk": "auto", "prefix-cache-disk-budget": "1GiB", "prefix-cache-disk-low-water": 50},
+      "points": [
+        {"id": "c4-depth4096-l3-fill-disk-model-budget", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16, "prefix_pool_size": 4},
+        {"id": "c4-depth4096-l3-restart-disk-model-budget", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 8, "prefix_pool_size": 4, "restart_before": true, "warmup_requests": 0}
+      ]
+    },
+    {
       "id": "lanes4-agentx-shared-disk-off",
       "lanes": 4,
       "pool_tokens": null,

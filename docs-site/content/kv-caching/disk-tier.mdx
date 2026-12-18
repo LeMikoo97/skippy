@@ -73,6 +73,50 @@ See [Unified-memory systems](/kv-caching/#unified-memory-systems).
 Legacy `SKIPPY_KV_CACHE=off` and `SKIPPY_PREFIX_CACHE=off` remain emergency
 kill switches. Unset them before explicitly enabling prefix caching.
 
+## Per-model budgets
+
+Every model a node serves from one cache root shares the node-wide
+`kv_cache_disk` budget. A model that records far more than the others would
+hold the whole budget and evict the others' prefixes. `prefix_cache_disk_budget`
+caps what one model's own records may occupy; once the model reaches its cap,
+Skippy evicts only that model's records, cheapest to recompute per byte first
+and a chain from its tip, down to `prefix_cache_disk_low_water` percent of the
+cap (default 75). In a multi-model settings file, each model's cap goes under
+that model's `[models.settings]` table:
+
+```toml
+version = 1
+
+[[models]]
+id = "chat"
+model_path = "/models/qwen3-32b-q4.gguf"
+
+[models.settings]
+prefix_cache_disk_budget = "20GiB"
+prefix_cache_disk_low_water = 70
+
+[[models]]
+id = "embed"
+model_path = "/models/bge-m3-q8.gguf"
+
+[models.settings]
+prefix_cache_disk_budget = "4GiB"
+```
+
+In a single-model settings file the same keys go under `[cache]`, and under
+`[defaults]` they cap every served model alike.
+
+A model's records are its manifests and the packs only it references; a pack
+two models share belongs to neither. The node-wide budget stays the hard cap
+over every model, and a per-model budget is inert without `kv_cache_disk`. In
+the stage configuration itself the cap is
+`kv_cache.persistence.model_disk_budget` with `budget_bytes` and `low_water`
+fields, so a model's record format and its budget travel on one policy.
+Writes that name no model are subject to the node-wide budget alone. The cap is
+enforced when a model writes: a record counts against its model once its
+manifest has committed, so a model at its cap gives up its oldest record on
+its next write rather than mid-write.
+
 ## Disk-tier reference
 
 | Setting | Values | Purpose |
@@ -82,6 +126,8 @@ kill switches. Unset them before explicitly enabling prefix caching.
 | `kv_cache_min_free` | IEC size of at least `1GiB` | Reserve free space on the volume. Defaults to `16GiB`. |
 | `prefix_cache_ram` | `off` or IEC size | Set the L2 host-RAM budget for disk fills. |
 | `prefix_cache_checkpoint_ram` | `auto` or positive IEC size | Set the L1 checkpoint budget. Defaults to 1 GiB. |
+| `prefix_cache_disk_budget` | `auto` (default) or positive IEC size | Cap this model's own records in the root. Requires `kv_cache_disk`. |
+| `prefix_cache_disk_low_water` | 1–99 | Percent of the per-model cap a model evicts its own records down to. Defaults to 75. |
 
 Invalid startup configuration is fatal. Runtime storage failure is not:
 inference continues with cold prefill and Skippy reports the cache error.

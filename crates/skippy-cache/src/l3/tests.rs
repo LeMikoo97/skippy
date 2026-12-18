@@ -1922,3 +1922,724 @@ fn v4_record_with_a_chain_or_a_stripped_identity_is_rejected() {
         "{error}"
     );
 }
+
+/// One record of `fill` bytes: two segments of 4 KiB plus the manifest and
+/// index that name them, about 8.7 KiB in total.
+const MODEL_RECORD_BYTES: usize = 8_000;
+
+/// Record a payload on `model`'s behalf the way `L3Tier::spill` does: one
+/// pack charged to the model, then the manifest that attributes it, with the
+/// holds, the charge and a pin alive across the commit. `Err` is the refusal.
+fn spill_for_model(
+    store: &HandoffSegmentStore,
+    model: &str,
+    fill: u8,
+) -> Result<HandoffManifest, WriteRefusal> {
+    let payload = vec![fill; MODEL_RECORD_BYTES];
+    let chunks = payload.chunks(4096).collect::<Vec<_>>();
+    let (held, mut charge) = store
+        .try_put_segments_for_model(&chunks, model)
+        .expect("packed put")?;
+    let mut manifest = HandoffManifest::new_for_model(
+        model.to_string(),
+        format!("{model}-state"),
+        "full-state".into(),
+    );
+    let mut offset = 0u64;
+    for (index, stored) in held.iter().enumerate() {
+        let bytes = chunks[index].len() as u64;
+        manifest.segments.push(HandoffSegmentRef {
+            index: index as u32,
+            offset,
+            bytes,
+            digest: stored.digest.clone(),
+            codec_identity: Some(SegmentCodecIdentity::raw(bytes)),
+            meta_json: None,
+        });
+        offset += bytes;
+    }
+    manifest.total_bytes = payload.len() as u64;
+    manifest.payload_digest = segment_digest(&payload);
+    let _pin = store.pin(&manifest.payload_digest);
+    match store
+        .try_commit_with_model_charge(&manifest, &mut charge)
+        .expect("commit")
+    {
+        Ok(()) => Ok(manifest),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+fn committed_digests(store: &HandoffSegmentStore) -> Vec<String> {
+    store.list_manifests().expect("list")
+}
+
+fn cap(bytes: u64, low_water_percent: Option<u8>) -> ModelLimits {
+    ModelLimits {
+        budget_bytes: std::num::NonZeroU64::new(bytes),
+        low_water_percent: low_water_percent.and_then(std::num::NonZeroU8::new),
+    }
+}
+
+fn digest_of(fill: u8) -> String {
+    segment_digest(&vec![fill; MODEL_RECORD_BYTES])
+}
+
+#[test]
+fn a_model_cap_evicts_only_that_models_records() {
+    let root = temp_root("model-cap");
+    // The node-wide budget never binds; only A's cap does.
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(20_000, None))
+        .expect("register cap");
+    // B's records are the least recently used ones in the root.
+    spill_for_model(&store, "B", 1).expect("b1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "B", 2).expect("b2");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a1 = spill_for_model(&store, "A", 3).expect("a1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a2 = spill_for_model(&store, "A", 4).expect("a2");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a3 = spill_for_model(&store, "A", 5).expect("a3 is admitted after eviction");
+
+    let manifests = committed_digests(&store);
+    for survivor in [
+        digest_of(1),
+        digest_of(2),
+        a2.payload_digest,
+        a3.payload_digest,
+    ] {
+        assert!(manifests.contains(&survivor), "{survivor} was evicted");
+    }
+    assert!(
+        !manifests.contains(&a1.payload_digest),
+        "A's least recently used record survived its cap: {manifests:?}"
+    );
+    assert!(
+        store.model_usage_bytes("A").expect("A usage") <= 20_000,
+        "A is over its cap after admission"
+    );
+    assert_eq!(store.model_limits("A"), Some(cap(20_000, None)));
+    assert_eq!(store.model_limits("B"), None);
+}
+
+#[test]
+fn a_model_low_water_decides_how_far_its_records_are_evicted() {
+    let root = temp_root("model-low-water");
+    // Four records fit; the fifth forces an eviction pass.
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(40_000, Some(25)))
+        .expect("register cap");
+    for fill in 3u8..=6 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&store, "A", fill).expect("record");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "A", 7).expect("fifth record");
+
+    // 25% of 40_000 leaves room for one record plus the incoming one.
+    let manifests = committed_digests(&store);
+    assert_eq!(manifests.len(), 2, "unexpected survivors: {manifests:?}");
+    assert!(manifests.contains(&digest_of(6)) && manifests.contains(&digest_of(7)));
+
+    let root = temp_root("model-low-water-default");
+    let default_store = HandoffSegmentStore::open(&root, 1_000_000).expect("open store");
+    default_store
+        .update_model_limits("A", cap(40_000, None))
+        .expect("register cap");
+    for fill in 3u8..=6 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&default_store, "A", fill).expect("record");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&default_store, "A", 7).expect("fifth record");
+    // The default 85% only needs one record to go.
+    assert_eq!(committed_digests(&default_store).len(), 4);
+}
+
+#[test]
+fn the_node_wide_budget_still_caps_every_model() {
+    let root = temp_root("model-and-node-caps");
+    let store = store(&root, 20_000);
+    store
+        .update_model_limits("A", cap(1_000_000, None))
+        .expect("register cap");
+    let a1 = spill_for_model(&store, "A", 1).expect("a1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "B", 2).expect("b1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "B", 3).expect("b2 admitted after eviction");
+
+    // A is far below its own cap and is still the least recently used record
+    // in a root over its node-wide budget.
+    let manifests = committed_digests(&store);
+    assert!(
+        !manifests.contains(&a1.payload_digest),
+        "the node-wide budget no longer binds: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(2)) && manifests.contains(&digest_of(3)));
+}
+
+#[test]
+fn shrinking_a_model_cap_live_evicts_its_inactive_records() {
+    let root = temp_root("model-cap-shrink");
+    let store = store(&root, 1_000_000);
+    for fill in 1u8..=3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&store, "A", fill).expect("record");
+    }
+    spill_for_model(&store, "B", 4).expect("b1");
+    let pinned = store.pin(&digest_of(2));
+
+    assert_eq!(
+        store
+            .update_model_limits("A", cap(20_000, None))
+            .expect("shrink"),
+        None
+    );
+    let manifests = committed_digests(&store);
+    assert!(
+        manifests.contains(&digest_of(2)),
+        "a pinned record was evicted"
+    );
+    assert!(
+        manifests.contains(&digest_of(4)),
+        "another model's record was evicted"
+    );
+    assert!(
+        !manifests.contains(&digest_of(1)) && !manifests.contains(&digest_of(3)),
+        "the shrink did not evict A's inactive records: {manifests:?}"
+    );
+    assert!(store.model_usage_bytes("A").expect("A usage") <= 17_000);
+    drop(pinned);
+
+    // The pinned record released, the next write is admitted normally.
+    spill_for_model(&store, "A", 5).expect("record after shrink");
+    assert_eq!(
+        store
+            .update_model_limits("A", cap(20_000, None))
+            .expect("reregister"),
+        Some(cap(20_000, None))
+    );
+}
+
+#[test]
+fn registering_a_cap_above_a_models_usage_keeps_its_records() {
+    let root = temp_root("model-cap-above-usage");
+    // Three records (about 26 KiB): under a 40_000 cap, above its 25 % low-water mark.
+    let first = store(&root, 1_000_000);
+    for fill in 1u8..=3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&first, "A", fill).expect("record");
+    }
+    assert_eq!(
+        first
+            .update_model_limits("A", cap(40_000, Some(25)))
+            .expect("register cap"),
+        None
+    );
+    assert_eq!(
+        committed_digests(&first).len(),
+        3,
+        "a model under its cap lost records when its cap was registered"
+    );
+    // A restarted server opens the same root and registers the same limits
+    // before its first restore.
+    drop(first);
+    let reopened = store(&root, 1_000_000);
+    assert_eq!(
+        reopened
+            .update_model_limits("A", cap(40_000, Some(25)))
+            .expect("register cap again"),
+        None
+    );
+    let manifests = committed_digests(&reopened);
+    assert_eq!(
+        manifests.len(),
+        3,
+        "a restart dropped records under the cap"
+    );
+    for fill in 1u8..=3 {
+        assert!(manifests.contains(&digest_of(fill)));
+    }
+}
+
+#[test]
+fn writes_that_name_no_model_are_not_subject_to_model_caps() {
+    let root = temp_root("model-cap-unnamed");
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(4_000, None))
+        .expect("register a cap smaller than one record");
+
+    // Unscoped puts know no model: the node-wide budget alone applies.
+    commit_packed_payload(&store, &vec![1u8; MODEL_RECORD_BYTES], 4096);
+    assert_eq!(committed_digests(&store).len(), 1);
+
+    let oversize = vec![2u8; MODEL_RECORD_BYTES];
+    let chunks = vec![oversize.as_slice()];
+    let refusal = store
+        .try_put_segments_for_model(&chunks, "A")
+        .expect("packed put")
+        .expect_err("a record larger than its model's cap was admitted");
+    assert_eq!(refusal, WriteRefusal::SkippedOversize);
+}
+
+#[test]
+fn a_model_record_larger_than_its_cap_is_refused_at_commit_too() {
+    let root = temp_root("model-cap-commit");
+    let store = store(&root, 1_000_000);
+    let (manifest, held) = manifest_for(&store, &vec![7u8; MODEL_RECORD_BYTES], 4096);
+    let mut manifest = manifest;
+    manifest.model_identity = "A".to_string();
+    store
+        .update_model_limits("A", cap(4_000, None))
+        .expect("register cap");
+    let error = store
+        .try_commit(&manifest)
+        .expect("commit")
+        .expect_err("a record larger than its model's cap was committed");
+    assert_eq!(error, WriteRefusal::SkippedOversize);
+    drop(held);
+    assert!(committed_digests(&store).is_empty());
+}
+
+#[test]
+fn pinned_model_records_refuse_its_write_without_touching_other_models() {
+    let root = temp_root("model-cap-pinned");
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(20_000, None))
+        .expect("register cap");
+    spill_for_model(&store, "B", 1).expect("b1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a1 = spill_for_model(&store, "A", 2).expect("a1");
+    let a2 = spill_for_model(&store, "A", 3).expect("a2");
+    let _first = store.pin(&a1.payload_digest);
+    let _second = store.pin(&a2.payload_digest);
+
+    let refusal = spill_for_model(&store, "A", 4)
+        .expect_err("a write was admitted over a cap of pinned records");
+    assert_eq!(refusal, WriteRefusal::SkippedOversize);
+    let manifests = committed_digests(&store);
+    assert_eq!(
+        manifests.len(),
+        3,
+        "another model's record paid for A's cap: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(1)));
+}
+
+/// Commit `payload` on `model`'s behalf as loose segments, the shape a
+/// record takes before any cap is registered, and release the write-side
+/// holds.
+fn commit_model_payload(
+    store: &HandoffSegmentStore,
+    model: &str,
+    payload: &[u8],
+) -> HandoffManifest {
+    let (mut manifest, held) = manifest_for(store, payload, 4096);
+    manifest.model_identity = model.to_string();
+    store.commit(&manifest).expect("commit");
+    drop(held);
+    manifest
+}
+
+/// Model A's records in one root, oldest first: a parent, a chained child
+/// extending it with four segments of its own, and a record that stands
+/// alone with four segments. About 40 KiB in all.
+fn model_chain_fixture(
+    store: &HandoffSegmentStore,
+) -> (HandoffManifest, HandoffManifest, HandoffManifest) {
+    let parent = commit_model_payload(store, "A", &pseudo_random(4_096, 1));
+    let (child, held) = chained_child(store, &parent, &[0], &pseudo_random(16_384, 2), 4096);
+    store.commit(&child).expect("commit chained record");
+    drop(held);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let unrelated = commit_model_payload(store, "A", &pseudo_random(16_384, 3));
+    (parent, child, unrelated)
+}
+
+/// A cap the next 8.7 KiB record exceeds by a few KiB, so one pass is
+/// needed to admit it and one record of the model's is enough to pay.
+fn cap_one_record_over(usage: u64) -> ModelLimits {
+    cap(usage + 4_000, None)
+}
+
+#[test]
+fn a_chained_parent_stays_under_its_model_budget_while_its_child_is_in_use() {
+    let root = temp_root("model-cap-chain-pinned");
+    // The node-wide budget never binds; only A's cap does.
+    let store = store(&root, 1_000_000);
+    let (parent, child, unrelated) = model_chain_fixture(&store);
+    store
+        .update_model_limits(
+            "A",
+            cap_one_record_over(store.model_usage_bytes("A").expect("A usage")),
+        )
+        .expect("register cap");
+
+    // The child is in use. Its parent would free little without it, since
+    // the child references its segment, and the chain it began would stay:
+    // the record that stands alone pays for the write instead.
+    let _pin = store.pin(&child.payload_digest);
+    spill_for_model(&store, "A", 4).expect("admitted after eviction");
+    let manifests = committed_digests(&store);
+    assert!(
+        manifests.contains(&parent.payload_digest),
+        "the parent of a record in use was evicted: {manifests:?}"
+    );
+    assert!(
+        manifests.contains(&child.payload_digest),
+        "a pinned record was evicted: {manifests:?}"
+    );
+    assert!(
+        !manifests.contains(&unrelated.payload_digest),
+        "the unrelated record should have paid for the write: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(4)));
+}
+
+#[test]
+fn a_chain_under_its_model_budget_leaves_from_its_tip() {
+    let root = temp_root("model-cap-chain-released");
+    let store = store(&root, 1_000_000);
+    let (parent, child, unrelated) = model_chain_fixture(&store);
+    store
+        .update_model_limits(
+            "A",
+            cap_one_record_over(store.model_usage_bytes("A").expect("A usage")),
+        )
+        .expect("register cap");
+
+    // Oldest first would take the parent, which frees only its manifest
+    // while the child references its segment. The chain leaves from its
+    // tip instead: the child's own segments pay for the write, and the
+    // parent, which needs none of them, stays with the unrelated record.
+    spill_for_model(&store, "A", 4).expect("admitted after eviction");
+    let manifests = committed_digests(&store);
+    assert!(
+        !manifests.contains(&child.payload_digest),
+        "the chain's tip should have paid for the write: {manifests:?}"
+    );
+    assert!(
+        manifests.contains(&parent.payload_digest) && manifests.contains(&unrelated.payload_digest),
+        "the parent or the unrelated record paid as well: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(4)));
+    assert!(store.load_manifest(&parent.payload_digest).is_ok());
+}
+
+#[test]
+fn a_model_budget_ranks_its_victims_through_the_injected_ranker() {
+    let root = temp_root("model-cap-ranker");
+    let store = store(&root, 1_000_000).with_eviction_ranker(Arc::new(LargestPayloadFirstRanker));
+    // Oldest and smallest first; the largest is the newest, so LRU would
+    // take it last.
+    commit_model_payload(&store, "A", &pseudo_random(4_096, 1));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    commit_model_payload(&store, "A", &pseudo_random(8_192, 2));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let large = commit_model_payload(&store, "A", &pseudo_random(16_384, 3));
+    store
+        .update_model_limits(
+            "A",
+            cap_one_record_over(store.model_usage_bytes("A").expect("A usage")),
+        )
+        .expect("register cap");
+
+    spill_for_model(&store, "A", 4).expect("admitted after eviction");
+    let manifests = committed_digests(&store);
+    assert_eq!(manifests.len(), 3, "unexpected survivors: {manifests:?}");
+    assert!(
+        !manifests.contains(&large.payload_digest),
+        "the ranker's first victim survived: {manifests:?}"
+    );
+    assert!(manifests.contains(&digest_of(4)));
+}
+
+#[test]
+fn the_node_wide_budget_keeps_a_chained_parent_while_its_child_is_in_use() {
+    let root = temp_root("budget-chain");
+    let store = store(&root, 0);
+    let (parent, child, unrelated) = model_chain_fixture(&store);
+    let usage = store.managed_usage_bytes().expect("usage");
+
+    let _pin = store.pin(&child.payload_digest);
+    store
+        .enforce_budget_to(usage - 4_096)
+        .expect("enforce budget");
+    let manifests = committed_digests(&store);
+    assert!(
+        manifests.contains(&parent.payload_digest) && manifests.contains(&child.payload_digest),
+        "a record in use or its parent was evicted: {manifests:?}"
+    );
+    assert!(
+        !manifests.contains(&unrelated.payload_digest),
+        "the unrelated record should have paid: {manifests:?}"
+    );
+
+    // Released, the chain leaves from its tip and the parent outlives it.
+    drop(_pin);
+    let usage = store.managed_usage_bytes().expect("usage");
+    store
+        .enforce_budget_to(usage - 4_096)
+        .expect("enforce budget");
+    let manifests = committed_digests(&store);
+    assert!(
+        !manifests.contains(&child.payload_digest) && manifests.contains(&parent.payload_digest),
+        "the chain did not leave from its tip: {manifests:?}"
+    );
+}
+
+#[test]
+fn model_usage_counts_only_the_bytes_one_model_occupies_alone() {
+    let root = temp_root("model-usage-shared-pack");
+    let store = store(&root, 1_000_000);
+    // A's record: two distinct segments in one pack.
+    let mut a_payload = vec![1u8; 4096];
+    a_payload.extend_from_slice(&[2u8; 4096]);
+    let chunks = a_payload.chunks(4096).collect::<Vec<_>>();
+    let (held, mut a_charge) = store
+        .try_put_segments_for_model(&chunks, "A")
+        .expect("packed put")
+        .expect("admitted");
+    let mut a_manifest =
+        HandoffManifest::new_for_model("A".to_string(), "A-state".into(), "full-state".into());
+    let mut offset = 0u64;
+    for (index, stored) in held.iter().enumerate() {
+        a_manifest.segments.push(HandoffSegmentRef {
+            index: index as u32,
+            offset,
+            bytes: 4096,
+            digest: stored.digest.clone(),
+            codec_identity: Some(SegmentCodecIdentity::raw(4096)),
+            meta_json: None,
+        });
+        offset += 4096;
+    }
+    a_manifest.total_bytes = a_payload.len() as u64;
+    a_manifest.payload_digest = segment_digest(&a_payload);
+    let _a_pin = store.pin(&a_manifest.payload_digest);
+    store
+        .try_commit_with_model_charge(&a_manifest, &mut a_charge)
+        .expect("commit a")
+        .expect("a committed");
+    let alone = store.model_usage_bytes("A").expect("A usage");
+    assert!(alone > 8_000, "A's pack is not counted: {alone}");
+    assert_eq!(store.model_usage_bytes("B").expect("B usage"), 0);
+
+    // B records a payload that shares A's first segment: the pack both
+    // reference belongs to neither model alone.
+    let mut b_payload = vec![1u8; 4096];
+    b_payload.extend_from_slice(&[3u8; 4096]);
+    let chunks = b_payload.chunks(4096).collect::<Vec<_>>();
+    let (held, mut b_charge) = store
+        .try_put_segments_for_model(&chunks, "B")
+        .expect("packed put")
+        .expect("admitted");
+    let mut b_manifest =
+        HandoffManifest::new_for_model("B".to_string(), "B-state".into(), "full-state".into());
+    let mut offset = 0u64;
+    for (index, stored) in held.iter().enumerate() {
+        b_manifest.segments.push(HandoffSegmentRef {
+            index: index as u32,
+            offset,
+            bytes: 4096,
+            digest: stored.digest.clone(),
+            codec_identity: Some(SegmentCodecIdentity::raw(4096)),
+            meta_json: None,
+        });
+        offset += 4096;
+    }
+    b_manifest.total_bytes = b_payload.len() as u64;
+    b_manifest.payload_digest = segment_digest(&b_payload);
+    let _b_pin = store.pin(&b_manifest.payload_digest);
+    store
+        .try_commit_with_model_charge(&b_manifest, &mut b_charge)
+        .expect("commit b")
+        .expect("b committed");
+
+    let shared = store.model_usage_bytes("A").expect("A usage after sharing");
+    assert!(
+        shared < 2_000,
+        "A is still charged the shared pack: {shared}"
+    );
+    let b_usage = store.model_usage_bytes("B").expect("B usage");
+    assert!(
+        (4_096..5_500).contains(&b_usage),
+        "B's own pack is miscounted: {b_usage}"
+    );
+}
+
+#[test]
+fn a_write_that_does_not_commit_counts_no_bytes_against_its_model() {
+    let root = temp_root("model-charge-uncommitted");
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(20_000, None))
+        .expect("register cap");
+    // A pack in flight is held against the cap until its manifest lands.
+    let payload = vec![1u8; MODEL_RECORD_BYTES];
+    let chunks = payload.chunks(4096).collect::<Vec<_>>();
+    let (held, mut charge) = store
+        .try_put_segments_for_model(&chunks, "A")
+        .expect("packed put")
+        .expect("admitted");
+    assert_eq!(
+        store.tracked_model_usage("A"),
+        Some((0, MODEL_RECORD_BYTES as u64))
+    );
+    // A manifest the store rejects (its offsets do not tile the payload)
+    // leaves the charge uncommitted: dropping it releases the pack.
+    let mut broken =
+        HandoffManifest::new_for_model("A".to_string(), "A-state".into(), "full-state".into());
+    broken.segments.push(HandoffSegmentRef {
+        index: 0,
+        offset: 4,
+        bytes: 4096,
+        digest: held[0].digest.clone(),
+        codec_identity: Some(SegmentCodecIdentity::raw(4096)),
+        meta_json: None,
+    });
+    broken.total_bytes = payload.len() as u64;
+    broken.payload_digest = segment_digest(&payload);
+    let _pin = store.pin(&broken.payload_digest);
+    store
+        .try_commit_with_model_charge(&broken, &mut charge)
+        .expect_err("offsets that do not tile are rejected");
+    drop(charge);
+    assert_eq!(store.tracked_model_usage("A"), Some((0, 0)));
+    assert_eq!(store.model_usage_bytes("A").expect("A usage"), 0);
+
+    // A refusal at commit releases the charge as well, and a pack abandoned
+    // without any commit is nobody's bytes.
+    store
+        .update_model_limits("C", cap(4_000, None))
+        .expect("register a cap smaller than one record");
+    let refusal = spill_for_model(&store, "C", 2)
+        .expect_err("a record larger than its model's cap was committed");
+    assert_eq!(refusal, WriteRefusal::SkippedOversize);
+    assert_eq!(store.tracked_model_usage("C"), Some((0, 0)));
+    let payload = vec![3u8; MODEL_RECORD_BYTES];
+    let chunks = payload.chunks(4096).collect::<Vec<_>>();
+    let (_held, charge) = store
+        .try_put_segments_for_model(&chunks, "A")
+        .expect("packed put")
+        .expect("admitted");
+    assert_eq!(
+        store.tracked_model_usage("A"),
+        Some((0, MODEL_RECORD_BYTES as u64))
+    );
+    drop(charge);
+    assert_eq!(store.tracked_model_usage("A"), Some((0, 0)));
+}
+
+#[test]
+fn a_commit_settles_the_charge_and_tracks_what_a_scan_counts() {
+    let root = temp_root("model-charge-settled");
+    let store = store(&root, 1_000_000);
+    store
+        .update_model_limits("A", cap(1_000_000, None))
+        .expect("register cap");
+    for fill in 1u8..=3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&store, "A", fill).expect("record");
+    }
+    spill_for_model(&store, "B", 4).expect("b1");
+    for model in ["A", "B"] {
+        let scanned = store.model_usage_bytes(model).expect("usage from a scan");
+        assert_eq!(
+            store.tracked_model_usage(model),
+            Some((scanned, 0)),
+            "{model}'s ledger disagrees with a scan of the root"
+        );
+    }
+}
+
+#[test]
+fn concurrent_model_commits_track_what_a_scan_counts() {
+    let root = temp_root("model-charge-concurrent");
+    let store = std::sync::Arc::new(store(&root, 1_000_000));
+    store
+        .update_model_limits("A", cap(1_000_000, None))
+        .expect("register cap");
+    std::thread::scope(|scope| {
+        for fill in 1u8..=8u8 {
+            let store = &store;
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(fill) * 3));
+                spill_for_model(store, "A", fill).expect("record");
+            });
+        }
+    });
+    assert_eq!(committed_digests(&store).len(), 8);
+    let (tracked, inflight) = store.tracked_model_usage("A").expect("ledger valid");
+    assert_eq!(inflight, 0, "a committed pack stayed in flight");
+    assert_eq!(
+        tracked,
+        store.model_usage_bytes("A").expect("A usage"),
+        "the ledger disagrees with a scan after concurrent commits"
+    );
+}
+
+#[test]
+fn an_eviction_updates_the_tracked_usage_without_a_rescan() {
+    let root = temp_root("model-ledger-eviction");
+    let store = store(&root, 1_000_000);
+    // Registering a cap seeds the ledger: the one scan this test allows.
+    store
+        .update_model_limits("A", cap(20_000, None))
+        .expect("register cap");
+    let scans = store.model_budget.scans.load(Ordering::Acquire);
+    assert_eq!(scans, 1);
+    for fill in 1u8..=2 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        spill_for_model(&store, "A", fill).expect("record");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    spill_for_model(&store, "A", 3).expect("a3 is admitted after eviction");
+    let manifests = committed_digests(&store);
+    assert!(
+        !manifests.contains(&digest_of(1)),
+        "the least recently used record survived the cap: {manifests:?}"
+    );
+    assert_eq!(
+        store.model_budget.scans.load(Ordering::Acquire),
+        scans,
+        "the eviction rescanned the root"
+    );
+    let (tracked, inflight) = store.tracked_model_usage("A").expect("ledger valid");
+    assert_eq!(inflight, 0);
+    assert_eq!(
+        tracked,
+        store.model_usage_bytes("A").expect("A usage"),
+        "the ledger disagrees with a scan after an eviction"
+    );
+    // The node-wide pass prices its victims the same way: shrinking the
+    // root's budget evicts A's remaining records, and the ledger follows
+    // without another scan. Each `model_usage_bytes` below is itself a scan,
+    // so the count is taken around the pass alone.
+    spill_for_model(&store, "B", 4).expect("b1");
+    let before_pass = store.model_budget.scans.load(Ordering::Acquire);
+    store
+        .update_limits(StoreLimits::new(12_000, 0))
+        .expect("shrink the node-wide budget");
+    assert_eq!(
+        store.model_budget.scans.load(Ordering::Acquire),
+        before_pass,
+        "the node-wide eviction rescanned the root"
+    );
+    assert_eq!(store.model_usage_bytes("A").expect("A usage"), 0);
+    assert!(store.model_usage_bytes("B").expect("B usage") > 0);
+    for model in ["A", "B"] {
+        assert_eq!(
+            store.tracked_model_usage(model),
+            Some((store.model_usage_bytes(model).expect("usage"), 0)),
+            "{model}'s ledger disagrees with a scan after the node-wide pass"
+        );
+    }
+}

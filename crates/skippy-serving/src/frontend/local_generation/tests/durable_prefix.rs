@@ -723,3 +723,119 @@ fn native_cold_offload_refusal_keeps_inference_usable() -> Result<()> {
     );
     Ok(())
 }
+
+/// The segment size the serving layer opens L3 tiers with.
+const TIER_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+
+#[test]
+#[ignore = "requires SKIPPY_RECURRENT_CACHE_TEST_MODEL and _LAYERS; run explicitly with --ignored"]
+fn per_model_disk_budget_evicts_the_models_oldest_record_on_the_next_write() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let backend = backend_with_disk(root.path(), 1 << 30)?;
+    let kv = backend.kv.as_ref().expect("disk cache enabled");
+    let l3 = kv.l3.as_ref().expect("persistent tier enabled");
+    let manager = l3.manager();
+    let model = skippy_cache::numerical_model_identity_for_stage(&backend.config);
+    assert_eq!(l3.model_identity(), model);
+
+    // One fixture yields one numerical identity, so the second model on this
+    // root is produced at the tier level from the same runtime state.
+    let other = manager.tier_for_model(
+        "other-model".to_string(),
+        l3.state_identity().to_string(),
+        TIER_SEGMENT_BYTES,
+    );
+    let old_tokens = [1, 2, 3, 4, 5, 6, 7, 8].repeat(4);
+    let other_tokens = [21, 22, 23, 24, 25, 26, 27, 28].repeat(4);
+    let new_tokens = [11, 12, 13, 14, 15, 16, 17, 18].repeat(4);
+    let old = identity(&backend, &old_tokens);
+    let other_identity = identity(&backend, &other_tokens);
+    let new = identity(&backend, &new_tokens);
+
+    let export = |session: &str, tokens: &[i32]| -> Result<skippy_cache::ExactStatePayload> {
+        let mut rt = backend.runtime.lock().unwrap();
+        rt.prefill(session, tokens)?;
+        let page = rt.export_kv_page(session, 0, tokens.len() as u64)?;
+        let recurrent = rt.export_recurrent_state(session)?;
+        // The fixture's single lane is released before the next export.
+        rt.drop_session_timed(session)?;
+        Ok(skippy_cache::ExactStatePayload::kv_recurrent(
+            page.payload,
+            recurrent,
+        ))
+    };
+    let committed = |namespace: &str, tokens: &[i32]| -> Result<bool> {
+        Ok(l3
+            .locate_longest(namespace, tokens, 64)?
+            .is_some_and(|location| location.token_count == tokens.len() as u64))
+    };
+    l3.spill(
+        &old.namespace,
+        &old_tokens,
+        &export("old", &old_tokens)?,
+        None,
+        None,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !committed(&old.namespace, &old_tokens)? {
+        anyhow::ensure!(Instant::now() < deadline, "old record was not committed");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // A cap the old record fits under alone and no second record of its size
+    // does, registered after the record exists.
+    let alone = l3.store().model_usage_bytes(&model)?;
+    assert!(alone > 0, "the model's record was not attributed to it");
+    let budget = alone.saturating_add(alone / 2);
+    manager.update_model_limits(
+        &model,
+        skippy_cache::ModelLimits {
+            budget_bytes: std::num::NonZeroU64::new(budget),
+            low_water_percent: None,
+        },
+    )?;
+    assert_eq!(l3.store().model_usage_bytes(&model)?, alone);
+    other.spill(
+        &other_identity.namespace,
+        &other_tokens,
+        &export("other", &other_tokens)?,
+        None,
+        None,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !other
+        .locate_longest(&other_identity.namespace, &other_tokens, 64)?
+        .is_some_and(|location| location.token_count == other_tokens.len() as u64)
+    {
+        anyhow::ensure!(Instant::now() < deadline, "other record was not committed");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // The model's next write is the first to see its cap.
+    l3.spill(
+        &new.namespace,
+        &new_tokens,
+        &export("new", &new_tokens)?,
+        None,
+        None,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !committed(&new.namespace, &new_tokens)? {
+        anyhow::ensure!(Instant::now() < deadline, "new record was not committed");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        l3.locate_longest(&old.namespace, &old_tokens, 64)?
+            .is_none(),
+        "the model's oldest record survived its disk budget"
+    );
+    assert!(
+        other
+            .locate_longest(&other_identity.namespace, &other_tokens, 64)?
+            .is_some(),
+        "another model's record was evicted for this model's budget"
+    );
+    assert!(l3.store().model_usage_bytes(&model)? <= budget);
+    assert!(l3.store().model_usage_bytes("other-model")? > 0);
+    Ok(())
+}
