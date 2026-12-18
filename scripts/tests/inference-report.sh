@@ -146,10 +146,12 @@ jq -n --arg sha "$BASELINE_SHA" '[{workflow_runs:[
 ]}]' > "$fixture/main-runs.json"
 cp "$fixture/jobs.json" "$fixture/main-jobs.json"
 jq -n '{truncated:false,tree:(["scripts/inference-execute.py", "scripts/lib/inference_checks.py",
-  "scripts/lib/inference_throughput.py", "scripts/lib/inference_probe.py", "scripts/lib/inference_inputs.py",
+  "scripts/lib/inference_throughput.py", "scripts/lib/inference_probe.py",
+  "scripts/lib/inference_pr_trace.py", "scripts/lib/inference_inputs.py",
   "scripts/lib/inference_ladder.py", "scripts/lib/ci_artifacts.py", "scripts/lib/ci_process.py",
-  "scripts/lib/ci_smoke.py", "ci/inference-quality.json", "ci/inference-artifacts.json",
-  ".gi/templates.yaml"] | map({path:.,type:"blob",sha:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))}' > "$fixture/current-tree.json"
+  "scripts/lib/ci_smoke.py", "scripts/inference-build.py", "ci/inference.just",
+  "ci/inference-quality.json", "ci/inference-artifacts.json",
+  "ci/inference-pr-trace.jsonl", ".gi/templates.yaml"] | map({path:.,type:"blob",sha:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))}' > "$fixture/current-tree.json"
 cp "$fixture/current-tree.json" "$fixture/main-tree.json"
 baseline="$fixture/baseline/inference-$row-40-3"
 mkdir -p "$baseline"
@@ -159,7 +161,7 @@ cp "$fixture/hardware-job.json" "$receipt"
 jq --arg sha "$BASELINE_SHA" '.repo_rev=$sha' "$receipt" > "$baseline/$row-job.json"
 jq --arg sha "$BASELINE_SHA" '.source_sha=$sha | .prefill_ms=1200 | .decode_ms=1920' "$rates" > "$baseline/$row-throughput.json"
 report
-jq -e '.body | contains("| 500.0 | +100.0% (main 250.0) | 100.0 | -50.0% (main 200.0) |") and contains("/runs/40/attempts/3") and contains("commit `2222222222222222222222222222222222222222`")' "$fixture/posted.json" > /dev/null
+jq -e '.body | contains("| 500.0 | +100.0% (main 250.0) | 100.0 | -50.0% (main 200.0) ⚠️ |") and contains("Advisory performance check:") and contains("Coarse PR trace sanity") and contains("| `qwen35-4b-standalone` | Unavailable | Unavailable | Unavailable | Unavailable | Unavailable | Unavailable |") and contains("/runs/40/attempts/3") and contains("commit `2222222222222222222222222222222222222222`")' "$fixture/posted.json" > /dev/null
 cp "$baseline/$row-throughput.json" "$fixture/main-rates.json"
 cp "$baseline/plan.json" "$fixture/main-plan.json"
 cp "$baseline/$row-job.json" "$fixture/main-job.json"
@@ -198,7 +200,26 @@ cp "$fixture/jobs.json" "$fixture/main-jobs.json"
 # One phase can remain comparable when only the other phase has different work.
 jq '.prefill_tokens=301' "$fixture/main-rates.json" > "$baseline/$row-throughput.json"
 report
-jq -e '.body | contains("| 500.0 | Unavailable | 100.0 | -50.0% (main 200.0) |")' "$fixture/posted.json" > /dev/null
+jq -e '.body | contains("| 500.0 | Unavailable | 100.0 | -50.0% (main 200.0) ⚠️ |")' "$fixture/posted.json" > /dev/null
+# Within +-10% emits no advisory warning banner or marker.
+jq '.decode_ms=(384000 / 95.0)' "$fixture/good-rates.json" > "$rates"
+jq '.prefill_ms=600 | .decode_ms=3840' "$fixture/main-rates.json" > "$baseline/$row-throughput.json"
+report
+jq -e '.body | contains("95.0 | -5.0% (main 100.0) |") and (contains("-5.0% (main 100.0) ⚠️") | not) and (contains("Advisory performance check:") | not)' "$fixture/posted.json" > /dev/null
+cp "$fixture/good-rates.json" "$rates"
+# PR Mooncake micro-trace: baseline deltas, >10% warning, and fail-closed invalidation.
+pr_trace_file="$fixture/evidence/$row-pr-trace.json"
+trace_sha=$(shasum -a 256 "$root/ci/inference-pr-trace.jsonl" | awk '{print $1}')
+jq -n --arg sha "$SOURCE_SHA" --arg row "$row" --arg tsha "$trace_sha" '{schema_version:1,workload:"DGX Spark PR trace v1",source_sha:$sha,configuration:$row,trace_sha256:$tsha,concurrency:4,requests:20,output_tok_s:160.0,ttft_ms_p50:55.0,itl_ms_p50:20.0,request_per_s:1.2,job_id:"job_test",run_id:"run_test"}' > "$pr_trace_file"
+cp "$pr_trace_file" "$fixture/good-pr-trace.json"
+jq -n --arg sha "$BASELINE_SHA" --arg row "$row" --arg tsha "$trace_sha" '{schema_version:1,workload:"DGX Spark PR trace v1",source_sha:$sha,configuration:$row,trace_sha256:$tsha,concurrency:4,requests:20,output_tok_s:200.0,ttft_ms_p50:50.0,itl_ms_p50:20.0,request_per_s:1.5,job_id:"job_test",run_id:"run_test"}' > "$baseline/$row-pr-trace.json"
+jq '.prefill_ms=600 | .decode_ms=3840' "$fixture/main-rates.json" > "$baseline/$row-throughput.json"
+report
+jq -e '.body | contains("| `qwen35-4b-standalone` | 160.0 | -20.0% (main 200.0) ⚠️ | 55.0 | +10.0% (main 50.0) | 20.0 | +0.0% (main 20.0) |") and contains("Advisory performance check:")' "$fixture/posted.json" > /dev/null
+jq '.source_sha="wrong"' "$fixture/good-pr-trace.json" > "$pr_trace_file"
+reject 'PR trace source_sha mismatch'
+rm -f "$pr_trace_file" "$baseline/$row-pr-trace.json"
+cp "$fixture/main-rates.json" "$baseline/$row-throughput.json"
 # Use unrounded values: both decode rates display 100.0 but the delta is +0.1%.
 jq '.decode_ms=(384000 / 100.04)' "$fixture/good-rates.json" > "$rates"
 jq '.prefill_ms=600 | .decode_ms=(384000 / 99.98)' "$fixture/main-rates.json" > "$baseline/$row-throughput.json"

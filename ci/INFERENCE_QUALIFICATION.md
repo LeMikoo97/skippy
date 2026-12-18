@@ -158,8 +158,12 @@ by toolchains, lockfile and build settings so dependency artifacts survive fresh
 checkouts. A separate bounded sccache stores compiler results across commits;
 its base directories are refreshed for each workspace. Model shards are copied once into host-local
 content-addressed storage, verified by SHA-256 on every admission, then hardlinked
-into each fresh job workspace. Hosted CI caches Cargo dependencies and debug
-build outputs per OS, architecture, job, matrix row and toolchain/lockfile.
+into each fresh job workspace. Native qualification builds `skippy` and
+`skippy-correctness` with the `ci-perf` Cargo profile (`opt-level = 2`, no LTO,
+16 codegen units) into `target/ci-perf` so PR smoke throughput reflects
+optimised Rust execution while preserving fast incremental compilation. Hosted
+CI caches Cargo dependencies and build outputs per OS, architecture, job,
+matrix row and toolchain/lockfile.
 Cache hits accelerate execution and never replace the required smoke evidence.
 Cold model startup has a separate five-minute allowance; scored PR requests have
 a 60-second deadline and 64-token output cap. Streaming remains capped at 16 tokens.
@@ -238,12 +242,30 @@ Rates describe the first response of each of the three scored quality cases at
 concurrency 1, excluding the deterministic repeats. They are total phase tokens
 divided by total server-reported phase seconds, rather than an average of request
 rates. Prefill counts prompt tokens minus cached tokens; decode counts generated
-tokens. These very short samples include startup/warmup effects and do not
-establish sustained throughput or a controlled speedup comparison.
+tokens. For `qwen35-4b-standalone`, PR qualification also runs a 20-request
+Mooncake multi-turn micro-trace (`ci/inference-pr-trace.jsonl`, concurrency 4,
+2 warmup requests, context 8192) via pinned AIPerf against the `ci-perf`-built
+server and renders `output_tok_s`, `ttft_ms_p50`, and `itl_ms_p50` in the PR
+comment. These short samples do not establish AgentX performance scores or a
+controlled same-host speedup comparison.
+
+Each trace row supplies a user message delta. AIPerf accumulates these deltas
+and live assistant responses in file order within each session. At every turn,
+the validator checks that all input and output tokens through that turn plus
+32 chat-template tokens per turn fit the 8,192-token trace context. The fourth
+turn budgets 6,400 tokens for messages and 128 for the template, or 6,528 total.
+Rows without a session ID are independent single-turn requests.
+
+Each hash ID identifies a block of one fixed length across all sessions.
+Every user delta starts with the same 512-token block `100`. Session
+`sX` uses `10X1` through `10X4` for its full 512-token blocks and reserves
+`10X5` for the 256-token tail of the 1,792-token turn. The 2,560-token turn
+reuses the first three full blocks and continues with `10X3` and `10X4`.
 
 The comment also shows each phase's percentage change and main TPS against the
 latest successful `main` inference workflow run, with its run, attempt and commit
-linked. It reuses the matching PR-profile smoke artifacts, including those
+linked, and flags regressions worse than 10% (`⚠️`) with an advisory warning
+pointing to `/perf` for a controlled same-host A/B run. It reuses the matching PR-profile smoke artifacts, including those
 produced alongside nightly AgentX by the nightly publisher. This is distinct
 from the saved performance baseline in the public dataset, which can be older.
 Comparison requires unchanged harness/model/template inputs, matching serving

@@ -29,6 +29,14 @@ gh workflow run inference-performance.yml -f candidate=main \
 | `trace` | after the rounds, one diagnostic pass of the candidate with debug telemetry; default off |
 | `split` | run atomic two-Spark pipeline-split JY formations (`backend=cuda`, `reference=false`, and `leader:worker` pairs in `nodes`); default off |
 
+### Running from a pull request
+
+Repository collaborators with write access can trigger a full controlled A/B comparison on an open same-repository PR via comment (`.github/workflows/inference-performance-pr.yml`):
+
+- `/perf` or `/perf cuda` — Spark CUDA (`qwen35-9b` on `spark-001272`, 3 rounds, `reference=true`, against `main`)
+- `/perf metal` — Mac Studio Metal (`qwen36-35b-a3b` on `macstudio-2l0352`, 3 rounds, `reference=true`, against `main`)
+- Optional `key=value` overrides: `backend`, `models`, `nodes`, `servers`, `rounds` (`1..9`), `reference` (`true|false`), `trace` (`true|false`), `baseline` (`main`, 40-char SHA, `pr:N`, or `branch:NAME`)
+
 ## Split formations
 
 Setting `SPLIT=true` (with `BACKEND=cuda`, `REFERENCE=false`, and `NODES=leader:worker[,leader2:worker2]`)
@@ -191,7 +199,8 @@ and an older commit is never asked to run code it does not have.
 1. Builds each arm from its own checkout with release settings: `just
    llama-build` with the backend's build overrides, then `cargo build --release -p
    skippy-cli`; the reference builds `llama-server` with CMake. Qualification
-   uses debug builds; a comparison measures what ships.
+   uses the fast optimised `ci-perf` profile (`opt-level = 2`, no LTO,
+   16 codegen units); a comparison measures full `--release` LTO builds.
 2. Admits each model through the same hash-verified cache as qualification and
    checks the weights plus the backend's reserve against the backend's free memory:
    the lesser of free and inactive memory and Metal's working-set limit on `metal`,
