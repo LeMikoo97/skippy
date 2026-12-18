@@ -105,7 +105,7 @@ class DeadlineTests(unittest.TestCase):
     def test_execution_budget_matches_native_pr_templates_and_controller_headroom(self):
         templates = json.loads((ROOT / ".gi/templates.yaml").read_text())["templates"]
         budgets = [t["budget"] for t in templates if t["key"].startswith("inference-pr-")]
-        self.assertEqual(len(budgets), 2)
+        self.assertEqual(len(budgets), 3)
         self.assertTrue(all(b["max_duration_s"] + b["grace_s"] == 1860 for b in budgets))
         self.assertIn("matrix.profile == 'pr' && 130 || 360",
                       (ROOT / ".github/workflows/inference.yml").read_text())

@@ -980,6 +980,192 @@
         "HF_HOME": "/mnt/model-store/huggingface",
         "HF_HUB_CACHE": "/mnt/model-store/huggingface/hub"
       }
+    },
+    {
+      "name": "Queued two-Spark PR inference smoke",
+      "group": "Inference",
+      "target": {
+        "executor": "lab",
+        "selector": {
+          "os": {
+            "family": "linux"
+          },
+          "arch": {
+            "in": [
+              "aarch64"
+            ]
+          },
+          "accelerator": {
+            "backend": "cuda",
+            "model": {
+              "in": [
+                "NVIDIA GB10"
+              ]
+            }
+          },
+          "memory": {
+            "system_gib": {
+              "min": 120
+            }
+          },
+          "network": {
+            "in": [
+              "james-lab",
+              "dan-lab"
+            ]
+          }
+        }
+      },
+      "build": "cd ${repo_dir} && just inference-build",
+      "inputs": [
+        {
+          "key": "profile",
+          "label": "Profile",
+          "kind": "choice",
+          "choices": [
+            {
+              "value": "pr",
+              "label": "pr"
+            }
+          ],
+          "default": "pr"
+        },
+        {
+          "key": "model_key",
+          "label": "Model",
+          "kind": "choice",
+          "choices": [
+            {
+              "value": "qwen35-08b",
+              "label": "Qwen/Qwen3.5-0.8B"
+            },
+            {
+              "value": "qwen35-2b",
+              "label": "Qwen/Qwen3.5-2B"
+            },
+            {
+              "value": "qwen35-4b",
+              "label": "Qwen/Qwen3.5-4B"
+            },
+            {
+              "value": "qwen35-9b",
+              "label": "Qwen/Qwen3.5-9B"
+            },
+            {
+              "value": "qwen38-27b",
+              "label": "Qwen/Qwen3.8-27B"
+            },
+            {
+              "value": "qwen3-coder-30b-a3b",
+              "label": "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+            },
+            {
+              "value": "qwen36-35b-a3b",
+              "label": "Qwen/Qwen3.6-35B-A3B"
+            },
+            {
+              "value": "qwen38-flash-next",
+              "label": "Qwen/Qwen3.8-Flash-Next"
+            }
+          ],
+          "default": "qwen35-4b"
+        },
+        {
+          "key": "model",
+          "label": "Model name",
+          "kind": "choice",
+          "choices": [
+            {
+              "value": "Qwen3.5-0.8B",
+              "label": "Qwen/Qwen3.5-0.8B"
+            },
+            {
+              "value": "Qwen3.5-2B",
+              "label": "Qwen/Qwen3.5-2B"
+            },
+            {
+              "value": "Qwen3.5-4B",
+              "label": "Qwen/Qwen3.5-4B"
+            },
+            {
+              "value": "Qwen3.5-9B",
+              "label": "Qwen/Qwen3.5-9B"
+            },
+            {
+              "value": "Qwen3.8-27B",
+              "label": "Qwen/Qwen3.8-27B"
+            },
+            {
+              "value": "Qwen3-Coder-30B-A3B-Instruct",
+              "label": "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+            },
+            {
+              "value": "Qwen3.6-35B-A3B",
+              "label": "Qwen/Qwen3.6-35B-A3B"
+            },
+            {
+              "value": "Qwen3.8-Flash-Next",
+              "label": "Qwen/Qwen3.8-Flash-Next"
+            }
+          ],
+          "default": "Qwen3.5-4B"
+        }
+      ],
+      "budget": {
+        "max_usd": 0,
+        "max_duration_s": 1800,
+        "grace_s": 60
+      },
+      "retain": "never",
+      "key": "inference-pr-split-queued",
+      "command": "cd \"$JIANYANG_REPO_DIR\" && just inference-execute ${profile} ${model_key} split",
+      "roles": [
+        {
+          "name": "leader",
+          "count": 1,
+          "nodes": [
+            "spark-000137",
+            "spark-000265",
+            "spark-000280",
+            "spark-000281",
+            "spark-000464",
+            "spark-000468",
+            "spark-000499",
+            "spark-000586",
+            "spark-000907",
+            "spark-000945",
+            "spark-001095",
+            "spark-001272"
+          ]
+        },
+        {
+          "name": "worker",
+          "count": 1,
+          "nodes": [
+            "spark-000137",
+            "spark-000265",
+            "spark-000280",
+            "spark-000281",
+            "spark-000464",
+            "spark-000468",
+            "spark-000499",
+            "spark-000586",
+            "spark-000907",
+            "spark-000945",
+            "spark-001095",
+            "spark-001272"
+          ]
+        }
+      ],
+      "rendezvous": {
+        "mode": "peers",
+        "leader_role": "leader",
+        "leader_port": 9400
+      },
+      "env": {
+        "HF_HOME": "/mnt/model-store/huggingface",
+        "HF_HUB_CACHE": "/mnt/model-store/huggingface/hub"
+      }
     }
   ]
 }

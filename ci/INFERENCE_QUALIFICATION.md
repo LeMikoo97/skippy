@@ -101,9 +101,16 @@ Native artifacts include flat AgentX profile summaries and `agentx.tar.gz` with
 the complete nested request evidence, including when the client fails.
 
 `.gi/templates.yaml` defines standalone native jobs and atomic two-Spark
-formations. The controller chooses an idle pair from the registered Spark inventory, excluding
-its own runner and active native work, then passes explicit per-role node names
-because the formation renderer does not apply job hardware selectors.
+formations. For a PR revision carrying `inference-pr-split-queued`, the protected
+matrix selects that template from the admitted commit. The controller sends JY
+the eligible Spark pool, including busy machines, and requests both members
+on one network. The template bounds both roles to the approved Sparks. JY
+can hold the first available machine while waiting for the second. The
+controller saves the formation ID for cleanup before waiting for any member,
+and records placement status and queue time in the evidence. The 90-minute
+placement and start deadline is separate from the 31-minute native execution
+budget. PR revisions with the older template and the extended qualification
+profiles submit an explicitly selected pair.
 Each native member independently verifies Linux/aarch64 and an actual GB10.
 The process supervisor bounds foreground commands; serving process groups are
 terminated on normal and error paths. JY leases bound abrupt termination.

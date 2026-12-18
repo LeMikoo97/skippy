@@ -18,6 +18,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .ci_process import capture
 
 ORIGIN = "https://pilot.jianyang.cloud"
+QUEUED_PR_SPLIT_TEMPLATE = "inference-pr-split-queued"
+SPARK_NETWORKS = {"james-lab", "dan-lab"}
 READ_ATTEMPTS = 4
 STATUS_READ_BUDGET = 300
 # Signing in is replayable: every attempt asks for a fresh nonce. A control
@@ -184,21 +186,28 @@ class Pilot:
                 time.sleep(delay)
 
 
+def spark_candidates(inventory, runner):
+    """Return Spark identities without prefiltering temporary scheduler occupancy."""
+    for entry in inventory["agents"]:
+        identifier, node = entry.get("id"), entry.get("node")
+        if (entry.get("network") in SPARK_NETWORKS
+                and (entry.get("host") or {}).get("gpu") == "NVIDIA GB10"
+                and isinstance(identifier, str) and identifier and identifier not in runner
+                and isinstance(node, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", node)):
+            yield entry
+
+
 def placement(inventory, runner, attempt, source):
     def pair(allow_owned):
         networks = {}
-        for entry in inventory["agents"]:
-            identifier, node = entry.get("id"), entry.get("node")
-            network, runs = entry.get("network"), entry.get("active_runs")
+        for entry in spark_candidates(inventory, runner):
+            runs = entry.get("active_runs")
             if (entry.get("online") is not True or entry.get("enabled") is not True
-                    or entry.get("drain") is not False or network not in {"james-lab", "dan-lab"}
-                    or (entry.get("host") or {}).get("gpu") != "NVIDIA GB10"
-                    or not isinstance(identifier, str) or identifier in runner
-                    or not isinstance(node, str) or not isinstance(runs, list)):
+                    or entry.get("drain") is not False or not isinstance(runs, list)):
                 continue
             if runs and (not allow_owned or not all(owned_run(run) for run in runs)):
                 continue
-            networks.setdefault(network, set()).add(node)
+            networks.setdefault(entry["network"], set()).add(entry["node"])
         groups = [sorted(nodes) for _, nodes in sorted(networks.items()) if len(nodes) >= 2]
         if groups:
             nodes = groups[attempt % len(groups)]
