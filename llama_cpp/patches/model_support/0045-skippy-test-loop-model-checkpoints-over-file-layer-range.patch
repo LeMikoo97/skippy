@@ -6,8 +6,8 @@ Subject: [PATCH] skippy: test loop model checkpoints over the file layer range
 Serving requests full-model state in GGUF block_count layers. inkling2_loop keeps a cache slot for each repeated pass, so its session holds more layers than its file. Generate a small loop fixture and check that a checkpoint exported over the file range imports into a fresh session and continues with the same greedy token as an uninterrupted prefill.
 ---
  src/CMakeLists.txt                    | 10 +++
- src/skippy/tests/sampling_history.cpp | 91 +++++++++++++++++++++++++++
- tests/test-llama-archs.cpp            | 22 ++++++-
+ src/skippy/tests/sampling_history.cpp | 90 +++++++++++++++++++++++++++
+ tests/test-llama-archs.cpp            | 23 ++++++-
  3 files changed, 121 insertions(+), 2 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
@@ -32,7 +32,7 @@ index c613854..714111d 100644
      add_test(NAME skippy_async_host_input_no_pinned COMMAND skippy-sampling-history async-host-input)
      set_tests_properties(skippy_async_host_input_no_pinned PROPERTIES
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 746810e..ec976b8 100644
+index 746810e..0f28aad 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -23,6 +23,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -43,11 +43,10 @@ index 746810e..ec976b8 100644
  #include <vector>
  #include <limits>
  #include <iterator>
-@@ -1458,6 +1459,81 @@ void dense_resident_configuration(const char * path, skippy_runtime_config confi
+@@ -1458,6 +1459,80 @@ void dense_resident_configuration(const char * path, skippy_runtime_config confi
  
  } // namespace
  
-+
 +// Serving asks for full-model state in model-file layers: the GGUF block count
 +// it planned the stage from. A model that repeats layers keeps separate memory
 +// for each pass, so its cache can hold more layers than the file has. The
@@ -125,7 +124,7 @@ index 746810e..ec976b8 100644
  int main(int argc, char ** argv) {
      // Keep this CPU-only serialization regression in the existing canonical
      // sampling/resident fixture roster as well as its focused invocation.
-@@ -1471,6 +1547,21 @@ int main(int argc, char ** argv) {
+@@ -1471,6 +1546,21 @@ int main(int argc, char ** argv) {
      if (argc == 2 && std::strcmp(argv[1], "async-host-input") == 0) {
          return skippy_test_async_host_input();
      }
@@ -148,7 +147,7 @@ index 746810e..ec976b8 100644
          return skippy_test_ubatch_sync_guard(argv[2]);
      }
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index b428f46..1d4ea25 100644
+index b428f46..abcc3c6 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -8,6 +8,7 @@
@@ -171,7 +170,7 @@ index b428f46..1d4ea25 100644
                  LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                  continue;
              }
-@@ -1623,7 +1627,21 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
+@@ -1623,7 +1627,22 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
              const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe.gguf" : "-dense.gguf");
              LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
              begin_fixture_write(path);
@@ -180,7 +179,8 @@ index b428f46..1d4ea25 100644
 +                gguf_context_ptr out(gguf_init_empty());
 +                gguf_set_kv(out.get(), gguf_ctx.get());
 +                for (const auto & [name, tensor] : model->tensors_by_name) {
-+                    // the loader rebuilds the repeated passes' slots as views of the core layers
++                    // the loader gives each repeated pass the core layer's tensors;
++                    // write each tensor once and skip any alias
 +                    if (tensor->view_src == nullptr && gguf_find_tensor(out.get(), name.c_str()) < 0) {
 +                        gguf_add_tensor(out.get(), tensor);
 +                    }
