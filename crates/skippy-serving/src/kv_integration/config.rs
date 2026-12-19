@@ -160,12 +160,11 @@ fn start_exact_record_worker(settings: RecordWorkerConfig<'_>) -> Result<Started
         .name(format!("skippy-exact-cache-{}", config.stage_id))
         .spawn(move || {
             let _record_completion = record_completion;
-            let mut backlog = super::record_backlog::RecordBacklog::new(
-                |pending: &PendingExactStateRecord| {
+            let mut backlog =
+                super::record_backlog::RecordBacklog::new(|pending: &PendingExactStateRecord| {
                     pending.admission_credit.class()
                         == super::exact_state::CaptureAdmission::Continuation
-                },
-            );
+                });
             while let Some(pending) = backlog.next(&exact_state_record_rx) {
                 let fill_claim = pending.l3_fill_claim.clone();
                 #[cfg(test)]
@@ -410,16 +409,8 @@ impl KvStageIntegration {
                 )
             });
         let mut checkpoint_policy = SparseCheckpointPolicy::from_cache(&cache_config);
-        let admission_override = std::env::var(super::scheduling::PREFILL_ADMISSION_ENV).ok();
-        let prefill_admission = super::scheduling::resolve_prefill_admission(
-            admission_override.as_deref(),
-            cache_config.prefill_admission,
-        );
-        super::scheduling::warn_on_unread_prefill_chunk(
-            admission_override.as_deref(),
-            prefill_admission,
-            config,
-        );
+        let prefill_admission =
+            super::scheduling::stage_prefill_admission(config, cache_config.prefill_admission);
         let resident_checkpoint_max_bytes = resident_policy::checkpoint_budget(&cache_config);
         let activation_config = ResidentCacheConfig::from_stage(config, &cache_config);
         let mut resident_config = activation_config;
@@ -454,6 +445,7 @@ impl KvStageIntegration {
             exact_blobs,
             inflight_records,
             inflight_fills,
+            pending_records,
             exact_state_record_queue_bytes,
             exact_state_records_queued,
             exact_state_records_dropped,
@@ -498,10 +490,7 @@ impl KvStageIntegration {
             turn_persistence: cache_config.turn_persistence(),
             inflight_records,
             pending_records,
-            pending_record_wait: super::pending_records::resolve_pending_record_wait(
-                std::env::var(super::pending_records::PENDING_RECORD_WAIT_ENV)
-                    .ok()
-                    .as_deref(),
+            pending_record_wait: super::pending_records::stage_pending_record_wait(
                 cache_config.pending_record_wait,
             ),
             resident_config,

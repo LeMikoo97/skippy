@@ -36,6 +36,15 @@ pub(crate) fn resolve_pending_record_wait(
         .unwrap_or(configured)
 }
 
+/// The stage's pending-record wait: the `SKIPPY_KV_PENDING_RECORD_WAIT`
+/// override, else the configured one.
+pub(crate) fn stage_pending_record_wait(configured: PendingRecordWait) -> PendingRecordWait {
+    resolve_pending_record_wait(
+        std::env::var(PENDING_RECORD_WAIT_ENV).ok().as_deref(),
+        configured,
+    )
+}
+
 #[derive(Debug)]
 struct PendingRecord {
     page_id: String,

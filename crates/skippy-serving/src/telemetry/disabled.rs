@@ -313,6 +313,23 @@ pub(crate) mod log_events {
     }
     impl Event for KvAdmissionShortfall {}
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct KvRecordSettled {
+        pub(crate) tokens: u64,
+        pub(crate) pending_ms: f64,
+        pub(crate) published: bool,
+    }
+    impl Event for KvRecordSettled {}
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct KvPendingRecordWait {
+        pub(crate) published_tokens: u64,
+        pub(crate) pending_tokens: u64,
+        pub(crate) waited_ms: f64,
+        pub(crate) settled: bool,
+    }
+    impl Event for KvPendingRecordWait {}
+
     pub(crate) fn record<E: Event>(_event: &E) {}
 
     pub(crate) fn mark_serving() {}

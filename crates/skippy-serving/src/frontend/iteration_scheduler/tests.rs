@@ -2112,6 +2112,7 @@ fn begin_shutdown_bounds_runtime_lock_wait_to_deadline() {
             shared_prefix_record_limit: 2,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            pending_record_wait: Default::default(),
             persistence: Some(skippy_protocol::CachePersistencePolicy {
                 shutdown_flush: bounded_shutdown_flush(1 << 20, 30),
                 ..Default::default()
