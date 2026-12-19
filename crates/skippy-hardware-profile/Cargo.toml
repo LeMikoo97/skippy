@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Host hardware profile detection for Skippy native runtime selection"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [lints]

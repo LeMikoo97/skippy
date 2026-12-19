@@ -10,7 +10,7 @@ use super::plan::{
     CaptureHeld, DecodeRows, Held, HoldReason, PlanError, PlannedCapture, PlannedChunk, StepClass,
     StepDecision, StepPlan,
 };
-use super::view::{CacheCaptureUrgency, StepMixing, StepView, WaitingPrompt};
+use super::view::{CacheCaptureOffer, CacheCaptureUrgency, StepMixing, StepView, WaitingPrompt};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
@@ -213,6 +213,203 @@ const WHOLE_MICROBATCH_SAVING: f64 = 0.90;
 /// with the cube of this, and runs before every step.
 pub const PLANNED_PROMPTS: usize = 16;
 
+fn effective_stall_cap_for(
+    stall_cap: StallCap,
+    g: usize,
+    deepest_context: usize,
+    cost: &dyn StepCostModel,
+) -> Duration {
+    match stall_cap {
+        StallCap::Fixed(cap) => Duration::from_millis(cap.get() as u64),
+        StallCap::Auto(cfg) => {
+            // Before observing a real decode-only step, `PromptOnly` residuals can inflate
+            // `fixed`, so do not extrapolate `6 * d(g)` from an unanchored intercept.
+            // With no decode rows there is no decode step to time at all, so the
+            // intercept must not size the cap either.
+            if g == 0 || cost.decode_observed() == Some(0) {
+                return cfg.min_step_cap;
+            }
+            let decode_ms = cost
+                .predict(&StepShape {
+                    decode_rows: g,
+                    prompt_tokens: 0,
+                    prompts: 0,
+                    deepest_context,
+                })
+                .as_secs_f64()
+                * 1_000.0;
+            let min_ms = cfg.min_step_cap.as_secs_f64() * 1_000.0;
+            let max_ms = cfg.max_step_cap.as_secs_f64() * 1_000.0;
+            let raw_ms = cfg.step_decode_multiple * decode_ms;
+            if raw_ms.is_nan() || raw_ms <= min_ms {
+                cfg.min_step_cap
+            } else if raw_ms >= max_ms {
+                cfg.max_step_cap
+            } else {
+                Duration::from_secs_f64(raw_ms / 1_000.0)
+            }
+        }
+    }
+}
+
+fn effective_stall_cap(
+    stall_cap: StallCap,
+    view: &StepView<'_>,
+    cost: &dyn StepCostModel,
+) -> Duration {
+    let deepest = view
+        .generating()
+        .iter()
+        .map(|r| r.context_tokens)
+        .max()
+        .unwrap_or(0);
+    effective_stall_cap_for(stall_cap, view.generating().len(), deepest, cost)
+}
+
+fn build_capture_decision(
+    view: &StepView<'_>,
+    selected_idx: usize,
+    held: Vec<CaptureHeld>,
+    predicted: Duration,
+    generating_active: bool,
+) -> Result<StepDecision, PlanError> {
+    let plan = StepPlan::capture(
+        view,
+        vec![PlannedCapture {
+            capture: selected_idx,
+        }],
+        held,
+    )?;
+    Ok(StepDecision {
+        class: StepClass::CacheCapture,
+        plan,
+        predicted,
+        predicted_stall: if generating_active {
+            predicted
+        } else {
+            Duration::ZERO
+        },
+        shrunk: false,
+    })
+}
+
+fn plan_capture_from_view(
+    view: &StepView<'_>,
+    cost: &dyn StepCostModel,
+    effective_stall_cap: Duration,
+    last_step_stalled_decode: bool,
+) -> Result<Option<StepDecision>, PlanError> {
+    let captures = view.captures();
+    if captures.is_empty() {
+        return Ok(None);
+    }
+    let no_prompt_offers = view.waiting().iter().all(|prompt| prompt.offer.is_none());
+    let generating_active = !view.generating().is_empty();
+    if (!no_prompt_offers || (generating_active && last_step_stalled_decode))
+        && !captures
+            .iter()
+            .any(|offer| offer.urgency == CacheCaptureUrgency::Shutdown)
+    {
+        return Ok(None);
+    }
+    let capture_admitted = |offer: CacheCaptureOffer| -> Option<Duration> {
+        let is_shutdown = offer.urgency == CacheCaptureUrgency::Shutdown;
+        if !is_shutdown && (!no_prompt_offers || (generating_active && last_step_stalled_decode)) {
+            return None;
+        }
+        let predicted = cost.predict_capture(&CacheCaptureShape {
+            bytes: offer.bytes.get(),
+        });
+        let admit = is_shutdown || !generating_active || predicted <= effective_stall_cap;
+        admit.then_some(predicted)
+    };
+    let Some((selected_idx, predicted)) = captures
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &offer)| {
+            capture_admitted(offer).map(|predicted| (idx, offer, predicted))
+        })
+        .min_by_key(|&(_, offer, _)| (std::cmp::Reverse(offer.urgency), offer.order))
+        .map(|(idx, _, predicted)| (idx, predicted))
+    else {
+        return Ok(None);
+    };
+    let held = if captures.len() == 1 {
+        Vec::new()
+    } else {
+        let mut held = Vec::with_capacity(captures.len() - 1);
+        held.extend(
+            (0..captures.len())
+                .filter(|&idx| idx != selected_idx)
+                .map(|capture| CaptureHeld {
+                    capture,
+                    reason: HoldReason::StepFull,
+                }),
+        );
+        held.sort_by_key(|entry| {
+            let offer = captures[entry.capture];
+            (std::cmp::Reverse(offer.urgency), offer.order)
+        });
+        held
+    };
+    build_capture_decision(view, selected_idx, held, predicted, generating_active).map(Some)
+}
+
+/// Capture admission gate for schedulers that do not partition waiting prompts
+/// through [`SetupAwarePartition`].
+#[derive(Clone, Debug)]
+pub struct CacheCapturePolicy {
+    stall_cap: StallCap,
+    last_effective_stall_cap: Duration,
+    last_step_stalled_decode: bool,
+}
+
+impl CacheCapturePolicy {
+    pub fn new(stall_cap: StallCap) -> Self {
+        Self {
+            stall_cap,
+            last_effective_stall_cap: stall_cap.get(),
+            last_step_stalled_decode: false,
+        }
+    }
+
+    pub const fn stall_cap(&self) -> StallCap {
+        self.stall_cap
+    }
+
+    pub const fn effective_stall_cap(&self) -> Duration {
+        self.last_effective_stall_cap
+    }
+
+    pub const fn last_step_stalled_decode(&self) -> bool {
+        self.last_step_stalled_decode
+    }
+
+    pub fn note_unshaped_capture_step(&mut self) {
+        self.last_step_stalled_decode = true;
+    }
+
+    pub fn plan(
+        &mut self,
+        view: &StepView<'_>,
+        cost: &dyn StepCostModel,
+    ) -> Result<Option<StepDecision>, PlanError> {
+        let cap = effective_stall_cap(self.stall_cap, view, cost);
+        self.last_effective_stall_cap = cap;
+        let Some(decision) =
+            plan_capture_from_view(view, cost, cap, self.last_step_stalled_decode)?
+        else {
+            return Ok(None);
+        };
+        self.last_step_stalled_decode = !view.generating().is_empty();
+        Ok(Some(decision))
+    }
+
+    pub fn note_compute_step(&mut self, stalled_decode: bool) {
+        self.last_step_stalled_decode = stalled_decode;
+    }
+}
+
 pub struct SetupAwarePartition {
     params: PartitionParams,
     holds: Holds,
@@ -287,69 +484,31 @@ impl SetupAwarePartition {
         self.params
     }
 
-    fn maybe_plan_capture(
-        &self,
+    pub const fn last_step_stalled_decode(&self) -> bool {
+        self.last_step_stalled_decode
+    }
+
+    pub fn note_unshaped_capture_step(&mut self) {
+        self.last_step_stalled_decode = true;
+    }
+
+    pub fn plan_capture(
+        &mut self,
         view: &StepView<'_>,
         cost: &dyn StepCostModel,
     ) -> Result<Option<StepDecision>, PlanError> {
-        let captures = view.captures();
-        if captures.is_empty() {
-            return Ok(None);
-        }
-        let mut ranked: Vec<usize> = (0..captures.len()).collect();
-        ranked.sort_by(|&a, &b| {
-            captures[b]
-                .urgency
-                .cmp(&captures[a].urgency)
-                .then_with(|| captures[a].order.cmp(&captures[b].order))
-        });
-        let no_prompt_offers = view.waiting().iter().all(|prompt| prompt.offer.is_none());
-        let generating_active = !view.generating().is_empty();
-        let selected = ranked.iter().enumerate().find_map(|(pos, &idx)| {
-            let offer = captures[idx];
-            let is_shutdown = offer.urgency == CacheCaptureUrgency::Shutdown;
-            if !is_shutdown
-                && (!no_prompt_offers || (generating_active && self.last_step_stalled_decode))
-            {
-                return None;
-            }
-            let predicted = cost.predict_capture(&CacheCaptureShape {
-                bytes: offer.bytes.get(),
-            });
-            let admit =
-                is_shutdown || !generating_active || predicted <= self.last_effective_stall_cap;
-            admit.then_some((pos, idx, predicted))
-        });
-        let Some((selected_pos, selected_idx, predicted)) = selected else {
+        let cap = effective_stall_cap(self.params.stall_cap, view, cost);
+        let Some(decision) =
+            plan_capture_from_view(view, cost, cap, self.last_step_stalled_decode)?
+        else {
             return Ok(None);
         };
-        let held = ranked
-            .iter()
-            .enumerate()
-            .filter(|&(pos, _)| pos != selected_pos)
-            .map(|(_, &capture)| CaptureHeld {
-                capture,
-                reason: HoldReason::StepFull,
-            })
-            .collect();
-        let plan = StepPlan::capture(
-            view,
-            vec![PlannedCapture {
-                capture: selected_idx,
-            }],
-            held,
-        )?;
-        Ok(Some(StepDecision {
-            class: StepClass::CacheCapture,
-            plan,
-            predicted,
-            predicted_stall: if generating_active {
-                predicted
-            } else {
-                Duration::ZERO
-            },
-            shrunk: false,
-        }))
+        self.last_effective_stall_cap = cap;
+        self.last_step_stalled_decode = !view.generating().is_empty();
+        if let Some(max_hold) = self.params.max_hold {
+            self.holds.update(view, &decision.plan, max_hold);
+        }
+        Ok(Some(decision))
     }
 }
 
@@ -366,6 +525,9 @@ impl StepPolicy for SetupAwarePartition {
         view: &StepView<'_>,
         cost: &dyn StepCostModel,
     ) -> Result<StepDecision, PlanError> {
+        if let Some(decision) = self.plan_capture(view, cost)? {
+            return Ok(decision);
+        }
         let overdue: Vec<usize> = match self.params.max_hold {
             Some(max_hold)
                 if self.params.finish == FinishOrder::CoFinish && !self.holds.since.is_empty() =>
@@ -394,16 +556,10 @@ impl StepPolicy for SetupAwarePartition {
             self.cadence_steps,
         );
         self.last_effective_stall_cap = planner.step_cap_for(view.generating().len());
-        if let Some(decision) = self.maybe_plan_capture(view, cost)? {
-            self.last_step_stalled_decode = !view.generating().is_empty();
-            if let Some(max_hold) = self.params.max_hold {
-                self.holds.update(view, &decision.plan, max_hold);
-            }
-            return Ok(decision);
-        }
         let (decision, cadence) = planner.decide()?;
-        self.last_step_stalled_decode =
-            !view.generating().is_empty() && decision.plan.decode() == DecodeRows::None;
+        if decision.plan.decode() == DecodeRows::None {
+            self.last_step_stalled_decode = !view.generating().is_empty();
+        }
         match cadence {
             CadenceUpdate::Reset => self.stall_cap_decodes = 0,
             CadenceUpdate::HeldInfeasible => {
@@ -420,7 +576,11 @@ impl StepPolicy for SetupAwarePartition {
         Ok(decision)
     }
 
-    fn observe(&mut self, _shape: &StepShape, _took: Duration) {}
+    fn observe(&mut self, shape: &StepShape, _took: Duration) {
+        if shape.decode_rows > 0 {
+            self.last_step_stalled_decode = false;
+        }
+    }
 
     fn telemetry(&self) -> Vec<(&'static str, f64)> {
         let params = self.params;
@@ -681,26 +841,7 @@ impl<'v, 'c> Planner<'v, 'c> {
     }
 
     fn step_cap_for(&self, g: usize) -> Duration {
-        match self.params.stall_cap {
-            StallCap::Fixed(cap) => Duration::from_millis(cap.get() as u64),
-            StallCap::Auto(cfg) => {
-                // Before observing a real decode-only step, `PromptOnly` residuals can inflate
-                // `fixed`, so do not extrapolate `6 * d(g)` from an unanchored intercept.
-                if self.cost.decode_observed() == Some(0) {
-                    return cfg.min_step_cap;
-                }
-                let min_ms = Self::millis(cfg.min_step_cap);
-                let max_ms = Self::millis(cfg.max_step_cap);
-                let raw_ms = cfg.step_decode_multiple * self.decode_step(g);
-                if raw_ms.is_nan() || raw_ms <= min_ms {
-                    cfg.min_step_cap
-                } else if raw_ms >= max_ms {
-                    cfg.max_step_cap
-                } else {
-                    Duration::from_secs_f64(raw_ms / 1_000.0)
-                }
-            }
-        }
+        effective_stall_cap_for(self.params.stall_cap, g, self.deepest, self.cost)
     }
 
     fn prompt_ms_per_token(&self, tokens: usize) -> f64 {

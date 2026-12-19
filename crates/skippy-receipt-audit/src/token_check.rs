@@ -41,7 +41,19 @@ use crate::output::TokenOutput;
 
 /// The most characters the sampled tokens' text may hold past the end of a
 /// response cut at the token limit.
-const CUT_TAIL_CHARS: usize = 16;
+const CUT_TAIL_CHARS: usize = 32;
+
+/// Reasoning and typed content-block markers that output parsers strip when
+/// splitting sampled tokens into reasoning and content text.
+const OUTPUT_MARKERS: [&str; 7] = [
+    "<think>",
+    "</think>",
+    "<|message_model|>",
+    "<|content_thinking|>",
+    "<|content_text|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+];
 
 /// The most characters, whitespace and reasoning markers left out, that a
 /// chat template writes after the last message: the end of the message,
@@ -133,13 +145,15 @@ pub(crate) fn check_tokens(
     })
 }
 
-/// Text compared without whitespace and reasoning markers.
+/// Text compared without whitespace and reasoning/block markers.
 fn comparable(text: &str) -> String {
-    text.replace("<think>", "")
-        .replace("</think>", "")
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect()
+    let mut stripped = text.to_owned();
+    for marker in OUTPUT_MARKERS {
+        if stripped.contains(marker) {
+            stripped = stripped.replace(marker, "");
+        }
+    }
+    stripped.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 fn response_matches(generated: &str, answered: &str, cut_short: bool) -> bool {
@@ -158,7 +172,7 @@ fn response_matches(generated: &str, answered: &str, cut_short: bool) -> bool {
 /// a marker.
 fn held_back(tail: &str) -> bool {
     let unfinished = tail.chars().all(|c| c == char::REPLACEMENT_CHARACTER);
-    let marker = "<think>".starts_with(tail) || "</think>".starts_with(tail);
+    let marker = OUTPUT_MARKERS.iter().any(|m| m.starts_with(tail));
     (unfinished || marker) && tail.chars().count() <= CUT_TAIL_CHARS
 }
 
@@ -174,6 +188,10 @@ mod tests {
     fn the_response_must_be_all_of_the_generated_text() {
         let whole = |generated, answered| response_matches(generated, answered, false);
         assert!(whole("<think>\nhm\n</think>\n\nParis.", "hmParis."));
+        assert!(whole(
+            "<|message_model|><|content_thinking|>hm<|end_message|><|message_model|><|content_text|>Paris.<|end_message|>",
+            "hmParis."
+        ));
         assert!(whole("Paris is big.", " Paris is  big. "));
         // dropped, added or empty text fails
         assert!(!whole("Paris is big.", "Paris"));

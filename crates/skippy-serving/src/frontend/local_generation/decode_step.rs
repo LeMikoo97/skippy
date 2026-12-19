@@ -7,10 +7,20 @@ use crate::frontend::generation::{
     GenerationCacheStats, LocalGeneration, PhaseTimer, StageOpenAiBackend, TokenControl,
     decode_token_phase,
 };
+use crate::frontend::iteration_scheduler::DirectDecodeStreamRequest;
 use crate::frontend::iteration_scheduler::iteration_work::{IterationWork, StepRequestMeta};
 use crate::frontend::{NativeMtpDraft, NativeMtpDraftOrigin};
 
 use super::token_generation::{DecodeState, decode_native_mtp};
+
+struct ScheduledDecode {
+    predicted: i32,
+    native_mtp_draft: Option<NativeMtpDraft>,
+    token_batch_size: usize,
+    token_batch_wait_ms: f64,
+    token_runtime_lock_wait_ms: f64,
+    token_runtime_lock_hold_ms: f64,
+}
 
 impl StageOpenAiBackend {
     pub(in crate::frontend) fn generation_signal_window_tokens(&self) -> u32 {
@@ -38,85 +48,14 @@ impl StageOpenAiBackend {
             .then(|| self.enter_openai_phase(&token_timer))
             .flatten();
         let decode_call_timer = PhaseTimer::start();
-        let before_decode = self.take_pending_decode_headroom(session_id, state);
-        let (
+        let ScheduledDecode {
             predicted,
             mut native_mtp_draft,
             token_batch_size,
             token_batch_wait_ms,
             token_runtime_lock_wait_ms,
             token_runtime_lock_hold_ms,
-        ) = if request.native_mtp_enabled {
-            let session_id = session_id.to_string();
-            let sampling = request.sampling.enabled.then_some(request.sampling.clone());
-            let max_draft_tokens = state.native_mtp_options.max_draft_tokens;
-            let current = state.current;
-            let outcome = self.iteration_scheduler.execute_runtime_timed(
-                "native-mtp-decode",
-                move |runtime| {
-                    if let Some(before_decode) = before_decode {
-                        before_decode(runtime)?;
-                    }
-                    decode_native_mtp(
-                        runtime,
-                        &session_id,
-                        current,
-                        sampling.as_ref(),
-                        max_draft_tokens,
-                    )
-                },
-            )?;
-            let (predicted, draft) = outcome.value;
-            let native_mtp_draft = draft;
-            let token_batch_size = 1;
-            let token_batch_wait_ms = outcome.queue_wait_ms;
-            let token_runtime_lock_wait_ms = outcome.runtime_lock_wait_ms;
-            let token_runtime_lock_hold_ms = outcome.runtime_lock_hold_ms;
-            (
-                predicted,
-                native_mtp_draft,
-                token_batch_size,
-                token_batch_wait_ms,
-                token_runtime_lock_wait_ms,
-                token_runtime_lock_hold_ms,
-            )
-        } else {
-            let channel = state
-                .direct_iteration_channel
-                .get_or_insert_with(|| self.iteration_scheduler.direct_iteration_channel());
-            let step_meta = StepRequestMeta {
-                produced_tokens: u32::try_from(state.decoded_tokens).unwrap_or(u32::MAX),
-                context_tokens: request
-                    .prompt_token_ids
-                    .len()
-                    .saturating_add(state.decoded_tokens),
-                output_bound: std::num::NonZeroU32::new(request.max_tokens),
-                ..StepRequestMeta::default()
-            };
-            let outcome = self
-                .iteration_scheduler
-                .execute_iteration_with_meta_and_before_execute(
-                    channel,
-                    session_id,
-                    &[state.current],
-                    &[],
-                    request.sampling.enabled.then_some(request.sampling),
-                    true,
-                    IterationWork::Generation,
-                    step_meta,
-                    None,
-                    request.cancellation,
-                    before_decode,
-                )?;
-            (
-                outcome.predicted,
-                None,
-                outcome.batch_size,
-                outcome.batch_wait_ms,
-                outcome.runtime_lock_wait_ms,
-                outcome.runtime_lock_hold_ms,
-            )
-        };
+        } = self.schedule_single_decode(request, session_id, state)?;
         state.current = predicted;
         if native_mtp_draft
             .as_ref()
@@ -244,6 +183,206 @@ impl StageOpenAiBackend {
             self.emit_openai_phase("stage.openai_decode_token", token_timer, token_attrs);
         }
         emit_token(state.current)
+    }
+
+    pub(super) fn decode_token_stream(
+        &self,
+        request: &LocalGeneration<'_>,
+        session_id: &str,
+        state: &mut DecodeState,
+        receipt_cancelled: &mut bool,
+        emit_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
+    ) -> InferenceResult<()> {
+        let max_steps = (request.max_tokens as usize).saturating_sub(state.decoded_tokens);
+        if max_steps == 0 {
+            return Ok(());
+        }
+        let before_decode = self.take_pending_decode_headroom(session_id, state);
+        let step_meta = StepRequestMeta {
+            produced_tokens: u32::try_from(state.decoded_tokens).unwrap_or(u32::MAX),
+            context_tokens: request
+                .prompt_token_ids
+                .len()
+                .saturating_add(state.decoded_tokens),
+            output_bound: std::num::NonZeroU32::new(request.max_tokens),
+            ..StepRequestMeta::default()
+        };
+        let result = self.iteration_scheduler.execute_decode_stream(
+            DirectDecodeStreamRequest {
+                session_id,
+                initial_token: state.current,
+                max_steps,
+                sampling: request.sampling.enabled.then_some(request.sampling),
+                ignore_eos: request.sampling.ignore_eos,
+                step_meta,
+                cancellation: request.cancellation,
+                before_execute: before_decode,
+            },
+            |outcome| {
+                let decode_step = state.decoded_tokens;
+                let token_timer = PhaseTimer::start();
+                let decoding = state
+                    .emit_token_debug
+                    .then(|| self.enter_openai_phase(&token_timer))
+                    .flatten();
+                state.current = outcome.predicted;
+                state.runtime_lock_wait_ms += outcome.runtime_lock_wait_ms;
+                state.runtime_lock_wait_max_ms = state
+                    .runtime_lock_wait_max_ms
+                    .max(outcome.runtime_lock_wait_ms);
+                state.runtime_lock_hold_ms += outcome.runtime_lock_hold_ms;
+                state.runtime_lock_hold_max_ms = state
+                    .runtime_lock_hold_max_ms
+                    .max(outcome.runtime_lock_hold_ms);
+                state.runtime_lock_acquires += 1;
+                state.decoded_tokens += 1;
+                state.generated_token_ids.push(state.current);
+                drop(decoding);
+                if state.emit_token_debug {
+                    let mut token_attrs = self.openai_attrs(request.ids);
+                    token_attrs.insert("llama_stage.decode_step".to_string(), json!(decode_step));
+                    token_attrs.insert(
+                        "llama_stage.decode_token_phase".to_string(),
+                        json!(decode_token_phase(
+                            u32::try_from(decode_step).unwrap_or(u32::MAX)
+                        )),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.decode_call_ms".to_string(),
+                        json!(outcome.elapsed_ms),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.decode_batch_size".to_string(),
+                        json!(outcome.batch_size),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.decode_batch_wait_ms".to_string(),
+                        json!(outcome.batch_wait_ms),
+                    );
+                    token_attrs.insert("llama_stage.signal_ms".to_string(), json!(0.0));
+                    token_attrs.insert(
+                        "llama_stage.runtime_lock_wait_ms".to_string(),
+                        json!(outcome.runtime_lock_wait_ms),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.runtime_lock_hold_ms".to_string(),
+                        json!(outcome.runtime_lock_hold_ms),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.predicted_token".to_string(),
+                        json!(state.current),
+                    );
+                    token_attrs
+                        .insert("llama_stage.message_kind".to_string(), json!("DecodeToken"));
+                    self.emit_openai_phase("stage.openai_decode_token", token_timer, token_attrs);
+                }
+                let control = emit_token(state.current)?;
+                if control == TokenControl::Stop {
+                    state.stopped = true;
+                }
+                Ok(control)
+            },
+        );
+        match result {
+            Ok(undelivered) => {
+                super::token_generation::include_undelivered_samples(
+                    &mut state.decoded_tokens,
+                    &mut state.generated_token_ids,
+                    &undelivered,
+                );
+                Ok(())
+            }
+            Err(error) => {
+                if request
+                    .cancellation
+                    .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
+                {
+                    *receipt_cancelled = true;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn schedule_single_decode(
+        &self,
+        request: &LocalGeneration<'_>,
+        session_id: &str,
+        state: &mut DecodeState,
+    ) -> InferenceResult<ScheduledDecode> {
+        let before_decode = self.take_pending_decode_headroom(session_id, state);
+        let scheduled = if request.native_mtp_enabled {
+            let session_id = session_id.to_string();
+            let sampling = request.sampling.enabled.then_some(request.sampling.clone());
+            let max_draft_tokens = state.native_mtp_options.max_draft_tokens;
+            let current = state.current;
+            let outcome = self.iteration_scheduler.execute_runtime_timed(
+                "native-mtp-decode",
+                move |runtime| {
+                    if let Some(before_decode) = before_decode {
+                        before_decode(runtime)?;
+                    }
+                    decode_native_mtp(
+                        runtime,
+                        &session_id,
+                        current,
+                        sampling.as_ref(),
+                        max_draft_tokens,
+                    )
+                },
+            )?;
+            let (predicted, draft) = outcome.value;
+            let native_mtp_draft = draft;
+            let token_batch_size = 1;
+            let token_batch_wait_ms = outcome.queue_wait_ms;
+            let token_runtime_lock_wait_ms = outcome.runtime_lock_wait_ms;
+            let token_runtime_lock_hold_ms = outcome.runtime_lock_hold_ms;
+            ScheduledDecode {
+                predicted,
+                native_mtp_draft,
+                token_batch_size,
+                token_batch_wait_ms,
+                token_runtime_lock_wait_ms,
+                token_runtime_lock_hold_ms,
+            }
+        } else {
+            let channel = state
+                .direct_iteration_channel
+                .get_or_insert_with(|| self.iteration_scheduler.direct_iteration_channel());
+            let step_meta = StepRequestMeta {
+                produced_tokens: u32::try_from(state.decoded_tokens).unwrap_or(u32::MAX),
+                context_tokens: request
+                    .prompt_token_ids
+                    .len()
+                    .saturating_add(state.decoded_tokens),
+                output_bound: std::num::NonZeroU32::new(request.max_tokens),
+                ..StepRequestMeta::default()
+            };
+            let outcome = self
+                .iteration_scheduler
+                .execute_iteration_with_meta_and_before_execute(
+                    channel,
+                    session_id,
+                    &[state.current],
+                    &[],
+                    request.sampling.enabled.then_some(request.sampling),
+                    true,
+                    IterationWork::Generation,
+                    step_meta,
+                    None,
+                    request.cancellation,
+                    before_decode,
+                )?;
+            ScheduledDecode {
+                predicted: outcome.predicted,
+                native_mtp_draft: None,
+                token_batch_size: outcome.batch_size,
+                token_batch_wait_ms: outcome.batch_wait_ms,
+                token_runtime_lock_wait_ms: outcome.runtime_lock_wait_ms,
+                token_runtime_lock_hold_ms: outcome.runtime_lock_hold_ms,
+            }
+        };
+        Ok(scheduled)
     }
 
     pub(super) fn emit_decode_summary(

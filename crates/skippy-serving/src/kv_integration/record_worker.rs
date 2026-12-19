@@ -1,4 +1,5 @@
 //! Recorder and durable-spill channel ownership; close both before joining workers.
+use std::sync::Condvar;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -12,10 +13,56 @@ use super::*;
 /// harness stop grace.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Default)]
+pub(super) struct WorkerCompletion {
+    remaining: Mutex<usize>,
+    finished: Condvar,
+}
+
+pub(super) struct WorkerCompletionGuard(Arc<WorkerCompletion>);
+
+impl Drop for WorkerCompletionGuard {
+    fn drop(&mut self) {
+        let mut remaining = self
+            .0
+            .remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            self.0.finished.notify_all();
+        }
+    }
+}
+
+impl WorkerCompletion {
+    pub(super) fn register(self: &Arc<Self>) -> WorkerCompletionGuard {
+        let mut remaining = self
+            .remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *remaining += 1;
+        WorkerCompletionGuard(Arc::clone(self))
+    }
+
+    fn wait_all(&self, timeout: Duration) -> bool {
+        let guard = self
+            .remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (guard, _) = self
+            .finished
+            .wait_timeout_while(guard, timeout, |remaining| *remaining > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard == 0
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ExactStateRecordWorker {
     sender: Mutex<Option<SyncSender<PendingExactStateRecord>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    completion: Arc<WorkerCompletion>,
     pub(super) durable_sender: Mutex<Option<config::durable_spill::DurableSpillSender>>,
     /// The deadline of the stop in progress, shared with the stage: the
     /// scheduler sets it when its shutdown flush begins, and the drain then
@@ -31,12 +78,14 @@ impl ExactStateRecordWorker {
         durable_task: Option<JoinHandle<()>>,
         durable_sender: Option<config::durable_spill::DurableSpillSender>,
         shutdown_deadline: Arc<Mutex<Option<Instant>>>,
+        completion: Arc<WorkerCompletion>,
     ) -> Self {
         let mut tasks = vec![record_task];
         tasks.extend(durable_task);
         Self {
             sender: Mutex::new(Some(sender)),
             tasks: Mutex::new(tasks),
+            completion,
             durable_sender: Mutex::new(durable_sender),
             shutdown_deadline,
             drain_timeout: DRAIN_TIMEOUT,
@@ -88,7 +137,7 @@ impl Drop for ExactStateRecordWorker {
             .map_or(self.drain_timeout, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
-        let remaining = drain_tasks(tasks, budget);
+        let remaining = drain_tasks(tasks, &self.completion, budget);
         if !remaining.is_empty() {
             tracing::warn!(
                 workers = remaining.len(),
@@ -101,21 +150,24 @@ impl Drop for ExactStateRecordWorker {
 
 /// Wait up to `timeout` for `tasks` to finish, returning the tasks still
 /// running at the deadline. Dropping the returned handles detaches them.
-fn drain_tasks(mut tasks: Vec<JoinHandle<()>>, timeout: Duration) -> Vec<JoinHandle<()>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let mut running = Vec::with_capacity(tasks.len());
-        for task in tasks.drain(..) {
-            if task.is_finished() {
-                let _ = task.join();
-            } else {
-                running.push(task);
-            }
+fn drain_tasks(
+    tasks: Vec<JoinHandle<()>>,
+    completion: &WorkerCompletion,
+    timeout: Duration,
+) -> Vec<JoinHandle<()>> {
+    if completion.wait_all(timeout) {
+        for task in tasks {
+            let _ = task.join();
         }
-        if running.is_empty() || Instant::now() >= deadline {
-            return running;
-        }
-        tasks = running;
-        std::thread::sleep(Duration::from_millis(2));
+        return Vec::new();
     }
+    let mut running = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        if task.is_finished() {
+            let _ = task.join();
+        } else {
+            running.push(task);
+        }
+    }
+    running
 }

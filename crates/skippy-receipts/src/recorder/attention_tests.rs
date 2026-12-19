@@ -18,6 +18,7 @@ use crate::wire::{LeafOpening, Opening};
 fn layout(layer: u32) -> AttentionLayout {
     AttentionLayout {
         layer,
+        kv_layer: layer,
         op: AttentionOp {
             n_head: 1,
             n_head_kv: 1,
@@ -29,12 +30,15 @@ fn layout(layer: u32) -> AttentionLayout {
             window: Window::Causal,
             output_rotation: None,
             q_rounding: None,
+            max_bias: 0.0,
         },
         q_input: 0,
         k_store: 0,
         v_store: 0,
         output: 0,
         output_gate: None,
+        bias_table: None,
+        sparse: None,
     }
 }
 
@@ -81,7 +85,7 @@ fn open_and_check(
     let layouts = BTreeMap::from([(layer, layout.clone())]);
     let context = verify_rows(receipt, &layouts, &rows).unwrap();
     let q = layout.q_values(&leaf.mixing).unwrap();
-    let error = check_blocks(&layout, &head, &blocks.picks[0], &q, &context).unwrap();
+    let error = check_blocks(&layout, &head, &blocks.picks[0], &q, None, &context).unwrap();
     assert!(block_passed(error), "block error {error}");
     rows
 }
@@ -416,4 +420,52 @@ fn an_attention_pick_in_the_prefix_reads_the_cells_below_it() {
     }
     let layouts = BTreeMap::from([(2, layout(2))]);
     assert!(verify_rows(&receipt, &layouts, &forged).is_err());
+}
+
+#[test]
+fn kv_shared_layer_opens_and_verifies_rows_from_its_kv_layer() {
+    use crate::attention_check::verify_answer;
+
+    let node = Node::two_lane_turn();
+    let receipt = node.commit(7, 0..4, 3);
+    let shared_layout = AttentionLayout {
+        layer: 3,
+        kv_layer: 2,
+        ..layout(3)
+    };
+    let mut replayer = FakeReplayer::for_stage(1);
+    replayer.attention = Some(shared_layout.clone());
+    let pick = AttentionPick {
+        position: 3,
+        layer: 3,
+        head_draw: 0,
+    };
+    let mut ch = challenge(&[(3, &[1, 3])]);
+    ch.attention = vec![pick.clone()];
+    let stage = node.stages[1].open(&ch, &replayer).unwrap();
+    let opening = Opening {
+        receipt_id: ch.receipt_id.clone(),
+        stages: vec![stage.clone()],
+    };
+    let opened_leaf = leaf(&opening, 3, 3);
+    let head = check_partials(&shared_layout, &pick, opened_leaf, &stage.attention[0]).unwrap();
+    assert_eq!(head.kv_layer, 2);
+    let blocks = block_challenge(&ch.receipt_id, std::slice::from_ref(&head), b"seed");
+    let rows = RowsOpening {
+        receipt_id: ch.receipt_id.clone(),
+        stages: vec![node.stages[1].open_rows(&blocks, &replayer).unwrap()],
+    };
+    // Every opened row comes from kv_layer (layer 2), not layer 3.
+    assert!(rows.stages[0].rows.iter().all(|r| r.layer == 2));
+    // Single-stage receipt matching stage 1 for verify_answer/verify_rows.
+    let stage_receipt = Receipt {
+        stages: vec![receipt.stages[1].clone()],
+        ..receipt.clone()
+    };
+    verify_answer(&stage_receipt, &blocks, std::slice::from_ref(&head), &rows).unwrap();
+    let layouts = BTreeMap::from([(3, shared_layout.clone())]);
+    let context = verify_rows(&stage_receipt, &layouts, &rows).unwrap();
+    let q = shared_layout.q_values(&opened_leaf.mixing).unwrap();
+    let error = check_blocks(&shared_layout, &head, &blocks.picks[0], &q, None, &context).unwrap();
+    assert!(block_passed(error), "block error {error}");
 }

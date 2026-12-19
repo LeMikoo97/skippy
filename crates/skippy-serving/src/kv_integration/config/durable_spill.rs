@@ -1,6 +1,5 @@
 use super::super::resident_offload::NativeCapturePayload;
 use super::*;
-use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]
 pub(in crate::kv_integration) struct DurableRecordTarget<'a> {
@@ -54,13 +53,6 @@ impl DurableSpillPayload {
 }
 
 #[derive(Debug)]
-struct NativeCheckpoint {
-    namespace: String,
-    tokens: Vec<i32>,
-    location: skippy_cache::L3Location,
-}
-
-#[derive(Debug)]
 pub(in crate::kv_integration) struct DurableSpillReservation {
     bytes: u64,
     held_bytes: Arc<std::sync::atomic::AtomicU64>,
@@ -107,44 +99,15 @@ pub(in crate::kv_integration) struct DurableSpillSender {
     tx: std::sync::mpsc::SyncSender<QueuedDurableSpill>,
     held_bytes: Arc<std::sync::atomic::AtomicU64>,
     byte_cap: u64,
-    recent_checkpoints: Arc<Mutex<VecDeque<NativeCheckpoint>>>,
 }
 
 impl DurableSpillSender {
-    pub(in crate::kv_integration) fn has_native_checkpoint(
-        &self,
-        namespace: &str,
-        tokens: &[i32],
-    ) -> bool {
-        self.recent_checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|entry| entry.namespace == namespace && entry.tokens == tokens)
-    }
-
     fn new(tx: std::sync::mpsc::SyncSender<QueuedDurableSpill>, byte_cap: u64) -> Self {
         Self {
             tx,
             held_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             byte_cap,
-            recent_checkpoints: Arc::default(),
         }
-    }
-
-    fn remember_native_checkpoint(
-        recent: &Mutex<VecDeque<NativeCheckpoint>>,
-        checkpoint: NativeCheckpoint,
-    ) {
-        const RECENT_NATIVE_CHECKPOINTS: usize = 16;
-        let mut recent = recent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        recent.retain(|entry| entry.location.manifest_key != checkpoint.location.manifest_key);
-        if recent.len() >= RECENT_NATIVE_CHECKPOINTS {
-            recent.pop_front();
-        }
-        recent.push_back(checkpoint);
     }
 
     /// Reserve bounded host bytes before materializing a native cold prefix.
@@ -250,6 +213,7 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
     cachegen_enabled: bool,
     byte_cap: u64,
     stage_id: &str,
+    completion: Option<&Arc<super::super::WorkerCompletion>>,
     #[cfg(test)] received: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)] pause: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<DurableSpillWorker> {
@@ -258,10 +222,11 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
     };
     let (tx, rx) = std::sync::mpsc::sync_channel::<QueuedDurableSpill>(EXACT_STATE_RECORD_CAPACITY);
     let sender = DurableSpillSender::new(tx, byte_cap);
-    let recent_checkpoints = Arc::clone(&sender.recent_checkpoints);
+    let completion_guard = completion.map(super::super::WorkerCompletion::register);
     let task = std::thread::Builder::new()
         .name(format!("skippy-l3-spill-{stage_id}"))
         .spawn(move || {
+            let _completion_guard = completion_guard;
             while let Ok(queued) = rx.recv() {
                 let QueuedDurableSpill {
                     pending,
@@ -274,38 +239,7 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
                 while pause.load(std::sync::atomic::Ordering::Acquire) {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                let prefix = pending.native_raw.then(|| {
-                    (
-                        pending.namespace.clone(),
-                        pending.token_ids.clone(),
-                        pending.extra.kv_desc.is_some(),
-                    )
-                });
-                let outcome = spill_exact_record_to_l3(&l3, cachegen_enabled, pending);
-                if let Some((namespace, tokens, expects_native_kv)) = prefix {
-                    let location = match outcome {
-                        SpillOutcome::AlreadyPresent(location) => Some(location),
-                        SpillOutcome::Spilled => l3
-                            .locate_longest(&namespace, &tokens, 1)
-                            .ok()
-                            .flatten()
-                            .filter(|loc| {
-                                loc.token_count == tokens.len() as u64
-                                    && (!expects_native_kv || loc.native_kv_passthrough)
-                            }),
-                        SpillOutcome::SkippedOrFailed => None,
-                    };
-                    if let Some(location) = location {
-                        DurableSpillSender::remember_native_checkpoint(
-                            &recent_checkpoints,
-                            NativeCheckpoint {
-                                namespace,
-                                tokens,
-                                location,
-                            },
-                        );
-                    }
-                }
+                let _ = spill_exact_record_to_l3(&l3, cachegen_enabled, pending);
             }
         })?;
     Ok((Some(sender), Some(task)))
@@ -313,7 +247,7 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
 
 /// Outcome of a durable spill attempt.
 pub(in crate::kv_integration) enum SpillOutcome {
-    AlreadyPresent(skippy_cache::L3Location),
+    AlreadyPresent,
     Spilled,
     SkippedOrFailed,
 }
@@ -337,13 +271,10 @@ pub(in crate::kv_integration) fn spill_exact_record_to_l3(
     // Native eviction already owns the runtime and resident index. Resolve
     // committed disk entries here on the durable worker, never under either
     // scheduler lock. The in-flight claim remains held across this lookup.
-    let expects_native_kv = extra.kv_desc.is_some();
     if native_raw
-        && let Ok(Some(entry)) = l3.locate_longest(&namespace, &token_ids, 1)
-        && entry.token_count == token_ids.len() as u64
-        && (!expects_native_kv || entry.native_kv_passthrough)
+        && existing_native_spill(l3, &namespace, &token_ids, extra.kv_desc.is_some()).is_some()
     {
-        return SpillOutcome::AlreadyPresent(entry);
+        return SpillOutcome::AlreadyPresent;
     }
     let Ok(payload) = payload.assemble() else {
         tracing::debug!(%page_id, "durable checkpoint assembly failed");
@@ -358,43 +289,16 @@ pub(in crate::kv_integration) fn spill_exact_record_to_l3(
         .as_ref()
         .and_then(|desc| kv_page_geometry(desc, payload.byte_len()));
     let cachegen_spill = if cachegen_enabled && !native_raw {
-        match (extra.kv_desc.as_ref(), payload.kv_bytes().ok().flatten()) {
-            (Some(desc), Some(kv)) if !kv.is_empty() && cachegen_descriptor_is_qualified(desc) => {
-                match skippy_runtime::encode_cachegen_kv_page(desc, kv.as_ref()) {
-                    Ok(archive) if archive.bytes.len() < kv.len() => {
-                        let calibration_digest = skippy_cache::segment_digest(&archive.bytes);
-                        Some(l3.spill_cachegen_with_cost(
-                            &namespace,
-                            &token_ids,
-                            &payload,
-                            kv_desc_json.clone().unwrap_or_default(),
-                            skippy_cache::CacheGenKvPayload {
-                                archive: archive.bytes,
-                                decoded_len: desc.payload_bytes,
-                                calibration_digest,
-                            },
-                            l3_cost,
-                        ))
-                    }
-                    Ok(_) => None,
-                    Err(error) => {
-                        static WARNED_CACHEGEN: std::sync::atomic::AtomicBool =
-                            std::sync::atomic::AtomicBool::new(false);
-                        if !WARNED_CACHEGEN.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                            let _ = skippy_events::diagnostics::emit(
-                                skippy_events::diagnostics::ServingDiagnostic::Warning {
-                                    message: "CacheGen encode declined; storing native KV page"
-                                        .to_string(),
-                                    context: Some(format!("page_id={} reason={error:#}", page_id)),
-                                },
-                            );
-                        }
-                        None
-                    }
-                }
-            }
-            _ => None,
-        }
+        encode_cachegen_spill(&page_id, extra.kv_desc.as_ref(), &payload).map(|encoded| {
+            l3.spill_cachegen_with_cost(
+                &namespace,
+                &token_ids,
+                &payload,
+                kv_desc_json.clone().unwrap_or_default(),
+                encoded,
+                l3_cost,
+            )
+        })
     } else {
         None
     };
@@ -404,16 +308,9 @@ pub(in crate::kv_integration) fn spill_exact_record_to_l3(
     // record holds and what a restore imports.
     let spill = match (chain.as_ref(), payload.capture_from_token()) {
         (Some(parent), Some(from_token)) => {
-            let range_desc = extra
-                .kv_desc
-                .as_ref()
-                .and_then(|desc| kv_range_descriptor(desc, from_token));
-            let Some(range_desc) = range_desc else {
-                tracing::debug!(%page_id, "chained checkpoint has no page descriptor for its range");
-                return SpillOutcome::SkippedOrFailed;
-            };
-            let Some(delta) = kv_page_geometry(&range_desc, payload.byte_len()) else {
-                tracing::debug!(%page_id, "chained checkpoint range has no row geometry");
+            let Some(delta) =
+                chained_spill_geometry(&page_id, extra.kv_desc.as_ref(), from_token, &payload)
+            else {
                 return SpillOutcome::SkippedOrFailed;
             };
             l3.spill_chained_with_cost(
@@ -443,6 +340,42 @@ pub(in crate::kv_integration) fn spill_exact_record_to_l3(
             return SpillOutcome::SkippedOrFailed;
         }
     };
+    finish_spill(l3, &page_id, spill)
+}
+
+fn existing_native_spill(
+    l3: &L3Tier,
+    namespace: &str,
+    token_ids: &[i32],
+    expects_native_kv: bool,
+) -> Option<skippy_cache::L3Location> {
+    l3.locate_longest(namespace, token_ids, 1)
+        .ok()
+        .flatten()
+        .filter(|entry| {
+            entry.token_count == token_ids.len() as u64
+                && (!expects_native_kv || entry.native_kv_passthrough)
+        })
+}
+
+fn chained_spill_geometry(
+    page_id: &str,
+    descriptor: Option<&skippy_runtime::RuntimeKvPageDesc>,
+    from_token: u64,
+    payload: &skippy_cache::ExactStatePayload,
+) -> Option<skippy_cache::PayloadGeometry> {
+    let Some(range_desc) = descriptor.and_then(|desc| kv_range_descriptor(desc, from_token)) else {
+        tracing::debug!(%page_id, "chained checkpoint has no page descriptor for its range");
+        return None;
+    };
+    let geometry = kv_page_geometry(&range_desc, payload.byte_len());
+    if geometry.is_none() {
+        tracing::debug!(%page_id, "chained checkpoint range has no row geometry");
+    }
+    geometry
+}
+
+fn finish_spill(l3: &L3Tier, page_id: &str, spill: Result<Option<String>>) -> SpillOutcome {
     emit_l3_state_transitions(l3);
     if let Err(error) = spill {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -457,6 +390,39 @@ pub(in crate::kv_integration) fn spill_exact_record_to_l3(
         return SpillOutcome::SkippedOrFailed;
     }
     SpillOutcome::Spilled
+}
+
+fn encode_cachegen_spill(
+    page_id: &str,
+    desc: Option<&skippy_runtime::RuntimeKvPageDesc>,
+    payload: &skippy_cache::ExactStatePayload,
+) -> Option<skippy_cache::CacheGenKvPayload> {
+    let desc = desc?;
+    let kv = payload.kv_bytes().ok().flatten()?;
+    if kv.is_empty() || !cachegen_descriptor_is_qualified(desc) {
+        return None;
+    }
+    match skippy_runtime::encode_cachegen_kv_page(desc, kv.as_ref()) {
+        Ok(archive) if archive.bytes.len() < kv.len() => Some(skippy_cache::CacheGenKvPayload {
+            calibration_digest: skippy_cache::segment_digest(&archive.bytes),
+            archive: archive.bytes,
+            decoded_len: desc.payload_bytes,
+        }),
+        Ok(_) => None,
+        Err(error) => {
+            static WARNED_CACHEGEN: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED_CACHEGEN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = skippy_events::diagnostics::emit(
+                    skippy_events::diagnostics::ServingDiagnostic::Warning {
+                        message: "CacheGen encode declined; storing native KV page".to_string(),
+                        context: Some(format!("page_id={page_id} reason={error:#}")),
+                    },
+                );
+            }
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -726,10 +692,10 @@ mod native_reservation_tests {
                 Some(skippy_cache::ChainRef::for_ancestor(&ancestor)),
             ),
         );
-        let SpillOutcome::AlreadyPresent(entry) = again else {
-            panic!("a durable chained record must be already present");
-        };
-        assert_eq!(entry.token_count, 200);
+        assert!(
+            matches!(again, SpillOutcome::AlreadyPresent),
+            "a durable chained record must be already present"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

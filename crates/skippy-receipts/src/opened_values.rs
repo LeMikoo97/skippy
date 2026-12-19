@@ -28,7 +28,6 @@ use crate::audit::check_matmul_shape;
 use crate::binding::VerifiedOpening;
 use crate::claimed_reads::TOKEN_EMBEDDING;
 use crate::error_bound::all_finite;
-use crate::head::head_weight;
 use crate::node_fault::{BlameNode, ensure_node, node_fault};
 use crate::weights::{MetaValue, WeightFile};
 use crate::wire::{
@@ -54,13 +53,21 @@ impl ModelShapes {
     pub fn of(weights: &WeightFile) -> Result<Self> {
         let architecture = weights.metadata_str("general.architecture")?;
         let key = format!("{architecture}.embedding_length");
-        let hidden = match weights.metadata.get(&key) {
+        let embedding = match weights.metadata.get(&key) {
             Some(MetaValue::Int(hidden)) if *hidden > 0 => usize::try_from(*hidden)?,
             _ => bail!("the claimed GGUF names no {key}"),
         };
+        let hc_key = format!("{architecture}.hyper_connection.count");
+        let hc = match weights.metadata.get(&hc_key) {
+            Some(MetaValue::Int(count)) if *count > 1 => usize::try_from(*count)?,
+            _ => 1,
+        };
+        let hidden = embedding
+            .checked_mul(hc)
+            .context("residual stream width overflows usize")?;
         Ok(Self {
             hidden,
-            vocabulary: weights.tensor(head_weight(weights))?.rows(),
+            vocabulary: weights.head_vocabulary_rows()?,
             tokens: weights.tensors.get(TOKEN_EMBEDDING).map(|t| t.rows()),
         })
     }
@@ -177,6 +184,9 @@ fn check_leaf(leaf: &LeafOpening, weights: &WeightFile, shapes: &ModelShapes) ->
     check_residual("the residual in", &leaf.residual_in_values()?, shapes)?;
     if let Some(out) = leaf.residual_out_values()? {
         check_residual("the residual out", &out, shapes)?;
+    }
+    for skip in &leaf.skip_residuals {
+        check_residual("a cross-layer residual", &skip.f32_values()?, shapes)?;
     }
     check_mixing(&leaf.mixing)?;
     // the experts a selection can pick are the ones the layer's expert

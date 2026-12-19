@@ -18,8 +18,8 @@ use serde::Serialize;
 use skippy_receipts::attention::opening::{AttentionPick, BlockChallenge, RowsOpening};
 use skippy_receipts::attention::{AttentionDescriptor, AttentionLayout, layer_layout};
 use skippy_receipts::attention_check::{
-    OpenedHead, PARTIAL_TOLERANCE, block_challenge, block_passed, check_blocks, check_partials,
-    verify_answer, verify_rows,
+    OpenedHead, PARTIAL_TOLERANCE, block_challenge, block_passed, check_blocks_with_stored,
+    check_partials_with_receipt, verify_answer, verify_stored_rows,
 };
 use skippy_receipts::node_fault::NodeFault;
 use skippy_receipts::opened_values::ValidatedOpening;
@@ -166,6 +166,7 @@ struct Pending {
     head: OpenedHead,
     layout: AttentionLayout,
     q: Vec<f32>,
+    bias_table: Option<Vec<f32>>,
 }
 
 /// Runs the attention check: the partials in `opening`, then the rows
@@ -185,7 +186,7 @@ pub(crate) fn check_attention(
         match open_head(opening, layouts, pick) {
             Ok(Opened::NoAttention) => checked.no_attention = true,
             Ok(Opened::Unchecked(reason)) => checked.unchecked = Some(reason),
-            Ok(Opened::Head(head, layout, q)) => {
+            Ok(Opened::Head(head, layout, q, bias_table)) => {
                 checked.head = Some(head.head);
                 checked.context = head.context.len();
                 checked.combine_error = Some(head.combine_error);
@@ -195,6 +196,7 @@ pub(crate) fn check_attention(
                         head,
                         layout: *layout,
                         q,
+                        bias_table,
                     });
                 } else {
                     checked.fail(format!(
@@ -230,13 +232,9 @@ pub(crate) fn check_attention(
         }
     };
     output.rows_seconds = Some(started.elapsed().as_secs_f64());
-    let by_layer: BTreeMap<u32, AttentionLayout> = pending
-        .iter()
-        .map(|p| (p.layout.layer, p.layout.clone()))
-        .collect();
     let receipt = opening.receipt();
     let rows = verify_answer(receipt, &blocks, &heads, &opened.rows)
-        .and_then(|()| verify_rows(receipt, &by_layer, &opened.rows));
+        .and_then(|()| verify_stored_rows(receipt, &opened.rows));
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) => {
@@ -248,7 +246,14 @@ pub(crate) fn check_attention(
     for (pending, pick) in pending.iter().zip(&blocks.picks) {
         let checked = &mut output.picks[pending.pick];
         checked.blocks = pick.blocks.clone();
-        match check_blocks(&pending.layout, &pending.head, pick, &pending.q, &rows) {
+        match check_blocks_with_stored(
+            &pending.layout,
+            &pending.head,
+            pick,
+            &pending.q,
+            pending.bias_table.as_deref(),
+            &rows,
+        ) {
             Ok(error) if block_passed(error) => {
                 checked.block_error = Some(error);
                 checked.pass = true;
@@ -269,7 +274,7 @@ enum Opened {
     /// The layer computes no attention, and the node opened no partials.
     NoAttention,
     Unchecked(String),
-    Head(OpenedHead, Box<AttentionLayout>, Vec<f32>),
+    Head(OpenedHead, Box<AttentionLayout>, Vec<f32>, Option<Vec<f32>>),
 }
 
 /// The pick's head after its partials are checked against the output, or
@@ -303,9 +308,12 @@ fn open_head(
     let Some(partials) = partials else {
         return Err(NodeFault::error("the node opened no partials"));
     };
-    let head = check_partials(layout, pick, leaf, partials)?;
+    let head = check_partials_with_receipt(opening.receipt(), layout, pick, leaf, partials)?;
     let q = layout.q_values(&leaf.mixing).map_err(NodeFault::blame)?;
-    Ok(Opened::Head(head, Box::new(layout.clone()), q))
+    let bias_table = layout
+        .bias_table_values(&leaf.mixing)
+        .map_err(NodeFault::blame)?;
+    Ok(Opened::Head(head, Box::new(layout.clone()), q, bias_table))
 }
 
 pub(crate) fn render(out: &mut dyn Write, attention: &AttentionOutput) -> std::io::Result<()> {

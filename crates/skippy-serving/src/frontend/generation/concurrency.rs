@@ -140,7 +140,7 @@ struct PermitRetirement {
 
 pub(in crate::frontend) struct LocalStreamObserver {
     link: Arc<crate::local_stream_link::LocalStreamLink>,
-    active_lanes: AtomicUsize,
+    active_lanes: Arc<AtomicUsize>,
     queue_depth: Arc<AtomicUsize>,
 }
 
@@ -158,6 +158,7 @@ impl LocalStreamObserver {
 /// A generation lane whose release can satisfy a pending controller rollback.
 pub(in crate::frontend) struct GenerationConcurrencyPermit {
     permit: Option<OwnedSemaphorePermit>,
+    active_requests: Arc<AtomicUsize>,
     retirement: Arc<PermitRetirement>,
     admission_queue: Arc<GenerationAdmissionQueue>,
     local_stream_observer: Option<Arc<LocalStreamObserver>>,
@@ -170,9 +171,7 @@ impl Drop for GenerationConcurrencyPermit {
         };
         // A new owner can publish as soon as the semaphore permit is released.
         // Stop counting this owner before that handoff.
-        if let Some(observer) = &self.local_stream_observer {
-            observer.active_lanes.fetch_sub(1, Ordering::AcqRel);
-        }
+        self.active_requests.fetch_sub(1, Ordering::AcqRel);
         let mut retirement = self
             .retirement
             .state
@@ -232,7 +231,9 @@ pub(in crate::frontend) struct GenerationConcurrencyController {
     admission_queue: Arc<GenerationAdmissionQueue>,
     hard_limit: usize,
     current_limit: AtomicUsize,
+    active_requests: Arc<AtomicUsize>,
     demand_epoch: AtomicU64,
+    output_tokens: AtomicU64,
     adaptive: Mutex<Option<AdaptiveGenerationConcurrencyState>>,
     local_stream_observer: Option<Arc<LocalStreamObserver>>,
 }
@@ -256,7 +257,9 @@ impl GenerationConcurrencyController {
             admission_queue: Arc::new(GenerationAdmissionQueue::new()),
             hard_limit,
             current_limit: AtomicUsize::new(initial_limit),
+            active_requests: Arc::default(),
             demand_epoch: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
             adaptive: Mutex::new(
                 adaptive_enabled.then_some(AdaptiveGenerationConcurrencyState {
                     floor_limit: 1,
@@ -282,7 +285,7 @@ impl GenerationConcurrencyController {
         self.local_stream_observer = link.map(|link| {
             Arc::new(LocalStreamObserver {
                 link,
-                active_lanes: AtomicUsize::new(0),
+                active_lanes: self.active_requests.clone(),
                 queue_depth,
             })
         });
@@ -313,12 +316,13 @@ impl GenerationConcurrencyController {
         &self,
         permit: OwnedSemaphorePermit,
     ) -> GenerationConcurrencyPermit {
+        self.active_requests.fetch_add(1, Ordering::AcqRel);
         if let Some(observer) = &self.local_stream_observer {
-            observer.active_lanes.fetch_add(1, Ordering::AcqRel);
             observer.publish();
         }
         GenerationConcurrencyPermit {
             permit: Some(permit),
+            active_requests: self.active_requests.clone(),
             retirement: Arc::clone(&self.retirement),
             admission_queue: Arc::clone(&self.admission_queue),
             local_stream_observer: self.local_stream_observer.clone(),
@@ -332,6 +336,18 @@ impl GenerationConcurrencyController {
 
     pub(in crate::frontend) fn current_limit(&self) -> usize {
         self.current_limit.load(Ordering::Acquire)
+    }
+
+    pub(in crate::frontend) fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::Acquire)
+    }
+
+    pub(in crate::frontend) fn record_output_token(&self) {
+        self.output_tokens.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(in crate::frontend) fn output_tokens(&self) -> u64 {
+        self.output_tokens.load(Ordering::Relaxed)
     }
 
     pub(in crate::frontend) fn is_at_capacity(&self) -> bool {

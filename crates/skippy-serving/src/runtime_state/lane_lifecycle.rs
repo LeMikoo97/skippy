@@ -1,5 +1,11 @@
 use super::*;
 
+// An empty metadata string clears chat sampling instead of
+// configuring it (the native entry's early-out), so the attach the
+// warmup exists to provoke never happened. A minimal grammar-free
+// metadata document reaches the real configure path.
+const WARMUP_SAMPLING_METADATA: &str = r#"{"grammar":""}"#;
+
 impl RuntimeState {
     /// Active execution lanes with token state. Sampling configuration alone
     /// reserves a real lane at position zero, but cannot fill a decode wave:
@@ -145,18 +151,8 @@ impl RuntimeState {
     }
 
     fn warmup_prefill_shape(&mut self, token_id: i32, prefill_tokens: usize) {
-        let borrowed = match self.borrow_clean_lane() {
-            Ok(Some(borrowed)) => borrowed,
-            Ok(None) => {
-                tracing::warn!(
-                    "serving prefill warmup could not borrow a lane: all execution lanes are busy"
-                );
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(?error, "serving prefill warmup could not borrow a lane");
-                return;
-            }
+        let Some(borrowed) = self.borrow_warmup_lane("serving prefill warmup") else {
+            return;
         };
         let mut lane = borrowed.lane;
         let warmed = (|| {
@@ -193,29 +189,7 @@ impl RuntimeState {
     }
 
     fn warmup_concurrent_decode_shape(&mut self, token_id: i32) {
-        let mut lanes = Vec::new();
-        let mut wave_limit = self.lane_count as usize;
-        while lanes.len() < wave_limit {
-            let borrowed = match self.borrow_clean_lane() {
-                Ok(Some(borrowed)) => borrowed,
-                Ok(None) | Err(_) => break,
-            };
-            let lane = borrowed.lane;
-            match lane.session.batch_size() {
-                Ok(batch_size) => wave_limit = wave_limit.min(batch_size),
-                Err(_) => {
-                    self.park_borrowed_lane(
-                        BorrowedLane {
-                            lane,
-                            from_pool: borrowed.from_pool,
-                        },
-                        false,
-                    );
-                    break;
-                }
-            }
-            lanes.push((lane, borrowed.from_pool));
-        }
+        let mut lanes = self.borrow_warmup_wave();
         if lanes.is_empty() {
             return;
         }
@@ -225,11 +199,6 @@ impl RuntimeState {
             temperature: 0.0,
             ..SamplingConfig::default()
         };
-        // An empty metadata string clears chat sampling instead of
-        // configuring it (the native entry's early-out), so the attach the
-        // warmup exists to provoke never happened. A minimal grammar-free
-        // metadata document reaches the real configure path.
-        const WARMUP_SAMPLING_METADATA: &str = r#"{"grammar":""}"#;
         for (lane, _) in lanes.iter_mut() {
             // Real requests configure chat sampling through the frontend
             // before their first iteration; that configuration is what
@@ -264,17 +233,49 @@ impl RuntimeState {
                 "serving decode-wave warmup failed; keeping lazy reservation"
             );
         }
+        self.retire_warmup_wave(lanes, warmed.is_ok());
+        self.warmup_sampler_reservation(token_id, &warmup_sampling);
+    }
+
+    fn retire_warmup_wave(&mut self, lanes: Vec<(RuntimeLaneSession, bool)>, warmed: bool) {
         for (mut lane, from_pool) in lanes {
             // Only successfully warmed and reset borrowed lanes are reusable.
             let result = lane.session.reset();
-            self.park_borrowed_lane(
-                BorrowedLane { lane, from_pool },
-                warmed.is_ok() && result.is_ok(),
-            );
+            self.park_borrowed_lane(BorrowedLane { lane, from_pool }, warmed && result.is_ok());
             if let Err(error) = result {
                 tracing::warn!(?error, "serving decode-wave warmup cleanup failed");
             }
         }
+    }
+
+    fn borrow_warmup_wave(&mut self) -> Vec<(RuntimeLaneSession, bool)> {
+        let mut lanes = Vec::new();
+        let mut wave_limit = self.lane_count as usize;
+        while lanes.len() < wave_limit {
+            let borrowed = match self.borrow_clean_lane() {
+                Ok(Some(borrowed)) => borrowed,
+                Ok(None) | Err(_) => break,
+            };
+            let lane = borrowed.lane;
+            match lane.session.batch_size() {
+                Ok(batch_size) => wave_limit = wave_limit.min(batch_size),
+                Err(_) => {
+                    self.park_borrowed_lane(
+                        BorrowedLane {
+                            lane,
+                            from_pool: borrowed.from_pool,
+                        },
+                        false,
+                    );
+                    break;
+                }
+            }
+            lanes.push((lane, borrowed.from_pool));
+        }
+        lanes
+    }
+
+    fn warmup_sampler_reservation(&mut self, token_id: i32, warmup_sampling: &SamplingConfig) {
         // Converge the sampler-aware reservation: sampling attaches happen
         // after an iteration's decode, so the warmup so far can end with
         // the re-reserve armed (or never consumed) and the reservation
@@ -282,23 +283,13 @@ impl RuntimeState {
         // worst-case graph re-reserve. One decode with a sampler attached
         // guarantees the reservation is rebuilt sampler-aware (or confirmed
         // already covering) before traffic arrives.
-        let borrowed = match self.borrow_clean_lane() {
-            Ok(Some(borrowed)) => borrowed,
-            Ok(None) => {
-                tracing::warn!(
-                    "sampler-aware warmup could not borrow a lane: all execution lanes are busy"
-                );
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(?error, "sampler-aware warmup could not borrow a lane");
-                return;
-            }
+        let Some(borrowed) = self.borrow_warmup_lane("sampler-aware warmup") else {
+            return;
         };
         let mut lane = borrowed.lane;
         let converged = lane
             .session
-            .configure_chat_sampling(WARMUP_SAMPLING_METADATA, 0, Some(&warmup_sampling))
+            .configure_chat_sampling(WARMUP_SAMPLING_METADATA, 0, Some(warmup_sampling))
             .and_then(|_| lane.session.decode_step(token_id))
             .and_then(|_| lane.session.reset());
         self.park_borrowed_lane(
@@ -313,6 +304,20 @@ impl RuntimeState {
                 ?error,
                 "sampler-aware warmup failed; keeping lazy reservation"
             );
+        }
+    }
+
+    fn borrow_warmup_lane(&mut self, phase: &str) -> Option<BorrowedLane> {
+        match self.borrow_clean_lane() {
+            Ok(Some(borrowed)) => Some(borrowed),
+            Ok(None) => {
+                tracing::warn!("{phase} could not borrow a lane: all execution lanes are busy");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(?error, "{phase} could not borrow a lane");
+                None
+            }
         }
     }
 

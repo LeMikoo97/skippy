@@ -13,3 +13,6 @@ skippy-sys = { path = "../skippy-sys", version = "0.80.0" }
 thiserror = "2"
 
 [dev-dependencies]
+
+[lints]
+workspace = true

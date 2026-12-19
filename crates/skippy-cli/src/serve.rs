@@ -193,7 +193,7 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
             .bind_addr
             .unwrap_or_else(default_public_bind_addr),
     );
-    let mut options = conversion::binary_stage_options(args.stage)?;
+    let (mut options, flush_origin) = conversion::binary_stage_options(args.stage)?;
     // After the stage overrides: a per-model disk budget is a stage setting.
     let disk_cache = crate::disk_cache::from_public_settings_for_model(
         args.public.kv_cache_disk.as_deref(),
@@ -201,9 +201,11 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
         args.public.kv_cache_min_free.as_deref(),
         Some(&options.config),
     )?;
-    args.public
-        .settings
-        .apply_default_shutdown_flush(&mut options.config, disk_cache.is_some());
+    args.public.settings.apply_default_shutdown_flush(
+        &mut options.config,
+        flush_origin,
+        disk_cache.is_some(),
+    );
     args.public
         .settings
         .validate_cache_dependencies(&options.config)?;

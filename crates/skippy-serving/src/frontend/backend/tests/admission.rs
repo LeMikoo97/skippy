@@ -16,10 +16,14 @@ async fn http_admission_waits_for_binary_work_on_the_same_runtime() {
         GenerationAdmissionScheduling::default(),
     ));
     assert!(futures_util::poll!(&mut waiting).is_pending());
-    assert!(
-        backend.runtime.try_lock().is_ok(),
-        "capacity wait must not hold the runtime lock"
-    );
+    // The scheduler can briefly hold the runtime lock while checking for prefix captures.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while backend.runtime.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("capacity wait must not hold the runtime lock");
     drop(binary);
     let admitted = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await

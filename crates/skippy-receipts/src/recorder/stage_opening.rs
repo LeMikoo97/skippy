@@ -35,8 +35,8 @@ use crate::commitment::{
 use crate::layer_tensors::{GGML_F32, decode_f32_bytes};
 use crate::wire::{
     AnchorOpening, BoundaryLeaf, CannotOpen, CannotOpenReason, Challenge, HeadOpening,
-    LayerOpening, LeafOpening, MixingKind, RecurrentOpening, StageOpening, encode_bytes,
-    mixing_bytes, mixing_values,
+    LayerOpening, LeafOpening, MixingKind, RecurrentOpening, SkipResidualOpening, StageOpening,
+    encode_bytes, mixing_bytes, mixing_values,
 };
 
 /// A leaf of the committed tree and its Merkle path.
@@ -98,15 +98,19 @@ fn replay_plan(
     plan: &ReplayPlan,
     scope: ReplayScope<'_>,
 ) -> Result<Replayed> {
+    replay_plan_layers(replayer, plan, &plan.layers, scope)
+}
+
+pub(super) fn replay_plan_layers(
+    replayer: &dyn super::Replayer,
+    plan: &ReplayPlan,
+    layers: &[u32],
+    scope: ReplayScope<'_>,
+) -> Result<Replayed> {
     let mut replayed = Replayed::new();
     for replay in &plan.replays {
-        let values = replayer.replay(
-            plan.seq,
-            &plan.layers,
-            scope,
-            replay.seed.as_ref(),
-            &replay.steps,
-        )?;
+        let values =
+            replayer.replay(plan.seq, layers, scope, replay.seed.as_ref(), &replay.steps)?;
         for (position, layer, values) in values {
             replayed.insert((position, layer), values);
         }
@@ -122,12 +126,20 @@ fn replay_plan(
 fn replay_anchored(
     replayer: &dyn super::Replayer,
     plan: &ReplayPlan,
+    diverged: &Replayed,
     imported: Option<u32>,
 ) -> Result<Replayed> {
-    let committed = replay_plan(replayer, plan, ReplayScope::Committed)?;
+    let mut committed_layers: BTreeSet<u32> = plan.layers.iter().copied().collect();
+    for values in diverged.values() {
+        for &(source_layer, _) in &values.cross_residuals {
+            committed_layers.insert(source_layer);
+        }
+    }
+    let committed_layers: Vec<u32> = committed_layers.into_iter().collect();
+    let committed = replay_plan_layers(replayer, plan, &committed_layers, ReplayScope::Committed)?;
     let mut anchored = Replayed::new();
     for replay in &plan.replays {
-        let anchors = anchors(plan, replay, &committed, imported)?;
+        let anchors = anchors(plan, replay, &committed, diverged, imported)?;
         let values = replayer.replay(
             plan.seq,
             &plan.layers,
@@ -150,6 +162,7 @@ fn anchors(
     plan: &ReplayPlan,
     replay: &Replay,
     committed: &Replayed,
+    diverged: &Replayed,
     imported: Option<u32>,
 ) -> Result<Vec<ReplayAnchor>> {
     let mut anchors = Vec::new();
@@ -177,6 +190,16 @@ fn anchors(
                         decode_f32_bytes(&values.residual_in),
                     ));
                 }
+                if let Some(full) = diverged.get(&(position, layer)) {
+                    for &(source_layer, _) in &full.cross_residuals {
+                        if let Some(source) = committed.get(&(position, source_layer)) {
+                            anchors.push(anchor(
+                                AnchorValue::CrossResidual(source_layer),
+                                decode_f32_bytes(&source.residual_in),
+                            ));
+                        }
+                    }
+                }
                 for mixing in values
                     .mixing
                     .iter()
@@ -198,6 +221,13 @@ fn anchors(
 /// An anchored replay's matmuls and selections with the committed values
 /// of a replay at [`ReplayScope::Committed`].
 fn with_committed_values(mut full: Replayed, committed: Replayed) -> Replayed {
+    for (&(position, _), full_layer) in &mut full {
+        for (source_layer, bytes) in &mut full_layer.cross_residuals {
+            if let Some(source) = committed.get(&(position, *source_layer)) {
+                *bytes = source.residual_in.clone();
+            }
+        }
+    }
     for (key, values) in committed {
         if let Some(full) = full.get_mut(&key) {
             full.residual_in = values.residual_in;
@@ -265,7 +295,7 @@ impl Recorder {
         let opened = match self.open_replayed(challenge, &plan, &positions, &head, &replayed) {
             Err(error) if error.is::<Divergence>() => {
                 let imported = (self.layers.start > 0).then_some(self.layers.start);
-                replayed = replay_anchored(replayer, &plan, imported)?;
+                replayed = replay_anchored(replayer, &plan, &replayed, imported)?;
                 self.open_replayed(challenge, &plan, &positions, &head, &replayed)?
             }
             opened => opened?,
@@ -280,6 +310,7 @@ impl Recorder {
             &challenge.receipt_id,
             &challenge.attention,
             &layers,
+            &plan,
             &replayed,
             replayer,
         )?;
@@ -322,7 +353,13 @@ impl Recorder {
             let mut leaves = Vec::with_capacity(pick.positions.len());
             for &position in &pick.positions {
                 let values = replayed_at(position, pick.layer)?;
-                leaves.push(self.leaf_opening(plan, position, pick.layer, values)?);
+                leaves.push(self.leaf_opening(
+                    &challenge.receipt_id,
+                    plan,
+                    position,
+                    pick.layer,
+                    values,
+                )?);
             }
             layers.push(LayerOpening {
                 layer: pick.layer,
@@ -396,6 +433,7 @@ impl Recorder {
     /// leaves and builds its opening.
     fn leaf_opening(
         &self,
+        receipt_id: &str,
         plan: &ReplayPlan,
         position: u32,
         layer: u32,
@@ -436,6 +474,31 @@ impl Recorder {
         }
         let [residual_in_path, mixing_path, residual_out_path] =
             <[Vec<String>; 3]>::try_from(paths).expect("three leaves");
+        let mut skip_residuals = Vec::with_capacity(values.cross_residuals.len());
+        for (source_layer, bytes) in &values.cross_residuals {
+            let source_layer = *source_layer;
+            if source_layer < start || source_layer >= layer {
+                bail!(
+                    "replay reported cross-layer residual {source_layer} outside {start}..{layer}"
+                );
+            }
+            let skip_token = (source_layer == 0).then(|| plan.tokens[&position]);
+            let slot = residual_slot(source_layer, start);
+            let committed = self.committed_slot(receipt_id, plan, position, slot)?;
+            let leaf = residual_leaf(position, source_layer, skip_token, Some(bytes));
+            if leaf != committed.hash {
+                return Err(Divergence(format!(
+                    "replay diverged from the committed turn at position {position}, layer {layer}: \
+                     cross-layer residual {source_layer} differs"
+                ))
+                .into());
+            }
+            skip_residuals.push(SkipResidualOpening {
+                source_layer,
+                values: encode_bytes(bytes),
+                path: committed.path,
+            });
+        }
         Ok(LeafOpening {
             position,
             residual_in: encode_bytes(&values.residual_in),
@@ -446,6 +509,38 @@ impl Recorder {
             mixing,
             matrices: values.matrices(),
             selections: values.selections.clone(),
+            skip_residuals,
+        })
+    }
+
+    fn committed_slot(
+        &self,
+        receipt_id: &str,
+        plan: &ReplayPlan,
+        position: u32,
+        slot: u64,
+    ) -> Result<Committed> {
+        if let Some(c) = plan.leaves.get(&(position, slot)) {
+            return Ok(Committed {
+                hash: c.hash,
+                path: c.path.clone(),
+            });
+        }
+        if let Some(leaf) = plan.prefix.as_ref().and_then(|p| p.leaf(position, slot)) {
+            return Ok(Committed {
+                hash: leaf,
+                path: Vec::new(),
+            });
+        }
+        let state = self.lock();
+        let turn = self.opening_turn(&state.committed, receipt_id)?;
+        let index = leaf_index(position, slot, turn.position_start, self.slots());
+        Ok(Committed {
+            hash: turn
+                .tree
+                .leaf(index)
+                .context("leaf outside the committed tree")?,
+            path: encode_path(&turn.tree.path(index)?),
         })
     }
 
@@ -607,7 +702,11 @@ impl Recorder {
             planned = replays(turn, &capture, region.as_ref(), segments);
         }
         if !layers.is_empty() {
-            planned.extend(lineage_replays(turn, &lineage));
+            if turn.state.is_some() {
+                planned.extend(self.recurrent_lineage_replays(turn, &state.cells, &lineage)?);
+            } else {
+                planned.extend(lineage_replays(turn, &lineage));
+            }
         }
         share_context(&mut planned);
         let plan = ReplayPlan {

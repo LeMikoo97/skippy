@@ -60,6 +60,68 @@ struct RuntimePrefix {
     selector: Option<ControlToken>,
 }
 
+struct PrefillPrograms {
+    encoder: Option<direct_ane::Program>,
+    prompt: prompt::Compiled,
+    token_rows: Option<body::Embeddings>,
+}
+
+fn compile_prefill(
+    backend: &direct_ane::Backend,
+    spec: &Spec<'_>,
+    scratch: &Path,
+    cache: &Path,
+) -> Result<PrefillPrograms> {
+    let width = spec.encoder.manifest.retained_rows;
+    let joined = if spec.verified_policy.is_some() && !spec.runtime_prefix {
+        match prompt::compile_joined(
+            backend,
+            &spec.encoder,
+            spec.weighted_decoder,
+            &spec.prefix,
+            scratch,
+            cache,
+        ) {
+            Ok(program) => {
+                tracing::trace!(target: "mesh_onnx::sequence_timing", width, "joined encoder prefill ready");
+                Some(program)
+            }
+            Err(error) => {
+                tracing::debug!(%error, "joined encoder prefill unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (encoder, prompt, token_rows) = if let Some(program) = joined {
+        (None, program, None)
+    } else {
+        let encoder = backend.compile_onnx_fp16(&spec.encoder.onnx, scratch, cache)?;
+        if spec.runtime_prefix {
+            let (program, rows) = prompt::compile_runtime_prefix(
+                backend,
+                spec.weighted_decoder,
+                &spec.prefix,
+                scratch,
+                cache,
+            )?;
+            (Some(encoder), program, Some(rows))
+        } else {
+            (
+                Some(encoder),
+                prompt::compile(backend, spec.weighted_decoder, &spec.prefix, scratch, cache)?,
+                None,
+            )
+        }
+    };
+    Ok(PrefillPrograms {
+        encoder,
+        prompt,
+        token_rows,
+    })
+}
+
 impl Compiled {
     pub(crate) fn has_verified(&self) -> bool {
         self.sequence.has_verified()
@@ -77,54 +139,11 @@ impl Compiled {
             "wrong packed encoder width"
         );
         let cache = scratch.join("native-cache");
-        let joined = if spec.verified_policy.is_some() && !spec.runtime_prefix {
-            match prompt::compile_joined(
-                backend,
-                &spec.encoder,
-                spec.weighted_decoder,
-                &spec.prefix,
-                scratch,
-                &cache,
-            ) {
-                Ok(program) => {
-                    tracing::trace!(target: "mesh_onnx::sequence_timing", width, "joined encoder prefill ready");
-                    Some(program)
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "joined encoder prefill unavailable");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let (encoder, mut prefill, prefix_table) = if let Some(program) = joined {
-            (None, program, None)
-        } else {
-            let encoder = backend.compile_onnx_fp16(&spec.encoder.onnx, scratch, &cache)?;
-            if spec.runtime_prefix {
-                let (program, rows) = prompt::compile_runtime_prefix(
-                    backend,
-                    spec.weighted_decoder,
-                    &spec.prefix,
-                    scratch,
-                    &cache,
-                )?;
-                (Some(encoder), program, Some(rows))
-            } else {
-                (
-                    Some(encoder),
-                    prompt::compile(
-                        backend,
-                        spec.weighted_decoder,
-                        &spec.prefix,
-                        scratch,
-                        &cache,
-                    )?,
-                    None,
-                )
-            }
-        };
+        let PrefillPrograms {
+            encoder,
+            prompt: mut prefill,
+            token_rows: prefix_table,
+        } = compile_prefill(backend, &spec, scratch, &cache)?;
         let encoder_output = encoder
             .as_ref()
             .map(|program| {

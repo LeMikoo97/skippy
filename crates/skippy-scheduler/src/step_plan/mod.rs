@@ -20,8 +20,8 @@ pub use cost::{
     MixOrSplit, OnlineStepCost, StepCostModel, StepCostSource, StepCostTerms, StepShape, Ubatch,
 };
 pub use partition::{
-    DynamicStallConfig, Exchange, FinishOrder, MaxHold, OutputBoundHint, PLANNED_PROMPTS,
-    PartitionParams, SetupAwarePartition, StallCap,
+    CacheCapturePolicy, DynamicStallConfig, Exchange, FinishOrder, MaxHold, OutputBoundHint,
+    PLANNED_PROMPTS, PartitionParams, SetupAwarePartition, StallCap,
 };
 pub use plan::{
     CaptureHeld, DecodeRows, Held, HoldReason, PlanError, PlannedCapture, PlannedChunk, StepClass,

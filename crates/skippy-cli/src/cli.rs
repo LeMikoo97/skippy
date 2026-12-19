@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_prefill_policy_matches_mesh_defaults() {
+    fn binary_openai_prefill_policy_matches_mesh_defaults() {
         let cli = Cli::try_parse_from([
             "skippy",
             "serve",
@@ -815,7 +815,10 @@ mod tests {
         assert_eq!(args.openai_adaptive_generation_min_concurrency, None);
         assert_eq!(args.openai_generation_queue_capacity, None);
         assert_eq!(args.openai_generation_admission_timeout_secs, 0);
+    }
 
+    #[test]
+    fn public_openai_prefill_policy_matches_mesh_defaults() {
         let cli = Cli::try_parse_from(["skippy", "serve", "--config", "stage.json"]).unwrap();
 
         let Command::Serve(args) = cli.command else {

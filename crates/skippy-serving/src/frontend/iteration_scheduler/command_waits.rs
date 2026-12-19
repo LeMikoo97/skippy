@@ -4,6 +4,7 @@
 //! so time the runtime sits unused between native calls has a name.
 
 use super::*;
+use crate::runtime_state::CaptureStepOutcome;
 use crate::runtime_state::panic_recovery::try_lock_runtime;
 use skippy_protocol::WaitSessions;
 
@@ -23,11 +24,17 @@ pub(super) fn step_prefix_capture(
     runtime: &mut RuntimeState,
     queue: &VecDeque<DirectIteration>,
     limits: BatchLimits,
-) -> Option<u64> {
+) -> Option<CaptureStepOutcome> {
     match planner {
         Some(planner) => planner.run_capture_step(runtime, queue, limits),
         None => runtime.run_prefix_capture_step(),
     }
+}
+
+#[derive(Default)]
+pub(super) struct CoalesceWork {
+    pub(super) elapsed: Duration,
+    pub(super) first_runtime_operation: Option<Duration>,
 }
 
 impl SchedulerWorker {
@@ -79,7 +86,7 @@ impl SchedulerWorker {
         }
     }
 
-    fn advance_prefix_capture(&mut self) -> Option<u64> {
+    fn advance_prefix_capture(&mut self) -> Option<CaptureStepOutcome> {
         let mut runtime = try_lock_runtime(&self.runtime)?;
         let limits = self.batch_limits();
         step_prefix_capture(
@@ -91,12 +98,11 @@ impl SchedulerWorker {
     }
 
     /// Advance pending checkpoint copies while idle, checking for requests
-    /// before every bounded step. A copying step repeats without pausing; a
-    /// step that ran without copying — an ancestor probe pending on its
-    /// thread — waits briefly for a command and hands control back to the
-    /// scheduler either way, so a command received while waiting runs
-    /// before the next probe check. When no copy can run at all, block for
-    /// commands.
+    /// before every bounded step. A copying, layout, or finished step repeats
+    /// without pausing; only a deferred step — an ancestor probe pending on
+    /// its thread — waits briefly for a command and hands control back to the
+    /// scheduler either way, so a command received while waiting runs before
+    /// the next probe check. When no copy can run at all, block for commands.
     pub(super) fn wait_idle(&mut self) -> bool {
         loop {
             match self.commands.try_recv() {
@@ -109,12 +115,14 @@ impl SchedulerWorker {
                     return true;
                 }
                 Err(std_mpsc::TryRecvError::Empty) => match self.advance_prefix_capture() {
-                    Some(copied) if copied > 0 => {}
+                    Some(
+                        CaptureStepOutcome::Progressed { .. } | CaptureStepOutcome::Finished { .. },
+                    ) => {}
                     // Returning here is what runs a command the wait received:
                     // handling it queued work the scheduler owes, and staying in
                     // this loop would leave it queued until another command
                     // happened to arrive.
-                    Some(_) => {
+                    Some(CaptureStepOutcome::Deferred) => {
                         return self.wait_for_scheduler_command(
                             "stage.scheduler_capture_wait",
                             CAPTURE_STEP_WAIT,
@@ -181,10 +189,51 @@ impl SchedulerWorker {
     /// wave run at once instead of taking a turn of their own, so a request
     /// that is a few milliseconds behind can still submit its prefill in time.
     pub(super) fn coalesce_direct_iterations(&mut self) -> bool {
+        self.coalesce_direct_iterations_with(
+            |commands, timeout| {
+                let wait_started = Instant::now();
+                let received = commands.recv_timeout(timeout);
+                (received, wait_started.elapsed())
+            },
+            |worker, command| {
+                let inline_started = Instant::now();
+                let had_inline_runtime = matches!(command, SchedulerCommand::ExecuteRuntime(_));
+                worker.handle_command(command);
+                let command_time = inline_started.elapsed();
+                let first_admission = worker.admit_into_wave_while_coalescing();
+                CoalesceWork {
+                    elapsed: inline_started.elapsed(),
+                    first_runtime_operation: if had_inline_runtime {
+                        Some(command_time)
+                    } else {
+                        first_admission
+                    },
+                }
+            },
+        )
+    }
+
+    pub(super) fn coalesce_direct_iterations_with<R, H>(
+        &mut self,
+        mut recv_timeout: R,
+        mut handle_inline: H,
+    ) -> bool
+    where
+        R: FnMut(
+            &std_mpsc::Receiver<SchedulerCommand>,
+            Duration,
+        ) -> (
+            Result<SchedulerCommand, std_mpsc::RecvTimeoutError>,
+            Duration,
+        ),
+        H: FnMut(&mut Self, SchedulerCommand) -> CoalesceWork,
+    {
         let Gather { target, window } = self.batch_policy.gather(&BatchView::of(
             &self.direct_iterations,
             self.awaited_sessions(),
-            self.direct_sessions.generating(),
+            self.direct_sessions
+                .generating()
+                .saturating_add(self.scheduled_generating_requests()),
             self.batch_limits(),
         ));
         let queued_before = self.direct_iterations.len();
@@ -197,23 +246,33 @@ impl SchedulerWorker {
             "stage.scheduler_coalesce",
             SpanLevel::Debug,
         );
-        let deadline = Instant::now() + window;
+        let mut remaining = window;
+        let mut excluded_inline_work = false;
         let mut timed_out = false;
         let mut running = true;
         while running && self.direct_iterations.len() < target {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if remaining.is_zero() {
                 timed_out = true;
                 break;
-            };
-            match self.commands.recv_timeout(remaining) {
+            }
+            let (received, wait_elapsed) = recv_timeout(&self.commands, remaining);
+            match received {
                 Ok(SchedulerCommand::Shutdown) => {
                     self.begin_shutdown();
                     self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                     running = false;
                 }
                 Ok(command) => {
-                    self.handle_command(command);
-                    self.admit_into_wave_while_coalescing();
+                    remaining = remaining.saturating_sub(wait_elapsed);
+                    let work = handle_inline(self, command);
+                    let mut charged = work.elapsed;
+                    if !excluded_inline_work
+                        && let Some(runtime_time) = work.first_runtime_operation
+                    {
+                        charged = charged.saturating_sub(runtime_time);
+                        excluded_inline_work = true;
+                    }
+                    remaining = remaining.saturating_sub(charged);
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => timed_out = true,
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => {
@@ -260,11 +319,24 @@ impl SchedulerWorker {
         }
     }
 
+    fn scheduled_generating_requests(&self) -> usize {
+        self.requests
+            .keys()
+            .filter(|id| {
+                self.scheduler.sequence(id).is_some_and(|sequence| {
+                    !sequence.generated_tokens.is_empty()
+                        && sequence.status != skippy_scheduler::SequenceStatus::Preempted
+                })
+            })
+            .count()
+    }
+
     /// Run the cache operations that admit sessions into the wave being
     /// coalesced, while it still has room. Each is a few hundred
     /// microseconds; its request then submits the prefill the wave waits for.
-    fn admit_into_wave_while_coalescing(&mut self) {
+    fn admit_into_wave_while_coalescing(&mut self) -> Option<Duration> {
         self.refresh_cache_wave_sessions();
+        let mut first_operation = None;
         while should_fill_cache_runtime_wave(
             true,
             self.cache_runtime_queue.has_wave_aware_operations(),
@@ -272,9 +344,12 @@ impl SchedulerWorker {
             self.max_direct_batch_size,
         ) {
             self.cache_runtime_queue.advance_turn();
+            let started = Instant::now();
             self.run_cache_runtime_operation();
+            first_operation.get_or_insert_with(|| started.elapsed());
             self.refresh_cache_wave_sessions();
         }
+        first_operation
     }
 
     /// The configured pause between iterations, open to commands; false once

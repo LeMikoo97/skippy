@@ -596,6 +596,14 @@ fn apply_package_profile(
     fill!(mirostat_mode);
     fill!(mirostat_entropy);
     fill!(mirostat_learning_rate);
+    apply_package_optional_samplers(resolved, profile);
+    apply_package_reasoning(resolved, profile);
+}
+
+fn apply_package_optional_samplers(
+    resolved: &mut EmbeddedOpenAiRequestDefaults,
+    profile: &GenerationProfile,
+) {
     if resolved.samplers.is_none() {
         resolved.samplers.clone_from(&profile.samplers);
     }
@@ -625,6 +633,12 @@ fn apply_package_profile(
             threshold: xtc.threshold.unwrap_or(0.1) as f32,
         });
     }
+}
+
+fn apply_package_reasoning(
+    resolved: &mut EmbeddedOpenAiRequestDefaults,
+    profile: &GenerationProfile,
+) {
     if let Some(reasoning) = &profile.reasoning {
         if resolved.reasoning_enabled.is_none() {
             resolved.reasoning_enabled = reasoning.enabled.map(|enabled| match enabled {

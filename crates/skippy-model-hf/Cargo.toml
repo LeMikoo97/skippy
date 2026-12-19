@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Hugging Face model repository integration for Skippy"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [dependencies]
 hex = "0.4"
@@ -34,3 +33,6 @@ tracing = "0.1"
 serial_test = "4"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

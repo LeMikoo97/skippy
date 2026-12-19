@@ -109,67 +109,7 @@ pub fn kv_page_growth(args: KvPageGrowthArgs) -> Result<()> {
     let required_ctx = u32::try_from(total_tokens).context("token budget exceeds u32")?;
     let ctx_size = args.runtime.ctx_size.max(required_ctx);
 
-    let plan = plan_gguf_stage_runtime_plan_for_range(
-        &args.runtime.model,
-        (0, args.runtime.layer_end),
-        ctx_size,
-        1,
-    )
-    .context("failed to derive growth probe stage plan")?;
-    let mut config = RuntimeConfig {
-        stage_index: 0,
-        layer_start: 0,
-        layer_end: args.runtime.layer_end,
-        ctx_size,
-        lane_count: 1,
-        n_batch: args.runtime.n_batch,
-        n_ubatch: args.runtime.n_ubatch,
-        n_threads: None,
-        n_threads_batch: None,
-        n_gpu_layers: args.runtime.n_gpu_layers,
-        mmap: None,
-        mlock: false,
-        repack: false,
-        op_offload: None,
-        no_host_buffer: false,
-        check_tensors: false,
-        direct_io: false,
-        main_gpu: None,
-        split_mode: skippy_runtime::SplitMode::Auto,
-        host_expert_layers: None,
-        recurrent_rollback_tokens: 0,
-        selected_backend_device: None,
-        load_mode: runtime_load_mode(args.runtime.stage_load_mode),
-        projector_path: None,
-        projector_use_gpu: None,
-
-        media_marker: None,
-        image_min_tokens: None,
-        image_max_tokens: None,
-        batch_max_tokens: None,
-        glm_dsa_policy: skippy_runtime::GlmDsaPolicy::Auto,
-        mtp_source: MtpSource::Disabled,
-        resident_tensor_names: Vec::new(),
-        execution_contract: String::new(),
-        activation_import_identities: Vec::new(),
-        activation_import_bindings: Vec::new(),
-        activation_export_identities: Vec::new(),
-        activation_export_bindings: Vec::new(),
-        cache_type_k: GGML_TYPE_F16,
-        cache_type_v: GGML_TYPE_F16,
-        flash_attn_type: runtime_flash_attn(args.runtime.flash_attn),
-        kv_offload: None,
-        kv_unified: None,
-        swa_full: None,
-        kv_pool_tokens: None,
-        kv_lazy_clear: None,
-        kv_release_pages: None,
-        kv_row_attention: None,
-        sample_threads: None,
-    };
-    plan.apply_to(&mut config);
-    let model = StageModel::open(&args.runtime.model, &config)
-        .context("failed to open stage model for KV page growth probe")?;
+    let model = open_growth_model(&args, ctx_size)?;
     let tokens = state_handoff_tokens(&model, &args.runtime.prompt, Some(total_tokens))
         .context("failed to build growth prefix")?;
     if tokens.len() < total_tokens {
@@ -183,22 +123,7 @@ pub fn kv_page_growth(args: KvPageGrowthArgs) -> Result<()> {
         .create_session()
         .context("failed to create growth probe session")?;
 
-    // The real store, so the reported number is the one that ships rather than
-    // a simulation of it. A fresh root per run: leftover segments from an
-    // earlier run would dedupe against this one and flatter the result.
-    let tier_root = std::env::temp_dir().join(format!(
-        "skippy-kv-page-growth-{}-{}",
-        std::process::id(),
-        args.segment_bytes
-    ));
-    let _ = std::fs::remove_dir_all(&tier_root);
-    let tier = L3Tier::open_with_limits(
-        &tier_root,
-        StoreLimits::new(0, 0),
-        "blake3:kv-page-growth".to_string(),
-        usize::try_from(args.segment_bytes).context("segment size exceeds usize")?,
-    )
-    .context("open L3 tier for the probe")?;
+    let (tier_root, tier) = open_growth_tier(args.segment_bytes)?;
     let mut tier_written = 0u64;
 
     let mut seen_digests: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -378,6 +303,90 @@ pub fn kv_page_growth(args: KvPageGrowthArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn open_growth_tier(segment_bytes: u64) -> Result<(std::path::PathBuf, L3Tier)> {
+    // The real store, so the reported number is the one that ships rather than
+    // a simulation of it. A fresh root per run: leftover segments from an
+    // earlier run would dedupe against this one and flatter the result.
+    let tier_root = std::env::temp_dir().join(format!(
+        "skippy-kv-page-growth-{}-{}",
+        std::process::id(),
+        segment_bytes
+    ));
+    let _ = std::fs::remove_dir_all(&tier_root);
+    let tier = L3Tier::open_with_limits(
+        &tier_root,
+        StoreLimits::new(0, 0),
+        "blake3:kv-page-growth".to_string(),
+        usize::try_from(segment_bytes).context("segment size exceeds usize")?,
+    )
+    .context("open L3 tier for the probe")?;
+    Ok((tier_root, tier))
+}
+
+fn open_growth_model(args: &KvPageGrowthArgs, ctx_size: u32) -> Result<StageModel> {
+    let plan = plan_gguf_stage_runtime_plan_for_range(
+        &args.runtime.model,
+        (0, args.runtime.layer_end),
+        ctx_size,
+        1,
+    )
+    .context("failed to derive growth probe stage plan")?;
+    let mut config = RuntimeConfig {
+        stage_index: 0,
+        layer_start: 0,
+        layer_end: args.runtime.layer_end,
+        ctx_size,
+        lane_count: 1,
+        n_batch: args.runtime.n_batch,
+        n_ubatch: args.runtime.n_ubatch,
+        n_threads: None,
+        n_threads_batch: None,
+        n_gpu_layers: args.runtime.n_gpu_layers,
+        mmap: None,
+        mlock: false,
+        repack: false,
+        op_offload: None,
+        no_host_buffer: false,
+        check_tensors: false,
+        direct_io: false,
+        main_gpu: None,
+        split_mode: skippy_runtime::SplitMode::Auto,
+        host_expert_layers: None,
+        recurrent_rollback_tokens: 0,
+        selected_backend_device: None,
+        load_mode: runtime_load_mode(args.runtime.stage_load_mode),
+        projector_path: None,
+        projector_use_gpu: None,
+
+        media_marker: None,
+        image_min_tokens: None,
+        image_max_tokens: None,
+        batch_max_tokens: None,
+        glm_dsa_policy: skippy_runtime::GlmDsaPolicy::Auto,
+        mtp_source: MtpSource::Disabled,
+        resident_tensor_names: Vec::new(),
+        execution_contract: String::new(),
+        activation_import_identities: Vec::new(),
+        activation_import_bindings: Vec::new(),
+        activation_export_identities: Vec::new(),
+        activation_export_bindings: Vec::new(),
+        cache_type_k: GGML_TYPE_F16,
+        cache_type_v: GGML_TYPE_F16,
+        flash_attn_type: runtime_flash_attn(args.runtime.flash_attn),
+        kv_offload: None,
+        kv_unified: None,
+        swa_full: None,
+        kv_pool_tokens: None,
+        kv_lazy_clear: None,
+        kv_release_pages: None,
+        kv_row_attention: None,
+        sample_threads: None,
+    };
+    plan.apply_to(&mut config);
+    StageModel::open(&args.runtime.model, &config)
+        .context("failed to open stage model for KV page growth probe")
 }
 
 fn export_page(

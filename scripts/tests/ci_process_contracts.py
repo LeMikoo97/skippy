@@ -112,6 +112,32 @@ class ProcessGroupContract(unittest.TestCase):
                         if stopper is force_stop:
                             child.wait.assert_called_once_with(timeout=10)
 
+    def test_stop_reaps_a_child_that_exited_before_its_signal_probe(self):
+        # Darwin answers EPERM for a group whose only member just became a zombie,
+        # so the group is gone while no poll has reaped the child yet.
+        for exit_code in (0, 1, -15):
+            with self.subTest(exit_code=exit_code):
+                child = Mock(pid=1234, returncode=None)
+                child.poll.return_value = None
+                child.wait.return_value = exit_code
+                with patch("lib.ci_process.group_alive", side_effect=[True, False]), \
+                        patch("lib.ci_process.graceful_stop"), \
+                        patch("lib.ci_process.force_stop") as forced:
+                    stop(child)
+                child.wait.assert_called_once_with(timeout=10)
+                forced.assert_not_called()
+
+    def test_stop_waits_for_a_group_that_is_still_alive_after_the_signal(self):
+        child = Mock(pid=1234, returncode=None)
+        with patch("lib.ci_process.group_alive", side_effect=[True, True, False]), \
+                patch("lib.ci_process.time.sleep"), \
+                patch("lib.ci_process.graceful_stop") as signalled, \
+                patch("lib.ci_process.force_stop") as forced:
+            stop(child)
+        signalled.assert_called_once_with(child)
+        child.wait.assert_called_once_with(timeout=10)
+        forced.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

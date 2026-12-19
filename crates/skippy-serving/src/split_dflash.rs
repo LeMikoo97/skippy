@@ -249,45 +249,7 @@ pub(crate) fn attach_split_dflash(
         anyhow::bail!("ANE DFlash currently requires a single-stage target GGUF");
     }
     if config.downstream.is_none() {
-        let Some(path) = plan.draft_model_path.as_deref() else {
-            return Ok(None);
-        };
-        if !path.is_file() {
-            tracing::warn!(
-                draft = %path.display(),
-                "split DFlash draft is not on this node; serving without speculation"
-            );
-            return Ok(None);
-        }
-        let target_config =
-            crate::runtime_state::runtime_config_from_stage_config(config, overrides)?;
-        let options = DFlashDraftOptions {
-            max_draft_tokens: plan.max_draft_tokens,
-            n_gpu_layers: plan.draft_n_gpu_layers,
-            device: draft_device_on_this_node(plan.draft_device.as_deref()),
-        };
-        let info = runtime
-            .model
-            .attach_dflash_draft(path, &options, &target_config)
-            .with_context(|| format!("attach split DFlash draft {}", path.display()))?;
-        tracing::info!(
-            stage = config.stage_id,
-            variant = info.variant.as_str(),
-            max_draft_tokens = info.max_draft_tokens,
-            target_layers = ?info.target_layer_ids,
-            "split DFlash draft attached on the final stage"
-        );
-        let context_window = skippy_model_artifact::gguf::scan_gguf_dflash_context_window(path);
-        tracing::info!(
-            stage = config.stage_id,
-            context_window = ?context_window,
-            "split DFlash draft attention reach: earlier stages send feature rows only within it"
-        );
-        return Ok(Some(SplitDFlashAttached {
-            target_layers: info.target_layer_ids.clone(),
-            context_window,
-            feature_encodings: skippy_runtime::DFlashFeatureEncoding::READABLE.to_vec(),
-        }));
+        return attach_final_stage_dflash(runtime, config, overrides, plan);
     }
     let layers = runtime.model.attach_dflash_capture(
         &plan.target_layers,
@@ -301,6 +263,61 @@ pub(crate) fn attach_split_dflash(
         "split DFlash target-layer capture attached"
     );
     Ok(None)
+}
+
+fn attach_final_stage_dflash(
+    runtime: &mut RuntimeState,
+    config: &StageConfig,
+    overrides: &RuntimeLaunchOverrides,
+    plan: &SplitDFlashStage,
+) -> Result<Option<SplitDFlashAttached>> {
+    let Some(path) = plan.draft_model_path.as_deref() else {
+        return Ok(None);
+    };
+    if !path.is_file() {
+        tracing::warn!(
+            draft = %path.display(),
+            "split DFlash draft is not on this node; serving without speculation"
+        );
+        return Ok(None);
+    }
+    let target_config = crate::runtime_state::runtime_config_from_stage_config(config, overrides)?;
+    let options = DFlashDraftOptions {
+        max_draft_tokens: plan.max_draft_tokens,
+        n_gpu_layers: plan.draft_n_gpu_layers,
+        device: draft_device_on_this_node(plan.draft_device.as_deref()),
+    };
+    let info = runtime
+        .model
+        .attach_dflash_draft(path, &options, &target_config)
+        .with_context(|| format!("attach split DFlash draft {}", path.display()))?;
+    let context_window = report_final_stage_dflash(config, path, &info);
+    Ok(Some(SplitDFlashAttached {
+        target_layers: info.target_layer_ids.clone(),
+        context_window,
+        feature_encodings: skippy_runtime::DFlashFeatureEncoding::READABLE.to_vec(),
+    }))
+}
+
+fn report_final_stage_dflash(
+    config: &StageConfig,
+    path: &std::path::Path,
+    info: &skippy_runtime::DFlashDraftInfo,
+) -> Option<u32> {
+    tracing::info!(
+        stage = config.stage_id,
+        variant = info.variant.as_str(),
+        max_draft_tokens = info.max_draft_tokens,
+        target_layers = ?info.target_layer_ids,
+        "split DFlash draft attached on the final stage"
+    );
+    let context_window = skippy_model_artifact::gguf::scan_gguf_dflash_context_window(path);
+    tracing::info!(
+        stage = config.stage_id,
+        context_window = ?context_window,
+        "split DFlash draft attention reach: earlier stages send feature rows only within it"
+    );
+    context_window
 }
 
 /// The configured draft device when this node has it. The device is named on

@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Validated source checkpoint metadata and tensor access for Skippy"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [dependencies]
@@ -20,3 +19,6 @@ skippy-package-format = { path = "../skippy-package-format", version = "0.80.0" 
 
 sha2.workspace = true
 libc = "0.2"
+
+[lints]
+workspace = true

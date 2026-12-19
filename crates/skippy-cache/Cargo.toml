@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Cache primitives for Skippy staged runtime serving"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [lib]
 name = "skippy_cache"
@@ -41,3 +40,6 @@ cachegen-spike = ["dep:cubecl", "cubecl/cpu", "cubecl/wgpu"]
 [[example]]
 name = "cachegen_cubecl_spike"
 required-features = ["cachegen-spike"]
+
+[lints]
+workspace = true

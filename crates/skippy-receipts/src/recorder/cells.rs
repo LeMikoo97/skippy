@@ -92,6 +92,9 @@ pub struct KvCell {
     pub cell: u32,
 }
 
+/// An ordered chain of runs leading back to a checkpoint state (or position 0).
+pub(super) type RecurrentLineageChain = (Vec<Lineage>, Option<Arc<[u8]>>);
+
 /// One cell a sequence holds below a turn's first position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefixCell {
@@ -154,6 +157,11 @@ pub(crate) struct Lineage {
     pub col: usize,
     /// The first position the ubatch computed for the column's sequence.
     pub first: i32,
+    /// One past the last position the ubatch computed for the column's sequence.
+    pub end: i32,
+    /// Recurrent state before `first`, when this run started a turn after
+    /// position 0 on a hybrid stage.
+    pub start_state: Option<Arc<[u8]>>,
     pub leaves: Arc<[Hash]>,
 }
 
@@ -305,10 +313,22 @@ impl CellMirror {
     /// A ubatch wrote each column's position into its cell; whatever the
     /// cells held before is gone. `committed` holds what the stage committed
     /// in each column, `None` where the recorder could not hash it.
+    #[cfg(test)]
     pub fn write_ubatch(
         &mut self,
         record: &Arc<UbatchRecord>,
         committed: Vec<Option<ColumnLeaves>>,
+    ) {
+        self.write_ubatch_with_states(record, committed, &BTreeMap::new());
+    }
+
+    /// [`Self::write_ubatch`], also attaching starting recurrent states for
+    /// sequences beginning a turn after position 0 on a hybrid stage.
+    pub fn write_ubatch_with_states(
+        &mut self,
+        record: &Arc<UbatchRecord>,
+        committed: Vec<Option<ColumnLeaves>>,
+        start_states: &BTreeMap<i32, Arc<[u8]>>,
     ) {
         let mut columns: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
         for (col, &seq) in record.seq.iter().enumerate() {
@@ -333,6 +353,7 @@ impl CellMirror {
                 cols.len(),
                 first..last + 1,
                 appends.then_some(shape.stamp),
+                start_states.get(&seq).cloned(),
             );
             for col in cols {
                 let cell = Cell {
@@ -705,28 +726,43 @@ impl CellMirror {
     }
 
     /// Fails unless every cell of `prefix` still holds what it held when
-    /// the prefix was taken, with the ubatch that computed it.
-    pub fn check_lineage(&self, prefix: &TurnPrefix) -> Result<()> {
+    /// the prefix was taken, with the ubatch that computed it. On a recurrent
+    /// stage, also verifies that every position can be replayed from position 0
+    /// or a recorded starting recurrent state without crossing a mid-ubatch cut.
+    pub fn check_lineage(&self, prefix: &TurnPrefix, recurrent: bool) -> Result<()> {
+        let mut prev_run: Option<(u64, i32)> = None;
         for (cell, position) in prefix.cells.iter().zip(&prefix.positions) {
-            let run = match self.cells.get(&(cell.stream, cell.cell)) {
+            let (run_id, run) = match self.cells.get(&(cell.stream, cell.cell)) {
                 Some(held)
                     if held.pos == cell.pos
                         && held.committed.as_ref().is_some_and(|committed| {
                             committed.cell == cell.digest && &committed.position == position
                         }) =>
                 {
-                    self.runs.get(held.run)
+                    (held.run, self.runs.get(held.run))
                 }
                 _ => bail!(
                     "the cell of position {} of the cached prefix was written again",
                     cell.pos
                 ),
             };
-            ensure!(
-                run.is_some_and(|run| run.record.is_some()),
-                "the ubatch that wrote position {} of the cached prefix is no longer held",
-                cell.pos
-            );
+            let Some(run) = run.filter(|run| run.record.is_some()) else {
+                bail!(
+                    "the ubatch that wrote position {} of the cached prefix is no longer held",
+                    cell.pos
+                );
+            };
+            if recurrent && prev_run.is_none_or(|(id, _)| id != run_id) {
+                let starts_fresh = run.positions.start == 0 || run.start_state.is_some();
+                let continues_whole =
+                    prev_run.is_some_and(|(_, prev_end)| prev_end == run.positions.start);
+                ensure!(
+                    starts_fresh || continues_whole,
+                    "position {} of the cached prefix has no replayable recurrent state checkpoint",
+                    cell.pos
+                );
+                prev_run = Some((run_id, run.positions.end));
+            }
         }
         Ok(())
     }
@@ -754,8 +790,52 @@ impl CellMirror {
             record: run.record.clone().ok_or(CellRecord::Dropped)?,
             col: held.col as usize,
             first: run.positions.start,
+            end: run.positions.end,
+            start_state: run.start_state.clone(),
             leaves: committed.leaves.clone(),
         })
+    }
+
+    /// The ordered chain of runs needed to replay `target_pos` of `prefix` on
+    /// a recurrent stage: walks backward from `target_pos` to the nearest run
+    /// that either holds a starting recurrent state checkpoint or begins at
+    /// position 0 (zero initial state).
+    pub(super) fn recurrent_lineage_chain(
+        &self,
+        prefix: &TurnPrefix,
+        target_pos: u32,
+    ) -> std::result::Result<RecurrentLineageChain, (PrefixCell, CellRecord)> {
+        let mut chain = Vec::new();
+        let mut cur_pos = target_pos;
+        loop {
+            let at = cur_pos as usize;
+            let cell = prefix.cells[at];
+            let pos_hash = &prefix.positions[at];
+            let found = self.lineage(&cell, pos_hash).map_err(|r| (cell, r))?;
+            if let Some(next) = chain.last() {
+                let next: &Lineage = next;
+                if found.end != next.first {
+                    return Err((cell, CellRecord::Unknown));
+                }
+            }
+            if let Some(state) = found.start_state.clone() {
+                chain.push(found);
+                chain.reverse();
+                return Ok((chain, Some(state)));
+            }
+            if found.first == 0 {
+                chain.push(found);
+                chain.reverse();
+                return Ok((chain, None));
+            }
+            let prev = found
+                .first
+                .checked_sub(1)
+                .and_then(|p| u32::try_from(p).ok())
+                .ok_or((cell, CellRecord::Unknown))?;
+            chain.push(found);
+            cur_pos = prev;
+        }
     }
 }
 

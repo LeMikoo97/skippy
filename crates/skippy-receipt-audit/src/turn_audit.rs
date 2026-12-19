@@ -449,16 +449,25 @@ fn signed_rows(
 pub fn claimed_layer_count(claimed_model: &std::path::Path) -> Result<u32> {
     let meta = skippy_model_artifact::gguf::scan_gguf_compact_meta(claimed_model)
         .with_context(|| format!("read GGUF metadata {}", claimed_model.display()))?;
+    if meta.layer_loop().is_some() {
+        let visits = meta
+            .executed_layer_visit_count()
+            .context("the claimed GGUF names no valid looped layer visits")?;
+        return u32::try_from(visits).context("executed layer visits exceed u32");
+    }
     meta.executable_layer_count()
         .context("the claimed GGUF names no executable layers")
 }
 
-/// Weight bytes of each executable layer, which a challenge draws from.
+/// Weight bytes of each executable layer (or executed visit for a looped model),
+/// which a challenge draws from.
 pub(crate) fn executable_layer_bytes(weights: &WeightFile, layer_count: u32) -> BTreeMap<u32, u64> {
-    weights
-        .layer_bytes()
-        .into_iter()
-        .filter(|(layer, _)| *layer < layer_count)
+    let physical = weights.layer_bytes();
+    (0..layer_count)
+        .filter_map(|visit| {
+            let phys = weights.physical_layer_of_visit(visit);
+            physical.get(&phys).map(|&bytes| (visit, bytes))
+        })
         .collect()
 }
 

@@ -136,6 +136,7 @@ fn a_value_that_is_not_a_number_is_the_nodes_fault() {
                         layer: 1,
                         head: 0,
                         partials: encode_f32(&[0.0, bad, 1.0]),
+                        sparse: None,
                     }];
                 }),
             ),

@@ -86,6 +86,9 @@ pub struct EmbeddedServerStatus {
     /// With those layers: the feature-row encodings the stage reads, by
     /// name. Empty from a stage that drafts nothing.
     pub split_dflash_feature_encodings: Vec<String>,
+    /// Backend reported by this stage's active inference-receipt recorder,
+    /// or `None` when receipt recording is off or did not start.
+    pub receipts_backend: Option<String>,
 }
 
 /// Embedded runtime configuration. Set `local_stream_mode` to
@@ -247,6 +250,7 @@ impl SkippyRuntimeHandle {
                 n_threads_batch: options.n_threads_batch,
                 mtp_source: options.mtp_source,
                 recurrent_rollback_tokens: options.recurrent_rollback_tokens,
+                receipts_enabled: options.receipts.is_some(),
             },
             options.session_lifecycle_observer.clone(),
         )?
@@ -308,6 +312,7 @@ impl SkippyRuntimeHandle {
                 n_threads_batch: options.n_threads_batch,
                 mtp_source: options.mtp_source,
                 recurrent_rollback_tokens: options.recurrent_rollback_tokens,
+                receipts_enabled: options.receipts.is_some(),
             },
             model_open_events.as_ref(),
             options.session_lifecycle_observer.clone(),
@@ -467,6 +472,7 @@ struct ServerHandleState {
     split_dflash_target_layers: Option<Vec<u32>>,
     split_dflash_context_window: Option<u32>,
     split_dflash_feature_encodings: Vec<String>,
+    receipts_backend: Option<String>,
 }
 
 impl EmbeddedServerHandle {
@@ -484,6 +490,7 @@ impl EmbeddedServerHandle {
             split_dflash_target_layers: status.split_dflash_target_layers.clone(),
             split_dflash_context_window: status.split_dflash_context_window,
             split_dflash_feature_encodings: status.split_dflash_feature_encodings.clone(),
+            receipts_backend: status.receipts_backend.clone(),
         }
     }
 
@@ -578,6 +585,7 @@ pub fn start_inference_router(bind_addr: SocketAddr, router: Router) -> Embedded
         split_dflash_target_layers: None,
         split_dflash_context_window: None,
         split_dflash_feature_encodings: Vec::new(),
+        receipts_backend: None,
     }));
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task_status = status.clone();
@@ -719,6 +727,7 @@ pub fn start_binary_stage_with_sessions(
         split_dflash_target_layers: None,
         split_dflash_context_window: None,
         split_dflash_feature_encodings: Vec::new(),
+        receipts_backend: None,
     }));
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task_status = status.clone();
@@ -732,12 +741,13 @@ pub fn start_binary_stage_with_sessions(
                 async move {
                     let _ = shutdown_rx.await;
                 },
-                move |input, output, split_dflash_attached| {
+                move |input, output, split_dflash_attached, receipts_backend| {
                     publish_binary_stage_boundaries(
                         &boundary_status,
                         input,
                         output,
                         split_dflash_attached,
+                        receipts_backend,
                     );
                 },
             ),
@@ -757,6 +767,7 @@ fn publish_binary_stage_boundaries(
     input: Option<ActivationBoundaryDesc>,
     output: Option<ActivationBoundaryDesc>,
     split_dflash_attached: Option<crate::split_dflash::SplitDFlashAttached>,
+    receipts_backend: Option<String>,
 ) {
     let mut status = status.lock().expect("server status lock poisoned");
     status.input_activation_boundary = input;
@@ -776,6 +787,7 @@ fn publish_binary_stage_boundaries(
         .unwrap_or_default();
     status.split_dflash_target_layers =
         split_dflash_attached.map(|attached| attached.target_layers);
+    status.receipts_backend = receipts_backend;
     if status.state == EmbeddedState::Starting {
         status.state = EmbeddedState::Ready;
     }
@@ -802,6 +814,7 @@ where
         split_dflash_target_layers: None,
         split_dflash_context_window: None,
         split_dflash_feature_encodings: Vec::new(),
+        receipts_backend: None,
     }));
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task_status = status.clone();
@@ -1025,6 +1038,7 @@ mod tests {
             split_dflash_target_layers: None,
             split_dflash_context_window: None,
             split_dflash_feature_encodings: Vec::new(),
+            receipts_backend: None,
         }));
         let boundary = crate::test_activation::boundary_f32(1024);
 
@@ -1033,6 +1047,7 @@ mod tests {
             assert_eq!(status.state, EmbeddedState::Starting);
             assert!(status.input_activation_boundary.is_none());
             assert!(status.output_activation_boundary.is_none());
+            assert!(status.receipts_backend.is_none());
         }
 
         publish_binary_stage_boundaries(
@@ -1044,6 +1059,7 @@ mod tests {
                 context_window: Some(2048),
                 feature_encodings: vec![skippy_runtime::DFlashFeatureEncoding::Q4],
             }),
+            Some("CUDA0".to_string()),
         );
 
         let status = status.lock().expect("server status lock poisoned");
@@ -1056,6 +1072,7 @@ mod tests {
             status.split_dflash_feature_encodings,
             vec!["q4".to_string()]
         );
+        assert_eq!(status.receipts_backend.as_deref(), Some("CUDA0"));
     }
 
     /// A ready handle over a modelless runtime.

@@ -2092,6 +2092,33 @@ mod tests {
         );
 
         let child = tier.store().load_manifest(&child_key).expect("child");
+        assert_child_delta_manifest(&parent, &parent_key, &child);
+
+        let location = tier
+            .locate_longest(namespace, &tokens(200), 4)
+            .expect("locate")
+            .expect("child located");
+        assert_eq!(location.manifest_key, child_key);
+        let fill = tier.load(&location).expect("load child");
+        assert!(fill.chained);
+        assert_eq!(fill.token_count, 200);
+        let full = kv_payload(2, 200, 16, 16);
+        let loaded = fill.payload.kv_bytes().unwrap().unwrap().into_owned();
+        let expected = full.kv_bytes().unwrap().unwrap().into_owned();
+        let first = loaded
+            .iter()
+            .zip(&expected)
+            .position(|(left, right)| left != right);
+        assert_eq!(loaded, expected, "first difference at {first:?}");
+
+        assert_grandchild_inherits_windows(&tier, namespace, window, &location);
+    }
+
+    fn assert_child_delta_manifest(
+        parent: &HandoffManifest,
+        parent_key: &str,
+        child: &HandoffManifest,
+    ) {
         let chain = child.chain.as_ref().expect("chained");
         assert_eq!(chain.parent_payload_digest, parent_key);
         assert_eq!(chain.parent_token_count, 100);
@@ -2136,28 +2163,18 @@ mod tests {
         assert_eq!(child.segments[0].meta_json.as_deref(), Some("k:0:0:0"));
         assert_eq!(child.segments[1].meta_json.as_deref(), Some("k:0:0:64"));
         assert_eq!(child.segments[3].meta_json.as_deref(), Some("k:0:0:192"));
+    }
 
-        let location = tier
-            .locate_longest(namespace, &tokens(200), 4)
-            .expect("locate")
-            .expect("child located");
-        assert_eq!(location.manifest_key, child_key);
-        let fill = tier.load(&location).expect("load child");
-        assert!(fill.chained);
-        assert_eq!(fill.token_count, 200);
-        let full = kv_payload(2, 200, 16, 16);
-        let loaded = fill.payload.kv_bytes().unwrap().unwrap().into_owned();
-        let expected = full.kv_bytes().unwrap().unwrap().into_owned();
-        let first = loaded
-            .iter()
-            .zip(&expected)
-            .position(|(left, right)| left != right);
-        assert_eq!(loaded, expected, "first difference at {first:?}");
-
+    fn assert_grandchild_inherits_windows(
+        tier: &L3Tier,
+        namespace: &str,
+        window: u64,
+        location: &L3Location,
+    ) {
         // The child is an ancestor in turn: a grandchild inherits its windows
         // and chains onto its key.
         let from = tier
-            .delta_capture_start(&location, window, 4)
+            .delta_capture_start(location, window, 4)
             .expect("probe child")
             .expect("child extends");
         assert_eq!(from, 192);
@@ -2169,7 +2186,7 @@ mod tests {
                 runtime_kv_desc(0, 300, 300 * 64),
                 ChainedDelta {
                     delta: &kv_geometry(2, 300 - from, 16, 16, window),
-                    parent: &ChainRef::for_ancestor(&location),
+                    parent: &ChainRef::for_ancestor(location),
                 },
                 None,
             )

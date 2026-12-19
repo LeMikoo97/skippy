@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use skippy_cache::ExactStatePayload;
@@ -20,6 +20,40 @@ use resident_preference::DurableRestoreLookup;
 pub(crate) use resident_preference::PreparedExactStateRestore;
 mod restore;
 mod snapshot_headroom;
+
+/// A cold sample can close the restore gate to the requests that would
+/// teach it about the warm tier. Allow one new sample per stage per interval.
+const RESTORE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Default)]
+pub(super) struct RestoreProbe {
+    next: Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
+impl RestoreProbe {
+    fn admits_restore(
+        &self,
+        cost: &OnlineStepCost,
+        shape: &CacheRestoreShape,
+        prefill_tokens: usize,
+        prompt_tokens: usize,
+        now: Instant,
+    ) -> bool {
+        if restore_beats_prefill(cost, shape, prefill_tokens, prompt_tokens) {
+            return true;
+        }
+        let mut next = self
+            .next
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let due = next.get_or_insert_with(|| now + RESTORE_PROBE_INTERVAL);
+        if now < *due {
+            return false;
+        }
+        *due = now + RESTORE_PROBE_INTERVAL;
+        true
+    }
+}
 
 /// The gate a restore passes: predicted faster than prefilling the
 /// `prefill_tokens` it covers, at the context depth the request reaches
@@ -297,118 +331,19 @@ impl KvStageIntegration {
             };
             let token_count = lookup.stored_tokens.len() as u64;
             let lookup_ms = lookup_started.elapsed().as_secs_f64() * 1000.0;
-            let mut reconstruct_ms = 0.0;
-            let mut reconstruct_bytes = 0u64;
-            let mut reconstruct_blocks = 0usize;
-            let mut kv_import_ms = 0.0;
-            let mut recurrent_import_ms = 0.0;
-            let mut deterministic_failure = false;
-            let restore_result = (|| -> Result<bool> {
-                match lookup.value.payload.kind().into() {
-                    StagePrefixCachePayload::FullState => {
-                        let (full_state, stats) = lookup
-                            .value
-                            .payload
-                            .full_state_bytes_timed()
-                            .context("reconstruct cached full-state payload")
-                            .map_err(|error| {
-                                mark_deterministic_failure(&mut deterministic_failure, error)
-                            })?;
-                        if full_state.is_empty() {
-                            deterministic_failure = true;
-                            return Err(anyhow::anyhow!("cached full-state payload is empty"));
-                        }
-                        add_reconstruct_stats(
-                            &mut reconstruct_ms,
-                            &mut reconstruct_bytes,
-                            &mut reconstruct_blocks,
-                            stats,
-                        );
-                        let import_started = Instant::now();
-                        runtime.import_full_state_for_token_count(
-                            session_id,
-                            full_state.as_ref(),
-                            token_count,
-                        )?;
-                        kv_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
-                    }
-                    StagePrefixCachePayload::KvRecurrent => {
-                        if let Some((kv, stats)) = lookup
-                            .value
-                            .payload
-                            .kv_bytes_timed()
-                            .context("reconstruct cached KV payload")
-                            .map_err(|error| {
-                                mark_deterministic_failure(&mut deterministic_failure, error)
-                            })?
-                        {
-                            add_reconstruct_stats(
-                                &mut reconstruct_ms,
-                                &mut reconstruct_bytes,
-                                &mut reconstruct_blocks,
-                                stats,
-                            );
-                            if let Some(desc) = lookup.value.extra.kv_desc.as_ref() {
-                                desc.validate_payload(kv.len()).map_err(|error| {
-                                    mark_deterministic_failure(&mut deterministic_failure, error)
-                                })?;
-                                if desc.token_start != 0 || desc.token_count != token_count {
-                                    deterministic_failure = true;
-                                    return Err(anyhow::anyhow!(
-                                        "cached KV page token range mismatch for exact-state checkpoint"
-                                    ));
-                                }
-                                let import_started = Instant::now();
-                                runtime.import_kv_page(session_id, desc, kv.as_ref())?;
-                                kv_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
-                            } else if !kv.is_empty() {
-                                deterministic_failure = true;
-                                return Err(anyhow::anyhow!(
-                                    "cached KV payload is missing its descriptor"
-                                ));
-                            }
-                        }
-                        let (recurrent, stats) = lookup
-                            .value
-                            .payload
-                            .recurrent_state_bytes_timed()
-                            .context("reconstruct cached recurrent payload")
-                            .map_err(|error| {
-                                mark_deterministic_failure(&mut deterministic_failure, error)
-                            })?;
-                        if recurrent.is_empty() && !self.dense_without_recurrent {
-                            deterministic_failure = true;
-                            return Err(anyhow::anyhow!("cached recurrent-state payload is empty"));
-                        }
-                        add_reconstruct_stats(
-                            &mut reconstruct_ms,
-                            &mut reconstruct_bytes,
-                            &mut reconstruct_blocks,
-                            stats,
-                        );
-                        let import_started = Instant::now();
-                        if recurrent.is_empty() {
-                            // Known-dense model: there is no snapshot to
-                            // import, only a position to finalize.
-                            runtime.set_session_position(session_id, token_count)?;
-                        } else {
-                            runtime.import_recurrent_state_for_token_count(
-                                session_id,
-                                recurrent.as_ref(),
-                                token_count,
-                            )?;
-                        }
-                        recurrent_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
-                    }
-                    _ => return Ok(false),
-                }
-                Ok(true)
-            })();
+            let mut stats = RadixImportStats::default();
+            let restore_result = self.import_radix_payload(
+                runtime,
+                session_id,
+                token_count,
+                &lookup.value,
+                &mut stats,
+            );
             let restored_payload = match restore_result {
                 Ok(restored_payload) => restored_payload,
                 Err(error) => {
                     drop(lease);
-                    if deterministic_failure
+                    if stats.deterministic_failure
                         && let Err(quarantine_error) = self.quarantine_exact_state_entry(
                             &identity.namespace,
                             &lookup.stored_tokens,
@@ -484,12 +419,12 @@ impl KvStageIntegration {
                 payload_kind: lookup.value.payload.kind(),
                 logical_bytes: lookup.logical_bytes,
                 entries,
-                reconstruct_ms,
-                reconstruct_bytes,
-                reconstruct_blocks,
+                reconstruct_ms: stats.reconstruct_ms,
+                reconstruct_bytes: stats.reconstruct_bytes,
+                reconstruct_blocks: stats.reconstruct_blocks,
                 lookup_ms,
-                kv_import_ms,
-                recurrent_import_ms,
+                kv_import_ms: stats.kv_import_ms,
+                recurrent_import_ms: stats.recurrent_import_ms,
                 source: "radix",
                 fill_ms: 0.0,
                 rewarm_enqueued: promotion_enqueued,
@@ -497,6 +432,112 @@ impl KvStageIntegration {
             return restore::finish_restore(runtime, session_id, identity, restored);
         }
         Ok(None)
+    }
+
+    fn import_radix_payload(
+        &self,
+        runtime: &mut RuntimeState,
+        session_id: &str,
+        token_count: u64,
+        entry: &super::RadixExactEntry,
+        stats: &mut RadixImportStats,
+    ) -> Result<bool> {
+        match entry.payload.kind().into() {
+            StagePrefixCachePayload::FullState => {
+                let (full_state, reconstruction) = entry
+                    .payload
+                    .full_state_bytes_timed()
+                    .context("reconstruct cached full-state payload")
+                    .map_err(|error| {
+                        mark_deterministic_failure(&mut stats.deterministic_failure, error)
+                    })?;
+                if full_state.is_empty() {
+                    stats.deterministic_failure = true;
+                    return Err(anyhow::anyhow!("cached full-state payload is empty"));
+                }
+                add_reconstruct_stats(
+                    &mut stats.reconstruct_ms,
+                    &mut stats.reconstruct_bytes,
+                    &mut stats.reconstruct_blocks,
+                    reconstruction,
+                );
+                let import_started = Instant::now();
+                runtime.import_full_state_for_token_count(
+                    session_id,
+                    full_state.as_ref(),
+                    token_count,
+                )?;
+                stats.kv_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            StagePrefixCachePayload::KvRecurrent => {
+                if let Some((kv, reconstruction)) = entry
+                    .payload
+                    .kv_bytes_timed()
+                    .context("reconstruct cached KV payload")
+                    .map_err(|error| {
+                        mark_deterministic_failure(&mut stats.deterministic_failure, error)
+                    })?
+                {
+                    add_reconstruct_stats(
+                        &mut stats.reconstruct_ms,
+                        &mut stats.reconstruct_bytes,
+                        &mut stats.reconstruct_blocks,
+                        reconstruction,
+                    );
+                    if let Some(desc) = entry.extra.kv_desc.as_ref() {
+                        desc.validate_payload(kv.len()).map_err(|error| {
+                            mark_deterministic_failure(&mut stats.deterministic_failure, error)
+                        })?;
+                        if desc.token_start != 0 || desc.token_count != token_count {
+                            stats.deterministic_failure = true;
+                            return Err(anyhow::anyhow!(
+                                "cached KV page token range mismatch for exact-state checkpoint"
+                            ));
+                        }
+                        let import_started = Instant::now();
+                        runtime.import_kv_page(session_id, desc, kv.as_ref())?;
+                        stats.kv_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
+                    } else if !kv.is_empty() {
+                        stats.deterministic_failure = true;
+                        return Err(anyhow::anyhow!(
+                            "cached KV payload is missing its descriptor"
+                        ));
+                    }
+                }
+                let (recurrent, reconstruction) = entry
+                    .payload
+                    .recurrent_state_bytes_timed()
+                    .context("reconstruct cached recurrent payload")
+                    .map_err(|error| {
+                        mark_deterministic_failure(&mut stats.deterministic_failure, error)
+                    })?;
+                if recurrent.is_empty() && !self.dense_without_recurrent {
+                    stats.deterministic_failure = true;
+                    return Err(anyhow::anyhow!("cached recurrent-state payload is empty"));
+                }
+                add_reconstruct_stats(
+                    &mut stats.reconstruct_ms,
+                    &mut stats.reconstruct_bytes,
+                    &mut stats.reconstruct_blocks,
+                    reconstruction,
+                );
+                let import_started = Instant::now();
+                if recurrent.is_empty() {
+                    // Known-dense model: there is no snapshot to
+                    // import, only a position to finalize.
+                    runtime.set_session_position(session_id, token_count)?;
+                } else {
+                    runtime.import_recurrent_state_for_token_count(
+                        session_id,
+                        recurrent.as_ref(),
+                        token_count,
+                    )?;
+                }
+                stats.recurrent_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     fn quarantine_exact_state_entry(
@@ -1009,7 +1050,8 @@ impl KvStageIntegration {
     /// Whether the record is worth restoring for this request, by the
     /// scheduler's step cost model: a restore predicted slower than
     /// prefilling the tokens it covers is skipped, and the record stays in
-    /// place for a request it does help. Every restore proceeds without a
+    /// place for a request it does help. A bounded probe lets a past refusal
+    /// be reconsidered as the tier warms up. Every restore proceeds without a
     /// step policy, and the load below reports a missing or foreign manifest
     /// as a miss. The record's shape is the one the prepare phase read off
     /// the manifest, so this decision never reads the disk under the
@@ -1031,9 +1073,8 @@ impl KvStageIntegration {
         // steps, on this same thread.
         let cost = published
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        restore_beats_prefill(
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.restore_probe.admits_restore(
             &cost,
             &CacheRestoreShape {
                 bytes: shape.bytes,
@@ -1041,6 +1082,7 @@ impl KvStageIntegration {
             },
             prefill_tokens,
             prompt_tokens,
+            Instant::now(),
         )
     }
 
@@ -1107,105 +1149,11 @@ impl KvStageIntegration {
                 .and_then(|json| serde_json::from_str(json).ok())
         });
         let lookup_ms = lookup_started.elapsed().as_secs_f64() * 1000.0;
-        let mut kv_import_ms = 0.0;
-        let mut recurrent_import_ms = 0.0;
-        match fill.payload.kind().into() {
-            StagePrefixCachePayload::FullState => {
-                let (full_state, _) = fill
-                    .payload
-                    .full_state_bytes_timed()
-                    .context("reconstruct L3 full-state payload")?;
-                if full_state.is_empty() {
-                    return Ok(None);
-                }
-                let import_started = Instant::now();
-                runtime.import_full_state_for_token_count(
-                    session_id,
-                    full_state.as_ref(),
-                    token_count,
-                )?;
-                kv_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
-            }
-            StagePrefixCachePayload::KvRecurrent => {
-                // Every check runs before the first import. Once bytes have
-                // gone into the session, the only acceptable exit is `Err`,
-                // which the transaction rolls back; an `Ok(None)` after a
-                // partial import would hand a dirty lane to cold prefill.
-                let kv = fill
-                    .payload
-                    .kv_bytes()
-                    .context("reconstruct L3 KV payload")?;
-                let recurrent = fill
-                    .payload
-                    .recurrent_state_bytes()
-                    .context("reconstruct L3 recurrent payload")?;
-                if !self.native_components_are_complete(
-                    kv.as_ref().map_or(0, |bytes| bytes.len() as u64),
-                    recurrent.len() as u64,
-                    kv_desc.is_some(),
-                ) {
-                    return Ok(None);
-                }
-                if recurrent.is_empty() && !self.dense_without_recurrent {
-                    return Ok(None);
-                }
-                let kv_page = match (kv.as_ref(), kv_desc.as_ref()) {
-                    (Some(kv), Some(desc)) => {
-                        // Same fail-closed checks as a radix restore: a
-                        // descriptor that does not describe these bytes, or a
-                        // page that is not the whole prefix, is a miss.
-                        let payload_valid = if fill.cachegen_kv {
-                            usize::try_from(desc.payload_bytes)
-                                .ok()
-                                .is_some_and(|raw_len| {
-                                    skippy_cache::cachegen::archive::validate_archive(kv, raw_len)
-                                        .is_ok()
-                                })
-                        } else {
-                            desc.validate_payload(kv.len()).is_ok()
-                        };
-                        if !payload_valid
-                            || desc.token_start != 0
-                            || desc.token_count != token_count
-                        {
-                            return Ok(None);
-                        }
-                        Some((kv, desc))
-                    }
-                    (Some(kv), None) if !kv.is_empty() => return Ok(None),
-                    _ => None,
-                };
-
-                if self
-                    .loaded_memory_cache
-                    .is_some_and(|caps| caps.resident && caps.resident_attention)
-                    && kv_page.is_none()
-                {
-                    return Ok(None);
-                }
-                if let Some((kv, desc)) = kv_page {
-                    let import_started = Instant::now();
-                    if fill.cachegen_kv {
-                        runtime.import_cachegen_kv_page(session_id, desc, kv.as_ref())?;
-                    } else {
-                        runtime.import_kv_page(session_id, desc, kv.as_ref())?;
-                    }
-                    kv_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
-                }
-                let import_started = Instant::now();
-                if recurrent.is_empty() {
-                    runtime.set_session_position(session_id, token_count)?;
-                } else {
-                    runtime.import_recurrent_state_for_token_count(
-                        session_id,
-                        recurrent.as_ref(),
-                        token_count,
-                    )?;
-                }
-                recurrent_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
-            }
-            _ => return Ok(None),
-        }
+        let Some((kv_import_ms, recurrent_import_ms)) =
+            self.import_l3_payload(runtime, session_id, &fill, kv_desc.as_ref())?
+        else {
+            return Ok(None);
+        };
         let logical_bytes = if fill.cachegen_kv {
             fill.kv_decoded_bytes.saturating_add(
                 fill.payload
@@ -1311,12 +1259,132 @@ impl KvStageIntegration {
             rewarm_enqueued,
         }))
     }
+
+    fn import_l3_payload(
+        &self,
+        runtime: &mut RuntimeState,
+        session_id: &str,
+        fill: &skippy_cache::L3Fill,
+        kv_desc: Option<&skippy_runtime::RuntimeKvPageDesc>,
+    ) -> Result<Option<(f64, f64)>> {
+        let token_count = fill.token_count;
+        let mut kv_import_ms = 0.0;
+        let mut recurrent_import_ms = 0.0;
+        match fill.payload.kind().into() {
+            StagePrefixCachePayload::FullState => {
+                let (full_state, _) = fill
+                    .payload
+                    .full_state_bytes_timed()
+                    .context("reconstruct L3 full-state payload")?;
+                if full_state.is_empty() {
+                    return Ok(None);
+                }
+                let import_started = Instant::now();
+                runtime.import_full_state_for_token_count(
+                    session_id,
+                    full_state.as_ref(),
+                    token_count,
+                )?;
+                kv_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            StagePrefixCachePayload::KvRecurrent => {
+                // Every check runs before the first import. Once bytes have
+                // gone into the session, the only acceptable exit is `Err`,
+                // which the transaction rolls back; an `Ok(None)` after a
+                // partial import would hand a dirty lane to cold prefill.
+                let kv = fill
+                    .payload
+                    .kv_bytes()
+                    .context("reconstruct L3 KV payload")?;
+                let recurrent = fill
+                    .payload
+                    .recurrent_state_bytes()
+                    .context("reconstruct L3 recurrent payload")?;
+                if !self.native_components_are_complete(
+                    kv.as_ref().map_or(0, |bytes| bytes.len() as u64),
+                    recurrent.len() as u64,
+                    kv_desc.is_some(),
+                ) {
+                    return Ok(None);
+                }
+                if recurrent.is_empty() && !self.dense_without_recurrent {
+                    return Ok(None);
+                }
+                let kv_page = match (kv.as_ref(), kv_desc) {
+                    (Some(kv), Some(desc)) => {
+                        // Same fail-closed checks as a radix restore: a
+                        // descriptor that does not describe these bytes, or a
+                        // page that is not the whole prefix, is a miss.
+                        let payload_valid = if fill.cachegen_kv {
+                            usize::try_from(desc.payload_bytes)
+                                .ok()
+                                .is_some_and(|raw_len| {
+                                    skippy_cache::cachegen::archive::validate_archive(kv, raw_len)
+                                        .is_ok()
+                                })
+                        } else {
+                            desc.validate_payload(kv.len()).is_ok()
+                        };
+                        if !payload_valid
+                            || desc.token_start != 0
+                            || desc.token_count != token_count
+                        {
+                            return Ok(None);
+                        }
+                        Some((kv, desc))
+                    }
+                    (Some(kv), None) if !kv.is_empty() => return Ok(None),
+                    _ => None,
+                };
+
+                if self
+                    .loaded_memory_cache
+                    .is_some_and(|caps| caps.resident && caps.resident_attention)
+                    && kv_page.is_none()
+                {
+                    return Ok(None);
+                }
+                if let Some((kv, desc)) = kv_page {
+                    let import_started = Instant::now();
+                    if fill.cachegen_kv {
+                        runtime.import_cachegen_kv_page(session_id, desc, kv.as_ref())?;
+                    } else {
+                        runtime.import_kv_page(session_id, desc, kv.as_ref())?;
+                    }
+                    kv_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
+                }
+                let import_started = Instant::now();
+                if recurrent.is_empty() {
+                    runtime.set_session_position(session_id, token_count)?;
+                } else {
+                    runtime.import_recurrent_state_for_token_count(
+                        session_id,
+                        recurrent.as_ref(),
+                        token_count,
+                    )?;
+                }
+                recurrent_import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some((kv_import_ms, recurrent_import_ms)))
+    }
 }
 
 fn is_recurrent_unavailable(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.to_string().contains("no recurrent memory"))
+}
+
+#[derive(Default)]
+struct RadixImportStats {
+    reconstruct_ms: f64,
+    reconstruct_bytes: u64,
+    reconstruct_blocks: usize,
+    kv_import_ms: f64,
+    recurrent_import_ms: f64,
+    deterministic_failure: bool,
 }
 
 struct ExactStateLease {
@@ -1867,6 +1935,51 @@ mod restore_gate_tests {
         assert!(restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 4096));
         // The prompt may run past the record; the depth is the request's.
         assert!(restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 8192));
+    }
+
+    #[test]
+    fn a_closed_restore_gate_recovers_through_one_admitted_probe_per_interval() {
+        let probe = RestoreProbe::default();
+        let started = Instant::now();
+        let mut cost = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+        cost.observe_restore(&TYPICAL_RESTORE, Duration::from_secs(2));
+        let admits = |cost: &OnlineStepCost, at: Instant| {
+            probe.admits_restore(cost, &TYPICAL_RESTORE, 4096, 4096, at)
+        };
+        assert!(!admits(&cost, started));
+        assert!(!admits(&cost, started + RESTORE_PROBE_INTERVAL / 2));
+
+        // A cold outlier raises the rate by the innovation clamp, and every warm
+        // sample lowers it by a fifth of the distance to that sample, so a few
+        // probes reopen the gate. Only the samples of admitted probes count.
+        const MAX_PROBES: u32 = 8;
+        let mut probes = 0;
+        while !restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 4096) {
+            let admitted = probes + 1;
+            assert!(
+                admitted <= MAX_PROBES,
+                "the gate is still closed after {MAX_PROBES} admitted probes"
+            );
+            let due = started + RESTORE_PROBE_INTERVAL * admitted;
+            assert!(
+                admits(&cost, due),
+                "probe {admitted} is admitted once its interval has passed"
+            );
+            assert!(
+                !admits(&cost, due + RESTORE_PROBE_INTERVAL / 2),
+                "no second probe is admitted inside one interval"
+            );
+            probes = admitted;
+            // The admitted probe restores, and its finished sample is observed.
+            cost.observe_restore(&TYPICAL_RESTORE, Duration::from_millis(22));
+        }
+        assert!(
+            admits(
+                &cost,
+                started + RESTORE_PROBE_INTERVAL * probes + Duration::from_millis(1)
+            ),
+            "an open gate admits every restore within {probes} probes, whatever the interval"
+        );
     }
 
     #[test]

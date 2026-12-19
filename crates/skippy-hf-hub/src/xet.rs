@@ -7,7 +7,6 @@
 
 #[cfg(not(target_family = "wasm"))]
 use std::{
-    collections::HashMap,
     io::Write,
     path::PathBuf,
     sync::{
@@ -23,9 +22,7 @@ use serde::Deserialize;
 use xet::error::XetError;
 use xet::xet_session::XetFileInfo;
 #[cfg(not(target_family = "wasm"))]
-use xet::xet_session::{
-    Sha256Policy, XetFileDownload, XetFileMetadata, XetFileUpload, XetStreamUpload,
-};
+use xet::xet_session::{XetFileDownload, XetFileDownloadGroup};
 
 use crate::client::HFClient;
 use crate::error::{HFError, HFResult, XetOperation};
@@ -34,9 +31,13 @@ use crate::retry;
 #[cfg(not(target_family = "wasm"))]
 use crate::{
     cache::storage as cache,
-    progress::{DownloadEvent, EmitEvent, FileProgress, FileStatus, Progress, UploadEvent},
-    repository::AddSource,
+    progress::{DownloadEvent, EmitEvent, FileProgress, FileStatus, Progress},
 };
+
+#[cfg(not(target_family = "wasm"))]
+mod native_upload;
+#[cfg(not(target_family = "wasm"))]
+use native_upload::xet_upload_inner;
 
 #[cfg(not(target_family = "wasm"))]
 fn emit_xet_file_progress(
@@ -288,277 +289,7 @@ pub(crate) struct XetBatchFile {
     pub filename: String,
 }
 
-/// Per-file handle for the native xet upload loop. `File` and `Bytes`
-/// dispatch into xet's queued upload pipeline and yield an
-/// [`XetFileUpload`]; `Stream` dispatches into `upload_stream` and yields
-/// an [`XetStreamUpload`], which the loop drives chunk-by-chunk from a
-/// spawned task. Wrapping both in one enum lets the progress-polling
-/// closure iterate a single homogeneous collection.
-#[cfg(not(target_family = "wasm"))]
-enum NativeAnyHandle {
-    File(XetFileUpload),
-    Stream(XetStreamUpload),
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl NativeAnyHandle {
-    fn progress(&self) -> Option<xet::xet_session::ItemProgressReport> {
-        match self {
-            Self::File(h) => h.progress(),
-            Self::Stream(h) => h.progress(),
-        }
-    }
-}
-
-/// Shared xet upload flow for both repositories and buckets.
-///
-/// Callers build the xet write-token URL with the appropriate variant
-/// (repo + revision, or bucket id) and pass the corresponding `owner_id`
-/// and `NotFoundContext`. `owner_kind` is used as a structured tracing
-/// field value (`"repo"` or `"bucket"`).
-///
-/// On wasm this is a stripped-down implementation: no filesystem paths
-/// (`AddSource::File` is wasm-unavailable) and no progress tracking.
-#[cfg(not(target_family = "wasm"))]
-async fn xet_upload_inner(
-    hf_client: &HFClient,
-    files: &[(String, AddSource)],
-    token_url: String,
-    owner_id: &str,
-    not_found_ctx: crate::error::NotFoundContext,
-    owner_kind: &'static str,
-    progress: &Option<Progress>,
-) -> HFResult<Vec<XetFileInfo>> {
-    tracing::info!(owner_kind, owner = owner_id, "fetching xet write token");
-    let conn =
-        fetch_xet_connection_info(hf_client, &token_url, Some(owner_id), not_found_ctx).await?;
-    tracing::info!(
-        endpoint = conn.endpoint.as_str(),
-        "xet write token obtained, building session"
-    );
-
-    tracing::info!("building xet upload commit");
-    let (session, generation) = hf_client.xet_session()?;
-    let commit = match session.new_upload_commit() {
-        Ok(b) => b,
-        Err(e) => {
-            hf_client.replace_xet_session(generation, &e);
-            hf_client
-                .xet_session()?
-                .0
-                .new_upload_commit()
-                .map_err(|e| HFError::xet(XetOperation::Upload, e))?
-        }
-    }
-    .with_endpoint(conn.endpoint.clone())
-    .with_token_info(conn.access_token.clone(), conn.expiration_unix_epoch)
-    .with_token_refresh_url(token_url, hf_client.auth_headers())
-    .build()
-    .await
-    .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-    tracing::info!("xet upload commit built, queuing file uploads");
-
-    // Each file gets a handle; `task_id_or_stream` records, *in input order*,
-    // whether the final XetFileInfo comes from `results.uploads.get(task_id)`
-    // (File/Bytes — queued through xet's task pipeline) or from a stream
-    // task's `finish()` metadata (Stream — written incrementally by a spawned
-    // task here). `stream_tasks` collects those write+finish join handles so
-    // we can await them before the final `commit.commit()` (which would
-    // otherwise hang waiting on the stream cleaners).
-    enum TaskKey {
-        Id(xet::xet_session::UniqueId),
-        Stream,
-    }
-    let mut task_id_or_stream: Vec<TaskKey> = Vec::with_capacity(files.len());
-    let mut handles: Vec<NativeAnyHandle> = Vec::with_capacity(files.len());
-    let mut item_name_to_target_path: HashMap<String, String> = HashMap::with_capacity(files.len());
-    let mut stream_tasks: Vec<(usize, tokio::task::JoinHandle<HFResult<XetFileInfo>>)> = Vec::new();
-
-    for (i, (target_path, source)) in files.iter().enumerate() {
-        tracing::info!(path = target_path.as_str(), "queuing xet upload");
-        match source {
-            AddSource::File(path) => {
-                // Mimic xet-core's `std::path::absolute()` logic to derive the
-                // item_name that will appear in ItemProgressReport.
-                // See: xet-data upload_commit.rs XetUploadCommitInner::upload_from_path
-                if let Ok(abs) = std::path::absolute(path) {
-                    if let Some(s) = abs.to_str() {
-                        item_name_to_target_path.insert(s.to_owned(), target_path.clone());
-                    } else {
-                        tracing::warn!(path = ?abs, "non-UTF-8 path; per-file progress unavailable");
-                    }
-                }
-                let h = commit
-                    .upload_from_path(path.clone(), Sha256Policy::Compute)
-                    .await
-                    .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-                task_id_or_stream.push(TaskKey::Id(h.task_id()));
-                handles.push(NativeAnyHandle::File(h));
-            }
-            AddSource::Bytes(bytes) => {
-                item_name_to_target_path.insert(target_path.clone(), target_path.clone());
-                // upload_bytes yields the per-file XetFileUpload handle needed by
-                // the progress-polling loop below; its signature wants `Vec<u8>`,
-                // so we pay a one-shot copy here.
-                let h = commit
-                    .upload_bytes(
-                        bytes.to_vec(),
-                        Sha256Policy::Compute,
-                        Some(target_path.clone()),
-                    )
-                    .await
-                    .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-                task_id_or_stream.push(TaskKey::Id(h.task_id()));
-                handles.push(NativeAnyHandle::File(h));
-            }
-            AddSource::Stream(s) => {
-                item_name_to_target_path.insert(target_path.clone(), target_path.clone());
-                // True streaming on native: drive `upload_stream` chunk by
-                // chunk from a spawned task. Polling sees the file via the
-                // cloned XetStreamUpload handle in `handles`; we await each
-                // task's finish() before commit.commit() to avoid hanging.
-                let stream_handle = commit
-                    .upload_stream(Some(target_path.clone()), Sha256Policy::Compute)
-                    .await
-                    .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-                let stream_handle_for_task = stream_handle.clone();
-                let source_for_task = s.clone();
-                stream_tasks.push((
-                    i,
-                    tokio::spawn(async move {
-                        let mut byte_stream = source_for_task.open();
-                        while let Some(chunk) = futures::StreamExt::next(&mut byte_stream).await {
-                            stream_handle_for_task
-                                .write(chunk?)
-                                .await
-                                .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-                        }
-                        let meta = stream_handle_for_task
-                            .finish()
-                            .await
-                            .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-                        Ok::<_, HFError>(meta.xet_info)
-                    }),
-                ));
-                task_id_or_stream.push(TaskKey::Stream);
-                handles.push(NativeAnyHandle::Stream(stream_handle));
-            }
-        }
-    }
-
-    tracing::info!(file_count = files.len(), "committing xet uploads");
-    let shared_handles: Arc<Vec<NativeAnyHandle>> = Arc::new(handles);
-    let shared_name_map: Arc<HashMap<String, String>> = Arc::new(item_name_to_target_path);
-
-    let poll_handle = AbortOnDrop(progress.as_ref().map(|handler| {
-        let handler = handler.clone();
-        let commit = commit.clone();
-        let poll_handles = Arc::clone(&shared_handles);
-        let poll_name_map = Arc::clone(&shared_name_map);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                let report = commit.progress();
-                let file_progress: Vec<FileProgress> = poll_handles
-                    .iter()
-                    .filter_map(|h| {
-                        let item = h.progress()?;
-                        let target_path = poll_name_map.get(&item.item_name)?;
-                        let status =
-                            if item.bytes_completed >= item.total_bytes && item.total_bytes > 0 {
-                                FileStatus::Complete
-                            } else if item.bytes_completed > 0 {
-                                FileStatus::InProgress
-                            } else {
-                                FileStatus::Started
-                            };
-                        Some(FileProgress {
-                            filename: target_path.clone(),
-                            bytes_completed: item.bytes_completed,
-                            total_bytes: item.total_bytes,
-                            status,
-                        })
-                    })
-                    .collect();
-                handler.emit(UploadEvent::Progress {
-                    bytes_completed: report.total_bytes_completed,
-                    total_bytes: report.total_bytes,
-                    bytes_per_sec: report.total_bytes_completion_rate,
-                    transfer_bytes_completed: report.total_transfer_bytes_completed,
-                    transfer_bytes: report.total_transfer_bytes,
-                    transfer_bytes_per_sec: report.total_transfer_bytes_completion_rate,
-                    files: file_progress,
-                });
-            }
-        })
-    }));
-    // For streams, we need each `finish()` to land before `commit.commit()`
-    // — otherwise the commit waits indefinitely on the in-flight cleaners.
-    // For File/Bytes, the tasks are already queued in xet's runtime and run
-    // concurrently with these awaits and with the polling closure above.
-    let mut stream_xet_infos: HashMap<usize, XetFileInfo> =
-        HashMap::with_capacity(stream_tasks.len());
-    for (i, jh) in stream_tasks {
-        let info = jh
-            .await
-            .map_err(|e| HFError::Other(format!("xet stream upload task panicked: {e}")))??;
-        stream_xet_infos.insert(i, info);
-    }
-
-    let results = commit
-        .commit()
-        .await
-        .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-    poll_handle.abort();
-    tracing::info!("xet upload commit complete");
-
-    let final_files: Vec<FileProgress> = files
-        .iter()
-        .map(|(target_path, source)| {
-            let size = match source {
-                AddSource::Bytes(b) => b.len() as u64,
-                AddSource::Stream(s) => s.size(),
-                AddSource::File(p) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
-            };
-            FileProgress {
-                filename: target_path.clone(),
-                bytes_completed: size,
-                total_bytes: size,
-                status: FileStatus::Complete,
-            }
-        })
-        .collect();
-
-    progress.emit(UploadEvent::Progress {
-        bytes_completed: results.progress.total_bytes_completed,
-        total_bytes: results.progress.total_bytes,
-        bytes_per_sec: results.progress.total_bytes_completion_rate,
-        transfer_bytes_completed: results.progress.total_transfer_bytes_completed,
-        transfer_bytes: results.progress.total_transfer_bytes,
-        transfer_bytes_per_sec: results.progress.total_transfer_bytes_completion_rate,
-        files: final_files,
-    });
-
-    let mut xet_file_infos = Vec::with_capacity(files.len());
-    for (i, key) in task_id_or_stream.iter().enumerate() {
-        let info = match key {
-            TaskKey::Id(task_id) => {
-                let metadata: &XetFileMetadata = results.uploads.get(task_id).ok_or_else(|| {
-                    HFError::Other("Missing xet upload result for task".to_string())
-                })?;
-                metadata.xet_info.clone()
-            }
-            TaskKey::Stream => stream_xet_infos.remove(&i).ok_or_else(|| {
-                HFError::Other(format!("missing xet stream upload result for index {i}"))
-            })?,
-        };
-        xet_file_infos.push(info);
-    }
-
-    Ok(xet_file_infos)
-}
-
-/// Wasm counterpart of `xet_upload_inner` (above): no filesystem sources
+/// Wasm counterpart of the native upload flow: no filesystem sources
 /// and no progress tracking, but the same cached `XetSession` on `HFClient`.
 #[cfg(target_family = "wasm")]
 async fn xet_upload_inner(
@@ -793,24 +524,13 @@ impl<T: RepoType> HFRepository<T> {
         )
         .await?;
 
-        let (session, generation) = self.hf_client.xet_session()?;
-        let group = match session.new_file_download_group() {
-            Ok(b) => b,
-            Err(e) => {
-                self.hf_client.replace_xet_session(generation, &e);
-                self.hf_client
-                    .xet_session()?
-                    .0
-                    .new_file_download_group()
-                    .map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?
-            }
-        }
-        .with_endpoint(conn.endpoint.clone())
-        .with_token_info(conn.access_token.clone(), conn.expiration_unix_epoch)
-        .with_token_refresh_url(token_url, self.hf_client.auth_headers())
-        .build()
-        .await
-        .map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
+        let group = build_xet_download_group(
+            &self.hf_client,
+            conn,
+            token_url,
+            XetOperation::BatchDownload,
+        )
+        .await?;
 
         let mut tracked_vec = Vec::with_capacity(files.len());
         let mut incomplete_paths = Vec::with_capacity(files.len());
@@ -975,43 +695,7 @@ impl crate::buckets::HFBucket {
             return Ok(());
         }
 
-        let bucket_id = self.bucket_id();
-        tracing::info!(
-            bucket = bucket_id.as_str(),
-            file_count = files.len(),
-            "fetching xet read token"
-        );
-        let token_url = bucket_xet_token_url(&self.hf_client, "read", &bucket_id);
-        let conn = fetch_xet_connection_info(
-            &self.hf_client,
-            &token_url,
-            Some(&bucket_id),
-            crate::error::NotFoundContext::Bucket,
-        )
-        .await?;
-        tracing::info!(
-            endpoint = conn.endpoint.as_str(),
-            "xet download session ready, queuing files"
-        );
-
-        let (session, generation) = self.hf_client.xet_session()?;
-        let group = match session.new_file_download_group() {
-            Ok(b) => b,
-            Err(e) => {
-                self.hf_client.replace_xet_session(generation, &e);
-                self.hf_client
-                    .xet_session()?
-                    .0
-                    .new_file_download_group()
-                    .map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?
-            }
-        }
-        .with_endpoint(conn.endpoint.clone())
-        .with_token_info(conn.access_token.clone(), conn.expiration_unix_epoch)
-        .with_token_refresh_url(token_url, self.hf_client.auth_headers())
-        .build()
-        .await
-        .map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
+        let group = self.build_bucket_download_group(files.len()).await?;
 
         let mut tracked_vec = Vec::with_capacity(files.len());
         let mut incomplete_paths = Vec::with_capacity(files.len());
@@ -1052,6 +736,65 @@ impl crate::buckets::HFBucket {
 
         Ok(())
     }
+
+    async fn build_bucket_download_group(
+        &self,
+        file_count: usize,
+    ) -> HFResult<XetFileDownloadGroup> {
+        let bucket_id = self.bucket_id();
+        tracing::info!(
+            bucket = bucket_id.as_str(),
+            file_count,
+            "fetching xet read token"
+        );
+        let token_url = bucket_xet_token_url(&self.hf_client, "read", &bucket_id);
+        let conn = fetch_xet_connection_info(
+            &self.hf_client,
+            &token_url,
+            Some(&bucket_id),
+            crate::error::NotFoundContext::Bucket,
+        )
+        .await?;
+        tracing::info!(
+            endpoint = conn.endpoint.as_str(),
+            "xet download session ready, queuing files"
+        );
+
+        build_xet_download_group(
+            &self.hf_client,
+            conn,
+            token_url,
+            XetOperation::BucketBatchDownload,
+        )
+        .await
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn build_xet_download_group(
+    hf_client: &HFClient,
+    conn: XetConnectionInfo,
+    token_url: String,
+    operation: XetOperation,
+) -> HFResult<XetFileDownloadGroup> {
+    let (session, generation) = hf_client.xet_session()?;
+    match session.new_file_download_group() {
+        Ok(b) => b,
+        Err(e) => {
+            hf_client.replace_xet_session(generation, &e);
+            hf_client
+                .xet_session()?
+                .0
+                .new_file_download_group()
+                .map_err(|e| HFError::xet(operation, e))?
+        }
+    }
+    .with_endpoint(conn.endpoint.clone())
+    .with_token_info(conn.access_token.clone(), conn.expiration_unix_epoch)
+    .with_token_refresh_url(token_url, hf_client.auth_headers())
+    .build()
+    .await
+    .map_err(|e| HFError::xet(operation, e))
 }
 
 impl crate::buckets::HFBucket {

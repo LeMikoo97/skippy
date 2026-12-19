@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Audits a Skippy inference receipt against a claimed GGUF: the claimed file, native layer loading, the checks of an opening, and the report"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [lib]

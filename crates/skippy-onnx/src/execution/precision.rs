@@ -383,13 +383,7 @@ fn preflight(model: &ModelProto) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn lower_graph(
-    graph: &mut GraphProto,
-    report: &mut Report,
-    preserve_outputs: bool,
-    retained_values: &BTreeSet<String>,
-    guard_long_attention: bool,
-) -> std::result::Result<(), String> {
+fn graph_types(graph: &GraphProto) -> std::result::Result<BTreeMap<String, i32>, String> {
     let mut types = BTreeMap::new();
     for value in graph
         .input
@@ -423,6 +417,17 @@ fn lower_graph(
             }
         }
     }
+    Ok(types)
+}
+
+fn lower_graph(
+    graph: &mut GraphProto,
+    report: &mut Report,
+    preserve_outputs: bool,
+    retained_values: &BTreeSet<String>,
+    guard_long_attention: bool,
+) -> std::result::Result<(), String> {
+    let types = graph_types(graph)?;
     let controls = control_cones(graph, &types);
     let probability_reductions = probability_reductions(graph);
     let compiler_retained_adds = compiler_retained_adds(graph, &types, retained_values)?;
@@ -483,25 +488,7 @@ fn lower_graph(
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut nodes = Vec::new();
     for (node_index, mut node) in std::mem::take(&mut graph.node).into_iter().enumerate() {
-        let unsafe_input = node.input.iter().any(|name| unsafe_values.contains(name));
-        let unsafe_constant = constant_values(&node)?.is_some_and(|v| out_of_range(&v));
-        let unsafe_attr = node.attribute.iter().any(|attr| {
-            attr.type_.value() == AttributeType::FLOAT as i32 && outside(attr.f)
-                || attr.type_.value() == AttributeType::FLOATS as i32 && out_of_range(&attr.floats)
-        });
-        // Keep large finite mask/scale constants and their dependent arithmetic
-        // in FP32. A mathematically bounded activation can end that island, but
-        // is itself evaluated in FP32 before a later FP16 boundary.
-        let bounded =
-            standard(&node) && matches!(node.op_type.as_str(), "Softmax" | "Sigmoid" | "Tanh");
-        let unsafe_output = (unsafe_input || unsafe_constant || unsafe_attr) && !bounded;
-        if unsafe_output {
-            for output in &node.output {
-                if types.get(output) == Some(&FLOAT) {
-                    unsafe_values.insert(output.clone());
-                }
-            }
-        }
+        let unsafe_numbers = unsafe_node_values(&node, &types, &mut unsafe_values)?;
         let data = data_inputs(&node);
         let outputs = half_outputs(&node);
         let eligible = data.is_some()
@@ -511,9 +498,7 @@ fn lower_graph(
             && !retained_interior.contains(&node_index)
             && !frontier.contains(&node_index)
             && !trigonometry.contains(&node_index)
-            && !unsafe_input
-            && !unsafe_constant
-            && !unsafe_attr
+            && !unsafe_numbers
             && data.as_ref().is_some_and(|indices| {
                 indices.iter().all(|&index| {
                     node.input
@@ -587,36 +572,81 @@ fn lower_graph(
         // ordinary dead-code elimination removes unused restoration casts.
         nodes.extend(restore);
     }
-    if !unsafe_values.is_empty() {
-        report.reasons.push(
-            "out-of-range finite constants and dependent arithmetic retained as FP32 islands"
-                .into(),
-        );
-    }
-    if report
+    let retained_custom_operators = report
         .retained_operators
         .keys()
-        .any(|name| name.contains("::"))
-    {
-        report.reasons.push("custom operators retained as opaque original-precision islands; only declared tensor metadata is used at their boundaries".into());
-    }
-    if !compiler_retained_adds.is_empty() {
-        report.reasons.push("compiler-origin FP32 residual Add outputs retained; preexisting Add/normalization paths use the prior precision policy".into());
-    }
-    if !controls.is_empty() {
-        report.reasons.push("shape/control producer cones retained at original precision; Shape/Size stop value-dependency traversal".into());
-    }
-    if !frontier.is_empty() {
-        report.reasons.push("public output producer frontier retained at original precision through the nearest compute operator".into());
-    }
-    if !trigonometry.is_empty() {
-        report.reasons.push("trigonometric operations and their argument producer frontier retained at original precision to avoid phase quantization".into());
-    }
-    if !probability_reductions.is_empty() {
-        report.reasons.push("probability-weighted MatMul with dynamic values retained at original precision alongside Softmax".into());
-    }
+        .any(|name| name.contains("::"));
+    record_precision_reasons(
+        report,
+        [
+            (
+                !unsafe_values.is_empty(),
+                "out-of-range finite constants and dependent arithmetic retained as FP32 islands",
+            ),
+            (
+                retained_custom_operators,
+                "custom operators retained as opaque original-precision islands; only declared tensor metadata is used at their boundaries",
+            ),
+            (
+                !compiler_retained_adds.is_empty(),
+                "compiler-origin FP32 residual Add outputs retained; preexisting Add/normalization paths use the prior precision policy",
+            ),
+            (
+                !controls.is_empty(),
+                "shape/control producer cones retained at original precision; Shape/Size stop value-dependency traversal",
+            ),
+            (
+                !frontier.is_empty(),
+                "public output producer frontier retained at original precision through the nearest compute operator",
+            ),
+            (
+                !trigonometry.is_empty(),
+                "trigonometric operations and their argument producer frontier retained at original precision to avoid phase quantization",
+            ),
+            (
+                !probability_reductions.is_empty(),
+                "probability-weighted MatMul with dynamic values retained at original precision alongside Softmax",
+            ),
+        ],
+    );
     graph.node = nodes;
     Ok(())
+}
+
+fn unsafe_node_values(
+    node: &NodeProto,
+    types: &BTreeMap<String, i32>,
+    unsafe_values: &mut BTreeSet<String>,
+) -> std::result::Result<bool, String> {
+    let unsafe_input = node.input.iter().any(|name| unsafe_values.contains(name));
+    let unsafe_constant = constant_values(node)?.is_some_and(|v| out_of_range(&v));
+    let unsafe_attr = node.attribute.iter().any(|attr| {
+        attr.type_.value() == AttributeType::FLOAT as i32 && outside(attr.f)
+            || attr.type_.value() == AttributeType::FLOATS as i32 && out_of_range(&attr.floats)
+    });
+    // Keep large finite mask/scale constants and their dependent arithmetic
+    // in FP32. A mathematically bounded activation can end that island, but
+    // is itself evaluated in FP32 before a later FP16 boundary.
+    let bounded = standard(node) && matches!(node.op_type.as_str(), "Softmax" | "Sigmoid" | "Tanh");
+    let unsafe_numbers = unsafe_input || unsafe_constant || unsafe_attr;
+    let unsafe_output = unsafe_numbers && !bounded;
+    if unsafe_output {
+        for output in &node.output {
+            if types.get(output) == Some(&FLOAT) {
+                unsafe_values.insert(output.clone());
+            }
+        }
+    }
+    Ok(unsafe_numbers)
+}
+
+fn record_precision_reasons(report: &mut Report, reasons: [(bool, &str); 7]) {
+    report.reasons.extend(
+        reasons
+            .into_iter()
+            .filter(|(retained, _)| *retained)
+            .map(|(_, reason)| reason.to_owned()),
+    );
 }
 
 /// Keep probability-weighted sums in source precision. This follows operator

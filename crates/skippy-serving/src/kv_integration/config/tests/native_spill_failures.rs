@@ -127,6 +127,7 @@ fn native_spill_blocked_and_refused_write_retains_then_releases_credits() {
         false,
         64,
         "native-spill-test",
+        None,
         received.clone(),
         pause.clone(),
     )

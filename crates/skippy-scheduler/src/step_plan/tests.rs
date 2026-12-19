@@ -586,10 +586,9 @@ fn prefill_steps(cost: &dyn StepCostModel, aged: bool) -> (Vec<PrefillStep>, u64
 }
 
 #[test]
-fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding() {
+fn qwen38_flash_next_paces_min_chunks_without_mixing() {
     let cost = qwen38_flash_next_cost();
 
-    // Part A: 3 generating lanes + arriving 524-token Prompt #4.
     let (steps, cadence_steps) = prefill_steps(&cost, false);
     assert!(
         steps.iter().all(|step| step.class != StepClass::Mixed),
@@ -620,34 +619,79 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
         cadence_steps >= 2,
         "expected cadence_steps >= 2, got {cadence_steps}"
     );
+}
 
-    // Part B: 4-lane closed-loop 2-wave burst (8 x 524-tok prompts, 128 output tokens).
+#[derive(Clone)]
+enum BurstLane {
+    Prefill {
+        id: usize,
+        order: u64,
+        began: Duration,
+        done: usize,
+        remaining: usize,
+        first_chunk_at: Option<Duration>,
+    },
+    Decoding {
+        produced: u32,
+        last_token: Duration,
+    },
+    Done,
+}
+
+fn advance_burst_decodes(
+    lanes: &mut [BurstLane],
+    gen_lanes: &[usize],
+    waves_left: &mut [usize; 4],
+    next_id: &mut usize,
+    next_order: &mut u64,
+    end: Duration,
+) {
+    for &lane_idx in gen_lanes {
+        if let BurstLane::Decoding {
+            produced,
+            last_token,
+            ..
+        } = &mut lanes[lane_idx]
+        {
+            *produced += 1;
+            *last_token = end;
+            if *produced >= 128 {
+                if waves_left[lane_idx] > 0 {
+                    waves_left[lane_idx] -= 1;
+                    let id = *next_id;
+                    *next_id += 1;
+                    let order = *next_order;
+                    *next_order += 1;
+                    lanes[lane_idx] = BurstLane::Prefill {
+                        id,
+                        order,
+                        began: end,
+                        done: 0,
+                        remaining: 524,
+                        first_chunk_at: None,
+                    };
+                } else {
+                    lanes[lane_idx] = BurstLane::Done;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn qwen38_flash_next_burst_avoids_prefill_starvation_and_d1_stranding() {
+    let cost = qwen38_flash_next_cost();
+    // 4-lane closed-loop 2-wave burst (8 x 524-tok prompts, 128 output tokens).
     let limits_4 = StepLimits {
         lanes: n(4),
         ..limits()
     };
-    #[derive(Clone)]
-    enum LaneState {
-        Prefill {
-            id: usize,
-            order: u64,
-            began: Duration,
-            done: usize,
-            remaining: usize,
-            first_chunk_at: Option<Duration>,
-        },
-        Decoding {
-            produced: u32,
-            last_token: Duration,
-        },
-        Done,
-    }
     let mut sim_policy = SetupAwarePartition::new(PartitionParams::shortest_first());
     let mut waves_left = [1usize; 4];
     let mut next_id = 4usize;
     let mut next_order = 4u64;
-    let mut lanes: Vec<LaneState> = (0..4)
-        .map(|i| LaneState::Prefill {
+    let mut lanes: Vec<BurstLane> = (0..4)
+        .map(|i| BurstLane::Prefill {
             id: i,
             order: i as u64,
             began: Duration::ZERO,
@@ -664,7 +708,7 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
     let mut prompt4_front_wait: Option<Duration> = None;
 
     for _ in 0..2_000 {
-        if lanes.iter().all(|lane| matches!(lane, LaneState::Done)) {
+        if lanes.iter().all(|lane| matches!(lane, BurstLane::Done)) {
             break;
         }
         let mut gens = Vec::new();
@@ -673,7 +717,7 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
         let mut wait_lanes = Vec::new();
         for (lane_idx, lane) in lanes.iter().enumerate() {
             match *lane {
-                LaneState::Decoding {
+                BurstLane::Decoding {
                     produced,
                     last_token,
                     ..
@@ -686,7 +730,7 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
                     });
                     gen_lanes.push(lane_idx);
                 }
-                LaneState::Prefill {
+                BurstLane::Prefill {
                     order,
                     began,
                     done,
@@ -706,13 +750,13 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
                     });
                     wait_lanes.push(lane_idx);
                 }
-                LaneState::Done => {}
+                BurstLane::Done => {}
             }
         }
         if !gens.is_empty()
             && waiting.len() == 1
             && wait_lanes[0] == 3
-            && let LaneState::Prefill { id: 3, done: 0, .. } = lanes[3]
+            && let BurstLane::Prefill { id: 3, done: 0, .. } = lanes[3]
         {
             became_front_at.get_or_insert(sim_now);
         }
@@ -736,41 +780,19 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
         });
         let end = sim_now + took;
         if decode_rows > 0 {
-            for &lane_idx in &gen_lanes {
-                if let LaneState::Decoding {
-                    produced,
-                    last_token,
-                    ..
-                } = &mut lanes[lane_idx]
-                {
-                    *produced += 1;
-                    *last_token = end;
-                    if *produced >= 128 {
-                        if waves_left[lane_idx] > 0 {
-                            waves_left[lane_idx] -= 1;
-                            let id = next_id;
-                            next_id += 1;
-                            let order = next_order;
-                            next_order += 1;
-                            lanes[lane_idx] = LaneState::Prefill {
-                                id,
-                                order,
-                                began: end,
-                                done: 0,
-                                remaining: 524,
-                                first_chunk_at: None,
-                            };
-                        } else {
-                            lanes[lane_idx] = LaneState::Done;
-                        }
-                    }
-                }
-            }
+            advance_burst_decodes(
+                &mut lanes,
+                &gen_lanes,
+                &mut waves_left,
+                &mut next_id,
+                &mut next_order,
+                end,
+            );
         }
         for chunk in decision.plan.chunks() {
             let lane_idx = wait_lanes[chunk.prompt];
             let taken = chunk.tokens.get();
-            if let LaneState::Prefill {
+            if let BurstLane::Prefill {
                 id,
                 done,
                 remaining,
@@ -797,7 +819,7 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
                 if *remaining == 0 {
                     let req_id = *id;
                     first_token_at[req_id] = Some(end);
-                    lanes[lane_idx] = LaneState::Decoding {
+                    lanes[lane_idx] = BurstLane::Decoding {
                         produced: 1,
                         last_token: end,
                     };
@@ -806,6 +828,20 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
         }
         sim_now = end;
     }
+    assert_burst_stays_responsive(
+        first_token_at,
+        mixed_steps,
+        d1_decode_steps,
+        prompt4_front_wait,
+    );
+}
+
+fn assert_burst_stays_responsive(
+    first_token_at: [Option<Duration>; 8],
+    mixed_steps: usize,
+    d1_decode_steps: usize,
+    prompt4_front_wait: Option<Duration>,
+) {
     assert!(
         first_token_at.iter().all(Option::is_some),
         "all 8 requests must finish: {first_token_at:?}"
@@ -1503,6 +1539,7 @@ fn setup_aware_partition_cache_capture_precedence_and_stall_cap() {
     assert_eq!(first.class, StepClass::CacheCapture);
     let second = alternating.plan(&under_view, &cost).unwrap();
     assert_eq!(second.class, StepClass::DecodeOnly);
+    alternating.observe(&StepShape::decode_only(1, 4096), Duration::from_millis(12));
     let third = alternating.plan(&under_view, &cost).unwrap();
     assert_eq!(third.class, StepClass::CacheCapture);
 
@@ -1609,4 +1646,183 @@ fn online_step_cost_learns_cache_io_and_compares_restore_against_prefill() {
     assert!(fixed.restore_beats_prefill(&fast_restore, 512, 512));
     assert!(!fixed.restore_beats_prefill(&slow_restore, 512, 512));
     assert!(!fixed.restore_beats_prefill(&fast_restore, 0, 0));
+}
+
+#[test]
+fn plan_capture_when_held_does_not_mutate_partition_state() {
+    let cost = FixedStepCost::GB10_QWEN35_4B
+        .with_cache_io(CacheIoCostTerms::new(5.0, 1.0, 1.0, 0.5).unwrap());
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    online.observe(&StepShape::decode_only(2, 128), Duration::from_millis(80));
+    online.observe_capture(
+        &CacheCaptureShape {
+            bytes: 20 * 1_048_576,
+        },
+        Duration::from_millis(25),
+    );
+
+    let mut policy = SetupAwarePartition::new(PartitionParams::co_finish());
+    let gens = generating(2, 128);
+    let no_offer = [WaitingPrompt {
+        offer: None,
+        ..prompt(0, 512, 512)
+    }];
+    let under_cap = [capture_offer(
+        0,
+        20,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let under_view = StepView::new_with_captures(&gens, &no_offer, &under_cap, limits()).unwrap();
+    let with_offer = [prompt(0, 512, 512)];
+    let blocked_view =
+        StepView::new_with_captures(&gens, &with_offer, &under_cap, limits()).unwrap();
+
+    // Held behind a waiting prompt does not touch effective_stall_cap or CoFinish holds.
+    let initial_telemetry = policy.telemetry();
+    assert!(!policy.last_step_stalled_decode());
+    assert!(
+        policy
+            .plan_capture(&blocked_view, &online)
+            .unwrap()
+            .is_none(),
+        "waiting prompt offer should hold background capture"
+    );
+    assert_eq!(policy.telemetry(), initial_telemetry);
+
+    // Admitted capture sets last_step_stalled_decode; repeated plan_capture calls stay held
+    // and leave telemetry untouched until a real decode step runs.
+    let admitted = policy.plan_capture(&under_view, &cost).unwrap().unwrap();
+    assert_eq!(admitted.class, StepClass::CacheCapture);
+    assert!(policy.last_step_stalled_decode());
+    let after_admit = policy.telemetry();
+    for _ in 0..3 {
+        assert!(policy.plan_capture(&under_view, &cost).unwrap().is_none());
+        assert_eq!(policy.telemetry(), after_admit);
+    }
+
+    let decode_view = StepView::new(&gens, &no_offer, limits()).unwrap();
+    let decode = policy.plan(&decode_view, &cost).unwrap();
+    assert_eq!(decode.class, StepClass::DecodeOnly);
+    assert!(policy.last_step_stalled_decode());
+    assert!(policy.plan_capture(&under_view, &cost).unwrap().is_none());
+    policy.observe(&StepShape::decode_only(1, 4096), Duration::from_millis(12));
+    assert!(!policy.last_step_stalled_decode());
+    policy.note_unshaped_capture_step();
+    assert!(policy.last_step_stalled_decode());
+    assert!(policy.plan_capture(&under_view, &cost).unwrap().is_none());
+    let decode = policy.plan(&decode_view, &cost).unwrap();
+    assert_eq!(decode.class, StepClass::DecodeOnly);
+    assert!(policy.last_step_stalled_decode());
+    policy.observe(&StepShape::decode_only(1, 4096), Duration::from_millis(12));
+    assert!(!policy.last_step_stalled_decode());
+    let after_decode = policy.plan_capture(&under_view, &cost).unwrap().unwrap();
+    assert_eq!(after_decode.class, StepClass::CacheCapture);
+}
+
+#[test]
+fn cache_capture_policy_enforces_precedence_stall_cap_and_alternation() {
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    online.observe_capture(
+        &CacheCaptureShape {
+            bytes: 300 * 1_048_576,
+        },
+        Duration::from_millis(305),
+    );
+    let mut policy = CacheCapturePolicy::new(StallCap::DEFAULT);
+    assert_eq!(policy.stall_cap(), StallCap::DEFAULT);
+
+    // Idle capture is admitted unconditionally with zero decode stall.
+    let small_offer = [capture_offer(
+        0,
+        20,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let idle_view = StepView::new_with_captures(&[], &[], &small_offer, limits()).unwrap();
+    let idle = policy.plan(&idle_view, &online).unwrap().unwrap();
+    assert_eq!(idle.class, StepClass::CacheCapture);
+    assert_eq!(idle.predicted_stall, Duration::ZERO);
+
+    // Waiting prompt holds non-shutdown capture.
+    let gens = generating(2, 128);
+    let with_offer = [prompt(0, 512, 512)];
+    let blocked_view =
+        StepView::new_with_captures(&gens, &with_offer, &small_offer, limits()).unwrap();
+    assert!(policy.plan(&blocked_view, &online).unwrap().is_none());
+
+    // Before decode_observed() > 0, StallCap::Auto clamps at min_step_cap (250 ms), holding 305 ms.
+    let no_offer = [WaitingPrompt {
+        offer: None,
+        ..prompt(0, 512, 512)
+    }];
+    let medium_offer = [capture_offer(
+        1,
+        300,
+        CacheCaptureUrgency::TurnEnd,
+        CacheCaptureKind::Full,
+    )];
+    let medium_view =
+        StepView::new_with_captures(&gens, &no_offer, &medium_offer, limits()).unwrap();
+    assert!(policy.plan(&medium_view, &online).unwrap().is_none());
+
+    // Observing an 80 ms decode raises effective_stall_cap above 305 ms and admits the capture.
+    online.observe(&StepShape::decode_only(2, 128), Duration::from_millis(80));
+    let admitted = policy.plan(&medium_view, &online).unwrap().unwrap();
+    assert_eq!(admitted.class, StepClass::CacheCapture);
+    assert!(policy.last_step_stalled_decode());
+    assert!(policy.effective_stall_cap() > Duration::from_millis(305));
+    assert_ne!(policy.effective_stall_cap(), StallCap::DEFAULT.get());
+
+    // Alternates only after note_compute_step(false), not note_compute_step(true).
+    assert!(policy.plan(&medium_view, &online).unwrap().is_none());
+    policy.note_compute_step(true);
+    assert!(policy.plan(&medium_view, &online).unwrap().is_none());
+    policy.note_compute_step(false);
+    assert!(!policy.last_step_stalled_decode());
+    policy.note_unshaped_capture_step();
+    assert!(policy.last_step_stalled_decode());
+    assert!(policy.plan(&medium_view, &online).unwrap().is_none());
+    policy.note_compute_step(false);
+    assert!(!policy.last_step_stalled_decode());
+    assert!(policy.plan(&medium_view, &online).unwrap().is_some());
+
+    // Shutdown bypasses waiting prompts, stall cap, and alternation.
+    let shutdown_offer = [capture_offer(
+        2,
+        1_024,
+        CacheCaptureUrgency::Shutdown,
+        CacheCaptureKind::Full,
+    )];
+    let shutdown_view =
+        StepView::new_with_captures(&gens, &with_offer, &shutdown_offer, limits()).unwrap();
+    let shutdown = policy.plan(&shutdown_view, &online).unwrap().unwrap();
+    assert_eq!(shutdown.class, StepClass::CacheCapture);
+}
+
+#[test]
+fn auto_stall_cap_without_decode_rows_stays_at_the_minimum_once_decode_is_observed() {
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    // A decode observation anchors the intercept; with no generating rows there is no
+    // decode step to time, so that intercept must not size the cap.
+    online.observe(&StepShape::decode_only(2, 128), Duration::from_millis(80));
+    let mut policy = CacheCapturePolicy::new(StallCap::DEFAULT);
+    let offer = [capture_offer(
+        0,
+        20,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let idle_view = StepView::new_with_captures(&[], &[], &offer, limits()).unwrap();
+    assert!(policy.plan(&idle_view, &online).unwrap().is_some());
+    assert_eq!(
+        policy.effective_stall_cap(),
+        DynamicStallConfig::DEFAULT.min_step_cap()
+    );
+
+    // The same model with generating rows sizes the cap from the predicted decode step.
+    let gens = generating(2, 128);
+    let decode_view = StepView::new_with_captures(&gens, &[], &offer, limits()).unwrap();
+    assert!(policy.plan(&decode_view, &online).unwrap().is_some());
+    assert!(policy.effective_stall_cap() > DynamicStallConfig::DEFAULT.min_step_cap());
 }

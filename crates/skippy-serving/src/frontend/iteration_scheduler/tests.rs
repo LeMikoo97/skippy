@@ -183,6 +183,7 @@ fn direct_iteration_rechecks_deadline_after_worker_reply() {
             worker: Mutex::new(None),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
+            drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
             step_cost: None,
         }),
     };
@@ -479,6 +480,7 @@ fn tokens_queued_after_a_stop_are_not_delivered() {
             worker: Mutex::new(None),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
+            drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
             step_cost: None,
         }),
     };
@@ -591,6 +593,8 @@ fn resumed_request_cancellation_leaves_runtime_for_caller_cleanup() {
 fn feature_runtime_operations_execute_on_the_scheduler_worker() {
     let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(3)));
     let (commands, receiver) = std_mpsc::sync_channel(8);
+    let shutdown_deadline = Arc::new(ShutdownSync::default());
+    let worker_shutdown = Arc::clone(&shutdown_deadline);
     let worker = thread::spawn(move || {
         SchedulerWorker {
             compute_meter: std::sync::Arc::default(),
@@ -617,7 +621,7 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
             shutdown_flush: Arc::default(),
-            shutdown_deadline: Arc::default(),
+            shutdown_deadline: worker_shutdown,
             stopping: false,
         }
         .run();
@@ -631,7 +635,8 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
             shutdown_flush: Arc::default(),
-            shutdown_deadline: Arc::default(),
+            shutdown_deadline,
+            drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
             step_cost: None,
         }),
     };
@@ -649,6 +654,8 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
 fn detached_runtime_operation_returns_before_work_completes() {
     let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(3)));
     let (commands, receiver) = std_mpsc::sync_channel(8);
+    let shutdown_deadline = Arc::new(ShutdownSync::default());
+    let worker_shutdown = Arc::clone(&shutdown_deadline);
     let worker = thread::spawn(move || {
         SchedulerWorker {
             compute_meter: std::sync::Arc::default(),
@@ -675,7 +682,7 @@ fn detached_runtime_operation_returns_before_work_completes() {
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
             shutdown_flush: Arc::default(),
-            shutdown_deadline: Arc::default(),
+            shutdown_deadline: worker_shutdown,
             stopping: false,
         }
         .run();
@@ -689,7 +696,8 @@ fn detached_runtime_operation_returns_before_work_completes() {
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
             shutdown_flush: Arc::default(),
-            shutdown_deadline: Arc::default(),
+            shutdown_deadline,
+            drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
             step_cost: None,
         }),
     };
@@ -947,6 +955,7 @@ fn scheduler_with_full_queue() -> (IterationScheduler, std_mpsc::Receiver<Schedu
             worker: Mutex::new(None),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
+            drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
             step_cost: None,
         }),
     };
@@ -1412,6 +1421,298 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
     worker.join().unwrap();
 }
 
+#[test]
+fn execute_decode_stream_preserves_stop_completion_when_cancelled_during_drain() {
+    let (commands, receiver) = std_mpsc::sync_channel(4);
+    let scheduler = IterationScheduler {
+        shared: Arc::new(IterationSchedulerShared {
+            commands,
+            max_direct_iteration_tokens: 8,
+            uses_step_planner: false,
+            direct_sessions: Arc::default(),
+            owner_count: AtomicUsize::new(1),
+            worker: Mutex::new(None),
+            shutdown_flush: Arc::default(),
+            shutdown_deadline: Arc::default(),
+            drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
+            step_cost: None,
+        }),
+    };
+    let cancellation = skippy_inference_api::CancellationToken::new();
+    let (queued_next2_tx, queued_next2_rx) = std_mpsc::channel();
+    let (stopped_tx, stopped_rx) = std_mpsc::channel();
+    let driver = thread::spawn(move || {
+        let SchedulerCommand::ExecuteIteration(req) = receiver.recv().unwrap() else {
+            panic!("expected ExecuteIteration");
+        };
+        let outcome = |predicted| SchedulerIterationOutcome {
+            predicted,
+            consumed_tokens: 1,
+            log_probabilities: Vec::new(),
+            output: ActivationFrame {
+                desc: skippy_runtime::ActivationDesc {
+                    version: 0,
+                    producer_stage_index: 0,
+                    layer_start: 0,
+                    layer_end: 0,
+                    token_count: 1,
+                    sequence_count: 1,
+                    part_count: 0,
+                    payload_bytes: 0,
+                    frontier_identity: Default::default(),
+                    parts: Default::default(),
+                },
+                payload: Vec::new(),
+            },
+            batch_size: 1,
+            batch_wait_ms: 0.0,
+            elapsed_ms: 0.0,
+            runtime_lock_wait_ms: 0.0,
+            runtime_lock_hold_ms: 0.0,
+            session_alignment: None,
+        };
+        let next_1 = req
+            .reply
+            .send_and_advance(
+                req.session_id,
+                req.sampling,
+                req.step_meta,
+                req.deadline,
+                req.cancellation,
+                outcome(11),
+                false,
+            )
+            .expect("first step should advance");
+        let next_2 = next_1
+            .reply
+            .send_and_advance(
+                next_1.session_id,
+                next_1.sampling,
+                next_1.step_meta,
+                next_1.deadline,
+                next_1.cancellation,
+                outcome(12),
+                false,
+            )
+            .expect("in-flight second step should advance");
+        queued_next2_tx.send(()).unwrap();
+        stopped_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !next_2.reply.is_stopped() {
+            assert!(Instant::now() < deadline, "stream stop flag was never set");
+            thread::yield_now();
+        }
+        let mut queue = VecDeque::from([next_2]);
+        direct_execution::drop_inactive(&mut queue);
+        assert!(queue.is_empty());
+    });
+
+    let mut delivered = Vec::new();
+    let undelivered = scheduler
+        .execute_decode_stream(
+            DirectDecodeStreamRequest {
+                session_id: "stop-then-cancel",
+                initial_token: 10,
+                max_steps: 4,
+                sampling: None,
+                ignore_eos: false,
+                step_meta: StepRequestMeta::default(),
+                cancellation: Some(&cancellation),
+                before_execute: None,
+            },
+            |outcome| {
+                delivered.push(outcome.predicted);
+                queued_next2_rx.recv().unwrap();
+                cancellation.cancel();
+                stopped_tx.send(()).unwrap();
+                Ok(TokenControl::Stop)
+            },
+        )
+        .expect("cancellation after Stop during drain must not turn completion into an error");
+
+    assert_eq!(delivered, vec![11]);
+    assert_eq!(undelivered, vec![12]);
+    driver.join().unwrap();
+}
+
+#[test]
+fn execute_decode_stream_preserves_stop_on_lookahead_error_and_propagates_earlier_error() {
+    let outcome = |predicted| SchedulerIterationOutcome {
+        predicted,
+        consumed_tokens: 1,
+        log_probabilities: Vec::new(),
+        output: ActivationFrame {
+            desc: skippy_runtime::ActivationDesc {
+                version: 0,
+                producer_stage_index: 0,
+                layer_start: 0,
+                layer_end: 0,
+                token_count: 1,
+                sequence_count: 1,
+                part_count: 0,
+                payload_bytes: 0,
+                frontier_identity: Default::default(),
+                parts: Default::default(),
+            },
+            payload: Vec::new(),
+        },
+        batch_size: 1,
+        batch_wait_ms: 0.0,
+        elapsed_ms: 0.0,
+        runtime_lock_wait_ms: 0.0,
+        runtime_lock_hold_ms: 0.0,
+        session_alignment: None,
+    };
+
+    // Case 1: lookahead continuation fails after the collector returned Stop.
+    let (commands, receiver) = std_mpsc::sync_channel(4);
+    let scheduler = IterationScheduler {
+        shared: Arc::new(IterationSchedulerShared {
+            commands,
+            max_direct_iteration_tokens: 8,
+            uses_step_planner: false,
+            direct_sessions: Arc::default(),
+            owner_count: AtomicUsize::new(1),
+            worker: Mutex::new(None),
+            shutdown_flush: Arc::default(),
+            shutdown_deadline: Arc::default(),
+            drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
+            step_cost: None,
+        }),
+    };
+    let (queued_next2_tx, queued_next2_rx) = std_mpsc::channel();
+    let driver = thread::spawn(move || {
+        let SchedulerCommand::ExecuteIteration(req) = receiver.recv().unwrap() else {
+            panic!("expected ExecuteIteration");
+        };
+        let next_1 = req
+            .reply
+            .send_and_advance(
+                req.session_id,
+                req.sampling,
+                req.step_meta,
+                req.deadline,
+                req.cancellation,
+                outcome(11),
+                false,
+            )
+            .expect("first step should advance");
+        let next_2 = next_1
+            .reply
+            .send_and_advance(
+                next_1.session_id,
+                next_1.sampling,
+                next_1.step_meta,
+                next_1.deadline,
+                next_1.cancellation,
+                outcome(12),
+                false,
+            )
+            .expect("second step should advance");
+        queued_next2_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !next_2.reply.is_stopped() {
+            assert!(Instant::now() < deadline, "stream stop flag was never set");
+            thread::yield_now();
+        }
+        next_2
+            .reply
+            .send(Err(InferenceError::backend("lookahead failure after stop")));
+    });
+
+    let mut delivered = Vec::new();
+    let undelivered = scheduler
+        .execute_decode_stream(
+            DirectDecodeStreamRequest {
+                session_id: "stop-then-lookahead-error",
+                initial_token: 10,
+                max_steps: 4,
+                sampling: None,
+                ignore_eos: false,
+                step_meta: StepRequestMeta::default(),
+                cancellation: None,
+                before_execute: None,
+            },
+            |step| {
+                delivered.push(step.predicted);
+                queued_next2_rx.recv().unwrap();
+                Ok(TokenControl::Stop)
+            },
+        )
+        .expect("lookahead failure after accepted Stop must not fail the completed response");
+    assert_eq!(delivered, vec![11]);
+    assert_eq!(undelivered, vec![12]);
+    driver.join().unwrap();
+
+    // Before Stop, a live cancellation takes precedence over the worker error.
+    for cancel in [false, true] {
+        let (commands, receiver) = std_mpsc::sync_channel(4);
+        let scheduler = IterationScheduler {
+            shared: Arc::new(IterationSchedulerShared {
+                commands,
+                max_direct_iteration_tokens: 8,
+                uses_step_planner: false,
+                direct_sessions: Arc::default(),
+                owner_count: AtomicUsize::new(1),
+                worker: Mutex::new(None),
+                shutdown_flush: Arc::default(),
+                shutdown_deadline: Arc::default(),
+                drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
+                step_cost: None,
+            }),
+        };
+        let cancellation = skippy_inference_api::CancellationToken::new();
+        let worker_cancellation = cancellation.clone();
+        let driver = thread::spawn(move || {
+            let SchedulerCommand::ExecuteIteration(req) = receiver.recv().unwrap() else {
+                panic!("expected ExecuteIteration");
+            };
+            let next_1 = req
+                .reply
+                .send_and_advance(
+                    req.session_id,
+                    req.sampling,
+                    req.step_meta,
+                    req.deadline,
+                    req.cancellation,
+                    outcome(21),
+                    false,
+                )
+                .expect("first step should advance");
+            if cancel {
+                worker_cancellation.cancel();
+            }
+            next_1
+                .reply
+                .send(Err(InferenceError::backend("error before stop")));
+        });
+        let err = scheduler
+            .execute_decode_stream(
+                DirectDecodeStreamRequest {
+                    session_id: "error-before-stop",
+                    initial_token: 20,
+                    max_steps: 4,
+                    sampling: None,
+                    ignore_eos: false,
+                    step_meta: StepRequestMeta::default(),
+                    cancellation: Some(&cancellation),
+                    before_execute: None,
+                },
+                |_| Ok(TokenControl::Continue),
+            )
+            .expect_err("error before Stop must propagate");
+        if cancel {
+            assert_eq!(
+                err.kind(),
+                skippy_inference_api::InferenceErrorKind::Cancelled
+            );
+        } else {
+            assert!(err.to_string().contains("error before stop"));
+        }
+        driver.join().unwrap();
+    }
+}
+
 #[derive(Default)]
 struct RecordingFlushObserver(Mutex<Vec<crate::kv_integration::KvLifecycleEvent>>);
 
@@ -1606,7 +1907,7 @@ fn a_stop_publishes_one_deadline_for_the_flush_the_drain_and_the_join() {
     let Some(kv) = flush_integration(root.path(), observer.clone()) else {
         panic!("a resident-prefix stage over an L3 manager enables the shutdown flush");
     };
-    let deadline: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let deadline: Arc<ShutdownSync> = Arc::default();
     let worker_deadline = Arc::clone(&deadline);
     let (commands, receiver) = std_mpsc::sync_channel(8);
     let began = Instant::now();
@@ -1645,8 +1946,7 @@ fn a_stop_publishes_one_deadline_for_the_flush_the_drain_and_the_join() {
     worker.join().unwrap();
     let timeout = Duration::from_millis(5_000);
     let published = deadline
-        .lock()
-        .unwrap()
+        .deadline()
         .expect("a stop with a flush publishes its deadline");
     assert!(
         published >= began + timeout && published <= Instant::now() + timeout,
@@ -1673,11 +1973,10 @@ fn the_join_ends_at_the_published_deadline_when_it_is_sooner() {
         "without a published deadline the caller's bound stands"
     );
     let published = Instant::now() + Duration::from_secs(5);
-    *scheduler
+    scheduler
         .shared
         .shutdown_deadline
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(published);
+        .publish_deadline(published);
     assert_eq!(
         scheduler.stop_deadline(outer),
         published,
@@ -1733,4 +2032,148 @@ fn a_stage_without_the_flush_configured_stops_without_a_flush_event() {
     drop(worker_commands);
     worker.join().unwrap();
     assert!(shutdown_flush_events(&observer).is_empty());
+}
+
+#[test]
+fn drop_with_stalled_worker_and_full_command_queue_detaches_within_deadline() {
+    let (commands, _receiver) = std_mpsc::sync_channel(1);
+    commands.send(SchedulerCommand::Shutdown).unwrap();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_release = Arc::clone(&release);
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_exited = Arc::clone(&exited);
+    let shutdown_deadline = Arc::new(ShutdownSync::default());
+    let worker_shutdown = Arc::clone(&shutdown_deadline);
+    let worker = thread::spawn(move || {
+        let _exit_guard = WorkerExitGuard(worker_shutdown);
+        let (lock, cvar) = &*worker_release;
+        let guard = lock.lock().unwrap();
+        let _guard = cvar.wait_while(guard, |done| !*done).unwrap();
+        worker_exited.store(true, Ordering::Release);
+    });
+    let scheduler = IterationScheduler {
+        shared: Arc::new(IterationSchedulerShared {
+            commands,
+            max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            uses_step_planner: false,
+            direct_sessions: Arc::default(),
+            owner_count: AtomicUsize::new(1),
+            worker: Mutex::new(Some(worker)),
+            shutdown_flush: Arc::default(),
+            shutdown_deadline,
+            drop_shutdown_timeout: Duration::from_millis(50),
+            step_cost: None,
+        }),
+    };
+
+    let started = Instant::now();
+    drop(scheduler);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "Drop must detach after its finite timeout instead of blocking on a full queue or missing shutdown_deadline: {elapsed:?}"
+    );
+
+    let (lock, cvar) = &*release;
+    *lock.lock().unwrap() = true;
+    cvar.notify_all();
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !exited.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "detached worker did not exit"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn begin_shutdown_bounds_runtime_lock_wait_to_deadline() {
+    use skippy_protocol::{StageKvCacheConfig, StageKvCacheMode};
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(RecordingFlushObserver::default());
+    let manager = skippy_cache::L3CacheManager::acquire(
+        root.path(),
+        skippy_cache::StoreLimits::new(1 << 30, 0),
+    )
+    .unwrap();
+    let config = StageConfig {
+        source_model_sha256: Some("0".repeat(64)),
+        kv_cache: Some(StageKvCacheConfig {
+            mode: StageKvCacheMode::LookupRecord,
+            max_entries: 64,
+            max_bytes: 0,
+            l2_max_bytes: 128,
+            l1_checkpoint_max_bytes: None,
+            exact_max_bytes: None,
+            codec: Default::default(),
+            min_tokens: 1,
+            shared_prefix_stride_tokens: 128,
+            shared_prefix_record_limit: 2,
+            prefill_admission: Default::default(),
+            retention: Default::default(),
+            persistence: Some(skippy_protocol::CachePersistencePolicy {
+                shutdown_flush: bounded_shutdown_flush(1 << 20, 30),
+                ..Default::default()
+            }),
+        }),
+        ..StageConfig::default()
+    };
+    let kv = Arc::new(
+        KvStageIntegration::from_loaded_model_with_l3_manager(
+            &config,
+            Some(skippy_runtime::ModelStateKind::Hybrid),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident: true,
+                resident_attention: true,
+                resident_checkpoint: true,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            Some(manager),
+            Some(observer.clone()),
+        )
+        .unwrap()
+        .expect("resident hybrid stage with L3 builds integration"),
+    );
+    let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(1)));
+    let _held = runtime.lock().unwrap();
+    let (_commands, receiver) = std_mpsc::sync_channel(8);
+    let mut worker = SchedulerWorker {
+        compute_meter: Arc::default(),
+        runtime: Arc::clone(&runtime),
+        scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
+        requests: BTreeMap::new(),
+        direct_iterations: VecDeque::new(),
+        cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
+        commands: receiver,
+        kv_capacity_tokens: 64,
+        max_direct_batch_size: 1,
+        direct_group_batch_size: 1,
+        batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+        step_planner: None,
+        max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+        max_commands_per_turn: 8,
+        iteration_interval: Duration::ZERO,
+        active_runtime_sessions: 0,
+        direct_sessions: Arc::default(),
+        cache_wave_sessions: 0,
+        direct_wave_full: false,
+        telemetry: None,
+        last_served_direct: false,
+        last_served_cache_runtime: false,
+        last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        shutdown_flush: Arc::new(Mutex::new(Some(kv))),
+        shutdown_deadline: Arc::default(),
+        stopping: false,
+    };
+
+    let started = Instant::now();
+    worker.begin_shutdown();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "begin_shutdown must not block indefinitely on runtime lock past deadline: {elapsed:?}"
+    );
+    assert_eq!(shutdown_flush_events(&observer).len(), 1);
 }
