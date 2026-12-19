@@ -716,6 +716,10 @@ unsafe extern "C" {
     pub fn skippy_model_llama_model(model: *const skippy_model) -> *const llama_model;
 }
 unsafe extern "C" {
+    #[doc = " @brief Returns the underlying llama.cpp context owned by this model, if any."]
+    pub fn skippy_model_llama_context(model: *const skippy_model) -> *const llama_context;
+}
+unsafe extern "C" {
     #[doc = " @brief Reads the configured stage graph's observed output boundary descriptor."]
     pub fn skippy_model_output_activation_boundary(
         model: *const skippy_model,
@@ -1079,6 +1083,11 @@ unsafe extern "C" {
 pub struct skippy_ngram_cache {
     _unused: [u8; 0],
 }
+#[repr(C)]
+#[derive(Debug)]
+pub struct skippy_output_head_projector {
+    _unused: [u8; 0],
+}
 #[doc = " @brief A bounded native MTP proposal returned alongside target decoding."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -1130,6 +1139,30 @@ unsafe extern "C" {
         output_tokens: *mut llama_token,
         output_token_capacity: usize,
         out_token_count: *mut usize,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Creates an output-head argmax projector from a target context's output (or tied embedding) weights."]
+    pub fn skippy_output_head_projector_create(
+        target_ctx: *const llama_context,
+        out_projector: *mut *mut skippy_output_head_projector,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Releases an output-head argmax projector."]
+    pub fn skippy_output_head_projector_free(projector: *mut skippy_output_head_projector);
+}
+unsafe extern "C" {
+    #[doc = " @brief Projects `[row_count, hidden_width]` F32 hidden states to argmax token IDs."]
+    pub fn skippy_output_head_projector_argmax(
+        projector: *mut skippy_output_head_projector,
+        hidden_states: *const f32,
+        row_count: usize,
+        hidden_width: usize,
+        out_tokens: *mut llama_token,
+        out_token_capacity: usize,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
