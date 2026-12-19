@@ -5,6 +5,25 @@
 
 use super::same_word;
 
+/// Whether the audio backing the confirmed prefix still overlaps the active
+/// transcription window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfirmedAudioRetention {
+    InWindow,
+    Evicted,
+}
+
+/// Boundary returned when no confirmed anchor aligned in the primary pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnsupportedBoundary {
+    /// Confirmed audio remains in the window or an omitted anchor recovered;
+    /// skip the prefix up to this word index without releasing ownership.
+    Retained(usize),
+    /// Confirmed audio left the window and no anchor reappeared; vanished
+    /// ownership was cleared so new speech starts at index 0.
+    Evicted,
+}
+
 #[derive(Debug, Clone)]
 struct Anchor {
     text: String,
@@ -51,18 +70,35 @@ impl ConfirmedPrefix {
         self.observed_words
     }
 
+    #[must_use]
+    pub(super) fn all_owners_observed(&self) -> bool {
+        self.anchors
+            .iter()
+            .all(|anchor| anchor.canonical.is_none() || anchor.observed)
+    }
+
     /// Recover a supported prefix without making uncertain audio trimmable.
-    /// Repeated pending speech may shorten the last observed boundary without
-    /// assigning unsupported spellings to canonical owners.
-    pub(super) fn unsupported_boundary(&mut self, words: &[String], pending: &[String]) -> usize {
+    /// When the confirmed audio has left the active window and no anchor
+    /// reappears, clear vanished ownership so new speech starts at index 0.
+    #[must_use]
+    pub(super) fn unsupported_boundary(
+        &mut self,
+        words: &[String],
+        pending: &[String],
+        retention: ConfirmedAudioRetention,
+    ) -> UnsupportedBoundary {
         if let Some(alignment) = self.recovered_alignment(words, pending) {
             self.anchors = self.aligned_anchors(words, &alignment.cells, alignment.end);
             self.observed_words = alignment.end;
-            return alignment.end;
+            return UnsupportedBoundary::Retained(alignment.end);
+        }
+        if retention == ConfirmedAudioRetention::Evicted {
+            self.clear();
+            return UnsupportedBoundary::Evicted;
         }
         let boundary = self.observed_len().min(words.len());
         if pending.is_empty() {
-            return boundary;
+            return UnsupportedBoundary::Retained(boundary);
         }
         let (end, support) = (0..=boundary)
             .map(|end| {
@@ -78,7 +114,7 @@ impl ConfirmedPrefix {
         if support > 0 && end < boundary {
             self.observed_words = end;
         }
-        end
+        UnsupportedBoundary::Retained(end)
     }
 
     /// A vanished confirmed prefix can leave the previous unconfirmed tail at

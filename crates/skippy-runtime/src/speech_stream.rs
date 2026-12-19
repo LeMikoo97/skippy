@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 
 use anyhow::Result;
 
-use confirmation::ConfirmedPrefix;
+use confirmation::{ConfirmedAudioRetention, ConfirmedPrefix, UnsupportedBoundary};
 pub use resample::PcmResampler;
 
 use crate::logging::write_native_log_note;
@@ -171,6 +171,9 @@ pub struct SpeechStream {
     confirmed: Vec<String>,
     /// How many of `confirmed` lie in `buffer`, rather than trimmed audio.
     confirmed_in_buffer: usize,
+    /// Absolute sample end of the confirmed audio still tracked in
+    /// `confirmed_prefix`, or `None` when no timed confirmed audio is tracked.
+    confirmed_audio_end: Option<u64>,
     /// Current-window alignment ownership, independent of immutable output.
     confirmed_prefix: ConfirmedPrefix,
     /// The previous pass's words after the confirmed ones.
@@ -203,6 +206,7 @@ impl SpeechStream {
             speech_started_at: None,
             confirmed: Vec::new(),
             confirmed_in_buffer: 0,
+            confirmed_audio_end: None,
             confirmed_prefix: ConfirmedPrefix::default(),
             pending: Vec::new(),
             held: Vec::new(),
@@ -441,14 +445,8 @@ impl SpeechStream {
         }
         let segments = self.transcribe_window(&self.buffer, transcribe)?;
         let words = segments.iter().flatten().cloned().collect::<Vec<_>>();
-        let canonical = &self.confirmed[self.confirmed.len() - self.confirmed_in_buffer..];
-        let aligned = self
-            .confirmed_prefix
-            .align_with_pending(&words, &self.pending, canonical);
-        let boundary = aligned.unwrap_or_else(|| {
-            self.confirmed_prefix
-                .unsupported_boundary(&words, &self.pending)
-        });
+        let alignment = self.reconcile_prefix(&words, self.buffer_start);
+        let boundary = alignment.boundary();
         if boundary != self.confirmed_in_buffer {
             // A revised hypothesis can omit already confirmed words. Keep
             // their canonical count: they may return on the next pass.
@@ -486,6 +484,14 @@ impl SpeechStream {
         let (newly_confirmed, pending) = tail.split_at(agreed);
         self.pending = pending.to_vec();
         self.confirm(newly_confirmed.to_vec(), events);
+        if alignment.is_aligned() || agreed > 0 {
+            self.update_confirmed_audio_end(
+                &segments,
+                boundary + agreed,
+                self.buffer_start,
+                alignment.is_aligned(),
+            );
+        }
 
         let buffer_ms = self.buffer.len() as u64 / SAMPLES_PER_MS;
         // A bound configured above the window must still settle the
@@ -498,7 +504,16 @@ impl SpeechStream {
             // words whose audio is retained keep their ownership, so a later
             // pass cannot confirm them a second time.
             let pending = std::mem::take(&mut self.pending);
+            let confirmed_pending = !pending.is_empty();
             self.confirm(pending, events);
+            if confirmed_pending {
+                self.update_confirmed_audio_end(
+                    &segments,
+                    words.len(),
+                    self.buffer_start,
+                    alignment.is_aligned(),
+                );
+            }
             self.held.clear();
             let retain_ms = u64::from(self.config.max_buffer_ms)
                 .min(WHISPER_WINDOW_MS.saturating_sub(u64::from(self.config.step_ms)));
@@ -506,16 +521,104 @@ impl SpeechStream {
             let drop = self.buffer.len() as u64 - retain;
             self.buffer_start += drop;
             self.buffer.drain(0..drop as usize);
-            self.release_dropped_ownership(&segments, drop / SAMPLES_PER_MS, aligned.is_some());
+            self.release_dropped_ownership(
+                &segments,
+                drop / SAMPLES_PER_MS,
+                alignment.is_aligned(),
+            );
             self.speech_started_at = None;
         } else if !self.whole_windows
             && buffer_ms > u64::from(self.config.trim_after_ms)
-            && aligned.is_some()
+            && alignment.is_aligned()
         {
             self.trim_confirmed(&segments, boundary + agreed);
         }
         self.report_tentative(events);
         Ok(())
+    }
+
+    #[must_use]
+    fn reconcile_prefix(&mut self, words: &[String], window_start: u64) -> PrefixAlignment {
+        let canonical = &self.confirmed[self.confirmed.len() - self.confirmed_in_buffer..];
+        if let Some(boundary) =
+            self.confirmed_prefix
+                .align_with_pending(words, &self.pending, canonical)
+        {
+            return PrefixAlignment::Aligned(boundary);
+        }
+        let retention = self.confirmed_audio_retention(window_start);
+        match self
+            .confirmed_prefix
+            .unsupported_boundary(words, &self.pending, retention)
+        {
+            UnsupportedBoundary::Retained(boundary) => PrefixAlignment::Unaligned(boundary),
+            UnsupportedBoundary::Evicted => {
+                self.confirmed_in_buffer = 0;
+                self.confirmed_audio_end = None;
+                PrefixAlignment::Aligned(0)
+            }
+        }
+    }
+
+    #[must_use]
+    fn confirmed_audio_retention(&self, window_start: u64) -> ConfirmedAudioRetention {
+        match self.confirmed_audio_end {
+            Some(end) if window_start >= end => ConfirmedAudioRetention::Evicted,
+            Some(_) | None => ConfirmedAudioRetention::InWindow,
+        }
+    }
+
+    #[must_use]
+    fn confirmed_words_end(
+        &self,
+        segments: &[SegmentWords],
+        word_count: usize,
+        window_start: u64,
+    ) -> Option<u64> {
+        if self.whole_windows || word_count == 0 {
+            return None;
+        }
+        let mut seen = 0;
+        let mut max_end_ms: Option<u64> = None;
+        for segment in segments {
+            if segment.end_ms > 0 {
+                let end_ms = segment.end_ms as u64;
+                max_end_ms = Some(max_end_ms.map_or(end_ms, |prev| prev.max(end_ms)));
+            }
+            seen += segment.words.len();
+            if seen >= word_count {
+                break;
+            }
+        }
+        max_end_ms.and_then(|end_ms| {
+            end_ms
+                .checked_mul(SAMPLES_PER_MS)
+                .and_then(|samples| window_start.checked_add(samples))
+        })
+    }
+
+    fn update_confirmed_audio_end(
+        &mut self,
+        segments: &[SegmentWords],
+        word_count: usize,
+        window_start: u64,
+        aligned: bool,
+    ) {
+        if self.confirmed_in_buffer == 0 {
+            self.confirmed_audio_end = None;
+            return;
+        }
+        let Some(end) = self.confirmed_words_end(segments, word_count, window_start) else {
+            return;
+        };
+        if aligned && self.confirmed_prefix.all_owners_observed() {
+            self.confirmed_audio_end = Some(end);
+        } else {
+            self.confirmed_audio_end = Some(
+                self.confirmed_audio_end
+                    .map_or(end, |previous| previous.max(end)),
+            );
+        }
     }
 
     /// Releases ownership of confirmed words whose audio an overflow dropped.
@@ -531,6 +634,7 @@ impl SpeechStream {
         if !aligned {
             self.confirmed_in_buffer = 0;
             self.confirmed_prefix.clear();
+            self.confirmed_audio_end = None;
             return;
         }
         let dropped_words = segments
@@ -539,6 +643,9 @@ impl SpeechStream {
             .map(|segment| segment.words.len())
             .sum();
         self.confirmed_in_buffer -= self.confirmed_prefix.trim(dropped_words);
+        if self.confirmed_in_buffer == 0 {
+            self.confirmed_audio_end = None;
+        }
     }
 
     /// Reports the unconfirmed words a pass has heard, when enabled.
@@ -591,6 +698,9 @@ impl SpeechStream {
         self.buffer.drain(..samples as usize);
         self.buffer_start += samples;
         self.confirmed_in_buffer -= self.confirmed_prefix.trim(cut_words);
+        if self.confirmed_in_buffer == 0 {
+            self.confirmed_audio_end = None;
+        }
     }
 
     /// Finalizes the turn with one pass over the newest window.
@@ -635,14 +745,8 @@ impl SpeechStream {
                 let held = std::mem::take(&mut self.held);
                 self.confirm(held, events);
             } else {
-                let canonical = &self.confirmed[self.confirmed.len() - self.confirmed_in_buffer..];
-                let boundary = self
-                    .confirmed_prefix
-                    .align_with_pending(&words, &self.pending, canonical)
-                    .unwrap_or_else(|| {
-                        self.confirmed_prefix
-                            .unsupported_boundary(&words, &self.pending)
-                    });
+                let window_start = self.buffer_start + tail as u64;
+                let boundary = self.reconcile_prefix(&words, window_start).boundary();
                 let rest = words[boundary..].to_vec();
                 self.confirm(rest, events);
             }
@@ -656,6 +760,7 @@ impl SpeechStream {
         self.buffer.clear();
         self.buffer_has_speech = false;
         self.confirmed_in_buffer = 0;
+        self.confirmed_audio_end = None;
         self.confirmed_prefix.clear();
         self.pending.clear();
         self.held.clear();
@@ -669,6 +774,7 @@ impl SpeechStream {
         self.buffer_has_speech = false;
         self.confirmed.clear();
         self.confirmed_in_buffer = 0;
+        self.confirmed_audio_end = None;
         self.confirmed_prefix.clear();
         self.pending.clear();
         self.held.clear();
@@ -742,6 +848,26 @@ impl SpeechStream {
             (None, false) => Some(carried),
             (None, true) => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixAlignment {
+    Aligned(usize),
+    Unaligned(usize),
+}
+
+impl PrefixAlignment {
+    #[must_use]
+    fn boundary(self) -> usize {
+        match self {
+            Self::Aligned(boundary) | Self::Unaligned(boundary) => boundary,
+        }
+    }
+
+    #[must_use]
+    fn is_aligned(self) -> bool {
+        matches!(self, Self::Aligned(_))
     }
 }
 
