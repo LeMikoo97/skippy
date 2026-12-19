@@ -1,5 +1,5 @@
 //! Coalesces compatible speculative windows without sharing sampling state.
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
@@ -9,7 +9,7 @@ use skippy_scheduler::{
     DEFAULT_OFF_PRIMARY_GATHER_CAP, DraftExecutionMode, OffPrimaryDraftSnapshot,
     PrimaryDeviceActivity, PrimaryVerifyCostProfile, SingletonPolicy, SpeculativeWaveConfig,
     SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate, VerifyCohortSnapshot,
-    plan_verify_gather,
+    VerifyRowCostModel, plan_verify_gather,
 };
 
 #[cfg(test)]
@@ -29,11 +29,51 @@ pub(crate) struct PendingDraftProjection {
     pub(crate) wave_lease: Option<direct_sessions::ConsumedWaveLease>,
 }
 
+type SpeculativeReplyMessage<T> = (u64, InferenceResult<SchedulerRuntimeOutcome<Option<T>>>);
+
+/// Drop-safe reply handle for one verification window on a reusable
+/// [`SpeculativeSessionChannel`]. Because the caller retains a clone of the
+/// underlying `SyncSender`, dropping a `VerificationOperation` or its deferred
+/// reply closure without sending would otherwise deadlock the caller forever.
+struct VerificationReply<T> {
+    window_generation: u64,
+    reply: Option<std_mpsc::SyncSender<SpeculativeReplyMessage<T>>>,
+}
+
+impl<T> VerificationReply<T> {
+    fn new(
+        window_generation: u64,
+        reply: std_mpsc::SyncSender<SpeculativeReplyMessage<T>>,
+    ) -> Self {
+        Self {
+            window_generation,
+            reply: Some(reply),
+        }
+    }
+
+    fn send(mut self, outcome: InferenceResult<SchedulerRuntimeOutcome<Option<T>>>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send((self.window_generation, outcome));
+        }
+    }
+}
+
+impl<T> Drop for VerificationReply<T> {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send((
+                self.window_generation,
+                Err(InferenceError::backend("iteration scheduler stopped")),
+            ));
+        }
+    }
+}
+
 /// Reusable reply channel for one speculative decode stream across verify windows.
 pub(crate) struct SpeculativeSessionChannel<T> {
     next_generation: AtomicU64,
-    reply: std_mpsc::SyncSender<(u64, InferenceResult<SchedulerRuntimeOutcome<Option<T>>>)>,
-    result: std_mpsc::Receiver<(u64, InferenceResult<SchedulerRuntimeOutcome<Option<T>>>)>,
+    reply: std_mpsc::SyncSender<SpeculativeReplyMessage<T>>,
+    result: std_mpsc::Receiver<SpeculativeReplyMessage<T>>,
 }
 
 impl<T> SpeculativeSessionChannel<T> {
@@ -47,7 +87,320 @@ impl<T> SpeculativeSessionChannel<T> {
     }
 }
 
-const MAX_DEFERRED_COMMANDS_IN_COALESCE: usize = 32;
+mod verification_queue {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct WaveRemainderState {
+        pending: usize,
+    }
+
+    impl WaveRemainderState {
+        fn has_ready(self) -> bool {
+            self.pending > 0
+        }
+
+        fn set_from_remaining(&mut self, remaining: usize) {
+            self.pending = remaining;
+        }
+
+        fn on_pruned(&mut self, pruned_in_remainder: usize, remaining: usize) {
+            self.pending = self
+                .pending
+                .saturating_sub(pruned_in_remainder)
+                .min(remaining);
+        }
+
+        fn clear(&mut self) {
+            self.pending = 0;
+        }
+
+        #[cfg(test)]
+        pub(super) fn pending(self) -> usize {
+            self.pending
+        }
+    }
+
+    pub(super) struct PlannedVerifyBatch {
+        pub(super) operations: Vec<VerificationOperation>,
+        #[cfg(test)]
+        pub(super) max_batch_lanes: usize,
+        #[cfg(test)]
+        pub(super) skipped_singleton: bool,
+    }
+
+    #[derive(Default)]
+    pub(in super::super) struct VerificationQueue {
+        pending: VecDeque<VerificationOperation>,
+        remainder: WaveRemainderState,
+        skipped_singleton_verify: bool,
+    }
+
+    impl VerificationQueue {
+        pub(in super::super) fn new() -> Self {
+            Self::default()
+        }
+
+        pub(in super::super) fn push_back(&mut self, operation: VerificationOperation) {
+            self.pending.push_back(operation);
+        }
+
+        #[cfg(test)]
+        pub(in super::super) fn extend<I: IntoIterator<Item = VerificationOperation>>(
+            &mut self,
+            iter: I,
+        ) {
+            self.pending.extend(iter);
+        }
+
+        pub(in super::super) fn is_empty(&self) -> bool {
+            self.pending.is_empty()
+        }
+
+        pub(in super::super) fn len(&self) -> usize {
+            self.pending.len()
+        }
+
+        pub(super) fn head(&self) -> Option<&VerificationOperation> {
+            self.pending.front()
+        }
+
+        pub(super) fn iter(&self) -> std::collections::vec_deque::Iter<'_, VerificationOperation> {
+            self.pending.iter()
+        }
+
+        pub(in super::super) fn has_ready_remainder(&self) -> bool {
+            self.remainder.has_ready()
+        }
+
+        #[cfg(test)]
+        pub(super) fn remainder_pending(&self) -> usize {
+            self.remainder.pending()
+        }
+
+        pub(super) fn clear_remainder_if_empty(&mut self) {
+            if self.pending.is_empty() {
+                self.remainder.clear();
+                self.skipped_singleton_verify = false;
+            }
+        }
+
+        pub(super) fn singleton_policy(&self) -> SingletonPolicy {
+            if self.skipped_singleton_verify {
+                SingletonPolicy::PreserveHeadOrder
+            } else {
+                SingletonPolicy::AllowSkipOnce
+            }
+        }
+
+        pub(super) fn has_session(&self, session_id: &str) -> bool {
+            self.pending
+                .iter()
+                .any(|operation| operation.request.session_id == session_id)
+        }
+
+        pub(super) fn prune_cancelled(
+            &mut self,
+            runtime: &Arc<Mutex<RuntimeState>>,
+        ) -> Vec<DeferredReply> {
+            if !self.pending.iter().any(|op| {
+                op.cancellation
+                    .as_ref()
+                    .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
+            }) {
+                self.clear_remainder_if_empty();
+                return Vec::new();
+            }
+            let now = Instant::now();
+            let old_remainder_pending = self.remainder.pending;
+            let mut pruned_head = false;
+            let mut pruned_in_remainder = 0usize;
+            let mut live = VecDeque::with_capacity(self.pending.len());
+            let mut runtime_guard = None;
+            let mut deferred_replies = Vec::new();
+            for (idx, mut operation) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+                if let Err(error) =
+                    ensure_direct_iteration_active(None, operation.cancellation.as_ref())
+                {
+                    if idx == 0 {
+                        pruned_head = true;
+                    }
+                    if idx < old_remainder_pending {
+                        pruned_in_remainder += 1;
+                    }
+                    if let Some(pending) = operation.pending_projection.take() {
+                        let guard = runtime_guard.get_or_insert_with(|| lock_runtime(runtime));
+                        guard.dflash_abort_off_primary_draft(
+                            &operation.request.session_id,
+                            pending.draft,
+                        );
+                    }
+                    let lease = operation.wave_lease.take();
+                    deferred_replies.push((operation.complete)(
+                        None,
+                        Err(error),
+                        VerificationTiming::zero(now),
+                        lease,
+                    ));
+                } else {
+                    live.push_back(operation);
+                }
+            }
+            drop(runtime_guard);
+            self.pending = live;
+            if pruned_head || self.pending.is_empty() {
+                self.skipped_singleton_verify = false;
+            }
+            self.remainder
+                .on_pruned(pruned_in_remainder, self.pending.len());
+            deferred_replies
+        }
+
+        pub(super) fn prune_cancelled_and_stale(
+            &mut self,
+            runtime: &mut RuntimeState,
+            lock_started: Instant,
+            hold_started: Instant,
+        ) -> Vec<DeferredReply> {
+            let old_remainder_pending = self.remainder.pending;
+            let mut pruned_head = false;
+            let mut pruned_in_remainder = 0usize;
+            let mut deferred_replies = Vec::with_capacity(self.pending.len());
+            let mut live = VecDeque::with_capacity(self.pending.len());
+            for (idx, mut operation) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+                if let Err(error) =
+                    ensure_direct_iteration_active(None, operation.cancellation.as_ref())
+                {
+                    if idx == 0 {
+                        pruned_head = true;
+                    }
+                    if idx < old_remainder_pending {
+                        pruned_in_remainder += 1;
+                    }
+                    if let Some(pending) = operation.pending_projection.take() {
+                        runtime.dflash_abort_off_primary_draft(
+                            &operation.request.session_id,
+                            pending.draft,
+                        );
+                    }
+                    let lease = operation.wave_lease.take();
+                    deferred_replies.push((operation.complete)(
+                        None,
+                        Err(error),
+                        VerificationTiming {
+                            lock_started,
+                            hold_started,
+                            verify_share_ms: 0.0,
+                            head_project_share_ms: 0.0,
+                            overlap_waves: None,
+                        },
+                        lease,
+                    ));
+                } else if runtime.session_token_count(&operation.request.session_id)
+                    != Some(operation.request.base_position)
+                {
+                    if idx == 0 {
+                        pruned_head = true;
+                    }
+                    if idx < old_remainder_pending {
+                        pruned_in_remainder += 1;
+                    }
+                    if let Some(pending) = operation.pending_projection.take() {
+                        runtime.dflash_abort_off_primary_draft(
+                            &operation.request.session_id,
+                            pending.draft,
+                        );
+                    }
+                    let lease = operation.wave_lease.take();
+                    deferred_replies.push((operation.complete)(
+                        None,
+                        Ok(None),
+                        VerificationTiming {
+                            lock_started,
+                            hold_started,
+                            verify_share_ms: 0.0,
+                            head_project_share_ms: 0.0,
+                            overlap_waves: None,
+                        },
+                        lease,
+                    ));
+                } else {
+                    live.push_back(operation);
+                }
+            }
+            self.pending = live;
+            if pruned_head || self.pending.is_empty() {
+                self.skipped_singleton_verify = false;
+            }
+            self.remainder
+                .on_pruned(pruned_in_remainder, self.pending.len());
+            deferred_replies
+        }
+
+        pub(super) fn take_planned_batch(
+            &mut self,
+            plan: &SpeculativeWavePlan,
+            max_direct_batch_size: usize,
+            max_verify_iteration_tokens: usize,
+        ) -> PlannedVerifyBatch {
+            let max_batch_lanes =
+                if plan.overlap_waves().get() > 1 && plan.verify_target().get() >= 2 {
+                    plan.verify_target().get().min(max_direct_batch_size)
+                } else {
+                    max_direct_batch_size
+                };
+            let (operations, skipped_singleton) = take_batch(
+                &mut self.pending,
+                max_batch_lanes,
+                max_verify_iteration_tokens,
+                !self.skipped_singleton_verify,
+            );
+            self.skipped_singleton_verify = skipped_singleton;
+            self.remainder.set_from_remaining(self.pending.len());
+            PlannedVerifyBatch {
+                operations,
+                #[cfg(test)]
+                max_batch_lanes,
+                #[cfg(test)]
+                skipped_singleton,
+            }
+        }
+
+        pub(super) fn fail_all(
+            &mut self,
+            runtime: &Arc<Mutex<RuntimeState>>,
+            error: &InferenceError,
+        ) {
+            let now = Instant::now();
+            let mut runtime_guard = None;
+            let mut deferred_replies = Vec::with_capacity(self.pending.len());
+            for mut operation in self.pending.drain(..) {
+                if let Some(pending) = operation.pending_projection.take() {
+                    let guard = runtime_guard.get_or_insert_with(|| lock_runtime(runtime));
+                    guard.dflash_abort_off_primary_draft(
+                        &operation.request.session_id,
+                        pending.draft,
+                    );
+                }
+                let lease = operation.wave_lease.take();
+                deferred_replies.push((operation.complete)(
+                    None,
+                    Err(error.clone()),
+                    VerificationTiming::zero(now),
+                    lease,
+                ));
+            }
+            drop(runtime_guard);
+            self.remainder.clear();
+            self.skipped_singleton_verify = false;
+            for send_reply in deferred_replies {
+                send_reply();
+            }
+        }
+    }
+}
+
+pub(super) use verification_queue::VerificationQueue;
 
 /// Per-lane primary-GPU verification and output-head projection shares.
 #[derive(Clone, Copy, Debug)]
@@ -97,12 +450,17 @@ type Completion = Box<
 >;
 
 const COST_EWMA_ALPHA: f64 = 0.25;
+const MAX_MOE_VARIABLE_SHARE: f64 = 0.75;
 
 fn ewma(prev: Option<f64>, sample: f64) -> Option<f64> {
     Some(match prev {
         Some(old) => old * (1.0 - COST_EWMA_ALPHA) + sample * COST_EWMA_ALPHA,
         None => sample,
     })
+}
+
+fn moe_saturation_frac(rows: f64, tau: f64) -> f64 {
+    1.0 - (-rows / tau).exp()
 }
 
 /// Online EWMA estimator of primary-GPU verification and output-head projection costs.
@@ -112,9 +470,19 @@ pub(super) struct VerifyCostEstimator {
     verify_multi: Option<(f64, f64, f64)>,
     proj_single: Option<f64>,
     proj_multi: Option<(f64, f64)>,
+    moe_saturation_rows: u32,
 }
 
 impl VerifyCostEstimator {
+    pub(super) const fn with_moe_saturation_rows(moe_saturation_rows: u32) -> Self {
+        Self {
+            verify_single: None,
+            verify_multi: None,
+            proj_single: None,
+            proj_multi: None,
+            moe_saturation_rows,
+        }
+    }
     fn record_verify(&mut self, lanes: usize, total_rows: usize, elapsed: Duration) {
         if lanes == 0 || total_rows == 0 {
             return;
@@ -168,35 +536,80 @@ impl VerifyCostEstimator {
     }
 
     pub(super) fn profile(&self) -> PrimaryVerifyCostProfile {
-        let (verify_base_us, verify_per_lane_us, verify_per_row_us) =
+        let tau = f64::from(self.moe_saturation_rows);
+        let (verify_base_us, verify_per_lane_us, verify_per_row_us, verify_row_sat_us) =
             match (self.verify_single, self.verify_multi) {
                 (Some((r1, t1)), Some((k2, r2, t2))) if k2 > 1.0 => {
                     let delta_t = (t2 - t1).max(0.0);
                     let delta_lanes = (k2 - 1.0).max(1.0);
                     let delta_rows = r2 - r1;
-                    if delta_rows > 0.5 {
+                    if self.moe_saturation_rows > 0 && delta_rows > 0.5 {
+                        let f1 = moe_saturation_frac(r1, tau);
+                        let f2 = moe_saturation_frac(r2, tau);
+                        let delta_f = f2 - f1;
+                        if delta_f > 1e-4 {
+                            let raw_sat = (delta_t * 0.75) / delta_f;
+                            let raw_per_lane = (delta_t * 0.25) / delta_lanes;
+                            let raw_var = raw_per_lane + raw_sat * f1;
+                            let max_var = t1 * MAX_MOE_VARIABLE_SHARE;
+                            let scale = if raw_var > max_var && raw_var > 0.0 {
+                                max_var / raw_var
+                            } else {
+                                1.0
+                            };
+                            let sat = raw_sat * scale;
+                            let per_lane = raw_per_lane * scale;
+                            let base = (t1 - per_lane - sat * f1).max(0.0);
+                            (base, per_lane, 0.0, sat)
+                        } else {
+                            let per_lane = (delta_t / delta_lanes).min(t1 * MAX_MOE_VARIABLE_SHARE);
+                            let base = (t1 - per_lane).max(0.0);
+                            (base, per_lane, 0.0, 0.0)
+                        }
+                    } else if delta_rows > 0.5 {
                         let per_row = (delta_t * 0.75) / delta_rows;
                         let per_lane = (delta_t * 0.25) / delta_lanes;
                         let base = (t1 - per_lane - r1 * per_row).max(0.0);
-                        (base, per_lane, per_row)
+                        (base, per_lane, per_row, 0.0)
+                    } else if self.moe_saturation_rows > 0 {
+                        let f1 = moe_saturation_frac(r1, tau).max(0.05);
+                        let sat = (t1 * 0.15) / f1;
+                        let max_lane = (t1 * (MAX_MOE_VARIABLE_SHARE - 0.15)).max(0.0);
+                        let per_lane = (delta_t / delta_lanes).min(max_lane);
+                        let base = (t1 - per_lane - sat * f1).max(0.0);
+                        (base, per_lane, 0.0, sat)
                     } else {
                         let per_lane = delta_t / delta_lanes;
                         let base = (t1 - per_lane).max(0.0);
-                        (base, per_lane, 0.0)
+                        (base, per_lane, 0.0, 0.0)
                     }
                 }
                 (Some((r1, t1)), _) => {
-                    let per_row = (t1 * 0.1) / r1.max(1.0);
-                    let base = (t1 - r1 * per_row).max(0.0);
-                    (base, 0.0, per_row)
+                    if self.moe_saturation_rows > 0 {
+                        let f1 = moe_saturation_frac(r1, tau).max(0.05);
+                        let sat = (t1 * 0.15) / f1;
+                        let base = (t1 - sat * f1).max(0.0);
+                        (base, 0.0, 0.0, sat)
+                    } else {
+                        let per_row = (t1 * 0.1) / r1.max(1.0);
+                        let base = (t1 - r1 * per_row).max(0.0);
+                        (base, 0.0, per_row, 0.0)
+                    }
                 }
                 (None, Some((k2, r2, t2))) => {
-                    let per_row = (t2 * 0.1) / r2.max(1.0);
                     let per_lane = (t2 * 0.05) / k2.max(1.0);
-                    let base = (t2 - k2 * per_lane - r2 * per_row).max(0.0);
-                    (base, per_lane, per_row)
+                    if self.moe_saturation_rows > 0 {
+                        let f2 = moe_saturation_frac(r2, tau).max(0.05);
+                        let sat = (t2 * 0.15) / f2;
+                        let base = (t2 - k2 * per_lane - sat * f2).max(0.0);
+                        (base, per_lane, 0.0, sat)
+                    } else {
+                        let per_row = (t2 * 0.1) / r2.max(1.0);
+                        let base = (t2 - k2 * per_lane - r2 * per_row).max(0.0);
+                        (base, per_lane, per_row, 0.0)
+                    }
                 }
-                (None, None) => (0.0, 0.0, 0.0),
+                (None, None) => (0.0, 0.0, 0.0, 0.0),
             };
         let (head_project_base_us, head_project_per_lane_us) =
             match (self.proj_single, self.proj_multi) {
@@ -213,15 +626,25 @@ impl VerifyCostEstimator {
                 }
                 (None, None) => (0.0, 0.0),
             };
-        let us_to_dur = |us: f64| Duration::from_secs_f64((us.max(0.0)) / 1_000_000.0);
-        PrimaryVerifyCostProfile {
-            verify_base: us_to_dur(verify_base_us),
-            verify_per_row: us_to_dur(verify_per_row_us),
-            verify_per_lane: us_to_dur(verify_per_lane_us),
-            head_project_base: us_to_dur(head_project_base_us),
-            head_project_per_lane: us_to_dur(head_project_per_lane_us),
-            ..Default::default()
-        }
+        let us_to_dur = |us: f64| {
+            Duration::try_from_secs_f64((us.max(0.0)) / 1_000_000.0).unwrap_or(Duration::MAX)
+        };
+        let row_model = match NonZeroU32::new(self.moe_saturation_rows) {
+            Some(tau) => VerifyRowCostModel::MoeConcave {
+                tau,
+                saturation_cost: us_to_dur(verify_row_sat_us),
+            },
+            None => VerifyRowCostModel::DenseLinear {
+                per_row: us_to_dur(verify_per_row_us),
+            },
+        };
+        PrimaryVerifyCostProfile::from_measurements(
+            us_to_dur(verify_base_us),
+            us_to_dur(verify_per_lane_us),
+            row_model,
+            us_to_dur(head_project_base_us),
+            us_to_dur(head_project_per_lane_us),
+        )
     }
 }
 
@@ -254,6 +677,10 @@ pub(super) struct VerificationOperation {
 }
 
 impl VerificationOperation {
+    pub(super) fn session_id(&self) -> &str {
+        self.request.session_id.as_str()
+    }
+
     fn verify_width(&self) -> usize {
         self.pending_projection
             .as_ref()
@@ -315,7 +742,7 @@ impl IterationScheduler {
             .next_generation
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
-        let reply = channel.reply.clone();
+        let reply = VerificationReply::new(window_generation, channel.reply.clone());
         let enqueued_at = Instant::now();
         let wave_lease = pending_projection
             .as_mut()
@@ -364,7 +791,7 @@ impl IterationScheduler {
                         + own_finish_ms,
                 });
                 Box::new(move || {
-                    let _ = reply.send((window_generation, outcome));
+                    reply.send(outcome);
                 })
             }),
         };
@@ -499,41 +926,7 @@ fn take_batch(
 
 impl SchedulerWorker {
     fn prune_cancelled_verifications(&mut self) {
-        if !self.verifications.iter().any(|op| {
-            op.cancellation
-                .as_ref()
-                .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
-        }) {
-            return;
-        }
-        let now = Instant::now();
-        let mut live = VecDeque::with_capacity(self.verifications.len());
-        let mut runtime = None;
-        let mut deferred_replies = Vec::new();
-        for mut operation in std::mem::take(&mut self.verifications) {
-            if let Err(error) =
-                ensure_direct_iteration_active(None, operation.cancellation.as_ref())
-            {
-                if let Some(pending) = operation.pending_projection.take() {
-                    let guard = runtime.get_or_insert_with(|| lock_runtime(&self.runtime));
-                    guard.dflash_abort_off_primary_draft(
-                        &operation.request.session_id,
-                        pending.draft,
-                    );
-                }
-                let lease = operation.wave_lease.take();
-                deferred_replies.push((operation.complete)(
-                    None,
-                    Err(error),
-                    VerificationTiming::zero(now),
-                    lease,
-                ));
-            } else {
-                live.push_back(operation);
-            }
-        }
-        drop(runtime);
-        self.verifications = live;
+        let deferred_replies = self.verifications.prune_cancelled(&self.runtime);
         for send_reply in deferred_replies {
             send_reply();
         }
@@ -579,10 +972,10 @@ impl SchedulerWorker {
                 .expect("at least one verify token"),
         };
         let mut ready_compatible = queued;
-        let cohort = self.verifications.front().and_then(|op| {
+        let cohort = self.verifications.head().and_then(|op| {
             let head_width = NonZeroUsize::new(op.verify_width())?;
             let mut candidates = Vec::with_capacity(self.verifications.len());
-            for pending in &self.verifications {
+            for pending in self.verifications.iter() {
                 let Some(width) = NonZeroUsize::new(pending.verify_width()) else {
                     break;
                 };
@@ -594,17 +987,12 @@ impl SchedulerWorker {
             let (selection, _) = VerifyBatchSelection::select_with_singleton_skip(
                 &candidates,
                 capability,
-                if self.skipped_singleton_verify {
-                    SingletonPolicy::PreserveHeadOrder
-                } else {
-                    SingletonPolicy::AllowSkipOnce
-                },
+                self.verifications.singleton_policy(),
             );
             let effective_head_width = selection.width().unwrap_or(head_width);
             let compatible_queued = selection.selected().len();
             ready_compatible = compatible_queued;
-            let max_compatible_queued =
-                NonZeroUsize::new(capability.max_lanes_for_width(effective_head_width));
+            let max_compatible_queued = Some(capability.max_lanes_for_width(effective_head_width));
             let incompatible_queued = queued.saturating_sub(compatible_queued);
             let compatible_speculating_count = speculating_lanes
                 .saturating_sub(incompatible_queued)
@@ -615,7 +1003,7 @@ impl SchedulerWorker {
                 && self.requests.is_empty()
                 && self.drafts.is_empty()
                 && self.cache_runtime_queue.is_empty()
-                && self.deferred_commands.is_empty()
+                && !self.deferred_commands.has_global_mutation()
             {
                 PrimaryDeviceActivity::OtherwiseIdle
             } else {
@@ -630,7 +1018,14 @@ impl SchedulerWorker {
                 primary_activity,
             })
         });
-        let plan = plan_verify_gather(
+        let off_primary_max_batch_lanes = if mode == DraftExecutionMode::OffPrimary {
+            self.direct_sessions
+                .off_primary_cohort_geometry()
+                .effective_batch_lanes()
+        } else {
+            NonZeroUsize::MIN
+        };
+        let mut plan = plan_verify_gather(
             mode,
             OffPrimaryDraftSnapshot {
                 speculating_lanes,
@@ -638,6 +1033,7 @@ impl SchedulerWorker {
                 in_flight_off_primary,
                 next_completion_eta,
                 queue_eta,
+                off_primary_max_batch_lanes,
                 max_verify_lanes,
                 base_decode_window: self.batch_policy.tuning().decode_window,
                 wave_config: SpeculativeWaveConfig::default(),
@@ -647,7 +1043,10 @@ impl SchedulerWorker {
         );
         if mode == DraftExecutionMode::OffPrimary {
             self.direct_sessions
-                .record_verify_overlap_waves(plan.overlap_waves);
+                .record_verify_wave_partition(plan.cohort_wave_partition());
+        }
+        if self.verifications.has_ready_remainder() {
+            plan = plan.with_gather_window(Duration::ZERO);
         }
         (plan, ready_compatible)
     }
@@ -655,6 +1054,10 @@ impl SchedulerWorker {
     pub(super) fn coalesce_verifications(&mut self) -> bool {
         self.prune_cancelled_verifications();
         if self.verifications.is_empty() {
+            self.verifications.clear_remainder_if_empty();
+            return true;
+        }
+        if self.verifications.has_ready_remainder() {
             return true;
         }
         let _parked = GatherParkedGuard::enter(&self.direct_sessions);
@@ -673,17 +1076,17 @@ impl SchedulerWorker {
         let max_gather_deadline = gather_started
             + DEFAULT_OFF_PRIMARY_GATHER_CAP.max(self.batch_policy.tuning().decode_window);
         let (mut plan, mut compatible_queued) = self.verify_gather_plan_with_ready();
-        let mut current_window = plan.gather_window;
+        let mut current_window = plan.gather_window();
         let mut gather_deadline = (gather_started + current_window).min(max_gather_deadline);
         loop {
             if self.direct_sessions.take_peer_exit_wakeup() {
                 (plan, compatible_queued) = self.verify_gather_plan_with_ready();
-                current_window = plan.gather_window;
-                gather_deadline = (gather_started + plan.gather_window).min(max_gather_deadline);
+                current_window = plan.gather_window();
+                gather_deadline = (gather_started + plan.gather_window()).min(max_gather_deadline);
             }
             if self.verifications.is_empty()
-                || compatible_queued >= plan.verify_target.get()
-                || plan.gather_window.is_zero()
+                || compatible_queued >= plan.verify_target().get()
+                || plan.gather_window().is_zero()
             {
                 break;
             }
@@ -692,68 +1095,70 @@ impl SchedulerWorker {
                 break;
             }
             match self.commands.recv_timeout(remaining) {
-                Ok(SchedulerCommand::Shutdown) => {
-                    self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+                Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    self.shutdown_and_fail_all();
                     return false;
                 }
                 Ok(SchedulerCommand::Verify(operation)) => {
-                    if !self.deferred_commands.is_empty() {
-                        self.deferred_commands
-                            .push_back(SchedulerCommand::Verify(operation));
+                    if self
+                        .deferred_commands
+                        .conflicts_with_verify(&operation.request.session_id)
+                    {
+                        let _ = self
+                            .deferred_commands
+                            .push(SchedulerCommand::Verify(operation));
                         break;
                     }
                     self.verifications.push_back(operation);
                     self.prune_cancelled_verifications();
                     (plan, compatible_queued) = self.verify_gather_plan_with_ready();
-                    current_window = plan.gather_window;
+                    current_window = plan.gather_window();
                     gather_deadline =
-                        (gather_started + plan.gather_window).min(max_gather_deadline);
+                        (gather_started + plan.gather_window()).min(max_gather_deadline);
                 }
                 Ok(SchedulerCommand::OffPrimaryPeerExited) => {
                     let _ = self.direct_sessions.take_peer_exit_wakeup();
                     (plan, compatible_queued) = self.verify_gather_plan_with_ready();
-                    current_window = plan.gather_window;
+                    current_window = plan.gather_window();
                     gather_deadline =
-                        (gather_started + plan.gather_window).min(max_gather_deadline);
+                        (gather_started + plan.gather_window()).min(max_gather_deadline);
                 }
-                Ok(SchedulerCommand::ExecuteRuntime(operation))
-                    if operation.kind == RuntimeOperationKind::Mutation =>
+                Ok(command)
+                    if matches!(command.barrier_scope(), CommandBarrierScope::GlobalMutation) =>
                 {
-                    self.deferred_commands
-                        .push_back(SchedulerCommand::ExecuteRuntime(operation));
-                    (plan, compatible_queued) = self.verify_gather_plan_with_ready();
-                    if self.deferred_commands.len() >= MAX_DEFERRED_COMMANDS_IN_COALESCE {
+                    if self.deferred_commands.push(command) == CoalesceDirective::StopCoalescing {
                         break;
                     }
                 }
                 Ok(command @ SchedulerCommand::ExecuteLaneRuntime(..)) => {
-                    self.deferred_commands.push_back(command);
+                    let directive = self.deferred_commands.push(command);
                     (plan, compatible_queued) = self.verify_gather_plan_with_ready();
-                    if self.deferred_commands.len() >= MAX_DEFERRED_COMMANDS_IN_COALESCE {
+                    if directive == CoalesceDirective::StopCoalescing {
                         break;
                     }
                 }
                 Ok(command) => {
-                    if !self.deferred_commands.is_empty() {
-                        // Preserve FIFO ordering relative to deferred mutations: stop
-                        // coalescing, flush the verify wave, then drain in arrival order.
-                        self.deferred_commands.push_back(command);
+                    let blocked =
+                        if matches!(command.barrier_scope(), CommandBarrierScope::ReadOnly) {
+                            self.deferred_commands.has_global_mutation()
+                        } else {
+                            !self.deferred_commands.is_empty()
+                        };
+                    if blocked {
+                        let _ = self.deferred_commands.push(command);
                         break;
                     }
                     self.handle_command(command);
                     self.prune_cancelled_verifications();
-                    // A peer waiting on its draft cannot enqueue verification
-                    // until the draft completes. Let it join this verify wave.
                     self.run_draft_batch();
                     (plan, compatible_queued) = self.verify_gather_plan_with_ready();
-                    if plan.gather_window != current_window {
-                        current_window = plan.gather_window;
+                    if plan.gather_window() != current_window {
+                        current_window = plan.gather_window();
                         gather_deadline =
-                            (gather_started + plan.gather_window).min(max_gather_deadline);
+                            (gather_started + plan.gather_window()).min(max_gather_deadline);
                     }
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
         true
@@ -761,70 +1166,28 @@ impl SchedulerWorker {
 
     pub(super) fn run_verification_batch(&mut self) {
         if self.verifications.is_empty() {
+            self.verifications.clear_remainder_if_empty();
             return;
         }
         let lock_started = Instant::now();
         let mut runtime = lock_runtime(&self.runtime);
         let hold_started = Instant::now();
-        let mut deferred_replies = Vec::with_capacity(self.verifications.len());
-        let mut live = VecDeque::with_capacity(self.verifications.len());
-        for mut operation in std::mem::take(&mut self.verifications) {
-            if let Err(error) =
-                ensure_direct_iteration_active(None, operation.cancellation.as_ref())
-            {
-                if let Some(pending) = operation.pending_projection.take() {
-                    runtime.dflash_abort_off_primary_draft(
-                        &operation.request.session_id,
-                        pending.draft,
-                    );
-                }
-                let lease = operation.wave_lease.take();
-                deferred_replies.push((operation.complete)(
-                    None,
-                    Err(error),
-                    VerificationTiming {
-                        lock_started,
-                        hold_started,
-                        verify_share_ms: 0.0,
-                        head_project_share_ms: 0.0,
-                        overlap_waves: None,
-                    },
-                    lease,
-                ));
-            } else if runtime.session_token_count(&operation.request.session_id)
-                != Some(operation.request.base_position)
-            {
-                if let Some(pending) = operation.pending_projection.take() {
-                    runtime.dflash_abort_off_primary_draft(
-                        &operation.request.session_id,
-                        pending.draft,
-                    );
-                }
-                let lease = operation.wave_lease.take();
-                deferred_replies.push((operation.complete)(
-                    None,
-                    Ok(None),
-                    VerificationTiming {
-                        lock_started,
-                        hold_started,
-                        verify_share_ms: 0.0,
-                        head_project_share_ms: 0.0,
-                        overlap_waves: None,
-                    },
-                    lease,
-                ));
-            } else {
-                live.push_back(operation);
-            }
-        }
-        self.verifications = live;
-        let (mut valid, skipped) = take_batch(
-            &mut self.verifications,
-            self.max_direct_batch_size,
-            self.max_verify_iteration_tokens,
-            !self.skipped_singleton_verify,
-        );
-        self.skipped_singleton_verify = skipped;
+        let mut deferred_replies =
+            self.verifications
+                .prune_cancelled_and_stale(&mut runtime, lock_started, hold_started);
+        let mut valid = if self.verifications.is_empty() {
+            self.verifications.clear_remainder_if_empty();
+            Vec::new()
+        } else {
+            let (plan, _) = self.verify_gather_plan_with_ready();
+            self.verifications
+                .take_planned_batch(
+                    &plan,
+                    self.max_direct_batch_size,
+                    self.max_verify_iteration_tokens,
+                )
+                .operations
+        };
         let mut batched_projection_lanes = 0usize;
         let mut batched_projection_rows = 0usize;
         let mut lane_head_project_ms = Vec::new();
@@ -1164,21 +1527,10 @@ impl SchedulerWorker {
     }
 
     pub(super) fn has_verification_for(&self, session_id: &str) -> bool {
-        self.verifications
-            .iter()
-            .any(|operation| operation.request.session_id == session_id)
+        self.verifications.has_session(session_id)
     }
 
     pub(super) fn fail_verifications(&mut self, error: &InferenceError) {
-        let now = Instant::now();
-        for mut operation in self.verifications.drain(..) {
-            let lease = operation.wave_lease.take();
-            (operation.complete)(
-                None,
-                Err(error.clone()),
-                VerificationTiming::zero(now),
-                lease,
-            )();
-        }
+        self.verifications.fail_all(&self.runtime, error);
     }
 }

@@ -237,7 +237,7 @@ impl OffPrimaryDraftBackend for AneDraft {
     }
 
     fn telemetry(&self) -> OffPrimaryTelemetry {
-        OffPrimaryTelemetry::new(Arc::new(|| None))
+        OffPrimaryTelemetry::with_batch_lanes(Arc::new(|| None), self.supported_batch_lanes())
     }
 
     fn abort_lane(&self, seq_id: i32, generation: BackendLaneGeneration) {

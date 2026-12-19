@@ -542,6 +542,18 @@ impl OffPrimaryTelemetry {
     pub fn supported_batch_lanes(&self) -> &[usize] {
         &self.supported_batch_lanes
     }
+
+    pub fn max_batch_lanes(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(
+            self.supported_batch_lanes
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .max(1),
+        )
+        .expect("max_batch_lanes is at least 1")
+    }
 }
 
 /// Backend interface for off-primary draft execution, telemetry, and lane aborts.

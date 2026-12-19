@@ -21,7 +21,7 @@ impl StageOpenAiBackend {
         let scheduler_kv = Arc::clone(kv);
         let scheduler_session_key = session_key.to_string();
         let scheduler_prefill_tokens = prefill_tokens.to_vec();
-        let local_restore = self.iteration_scheduler.execute_runtime(
+        let local_restore = self.iteration_scheduler.execute_global_mutation(
             "embedded-split-prefix-restore",
             move |runtime| match scheduler_kv
                 .restore_prepared_exact_state(runtime, &scheduler_session_key, &prepared, None)

@@ -164,7 +164,7 @@ struct IterationSchedulerShared {
     shared_draft: skippy_protocol::SharedDraftPolicy,
     adaptive_block_mode: skippy_protocol::AdaptiveBlockMode,
     direct_sessions: Arc<DirectSessions>,
-    off_primary_batcher: OffPrimaryWaveBatcher,
+    off_primary_batcher: Arc<OffPrimaryWaveBatcher>,
     owner_count: AtomicUsize,
     worker: Mutex<Option<JoinHandle<()>>>,
     /// Set by the backend once its KV integration exists; the worker takes it
@@ -209,7 +209,163 @@ pub(super) struct DirectDecodeStreamRequest<'a> {
 /// Optional runtime preparation run on the scheduler worker under the runtime
 /// lock right before a direct iteration enters native execution.
 pub(crate) type DirectBeforeExecute =
-    Box<dyn FnOnce(&mut RuntimeState) -> InferenceResult<()> + Send>;
+    Box<dyn FnOnce(&mut GlobalRuntimeMutation<'_>) -> InferenceResult<()> + Send>;
+
+mod global_mutation {
+    use std::ops::{Deref, DerefMut};
+
+    use anyhow::Result;
+    use skippy_runtime::SamplingConfig;
+
+    use crate::runtime_state::{RuntimeSessionDropStats, RuntimeState};
+
+    /// Zero-cost capability proving global-barrier runtime access on the
+    /// scheduler worker. Constructed only inside global mutation execution
+    /// paths, never inside lane-scoped `execute_lane_runtime` or
+    /// `execute_independent_draft`.
+    #[repr(transparent)]
+    pub(crate) struct GlobalRuntimeMutation<'a> {
+        runtime: &'a mut RuntimeState,
+    }
+
+    impl<'a> GlobalRuntimeMutation<'a> {
+        pub(super) fn from_global_worker_lock(runtime: &'a mut RuntimeState) -> Self {
+            Self { runtime }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn for_test(runtime: &'a mut RuntimeState) -> Self {
+            Self { runtime }
+        }
+
+        pub(crate) fn runtime_mut(&mut self) -> &mut RuntimeState {
+            self.runtime
+        }
+    }
+
+    impl Deref for GlobalRuntimeMutation<'_> {
+        type Target = RuntimeState;
+
+        fn deref(&self) -> &Self::Target {
+            self.runtime
+        }
+    }
+
+    impl DerefMut for GlobalRuntimeMutation<'_> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.runtime
+        }
+    }
+
+    /// Restricted lane-scoped runtime capability for `execute_lane_runtime_timed`.
+    /// Intentionally does NOT implement `DerefMut<Target = RuntimeState>` or
+    /// convert into [`GlobalRuntimeMutation`], so shared-pool KV eviction
+    /// inside a lane-scoped callback is a compile error.
+    #[repr(transparent)]
+    pub(crate) struct LaneRuntimeMutation<'a> {
+        runtime: &'a mut RuntimeState,
+    }
+
+    impl<'a> LaneRuntimeMutation<'a> {
+        pub(super) fn from_lane_worker_lock(runtime: &'a mut RuntimeState) -> Self {
+            Self { runtime }
+        }
+
+        pub(crate) fn drop_session_timed(
+            &mut self,
+            session_id: &str,
+        ) -> Result<RuntimeSessionDropStats> {
+            self.runtime.drop_session_timed(session_id)
+        }
+
+        pub(crate) fn retire_verify_checkpoint(
+            &mut self,
+            session_id: &str,
+            token_start: u64,
+            token_count: u64,
+        ) -> Result<()> {
+            self.runtime
+                .retire_verify_checkpoint(session_id, token_start, token_count)
+        }
+
+        pub(crate) fn trim_session(&mut self, session_id: &str, token_count: u64) -> Result<()> {
+            self.runtime.trim_session(session_id, token_count)
+        }
+
+        pub(crate) fn session_token_count(&self, session_id: &str) -> Option<u64> {
+            self.runtime.session_token_count(session_id)
+        }
+
+        pub(crate) fn configure_chat_sampling(
+            &mut self,
+            session_id: &str,
+            metadata_json: &str,
+            prompt_token_count: u64,
+            sampling: Option<&SamplingConfig>,
+        ) -> Result<()> {
+            self.runtime.configure_chat_sampling(
+                session_id,
+                metadata_json,
+                prompt_token_count,
+                sampling,
+            )
+        }
+    }
+
+    /// Restricted read-only / draft-only runtime capability for
+    /// `execute_independent_draft`. Intentionally does NOT implement
+    /// `DerefMut<Target = RuntimeState>` or convert into [`GlobalRuntimeMutation`].
+    #[repr(transparent)]
+    pub(crate) struct DraftRuntimeAccess<'a> {
+        runtime: &'a mut RuntimeState,
+    }
+
+    impl<'a> DraftRuntimeAccess<'a> {
+        pub(super) fn from_draft_worker_lock(runtime: &'a mut RuntimeState) -> Self {
+            Self { runtime }
+        }
+
+        pub(crate) fn dflash_propose(
+            &mut self,
+            session_id: &str,
+            anchor: i32,
+            max_tokens: usize,
+        ) -> Result<Option<skippy_runtime::DFlashProposal>> {
+            self.runtime.dflash_propose(session_id, anchor, max_tokens)
+        }
+
+        pub(crate) fn dflash_prepare_off_primary_propose(
+            &mut self,
+            session_id: &str,
+            anchor: i32,
+            max_drafts: usize,
+        ) -> Result<Option<skippy_runtime::OffPrimaryDraftJob>> {
+            self.runtime
+                .dflash_prepare_off_primary_propose(session_id, anchor, max_drafts)
+        }
+
+        pub(crate) fn dflash_commit_off_primary_draft(
+            &mut self,
+            session_id: &str,
+            draft: skippy_runtime::UncommittedOffPrimaryDraft,
+        ) -> Result<(Option<skippy_runtime::OffPrimaryDraftOutput>, u64)> {
+            self.runtime
+                .dflash_commit_off_primary_draft(session_id, draft)
+        }
+
+        pub(crate) fn dflash_reset_off_primary_state(
+            &mut self,
+            session_id: &str,
+            anchor_position: u64,
+        ) {
+            self.runtime
+                .dflash_reset_off_primary_state(session_id, anchor_position);
+        }
+    }
+}
+
+pub(crate) use direct_sessions::OffPrimaryCohortGeometry;
+pub(crate) use global_mutation::{DraftRuntimeAccess, GlobalRuntimeMutation, LaneRuntimeMutation};
 
 struct DirectIteration {
     session_id: String,
@@ -426,7 +582,7 @@ fn cache_runtime_operation<T>(
     operation_id: String,
     deadline: Instant,
     cancellation: Option<&skippy_inference_api::CancellationToken>,
-    operation: impl FnOnce(&mut RuntimeState, &CacheRuntimeContext) -> InferenceResult<T>
+    operation: impl FnOnce(&mut GlobalRuntimeMutation<'_>, &CacheRuntimeContext) -> InferenceResult<T>
     + Send
     + 'static,
 ) -> (
@@ -470,7 +626,8 @@ where
                 }
                 let runtime_lock_wait_ms = lock_started.elapsed().as_secs_f64() * 1_000.0;
                 let hold_started = Instant::now();
-                let result = operation(&mut runtime, &worker_control).map(|value| {
+                let mut global = GlobalRuntimeMutation::from_global_worker_lock(&mut runtime);
+                let result = operation(&mut global, &worker_control).map(|value| {
                     let runtime_lock_hold_ms = hold_started.elapsed().as_secs_f64() * 1_000.0;
                     SchedulerRuntimeOutcome {
                         value,
@@ -496,6 +653,20 @@ where
     (runtime_operation, result, control)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandBarrierScope<'a> {
+    GlobalMutation,
+    SessionExclusive(&'a str),
+    ReadOnly,
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoalesceDirective {
+    Continue,
+    StopCoalescing,
+}
+
 enum SchedulerCommand {
     Draft(DraftOperation),
     Verify(VerificationOperation),
@@ -514,6 +685,131 @@ enum SchedulerCommand {
     Cancel(String),
     Shutdown,
 }
+
+impl SchedulerCommand {
+    fn barrier_scope(&self) -> CommandBarrierScope<'_> {
+        match self {
+            Self::ExecuteRuntime(op) => match op.kind {
+                RuntimeOperationKind::Mutation => CommandBarrierScope::GlobalMutation,
+                RuntimeOperationKind::Draft => CommandBarrierScope::ReadOnly,
+            },
+            Self::Shutdown => CommandBarrierScope::GlobalMutation,
+            Self::ExecuteLaneRuntime(session_id, _) | Self::Cancel(session_id) => {
+                CommandBarrierScope::SessionExclusive(session_id.as_str())
+            }
+            Self::Verify(op) => CommandBarrierScope::SessionExclusive(op.session_id()),
+            Self::Draft(_)
+            | Self::OffPrimaryPeerExited
+            | Self::Submit(_)
+            | Self::ExecuteIteration(_)
+            | Self::ExecuteCacheAwareRuntime(..) => CommandBarrierScope::ReadOnly,
+        }
+    }
+}
+
+mod deferred_commands {
+    use std::collections::VecDeque;
+
+    use skippy_inference_api::InferenceError;
+
+    use super::{
+        CoalesceDirective, CommandBarrierScope, DraftOperation, SchedulerCommand, SchedulerEvent,
+        VerificationQueue,
+    };
+
+    pub(super) const MAX_DEFERRED_COMMANDS_IN_COALESCE: usize = 32;
+
+    #[derive(Default)]
+    pub(super) struct DeferredCommandQueue {
+        commands: VecDeque<SchedulerCommand>,
+    }
+
+    impl DeferredCommandQueue {
+        pub(super) fn new() -> Self {
+            Self::default()
+        }
+
+        pub(super) fn push(&mut self, command: SchedulerCommand) -> CoalesceDirective {
+            let is_global_barrier =
+                matches!(command.barrier_scope(), CommandBarrierScope::GlobalMutation);
+            self.commands.push_back(command);
+            if is_global_barrier || self.commands.len() >= MAX_DEFERRED_COMMANDS_IN_COALESCE {
+                CoalesceDirective::StopCoalescing
+            } else {
+                CoalesceDirective::Continue
+            }
+        }
+
+        pub(super) fn conflicts_with_verify(&self, session_id: &str) -> bool {
+            self.commands
+                .iter()
+                .any(|command| match command.barrier_scope() {
+                    CommandBarrierScope::GlobalMutation => true,
+                    CommandBarrierScope::SessionExclusive(sid) => sid == session_id,
+                    CommandBarrierScope::ReadOnly => false,
+                })
+        }
+
+        pub(super) fn pop_front(&mut self) -> Option<SchedulerCommand> {
+            self.commands.pop_front()
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.commands.is_empty()
+        }
+
+        pub(super) fn has_global_mutation(&self) -> bool {
+            self.commands.iter().any(|command| {
+                matches!(command.barrier_scope(), CommandBarrierScope::GlobalMutation)
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.commands.len()
+        }
+
+        pub(super) fn fail_command(
+            command: SchedulerCommand,
+            error: &InferenceError,
+            verifications: &mut VerificationQueue,
+            drafts: &mut VecDeque<DraftOperation>,
+        ) {
+            match command {
+                SchedulerCommand::Verify(operation) => verifications.push_back(operation),
+                SchedulerCommand::Draft(operation) => drafts.push_back(operation),
+                SchedulerCommand::ExecuteRuntime(operation)
+                | SchedulerCommand::ExecuteLaneRuntime(_, operation)
+                | SchedulerCommand::ExecuteCacheAwareRuntime(operation, ..) => {
+                    operation.fail_with(error.clone());
+                }
+                SchedulerCommand::Submit(request) => {
+                    let _ = request.reply.send(SchedulerEvent::Error(error.clone()));
+                }
+                SchedulerCommand::ExecuteIteration(request) => {
+                    request.fail(error.clone());
+                }
+                SchedulerCommand::Cancel(_)
+                | SchedulerCommand::OffPrimaryPeerExited
+                | SchedulerCommand::Shutdown => {}
+            }
+        }
+
+        pub(super) fn fail_all(
+            &mut self,
+            error: &InferenceError,
+            verifications: &mut VerificationQueue,
+            drafts: &mut VecDeque<DraftOperation>,
+        ) {
+            for command in std::mem::take(&mut self.commands) {
+                Self::fail_command(command, error, verifications, drafts);
+            }
+        }
+    }
+}
+
+use deferred_commands::DeferredCommandQueue;
+use shared_verification::VerificationQueue;
 
 enum SchedulerEvent {
     Token {
@@ -540,12 +836,11 @@ struct SchedulerWorker {
     scheduler: Scheduler,
     requests: BTreeMap<String, RequestState>,
     direct_iterations: VecDeque<DirectIteration>,
-    verifications: VecDeque<VerificationOperation>,
+    verifications: VerificationQueue,
     drafts: VecDeque<DraftOperation>,
-    deferred_commands: VecDeque<SchedulerCommand>,
+    deferred_commands: DeferredCommandQueue,
     verify_cost_estimator: VerifyCostEstimator,
     max_verify_iteration_tokens: usize,
-    skipped_singleton_verify: bool,
     cache_runtime_queue: CacheRuntimeQueue,
     commands: std_mpsc::Receiver<SchedulerCommand>,
     kv_capacity_tokens: usize,
@@ -636,6 +931,11 @@ impl IterationScheduler {
     /// Queries the optional off-primary queue occupancy and ETA snapshot.
     pub(crate) fn off_primary_queue_eta(&self) -> Option<skippy_runtime::OffPrimaryQueueEta> {
         self.shared.direct_sessions.off_primary_queue_eta()
+    }
+
+    /// Unified off-primary cohort geometry for batching and adaptive block sizing.
+    pub(crate) fn off_primary_cohort_geometry(&self) -> OffPrimaryCohortGeometry {
+        self.shared.direct_sessions.off_primary_cohort_geometry()
     }
 
     /// Whether an off-primary draft telemetry provider is currently installed.
@@ -855,7 +1155,13 @@ impl IterationScheduler {
             .min(max_direct_iteration_tokens)
             .min(config.ctx_size as usize);
         let direct_sessions = Arc::new(DirectSessions::default());
+        let off_primary_batcher = Arc::new(OffPrimaryWaveBatcher::default());
+        direct_sessions.attach_off_primary_batcher(Arc::downgrade(&off_primary_batcher));
         let worker_direct_sessions = Arc::clone(&direct_sessions);
+        let moe_saturation_rows = lock_runtime(&runtime)
+            .model
+            .moe_expert_layout()
+            .map_or(0, skippy_runtime::MoeExpertLayout::saturation_rows);
         let shutdown_flush: Arc<Mutex<Option<Arc<KvStageIntegration>>>> = Arc::default();
         let worker_shutdown_flush = Arc::clone(&shutdown_flush);
         let shutdown_deadline: Arc<Mutex<Option<Instant>>> = Arc::default();
@@ -878,12 +1184,13 @@ impl IterationScheduler {
                     scheduler,
                     requests: BTreeMap::new(),
                     direct_iterations: VecDeque::new(),
-                    verifications: VecDeque::new(),
+                    verifications: VerificationQueue::new(),
                     drafts: VecDeque::new(),
-                    deferred_commands: VecDeque::new(),
-                    verify_cost_estimator: VerifyCostEstimator::default(),
+                    deferred_commands: DeferredCommandQueue::new(),
+                    verify_cost_estimator: VerifyCostEstimator::with_moe_saturation_rows(
+                        moe_saturation_rows,
+                    ),
                     max_verify_iteration_tokens,
-                    skipped_singleton_verify: false,
                     cache_runtime_queue,
                     commands: receiver,
                     kv_capacity_tokens,
@@ -926,7 +1233,7 @@ impl IterationScheduler {
                 shared_draft,
                 adaptive_block_mode,
                 direct_sessions,
-                off_primary_batcher: OffPrimaryWaveBatcher::default(),
+                off_primary_batcher,
                 owner_count: AtomicUsize::new(1),
                 worker: Mutex::new(Some(worker)),
                 shutdown_flush,
@@ -1536,6 +1843,35 @@ impl IterationScheduler {
         })?
     }
 
+    /// Runs a global-barrier mutation on the scheduler worker, supplying a
+    /// [`GlobalRuntimeMutation`] capability that lane-scoped execution cannot
+    /// construct.
+    pub(crate) fn execute_global_mutation<T>(
+        &self,
+        label: &'static str,
+        operation: impl FnOnce(&mut GlobalRuntimeMutation<'_>) -> InferenceResult<T> + Send + 'static,
+    ) -> InferenceResult<T>
+    where
+        T: Send + 'static,
+    {
+        self.execute_global_mutation_timed(label, operation)
+            .map(|outcome| outcome.value)
+    }
+
+    pub(crate) fn execute_global_mutation_timed<T>(
+        &self,
+        label: &'static str,
+        operation: impl FnOnce(&mut GlobalRuntimeMutation<'_>) -> InferenceResult<T> + Send + 'static,
+    ) -> InferenceResult<SchedulerRuntimeOutcome<T>>
+    where
+        T: Send + 'static,
+    {
+        self.execute_runtime_timed(label, move |runtime| {
+            let mut global = GlobalRuntimeMutation::from_global_worker_lock(runtime);
+            operation(&mut global)
+        })
+    }
+
     /// Runs a mutation confined to one session, after that session's queued
     /// draft and verification work. Work on other lanes may still join a
     /// shared forward.
@@ -1543,9 +1879,12 @@ impl IterationScheduler {
         &self,
         session_id: String,
         label: &'static str,
-        operation: impl FnOnce(&mut RuntimeState) -> InferenceResult<T> + Send + 'static,
+        operation: impl FnOnce(&mut LaneRuntimeMutation<'_>) -> InferenceResult<T> + Send + 'static,
     ) -> InferenceResult<SchedulerRuntimeOutcome<T>> {
-        let (operation, result) = runtime_operation(label, operation);
+        let (operation, result) = runtime_operation(label, move |runtime| {
+            let mut lane = LaneRuntimeMutation::from_lane_worker_lock(runtime);
+            operation(&mut lane)
+        });
         self.enqueue_command(
             SchedulerCommand::ExecuteLaneRuntime(session_id, operation),
             WhenQueueFull::Wait {
@@ -1763,6 +2102,11 @@ impl SchedulerWorker {
         flush.finish();
     }
 
+    pub(super) fn shutdown_and_fail_all(&mut self) {
+        self.begin_shutdown();
+        self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+    }
+
     fn run_loop(&mut self) {
         loop {
             if self.requests.is_empty()
@@ -1778,17 +2122,12 @@ impl SchedulerWorker {
             self.drain_deferred_commands();
             for _ in 0..self.max_commands_per_turn {
                 match self.commands.try_recv() {
-                    Ok(SchedulerCommand::Shutdown) => {
-                        self.begin_shutdown();
-                        self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+                    Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
+                        self.shutdown_and_fail_all();
                         return;
                     }
                     Ok(command) => self.handle_command(command),
                     Err(std_mpsc::TryRecvError::Empty) => break,
-                    Err(std_mpsc::TryRecvError::Disconnected) => {
-                        self.begin_shutdown();
-                        return;
-                    }
                 }
             }
             direct_execution::drop_inactive(&mut self.direct_iterations);
@@ -1924,6 +2263,9 @@ impl SchedulerWorker {
     }
 
     pub(super) fn should_yield_speculative_to_work_turn(&self, ran_speculative: bool) -> bool {
+        if self.verifications.has_ready_remainder() {
+            return false;
+        }
         let has_runnable_work_turn = !self.direct_iterations.is_empty()
             || !self.requests.is_empty()
             || (!self.cache_runtime_queue.is_empty() && !self.should_defer_cache_runtime());
@@ -1934,6 +2276,12 @@ impl SchedulerWorker {
         let Some((queued, telemetry)) = self.cache_runtime_queue.pop_next() else {
             return;
         };
+        while !self.drafts.is_empty() {
+            self.run_draft_batch();
+        }
+        while !self.verifications.is_empty() {
+            self.run_verification_batch();
+        }
         self.run_runtime_operation(queued.operation, Some(telemetry));
     }
 
@@ -2437,26 +2785,18 @@ impl SchedulerWorker {
     }
 
     fn fail_all(&mut self, error: InferenceError) {
-        for command in std::mem::take(&mut self.deferred_commands) {
-            match command {
-                SchedulerCommand::Verify(operation) => self.verifications.push_back(operation),
-                SchedulerCommand::Draft(operation) => self.drafts.push_back(operation),
-                SchedulerCommand::ExecuteRuntime(operation)
-                | SchedulerCommand::ExecuteLaneRuntime(_, operation)
-                | SchedulerCommand::ExecuteCacheAwareRuntime(operation, ..) => {
-                    operation.fail_with(error.clone());
-                }
-                SchedulerCommand::Submit(request) => {
-                    let _ = request.reply.send(SchedulerEvent::Error(error.clone()));
-                }
-                SchedulerCommand::ExecuteIteration(request) => {
-                    request.fail(error.clone());
-                }
-                SchedulerCommand::Cancel(_)
-                | SchedulerCommand::OffPrimaryPeerExited
-                | SchedulerCommand::Shutdown => {}
+        if self.stopping {
+            while let Ok(command) = self.commands.try_recv() {
+                DeferredCommandQueue::fail_command(
+                    command,
+                    &error,
+                    &mut self.verifications,
+                    &mut self.drafts,
+                );
             }
         }
+        self.deferred_commands
+            .fail_all(&error, &mut self.verifications, &mut self.drafts);
         self.fail_verifications(&error);
         self.fail_drafts(&error);
         let ids = self.requests.keys().cloned().collect::<Vec<_>>();

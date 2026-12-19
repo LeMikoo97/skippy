@@ -107,7 +107,7 @@ impl StageOpenAiBackend {
             ids,
             checkpoint.decision_prefix,
             checkpoint_token_count,
-            record,
+            move |runtime| record(runtime.runtime_mut()),
         )
     }
 
@@ -173,11 +173,13 @@ impl StageOpenAiBackend {
         ids: &InferenceGenerationIds,
         decision_prefix: &'static str,
         checkpoint_token_count: u64,
-        operation: impl FnOnce(&mut RuntimeState) + Send + 'static,
+        operation: impl FnOnce(&mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>)
+        + Send
+        + 'static,
     ) -> bool {
         let enqueue = self
             .iteration_scheduler
-            .execute_runtime_detached("feature-exact-state-checkpoint", operation);
+            .execute_global_mutation_detached("feature-exact-state-checkpoint", operation);
         if let Err(error) = enqueue {
             #[cfg(test)]
             super::capture_trace::log_capture_decision(

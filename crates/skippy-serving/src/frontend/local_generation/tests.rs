@@ -1493,3 +1493,108 @@ fn resumed_scheduler_decode_does_not_count_as_direct_generating_session() {
     release_tx.send(()).unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn warm_session_non_dflash_turn_resets_paused_capture_mode_to_active() {
+    let backend = modelless_backend(StageConfig {
+        run_id: "warm-turn-capture-reset".to_string(),
+        topology_id: "warm-turn-capture-reset".to_string(),
+        model_id: "warm-turn-capture-reset".to_string(),
+        ..StageConfig::default()
+    });
+    let session_id = "warm-turn-session";
+
+    // Drive a real AdaptiveBlockSession into paused state to obtain a valid
+    // borrowed AdaptivePauseToken without touching the disallowed seal.
+    let mut policy = skippy_scheduler::SpeculativeBlockPolicy::new();
+    let load = skippy_scheduler::SpeculativeLoad::new(std::num::NonZeroUsize::MIN, 0);
+    let mut adaptive = policy.start_session_for_domain(
+        skippy_scheduler::SpeculativeModelKey::new(std::path::PathBuf::from("/test/warm.gguf")),
+        skippy_scheduler::SpeculativeCostDomain::LocalSerial,
+        load,
+        skippy_scheduler::WindowAlignment::Independent,
+    );
+    for rows in [3, 5, 3, 5] {
+        adaptive.record_verify(
+            &mut policy,
+            skippy_scheduler::VerifyObservation::new(
+                load,
+                skippy_scheduler::DraftOutcome::new(
+                    std::num::NonZeroUsize::new(rows - 1).unwrap(),
+                    0,
+                )
+                .unwrap(),
+                90_000.0,
+                2_000.0,
+                skippy_scheduler::SpeculativeCycleCosts::ZERO,
+            )
+            .unwrap(),
+        );
+    }
+    for _ in 0..4 {
+        adaptive.record_serial_compute(&mut policy, load, 1_000.0);
+    }
+    assert_eq!(
+        adaptive.next_drafts(&mut policy, 4),
+        skippy_scheduler::BlockChoice::SerialDecode
+    );
+    let token = adaptive.pause_token().expect("adaptive session paused");
+
+    // Seed Turn 1's warm session in SuspendedClearDraftKv state.
+    {
+        let mut session = skippy_runtime::StageSession::detached_dflash_for_test();
+        session.dflash_set_capture_mode(skippy_runtime::DFlashCaptureMode::SuspendedClearDraftKv(
+            token,
+        ));
+        assert_eq!(
+            session.dflash_capture_mode(),
+            Some(skippy_runtime::DFlashCaptureState::SuspendedClearDraftKv)
+        );
+        backend
+            .runtime
+            .lock()
+            .unwrap()
+            .insert_active_session_for_test(session_id, session);
+    }
+
+    // Turn 2 disables DFlash (`speculative.dflash == None`, `speculation_admitted == false`).
+    let prompt_tokens = vec![1, 2, 3];
+    let sampling = SamplingConfig::default();
+    let speculative = SpeculativeDecodeConfig::default();
+    let ids = InferenceGenerationIds::new_with_trust(
+        InferenceCacheHints::default(),
+        Some(session_id),
+        true,
+        None,
+    );
+    let request = LocalGeneration {
+        prompt_token_ids: &prompt_tokens,
+        recurrent_cache_prefix_token_ids: None,
+        shared_system_prefix_tokens: None,
+        max_tokens: 4,
+        sampling: &sampling,
+        chat_sampling_metadata: None,
+        speculative: &speculative,
+        native_mtp_enabled: false,
+        hook_request: None,
+        hook_runtime: None,
+        cancellation: None,
+        ids: &ids,
+        stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+            &sampling,
+        ),
+    };
+
+    let admitted = backend
+        .admit_dflash(&request, session_id, false, false)
+        .unwrap();
+    assert!(admitted.is_none());
+    assert_eq!(
+        backend
+            .runtime
+            .lock()
+            .unwrap()
+            .dflash_capture_mode_for_test(session_id),
+        Some(skippy_runtime::DFlashCaptureState::Active)
+    );
+}

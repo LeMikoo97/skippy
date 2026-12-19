@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use skippy_inference_api::{InferenceError, InferenceResult};
-use skippy_runtime::{NextOffPrimaryPrepare, PiggybackedOffPrimaryDraft};
+use skippy_runtime::{
+    DFlashCaptureMode, DFlashCaptureState, NextOffPrimaryPrepare, PiggybackedOffPrimaryDraft,
+};
 use skippy_scheduler::{
     AdaptiveBlockSession, BlockChoice, DraftExecutionMode, DraftOutcome, OffPrimaryCycleContext,
     SpeculativeBlockPolicy, SpeculativeCostDomain, SpeculativeCycleCosts, SpeculativeLoad,
@@ -50,6 +52,16 @@ const MISS_LIMIT: u32 = 2;
 const FIRST_BACKOFF_TOKENS: usize = 4;
 const MAX_BACKOFF_TOKENS: usize = 64;
 
+/// Capture-mode transition delivered to the scheduler worker right before a
+/// serial decode step.
+#[derive(Debug)]
+pub(super) enum CaptureModeUpdate {
+    Active,
+    /// Snapshot of the paused adaptive session so the worker borrows a
+    /// non-`'static` [`AdaptivePauseToken`] locally at the runtime setter call.
+    Suspend(Box<AdaptiveBlockSession>),
+}
+
 /// Request-local DFlash bounds and counters.
 pub(super) struct DFlashDecodeState {
     max_draft_tokens: usize,
@@ -61,7 +73,7 @@ pub(super) struct DFlashDecodeState {
     verify_channel: SpeculativeSessionChannel<LinearProposalVerifyValue>,
     pending_off_primary: Option<(PiggybackedOffPrimaryDraft, OffPrimaryWaveLease)>,
     last_overlap_waves: Option<NonZeroUsize>,
-    capture_paused_sent: bool,
+    capture_mode_sent: DFlashCaptureState,
     pub(super) stats: InferenceSpeculativeStats,
 }
 
@@ -260,6 +272,19 @@ impl AdaptiveBlocks {
         self.session.is_paused()
     }
 
+    /// Zero-sized capability token authorizing DFlash capture suspension iff
+    /// adaptive drafting is currently paused.
+    #[cfg(test)]
+    pub(in crate::frontend) fn pause_token(
+        &self,
+    ) -> Option<skippy_scheduler::AdaptivePauseToken<'_>> {
+        self.session.pause_token()
+    }
+
+    fn paused_session_snapshot(&self) -> Option<AdaptiveBlockSession> {
+        self.session.is_paused().then(|| self.session.clone())
+    }
+
     pub(in crate::frontend) fn record(
         &mut self,
         outcome: DraftOutcome,
@@ -355,17 +380,54 @@ impl DFlashDecodeState {
         }
     }
 
-    pub(super) fn take_capture_paused_update(&mut self) -> Option<bool> {
+    pub(super) fn take_capture_mode_update(&mut self) -> Option<CaptureModeUpdate> {
         let paused = self
             .adaptive
             .as_ref()
             .is_some_and(AdaptiveBlocks::drafting_paused);
-        if paused != self.capture_paused_sent {
-            self.capture_paused_sent = paused;
-            Some(paused)
+        let desired = if paused {
+            DFlashCaptureState::SuspendedClearDraftKv
         } else {
-            None
+            DFlashCaptureState::Active
+        };
+        if desired == self.capture_mode_sent {
+            return None;
         }
+        self.capture_mode_sent = desired;
+        if paused {
+            self.adaptive
+                .as_ref()
+                .and_then(AdaptiveBlocks::paused_session_snapshot)
+                .map(Box::new)
+                .map(CaptureModeUpdate::Suspend)
+        } else {
+            Some(CaptureModeUpdate::Active)
+        }
+    }
+
+    pub(super) fn choose_span_draft_limit(
+        &mut self,
+        load: SpeculativeLoad,
+        remaining: usize,
+        cycle_context: Option<OffPrimaryCycleContext>,
+    ) -> usize {
+        if let Some(adaptive) = self.adaptive.as_mut() {
+            adaptive.update_load(load);
+            adaptive.finish_serial_step();
+        }
+        // The adaptive chooser already weighs misses against serial steps.
+        if self.adaptive.is_none() && self.backoff.take_serial_token() {
+            return 0;
+        }
+        let mut limit = dflash_block_limit(self.max_draft_tokens, remaining);
+        if let Some(adaptive) = self.adaptive.as_mut() {
+            adaptive.set_cycle_context(cycle_context);
+            limit = adaptive.next_drafts(limit).draft_count();
+        }
+        if limit > 0 && self.capture_mode_sent.is_suspended() {
+            return 0;
+        }
+        limit
     }
 
     /// DFlash commits by token equality against rows the native verifier
@@ -405,7 +467,7 @@ impl DFlashDecodeState {
             verify_channel: SpeculativeSessionChannel::new(),
             pending_off_primary: None,
             last_overlap_waves: None,
-            capture_paused_sent: false,
+            capture_mode_sent: DFlashCaptureState::Active,
             stats: InferenceSpeculativeStats::default(),
         })
     }
@@ -485,6 +547,13 @@ impl StageOpenAiBackend {
             && !generation_hooks_active
             && request.speculative.dflash.is_some())
         {
+            let scheduler_session_id = session_id.to_string();
+            self.iteration_scheduler
+                .execute_runtime("dflash-capture-reset", move |runtime| {
+                    runtime
+                        .dflash_set_capture_mode(&scheduler_session_id, DFlashCaptureMode::Active);
+                    Ok(())
+                })?;
             return Ok(None);
         }
         let scheduler_session_id = session_id.to_string();
@@ -495,6 +564,8 @@ impl StageOpenAiBackend {
                     let batch_size = runtime
                         .admit_session_batch_size(&scheduler_session_id)
                         .map_err(openai_backend_error)?;
+                    runtime
+                        .dflash_set_capture_mode(&scheduler_session_id, DFlashCaptureMode::Active);
                     let draft_mode = runtime.dflash_execution_mode(&scheduler_session_id);
                     let telemetry = (needs_telemetry
                         && draft_mode == DraftExecutionMode::OffPrimary)
@@ -543,8 +614,9 @@ impl StageOpenAiBackend {
             return Ok(DFlashSpanProgress::NotUsed);
         }
         if let Some(before_headroom) = self.take_pending_decode_headroom(session_id, state) {
-            self.iteration_scheduler
-                .execute_runtime("dflash-decode-headroom", move |runtime| {
+            let _ = self
+                .iteration_scheduler
+                .execute_global_mutation_timed("dflash-decode-headroom", move |runtime| {
                     before_headroom(runtime)
                 })?;
         }
@@ -552,25 +624,13 @@ impl StageOpenAiBackend {
             return Ok(DFlashSpanProgress::NotUsed);
         };
         let load = self.generation_limit.generation_load();
-        if let Some(adaptive) = dflash.adaptive.as_mut() {
-            adaptive.update_load(load);
-            adaptive.finish_serial_step();
-        }
-        // The adaptive chooser already weighs misses against serial steps.
-        if dflash.adaptive.is_none() && dflash.backoff.take_serial_token() {
-            dflash.pending_off_primary = None;
-            dflash.clear_speculating_guards();
-            return Ok(DFlashSpanProgress::NotUsed);
-        }
         let max_draft_tokens = dflash.max_draft_tokens;
         let draft_mode = dflash.draft_mode;
         let remaining = (request.max_tokens as usize).saturating_sub(state.decoded_tokens);
-        let mut limit = dflash_block_limit(max_draft_tokens, remaining);
-        let last_overlap_waves = dflash.last_overlap_waves;
-        if let Some(adaptive) = dflash.adaptive.as_mut() {
+        let cycle_context = dflash.adaptive.is_some().then(|| {
             let mut context = OffPrimaryCycleContext::default_for(draft_mode, load.lanes);
             if draft_mode == DraftExecutionMode::OffPrimary {
-                if let Some(waves) = last_overlap_waves {
+                if let Some(waves) = dflash.last_overlap_waves {
                     context.overlap_waves = waves;
                 }
                 if let Some(eta) = self.iteration_scheduler.off_primary_queue_eta()
@@ -578,10 +638,14 @@ impl StageOpenAiBackend {
                 {
                     context.effective_model_slots = slots;
                 }
+                context.batch_lanes = self
+                    .iteration_scheduler
+                    .off_primary_cohort_geometry()
+                    .effective_batch_lanes();
             }
-            adaptive.set_cycle_context(Some(context));
-            limit = adaptive.next_drafts(limit).draft_count();
-        }
+            context
+        });
+        let limit = dflash.choose_span_draft_limit(load, remaining, cycle_context);
         if limit == 0 {
             dflash.pending_off_primary = None;
             if remaining <= 1
@@ -787,30 +851,48 @@ impl StageOpenAiBackend {
         if let Some(dflash) = state.dflash.as_mut() {
             dflash.last_overlap_waves = execution.overlap_waves;
             dflash.pending_off_primary = execution.piggybacked_off_primary.take();
-            dflash.capture_paused_sent = false;
+            dflash.capture_mode_sent = DFlashCaptureState::Active;
             let accepted = record_window(&mut dflash.stats, draft_tokens, verify_rows, &execution);
             dflash.backoff.record_window(accepted);
             if let Some(adaptive) = dflash.adaptive.as_mut() {
                 let current_load = self.generation_limit.generation_load();
-                let (verify_cost, draft_cost, repair_cost) = if adaptive.service_cost {
-                    (
-                        execution.verify_share_us as f64,
-                        draft_compute_us as f64,
-                        execution.finish_repair_us as f64,
-                    )
-                } else {
-                    (
-                        execution.verification_elapsed_us as f64,
-                        draft_micros,
-                        execution.repair_elapsed_us as f64,
-                    )
-                };
+                let (verify_cost, draft_cost, repair_cost, queue_cost, coalesce_cost) =
+                    if adaptive.service_cost {
+                        // In shared service-cost domains, `serial_micros` is amortised
+                        // per-lane primary compute (`lock_hold / batch_size`). Omit raw
+                        // unamortised intra-wave queueing and peer-wave verify waits,
+                        // which are already modeled by wave overlap and batched draft
+                        // service timing.
+                        (
+                            execution.verify_share_us as f64,
+                            draft_compute_us as f64,
+                            execution.finish_repair_us as f64,
+                            0.0,
+                            0.0,
+                        )
+                    } else {
+                        // Off-primary `BatchDraftCostMicros` takes pure batch service
+                        // compute (`draft_compute_us`) so `effective_cycle_micros` never
+                        // double-counts `off_primary_queue_micros`.
+                        let local_draft_cost = if draft_mode == DraftExecutionMode::OffPrimary {
+                            draft_compute_us as f64
+                        } else {
+                            draft_micros
+                        };
+                        (
+                            execution.verification_elapsed_us as f64,
+                            local_draft_cost,
+                            execution.repair_elapsed_us as f64,
+                            off_primary_queue_micros,
+                            execution.coalesce_wait_us as f64,
+                        )
+                    };
                 if let Some(drafts_nz) = NonZeroUsize::new(draft_tokens)
                     && let Ok(outcome) = DraftOutcome::new(drafts_nz, accepted)
                     && let Ok(cycle_costs) = SpeculativeCycleCosts::new(
-                        off_primary_queue_micros,
+                        queue_cost,
                         execution.head_project_us as f64,
-                        execution.coalesce_wait_us as f64,
+                        coalesce_cost,
                         repair_cost,
                     )
                 {
@@ -1127,7 +1209,7 @@ mod tests {
             verify_channel: SpeculativeSessionChannel::new(),
             pending_off_primary: None,
             last_overlap_waves: None,
-            capture_paused_sent: false,
+            capture_mode_sent: DFlashCaptureState::Active,
             stats: InferenceSpeculativeStats::default(),
         };
 
@@ -1204,6 +1286,7 @@ mod tests {
         blocks.set_cycle_context(Some(OffPrimaryCycleContext {
             effective_model_slots: nz(2),
             overlap_waves: nz(2),
+            batch_lanes: nz(1),
         }));
         for rows in [3, 5, 3, 5] {
             blocks.record_at_load(
@@ -1237,7 +1320,7 @@ mod tests {
             verify_channel: SpeculativeSessionChannel::new(),
             pending_off_primary: None,
             last_overlap_waves: None,
-            capture_paused_sent: false,
+            capture_mode_sent: DFlashCaptureState::Active,
             stats: InferenceSpeculativeStats::default(),
         };
 
@@ -1245,8 +1328,13 @@ mod tests {
             state.adaptive.as_mut().unwrap().next_drafts(4),
             BlockChoice::SerialDecode
         );
-        assert_eq!(state.take_capture_paused_update(), Some(true));
-        assert_eq!(state.take_capture_paused_update(), None);
+        assert!(state.adaptive.as_ref().unwrap().drafting_paused());
+        assert!(state.adaptive.as_ref().unwrap().pause_token().is_some());
+        assert!(matches!(
+            state.take_capture_mode_update(),
+            Some(CaptureModeUpdate::Suspend(_))
+        ));
+        assert!(state.take_capture_mode_update().is_none());
 
         let pre_probe_step = ADAPTIVE_PROBE_INTERVAL as usize - 1;
         for _ in 1..pre_probe_step {
@@ -1256,7 +1344,83 @@ mod tests {
             );
         }
         assert!(!state.adaptive.as_ref().unwrap().drafting_paused());
-        assert_eq!(state.take_capture_paused_update(), Some(false));
+        assert!(state.adaptive.as_ref().unwrap().pause_token().is_none());
+        assert!(matches!(
+            state.take_capture_mode_update(),
+            Some(CaptureModeUpdate::Active)
+        ));
+    }
+
+    #[test]
+    fn spontaneous_load_change_unpause_forces_one_active_recapture_step() {
+        let policy = test_policy();
+        let path = PathBuf::from("/test/spontaneous-unpause.gguf");
+        let high_load = SpeculativeLoad::new(nz(4), 0);
+        let low_load = SpeculativeLoad::new(nz(1), 0);
+        let mut blocks = AdaptiveBlocks::new(
+            path,
+            SpeculativeCostDomain::OffPrimaryWave,
+            Arc::clone(&policy),
+            high_load,
+            true,
+            WindowAlignment::CohortAligned,
+            DraftExecutionMode::OffPrimary,
+        );
+        for rows in [3, 5, 3, 5] {
+            blocks.record_at_load(
+                high_load,
+                DraftOutcome::new(nz(rows - 1), 0).unwrap(),
+                90_000.0,
+                2_000.0,
+                SpeculativeCycleCosts::ZERO,
+            );
+        }
+        for _ in 0..4 {
+            blocks.serial_started = Some(Instant::now());
+            blocks.finish_serial_compute(high_load, 4, 1_000.0);
+        }
+
+        let mut state = DFlashDecodeState {
+            max_draft_tokens: 4,
+            draft_mode: DraftExecutionMode::OffPrimary,
+            backoff: DFlashBackoff::default(),
+            adaptive: Some(blocks),
+            speculating_guard: None,
+            off_primary_guard: None,
+            verify_channel: SpeculativeSessionChannel::new(),
+            pending_off_primary: None,
+            last_overlap_waves: None,
+            capture_mode_sent: DFlashCaptureState::Active,
+            stats: InferenceSpeculativeStats::default(),
+        };
+
+        assert_eq!(state.choose_span_draft_limit(high_load, 10, None), 0);
+        assert!(state.adaptive.as_ref().unwrap().drafting_paused());
+        assert!(matches!(
+            state.take_capture_mode_update(),
+            Some(CaptureModeUpdate::Suspend(_))
+        ));
+        assert_eq!(
+            state.capture_mode_sent,
+            DFlashCaptureState::SuspendedClearDraftKv
+        );
+
+        // Load drop spontaneously clears `paused`, but the first token must
+        // decode serially under Active capture to recapture draft KV features.
+        assert_eq!(
+            state.choose_span_draft_limit(low_load, 9, None),
+            0,
+            "spontaneous unpause must force one Active serial recapture step"
+        );
+        assert!(!state.adaptive.as_ref().unwrap().drafting_paused());
+        assert!(matches!(
+            state.take_capture_mode_update(),
+            Some(CaptureModeUpdate::Active)
+        ));
+        assert_eq!(state.capture_mode_sent, DFlashCaptureState::Active);
+
+        // Following the single Active recapture decode, drafting resumes.
+        assert!(state.choose_span_draft_limit(low_load, 8, None) > 0);
     }
 
     fn serial_run(backoff: &mut DFlashBackoff) -> usize {
@@ -1395,5 +1559,39 @@ mod tests {
         );
         assert_eq!(split.session.bucket_key().model.as_path(), path.as_path());
         assert!(AdaptiveBlocks::for_split(&path, policy, AdaptiveBlockMode::FixedMax).is_none());
+    }
+
+    #[test]
+    fn fixed_mode_backoff_keeps_capture_unpaused_to_preserve_draft_kv() {
+        let mut state = DFlashDecodeState {
+            max_draft_tokens: 4,
+            draft_mode: DraftExecutionMode::OffPrimary,
+            backoff: DFlashBackoff::default(),
+            adaptive: None,
+            speculating_guard: None,
+            off_primary_guard: None,
+            verify_channel: SpeculativeSessionChannel::new(),
+            pending_off_primary: None,
+            last_overlap_waves: None,
+            capture_mode_sent: DFlashCaptureState::Active,
+            stats: InferenceSpeculativeStats::default(),
+        };
+
+        assert!(state.take_capture_mode_update().is_none());
+        for _ in 0..MISS_LIMIT {
+            state.backoff.record_window(0);
+        }
+        assert_eq!(state.backoff.serial_tokens_remaining, FIRST_BACKOFF_TOKENS);
+
+        for _ in 0..FIRST_BACKOFF_TOKENS {
+            assert!(state.backoff.take_serial_token());
+            assert!(
+                state.take_capture_mode_update().is_none(),
+                "fixed-mode backoff must keep capture active so DFlash KV prefix is preserved"
+            );
+        }
+        assert_eq!(state.backoff.serial_tokens_remaining, 0);
+        assert!(state.take_capture_mode_update().is_none());
+        assert!(!state.backoff.take_serial_token());
     }
 }

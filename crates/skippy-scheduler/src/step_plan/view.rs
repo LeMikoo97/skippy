@@ -307,6 +307,31 @@ pub enum StepMixing {
     Separate,
 }
 
+/// Compatible-width verification lane capacity for one primary forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VerifyWidthCapacity {
+    /// Head verification width exceeds `max_tokens`; run alone as a single lane.
+    SingleOversized,
+    /// Up to `n` equal-width lanes fit within both lane and token budgets.
+    UpToLanes(NonZeroUsize),
+}
+
+impl VerifyWidthCapacity {
+    pub const fn from_lane_count(lanes: usize) -> Self {
+        match NonZeroUsize::new(lanes) {
+            Some(n) => Self::UpToLanes(n),
+            None => Self::SingleOversized,
+        }
+    }
+
+    pub const fn max_lanes(self) -> NonZeroUsize {
+        match self {
+            Self::SingleOversized => NonZeroUsize::MIN,
+            Self::UpToLanes(n) => n,
+        }
+    }
+}
+
 /// Native batch capacity for shared speculative verification windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyBatchCapability {
@@ -316,14 +341,14 @@ pub struct VerifyBatchCapability {
 
 impl VerifyBatchCapability {
     /// Maximum lanes of equal `width` that fit in one shared verify forward.
-    pub const fn max_lanes_for_width(self, width: NonZeroUsize) -> usize {
+    pub const fn max_lanes_for_width(self, width: NonZeroUsize) -> VerifyWidthCapacity {
         let by_tokens = self.max_tokens.get() / width.get();
         let capped = if by_tokens < self.max_lanes.get() {
             by_tokens
         } else {
             self.max_lanes.get()
         };
-        if capped == 0 { 1 } else { capped }
+        VerifyWidthCapacity::from_lane_count(capped)
     }
 
     /// Whether `lanes` windows of equal `width` fit within this capability.

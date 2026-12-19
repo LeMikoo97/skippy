@@ -69,6 +69,14 @@ impl SchedulerWorker {
             (batch, None)
         };
         debug_assert!(!batch.is_empty(), "validated direct queue must yield work");
+        if batch.iter().any(|request| request.before_execute.is_some()) {
+            while !self.drafts.is_empty() {
+                self.run_draft_batch();
+            }
+            while !self.verifications.is_empty() {
+                self.run_verification_batch();
+            }
+        }
         // The lease span covers lock request through release; native calls
         // made under it nest beneath it.
         let span = ActiveSpan::start(
@@ -367,7 +375,8 @@ fn align_requests(runtime: &mut RuntimeState, batch: Vec<DirectIteration>) -> Ve
             }
             let alignment = request.ensure_active().and_then(|()| {
                 if let Some(before_execute) = request.before_execute.take() {
-                    before_execute(runtime)?;
+                    let mut global = GlobalRuntimeMutation::from_global_worker_lock(runtime);
+                    before_execute(&mut global)?;
                 }
                 match request.target_token_count {
                     Some(target) => align_request(runtime, &request, target),

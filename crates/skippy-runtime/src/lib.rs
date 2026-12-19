@@ -58,14 +58,15 @@ pub use decision::{
 };
 pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_devices_untraced};
 pub use dflash::{
-    BackendLaneGeneration, DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions,
-    DFlashDraftStats, DFlashExecutionPolicy, DFlashFeatureEncoding, DFlashFeatureRows,
-    DFlashHealth, DFlashProposal, DFlashVariant, DraftExecutionMode, DraftHiddenBatch,
-    FeatureCaptureMode, HiddenMatrixView, NextOffPrimaryPrepare, OffPrimaryDraftJob,
-    OffPrimaryDraftOutput, OffPrimaryQueueEta, OffPrimaryTelemetry, PiggybackedOffPrimaryDraft,
-    ReadoutMode, SessionLinkGeneration, TargetOutputHeadProjector, TokenId,
-    UncommittedOffPrimaryDraft, dflash_feature_identity, dflash_feature_layer,
-    dflash_feature_payload_bytes, frame_has_dflash_features, is_dflash_draft_path,
+    AdaptivePauseToken, BackendLaneGeneration, DFLASH_BORROWED_TARGET_TENSOR, DFlashCaptureMode,
+    DFlashCaptureState, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
+    DFlashExecutionPolicy, DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal,
+    DFlashVariant, DraftExecutionMode, DraftHiddenBatch, FeatureCaptureMode, HiddenMatrixView,
+    NextOffPrimaryPrepare, OffPrimaryDraftJob, OffPrimaryDraftOutput, OffPrimaryQueueEta,
+    OffPrimaryTelemetry, PiggybackedOffPrimaryDraft, ReadoutMode, SessionLinkGeneration,
+    TargetOutputHeadProjector, TokenId, UncommittedOffPrimaryDraft, dflash_feature_identity,
+    dflash_feature_layer, dflash_feature_payload_bytes, frame_has_dflash_features,
+    is_dflash_draft_path,
 };
 pub use draft::{
     AttachedDFlashProposer, DraftBatchOutput, DraftBatchRequest, DraftKind, DraftProposal,
@@ -88,13 +89,13 @@ pub use logging::{
 };
 pub use media::{MediaRejected, SpeechAudio, SpeechOutputFormat, SpeechSynthesisConfig};
 pub use native::{
-    ModelWorkload, PoolingType, ReceiptAnchorRef, ReceiptAttention, ReceiptAttentionOp,
-    ReceiptAttentionWindow, ReceiptFlusher, ReceiptGlueInput, ReceiptGlueRequestRef,
-    ReceiptGlueResult, ReceiptGlueTensor, ReceiptGlueValues, ReceiptMemoryEvent,
-    ReceiptRecorderSink, ReceiptReplayScope, ReceiptReplayStepRef, ReceiptReplayer,
-    ReceiptStoredRows, ReceiptTensorView, ReceiptUbatchView, RecordedUbatch, StageIdle, StageModel,
-    StageModelReader, StoredRowError, SystemOneReadSlot, WorkloadInfo, receipt_runtime_source,
-    receipt_stored_row_error,
+    ModelWorkload, MoeExpertLayout, PoolingType, ReceiptAnchorRef, ReceiptAttention,
+    ReceiptAttentionOp, ReceiptAttentionWindow, ReceiptFlusher, ReceiptGlueInput,
+    ReceiptGlueRequestRef, ReceiptGlueResult, ReceiptGlueTensor, ReceiptGlueValues,
+    ReceiptMemoryEvent, ReceiptRecorderSink, ReceiptReplayScope, ReceiptReplayStepRef,
+    ReceiptReplayer, ReceiptStoredRows, ReceiptTensorView, ReceiptUbatchView, RecordedUbatch,
+    StageIdle, StageModel, StageModelReader, StoredRowError, SystemOneReadSlot, WorkloadInfo,
+    receipt_runtime_source, receipt_stored_row_error,
 };
 pub use native_mtp::NativeMtpDraft;
 pub use native_test_evidence::write_evidence_marker;

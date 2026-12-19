@@ -477,7 +477,7 @@ fn handle_binary_connection_messages(
             let lookup_session_key = session_key.clone();
             let lookup_token_ids = token_ids.clone();
             let (returned_message, auto_align, lookup_result) = iteration_scheduler
-                .execute_runtime("binary-prefix-lookup", move |runtime| {
+                .execute_global_mutation("binary-prefix-lookup", move |runtime| {
                     let auto_align = align_session_to_target(
                         runtime,
                         &lookup_telemetry,
@@ -663,7 +663,7 @@ fn handle_binary_connection_messages(
                     );
                     let scheduler_message = message;
                     let outcome = iteration_scheduler
-                        .execute_runtime_timed("binary-stage-execute", move |runtime| {
+                        .execute_global_mutation_timed("binary-stage-execute", move |runtime| {
                             let output_capacity = stage_output_activation_capacity(
                                 has_downstream,
                                 scheduler_message.token_count,

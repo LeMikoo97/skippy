@@ -23,7 +23,7 @@ impl DecisionSequence<'_> {
         let cache = kv.clone();
         let session = self.session.clone();
         let token_ids = tokens.to_vec();
-        let restored = self.backend.iteration_scheduler.execute_runtime(
+        let restored = self.backend.iteration_scheduler.execute_global_mutation(
             "decision-prefix-restore",
             move |runtime| {
                 if let Some(hit) = cache

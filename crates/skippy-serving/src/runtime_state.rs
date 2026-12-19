@@ -310,6 +310,34 @@ impl RuntimeState {
         runtime
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_active_session_for_test(
+        &mut self,
+        session_id: &str,
+        session: skippy_runtime::StageSession,
+    ) {
+        let index = self.next_lane_index;
+        self.next_lane_index = self.next_lane_index.saturating_add(1);
+        self.sessions.insert(
+            session_id.to_string(),
+            RuntimeLaneSession {
+                index,
+                session,
+                resident_prefix: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dflash_capture_mode_for_test(
+        &self,
+        session_id: &str,
+    ) -> Option<skippy_runtime::DFlashCaptureState> {
+        self.sessions
+            .get(session_id)
+            .and_then(|lane| lane.session.dflash_capture_mode())
+    }
+
     /// A runtime with no model behind it, for tests that exercise code paths
     /// which never touch the model.
     ///

@@ -70,9 +70,57 @@ pub use output_head::{HiddenMatrixView, TargetOutputHeadProjector, TokenId};
 
 pub use context::DFlashHealth;
 pub use feature_wire::{DFlashFeatureEncoding, dflash_feature_identity, dflash_feature_layer};
+pub use skippy_offload::AdaptivePauseToken;
 pub use split::{DFlashFeatureRows, dflash_feature_payload_bytes, frame_has_dflash_features};
 pub(crate) use split::{DFlashSplitSession, SharedDFlashCapture};
 pub use types::{DFlashExecutionPolicy, FeatureCaptureMode, ReadoutMode};
+
+/// Feature-capture mode passed to [`StageSession::dflash_set_capture_mode`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum DFlashCaptureMode<'a> {
+    /// Capture target hidden-state rows normally on decode steps.
+    #[default]
+    Active,
+    /// Adaptive block sizing is paused; skip decode feature capture and clear
+    /// stale draft KV via `dflash_after_unattended`.
+    SuspendedClearDraftKv(AdaptivePauseToken<'a>),
+}
+
+impl DFlashCaptureMode<'_> {
+    pub const fn is_suspended(&self) -> bool {
+        match self {
+            Self::Active => false,
+            Self::SuspendedClearDraftKv(_) => true,
+        }
+    }
+}
+
+/// Persisted feature-capture state for a DFlash session link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DFlashCaptureState {
+    /// Capture target hidden-state rows normally on decode steps.
+    #[default]
+    Active,
+    /// Decode feature capture is suspended and stale draft KV is cleared.
+    SuspendedClearDraftKv,
+}
+
+impl DFlashCaptureState {
+    pub const fn is_suspended(self) -> bool {
+        matches!(self, Self::SuspendedClearDraftKv)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnBoundaryKind {
+    Prefill,
+    Replace,
+    RewindReset,
+    PrefixRestore,
+    HealthReset,
+    OffPrimaryReset,
+    VerifyCommit,
+}
 
 const DFLASH_ARCHITECTURE: &str = "dflash";
 const DEFAULT_BLOCK_SIZE: usize = 16;
@@ -1112,8 +1160,9 @@ pub(crate) struct DFlashSessionLink {
     stats: DFlashDraftStats,
     /// Hold back the next decode's feature rows until the next proposal.
     defer_next_ingest: bool,
-    /// Skip host/ANE feature capture during paused serial calibration steps.
-    capture_paused: bool,
+    /// Controls whether decode target rows skip feature capture during paused
+    /// adaptive serial calibration.
+    capture_state: DFlashCaptureState,
     pending: Option<PendingIngest>,
     last_known_generation: Option<BackendLaneGeneration>,
 }
@@ -1160,7 +1209,7 @@ impl DFlashSessionLink {
             context: DraftContext::empty(),
             stats: DFlashDraftStats::default(),
             defer_next_ingest: false,
-            capture_paused: false,
+            capture_state: DFlashCaptureState::Active,
             pending: None,
             last_known_generation,
         })
@@ -1187,9 +1236,25 @@ impl DFlashSessionLink {
             context: DraftContext::empty(),
             stats: DFlashDraftStats::default(),
             defer_next_ingest: false,
-            capture_paused: false,
+            capture_state: DFlashCaptureState::Active,
             pending: None,
             last_known_generation: None,
+        }
+    }
+
+    fn on_turn_boundary(&mut self, boundary: TurnBoundaryKind) {
+        self.capture_state = DFlashCaptureState::Active;
+        match boundary {
+            TurnBoundaryKind::Replace
+            | TurnBoundaryKind::PrefixRestore
+            | TurnBoundaryKind::HealthReset
+            | TurnBoundaryKind::OffPrimaryReset => {
+                self.pending = None;
+                self.defer_next_ingest = false;
+            }
+            TurnBoundaryKind::Prefill
+            | TurnBoundaryKind::RewindReset
+            | TurnBoundaryKind::VerifyCommit => {}
         }
     }
 
@@ -1602,6 +1667,9 @@ impl StageSession {
         };
         let consumed_pending = pending.is_some();
         let consumed_clear = pending_clear_from.is_some() || propose_clear_from.is_some();
+        if !can_propose && !consumed_pending && !consumed_clear {
+            return Ok(None);
+        }
         let supported_batch_lanes = ane.supported_batch_lanes();
         Ok(Some(OffPrimaryDraftJob::new(Box::new(
             ane::PreparedAneDraft {
@@ -1755,7 +1823,7 @@ impl StageSession {
         };
         link.pending = None;
         link.defer_next_ingest = false;
-        link.capture_paused = false;
+        link.on_turn_boundary(TurnBoundaryKind::OffPrimaryReset);
         link.with_draft(|draft, seq_id| draft.clear(seq_id));
         link.refresh_ane_generation();
         link.context.cleared(anchor_position);
@@ -1860,12 +1928,21 @@ impl StageSession {
         }
     }
 
-    /// Controls whether decode target rows skip host/ANE feature capture while
-    /// adaptive block speculation is paused.
-    pub fn dflash_set_capture_paused(&mut self, paused: bool) {
+    /// Sets the DFlash feature-capture mode for decode steps.
+    pub fn dflash_set_capture_mode(&mut self, mode: DFlashCaptureMode<'_>) {
         if let Some(link) = self.dflash.as_mut() {
-            link.capture_paused = paused;
+            link.capture_state = match mode {
+                DFlashCaptureMode::Active => DFlashCaptureState::Active,
+                DFlashCaptureMode::SuspendedClearDraftKv(_) => {
+                    DFlashCaptureState::SuspendedClearDraftKv
+                }
+            };
         }
+    }
+
+    /// Current DFlash feature-capture state, or `None` when no draft is attached.
+    pub fn dflash_capture_mode(&self) -> Option<DFlashCaptureState> {
+        self.dflash.as_ref().map(|link| link.capture_state)
     }
 
     /// Whether feature rows are waiting for the next proposal.
@@ -1884,6 +1961,9 @@ impl StageSession {
     /// Feeds the target features of this session's rows in the last prefill
     /// chunk to the draft. Their injection is not counted as draft time.
     pub(crate) fn dflash_after_prefill(&mut self, rows: DecodedRows<'_>) {
+        if let Some(link) = self.dflash.as_mut() {
+            link.on_turn_boundary(TurnBoundaryKind::Prefill);
+        }
         self.dflash_after_target(rows, TargetPhase::Prefill);
     }
 
@@ -1896,7 +1976,10 @@ impl StageSession {
     fn dflash_after_target(&mut self, rows: DecodedRows<'_>, phase: TargetPhase) {
         if self.dflash_unattended()
             || (phase == TargetPhase::Decode
-                && self.dflash.as_ref().is_some_and(|link| link.capture_paused))
+                && self
+                    .dflash
+                    .as_ref()
+                    .is_some_and(|link| link.capture_state.is_suspended()))
         {
             let end = self.native_position().ok();
             self.dflash_after_unattended(rows.span().1, end);
@@ -1969,6 +2052,9 @@ impl StageSession {
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
+        if position.is_none_or(|pos| pos == 0) {
+            link.on_turn_boundary(TurnBoundaryKind::RewindReset);
+        }
         if let Some(pos) = position
             && link.pending.is_some()
         {
@@ -2063,7 +2149,7 @@ impl StageSession {
             }
             link.flush_pending(Some(entry.base));
             link.defer_next_ingest = false;
-            link.capture_paused = false;
+            link.on_turn_boundary(TurnBoundaryKind::VerifyCommit);
             let count = u64::try_from(entry.accepted_rows).unwrap_or(u64::MAX);
             let Some(end) = entry.base.checked_add(count) else {
                 link.with_draft(|draft, seq_id| draft.clear(seq_id));
@@ -2247,7 +2333,7 @@ impl StageSession {
         };
         link.pending = None;
         link.defer_next_ingest = false;
-        link.capture_paused = false;
+        link.on_turn_boundary(TurnBoundaryKind::PrefixRestore);
         link.with_draft(|draft, seq_id| draft.clear(seq_id));
         link.refresh_ane_generation();
         let position = u64::try_from(restored_tokens).unwrap_or(u64::MAX);
@@ -2278,7 +2364,7 @@ impl StageSession {
         // The cache is cleared below; held-back rows are moot.
         link.pending = None;
         link.defer_next_ingest = false;
-        link.capture_paused = false;
+        link.on_turn_boundary(TurnBoundaryKind::Replace);
         link.with_draft(|draft, seq_id| draft.clear(seq_id));
         link.refresh_ane_generation();
         match position {
@@ -2311,11 +2397,11 @@ impl StageSession {
         if let Some(link) = self.dflash.as_mut() {
             link.context.reset_health();
             link.stats = DFlashDraftStats::default();
-            link.capture_paused = false;
+            link.on_turn_boundary(TurnBoundaryKind::HealthReset);
         }
         if let Some(split) = self.dflash_split.as_mut() {
+            split.clear();
             split.rows_dropped = 0;
-            split.unattended = false;
         }
     }
 }
@@ -2757,6 +2843,7 @@ mod tests {
     #[test]
     fn verify_batch_restarts_only_unattended_lanes() {
         let mut unattended = drafting_session();
+        unattended.dflash_split = Some(Box::new(DFlashSplitSession::default()));
         unattended.token_count = 8;
         unattended
             .dflash
@@ -3108,15 +3195,12 @@ mod tests {
             seed_fed_context(session, 2);
             session.dflash.as_mut().unwrap().context.mark_dirty_from(2);
 
-            let job = session
-                .dflash_prepare_off_primary_propose_from(2, 2, 0)
-                .unwrap()
-                .unwrap();
-            let outcome = job.execute(None);
-            assert_eq!(outcome.compute_us(), 0);
-            let (committed, us) = session.dflash_commit_off_primary_draft(outcome);
-            assert!(committed.is_none());
-            assert_eq!(us, 0);
+            assert!(
+                session
+                    .dflash_prepare_off_primary_propose_from(2, 2, 0)
+                    .unwrap()
+                    .is_none()
+            );
 
             let link = session.dflash.as_ref().unwrap();
             assert!(link.context.can_propose(2));
@@ -3349,12 +3433,12 @@ mod tests {
             assert!(link.context.health().is_clean());
             assert!(!link.context.can_propose(2048));
 
-            let cold_job = session
-                .dflash_prepare_off_primary_propose_from(2, 2048, 2)
-                .unwrap()
-                .unwrap();
-            assert_eq!(cold_job.draft_row_count(), 0);
-            drop(cold_job);
+            assert!(
+                session
+                    .dflash_prepare_off_primary_propose_from(2, 2048, 2)
+                    .unwrap()
+                    .is_none()
+            );
 
             // Once suffix/decode tokens warm the local context starting at 2048, proposing resumes.
             {
@@ -3377,22 +3461,101 @@ mod tests {
         }
 
         #[test]
-        fn capture_paused_resets_on_lane_reuse_and_reset_paths() {
+        fn capture_mode_resets_to_active_across_all_turn_boundaries() {
             let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
             let session = &mut sessions[0];
 
-            session.dflash_set_capture_paused(true);
-            assert!(session.dflash.as_ref().unwrap().capture_paused);
-            session.dflash_after_replace();
-            assert!(!session.dflash.as_ref().unwrap().capture_paused);
+            type BoundaryReset = (&'static str, fn(&mut StageSession));
+            let transitions: [BoundaryReset; 6] = [
+                ("after_replace", |s| s.dflash_after_replace()),
+                ("reset_health", |s| s.dflash_reset_health()),
+                ("reset_off_primary", |s| s.dflash_reset_off_primary_state(0)),
+                ("prefix_restore", |s| s.dflash_on_prefix_restore(4)),
+                ("rewind_reset_zero", |s| s.dflash_after_rewind_to(Some(0))),
+                ("rewind_reset_unknown", |s| s.dflash_after_rewind_to(None)),
+            ];
+            for (name, reset_fn) in transitions {
+                session.dflash.as_mut().unwrap().capture_state =
+                    DFlashCaptureState::SuspendedClearDraftKv;
+                assert_eq!(
+                    session.dflash_capture_mode(),
+                    Some(DFlashCaptureState::SuspendedClearDraftKv),
+                    "precondition failed for {name}"
+                );
+                reset_fn(session);
+                assert_eq!(
+                    session.dflash_capture_mode(),
+                    Some(DFlashCaptureState::Active),
+                    "{name} must restore Active capture mode"
+                );
+            }
 
-            session.dflash_set_capture_paused(true);
+            session.dflash.as_mut().unwrap().capture_state =
+                DFlashCaptureState::SuspendedClearDraftKv;
+            session.dflash_after_prefill(DecodedRows::trailing(0, 0));
+            assert_eq!(
+                session.dflash_capture_mode(),
+                Some(DFlashCaptureState::Active)
+            );
+        }
+
+        #[test]
+        fn rewind_reset_restores_active_capture_even_with_pending_rows() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            for pos in [Some(0), None] {
+                {
+                    let link = session.dflash.as_mut().unwrap();
+                    link.capture_state = DFlashCaptureState::SuspendedClearDraftKv;
+                    link.pending = Some(PendingIngest {
+                        features: Arc::from([1.0, 2.0]),
+                        positions: Arc::from([0]),
+                        end: 0,
+                        truncate_from: None,
+                    });
+                }
+                session.dflash_after_rewind_to(pos);
+                assert_eq!(
+                    session.dflash_capture_mode(),
+                    Some(DFlashCaptureState::Active),
+                    "rewind({pos:?}) must restore Active capture mode before pending early returns"
+                );
+            }
+        }
+
+        #[test]
+        fn reset_health_clears_transient_link_and_split_buffers() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            let mut rows = DFlashFeatureRows::new(1, 1);
+            rows.insert(2, vec![1.0]).unwrap();
+            let mut split = DFlashSplitSession::with_captured(rows.clone());
+            split.remote = Some((rows, 0));
+            split.unattended = true;
+            split.rows_dropped = 3;
+            session.dflash_split = Some(Box::new(split));
+            {
+                let link = session.dflash.as_mut().unwrap();
+                link.capture_state = DFlashCaptureState::SuspendedClearDraftKv;
+                link.defer_next_ingest = true;
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([1.0, 2.0]),
+                    positions: Arc::from([0]),
+                    end: 1,
+                    truncate_from: None,
+                });
+            }
+
             session.dflash_reset_health();
-            assert!(!session.dflash.as_ref().unwrap().capture_paused);
 
-            session.dflash_set_capture_paused(true);
-            session.dflash_reset_off_primary_state(0);
-            assert!(!session.dflash.as_ref().unwrap().capture_paused);
+            let link = session.dflash.as_ref().unwrap();
+            assert_eq!(link.capture_state, DFlashCaptureState::Active);
+            assert!(!link.defer_next_ingest);
+            assert!(link.pending.is_none());
+            let split = session.dflash_split.as_ref().unwrap();
+            assert!(!split.unattended);
+            assert_eq!(split.rows_dropped, 0);
+            assert!(split.remote.is_none());
         }
 
         #[test]

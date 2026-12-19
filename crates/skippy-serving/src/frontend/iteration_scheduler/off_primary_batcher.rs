@@ -190,32 +190,67 @@ impl OffPrimaryWaveBatcher {
         }
     }
 
+    pub(super) fn notify_peer_exited(&self) {
+        let _state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cv.notify_all();
+    }
+
     pub(super) fn execute(
         &self,
         job: OffPrimaryDraftJob,
         cancel: Option<&CancellationToken>,
         direct_sessions: &DirectSessions,
     ) -> InferenceResult<UncommittedOffPrimaryDraft> {
-        self.execute_with_active_count(job, cancel, direct_sessions.off_primary_cohort_size())
+        self.execute_with_cohort_source(
+            job,
+            cancel,
+            direct_sessions
+                .off_primary_cohort_geometry()
+                .live_cohort_lanes(),
+            Some(direct_sessions),
+        )
     }
 
+    #[cfg(test)]
     fn execute_with_active_count(
         &self,
         job: OffPrimaryDraftJob,
         cancel: Option<&CancellationToken>,
         cohort_lanes: usize,
     ) -> InferenceResult<UncommittedOffPrimaryDraft> {
+        self.execute_with_cohort_source(job, cancel, cohort_lanes, None)
+    }
+
+    fn execute_with_cohort_source(
+        &self,
+        job: OffPrimaryDraftJob,
+        cancel: Option<&CancellationToken>,
+        cohort_lanes: usize,
+        direct_sessions: Option<&DirectSessions>,
+    ) -> InferenceResult<UncommittedOffPrimaryDraft> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
+            let _executing = direct_sessions.map(|sessions| {
+                super::direct_sessions::OffPrimaryExecutingGuard::enter(sessions, 1)
+            });
             return Ok(job.execute(cancel.map(CancellationToken::as_atomic)));
         }
         let supported = job.supported_batch_lanes();
         if supported.is_empty() {
+            let _executing = direct_sessions.map(|sessions| {
+                super::direct_sessions::OffPrimaryExecutingGuard::enter(sessions, 1)
+            });
             return Ok(job.execute(cancel.map(CancellationToken::as_atomic)));
         }
         let Some(target_b) = select_target_batch_size(supported, cohort_lanes) else {
+            let _executing = direct_sessions.map(|sessions| {
+                super::direct_sessions::OffPrimaryExecutingGuard::enter(sessions, 1)
+            });
             return Ok(job.execute(cancel.map(CancellationToken::as_atomic)));
         };
         let Some(group_id) = job.batch_group_id() else {
+            let _executing = direct_sessions.map(|sessions| {
+                super::direct_sessions::OffPrimaryExecutingGuard::enter(sessions, 1)
+            });
             return Ok(job.execute(cancel.map(CancellationToken::as_atomic)));
         };
 
@@ -224,6 +259,7 @@ impl OffPrimaryWaveBatcher {
             cancel.map(CancellationToken::clone_atomic),
             group_id,
             target_b,
+            direct_sessions,
         )
     }
 
@@ -233,6 +269,7 @@ impl OffPrimaryWaveBatcher {
         cancel: Option<Arc<AtomicBool>>,
         group_id: u64,
         target_b: usize,
+        direct_sessions: Option<&DirectSessions>,
     ) -> InferenceResult<UncommittedOffPrimaryDraft> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(&cohort_id) = state.accepting.get(&group_id) {
@@ -292,6 +329,22 @@ impl OffPrimaryWaveBatcher {
                     .get_mut(&cohort_id)
                     .expect("leader owns open cohort");
                 let pruned = cohort.drain_cancelled_followers();
+                if let Some(sessions) = direct_sessions {
+                    let live_cohort = sessions.off_primary_cohort_geometry().live_cohort_lanes();
+                    if live_cohort < cohort.target_b {
+                        let shrunk = cohort
+                            .entries
+                            .first()
+                            .and_then(|leader| {
+                                select_target_batch_size(
+                                    leader.job.supported_batch_lanes(),
+                                    live_cohort,
+                                )
+                            })
+                            .unwrap_or(cohort.entries.len());
+                        cohort.target_b = cohort.target_b.min(shrunk);
+                    }
+                }
                 let ready =
                     closed || cohort.entries.len() >= cohort.target_b || cohort.leader_cancelled();
                 let has_cancel = cohort.has_cancel_token();
@@ -353,6 +406,9 @@ impl OffPrimaryWaveBatcher {
             peer_slots.push(entry.peer_slot);
         }
 
+        let _executing = direct_sessions.map(|sessions| {
+            super::direct_sessions::OffPrimaryExecutingGuard::enter(sessions, jobs.len())
+        });
         let mut guard = CohortCompletionGuard { peer_slots };
         match catch_unwind(AssertUnwindSafe(|| OffPrimaryDraftJob::execute_batch(jobs))) {
             Ok(outcomes) => guard.deliver(outcomes),
@@ -802,8 +858,13 @@ mod tests {
                 super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
             ),
         ];
-        sessions.record_verify_overlap_waves(std::num::NonZeroUsize::new(2).unwrap());
-        assert_eq!(sessions.off_primary_cohort_size(), 2);
+        sessions.record_verify_wave_partition(skippy_scheduler::CohortWavePartition::MultiWave(
+            std::num::NonZeroUsize::new(2).unwrap(),
+        ));
+        assert_eq!(
+            sessions.off_primary_cohort_geometry().target_batch_lanes(),
+            2
+        );
 
         let wave_stats = Arc::new(MockStats::new());
         let bar = Arc::new(Barrier::new(2));
@@ -973,5 +1034,124 @@ mod tests {
             assert!(!d.is_err() && d.draft_row_count() == 4);
         }
         assert_eq!(stats.batch_sizes.lock().unwrap().as_slice(), &[4]);
+    }
+
+    #[test]
+    fn peer_exit_wakes_waiting_leader_when_cohort_shrinks_below_target() {
+        let batcher = Arc::new(OffPrimaryWaveBatcher::with_window(Duration::from_millis(
+            250,
+        )));
+        let sessions = Arc::new(DirectSessions::default());
+        sessions.attach_off_primary_batcher(Arc::downgrade(&batcher));
+
+        let _g1 = super::super::direct_sessions::DirectSession::enter(
+            &sessions,
+            super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
+        );
+        let g2 = super::super::direct_sessions::DirectSession::enter(
+            &sessions,
+            super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
+        );
+        sessions.record_verify_wave_partition(skippy_scheduler::CohortWavePartition::FullCohort);
+        assert_eq!(
+            sessions.off_primary_cohort_geometry().target_batch_lanes(),
+            2
+        );
+
+        let stats = Arc::new(MockStats::new());
+        let b = Arc::clone(&batcher);
+        let s = Arc::clone(&stats);
+        let sess = Arc::clone(&sessions);
+        let started = Instant::now();
+        let leader = thread::spawn(move || {
+            b.execute(
+                MockDraft {
+                    seq_id: 1,
+                    anchor_position: 10,
+                    max_drafts: 4,
+                    supported_lanes: vec![2, 4],
+                    group_id: Some(93),
+                    stats: s,
+                    panic_in_batch: false,
+                }
+                .into_job(),
+                None,
+                &sess,
+            )
+            .unwrap()
+        });
+
+        thread::sleep(Duration::from_millis(15));
+        drop(g2);
+
+        let draft = leader.join().unwrap();
+        let elapsed = started.elapsed();
+        assert!(!draft.is_err() && draft.draft_row_count() == 4);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "peer exit must wake batcher leader instead of waiting full cohort window ({elapsed:?})"
+        );
+        assert_eq!(stats.execute_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn peer_entering_primary_verify_wakes_waiting_leader_without_dropping_drafting_peers() {
+        let batcher = Arc::new(OffPrimaryWaveBatcher::with_window(Duration::from_millis(
+            250,
+        )));
+        let sessions = Arc::new(DirectSessions::default());
+        sessions.attach_off_primary_batcher(Arc::downgrade(&batcher));
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+
+        let _g1 = super::super::direct_sessions::DirectSession::enter(
+            &sessions,
+            super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
+        );
+        let _g2 = super::super::direct_sessions::DirectSession::enter(
+            &sessions,
+            super::super::direct_sessions::DirectRole::OffPrimarySpeculating,
+        );
+        sessions.record_verify_wave_partition(skippy_scheduler::CohortWavePartition::FullCohort);
+        let _l1 = super::super::direct_sessions::OffPrimaryWaveLease::mint(&sessions, tx.clone());
+        let l2 = super::super::direct_sessions::OffPrimaryWaveLease::mint(&sessions, tx);
+        assert_eq!(
+            sessions.off_primary_cohort_geometry().live_cohort_lanes(),
+            2
+        );
+
+        let stats = Arc::new(MockStats::new());
+        let b = Arc::clone(&batcher);
+        let s = Arc::clone(&stats);
+        let sess = Arc::clone(&sessions);
+        let started = Instant::now();
+        let leader = thread::spawn(move || {
+            b.execute(
+                MockDraft {
+                    seq_id: 1,
+                    anchor_position: 10,
+                    max_drafts: 4,
+                    supported_lanes: vec![2, 4],
+                    group_id: Some(94),
+                    stats: s,
+                    panic_in_batch: false,
+                }
+                .into_job(),
+                None,
+                &sess,
+            )
+            .unwrap()
+        });
+
+        thread::sleep(Duration::from_millis(15));
+        let _verifying = l2.into_verify_submission();
+
+        let draft = leader.join().unwrap();
+        let elapsed = started.elapsed();
+        assert!(!draft.is_err() && draft.draft_row_count() == 4);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "peer entering primary verify must wake batcher leader ({elapsed:?})"
+        );
+        assert_eq!(stats.execute_calls.load(Ordering::Acquire), 1);
     }
 }

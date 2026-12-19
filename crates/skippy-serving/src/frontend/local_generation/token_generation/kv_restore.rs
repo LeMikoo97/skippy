@@ -6,7 +6,7 @@ impl StageOpenAiBackend {
     pub(super) fn lookup_and_restore_kv(
         &self,
         kv: &KvStageIntegration,
-        runtime: &mut RuntimeState,
+        runtime: &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
         session_id: &str,
         ids: &InferenceGenerationIds,
         prefill_tokens: &[i32],
@@ -209,7 +209,7 @@ impl StageOpenAiBackend {
 
     pub(super) fn record_and_evict_kv(
         &self,
-        runtime: &mut RuntimeState,
+        runtime: &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
         session_id: &str,
         ids: &InferenceGenerationIds,
         prefill_tokens: &[i32],
@@ -347,7 +347,11 @@ impl StageOpenAiBackend {
         &self,
         kv: Arc<KvStageIntegration>,
         session_id: &str,
-    ) -> impl FnOnce(&mut RuntimeState) -> InferenceResult<()> + Send + 'static {
+    ) -> impl FnOnce(
+        &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
+    ) -> InferenceResult<()>
+    + Send
+    + 'static {
         let telemetry = self.telemetry.clone();
         let session_id = session_id.to_string();
         move |runtime| {

@@ -98,7 +98,7 @@ pub(super) fn handle_binary_restore_prefill_decode_control(
     let lookup_message = message.clone();
     let lookup_tokens = prefix_tokens.to_vec();
     let local = iteration_scheduler
-        .execute_runtime("binary-restore-prefix", move |runtime| {
+        .execute_global_mutation("binary-restore-prefix", move |runtime| {
             Ok(maybe_prefix_cache_control(
                 &lookup_config,
                 runtime,
@@ -154,7 +154,7 @@ pub(super) fn handle_binary_restore_prefill_decode_control(
     let scheduler_kv = kv.cloned();
     let sample = route == RestorePrefillDecodeRoute::DirectHit;
     let outcome = iteration_scheduler
-        .execute_runtime_timed("binary-restore-prefill-decode", move |runtime| {
+        .execute_global_mutation_timed("binary-restore-prefill-decode", move |runtime| {
             let output_capacity = stage_output_activation_capacity(
                 has_downstream,
                 scheduler_decode_message.token_count,

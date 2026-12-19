@@ -13,20 +13,37 @@ use crate::frontend::{NativeMtpDraft, NativeMtpDraftOrigin};
 
 use super::token_generation::{DecodeState, decode_native_mtp};
 
+fn apply_capture_mode_update(
+    runtime: &mut crate::runtime_state::RuntimeState,
+    sid: &str,
+    update: super::dflash_decode::CaptureModeUpdate,
+) {
+    let mode = match &update {
+        super::dflash_decode::CaptureModeUpdate::Active => {
+            skippy_runtime::DFlashCaptureMode::Active
+        }
+        super::dflash_decode::CaptureModeUpdate::Suspend(session) => match session.pause_token() {
+            Some(token) => skippy_runtime::DFlashCaptureMode::SuspendedClearDraftKv(token),
+            None => skippy_runtime::DFlashCaptureMode::Active,
+        },
+    };
+    runtime.dflash_set_capture_mode(sid, mode);
+}
+
 fn compose_before_decode(
     before_headroom: Option<crate::frontend::iteration_scheduler::DirectBeforeExecute>,
-    capture_paused: Option<(bool, String)>,
+    capture_mode: Option<(super::dflash_decode::CaptureModeUpdate, String)>,
 ) -> Option<crate::frontend::iteration_scheduler::DirectBeforeExecute> {
-    match (before_headroom, capture_paused) {
+    match (before_headroom, capture_mode) {
         (None, None) => None,
         (Some(headroom), None) => Some(headroom),
-        (None, Some((paused, sid))) => Some(Box::new(move |runtime| {
-            runtime.dflash_set_capture_paused(&sid, paused);
+        (None, Some((update, sid))) => Some(Box::new(move |runtime| {
+            apply_capture_mode_update(runtime, &sid, update);
             Ok(())
         })),
-        (Some(headroom), Some((paused, sid))) => Some(Box::new(move |runtime| {
+        (Some(headroom), Some((update, sid))) => Some(Box::new(move |runtime| {
             headroom(runtime)?;
-            runtime.dflash_set_capture_paused(&sid, paused);
+            apply_capture_mode_update(runtime, &sid, update);
             Ok(())
         })),
     }
@@ -59,12 +76,12 @@ impl StageOpenAiBackend {
             .flatten();
         let decode_call_timer = PhaseTimer::start();
         let before_headroom = self.take_pending_decode_headroom(session_id, state);
-        let capture_paused = state
+        let capture_mode = state
             .dflash
             .as_mut()
-            .and_then(super::dflash_decode::DFlashDecodeState::take_capture_paused_update)
-            .map(|paused| (paused, session_id.to_string()));
-        let before_decode = compose_before_decode(before_headroom, capture_paused);
+            .and_then(super::dflash_decode::DFlashDecodeState::take_capture_mode_update)
+            .map(|mode| (mode, session_id.to_string()));
+        let before_decode = compose_before_decode(before_headroom, capture_mode);
         let (
             predicted,
             mut native_mtp_draft,
@@ -77,14 +94,14 @@ impl StageOpenAiBackend {
             let sampling = request.sampling.enabled.then_some(request.sampling.clone());
             let max_draft_tokens = state.native_mtp_options.max_draft_tokens;
             let current = state.current;
-            let outcome = self.iteration_scheduler.execute_runtime_timed(
+            let outcome = self.iteration_scheduler.execute_global_mutation_timed(
                 "native-mtp-decode",
                 move |runtime| {
                     if let Some(before_decode) = before_decode {
                         before_decode(runtime)?;
                     }
                     decode_native_mtp(
-                        runtime,
+                        runtime.runtime_mut(),
                         &session_id,
                         current,
                         sampling.as_ref(),
@@ -287,17 +304,12 @@ impl StageOpenAiBackend {
         receipt_cancelled: &mut bool,
         emit_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
     ) -> InferenceResult<()> {
+        debug_assert!(state.dflash.is_none());
         let max_steps = (request.max_tokens as usize).saturating_sub(state.decoded_tokens);
         if max_steps == 0 {
             return Ok(());
         }
-        let before_headroom = self.take_pending_decode_headroom(session_id, state);
-        let capture_paused = state
-            .dflash
-            .as_mut()
-            .and_then(super::dflash_decode::DFlashDecodeState::take_capture_paused_update)
-            .map(|paused| (paused, session_id.to_string()));
-        let before_decode = compose_before_decode(before_headroom, capture_paused);
+        let before_decode = self.take_pending_decode_headroom(session_id, state);
         let step_meta = StepRequestMeta {
             produced_tokens: u32::try_from(state.decoded_tokens).unwrap_or(u32::MAX),
             context_tokens: request

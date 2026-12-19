@@ -765,11 +765,14 @@ impl RuntimeState {
         }
     }
 
-    /// Controls whether decode target rows skip host/ANE feature capture while
-    /// adaptive block speculation is paused.
-    pub(crate) fn dflash_set_capture_paused(&mut self, session_id: &str, paused: bool) {
-        if let Ok(session) = self.session(session_id) {
-            session.dflash_set_capture_paused(paused);
+    /// Sets the DFlash feature-capture mode for decode steps on an existing session.
+    pub(crate) fn dflash_set_capture_mode(
+        &mut self,
+        session_id: &str,
+        mode: skippy_runtime::DFlashCaptureMode<'_>,
+    ) {
+        if let Some(lane) = self.sessions.get_mut(session_id) {
+            lane.session.dflash_set_capture_mode(mode);
         }
     }
 

@@ -1,9 +1,9 @@
 use super::{
-    CacheRuntimeContext, IterationScheduler, RuntimeOperation, SchedulerCommand,
-    SchedulerRuntimeOutcome, WhenQueueFull, cache_runtime_operation, wait_for_cache_runtime,
+    CacheRuntimeContext, GlobalRuntimeMutation, IterationScheduler, RuntimeOperation,
+    SchedulerCommand, SchedulerRuntimeOutcome, WhenQueueFull, cache_runtime_operation,
+    wait_for_cache_runtime,
 };
 use crate::kv_integration::scheduling::CacheSchedulingPolicy;
-use crate::runtime_state::RuntimeState;
 use skippy_inference_api::InferenceResult;
 use skippy_scheduler::{
     CacheAffinity, CacheAwareCandidate, PriorityPassovers, order_cache_aware_candidates,
@@ -347,7 +347,10 @@ impl IterationScheduler {
         &self,
         label: &'static str,
         request: CacheAwareRuntimeRequest<'_>,
-        operation: impl FnOnce(&mut RuntimeState, &CacheRuntimeContext) -> InferenceResult<T>
+        operation: impl FnOnce(
+            &mut GlobalRuntimeMutation<'_>,
+            &CacheRuntimeContext,
+        ) -> InferenceResult<T>
         + Send
         + 'static,
     ) -> InferenceResult<SchedulerRuntimeOutcome<T>>

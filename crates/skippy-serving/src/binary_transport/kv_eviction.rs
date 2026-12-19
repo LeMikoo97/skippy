@@ -4,10 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use skippy_protocol::binary::WireMessageKind;
 
-use crate::{
-    kv_integration::{KvStageIntegration, proactive_eviction_attrs},
-    runtime_state::RuntimeState,
-};
+use crate::kv_integration::{KvStageIntegration, proactive_eviction_attrs};
 
 #[derive(Debug, Clone)]
 pub(in crate::binary_transport) struct BinaryProactiveEviction {
@@ -95,7 +92,7 @@ pub(super) fn binary_proactive_eviction_required(
 }
 
 pub(in crate::binary_transport) fn evict_binary_resident_prefix_for_decode(
-    runtime: &mut RuntimeState,
+    runtime: &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
     kv: Option<&Arc<KvStageIntegration>>,
     session_id: &str,
     plan: BinaryProactiveEvictionPlan,
@@ -138,7 +135,7 @@ mod tests {
     use super::*;
 
     type BinaryEvictionFn = fn(
-        &mut RuntimeState,
+        &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
         Option<&std::sync::Arc<KvStageIntegration>>,
         &str,
         BinaryProactiveEvictionPlan,

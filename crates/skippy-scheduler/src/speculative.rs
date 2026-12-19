@@ -7,12 +7,13 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::step_plan::VerifyBatchCapability;
+pub use crate::step_plan::VerifyWidthCapacity;
 
 /// Positions tracked for per-position acceptance; longer blocks reuse the last.
 const MAX_TRACKED_POSITIONS: usize = 16;
@@ -45,7 +46,9 @@ pub const DEFAULT_OFF_PRIMARY_GATHER_CAP: Duration = Duration::from_millis(10);
 /// singleton verify right before a peer arrives.
 pub const OFF_PRIMARY_ETA_JITTER_MARGIN: Duration = Duration::from_millis(1);
 
-pub use skippy_offload::{DraftExecutionMode, OffloadQueueEta as OffPrimaryQueueEta};
+pub use skippy_offload::{
+    AdaptivePauseToken, DraftExecutionMode, OffloadQueueEta as OffPrimaryQueueEta,
+};
 
 /// Execution domain separating independent speculative cost models.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -55,6 +58,15 @@ pub enum SpeculativeCostDomain {
     SharedInBand,
     OffPrimaryWave,
     SplitStageZero,
+}
+
+impl SpeculativeCostDomain {
+    /// Returns `true` for shared-cohort domains where `serial_micros` and
+    /// `verify_micros` measure amortised per-lane service compute rather than
+    /// raw single-lane wall-clock elapsed time.
+    pub const fn is_service_cost(self) -> bool {
+        matches!(self, Self::SharedInBand | Self::OffPrimaryWave)
+    }
 }
 
 /// Typed key partitioning learned speculative cost and acceptance by model,
@@ -114,49 +126,147 @@ pub enum WavePartitionMode {
     FullCohort,
 }
 
+/// Typed cohort wave partition derived from a [`SpeculativeWavePlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CohortWavePartition {
+    FullCohort,
+    MultiWave(NonZeroUsize),
+    StreamingSingle,
+}
+
+impl CohortWavePartition {
+    /// Overlap-wave divisor to record for multi-lane cohorts, or `None` for
+    /// [`Self::StreamingSingle`] so singleton streaming cannot overwrite the
+    /// off-primary batcher's wave divisor.
+    pub const fn cohort_waves(self) -> Option<NonZeroUsize> {
+        match self {
+            Self::FullCohort => Some(NonZeroUsize::MIN),
+            Self::MultiWave(waves) => Some(waves),
+            Self::StreamingSingle => None,
+        }
+    }
+}
+
+/// Row-scaling cost model for primary-device verification forwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyRowCostModel {
+    /// Linear marginal cost per verified token row (`per_row * total_rows`).
+    DenseLinear { per_row: Duration },
+    /// Concave MoE expert-fanout saturation (`saturation_cost * (1 - exp(-total_rows / tau))`).
+    MoeConcave {
+        tau: NonZeroU32,
+        saturation_cost: Duration,
+    },
+}
+
+impl VerifyRowCostModel {
+    pub const ZERO_LINEAR: Self = Self::DenseLinear {
+        per_row: Duration::ZERO,
+    };
+
+    pub const fn is_measured(self) -> bool {
+        match self {
+            Self::DenseLinear { per_row } => !per_row.is_zero(),
+            Self::MoeConcave {
+                saturation_cost, ..
+            } => !saturation_cost.is_zero(),
+        }
+    }
+
+    pub fn rows_cost_micros(self, total_rows: usize) -> f64 {
+        if total_rows == 0 {
+            return 0.0;
+        }
+        match self {
+            Self::DenseLinear { per_row } => {
+                (total_rows as f64) * (per_row.as_secs_f64() * 1_000_000.0)
+            }
+            Self::MoeConcave {
+                tau,
+                saturation_cost,
+            } => {
+                if saturation_cost.is_zero() {
+                    return 0.0;
+                }
+                let frac = 1.0 - (-(total_rows as f64) / f64::from(tau.get())).exp();
+                (saturation_cost.as_secs_f64() * 1_000_000.0) * frac
+            }
+        }
+    }
+}
+
 /// Primary-device verification and output-head projection cost profile.
 ///
 /// Models one primary verification wave of `k` lanes (each verifying `w` rows)
-/// as `verify_base + verify_per_row * (k * w) + verify_per_lane * k` plus an
-/// optional concave MoE expert-fanout saturation term
-/// `verify_row_saturation * (1 - exp(-(k * w) / verify_row_saturation_rows))`
-/// and batched output-head projection `head_project_base + head_project_per_lane * k`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// as `verify_base + verify_per_lane * k + row_model(k * w)` plus batched
+/// output-head projection `head_project_base + head_project_per_lane * k`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrimaryVerifyCostProfile {
-    /// Fixed per-forward primary verification floor (launch + weight-read cost).
-    pub verify_base: Duration,
-    /// Marginal primary verification cost per verified token row.
-    pub verify_per_row: Duration,
-    /// Marginal primary verification cost per lane independent of width.
-    pub verify_per_lane: Duration,
-    /// Fixed per-batch output-head projection floor amortized across lanes.
-    pub head_project_base: Duration,
-    /// Marginal output-head projection cost per lane.
-    pub head_project_per_lane: Duration,
-    /// Asymptotic concave row-cost surcharge (e.g. MoE expert activation fan-out).
-    /// Zero preserves a purely linear per-row profile.
-    pub verify_row_saturation: Duration,
-    /// Characteristic row count `tau` for `1 - exp(-rows / tau)` saturation.
-    /// Zero disables the saturation term.
-    pub verify_row_saturation_rows: u32,
+    verify_base: Duration,
+    verify_per_lane: Duration,
+    row_model: VerifyRowCostModel,
+    head_project_base: Duration,
+    head_project_per_lane: Duration,
+}
+
+impl Default for PrimaryVerifyCostProfile {
+    fn default() -> Self {
+        Self::UNMEASURED
+    }
 }
 
 impl PrimaryVerifyCostProfile {
+    pub const UNMEASURED: Self = Self {
+        verify_base: Duration::ZERO,
+        verify_per_lane: Duration::ZERO,
+        row_model: VerifyRowCostModel::ZERO_LINEAR,
+        head_project_base: Duration::ZERO,
+        head_project_per_lane: Duration::ZERO,
+    };
+
+    pub const fn from_measurements(
+        verify_base: Duration,
+        verify_per_lane: Duration,
+        row_model: VerifyRowCostModel,
+        head_project_base: Duration,
+        head_project_per_lane: Duration,
+    ) -> Self {
+        Self {
+            verify_base,
+            verify_per_lane,
+            row_model,
+            head_project_base,
+            head_project_per_lane,
+        }
+    }
+
+    pub const fn verify_base(self) -> Duration {
+        self.verify_base
+    }
+
+    pub const fn verify_per_lane(self) -> Duration {
+        self.verify_per_lane
+    }
+
+    pub const fn row_model(self) -> VerifyRowCostModel {
+        self.row_model
+    }
+
+    pub const fn head_project_base(self) -> Duration {
+        self.head_project_base
+    }
+
+    pub const fn head_project_per_lane(self) -> Duration {
+        self.head_project_per_lane
+    }
+
     /// True when at least one primary verification or projection cost term is non-zero.
     pub const fn is_measured(self) -> bool {
         !self.verify_base.is_zero()
-            || !self.verify_per_row.is_zero()
             || !self.verify_per_lane.is_zero()
+            || self.row_model.is_measured()
             || !self.head_project_base.is_zero()
             || !self.head_project_per_lane.is_zero()
-            || (!self.verify_row_saturation.is_zero() && self.verify_row_saturation_rows > 0)
-    }
-
-    /// Configures a concave MoE expert-fanout saturation term.
-    pub const fn with_row_saturation(mut self, saturation: Duration, tau_rows: u32) -> Self {
-        self.verify_row_saturation = saturation;
-        self.verify_row_saturation_rows = tau_rows;
-        self
     }
 
     fn fixed_overhead_micros(self) -> f64 {
@@ -172,22 +282,10 @@ impl PrimaryVerifyCostProfile {
             .saturating_add(self.head_project_per_lane)
             .as_secs_f64()
             * 1_000_000.0;
-        let per_row = self.verify_per_row.as_secs_f64() * 1_000_000.0;
         let total_rows = lanes.saturating_mul(width);
-        let saturation_us = if !self.verify_row_saturation.is_zero()
-            && self.verify_row_saturation_rows > 0
-            && total_rows > 0
-        {
-            let tau = f64::from(self.verify_row_saturation_rows);
-            let frac = 1.0 - (-(total_rows as f64) / tau).exp();
-            (self.verify_row_saturation.as_secs_f64() * 1_000_000.0) * frac
-        } else {
-            0.0
-        };
         self.fixed_overhead_micros()
             + (lanes as f64) * per_lane
-            + (total_rows as f64) * per_row
-            + saturation_us
+            + self.row_model.rows_cost_micros(total_rows)
     }
 }
 
@@ -207,7 +305,7 @@ pub struct VerifyCohortSnapshot {
     /// Queued verifications compatible with `head_width` that can batch together.
     pub compatible_queued: usize,
     /// Maximum compatible-width lanes permitted in one primary verification forward.
-    pub max_compatible_queued: Option<NonZeroUsize>,
+    pub max_compatible_queued: Option<VerifyWidthCapacity>,
     /// Off-primary drafts currently in flight compatible with `head_width`.
     pub compatible_in_flight: usize,
     /// Optional explicit count of speculating lanes sharing `head_width`.
@@ -224,6 +322,7 @@ pub struct OffPrimaryDraftSnapshot {
     pub in_flight_off_primary: usize,
     pub next_completion_eta: Option<Duration>,
     pub queue_eta: Option<OffPrimaryQueueEta>,
+    pub off_primary_max_batch_lanes: NonZeroUsize,
     pub max_verify_lanes: NonZeroUsize,
     pub base_decode_window: Duration,
     pub wave_config: SpeculativeWaveConfig,
@@ -232,12 +331,213 @@ pub struct OffPrimaryDraftSnapshot {
 }
 
 /// Pure wave-cohort gather decision for the next verification forward.
+///
+/// Fields are sealed behind validated constructors so inconsistent states such
+/// as `PingPongHalf` with `overlap_waves == 1` (`MultiWave(1)`) are
+/// unrepresentable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeculativeWavePlan {
-    pub verify_target: NonZeroUsize,
-    pub gather_window: Duration,
-    pub overlap_waves: NonZeroUsize,
-    pub partition_mode: WavePartitionMode,
+    verify_target: NonZeroUsize,
+    gather_window: Duration,
+    overlap_waves: NonZeroUsize,
+    partition_mode: WavePartitionMode,
+}
+
+impl SpeculativeWavePlan {
+    /// Single-lane streaming plan (`cohort_lanes <= 1`, `verify_target = 1`, `overlap_waves = 1`).
+    pub const fn streaming_single(gather_window: Duration) -> Self {
+        Self {
+            verify_target: NonZeroUsize::MIN,
+            gather_window,
+            overlap_waves: NonZeroUsize::MIN,
+            partition_mode: WavePartitionMode::StreamingSingle,
+        }
+    }
+
+    /// Single-wave full-cohort barrier (`overlap_waves = 1`).
+    /// Degrades to [`Self::streaming_single`] when `verify_target == 1`.
+    pub const fn full_cohort(verify_target: NonZeroUsize, gather_window: Duration) -> Self {
+        if verify_target.get() <= 1 {
+            Self::streaming_single(gather_window)
+        } else {
+            Self {
+                verify_target,
+                gather_window,
+                overlap_waves: NonZeroUsize::MIN,
+                partition_mode: WavePartitionMode::FullCohort,
+            }
+        }
+    }
+
+    /// Multi-wave overlap plan (`overlap_waves >= 2`). Returns `None` if
+    /// `overlap_waves < 2` or if `partition_mode == WavePartitionMode::FullCohort`.
+    pub const fn multi_wave(
+        verify_target: NonZeroUsize,
+        gather_window: Duration,
+        overlap_waves: NonZeroUsize,
+        partition_mode: WavePartitionMode,
+    ) -> Option<Self> {
+        if overlap_waves.get() < 2 {
+            return None;
+        }
+        match partition_mode {
+            WavePartitionMode::FullCohort => None,
+            WavePartitionMode::PingPongHalf | WavePartitionMode::StreamingSingle => Some(Self {
+                verify_target,
+                gather_window,
+                overlap_waves,
+                partition_mode,
+            }),
+        }
+    }
+
+    /// Constructs a valid plan from `(verify_target, gather_window, overlap_waves)`.
+    /// Selects `PingPongHalf` when `overlap_waves >= 2`, `FullCohort` when
+    /// `overlap_waves == 1 && verify_target >= 2`, and `StreamingSingle` otherwise.
+    pub const fn from_wave_counts(
+        verify_target: NonZeroUsize,
+        gather_window: Duration,
+        overlap_waves: NonZeroUsize,
+    ) -> Self {
+        if overlap_waves.get() >= 2 {
+            Self {
+                verify_target,
+                gather_window,
+                overlap_waves,
+                partition_mode: WavePartitionMode::PingPongHalf,
+            }
+        } else {
+            Self::full_cohort(verify_target, gather_window)
+        }
+    }
+
+    /// Returns a copy of this plan with an updated `gather_window`.
+    pub const fn with_gather_window(mut self, gather_window: Duration) -> Self {
+        self.gather_window = gather_window;
+        self
+    }
+
+    pub const fn verify_target(&self) -> NonZeroUsize {
+        self.verify_target
+    }
+
+    pub const fn gather_window(&self) -> Duration {
+        self.gather_window
+    }
+
+    pub const fn overlap_waves(&self) -> NonZeroUsize {
+        self.overlap_waves
+    }
+
+    pub const fn partition_mode(&self) -> WavePartitionMode {
+        self.partition_mode
+    }
+
+    /// Returns [`CohortWavePartition::MultiWave`] whenever `overlap_waves >= 2`
+    /// (including `N = 2` `1 + 1` ping-pong with `verify_target == 1`), reserving
+    /// [`CohortWavePartition::StreamingSingle`] strictly for `cohort_lanes <= 1`.
+    pub const fn cohort_wave_partition(&self) -> CohortWavePartition {
+        if self.overlap_waves.get() >= 2 {
+            CohortWavePartition::MultiWave(self.overlap_waves)
+        } else {
+            match self.partition_mode {
+                WavePartitionMode::FullCohort => CohortWavePartition::FullCohort,
+                WavePartitionMode::PingPongHalf => {
+                    CohortWavePartition::MultiWave(self.overlap_waves)
+                }
+                WavePartitionMode::StreamingSingle => CohortWavePartition::StreamingSingle,
+            }
+        }
+    }
+}
+
+/// Duration in microseconds of one off-primary draft batch dispatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+pub struct BatchDraftCostMicros(f64);
+
+impl BatchDraftCostMicros {
+    pub const ZERO: Self = Self(0.0);
+
+    pub fn new(micros: f64) -> Self {
+        if micros.is_finite() && micros > 0.0 {
+            Self(micros)
+        } else {
+            Self::ZERO
+        }
+    }
+
+    pub fn from_duration(duration: Duration) -> Self {
+        Self::new(duration.as_secs_f64() * 1_000_000.0)
+    }
+
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// Amortised per-lane cost in microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+pub struct PerLaneCostMicros(f64);
+
+impl PerLaneCostMicros {
+    pub const ZERO: Self = Self(0.0);
+
+    pub fn new(micros: f64) -> Self {
+        if micros.is_finite() && micros > 0.0 {
+            Self(micros)
+        } else {
+            Self::ZERO
+        }
+    }
+
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    pub fn saturating_add(self, other: Self) -> Self {
+        Self::new(self.0 + other.0)
+    }
+
+    pub fn max(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+}
+
+/// Shared off-primary batched-dispatch timing math used by both
+/// [`plan_verify_gather`] and [`OffPrimaryCycleContext::effective_cycle_micros`].
+pub struct OffPrimaryWaveTiming;
+
+impl OffPrimaryWaveTiming {
+    pub const fn batch_dispatches(lanes: usize, batch_lanes: NonZeroUsize) -> usize {
+        lanes.div_ceil(batch_lanes.get())
+    }
+
+    pub const fn dispatches_for_lanes(
+        lanes: usize,
+        batch_lanes: NonZeroUsize,
+        slots: NonZeroUsize,
+    ) -> usize {
+        Self::batch_dispatches(lanes, batch_lanes).div_ceil(slots.get())
+    }
+
+    pub fn wave_draft_micros(
+        lanes: usize,
+        batch_lanes: NonZeroUsize,
+        slots: NonZeroUsize,
+        batch_cost: BatchDraftCostMicros,
+    ) -> f64 {
+        (Self::dispatches_for_lanes(lanes, batch_lanes, slots) as f64) * batch_cost.get()
+    }
+
+    pub fn per_lane_draft_micros(
+        wave_lanes: NonZeroUsize,
+        batch_lanes: NonZeroUsize,
+        slots: NonZeroUsize,
+        batch_cost: BatchDraftCostMicros,
+    ) -> PerLaneCostMicros {
+        let wave_us = Self::wave_draft_micros(wave_lanes.get(), batch_lanes, slots, batch_cost);
+        PerLaneCostMicros::new(wave_us / wave_lanes.get() as f64)
+    }
 }
 
 const fn effective_off_primary_slots(queue_eta: OffPrimaryQueueEta) -> usize {
@@ -257,17 +557,24 @@ fn nth_completion_eta(
     needed: usize,
     queue_eta: OffPrimaryQueueEta,
     next_completion_eta: Option<Duration>,
+    max_batch_lanes: NonZeroUsize,
 ) -> Option<Duration> {
     if needed == 0 {
         return Some(Duration::ZERO);
     }
     let slots = effective_off_primary_slots(queue_eta);
+    let batch = max_batch_lanes.get();
     let first = queue_eta
         .earliest_remaining
         .or(queue_eta.ewma_service_time)
         .or(next_completion_eta)?;
-    let in_parallel = queue_eta.active_dispatches.min(slots).max(1);
-    let extra_waves = needed.saturating_sub(in_parallel).div_ceil(slots);
+    let lanes_per_wave = slots.saturating_mul(batch);
+    let in_parallel = queue_eta
+        .active_dispatches
+        .min(slots)
+        .max(1)
+        .saturating_mul(batch);
+    let extra_waves = needed.saturating_sub(in_parallel).div_ceil(lanes_per_wave);
     let wave_service = queue_eta.ewma_service_time.unwrap_or(first);
     Some(first.saturating_add(
         wave_service.saturating_mul(u32::try_from(extra_waves).unwrap_or(u32::MAX)),
@@ -287,9 +594,15 @@ fn gather_wait_for_target(
     }
     let needed = (target - queued).min(in_flight);
     let expected = if let Some(queue_eta) = snapshot.queue_eta {
-        nth_completion_eta(needed, queue_eta, snapshot.next_completion_eta)
+        nth_completion_eta(
+            needed,
+            queue_eta,
+            snapshot.next_completion_eta,
+            snapshot.off_primary_max_batch_lanes,
+        )
     } else {
-        let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
+        let needed_waves = needed.div_ceil(snapshot.off_primary_max_batch_lanes.get());
+        let needed_u32 = u32::try_from(needed_waves).unwrap_or(u32::MAX);
         snapshot
             .next_completion_eta
             .map(|eta| eta.saturating_mul(needed_u32))
@@ -305,7 +618,8 @@ fn gather_wait_for_target(
         let saved_launches = target.saturating_sub(queued.max(1)) as f64;
         let marginal_gain_us =
             (saved_launches * snapshot.verify_cost.fixed_overhead_micros()).max(0.0);
-        let marginal_gain = Duration::from_secs_f64(marginal_gain_us / 1_000_000.0);
+        let marginal_gain =
+            Duration::try_from_secs_f64(marginal_gain_us / 1_000_000.0).unwrap_or(Duration::MAX);
         raw_wait.min(marginal_gain)
     } else {
         raw_wait
@@ -317,8 +631,9 @@ struct CohortCostEval<'a> {
     snapshot: &'a OffPrimaryDraftSnapshot,
     cohort_lanes: usize,
     head_width: usize,
-    slots: usize,
-    draft_unit_us: f64,
+    slots: NonZeroUsize,
+    max_batch_lanes: NonZeroUsize,
+    draft_batch_cost: BatchDraftCostMicros,
     queued: usize,
     in_flight: usize,
     base_window: Duration,
@@ -326,6 +641,15 @@ struct CohortCostEval<'a> {
 }
 
 impl<'a> CohortCostEval<'a> {
+    fn draft_wave_us(&self, lanes: usize) -> f64 {
+        OffPrimaryWaveTiming::wave_draft_micros(
+            lanes,
+            self.max_batch_lanes,
+            self.slots,
+            self.draft_batch_cost,
+        )
+    }
+
     fn gather_wait(&self, target: usize) -> (Option<Duration>, Duration) {
         gather_wait_for_target(
             self.snapshot,
@@ -345,7 +669,7 @@ impl<'a> CohortCostEval<'a> {
     ) -> (f64, f64) {
         let num_waves = self.cohort_lanes.div_ceil(target);
         let (steady_cycle_us, primary_verify_us) = if num_waves <= 1 {
-            let draft_us = (target.div_ceil(self.slots) as f64) * self.draft_unit_us;
+            let draft_us = self.draft_wave_us(target);
             let verify_us = self
                 .snapshot
                 .verify_cost
@@ -353,8 +677,8 @@ impl<'a> CohortCostEval<'a> {
             (draft_us + verify_us, verify_us)
         } else if num_waves == 2 {
             let peer = self.cohort_lanes.saturating_sub(target).max(1);
-            let d1 = (target.div_ceil(self.slots) as f64) * self.draft_unit_us;
-            let d2 = (peer.div_ceil(self.slots) as f64) * self.draft_unit_us;
+            let d1 = self.draft_wave_us(target);
+            let d2 = self.draft_wave_us(peer);
             let v1 = self
                 .snapshot
                 .verify_cost
@@ -379,7 +703,17 @@ impl<'a> CohortCostEval<'a> {
                 } else {
                     0.0
                 };
-            let total_draft = (self.cohort_lanes.div_ceil(self.slots) as f64) * self.draft_unit_us;
+            let total_batches = full_waves
+                .saturating_mul(OffPrimaryWaveTiming::batch_dispatches(
+                    target,
+                    self.max_batch_lanes,
+                ))
+                .saturating_add(OffPrimaryWaveTiming::batch_dispatches(
+                    rem,
+                    self.max_batch_lanes,
+                ));
+            let total_draft =
+                (total_batches.div_ceil(self.slots.get()) as f64) * self.draft_batch_cost.get();
             (total_verify.max(total_draft), total_verify)
         };
         let idle_penalty_us =
@@ -419,7 +753,7 @@ pub fn plan_verify_gather(
     let cohort = snapshot.cohort;
     let max_compatible = cohort
         .and_then(|co| co.max_compatible_queued)
-        .map_or(max_lanes, |m| m.get().min(max_lanes))
+        .map_or(max_lanes, |cap| cap.max_lanes().get().min(max_lanes))
         .max(1);
 
     match mode {
@@ -435,16 +769,10 @@ pub fn plan_verify_gather(
             } else {
                 base_window
             };
-            SpeculativeWavePlan {
-                verify_target: NonZeroUsize::new(target).unwrap_or(one),
+            SpeculativeWavePlan::full_cohort(
+                NonZeroUsize::new(target).unwrap_or(one),
                 gather_window,
-                overlap_waves: one,
-                partition_mode: if target <= 1 {
-                    WavePartitionMode::StreamingSingle
-                } else {
-                    WavePartitionMode::FullCohort
-                },
-            }
+            )
         }
         DraftExecutionMode::OffPrimary => {
             let queued = cohort.map_or(snapshot.queued_verifications, |co| co.compatible_queued);
@@ -455,12 +783,7 @@ pub fn plan_verify_gather(
                 |cs| cs.max(queued),
             );
             if cohort_lanes <= 1 {
-                return SpeculativeWavePlan {
-                    verify_target: one,
-                    gather_window: Duration::ZERO,
-                    overlap_waves: one,
-                    partition_mode: WavePartitionMode::StreamingSingle,
-                };
+                return SpeculativeWavePlan::streaming_single(Duration::ZERO);
             }
             let primary_otherwise_idle = cohort
                 .is_some_and(|co| co.primary_activity == PrimaryDeviceActivity::OtherwiseIdle);
@@ -474,13 +797,13 @@ pub fn plan_verify_gather(
                     base_window,
                     primary_otherwise_idle,
                 );
-                let overlap_waves = cohort_lanes.div_ceil(k_half).max(1);
-                return SpeculativeWavePlan {
-                    verify_target: NonZeroUsize::new(k_half).unwrap_or(one),
+                let overlap_waves =
+                    NonZeroUsize::new(cohort_lanes.div_ceil(k_half).max(1)).unwrap_or(one);
+                return SpeculativeWavePlan::from_wave_counts(
+                    NonZeroUsize::new(k_half).unwrap_or(one),
                     gather_window,
-                    overlap_waves: NonZeroUsize::new(overlap_waves).unwrap_or(one),
-                    partition_mode: WavePartitionMode::PingPongHalf,
-                };
+                    overlap_waves,
+                );
             }
 
             let eval = CohortCostEval {
@@ -489,24 +812,34 @@ pub fn plan_verify_gather(
                 head_width: cohort
                     .and_then(|co| co.head_width)
                     .map_or(1, NonZeroUsize::get),
-                slots: snapshot.queue_eta.map_or(1, effective_off_primary_slots),
-                draft_unit_us: snapshot
+                slots: NonZeroUsize::new(snapshot.queue_eta.map_or(1, effective_off_primary_slots))
+                    .unwrap_or(one),
+                max_batch_lanes: snapshot.off_primary_max_batch_lanes,
+                draft_batch_cost: snapshot
                     .queue_eta
                     .and_then(|eta| eta.ewma_service_time.or(eta.earliest_remaining))
                     .or(snapshot.next_completion_eta)
-                    .map_or(0.0, |d| d.as_secs_f64() * 1_000_000.0),
+                    .map_or(
+                        BatchDraftCostMicros::ZERO,
+                        BatchDraftCostMicros::from_duration,
+                    ),
                 queued,
                 in_flight,
                 base_window,
                 primary_otherwise_idle,
             };
-            let k_slots = eval.slots.min(cohort_lanes).min(max_compatible).max(1);
+            let k_slots = eval
+                .slots
+                .get()
+                .min(cohort_lanes)
+                .min(max_compatible)
+                .max(1);
             let k_full = cohort_lanes.min(max_compatible).max(1);
-            let mut candidates = [(WavePartitionMode::StreamingSingle, 1usize); 4];
+            let mut candidates = [(WavePartitionMode::PingPongHalf, k_half); 4];
             let mut candidate_len = 1usize;
             for (mode, target) in [
-                (WavePartitionMode::PingPongHalf, k_half),
                 (WavePartitionMode::FullCohort, k_full),
+                (WavePartitionMode::StreamingSingle, 1usize),
                 (WavePartitionMode::PingPongHalf, k_slots),
             ] {
                 if !candidates[..candidate_len]
@@ -559,12 +892,22 @@ pub fn plan_verify_gather(
             }
             let (_, _, gather_window, partition_mode, target) =
                 best.expect("at least one partition candidate");
-            let overlap_waves = cohort_lanes.div_ceil(target).max(1);
-            SpeculativeWavePlan {
-                verify_target: NonZeroUsize::new(target).unwrap_or(one),
-                gather_window,
-                overlap_waves: NonZeroUsize::new(overlap_waves).unwrap_or(one),
-                partition_mode,
+            let verify_target = NonZeroUsize::new(target).unwrap_or(one);
+            let overlap_waves =
+                NonZeroUsize::new(cohort_lanes.div_ceil(target).max(1)).unwrap_or(one);
+            if overlap_waves.get() >= 2 {
+                SpeculativeWavePlan::multi_wave(
+                    verify_target,
+                    gather_window,
+                    overlap_waves,
+                    match partition_mode {
+                        WavePartitionMode::FullCohort => WavePartitionMode::PingPongHalf,
+                        other => other,
+                    },
+                )
+                .expect("overlap_waves >= 2 yields valid multi-wave plan")
+            } else {
+                SpeculativeWavePlan::full_cohort(verify_target, gather_window)
             }
         }
     }
@@ -855,13 +1198,15 @@ impl Default for SpeculativeCycleCosts {
     }
 }
 
-/// Off-primary slot capacity and wave-overlap context for adaptive block selection.
+/// Off-primary slot capacity, batch width, and wave-overlap context for adaptive block selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OffPrimaryCycleContext {
     /// Effective concurrent draft slots available for this model on the off-primary device.
     pub effective_model_slots: NonZeroUsize,
     /// Number of overlap waves across active lanes (`>= 2` for ping-pong, `1` for barrier).
     pub overlap_waves: NonZeroUsize,
+    /// Active multi-lane off-primary batch width capped to the cohort size.
+    pub batch_lanes: NonZeroUsize,
 }
 
 impl OffPrimaryCycleContext {
@@ -875,7 +1220,39 @@ impl OffPrimaryCycleContext {
         Self {
             effective_model_slots: NonZeroUsize::MIN,
             overlap_waves,
+            batch_lanes: NonZeroUsize::MIN,
         }
+    }
+
+    /// Effective per-lane cycle duration combining primary verify work and
+    /// off-primary batched draft service under this context's wave overlap.
+    pub fn effective_cycle_micros(
+        self,
+        lanes: NonZeroUsize,
+        primary_cycle: PerLaneCostMicros,
+        off_primary_queue: PerLaneCostMicros,
+        batch_draft_cost: BatchDraftCostMicros,
+    ) -> PerLaneCostMicros {
+        let overlapped = lanes.get() >= 2 && self.overlap_waves.get() >= 2;
+        let wave_lanes = if overlapped {
+            NonZeroUsize::new(lanes.get().div_ceil(self.overlap_waves.get()))
+                .unwrap_or(NonZeroUsize::MIN)
+        } else {
+            lanes
+        };
+        let draft_per_lane = OffPrimaryWaveTiming::per_lane_draft_micros(
+            wave_lanes,
+            self.batch_lanes,
+            self.effective_model_slots,
+            batch_draft_cost,
+        );
+        let off_primary_cycle = off_primary_queue.saturating_add(draft_per_lane);
+        let combined = if overlapped {
+            off_primary_cycle.max(primary_cycle)
+        } else {
+            off_primary_cycle.saturating_add(primary_cycle)
+        };
+        combined.max(PerLaneCostMicros::new(1.0))
     }
 }
 
@@ -884,6 +1261,7 @@ impl Default for OffPrimaryCycleContext {
         Self {
             effective_model_slots: NonZeroUsize::MIN,
             overlap_waves: NonZeroUsize::MIN,
+            batch_lanes: NonZeroUsize::MIN,
         }
     }
 }
@@ -1124,35 +1502,36 @@ fn cycle_step_micros(
     verify_micros: f64,
     lanes: NonZeroUsize,
     mode: DraftExecutionMode,
+    domain: SpeculativeCostDomain,
     context: OffPrimaryCycleContext,
 ) -> f64 {
-    let primary_cycle = verify_micros
-        + cost.head_project_micros()
-        + cost.repair_micros()
-        + cost.coalesce_wait_micros();
+    let (coalesce_wait, off_primary_queue) = if domain.is_service_cost() {
+        // Shared service-cost domains compare amortised per-lane compute against
+        // amortised `serial_micros` (`lock_hold / batch_size`). Intra-wave dispatch
+        // queueing and peer-wave verify waits are already modeled by
+        // `OffPrimaryWaveTiming::per_lane_draft_micros` and wave overlap.
+        (0.0, 0.0)
+    } else {
+        (cost.coalesce_wait_micros(), cost.off_primary_queue_micros())
+    };
+    let primary_cycle = PerLaneCostMicros::new(
+        verify_micros + cost.head_project_micros() + cost.repair_micros() + coalesce_wait,
+    );
     match mode {
-        DraftExecutionMode::InBand => (cost.draft_micros() + primary_cycle).max(1.0),
-        DraftExecutionMode::OffPrimary => {
-            let overlapped = lanes.get() >= 2 && context.overlap_waves.get() >= 2;
-            let wave_lanes = if overlapped {
-                lanes.get().div_ceil(context.overlap_waves.get()).max(1)
-            } else {
-                lanes.get().max(1)
-            };
-            let slots = context.effective_model_slots.get().max(1);
-            let slot_factor = wave_lanes.div_ceil(slots) as f64 / wave_lanes as f64;
-            let off_primary_cycle =
-                cost.off_primary_queue_micros() + slot_factor * cost.draft_micros();
-            if overlapped {
-                off_primary_cycle.max(primary_cycle).max(1.0)
-            } else {
-                (off_primary_cycle + primary_cycle).max(1.0)
-            }
-        }
+        DraftExecutionMode::InBand => (cost.draft_micros() + primary_cycle.get()).max(1.0),
+        DraftExecutionMode::OffPrimary => context
+            .effective_cycle_micros(
+                lanes,
+                primary_cycle,
+                PerLaneCostMicros::new(off_primary_queue),
+                BatchDraftCostMicros::new(cost.draft_micros()),
+            )
+            .get(),
     }
 }
 
-/// Full-cycle, slot-capacity-, and wave-overlap-aware block length selection.
+/// Full-cycle, slot-capacity-, and wave-overlap-aware block length selection
+/// under [`SpeculativeCostDomain::LocalSerial`].
 pub fn choose_block_with_context(
     cost: &BlockCost,
     acceptance: &Acceptance,
@@ -1160,6 +1539,30 @@ pub fn choose_block_with_context(
     window_index: u64,
     lanes: NonZeroUsize,
     mode: DraftExecutionMode,
+    context: OffPrimaryCycleContext,
+) -> BlockChoice {
+    choose_block_for_domain_with_context(
+        cost,
+        acceptance,
+        max_drafts,
+        window_index,
+        lanes,
+        mode,
+        SpeculativeCostDomain::LocalSerial,
+        context,
+    )
+}
+
+/// Full-cycle, domain-, slot-capacity-, and wave-overlap-aware block length selection.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_block_for_domain_with_context(
+    cost: &BlockCost,
+    acceptance: &Acceptance,
+    max_drafts: usize,
+    window_index: u64,
+    lanes: NonZeroUsize,
+    mode: DraftExecutionMode,
+    domain: SpeculativeCostDomain,
     context: OffPrimaryCycleContext,
 ) -> BlockChoice {
     let Some(max_drafts_nz) = NonZeroUsize::new(max_drafts) else {
@@ -1202,7 +1605,7 @@ pub fn choose_block_with_context(
         let Some(verify) = verify else {
             continue;
         };
-        let step_micros = cycle_step_micros(cost, verify, lanes, mode, context);
+        let step_micros = cycle_step_micros(cost, verify, lanes, mode, domain, context);
         let rate = acceptance.expected_tokens(drafts) / step_micros;
         if rate > best.1 {
             best = (draft_choice(drafts), rate);
@@ -1373,13 +1776,14 @@ impl SpeculativeBlockPolicy {
         {
             return choice;
         }
-        let choice = choose_block_with_context(
+        let choice = choose_block_for_domain_with_context(
             &shared.cost,
             &shared.acceptance,
             max_drafts,
             epoch,
             lanes,
             mode,
+            bucket.domain,
             context,
         );
         shared.choices.insert(cache_key, (epoch, choice));
@@ -1564,6 +1968,17 @@ impl AdaptiveBlockSession {
         self.paused
     }
 
+    /// Mints a zero-sized capability token authorizing DFlash feature-capture
+    /// suspension iff this adaptive session is currently paused.
+    #[allow(clippy::disallowed_methods)]
+    pub const fn pause_token(&self) -> Option<AdaptivePauseToken<'_>> {
+        if self.paused {
+            Some(skippy_offload::device::__adaptive_pause_seal::mint_for_adaptive_pause())
+        } else {
+            None
+        }
+    }
+
     pub fn probes(&self) -> u64 {
         self.probes
     }
@@ -1618,13 +2033,14 @@ impl AdaptiveBlockSession {
                 )
             } else {
                 let shared = policy.entry_mut_bucket(&bucket);
-                choose_block_with_context(
+                choose_block_for_domain_with_context(
                     &shared.cost,
                     &self.acceptance,
                     limit,
                     self.windows,
                     self.load.lanes,
                     self.execution_mode,
+                    self.domain,
                     context,
                 )
             };
@@ -1803,7 +2219,7 @@ impl<S: Copy + Eq> VerifyBatchSelection<S> {
             };
         };
         let width = head.width;
-        let max_batch = capability.max_lanes_for_width(width);
+        let max_batch = capability.max_lanes_for_width(width).max_lanes().get();
         let mut selected = Vec::with_capacity(max_batch);
         let mut deferred: Vec<VerifyCandidate<S>> = Vec::new();
         selected.push(head);
@@ -1846,7 +2262,10 @@ impl<S: Copy + Eq> VerifyBatchSelection<S> {
             {
                 continue;
             }
-            let max_batch = capability.max_lanes_for_width(anchor.width);
+            let max_batch = capability
+                .max_lanes_for_width(anchor.width)
+                .max_lanes()
+                .get();
             if max_batch >= 2 {
                 let mut picked = SelectionMask::new(candidates.len());
                 picked.set(start);
@@ -2340,6 +2759,7 @@ mod tests {
                     in_flight_off_primary: in_flight,
                     next_completion_eta: eta_us.map(Duration::from_micros),
                     queue_eta: None,
+                    off_primary_max_batch_lanes: nz(1),
                     max_verify_lanes: nz(8),
                     base_decode_window: Duration::from_millis(2),
                     wave_config: SpeculativeWaveConfig::default(),
@@ -2437,6 +2857,7 @@ mod tests {
                         earliest_remaining: earliest_us.map(Duration::from_micros),
                         ewma_service_time: ewma_us.map(Duration::from_micros),
                     }),
+                    off_primary_max_batch_lanes: nz(1),
                     max_verify_lanes: nz(8),
                     base_decode_window: Duration::from_millis(2),
                     wave_config: SpeculativeWaveConfig::default(),
@@ -2612,18 +3033,19 @@ mod tests {
                 earliest_remaining: Some(Duration::from_millis(2)),
                 ewma_service_time: Some(Duration::from_millis(2)),
             }),
+            off_primary_max_batch_lanes: nz(1),
             max_verify_lanes: nz(8),
             base_decode_window: Duration::from_micros(300),
             wave_config: SpeculativeWaveConfig::default(),
             cohort: Some(VerifyCohortSnapshot {
                 head_width: Some(nz(3)),
                 compatible_queued: 1,
-                max_compatible_queued: Some(nz(4)),
+                max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(4))),
                 compatible_in_flight: 0,
                 compatible_speculating: None,
                 primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
             }),
-            verify_cost: PrimaryVerifyCostProfile::default(),
+            verify_cost: PrimaryVerifyCostProfile::UNMEASURED,
         };
 
         // Never wait for incompatible-width in-flight peers when compatible_in_flight == 0.
@@ -2637,23 +3059,32 @@ mod tests {
                 cohort: Some(VerifyCohortSnapshot {
                     head_width: Some(nz(3)),
                     compatible_queued: 1,
-                    max_compatible_queued: Some(nz(4)),
+                    max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(4))),
                     compatible_in_flight: 3,
                     compatible_speculating: Some(4),
                     primary_activity: PrimaryDeviceActivity::Busy,
                 }),
-                verify_cost: PrimaryVerifyCostProfile {
-                    verify_base: Duration::from_millis(10),
-                    verify_per_row: Duration::from_micros(200),
-                    verify_per_lane: Duration::from_micros(100),
-                    head_project_base: Duration::from_millis(4),
-                    head_project_per_lane: Duration::from_micros(100),
-                    ..Default::default()
-                },
+                verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                    Duration::from_millis(10),
+                    Duration::from_micros(100),
+                    VerifyRowCostModel::DenseLinear {
+                        per_row: Duration::from_micros(200),
+                    },
+                    Duration::from_millis(4),
+                    Duration::from_micros(100),
+                ),
                 ..base_snapshot
             },
         );
         assert_eq!(full_cohort.partition_mode, WavePartitionMode::FullCohort);
+        assert_eq!(
+            full_cohort.cohort_wave_partition(),
+            CohortWavePartition::FullCohort
+        );
+        assert_eq!(
+            full_cohort.cohort_wave_partition().cohort_waves(),
+            Some(nz(1))
+        );
         assert_eq!(full_cohort.verify_target, nz(4));
         assert_eq!(full_cohort.overlap_waves, nz(1));
 
@@ -2672,23 +3103,32 @@ mod tests {
                 cohort: Some(VerifyCohortSnapshot {
                     head_width: Some(nz(3)),
                     compatible_queued: 1,
-                    max_compatible_queued: Some(nz(4)),
+                    max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(4))),
                     compatible_in_flight: 3,
                     compatible_speculating: Some(4),
                     primary_activity: PrimaryDeviceActivity::Busy,
                 }),
-                verify_cost: PrimaryVerifyCostProfile {
-                    verify_base: Duration::from_millis(3),
-                    verify_per_row: Duration::from_micros(200),
-                    verify_per_lane: Duration::from_micros(100),
-                    head_project_base: Duration::from_millis(1),
-                    head_project_per_lane: Duration::from_micros(100),
-                    ..Default::default()
-                },
+                verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                    Duration::from_millis(3),
+                    Duration::from_micros(100),
+                    VerifyRowCostModel::DenseLinear {
+                        per_row: Duration::from_micros(200),
+                    },
+                    Duration::from_millis(1),
+                    Duration::from_micros(100),
+                ),
                 ..base_snapshot
             },
         );
         assert_eq!(ping_pong.partition_mode, WavePartitionMode::PingPongHalf);
+        assert_eq!(
+            ping_pong.cohort_wave_partition(),
+            CohortWavePartition::MultiWave(nz(2))
+        );
+        assert_eq!(
+            ping_pong.cohort_wave_partition().cohort_waves(),
+            Some(nz(2))
+        );
         assert_eq!(ping_pong.verify_target, nz(2));
         assert_eq!(ping_pong.overlap_waves, nz(2));
 
@@ -2699,25 +3139,37 @@ mod tests {
                 cohort: Some(VerifyCohortSnapshot {
                     head_width: Some(nz(3)),
                     compatible_queued: 1,
-                    max_compatible_queued: Some(nz(4)),
+                    max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(4))),
                     compatible_in_flight: 3,
                     compatible_speculating: Some(4),
                     primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
                 }),
-                verify_cost: PrimaryVerifyCostProfile {
-                    verify_base: Duration::from_micros(100),
-                    verify_per_row: Duration::from_micros(400),
-                    verify_per_lane: Duration::ZERO,
-                    head_project_base: Duration::ZERO,
-                    head_project_per_lane: Duration::ZERO,
-                    ..Default::default()
-                },
+                verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                    Duration::from_micros(100),
+                    Duration::ZERO,
+                    VerifyRowCostModel::DenseLinear {
+                        per_row: Duration::from_micros(400),
+                    },
+                    Duration::ZERO,
+                    Duration::ZERO,
+                ),
                 ..base_snapshot
             },
         );
-        assert_eq!(streaming.partition_mode, WavePartitionMode::StreamingSingle);
-        assert_eq!(streaming.verify_target, nz(1));
-        assert_eq!(streaming.gather_window, Duration::ZERO);
+        assert_eq!(
+            streaming.partition_mode(),
+            WavePartitionMode::StreamingSingle
+        );
+        assert_eq!(
+            streaming.cohort_wave_partition(),
+            CohortWavePartition::MultiWave(nz(4))
+        );
+        assert_eq!(
+            streaming.cohort_wave_partition().cohort_waves(),
+            Some(nz(4))
+        );
+        assert_eq!(streaming.verify_target(), nz(1));
+        assert_eq!(streaming.gather_window(), Duration::ZERO);
 
         // When PingPongHalf wins on an idle primary GPU, gather_window is capped by marginal fixed gain.
         let bounded = plan_verify_gather(
@@ -2734,19 +3186,20 @@ mod tests {
                 cohort: Some(VerifyCohortSnapshot {
                     head_width: Some(nz(3)),
                     compatible_queued: 1,
-                    max_compatible_queued: Some(nz(4)),
+                    max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(4))),
                     compatible_in_flight: 3,
                     compatible_speculating: Some(4),
                     primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
                 }),
-                verify_cost: PrimaryVerifyCostProfile {
-                    verify_base: Duration::from_millis(3),
-                    verify_per_row: Duration::from_micros(200),
-                    verify_per_lane: Duration::ZERO,
-                    head_project_base: Duration::from_millis(1),
-                    head_project_per_lane: Duration::ZERO,
-                    ..Default::default()
-                },
+                verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                    Duration::from_millis(3),
+                    Duration::ZERO,
+                    VerifyRowCostModel::DenseLinear {
+                        per_row: Duration::from_micros(200),
+                    },
+                    Duration::from_millis(1),
+                    Duration::ZERO,
+                ),
                 ..base_snapshot
             },
         );
@@ -2773,25 +3226,27 @@ mod tests {
                         earliest_remaining: Some(Duration::from_millis(5)),
                         ewma_service_time: Some(Duration::from_millis(5)),
                     }),
+                    off_primary_max_batch_lanes: nz(1),
                     max_verify_lanes: nz(8),
                     base_decode_window: Duration::from_micros(300),
                     wave_config: SpeculativeWaveConfig::default(),
                     cohort: Some(VerifyCohortSnapshot {
                         head_width: Some(nz(7)),
                         compatible_queued: 1,
-                        max_compatible_queued: Some(nz(8)),
+                        max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(8))),
                         compatible_in_flight: cohort_lanes - 1,
                         compatible_speculating: Some(cohort_lanes),
                         primary_activity: PrimaryDeviceActivity::Busy,
                     }),
-                    verify_cost: PrimaryVerifyCostProfile {
-                        verify_base: Duration::from_millis(3),
-                        verify_per_row: Duration::from_micros(150),
-                        verify_per_lane: Duration::from_micros(50),
-                        head_project_base: Duration::from_millis(1),
-                        head_project_per_lane: Duration::from_micros(50),
-                        ..Default::default()
-                    },
+                    verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                        Duration::from_millis(3),
+                        Duration::from_micros(50),
+                        VerifyRowCostModel::DenseLinear {
+                            per_row: Duration::from_micros(150),
+                        },
+                        Duration::from_millis(1),
+                        Duration::from_micros(50),
+                    ),
                 },
             );
             assert_eq!(
@@ -2818,40 +3273,54 @@ mod tests {
                     earliest_remaining: Some(Duration::from_millis(5)),
                     ewma_service_time: Some(Duration::from_millis(5)),
                 }),
+                off_primary_max_batch_lanes: nz(1),
                 max_verify_lanes: nz(8),
                 base_decode_window: Duration::from_micros(300),
                 wave_config: SpeculativeWaveConfig::default(),
                 cohort: Some(VerifyCohortSnapshot {
                     head_width: Some(nz(5)),
                     compatible_queued: 1,
-                    max_compatible_queued: Some(nz(8)),
+                    max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(8))),
                     compatible_in_flight: 5,
                     compatible_speculating: Some(6),
                     primary_activity: PrimaryDeviceActivity::Busy,
                 }),
-                verify_cost: PrimaryVerifyCostProfile {
-                    verify_base: Duration::from_millis(2),
-                    verify_per_row: Duration::from_micros(100),
-                    verify_per_lane: Duration::ZERO,
-                    head_project_base: Duration::from_micros(500),
-                    head_project_per_lane: Duration::ZERO,
-                    ..Default::default()
-                },
+                verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                    Duration::from_millis(2),
+                    Duration::ZERO,
+                    VerifyRowCostModel::DenseLinear {
+                        per_row: Duration::from_micros(100),
+                    },
+                    Duration::from_micros(500),
+                    Duration::ZERO,
+                ),
             },
         );
         assert_eq!(ultra_c6.verify_target, nz(2));
         assert_eq!(ultra_c6.overlap_waves, nz(3));
 
-        // Concave MoE row saturation preserves linear defaults when zero and grows sub-linearly when set.
-        let linear = PrimaryVerifyCostProfile {
-            verify_base: Duration::from_millis(2),
-            verify_per_row: Duration::from_micros(100),
-            ..Default::default()
-        };
+        let linear = PrimaryVerifyCostProfile::from_measurements(
+            Duration::from_millis(2),
+            Duration::ZERO,
+            VerifyRowCostModel::DenseLinear {
+                per_row: Duration::from_micros(100),
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         assert!((linear.wave_cost_micros(4, 7) - (2_000.0 + 2_800.0)).abs() < 1e-6);
-        let moe = linear.with_row_saturation(Duration::from_millis(12), 16);
-        let d_small = moe.wave_cost_micros(1, 7) - linear.wave_cost_micros(1, 7);
-        let d_large = moe.wave_cost_micros(4, 7) - linear.wave_cost_micros(4, 7);
+        let moe = PrimaryVerifyCostProfile::from_measurements(
+            Duration::from_millis(2),
+            Duration::ZERO,
+            VerifyRowCostModel::MoeConcave {
+                tau: NonZeroU32::new(16).unwrap(),
+                saturation_cost: Duration::from_millis(12),
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let d_small = moe.wave_cost_micros(1, 7) - 2_000.0;
+        let d_large = moe.wave_cost_micros(4, 7) - 2_000.0;
         assert!(d_small > 0.0 && d_large > d_small && d_large < 4.0 * d_small);
     }
 
@@ -2864,10 +3333,12 @@ mod tests {
         let ping_pong_1_slot = OffPrimaryCycleContext {
             effective_model_slots: nz(1),
             overlap_waves: nz(2),
+            batch_lanes: nz(1),
         };
         let single_1_slot = OffPrimaryCycleContext {
             effective_model_slots: nz(1),
             overlap_waves: nz(1),
+            batch_lanes: nz(1),
         };
 
         // Dense c=1: serial = 6ms, non-overlapped verify + head_project + draft stays profitable.
@@ -3017,5 +3488,384 @@ mod tests {
         assert!(!cost.serial_measured());
         assert_eq!(cost.draft_micros(), 0.0);
         assert!(cost.mean_verify_micros().is_none());
+    }
+
+    #[test]
+    fn batched_off_primary_and_moe_saturation_prefer_batched_waves_over_streaming_single() {
+        // Batched ANE (max_batch_lanes = 4, 1 slot) with MoE concave saturation:
+        // a 2-lane draft wave takes 1 ANE dispatch (not 2), and MoE verify cost saturates.
+        let moe_profile = PrimaryVerifyCostProfile::from_measurements(
+            Duration::from_millis(4),
+            Duration::from_micros(400),
+            VerifyRowCostModel::MoeConcave {
+                tau: NonZeroU32::new(32).unwrap(),
+                saturation_cost: Duration::from_millis(16),
+            },
+            Duration::from_micros(800),
+            Duration::from_micros(100),
+        );
+
+        let batched_plan = plan_verify_gather(
+            DraftExecutionMode::OffPrimary,
+            OffPrimaryDraftSnapshot {
+                speculating_lanes: 4,
+                queued_verifications: 1,
+                in_flight_off_primary: 3,
+                next_completion_eta: Some(Duration::from_millis(4)),
+                queue_eta: Some(OffPrimaryQueueEta {
+                    device_slots: Some(nz(1)),
+                    effective_model_slots: Some(nz(1)),
+                    active_dispatches: 1,
+                    queued_dispatches: 0,
+                    earliest_remaining: Some(Duration::from_millis(4)),
+                    ewma_service_time: Some(Duration::from_millis(4)),
+                }),
+                off_primary_max_batch_lanes: nz(4),
+                max_verify_lanes: nz(8),
+                base_decode_window: Duration::from_micros(300),
+                wave_config: SpeculativeWaveConfig::default(),
+                cohort: Some(VerifyCohortSnapshot {
+                    head_width: Some(nz(5)),
+                    compatible_queued: 1,
+                    max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(4))),
+                    compatible_in_flight: 3,
+                    compatible_speculating: Some(4),
+                    primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
+                }),
+                verify_cost: moe_profile,
+            },
+        );
+        assert!(
+            matches!(
+                batched_plan.partition_mode,
+                WavePartitionMode::PingPongHalf | WavePartitionMode::FullCohort
+            ),
+            "batched ANE + MoE saturation must choose PingPongHalf or FullCohort, got {:?}",
+            batched_plan.partition_mode
+        );
+        assert!(batched_plan.verify_target.get() >= 2);
+
+        // Two needed lanes sharing one batched ANE dispatch complete in the current window
+        // (1 * 4ms), not serially (2 * 4ms).
+        let eta = OffPrimaryQueueEta {
+            device_slots: Some(nz(1)),
+            effective_model_slots: Some(nz(1)),
+            active_dispatches: 1,
+            queued_dispatches: 0,
+            earliest_remaining: Some(Duration::from_millis(4)),
+            ewma_service_time: Some(Duration::from_millis(4)),
+        };
+        assert_eq!(
+            nth_completion_eta(2, eta, None, nz(1)),
+            Some(Duration::from_millis(8))
+        );
+        assert_eq!(
+            nth_completion_eta(2, eta, None, nz(2)),
+            Some(Duration::from_millis(4))
+        );
+        assert_eq!(
+            nth_completion_eta(3, eta, None, nz(2)),
+            Some(Duration::from_millis(8))
+        );
+    }
+
+    #[test]
+    fn off_primary_cycle_amortizes_batched_draft_and_guards_max_duration_profile() {
+        let mut cost = BlockCost::default();
+        for _ in 0..4 {
+            cost.observe_draft(4_000.0);
+        }
+        let solo_ctx = OffPrimaryCycleContext {
+            effective_model_slots: nz(1),
+            overlap_waves: nz(2),
+            batch_lanes: nz(1),
+        };
+        let batched_ctx = OffPrimaryCycleContext {
+            effective_model_slots: nz(1),
+            overlap_waves: nz(2),
+            batch_lanes: nz(2),
+        };
+        let solo_step = cycle_step_micros(
+            &cost,
+            1_000.0,
+            nz(4),
+            DraftExecutionMode::OffPrimary,
+            SpeculativeCostDomain::OffPrimaryWave,
+            solo_ctx,
+        );
+        let batched_step = cycle_step_micros(
+            &cost,
+            1_000.0,
+            nz(4),
+            DraftExecutionMode::OffPrimary,
+            SpeculativeCostDomain::OffPrimaryWave,
+            batched_ctx,
+        );
+        assert!(
+            (solo_step - 4_000.0).abs() < 1e-3,
+            "solo B=1 wave of 2 lanes serializes 2 drafts / 2 lanes = 4000us, got {solo_step}"
+        );
+        assert!(
+            (batched_step - 2_000.0).abs() < 1e-3,
+            "batched B=2 wave of 2 lanes runs 1 draft / 2 lanes = 2000us, got {batched_step}"
+        );
+
+        // Synthetic Duration::MAX verify cost must not panic in gather_wait_for_target.
+        let snapshot = OffPrimaryDraftSnapshot {
+            speculating_lanes: 4,
+            queued_verifications: 1,
+            in_flight_off_primary: 3,
+            next_completion_eta: Some(Duration::from_millis(2)),
+            queue_eta: None,
+            off_primary_max_batch_lanes: nz(2),
+            max_verify_lanes: nz(8),
+            base_decode_window: Duration::from_micros(300),
+            wave_config: SpeculativeWaveConfig::default(),
+            cohort: None,
+            verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                Duration::MAX,
+                Duration::ZERO,
+                VerifyRowCostModel::ZERO_LINEAR,
+                Duration::ZERO,
+                Duration::ZERO,
+            ),
+        };
+        let (_, wait) =
+            gather_wait_for_target(&snapshot, 4, 1, 3, Duration::from_micros(300), true);
+        assert!(wait <= snapshot.wave_config.off_primary_gather_cap);
+    }
+
+    #[test]
+    fn n2_ping_pong_emits_multi_wave_two_and_wave_plan_forbids_multi_wave_one() {
+        // Sealed constructor rejects PingPongHalf + overlap_waves = 1 (MultiWave(1)).
+        assert_eq!(
+            SpeculativeWavePlan::multi_wave(
+                nz(1),
+                Duration::ZERO,
+                nz(1),
+                WavePartitionMode::PingPongHalf
+            ),
+            None
+        );
+        assert_eq!(
+            SpeculativeWavePlan::multi_wave(
+                nz(2),
+                Duration::ZERO,
+                nz(2),
+                WavePartitionMode::FullCohort
+            ),
+            None
+        );
+
+        // cohort_lanes <= 1 is strictly StreamingSingle.
+        let single_lane = plan_verify_gather(
+            DraftExecutionMode::OffPrimary,
+            OffPrimaryDraftSnapshot {
+                speculating_lanes: 1,
+                queued_verifications: 1,
+                in_flight_off_primary: 0,
+                next_completion_eta: None,
+                queue_eta: None,
+                off_primary_max_batch_lanes: nz(2),
+                max_verify_lanes: nz(8),
+                base_decode_window: Duration::from_micros(300),
+                wave_config: SpeculativeWaveConfig::default(),
+                cohort: Some(VerifyCohortSnapshot {
+                    head_width: Some(nz(4)),
+                    compatible_queued: 1,
+                    max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(4))),
+                    compatible_in_flight: 0,
+                    compatible_speculating: Some(1),
+                    primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
+                }),
+                verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                    Duration::from_micros(500),
+                    Duration::ZERO,
+                    VerifyRowCostModel::DenseLinear {
+                        per_row: Duration::from_micros(400),
+                    },
+                    Duration::ZERO,
+                    Duration::ZERO,
+                ),
+            },
+        );
+        assert_eq!(
+            single_lane.cohort_wave_partition(),
+            CohortWavePartition::StreamingSingle
+        );
+        assert_eq!(single_lane.cohort_wave_partition().cohort_waves(), None);
+
+        // N = 2 1+1 ping-pong (verify_target == 1, overlap_waves == 2) must emit MultiWave(2),
+        // not StreamingSingle, so DirectSessions updates overlap_waves away from prior FullCohort.
+        let n2_ping_pong = plan_verify_gather(
+            DraftExecutionMode::OffPrimary,
+            OffPrimaryDraftSnapshot {
+                speculating_lanes: 2,
+                queued_verifications: 1,
+                in_flight_off_primary: 1,
+                next_completion_eta: Some(Duration::from_millis(3)),
+                queue_eta: Some(OffPrimaryQueueEta {
+                    device_slots: Some(nz(1)),
+                    effective_model_slots: Some(nz(1)),
+                    active_dispatches: 1,
+                    queued_dispatches: 0,
+                    earliest_remaining: Some(Duration::from_millis(3)),
+                    ewma_service_time: Some(Duration::from_millis(3)),
+                }),
+                off_primary_max_batch_lanes: nz(2),
+                max_verify_lanes: nz(8),
+                base_decode_window: Duration::from_micros(300),
+                wave_config: SpeculativeWaveConfig::default(),
+                cohort: Some(VerifyCohortSnapshot {
+                    head_width: Some(nz(4)),
+                    compatible_queued: 1,
+                    max_compatible_queued: Some(VerifyWidthCapacity::UpToLanes(nz(4))),
+                    compatible_in_flight: 1,
+                    compatible_speculating: Some(2),
+                    primary_activity: PrimaryDeviceActivity::OtherwiseIdle,
+                }),
+                verify_cost: PrimaryVerifyCostProfile::from_measurements(
+                    Duration::from_micros(200),
+                    Duration::ZERO,
+                    VerifyRowCostModel::DenseLinear {
+                        per_row: Duration::from_micros(500),
+                    },
+                    Duration::ZERO,
+                    Duration::ZERO,
+                ),
+            },
+        );
+        assert_eq!(n2_ping_pong.verify_target(), nz(1));
+        assert_eq!(n2_ping_pong.overlap_waves(), nz(2));
+        assert_eq!(
+            n2_ping_pong.partition_mode(),
+            WavePartitionMode::PingPongHalf
+        );
+        assert_eq!(
+            n2_ping_pong.cohort_wave_partition(),
+            CohortWavePartition::MultiWave(nz(2))
+        );
+        assert_eq!(
+            n2_ping_pong.cohort_wave_partition().cohort_waves(),
+            Some(nz(2))
+        );
+    }
+
+    #[test]
+    fn service_cost_vs_local_serial_cycle_accounting_avoids_wait_inflation() {
+        let mut cost = BlockCost::default();
+        for _ in 0..4 {
+            cost.observe_draft(2_000.0);
+            cost.observe_cycle_costs(
+                SpeculativeCycleCosts::new(3_000.0, 200.0, 4_000.0, 100.0).unwrap(),
+            );
+        }
+        let ctx = OffPrimaryCycleContext {
+            effective_model_slots: nz(1),
+            overlap_waves: nz(2),
+            batch_lanes: nz(2),
+        };
+        // In OffPrimaryWave (service_cost domain): verify_share_us (2_500) + head (200) + repair (100) = 2_800;
+        // per-lane draft = 1 dispatch * 2_000 / 2 wave lanes = 1_000; raw waits (3_000, 4_000) are excluded.
+        let service_step = cycle_step_micros(
+            &cost,
+            2_500.0,
+            nz(4),
+            DraftExecutionMode::OffPrimary,
+            SpeculativeCostDomain::OffPrimaryWave,
+            ctx,
+        );
+        assert!(
+            (service_step - 2_800.0).abs() < 1e-3,
+            "service_cost domain must stay dimensionally aligned with amortised compute (expected 2800, got {service_step})"
+        );
+
+        // In LocalSerial domain: primary = 2_500 + 200 + 100 + 4_000 = 6_800;
+        // off-primary = 3_000 (queue) + 1_000 (pure draft compute per lane) = 4_000 (no double-counting).
+        let local_step = cycle_step_micros(
+            &cost,
+            2_500.0,
+            nz(4),
+            DraftExecutionMode::OffPrimary,
+            SpeculativeCostDomain::LocalSerial,
+            ctx,
+        );
+        assert!(
+            (local_step - 6_800.0).abs() < 1e-3,
+            "LocalSerial domain must include waits once without double-counting (expected 6800, got {local_step})"
+        );
+
+        // When off-primary queue dominates in LocalSerial, pure draft compute (2_000) is NOT inflated by queue (3_000).
+        let queue_dominant = cycle_step_micros(
+            &cost,
+            500.0,
+            nz(4),
+            DraftExecutionMode::OffPrimary,
+            SpeculativeCostDomain::LocalSerial,
+            OffPrimaryCycleContext {
+                effective_model_slots: nz(1),
+                overlap_waves: nz(2),
+                batch_lanes: nz(1),
+            },
+        );
+        // primary = 500 + 200 + 100 + 4_000 = 4_800; off_primary = 3_000 + (2 * 2_000 / 2) = 5_000.
+        assert!(
+            (queue_dominant - 5_000.0).abs() < 1e-3,
+            "expected off-primary 3000 + 2000 = 5000 without double-counting queue, got {queue_dominant}"
+        );
+    }
+
+    #[test]
+    fn verify_width_capacity_and_wave_timing_invariants() {
+        for (raw_lanes, expected_cap, expected_max) in [
+            (0usize, VerifyWidthCapacity::SingleOversized, 1usize),
+            (1, VerifyWidthCapacity::UpToLanes(nz(1)), 1),
+            (4, VerifyWidthCapacity::UpToLanes(nz(4)), 4),
+        ] {
+            let cap = VerifyWidthCapacity::from_lane_count(raw_lanes);
+            assert_eq!(cap, expected_cap);
+            assert_eq!(cap.max_lanes().get(), expected_max);
+        }
+        let tight = VerifyBatchCapability {
+            max_lanes: nz(8),
+            max_tokens: nz(4),
+        };
+        assert_eq!(
+            tight.max_lanes_for_width(nz(8)),
+            VerifyWidthCapacity::SingleOversized
+        );
+        assert_eq!(
+            tight.max_lanes_for_width(nz(2)),
+            VerifyWidthCapacity::UpToLanes(nz(2))
+        );
+
+        assert_eq!(
+            OffPrimaryWaveTiming::dispatches_for_lanes(4, nz(2), nz(1)),
+            2
+        );
+        assert_eq!(
+            OffPrimaryWaveTiming::dispatches_for_lanes(4, nz(2), nz(2)),
+            1
+        );
+        let per_lane = OffPrimaryWaveTiming::per_lane_draft_micros(
+            nz(2),
+            nz(2),
+            nz(1),
+            BatchDraftCostMicros::new(4_000.0),
+        );
+        assert!((per_lane.get() - 2_000.0).abs() < 1e-6);
+
+        let ctx = OffPrimaryCycleContext {
+            effective_model_slots: nz(1),
+            overlap_waves: nz(2),
+            batch_lanes: nz(2),
+        };
+        let effective = ctx.effective_cycle_micros(
+            nz(4),
+            PerLaneCostMicros::new(1_000.0),
+            PerLaneCostMicros::ZERO,
+            BatchDraftCostMicros::new(4_000.0),
+        );
+        assert!((effective.get() - 2_000.0).abs() < 1e-6);
     }
 }

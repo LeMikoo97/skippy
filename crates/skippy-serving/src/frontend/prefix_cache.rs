@@ -244,29 +244,28 @@ impl StageOpenAiBackend {
         };
         let scheduler_kv = Arc::clone(kv);
         let scheduler_session_id = session_id.to_string();
-        let eviction =
-            self.iteration_scheduler
-                .execute_runtime("embedded-prefix-evict", move |runtime| {
-                    Ok((|| {
-                        runtime
-                            .ensure_session_active(&scheduler_session_id)
-                            .context(
-                                "activate embedded stage-0 session before resident-prefix eviction",
-                            )?;
-                        if let Some(target_tokens) = target_tokens {
-                            scheduler_kv.evict_resident_prefix_for_tokens(
-                                runtime,
-                                &scheduler_session_id,
-                                target_tokens,
-                            )
-                        } else {
-                            scheduler_kv.evict_resident_prefix_for_decode_batch(
-                                runtime,
-                                &scheduler_session_id,
-                            )
-                        }
-                    })())
-                })?;
+        let eviction = self.iteration_scheduler.execute_global_mutation(
+            "embedded-prefix-evict",
+            move |runtime| {
+                Ok((|| {
+                    runtime
+                        .ensure_session_active(&scheduler_session_id)
+                        .context(
+                            "activate embedded stage-0 session before resident-prefix eviction",
+                        )?;
+                    if let Some(target_tokens) = target_tokens {
+                        scheduler_kv.evict_resident_prefix_for_tokens(
+                            runtime,
+                            &scheduler_session_id,
+                            target_tokens,
+                        )
+                    } else {
+                        scheduler_kv
+                            .evict_resident_prefix_for_decode_batch(runtime, &scheduler_session_id)
+                    }
+                })())
+            },
+        )?;
         let (status, error_kind, target_tokens, evicted_entries, evicted_tokens) = match &eviction {
             Ok(eviction) => (
                 if eviction.evicted_entries > 0 {
@@ -347,7 +346,7 @@ impl StageOpenAiBackend {
         let scheduler_session_id = session_id.to_string();
         let scheduler_identity = activation.identity.clone();
         let scheduler_token_ids = token_ids.to_vec();
-        let restored = self.iteration_scheduler.execute_runtime(
+        let restored = self.iteration_scheduler.execute_global_mutation(
             "embedded-prefix-restore",
             move |runtime| {
                 scheduler_kv
@@ -1046,7 +1045,7 @@ impl StageOpenAiBackend {
         let native_mtp_max_tokens = request.speculative.native_mtp.max_draft_tokens;
         let scheduler_decode_message = decode_message.clone();
         let step = request.execution.reserve(StageWork::Decode(1))?;
-        let outcome = self.iteration_scheduler.execute_runtime_timed(
+        let outcome = self.iteration_scheduler.execute_global_mutation_timed(
             "embedded-fused-prefix-decode",
             move |runtime| {
                 let output_capacity = stage_output_activation_capacity(

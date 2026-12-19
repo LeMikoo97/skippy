@@ -77,8 +77,7 @@ impl SchedulerWorker {
                 Ok(SchedulerCommand::OffPrimaryPeerExited) => continue,
                 Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
                     drop(runtime);
-                    self.begin_shutdown();
-                    self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+                    self.shutdown_and_fail_all();
                     return false;
                 }
                 Ok(command) => {
@@ -134,7 +133,7 @@ impl SchedulerWorker {
             match self.commands.try_recv() {
                 Ok(SchedulerCommand::OffPrimaryPeerExited) => continue,
                 Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
-                    self.begin_shutdown();
+                    self.shutdown_and_fail_all();
                     return false;
                 }
                 Ok(command) => {
@@ -166,7 +165,7 @@ impl SchedulerWorker {
         span.end();
         match command {
             Ok(SchedulerCommand::Shutdown) | Err(_) => {
-                self.begin_shutdown();
+                self.shutdown_and_fail_all();
                 false
             }
             Ok(command) => {
@@ -187,9 +186,8 @@ impl SchedulerWorker {
         let command = self.commands.recv_timeout(timeout);
         span.end();
         match command {
-            Ok(SchedulerCommand::Shutdown) => {
-                self.begin_shutdown();
-                self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+            Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                self.shutdown_and_fail_all();
                 false
             }
             Ok(command) => {
@@ -197,10 +195,6 @@ impl SchedulerWorker {
                 true
             }
             Err(std_mpsc::RecvTimeoutError::Timeout) => true,
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                self.begin_shutdown();
-                false
-            }
         }
     }
 
@@ -247,9 +241,8 @@ impl SchedulerWorker {
             }
             let wait_started = Instant::now();
             match self.commands.recv_timeout(remaining) {
-                Ok(SchedulerCommand::Shutdown) => {
-                    self.begin_shutdown();
-                    self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+                Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    self.shutdown_and_fail_all();
                     running = false;
                 }
                 Ok(command) => {
@@ -258,10 +251,6 @@ impl SchedulerWorker {
                     self.admit_into_wave_while_coalescing();
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => timed_out = true,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                    self.begin_shutdown();
-                    running = false;
-                }
             }
             if timed_out {
                 break;

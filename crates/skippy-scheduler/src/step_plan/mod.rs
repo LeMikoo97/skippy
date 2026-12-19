@@ -32,7 +32,7 @@ pub use view::{
     CacheCaptureKind, CacheCaptureOffer, CacheCaptureUrgency, CaptureMode, ChunkGrid, ChunkOffer,
     CohortAlignGroup, EngineFacts, GeneratingRequest, GenerationMode, MinChunk, OfferBelowFloor,
     PrefixKey, PrefixReuse, Share, StepLimits, StepMixing, StepTokens, StepView,
-    VerifyBatchCapability, VerifyWindow, ViewError, WaitingPrompt,
+    VerifyBatchCapability, VerifyWidthCapacity, VerifyWindow, ViewError, WaitingPrompt,
 };
 
 /// Chooses each step's rows. A policy may keep state, but only state that

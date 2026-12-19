@@ -48,9 +48,12 @@ impl IterationScheduler {
     pub(crate) fn execute_independent_draft<T: Send + 'static>(
         &self,
         label: &'static str,
-        operation: impl FnOnce(&mut RuntimeState) -> InferenceResult<T> + Send + 'static,
+        operation: impl FnOnce(&mut DraftRuntimeAccess<'_>) -> InferenceResult<T> + Send + 'static,
     ) -> InferenceResult<T> {
-        let (mut operation, result) = runtime_operation(label, operation);
+        let (mut operation, result) = runtime_operation(label, move |runtime| {
+            let mut draft = DraftRuntimeAccess::from_draft_worker_lock(runtime);
+            operation(&mut draft)
+        });
         operation.kind = RuntimeOperationKind::Draft;
         self.enqueue_command(
             SchedulerCommand::ExecuteRuntime(operation),
@@ -189,8 +192,8 @@ impl SchedulerWorker {
             span.end();
             idle_budget = idle_budget.saturating_sub(started.elapsed());
             match received {
-                Ok(SchedulerCommand::Shutdown) => {
-                    self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+                Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    self.shutdown_and_fail_all();
                     return false;
                 }
                 Ok(command) => {
@@ -198,7 +201,6 @@ impl SchedulerWorker {
                     self.prune_cancelled_drafts();
                 }
                 Err(std_mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
         true
