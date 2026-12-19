@@ -238,26 +238,15 @@ pub(super) fn handle_binary_restore_prefill_decode_control(
         return Ok(());
     }
 
-    let record_config = config.clone();
-    let record_kv = kv.cloned();
-    let record_telemetry = telemetry.clone();
-    let record_session_id = session_id.to_string();
-    let record_message = message.clone();
-    let record = iteration_scheduler
-        .execute_runtime("binary-restore-record", move |runtime| {
-            Ok(maybe_record_binary_full_prefill(
-                &record_config,
-                runtime,
-                record_kv.as_ref(),
-                &record_telemetry,
-                &record_session_id,
-                &record_message,
-                record_message.tokens.as_slice(),
-                crate::kv_integration::ExactStateKvExport::Now,
-            ))
-        })
-        .map_err(|error| anyhow::anyhow!(format!("{error:#}")))?;
-    add_binary_record_stats(&mut control_stats, config, &record);
+    record_restored_prefill(
+        config,
+        iteration_scheduler,
+        kv,
+        telemetry,
+        session_id,
+        &message,
+        &mut control_stats,
+    )?;
     emit_restore_decode_control(
         config,
         telemetry,
@@ -290,6 +279,38 @@ pub(super) fn handle_binary_restore_prefill_decode_control(
         },
     )
     .context("send restore-decode direct predicted reply")
+}
+
+fn record_restored_prefill(
+    config: &StageConfig,
+    iteration_scheduler: &IterationScheduler,
+    kv: Option<&Arc<KvStageIntegration>>,
+    telemetry: &Telemetry,
+    session_id: &str,
+    message: &StageWireMessage,
+    control_stats: &mut StageReplyStats,
+) -> Result<()> {
+    let record_config = config.clone();
+    let record_kv = kv.cloned();
+    let record_telemetry = telemetry.clone();
+    let record_session_id = session_id.to_string();
+    let record_message = message.clone();
+    let record = iteration_scheduler
+        .execute_runtime("binary-restore-record", move |runtime| {
+            Ok(maybe_record_binary_full_prefill(
+                &record_config,
+                runtime,
+                record_kv.as_ref(),
+                &record_telemetry,
+                &record_session_id,
+                &record_message,
+                record_message.tokens.as_slice(),
+                crate::kv_integration::ExactStateKvExport::Now,
+            ))
+        })
+        .map_err(|error| anyhow::anyhow!(format!("{error:#}")))?;
+    add_binary_record_stats(control_stats, config, &record);
+    Ok(())
 }
 
 struct RestoreDecodeTiming<'a> {

@@ -15,6 +15,11 @@ use super::{compact_decoder::cached_step::packed, coreml_program::cpu, direct_an
 mod compile;
 #[cfg(target_arch = "aarch64")]
 mod control_token;
+mod decode;
+use decode::{
+    ContinuationOutput, DecodeTurn, PromptChoice, review_continuation, run_continuation,
+    trace_stage_timings,
+};
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod service;
 #[cfg(target_arch = "aarch64")]
@@ -413,72 +418,17 @@ impl Program {
         if let Some(slot) = self.joined_hidden {
             ensure!(finite(prompt.get(slot)?), "nonfinite packed encoder output");
         }
-        let logits = prompt.get(layout.logits).context("missing prompt logits")?;
-        ensure!(
-            logits.len() == layout.vocabulary && finite(logits),
-            "invalid packed prompt logits"
-        );
-        let (first, best) = logits
-            .iter()
-            .zip(policy.allowed_at_start)
-            .enumerate()
-            .filter(|(_, (_, allowed))| **allowed != 0)
-            .max_by_key(|(_, (bits, _))| ordered_score(**bits))
-            .map(|(index, (&bits, _))| (index, f16::from_bits(bits).to_f32()))
-            .context("packed prompt has no allowed token")?;
-        let first_alternative = initial
-            .map(|guard| guard.alternative(logits, policy.allowed_at_start, first, best))
-            .transpose()?
-            .flatten();
-        let close_initial = first_alternative
-            .filter(|(_, gap)| initial.is_some_and(|guard| *gap <= guard.minimum_gap))
-            .map(|(id, _)| id);
-        let opening_alternative = first_alternative
-            .filter(|(_, gap)| *gap <= lexical_choice_gap())
-            .and_then(|(id, _)| u32::try_from(id).ok());
         let traces_scores = matches!(&self.decoder, Decoder::Native { program, .. } if program.traces_scores())
             && tracing::enabled!(target: "mesh_onnx::score_trace", tracing::Level::TRACE);
-        let first_choice = traces_scores.then(|| {
-            let runner_up = logits
-                .iter()
-                .zip(policy.allowed_at_start)
-                .enumerate()
-                .filter(|(index, (_, allowed))| *index != first && **allowed != 0)
-                .map(|(index, (&value, _))| (index, f16::from_bits(value).to_f32()))
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            let margin = best - runner_up.map_or(f32::NEG_INFINITY, |(_, score)| score);
-            (margin, runner_up.map(|(index, _)| index))
-        });
-        let first = i32::try_from(first)?;
-        if (first == policy.eos || policy.limit == 1)
-            && let Some(alternative) = close_initial
-        {
-            tracing::trace!(
-                first,
-                alternative,
-                "native first-token-only decision declined"
-            );
-            anyhow::bail!(UncertainOpening);
-        }
-        if first == policy.eos {
-            if let Some((first_margin, runner_up)) = first_choice {
-                tracing::trace!(target: "mesh_onnx::score_trace", first, first_margin, ?runner_up, "end in prefill");
-            }
-            return Ok(Decoded {
-                tokens: Vec::new(),
-                review: Review::None,
-                opening_alternative: None,
-            });
-        }
-        if policy.limit == 1 {
-            if let Some((first_margin, runner_up)) = first_choice {
-                tracing::trace!(target: "mesh_onnx::score_trace", first, first_margin, ?runner_up, "truncated in prefill");
-            }
-            return Ok(Decoded {
-                tokens: vec![u32::try_from(first)?],
-                review: Review::None,
-                opening_alternative: None,
-            });
+        let opening = PromptChoice::select(
+            prompt.get(layout.logits).context("missing prompt logits")?,
+            layout,
+            policy,
+            initial,
+            traces_scores,
+        )?;
+        if let Some(done) = opening.terminal(policy)? {
+            return Ok(done);
         }
         let mut caches = Vec::with_capacity(layout.cache.len());
         for port in &layout.cache {
@@ -491,123 +441,28 @@ impl Program {
             ensure!(finite(values), "nonfinite packed prompt cache");
             caches.push(values);
         }
-        let past = i32::try_from(layout.prompt_length)?;
-        let mut score_margins = None;
-        let mut branch_window = None;
-        let (cursor, health) = match &mut self.decoder {
-            Decoder::CoreMl(program) => {
-                let token = [first];
-                let past_length = [past];
-                let eos = [policy.eos];
-                let mut inputs = vec![
-                    cpu::Input::I32(&token),
-                    cpu::Input::I32(&past_length),
-                    cpu::Input::I32(&eos),
-                    cpu::Input::I32(policy.allowed),
-                    cpu::Input::Fp32(attention_bias),
-                ];
-                inputs.extend(layout.cache.iter().zip(caches).map(|(port, values)| {
-                    if port.grows {
-                        cpu::Input::PaddedCache {
-                            values,
-                            length: layout.prompt_length,
-                        }
-                    } else {
-                        cpu::Input::Fp16(values)
-                    }
-                }));
-                let mut cursor = [0];
-                let mut health = [0];
-                program.predict_i32(
-                    &inputs,
-                    &mut [
-                        (
-                            objc2_foundation::ns_string!("tokens"),
-                            &mut self.output_tokens,
-                        ),
-                        (objc2_foundation::ns_string!("final_length"), &mut cursor),
-                        (objc2_foundation::ns_string!("cache_health"), &mut health),
-                    ],
-                )?;
-                (cursor[0], health[0])
-            }
-            Decoder::Native { program, padded } => {
-                let mut inputs = Vec::with_capacity(caches.len());
-                for ((port, source), target) in layout.cache.iter().zip(caches).zip(padded) {
-                    if port.grows {
-                        let [_, heads, capacity, channels] = port.shape;
-                        let source_stride = layout.prompt_length * channels;
-                        let target_stride = capacity * channels;
-                        ensure!(
-                            source.len() == heads * source_stride,
-                            "invalid native prompt cache size"
-                        );
-                        for (row, destination) in source
-                            .chunks_exact(source_stride)
-                            .zip(target.chunks_exact_mut(target_stride))
-                        {
-                            let (content, spare) = destination.split_at_mut(source_stride);
-                            content.copy_from_slice(row);
-                            spare.fill(0);
-                        }
-                        inputs.push(target.as_slice());
-                    } else {
-                        inputs.push(source);
-                    }
-                }
-                let request = packed::Request {
-                    first,
-                    past_length: past,
-                    eos: policy.eos,
-                    allowed: policy.allowed,
-                    attention_bias,
-                    cache: &inputs,
-                };
+        let ContinuationOutput {
+            cursor,
+            health,
+            score_margins,
+            branch_window,
+        } = run_continuation(
+            &mut self.decoder,
+            &mut self.output_tokens,
+            layout,
+            caches,
+            DecodeTurn {
+                first: opening.first,
+                attention_bias,
+                policy,
+                cancel,
                 #[cfg(target_arch = "aarch64")]
-                let generated = self.verified.as_mut().and_then(|decoder| {
-                    let branch = initial.and_then(|guard| {
-                        guard.compact_lexical.map(|lexical| packed::block::BranchPolicy {
-                            lexical,
-                            classes: guard.classes,
-                        })
-                    });
-                    match decoder.run(&request, policy.limit, cancel, branch) {
-                        Ok(generated) => {
-                                tracing::trace!(target: "mesh_onnx::device_block", source = "onnx", "native device block completed");
-                            Some(generated)
-                        }
-                        Err(error) => {
-                                tracing::debug!(target: "mesh_onnx::device_block", source = "onnx", %error, "native device block fell back to CPU continuation");
-                            None
-                        }
-                    }
-                });
-                #[cfg(not(target_arch = "aarch64"))]
-                let generated = None;
-                check_cancel(cancel)?;
-                let result = match generated {
-                    Some(generated) => generated,
-                    None => program.run(request)?,
-                };
-                ensure!(
-                    result.tokens.len() == self.output_tokens.len(),
-                    "invalid native decoder output length"
-                );
-                self.output_tokens = result.tokens;
-                score_margins = result.score_margins;
-                branch_window = result.branch_window;
-                (result.final_length, result.cache_health)
-            }
-        };
-        if let (Some(start), Some(encoded_at), Some(prompted_at)) =
-            (stage_start, encoded_at, prompted_at)
-        {
-            tracing::trace!(target: "mesh_onnx::sequence_timing",
-                encode_ns = (encoded_at - start).as_nanos() as u64,
-                prompt_ns = (prompted_at - encoded_at).as_nanos() as u64,
-                continuation_ns = prompted_at.elapsed().as_nanos() as u64,
-                "packed sequence stage timings");
-        }
+                initial,
+            },
+            #[cfg(target_arch = "aarch64")]
+            self.verified.as_mut(),
+        )?;
+        trace_stage_timings(stage_start, encoded_at, prompted_at);
         check_cancel(cancel)?;
         ensure!(health == 1, "packed decoder cache health check failed");
         let remaining = usize::try_from(cursor)?
@@ -617,77 +472,20 @@ impl Program {
             remaining <= layout.capacity - layout.prompt_length,
             "packed decoder cursor exceeds cache capacity"
         );
-        if let (Some(guard), Some(alternative)) = (initial, close_initial) {
-            let gap = score_margins
-                .as_ref()
-                .and_then(|margins| margins.first().copied())
-                .filter(|_| remaining > 0);
-            if guard.remaining_is_uncertain(gap) {
-                tracing::trace!(first, alternative, continuation_gap = ?gap, "native opening choices declined");
-                anyhow::bail!(UncertainOpening);
-            }
-        }
-        let mut review = Review::None;
-        if let Some((guard, minimum_gap)) =
-            initial.and_then(|guard| guard.late_tie_gap.map(|gap| (guard, gap)))
-        {
-            let examined = remaining.min(policy.limit - 1);
-            let margins = score_margins
-                .as_deref()
-                .and_then(|margins| margins.get(..examined))
-                .context("missing continuation score gaps")?;
-            if let Some((step, &gap)) = margins.iter().enumerate().find(|(step, gap)| {
-                gap.is_nan()
-                    || (**gap <= minimum_gap
-                        && !branch_window
-                            .as_ref()
-                            .is_some_and(|window| window.contains(step)))
-            }) {
-                tracing::trace!(step, gap, "native continuation choice declined");
-                ensure!(
-                    guard.keep_complete_candidate,
-                    "close alternatives in the generated text"
-                );
-                review = if guard.compact_lexical.is_some() {
-                    Review::Context
-                } else {
-                    Review::Cpu
-                };
-            } else if let (None, Some(lexical)) = (&branch_window, guard.compact_lexical) {
-                // Check word-bearing choices when a competitor has at least
-                // two thirds of the winner's probability on the compact route.
-                let lexical_gap = lexical_choice_gap();
-                if let Some((step, (_, gap))) = self.output_tokens[..examined]
-                    .iter()
-                    .zip(margins)
-                    .enumerate()
-                    .find(|(_, (token, gap))| {
-                        **gap <= lexical_gap
-                            && usize::try_from(**token)
-                                .ok()
-                                .and_then(|id| lexical.get(id))
-                                .copied()
-                                .unwrap_or(true)
-                    })
-                {
-                    tracing::trace!(
-                        step,
-                        gap,
-                        "compact sequence lexical choice requires CPU review"
-                    );
-                    review = Review::Cpu;
-                }
-            }
-        }
-        if let (Some((first_margin, runner_up)), Some(margins)) = (first_choice, score_margins) {
-            tracing::trace!(target: "mesh_onnx::score_trace", first, first_margin,
-                tokens = ?&self.output_tokens[..remaining], gaps = ?&margins[..remaining], ?runner_up, "packed choices");
-        }
-        let tokens = finish(first, &self.output_tokens[..remaining], policy)?;
-        Ok(Decoded {
+        opening.check_continuation(initial, remaining, score_margins.as_deref())?;
+        let tokens = &self.output_tokens[..remaining];
+        let review = review_continuation(
+            initial,
+            policy,
             tokens,
+            score_margins.as_deref(),
+            branch_window.as_ref(),
+        )?;
+        opening.trace(tokens, score_margins.as_deref());
+        Ok(Decoded {
+            tokens: finish(opening.first, tokens, policy)?,
             review,
-            opening_alternative,
+            opening_alternative: opening.opening_alternative,
         })
     }
 }

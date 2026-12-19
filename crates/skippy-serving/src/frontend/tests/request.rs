@@ -528,16 +528,7 @@ fn request_defaults_fill_omitted_chat_fields_only() {
             "</stop>".to_string()
         ))
     );
-    assert_eq!(sampling.temperature, 0.2);
-    assert_eq!(sampling.top_p, 0.9);
-    assert_eq!(sampling.presence_penalty, 1.25);
-    assert_eq!(sampling.frequency_penalty, 0.5);
-    assert_eq!(sampling.seed, 77);
-    assert_eq!(sampling.top_k, 12);
-    assert_eq!(sampling.min_p, 0.1);
-    assert_eq!(sampling.repeat_penalty, 1.2);
-    assert_eq!(sampling.penalty_last_n, 64);
-    assert_eq!(sampling.logit_bias.len(), 2);
+    assert_default_chat_sampling(&sampling);
     let template_options = chat_template_options(&request, &test_request_defaults()).unwrap();
     assert_eq!(template_options.enable_thinking, Some(true));
     assert_eq!(
@@ -549,6 +540,19 @@ fn request_defaults_fill_omitted_chat_fields_only() {
         GenerationTokenLimit::from_request(request.effective_max_tokens(), 64),
         GenerationTokenLimit::Default(64)
     );
+}
+
+fn assert_default_chat_sampling(sampling: &skippy_runtime::SamplingConfig) {
+    assert_eq!(sampling.temperature, 0.2);
+    assert_eq!(sampling.top_p, 0.9);
+    assert_eq!(sampling.presence_penalty, 1.25);
+    assert_eq!(sampling.frequency_penalty, 0.5);
+    assert_eq!(sampling.seed, 77);
+    assert_eq!(sampling.top_k, 12);
+    assert_eq!(sampling.min_p, 0.1);
+    assert_eq!(sampling.repeat_penalty, 1.2);
+    assert_eq!(sampling.penalty_last_n, 64);
+    assert_eq!(sampling.logit_bias.len(), 2);
 }
 
 #[test]

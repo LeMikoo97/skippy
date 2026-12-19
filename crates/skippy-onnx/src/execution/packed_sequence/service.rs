@@ -363,6 +363,204 @@ struct Profile {
     _scratch: tempfile::TempDir,
 }
 
+struct ContextRetry<'a> {
+    positions: &'a temporal_attention::PositionalSums,
+    manifest: &'a temporal_attention::Manifest,
+    grouping: Grouping,
+    width: usize,
+    active_rows: usize,
+    request: &'a Request,
+    policy: &'a TokenPolicy<'a>,
+    initial: Option<&'a InitialChoice<'a>>,
+}
+
+impl ContextRetry<'_> {
+    fn prepare(&self, extra: usize) -> Option<temporal_attention::PreparedInput> {
+        self.positions.prepare_retry(
+            self.manifest,
+            &self.request.features,
+            self.width,
+            self.active_rows,
+            extra,
+            self.grouping,
+        )
+    }
+
+    fn decode(
+        &self,
+        compiled: &mut Compiled,
+        context: &temporal_attention::PreparedInput,
+    ) -> Result<Generated> {
+        compiled.run(
+            context,
+            &self.request.prefix,
+            self.request.select,
+            self.policy,
+            &self.request.cancel,
+            self.initial,
+        )
+    }
+
+    fn lexical_alternative(&self, tokens: &Generated) -> Option<u32> {
+        if tokens.review != Review::None {
+            return None;
+        }
+        let alternative = tokens.opening_alternative?;
+        let first = *tokens.tokens.first()?;
+        let lexical = self.initial?.compact_lexical?;
+        (lexical.get(first as usize) == Some(&true)
+            && lexical.get(alternative as usize) == Some(&true))
+        .then_some(alternative)
+    }
+
+    fn verify_opening(&self, compiled: &mut Compiled, tokens: &mut Generated) -> Result<()> {
+        let (Some(alternative), Some(guard)) = (self.lexical_alternative(tokens), self.initial)
+        else {
+            return Ok(());
+        };
+        let width = self.width;
+        let Some(context) = self.prepare(width) else {
+            return Ok(());
+        };
+        match self.decode(compiled, &context) {
+            Ok(retry) if Self::confirms_opening(&retry, tokens, guard, alternative) => {
+                tracing::trace!(
+                    width,
+                    retained = context.active_rows,
+                    alternative,
+                    "native opening alternative confirmed with additional context"
+                );
+                *tokens = retry;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                check_cancel(&self.request.cancel)?;
+                tracing::debug!(%error, width, "native opening context unavailable");
+            }
+        }
+        Ok(())
+    }
+
+    fn confirms_opening(
+        retry: &Generated,
+        original: &Generated,
+        guard: &InitialChoice<'_>,
+        alternative: u32,
+    ) -> bool {
+        retry.selected == original.selected
+            && retry.review == Review::None
+            && retry.opening_alternative.is_none()
+            && retry.tokens.len() >= original.tokens.len() - original.tokens.len() / 4
+            && retry
+                .tokens
+                .first()
+                .and_then(|id| guard.classes.get(*id as usize))
+                .zip(guard.classes.get(alternative as usize))
+                .is_some_and(|(chosen, expected)| chosen == expected)
+    }
+
+    fn resolve_review(&self, compiled: &mut Compiled, tokens: &mut Generated) -> Result<()> {
+        let width = self.width;
+        let extra = width.div_ceil(4).next_multiple_of(TEMPORAL_ALIGNMENT);
+        let mut retained = self.active_rows;
+        let mut previous_retry: Option<Generated> = None;
+        for extra in [extra, extra.saturating_mul(2)] {
+            let Some(context) = self
+                .prepare(extra)
+                .filter(|context| context.active_rows > retained)
+            else {
+                break;
+            };
+            retained = context.active_rows;
+            let mut retry = match self.decode(compiled, &context) {
+                Ok(retry) => retry,
+                Err(error) => {
+                    check_cancel(&self.request.cancel)?;
+                    tracing::debug!(%error, width, "native sequence additional context unavailable");
+                    break;
+                }
+            };
+            // Require agreement in distinct contexts after the hard tie clears
+            // from both decoded sequences.
+            let confirmed = retry.review != Review::Context
+                && previous_retry.as_ref().is_some_and(|previous| {
+                    previous.tokens == retry.tokens && previous.selected == retry.selected
+                });
+            if confirmed {
+                tracing::trace!(
+                    width,
+                    retained,
+                    confirmed,
+                    "native sequence resolved review with additional context"
+                );
+                retry.review = Review::None;
+                *tokens = retry;
+                break;
+            }
+            previous_retry = (retry.review != Review::Context).then_some(retry);
+        }
+        Ok(())
+    }
+}
+
+fn finish_sequence(
+    tokens: &mut Generated,
+    width: usize,
+    minimum_completion: usize,
+    guarded_device: bool,
+    cpu_review: bool,
+) {
+    if guarded_device && tokens.review == Review::None && tokens.tokens.len() < minimum_completion {
+        tracing::trace!(
+            width,
+            generated = tokens.tokens.len(),
+            minimum = minimum_completion,
+            "native sequence returned a sparse completion"
+        );
+        tokens.review = Review::Completion;
+    }
+    trace_finished_sequence(tokens, width, cpu_review);
+}
+
+fn trace_finished_sequence(tokens: &Generated, width: usize, cpu_review: bool) {
+    if cpu_review {
+        tracing::trace!(width, "packed CPU review candidate completed");
+    } else {
+        trace_native_completion(tokens, width);
+    }
+}
+
+fn trace_native_completion(tokens: &Generated, width: usize) {
+    if tokens.review != Review::None {
+        tracing::trace!(width, "native transcript awaiting comparison");
+    } else {
+        tracing::trace!(width, selected = ?tokens.selected, "native sequence completed");
+    }
+}
+
+fn trace_profile(key: &ProfileKey, cpu_review: bool, ready: bool) {
+    let width = key.width;
+    if cpu_review {
+        let message = if ready {
+            "packed CPU review profile ready"
+        } else {
+            "packed CPU review profile preparation started"
+        };
+        tracing::trace!(width, "{message}");
+    } else {
+        let message = if ready {
+            "native sequence profile ready"
+        } else {
+            "native sequence profile preparation started"
+        };
+        tracing::trace!(
+            width,
+            verification_steps = key.verification_steps.map(NonZeroUsize::get),
+            "{message}"
+        );
+    }
+}
+
 impl Compiler {
     fn new(
         encoder: &Path,
@@ -498,53 +696,8 @@ impl Compiler {
                 )
             }),
         };
-        let cached = self
-            .programs
-            .iter()
-            .position(|(existing, _)| *existing == key);
-        if let Some(entry) = cached.and_then(|index| self.programs.remove(index)) {
-            self.programs.push_back(entry);
-        } else {
-            check_cancel(&request.cancel)?;
-            if !synchronous && !deferred {
-                if self.cpu_review {
-                    tracing::trace!(width, "packed CPU review profile preparation started");
-                } else {
-                    tracing::trace!(
-                        width,
-                        verification_steps = key.verification_steps.map(NonZeroUsize::get),
-                        "native sequence profile preparation started"
-                    );
-                }
-                let _ = request.reply.send(Reply::Unavailable);
-            }
-            let profile = match self.compile(&key, contract) {
-                Ok(profile) => {
-                    if self.cpu_review {
-                        tracing::trace!(width, "packed CPU review profile ready");
-                    } else {
-                        tracing::trace!(
-                            width,
-                            verification_steps = key.verification_steps.map(NonZeroUsize::get),
-                            "native sequence profile ready"
-                        );
-                    }
-                    Some(profile)
-                }
-                Err(error) => {
-                    tracing::debug!(%error, width, "native sequence compilation failed");
-                    None
-                }
-            };
-            let extra_profile = usize::from(matches!(self.grouping, Grouping::WardThrough(_)));
-            let capacity = (self.widths.len() + extra_profile) * (1 + usize::from(self.select));
-            if self.programs.len() == capacity {
-                self.programs.pop_front();
-            }
-            self.programs.push_back((key, profile));
-            if !synchronous {
-                return Ok(None);
-            }
+        if !self.prepare_profile(key, request, contract, synchronous, deferred)? {
+            return Ok(None);
         }
         let Some((_, Some(profile))) = self.programs.back_mut() else {
             return Ok(None);
@@ -582,136 +735,72 @@ impl Compiler {
             &request.cancel,
             initial.as_ref(),
         )?;
-        if tokens.review == Review::None
-            && let (Some(alternative), Some(first), Some(guard)) = (
-                tokens.opening_alternative,
-                tokens.tokens.first(),
-                initial.as_ref(),
-            )
-            && let Some(lexical) = guard.compact_lexical
-            && lexical.get(*first as usize) == Some(&true)
-            && lexical.get(alternative as usize) == Some(&true)
-            && let Some(context) = self.positions.prepare_retry(
-                &self.manifest,
-                &request.features,
-                width,
-                prepared.active_rows,
-                width,
-                self.grouping,
-            )
-        {
-            match profile.compiled.run(
-                &context,
-                &request.prefix,
-                request.select,
-                &policy,
-                &request.cancel,
-                initial.as_ref(),
-            ) {
-                Ok(retry)
-                    if retry.selected == tokens.selected
-                        && retry.review == Review::None
-                        && retry.opening_alternative.is_none()
-                        && retry.tokens.len() >= tokens.tokens.len() - tokens.tokens.len() / 4
-                        && retry
-                            .tokens
-                            .first()
-                            .and_then(|id| guard.classes.get(*id as usize))
-                            .zip(guard.classes.get(alternative as usize))
-                            .is_some_and(|(chosen, expected)| chosen == expected) =>
-                {
-                    tracing::trace!(
-                        width,
-                        retained = context.active_rows,
-                        alternative,
-                        "native opening alternative confirmed with additional context"
-                    );
-                    tokens = retry;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    check_cancel(&request.cancel)?;
-                    tracing::debug!(%error, width, "native opening context unavailable");
-                }
-            }
-        }
+        let retries = ContextRetry {
+            positions: &self.positions,
+            manifest: &self.manifest,
+            grouping: self.grouping,
+            width,
+            active_rows: prepared.active_rows,
+            request,
+            policy: &policy,
+            initial: initial.as_ref(),
+        };
+        retries.verify_opening(&mut profile.compiled, &mut tokens)?;
         if tokens.review == Review::Context {
-            let extra = width.div_ceil(4).next_multiple_of(TEMPORAL_ALIGNMENT);
-            let mut retained = prepared.active_rows;
-            let mut previous_retry: Option<Generated> = None;
-            for extra in [extra, extra.saturating_mul(2)] {
-                let Some(context) = self
-                    .positions
-                    .prepare_retry(
-                        &self.manifest,
-                        &request.features,
-                        width,
-                        prepared.active_rows,
-                        extra,
-                        self.grouping,
-                    )
-                    .filter(|context| context.active_rows > retained)
-                else {
-                    break;
-                };
-                retained = context.active_rows;
-                match profile.compiled.run(
-                    &context,
-                    &request.prefix,
-                    request.select,
-                    &policy,
-                    &request.cancel,
-                    initial.as_ref(),
-                ) {
-                    Ok(mut retry) => {
-                        // Require agreement in distinct contexts after the
-                        // hard tie clears from both decoded sequences.
-                        let confirmed = retry.review != Review::Context
-                            && previous_retry.as_ref().is_some_and(|previous| {
-                                previous.tokens == retry.tokens
-                                    && previous.selected == retry.selected
-                            });
-                        if confirmed {
-                            tracing::trace!(
-                                width,
-                                retained,
-                                confirmed,
-                                "native sequence resolved review with additional context"
-                            );
-                            retry.review = Review::None;
-                            tokens = retry;
-                            break;
-                        }
-                        previous_retry = (retry.review != Review::Context).then_some(retry);
-                    }
-                    Err(error) => {
-                        check_cancel(&request.cancel)?;
-                        tracing::debug!(%error, width, "native sequence additional context unavailable");
-                        break;
-                    }
-                }
+            retries.resolve_review(&mut profile.compiled, &mut tokens)?;
+        }
+        finish_sequence(
+            &mut tokens,
+            width,
+            request.minimum_completion,
+            guarded_device,
+            self.cpu_review,
+        );
+        Ok(Some(tokens))
+    }
+
+    fn prepare_profile(
+        &mut self,
+        key: ProfileKey,
+        request: &Request,
+        contract: &Contract,
+        synchronous: bool,
+        deferred: bool,
+    ) -> Result<bool> {
+        let cached = self
+            .programs
+            .iter()
+            .position(|(existing, _)| *existing == key);
+        if let Some(entry) = cached.and_then(|index| self.programs.remove(index)) {
+            self.programs.push_back(entry);
+            return Ok(true);
+        }
+        check_cancel(&request.cancel)?;
+        if !synchronous && !deferred {
+            trace_profile(&key, self.cpu_review, false);
+            let _ = request.reply.send(Reply::Unavailable);
+        }
+        let profile = self.compile_profile(&key, contract);
+        let extra_profile = usize::from(matches!(self.grouping, Grouping::WardThrough(_)));
+        let capacity = (self.widths.len() + extra_profile) * (1 + usize::from(self.select));
+        if self.programs.len() == capacity {
+            self.programs.pop_front();
+        }
+        self.programs.push_back((key, profile));
+        Ok(synchronous)
+    }
+
+    fn compile_profile(&self, key: &ProfileKey, contract: &Contract) -> Option<Profile> {
+        match self.compile(key, contract) {
+            Ok(profile) => {
+                trace_profile(key, self.cpu_review, true);
+                Some(profile)
+            }
+            Err(error) => {
+                tracing::debug!(%error, width = key.width, "native sequence compilation failed");
+                None
             }
         }
-        if guarded_device
-            && tokens.review == Review::None
-            && tokens.tokens.len() < request.minimum_completion
-        {
-            tracing::trace!(
-                width,
-                generated = tokens.tokens.len(),
-                minimum = request.minimum_completion,
-                "native sequence returned a sparse completion"
-            );
-            tokens.review = Review::Completion;
-        }
-        if self.cpu_review {
-            tracing::trace!(width, "packed CPU review candidate completed");
-        } else if tokens.review != Review::None {
-            tracing::trace!(width, "native transcript awaiting comparison");
-        } else {
-            tracing::trace!(width, selected = ?tokens.selected, "native sequence completed");
-        }
-        Ok(Some(tokens))
     }
 
     fn compile(&self, key: &ProfileKey, contract: &Contract) -> Result<Profile> {

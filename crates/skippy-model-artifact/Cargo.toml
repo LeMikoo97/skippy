@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Model artifact selection, identity, capability inference, and GGUF metadata for Skippy"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [dependencies]
@@ -18,3 +17,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

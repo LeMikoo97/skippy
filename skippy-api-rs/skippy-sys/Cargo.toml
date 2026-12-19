@@ -17,3 +17,6 @@ cxx = "1.0.205"
 [build-dependencies]
 cxx-build = "1.0.205"
 cmake = "0.1"
+
+[lints]
+workspace = true

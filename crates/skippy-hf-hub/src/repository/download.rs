@@ -13,29 +13,21 @@
 
 #[cfg(not(target_family = "wasm"))]
 use std::{
-    collections::HashMap,
     io::{Seek, Write},
     path::{Path, PathBuf},
 };
 
 use bon::bon;
-#[cfg(not(target_family = "wasm"))]
-use futures::TryStreamExt;
 use futures::stream::{Stream, StreamExt};
 #[cfg(not(target_family = "wasm"))]
 use reqwest::header::IF_NONE_MATCH;
-#[cfg(not(target_family = "wasm"))]
-use serde::Deserialize;
 
-use super::files::{extract_file_size, missing_xet_file_size_error};
 #[cfg(not(target_family = "wasm"))]
-use super::{
-    FileMetadataInfo,
-    files::{
-        admit_commit, admit_etag, extract_commit_hash, extract_etag, extract_xet_file_size,
-        extract_xet_hash, matches_any_glob,
-    },
+use super::files::{
+    admit_commit, admit_etag, extract_commit_hash, extract_etag, extract_xet_file_size,
+    extract_xet_hash,
 };
+use super::files::{extract_file_size, missing_xet_file_size_error};
 use super::{HFRepository, RepoTreeEntry, RepoType};
 #[cfg(not(target_family = "wasm"))]
 use crate::cache::storage as cache;
@@ -45,6 +37,8 @@ use crate::{constants, retry};
 
 #[cfg(not(target_family = "wasm"))]
 mod local;
+#[cfg(not(target_family = "wasm"))]
+mod snapshot;
 #[cfg(not(target_family = "wasm"))]
 use local::{LocalDownload, ensure_local_repo_path};
 
@@ -745,41 +739,19 @@ impl<T: RepoType> HFRepository<T> {
             let version = cached_version.ok_or_else(|| {
                 HFError::malformed_response_at("304 Not Modified without cached ETag", url.clone())
             })?;
-            let response_commit = extract_commit_hash(&head_response);
-            let commit_hash = response_commit.as_deref().unwrap_or(&version.commit);
-            let etag = admit_etag(&version.etag)?;
-            let commit_hash = admit_commit(commit_hash, revision)?;
-            let lock = cache::acquire_lock(cache_dir, repo_folder, &etag).await?;
-            let blob = cache::blob_path(cache_dir, repo_folder, &etag);
-            if blob.is_file() && std::fs::File::open(&blob).is_ok() {
-                cache::create_pointer_symlink(
-                    &lock,
-                    cache_dir,
-                    repo_folder,
-                    &commit_hash,
-                    &params.filename,
-                    &etag,
-                    false,
-                )
-                .await?;
-                if response_commit.is_some() && !pinned_revision {
-                    cache::write_ref_if_current(
-                        cache_dir,
-                        repo_folder,
-                        revision,
-                        cached_ref.as_ref(),
-                        &commit_hash,
-                    )
-                    .await?;
-                }
-                return Ok(cache::snapshot_path(
-                    cache_dir,
-                    repo_folder,
-                    &commit_hash,
-                    &params.filename,
-                ));
+            if let Some(snapshot) = reuse_not_modified_file(
+                cache_dir,
+                repo_folder,
+                revision,
+                cached_ref.as_ref(),
+                &head_response,
+                &version,
+                &params.filename,
+            )
+            .await?
+            {
+                return Ok(snapshot);
             }
-            drop(lock);
             head_response = self
                 .hf_client
                 .head_with_relative_redirects(&url, &self.hf_client.auth_headers())
@@ -853,52 +825,49 @@ impl<T: RepoType> HFRepository<T> {
             filename: &params.filename,
             etag: &etag,
         };
-        let snapshot_path =
-            cache::snapshot_path(cache_dir, repo_folder, &commit_hash, &params.filename);
-        if snapshot_path.exists() && !force_download {
-            if !pinned_revision {
-                update_snapshot_ref(
-                    cache_dir,
-                    repo_folder,
-                    revision,
-                    cached_ref.as_ref(),
-                    &commit_hash,
-                )
-                .await;
-            }
-            emit_file_complete(params, file_size);
+        self.download_cached_payload(params, target, file_size, xet_hash.zip(xet_file_size))
+            .await
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn download_cached_payload(
+        &self,
+        params: &DownloadFileParams,
+        target: CachedFileTarget<'_>,
+        file_size: u64,
+        xet: Option<(String, HFResult<u64>)>,
+    ) -> HFResult<PathBuf> {
+        let force_download = params.force_download;
+        let snapshot_path = cache::snapshot_path(
+            target.cache_dir,
+            target.repo_folder,
+            target.commit_hash,
+            target.filename,
+        );
+        if !force_download
+            && reuse_cached_snapshot(&snapshot_path, &target, params, file_size).await
+        {
             return Ok(snapshot_path);
         }
 
-        if let Some(xet_file_size) = xet_file_size {
-            let xet_hash = xet_hash.ok_or_else(|| {
-                HFError::malformed_response_at("missing X-Xet-Hash header", url.clone())
-            })?;
-            let blob = cache::blob_path(cache_dir, repo_folder, &etag);
-            let lock = cache::acquire_lock(cache_dir, repo_folder, &etag).await?;
-            if snapshot_path.exists() && !force_download {
-                if !pinned_revision {
-                    update_snapshot_ref(
-                        cache_dir,
-                        repo_folder,
-                        revision,
-                        cached_ref.as_ref(),
-                        &commit_hash,
-                    )
-                    .await;
-                }
-                emit_file_complete(params, file_size);
-                return Ok(snapshot_path);
-            }
-            let new_blob = !blob.exists();
+        let blob = cache::blob_path(target.cache_dir, target.repo_folder, target.etag);
+        let lock = cache::acquire_lock(target.cache_dir, target.repo_folder, target.etag).await?;
+        if !force_download
+            && reuse_cached_snapshot(&snapshot_path, &target, params, file_size).await
+        {
+            return Ok(snapshot_path);
+        }
+
+        let new_blob = !blob.exists();
+        if let Some((xet_hash, xet_file_size)) = xet {
             if new_blob || force_download {
                 if let Some(parent) = blob.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 self.xet_download_to_path(
-                    revision,
+                    target.revision,
                     crate::xet::XetFileTarget {
-                        filename: &params.filename,
+                        filename: target.filename,
                         file_hash: &xet_hash,
                         file_size: xet_file_size?,
                         path: &blob,
@@ -908,53 +877,38 @@ impl<T: RepoType> HFRepository<T> {
                 )
                 .await?;
             }
-
-            return finalize_cached_file(&lock, target, new_blob).await;
-        }
-
-        let blob = cache::blob_path(cache_dir, repo_folder, &etag);
-        let lock = cache::acquire_lock(cache_dir, repo_folder, &etag).await?;
-
-        if snapshot_path.exists() && !force_download {
-            if !pinned_revision {
-                update_snapshot_ref(
-                    cache_dir,
-                    repo_folder,
-                    revision,
-                    cached_ref.as_ref(),
-                    &commit_hash,
-                )
-                .await;
-            }
+        } else if new_blob || force_download {
+            self.download_http_cache_blob(params, &target, &blob, file_size)
+                .await?;
+        } else {
             emit_file_complete(params, file_size);
-            return Ok(snapshot_path);
         }
 
-        if blob.exists() && !force_download {
-            params.progress.emit(DownloadEvent::Progress {
-                files: vec![FileProgress {
-                    filename: params.filename.clone(),
-                    bytes_completed: file_size,
-                    total_bytes: file_size,
-                    status: FileStatus::Complete,
-                }],
-            });
-            return finalize_cached_file(&lock, target, false).await;
-        }
+        finalize_cached_file(&lock, target, new_blob).await
+    }
 
-        let new_blob = !blob.exists();
-        let incomplete_path = cache::incomplete_path(&blob);
+    #[cfg(not(target_family = "wasm"))]
+    async fn download_http_cache_blob(
+        &self,
+        params: &DownloadFileParams,
+        target: &CachedFileTarget<'_>,
+        blob: &Path,
+        file_size: u64,
+    ) -> HFResult<()> {
+        let incomplete_path = cache::incomplete_path(blob);
         if let Some(parent) = incomplete_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let partial = cache::partial_download_state(&incomplete_path, file_size, force_download)?;
+        let partial =
+            cache::partial_download_state(&incomplete_path, file_size, params.force_download)?;
         if partial != cache::PartialDownloadState::Complete {
+            let repo_path = self.repo_path();
             let pinned_url = self.hf_client.download_url(
                 self.repo_type.url_prefix(),
                 &repo_path,
-                &commit_hash,
-                &params.filename,
+                target.commit_hash,
+                target.filename,
             )?;
             let resume_offset = match partial {
                 cache::PartialDownloadState::Resume(offset) => offset,
@@ -964,7 +918,7 @@ impl<T: RepoType> HFRepository<T> {
                 .http_download_response(
                     &pinned_url,
                     &repo_path,
-                    &params.filename,
+                    target.filename,
                     self.hf_client.auth_headers(),
                     resume_offset,
                     file_size,
@@ -974,23 +928,15 @@ impl<T: RepoType> HFRepository<T> {
                 response,
                 &incomplete_path,
                 &params.progress,
-                Some(&params.filename),
+                Some(target.filename),
                 file_size,
                 write_offset,
             )
             .await?;
         }
-        params.progress.emit(DownloadEvent::Progress {
-            files: vec![FileProgress {
-                filename: params.filename.clone(),
-                bytes_completed: file_size,
-                total_bytes: file_size,
-                status: FileStatus::Complete,
-            }],
-        });
-        std::fs::rename(&incomplete_path, &blob)?;
-
-        finalize_cached_file(&lock, target, new_blob).await
+        emit_file_complete(params, file_size);
+        std::fs::rename(&incomplete_path, blob)?;
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1059,549 +1005,6 @@ impl<T: RepoType> HFRepository<T> {
             )
             .await
     }
-
-    #[cfg(not(target_family = "wasm"))]
-    async fn resolve_commit_hash(&self, revision: &str) -> HFResult<String> {
-        if cache::is_commit_hash(revision) {
-            return Ok(revision.to_string());
-        }
-        #[derive(Deserialize)]
-        struct ShaOnly {
-            sha: Option<String>,
-        }
-        let repo_path = self.repo_path();
-        let info: ShaOnly = self
-            .fetch_repo_info(Some(revision.to_string()), None)
-            .await?;
-        let commit = info.sha.ok_or_else(|| {
-            HFError::malformed_response(format!(
-                "repo info for {}@{} returned no commit sha",
-                repo_path, revision
-            ))
-        })?;
-        admit_commit(&commit, revision)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    async fn list_filtered_files(
-        &self,
-        revision: &str,
-        allow_patterns: Option<&Vec<String>>,
-        ignore_patterns: Option<&Vec<String>>,
-    ) -> HFResult<Vec<String>> {
-        let stream = self
-            .list_tree()
-            .revision(revision.to_string())
-            .recursive(true)
-            .send()?;
-        futures::pin_mut!(stream);
-
-        let mut filenames: Vec<String> = Vec::new();
-        while let Some(entry) = stream.next().await {
-            let entry = entry?;
-            if let RepoTreeEntry::File { path, .. } = entry {
-                filenames.push(path);
-            }
-        }
-
-        if let Some(allow) = allow_patterns {
-            filenames.retain(|f| matches_any_glob(allow, f));
-        }
-        if let Some(ignore) = ignore_patterns {
-            filenames.retain(|f| !matches_any_glob(ignore, f));
-        }
-
-        Ok(filenames)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    async fn snapshot_download_impl(&self, params: SnapshotDownloadParams) -> HFResult<PathBuf> {
-        if params.local_dir.is_none() && !self.hf_client.cache_enabled() {
-            return Err(HFError::CacheNotEnabled);
-        }
-        let revision = params
-            .revision
-            .as_deref()
-            .unwrap_or(constants::DEFAULT_REVISION);
-        let max_workers = params.max_workers.unwrap_or(8);
-        let repo_folder = cache::repo_folder_name(&self.repo_path(), self.repo_type.plural());
-        let cache_dir = self.hf_client.cache_dir();
-
-        if params.local_files_only {
-            let commit_hash = if cache::is_commit_hash(revision) {
-                revision.to_string()
-            } else {
-                cache::read_ref(cache_dir, &repo_folder, revision)
-                    .await?
-                    .ok_or_else(|| HFError::LocalEntryNotFound {
-                        path: format!("{}/{}", repo_folder, revision),
-                    })?
-            };
-            let snapshot_dir = cache_dir
-                .join(&repo_folder)
-                .join("snapshots")
-                .join(&commit_hash);
-            if snapshot_dir.exists() {
-                return Ok(snapshot_dir);
-            }
-            return Err(HFError::LocalEntryNotFound {
-                path: format!("{}/{}", repo_folder, commit_hash),
-            });
-        }
-
-        let commit_hash = self.resolve_commit_hash(revision).await?;
-
-        let mut filenames = self
-            .list_filtered_files(
-                &commit_hash,
-                params.allow_patterns.as_ref(),
-                params.ignore_patterns.as_ref(),
-            )
-            .await?;
-        // The listing comes from the server: a path that would land outside `local_dir` or the
-        // snapshot folder fails the whole snapshot before anything is written.
-        for filename in &filenames {
-            ensure_relative_repo_path(filename).map_err(HFError::malformed_response)?;
-            if params.local_dir.is_some() {
-                ensure_local_repo_path(filename).map_err(HFError::malformed_response)?;
-            }
-        }
-
-        let total_files = filenames.len();
-        let force = params.force_download;
-
-        let mut cached_filenames = Vec::new();
-        if !force && params.local_dir.is_none() {
-            filenames.retain(|f| {
-                if cache::snapshot_path(cache_dir, &repo_folder, &commit_hash, f).exists() {
-                    cached_filenames.push(f.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-
-        let repo_path = self.repo_path();
-        let repo_path_ref = &repo_path;
-        let commit_hash_ref = &commit_hash;
-        let mut head_futs = Vec::with_capacity(filenames.len());
-        for filename in &filenames {
-            let auth = self.hf_client.auth_headers();
-            let filename = filename.clone();
-            let repo_folder_ref = &repo_folder;
-            head_futs.push(async move {
-                    let url = self
-                        .hf_client
-                        .download_url(self.repo_type.url_prefix(), repo_path_ref, commit_hash_ref, &filename)?;
-                    let resp = self.hf_client.head_with_relative_redirects(&url, &auth).await?;
-                    // Per-file 404 resilience: write a .no_exist marker and skip
-                    // the file rather than aborting the entire snapshot download.
-                    // This matches the Python huggingface_hub library behavior.
-                    // Alternative: since the file list comes from list_repo_tree
-                    // on a pinned commit, a 404 here is unexpected and could be
-                    // treated as an error instead.
-                    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                        if let Some(commit) = extract_commit_hash(&resp) {
-                            let commit = admit_commit(&commit, commit_hash_ref)?;
-                            let no_exist = cache::no_exist_path(cache_dir, repo_folder_ref, &commit, &filename);
-                            if let Some(parent) = no_exist.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            let _ = std::fs::write(&no_exist, b"");
-                        }
-                        return Ok::<_, HFError>(None);
-                    } else if !resp.status().is_success() && !resp.status().is_redirection() {
-                        let context = Box::new(crate::error::HttpErrorContext::from_response(resp).await);
-                        return Err(HFError::Http { context });
-                    }
-                    let etag = extract_etag(&resp).ok_or_else(|| {
-                        HFError::malformed_response_at(format!("missing ETag header for {filename}"), url.clone())
-                    })?;
-                    let etag = admit_etag(&etag)?;
-                    let commit = extract_commit_hash(&resp).unwrap_or_else(|| commit_hash_ref.clone());
-                    let commit = admit_commit(&commit, commit_hash_ref)?;
-                    let xet_hash = extract_xet_hash(&resp);
-                    let (file_size, size_error) = if xet_hash.is_some() {
-                        match extract_xet_file_size(&resp, &filename) {
-                            Ok(size) => (size, None),
-                            Err(error) => (0, Some(error)),
-                        }
-                    } else {
-                        let size = extract_file_size(&resp).unwrap_or_else(|| {
-                            tracing::warn!(file = %filename, "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0");
-                            0
-                        });
-                        (size, None)
-                    };
-                    let location = Some(resp.url().to_string());
-                    let meta = FileMetadataInfo {
-                        filename,
-                        etag,
-                        commit_hash: commit,
-                        xet_hash,
-                        file_size,
-                        location,
-                    };
-                    Ok::<_, HFError>(Some((meta, size_error)))
-            });
-        }
-
-        let head_results: Vec<(FileMetadataInfo, Option<HFError>)> =
-            futures::stream::iter(head_futs)
-                .buffer_unordered(max_workers)
-                .try_collect::<Vec<Option<(FileMetadataInfo, Option<HFError>)>>>()
-                .await?
-                .into_iter()
-                .flatten()
-                .collect();
-        let mut xet_size_errors: HashMap<String, HFError> = HashMap::new();
-        let mut file_metas = Vec::with_capacity(head_results.len());
-        for (meta, size_error) in head_results {
-            if let Some(error) = size_error {
-                xet_size_errors.insert(meta.filename.clone(), error);
-            }
-            file_metas.push(meta);
-        }
-
-        let total_bytes: u64 = file_metas.iter().map(|m| m.file_size).sum();
-        params.progress.emit(DownloadEvent::Start {
-            total_files,
-            total_bytes,
-        });
-        if !cached_filenames.is_empty() {
-            params.progress.emit(DownloadEvent::Progress {
-                files: cached_filenames
-                    .iter()
-                    .map(|f| FileProgress {
-                        filename: f.clone(),
-                        bytes_completed: 0,
-                        total_bytes: 0,
-                        status: FileStatus::Complete,
-                    })
-                    .collect(),
-            });
-        }
-
-        let mut xet_metas = Vec::new();
-        let mut non_xet_filenames = Vec::new();
-
-        if let Some(ref local_dir) = params.local_dir {
-            let mut local_cached = Vec::new();
-            for meta in file_metas {
-                let dest = local_dir.join(&meta.filename);
-                if dest.is_file() && !force {
-                    local_cached.push(meta.filename);
-                    continue;
-                }
-                if meta.xet_hash.is_some() {
-                    xet_metas.push(meta);
-                } else {
-                    non_xet_filenames.push(meta.filename);
-                }
-            }
-            if !local_cached.is_empty() {
-                params.progress.emit(DownloadEvent::Progress {
-                    files: local_cached
-                        .iter()
-                        .map(|f| FileProgress {
-                            filename: f.clone(),
-                            bytes_completed: 0,
-                            total_bytes: 0,
-                            status: FileStatus::Complete,
-                        })
-                        .collect(),
-                });
-            }
-
-            let xet_batch_fut = async {
-                if xet_metas.is_empty() {
-                    return Ok::<_, HFError>(());
-                }
-                // Multiple snapshots may share a local directory. Take destination
-                // locks in the same order before starting this batch.
-                xet_metas.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
-                let mut batch_files = Vec::with_capacity(xet_metas.len());
-                let mut downloads = Vec::with_capacity(xet_metas.len());
-                for m in &xet_metas {
-                    if let Some(error) = xet_size_errors.remove(&m.filename) {
-                        return Err(error);
-                    }
-                    let hash = m.xet_hash.as_ref().unwrap();
-                    let url = self.hf_client.download_url(
-                        self.repo_type.url_prefix(),
-                        &repo_path,
-                        &commit_hash,
-                        &m.filename,
-                    )?;
-                    let download =
-                        LocalDownload::prepare(local_dir, &m.filename, &url, hash).await?;
-                    if download.has_completed_xet_file(m.file_size, params.force_download) {
-                        download.publish_staged().await?;
-                        params.progress.emit(DownloadEvent::Progress {
-                            files: vec![FileProgress {
-                                filename: m.filename.clone(),
-                                bytes_completed: m.file_size,
-                                total_bytes: m.file_size,
-                                status: FileStatus::Complete,
-                            }],
-                        });
-                        continue;
-                    }
-                    batch_files.push(crate::xet::XetBatchFile {
-                        hash: hash.clone(),
-                        file_size: m.file_size,
-                        path: download.staged.clone(),
-                        filename: m.filename.clone(),
-                    });
-                    downloads.push(download);
-                }
-                self.xet_download_batch(
-                    &commit_hash,
-                    &batch_files,
-                    params.force_download,
-                    &params.progress,
-                )
-                .await?;
-                for download in downloads {
-                    download.publish_staged().await?;
-                }
-                Ok(())
-            };
-
-            let non_xet_dl_params = build_download_params(
-                &repo_path,
-                &non_xet_filenames,
-                &commit_hash,
-                params.force_download,
-                Some(local_dir.clone()),
-                &params.progress,
-            );
-            let non_xet_fut = async {
-                download_concurrently(self, &non_xet_dl_params, max_workers).await?;
-                Ok::<_, HFError>(())
-            };
-
-            tokio::try_join!(xet_batch_fut, non_xet_fut)?;
-            params.progress.emit(DownloadEvent::Complete);
-            return Ok(local_dir.clone());
-        }
-
-        // Cache mode
-        let mut cached_progress: Vec<FileProgress> = Vec::new();
-        for meta in file_metas {
-            let blob = cache::blob_path(cache_dir, &repo_folder, &meta.etag);
-            let pointer =
-                cache::snapshot_path(cache_dir, &repo_folder, &meta.commit_hash, &meta.filename);
-            if pointer.exists() && !force {
-                cached_progress.push(FileProgress {
-                    filename: meta.filename.clone(),
-                    bytes_completed: meta.file_size,
-                    total_bytes: meta.file_size,
-                    status: FileStatus::Complete,
-                });
-                continue;
-            }
-            if blob.exists() && !force {
-                let lock = cache::acquire_lock(cache_dir, &repo_folder, &meta.etag).await?;
-                if pointer.exists() || blob.exists() {
-                    if !pointer.exists() {
-                        cache::create_pointer_symlink(
-                            &lock,
-                            cache_dir,
-                            &repo_folder,
-                            &meta.commit_hash,
-                            &meta.filename,
-                            &meta.etag,
-                            false,
-                        )
-                        .await?;
-                    }
-                    cached_progress.push(FileProgress {
-                        filename: meta.filename.clone(),
-                        bytes_completed: meta.file_size,
-                        total_bytes: meta.file_size,
-                        status: FileStatus::Complete,
-                    });
-                    continue;
-                }
-            }
-            if meta.xet_hash.is_some() {
-                xet_metas.push(meta);
-            } else {
-                non_xet_filenames.push(meta.filename);
-            }
-        }
-        if !cached_progress.is_empty() {
-            params.progress.emit(DownloadEvent::Progress {
-                files: cached_progress,
-            });
-        }
-
-        let xet_batch_fut = async {
-            if xet_metas.is_empty() {
-                return Ok::<_, HFError>(());
-            }
-
-            let mut groups: HashMap<String, Vec<FileMetadataInfo>> = HashMap::new();
-            for meta in xet_metas {
-                groups.entry(meta.etag.clone()).or_default().push(meta);
-            }
-
-            let mut etags: Vec<String> = groups.keys().cloned().collect();
-            etags.sort_unstable();
-            let mut locks = HashMap::with_capacity(etags.len());
-            for etag in &etags {
-                locks.insert(
-                    etag.clone(),
-                    cache::acquire_lock(cache_dir, &repo_folder, etag).await?,
-                );
-            }
-
-            let mut batch_files = Vec::new();
-            let mut pending_groups = Vec::new();
-            let mut locked_cached_progress = Vec::new();
-            for etag in etags {
-                let metas = groups.remove(&etag).unwrap_or_default();
-                let missing_metas: Vec<FileMetadataInfo> = metas
-                    .iter()
-                    .filter(|meta| {
-                        let cached = !force
-                            && cache::snapshot_path(
-                                cache_dir,
-                                &repo_folder,
-                                &meta.commit_hash,
-                                &meta.filename,
-                            )
-                            .exists();
-                        if cached {
-                            locked_cached_progress.push(FileProgress {
-                                filename: meta.filename.clone(),
-                                bytes_completed: meta.file_size,
-                                total_bytes: meta.file_size,
-                                status: FileStatus::Complete,
-                            });
-                        }
-                        !cached
-                    })
-                    .cloned()
-                    .collect();
-                let Some(first_missing) = missing_metas.first() else {
-                    continue;
-                };
-
-                let blob = cache::blob_path(cache_dir, &repo_folder, &etag);
-                let lock = locks.get(&etag).ok_or_else(|| {
-                    HFError::Other(format!("missing cache lock for Xet ETag {etag}"))
-                })?;
-                if blob.exists() && !force {
-                    for meta in missing_metas {
-                        cache::create_pointer_symlink(
-                            lock,
-                            cache_dir,
-                            &repo_folder,
-                            &meta.commit_hash,
-                            &meta.filename,
-                            &meta.etag,
-                            false,
-                        )
-                        .await?;
-                        locked_cached_progress.push(FileProgress {
-                            filename: meta.filename,
-                            bytes_completed: meta.file_size,
-                            total_bytes: meta.file_size,
-                            status: FileStatus::Complete,
-                        });
-                    }
-                    continue;
-                }
-
-                let new_blob = !blob.exists();
-                let metadata = select_xet_group_metadata(&metas, &mut xet_size_errors)?;
-                let progress_filename = first_missing.filename.clone();
-                batch_files.push(crate::xet::XetBatchFile {
-                    hash: metadata.xet_hash.as_ref().unwrap().clone(),
-                    file_size: metadata.file_size,
-                    path: blob,
-                    filename: progress_filename.clone(),
-                });
-                pending_groups.push((etag, new_blob, progress_filename, missing_metas));
-            }
-
-            if !locked_cached_progress.is_empty() {
-                params.progress.emit(DownloadEvent::Progress {
-                    files: locked_cached_progress,
-                });
-            }
-            self.xet_download_batch(
-                &commit_hash,
-                &batch_files,
-                params.force_download,
-                &params.progress,
-            )
-            .await?;
-
-            for (etag, new_blob, progress_filename, metas) in pending_groups {
-                let lock = locks.get(&etag).ok_or_else(|| {
-                    HFError::Other(format!("missing cache lock for Xet ETag {etag}"))
-                })?;
-                let mut blob_must_be_preserved = !new_blob;
-                let last_index = metas.len().saturating_sub(1);
-                for (index, meta) in metas.into_iter().enumerate() {
-                    let move_blob = new_blob && !blob_must_be_preserved && index == last_index;
-                    let result = cache::create_pointer_symlink(
-                        lock,
-                        cache_dir,
-                        &repo_folder,
-                        &meta.commit_hash,
-                        &meta.filename,
-                        &meta.etag,
-                        move_blob,
-                    )
-                    .await?;
-                    if result.references_blob {
-                        blob_must_be_preserved = true;
-                    }
-                    if meta.filename != progress_filename {
-                        params.progress.emit(DownloadEvent::Progress {
-                            files: vec![FileProgress {
-                                filename: meta.filename,
-                                bytes_completed: meta.file_size,
-                                total_bytes: meta.file_size,
-                                status: FileStatus::Complete,
-                            }],
-                        });
-                    }
-                }
-            }
-            Ok(())
-        };
-
-        let non_xet_dl_params = build_download_params(
-            &repo_path,
-            &non_xet_filenames,
-            &commit_hash,
-            params.force_download,
-            None,
-            &params.progress,
-        );
-        let non_xet_fut = async {
-            download_concurrently(self, &non_xet_dl_params, max_workers).await?;
-            Ok::<_, HFError>(())
-        };
-
-        tokio::try_join!(xet_batch_fut, non_xet_fut)?;
-
-        if !cache::is_commit_hash(revision) {
-            cache::write_ref(cache_dir, &repo_folder, revision, &commit_hash).await?;
-        }
-
-        params.progress.emit(DownloadEvent::Complete);
-        Ok(cache_dir
-            .join(&repo_folder)
-            .join("snapshots")
-            .join(&commit_hash))
-    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1619,40 +1022,6 @@ fn strong_file_etag(response: &reqwest::Response) -> Option<&reqwest::header::He
                     .iter()
                     .all(|&byte| byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80)
         })
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn select_xet_group_metadata<'a>(
-    metas: &'a [FileMetadataInfo],
-    size_errors: &mut HashMap<String, HFError>,
-) -> HFResult<&'a FileMetadataInfo> {
-    let first = metas
-        .first()
-        .ok_or_else(|| HFError::malformed_response("empty Xet metadata group"))?;
-    let mut representative: Option<&FileMetadataInfo> = None;
-    for meta in metas {
-        if meta.xet_hash != first.xet_hash {
-            return Err(HFError::malformed_response(format!(
-                "conflicting Xet hashes for ETag {}",
-                first.etag
-            )));
-        }
-        if size_errors.contains_key(&meta.filename) {
-            continue;
-        }
-        if representative.is_some_and(|chosen| chosen.file_size != meta.file_size) {
-            return Err(HFError::malformed_response(format!(
-                "conflicting Xet file sizes for ETag {}",
-                first.etag
-            )));
-        }
-        representative = Some(meta);
-    }
-    representative.ok_or_else(|| {
-        size_errors.remove(&first.filename).unwrap_or_else(|| {
-            HFError::malformed_response(format!("missing Xet size for ETag {}", first.etag))
-        })
-    })
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1721,6 +1090,72 @@ async fn mark_no_exist_and_return_error(
 }
 
 #[cfg(not(target_family = "wasm"))]
+async fn reuse_not_modified_file(
+    cache_dir: &Path,
+    repo_folder: &str,
+    revision: &str,
+    cached_ref: Option<&cache::ObservedRef>,
+    response: &reqwest::Response,
+    version: &CachedFileVersion,
+    filename: &str,
+) -> HFResult<Option<PathBuf>> {
+    let response_commit = extract_commit_hash(response);
+    let commit_hash = response_commit.as_deref().unwrap_or(&version.commit);
+    let etag = admit_etag(&version.etag)?;
+    let commit_hash = admit_commit(commit_hash, revision)?;
+    let lock = cache::acquire_lock(cache_dir, repo_folder, &etag).await?;
+    let blob = cache::blob_path(cache_dir, repo_folder, &etag);
+    if !blob.is_file() || std::fs::File::open(&blob).is_err() {
+        return Ok(None);
+    }
+
+    cache::create_pointer_symlink(
+        &lock,
+        cache_dir,
+        repo_folder,
+        &commit_hash,
+        filename,
+        &etag,
+        false,
+    )
+    .await?;
+    if response_commit.is_some() && !cache::is_commit_hash(revision) {
+        cache::write_ref_if_current(cache_dir, repo_folder, revision, cached_ref, &commit_hash)
+            .await?;
+    }
+    Ok(Some(cache::snapshot_path(
+        cache_dir,
+        repo_folder,
+        &commit_hash,
+        filename,
+    )))
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn reuse_cached_snapshot(
+    snapshot_path: &Path,
+    target: &CachedFileTarget<'_>,
+    params: &DownloadFileParams,
+    file_size: u64,
+) -> bool {
+    if !snapshot_path.exists() {
+        return false;
+    }
+    if !cache::is_commit_hash(target.revision) {
+        update_snapshot_ref(
+            target.cache_dir,
+            target.repo_folder,
+            target.revision,
+            target.cached_ref,
+            target.commit_hash,
+        )
+        .await;
+    }
+    emit_file_complete(params, file_size);
+    true
+}
+
+#[cfg(not(target_family = "wasm"))]
 async fn finalize_cached_file(
     lock: &cache::CacheLock,
     target: CachedFileTarget<'_>,
@@ -1752,44 +1187,6 @@ async fn finalize_cached_file(
         target.commit_hash,
         target.filename,
     ))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn build_download_params(
-    _repo_id: &str,
-    filenames: &[String],
-    commit_hash: &str,
-    force_download: bool,
-    local_dir: Option<PathBuf>,
-    progress: &Option<Progress>,
-) -> Vec<DownloadFileParams> {
-    filenames
-        .iter()
-        .map(|filename| DownloadFileParams {
-            filename: filename.clone(),
-            local_dir: local_dir.clone(),
-            revision: Some(commit_hash.to_string()),
-            force_download,
-            local_files_only: false,
-            progress: progress.clone(),
-        })
-        .collect()
-}
-
-#[cfg(not(target_family = "wasm"))]
-async fn download_concurrently<T: RepoType>(
-    api: &HFRepository<T>,
-    params: &[DownloadFileParams],
-    max_workers: usize,
-) -> HFResult<Vec<PathBuf>> {
-    let mut download_futs = Vec::with_capacity(params.len());
-    for file_params in params {
-        download_futs.push(api.download_file_inner(file_params));
-    }
-    futures::stream::iter(download_futs)
-        .buffer_unordered(max_workers)
-        .try_collect()
-        .await
 }
 
 #[cfg(not(target_family = "wasm"))]

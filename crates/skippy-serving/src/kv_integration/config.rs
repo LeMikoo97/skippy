@@ -40,6 +40,233 @@ use exact_state_retention::enforce_exact_state_limits;
 // last indivisible snapshot may exceed it. Zero disables the limit.
 const EXACT_STATE_MAX_BYTES_ENV: &str = "SKIPPY_KV_CACHE_EXACT_MAX_BYTES";
 
+struct StartedRecordWorker {
+    radix: Arc<Mutex<UnifiedRadixCache<super::RadixResidentEntry, RadixExactEntry>>>,
+    exact_blobs: Arc<Mutex<CacheBlobStore>>,
+    inflight_records: Arc<Mutex<BTreeSet<String>>>,
+    inflight_fills: Arc<Mutex<BTreeSet<String>>>,
+    exact_state_record_queue_bytes: Arc<std::sync::atomic::AtomicU64>,
+    exact_state_records_queued: Arc<std::sync::atomic::AtomicU64>,
+    exact_state_records_dropped: Arc<std::sync::atomic::AtomicU64>,
+    exact_state_records_pending: Arc<std::sync::atomic::AtomicUsize>,
+    admission_outstanding: Arc<std::sync::atomic::AtomicUsize>,
+    admission_best_effort_outstanding: Arc<std::sync::atomic::AtomicUsize>,
+    exact_state_record_worker_healthy: Arc<std::sync::atomic::AtomicBool>,
+    exact_state_record_worker_panics: Arc<std::sync::atomic::AtomicU64>,
+    exact_state_record_worker: Arc<super::ExactStateRecordWorker>,
+    #[cfg(test)]
+    exact_state_worker_received: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    exact_state_worker_pause: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    l3_spill_worker_received: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    l3_spill_worker_pause: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct RecordWorkerConfig<'a> {
+    config: &'a StageConfig,
+    resident: bool,
+    worker_cachegen: bool,
+    exact_max_entries: usize,
+    exact_byte_limits: ExactStateByteLimits,
+    l3: Option<&'a Arc<L3Tier>>,
+    l2: Option<&'a super::l2_serving::StageL2>,
+    observer: Option<&'a Arc<dyn KvLifecycleObserver>>,
+    shutdown_deadline: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+fn start_exact_record_worker(settings: RecordWorkerConfig<'_>) -> Result<StartedRecordWorker> {
+    let RecordWorkerConfig {
+        config,
+        resident,
+        worker_cachegen,
+        exact_max_entries,
+        exact_byte_limits,
+        l3,
+        l2,
+        observer,
+        shutdown_deadline,
+    } = settings;
+    let radix = Arc::new(Mutex::new(UnifiedRadixCache::new()));
+    let exact_blobs = Arc::new(Mutex::new(CacheBlobStore::default()));
+    let (exact_state_record_tx, exact_state_record_rx) =
+        std::sync::mpsc::sync_channel::<PendingExactStateRecord>(EXACT_STATE_RECORD_CAPACITY);
+    let worker_radix = radix.clone();
+    let worker_exact_blobs = exact_blobs.clone();
+    let worker_l3 = l3.cloned();
+    let worker_l2 = l2.cloned();
+    let inflight_records: Arc<Mutex<BTreeSet<String>>> = l3.map_or_else(
+        || Arc::new(Mutex::new(BTreeSet::new())),
+        |tier| tier.manager().record_claims(tier.state_identity()),
+    );
+    let worker_inflight_records = inflight_records.clone();
+    let inflight_fills: Arc<Mutex<BTreeSet<String>>> = l3.map_or_else(
+        || Arc::new(Mutex::new(BTreeSet::new())),
+        |tier| tier.manager().fill_claims(),
+    );
+    let worker_inflight_fills = inflight_fills.clone();
+    let exact_state_record_queue_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let worker_exact_state_record_queue_bytes = exact_state_record_queue_bytes.clone();
+    let exact_state_records_queued = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let exact_state_records_dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let worker_exact_state_records_dropped = exact_state_records_dropped.clone();
+    let exact_state_records_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_exact_state_records_pending = exact_state_records_pending.clone();
+    let admission_outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let admission_best_effort_outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(test)]
+    let exact_state_worker_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(test)]
+    let worker_exact_state_worker_received = exact_state_worker_received.clone();
+    #[cfg(test)]
+    let exact_state_worker_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(test)]
+    let worker_exact_state_pause = exact_state_worker_pause.clone();
+    #[cfg(test)]
+    let l3_spill_worker_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(test)]
+    let worker_l3_spill_received = l3_spill_worker_received.clone();
+    #[cfg(test)]
+    let l3_spill_worker_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(test)]
+    let worker_l3_spill_pause = l3_spill_worker_pause.clone();
+    let exact_state_record_worker_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let worker_exact_state_record_worker_healthy = exact_state_record_worker_healthy.clone();
+    let exact_state_record_worker_panics = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let worker_exact_state_record_worker_panics = exact_state_record_worker_panics.clone();
+    let worker_observer = observer.cloned();
+    let (durable_spill_tx, durable_spill_task) = start_durable_spill_worker(
+        worker_l3.clone(),
+        worker_cachegen,
+        EXACT_STATE_RECORD_QUEUE_BYTES,
+        &config.stage_id,
+        #[cfg(test)]
+        worker_l3_spill_received,
+        #[cfg(test)]
+        worker_l3_spill_pause,
+    )?;
+    let worker_durable_spill_tx = durable_spill_tx.clone();
+    let exact_state_record_task = std::thread::Builder::new()
+        .name(format!("skippy-exact-cache-{}", config.stage_id))
+        .spawn(move || {
+            while let Ok(pending) = exact_state_record_rx.recv() {
+                let fill_claim = pending.l3_fill_claim.clone();
+                #[cfg(test)]
+                worker_exact_state_worker_received
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                #[cfg(test)]
+                while worker_exact_state_pause.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                super::run_exact_state_record_job(
+                    super::ExactStateWorkerHandles {
+                        inflight_records: &worker_inflight_records,
+                        dropped: &worker_exact_state_records_dropped,
+                        pending_count: &worker_exact_state_records_pending,
+                        queue_bytes: &worker_exact_state_record_queue_bytes,
+                        worker_healthy: &worker_exact_state_record_worker_healthy,
+                        worker_panics: &worker_exact_state_record_worker_panics,
+                    },
+                    worker_observer.as_ref(),
+                    pending,
+                    |pending| {
+                        if resident
+                            && let (Some(l2), Some(digest)) =
+                                (worker_l2.as_ref(), pending.l2_promotion_digest.as_deref())
+                        {
+                            // The native resident prefix already owns L1.
+                            // Publish only the bounded host-RAM mirror.
+                            let _ = l2.promote(
+                                &pending.namespace,
+                                &pending.token_ids,
+                                digest,
+                                &pending.payload,
+                                &pending.extra,
+                            );
+                            return Ok(());
+                        }
+                        // The serving worker owns only L1/L2 publication.
+                        // Durable I/O runs on its own bounded fail-open
+                        // worker so an early page spill cannot head-of-line
+                        // block later page records needed by a repeat.
+                        let durable_spill = store_exact_radix_record_with_codec(
+                            &worker_radix,
+                            &worker_exact_blobs,
+                            exact_max_entries,
+                            exact_byte_limits,
+                            worker_l2.as_ref(),
+                            DurableRecordTarget {
+                                l3: None,
+                                cachegen_enabled: worker_cachegen,
+                                #[cfg(test)]
+                                before_l3_spill: None,
+                            },
+                            pending,
+                        )?;
+                        if let (Some(tx), Some(durable_spill)) =
+                            (worker_durable_spill_tx.as_ref(), durable_spill)
+                        {
+                            // L3 is a durability floor, not a serving
+                            // dependency. A saturated or stopped spill
+                            // worker must leave the valid L1 record alone.
+                            let _ = tx.try_send(durable_spill);
+                        }
+                        Ok(())
+                    },
+                );
+                if let Some(fill_claim) = fill_claim {
+                    // The filled entry is radix-resident now (or the
+                    // insert failed, and a re-fill is the right call
+                    // either way): release the claim.
+                    worker_inflight_fills
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&fill_claim);
+                }
+            }
+        });
+    if exact_state_record_task.is_err()
+        && let Some(observer) = observer
+    {
+        observer.observe(KvLifecycleEvent::KvInitFailed);
+    }
+    let exact_state_record_task = exact_state_record_task?;
+    if let Some(observer) = observer {
+        observer.observe(KvLifecycleEvent::KvInitCompleted);
+    }
+    let exact_state_record_worker = Arc::new(super::ExactStateRecordWorker::new(
+        exact_state_record_tx,
+        exact_state_record_task,
+        durable_spill_task,
+        durable_spill_tx,
+        shutdown_deadline,
+    ));
+    Ok(StartedRecordWorker {
+        radix,
+        exact_blobs,
+        inflight_records,
+        inflight_fills,
+        exact_state_record_queue_bytes,
+        exact_state_records_queued,
+        exact_state_records_dropped,
+        exact_state_records_pending,
+        admission_outstanding,
+        admission_best_effort_outstanding,
+        exact_state_record_worker_healthy,
+        exact_state_record_worker_panics,
+        exact_state_record_worker,
+        #[cfg(test)]
+        exact_state_worker_received,
+        #[cfg(test)]
+        exact_state_worker_pause,
+        #[cfg(test)]
+        l3_spill_worker_received,
+        #[cfg(test)]
+        l3_spill_worker_pause,
+    })
+}
+
 impl KvStageIntegration {
     /// Opens KV integration for an ALREADY-LOADED model runtime.
     /// The loaded native runtime admits complete representations from its
@@ -133,34 +360,8 @@ impl KvStageIntegration {
         } else {
             None
         };
-        if !admitted.resident && cache_config.l2_max_bytes > 0 && l3_manager.is_none() {
-            let _ = skippy_events::diagnostics::emit(
-                skippy_events::diagnostics::ServingDiagnostic::Warning {
-                    message: "Skippy L2 host-RAM cache disabled for this model stage".to_string(),
-                    context: Some(format!(
-                        "stage_id={} model_id={} reason=L2 requires an active L3 cache",
-                        config.stage_id, config.model_id
-                    )),
-                },
-            );
-        }
-        // The per-model budget caps a model's share of the L3 root; with no
-        // disk tier there is no root and nothing for it to bound.
-        let model_disk_budget = cache_config
-            .persistence
-            .as_ref()
-            .and_then(|policy| policy.model_disk_budget);
-        if model_disk_budget.is_some() && l3_manager.is_none() {
-            let _ = skippy_events::diagnostics::emit(
-                skippy_events::diagnostics::ServingDiagnostic::Warning {
-                    message: "Skippy per-model disk cache budget inert for this model stage"
-                        .to_string(),
-                    context: Some(format!(
-                        "stage_id={} model_id={} reason=the per-model disk budget requires the disk tier (--kv-cache-disk)",
-                        config.stage_id, config.model_id
-                    )),
-                },
-            );
+        if l3_manager.is_none() {
+            warn_cache_without_disk_tier(config, &cache_config, admitted.resident);
         }
         let durable_payload = l3_manager
             .as_ref()
@@ -218,162 +419,41 @@ impl KvStageIntegration {
             // stage's host-RAM checkpoint store, so it owns that budget.
             (!admitted.resident).then_some(resident_checkpoint_max_bytes),
         );
-        let radix = Arc::new(Mutex::new(UnifiedRadixCache::new()));
-        let exact_blobs = Arc::new(Mutex::new(CacheBlobStore::default()));
-        let (exact_state_record_tx, exact_state_record_rx) =
-            std::sync::mpsc::sync_channel::<PendingExactStateRecord>(EXACT_STATE_RECORD_CAPACITY);
-        let worker_radix = radix.clone();
-        let worker_exact_blobs = exact_blobs.clone();
-        let worker_l3 = l3.clone();
-        let worker_l2 = l2.clone();
         let worker_cachegen = cachegen_serving_enabled(config, cache_config.codec);
-        let inflight_records: Arc<Mutex<BTreeSet<String>>> = l3.as_ref().map_or_else(
-            || Arc::new(Mutex::new(BTreeSet::new())),
-            |tier| tier.manager().record_claims(tier.state_identity()),
-        );
-        let worker_inflight_records = inflight_records.clone();
-        let inflight_fills: Arc<Mutex<BTreeSet<String>>> = l3.as_ref().map_or_else(
-            || Arc::new(Mutex::new(BTreeSet::new())),
-            |tier| tier.manager().fill_claims(),
-        );
-        let worker_inflight_fills = inflight_fills.clone();
-        let exact_state_record_queue_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker_exact_state_record_queue_bytes = exact_state_record_queue_bytes.clone();
-        let exact_state_records_queued = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let exact_state_records_dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker_exact_state_records_dropped = exact_state_records_dropped.clone();
-        let exact_state_records_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let worker_exact_state_records_pending = exact_state_records_pending.clone();
-        let admission_outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let admission_best_effort_outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(test)]
-        let exact_state_worker_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(test)]
-        let worker_exact_state_worker_received = exact_state_worker_received.clone();
-        #[cfg(test)]
-        let exact_state_worker_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
-        let worker_exact_state_pause = exact_state_worker_pause.clone();
-        #[cfg(test)]
-        let l3_spill_worker_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(test)]
-        let worker_l3_spill_received = l3_spill_worker_received.clone();
-        #[cfg(test)]
-        let l3_spill_worker_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
-        let worker_l3_spill_pause = l3_spill_worker_pause.clone();
-        let exact_state_record_worker_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let worker_exact_state_record_worker_healthy = exact_state_record_worker_healthy.clone();
-        let exact_state_record_worker_panics = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker_exact_state_record_worker_panics = exact_state_record_worker_panics.clone();
-        let worker_observer = observer.clone();
-        let (durable_spill_tx, durable_spill_task) = start_durable_spill_worker(
-            worker_l3.clone(),
+        let shutdown_deadline = Arc::default();
+        let StartedRecordWorker {
+            radix,
+            exact_blobs,
+            inflight_records,
+            inflight_fills,
+            exact_state_record_queue_bytes,
+            exact_state_records_queued,
+            exact_state_records_dropped,
+            exact_state_records_pending,
+            admission_outstanding,
+            admission_best_effort_outstanding,
+            exact_state_record_worker_healthy,
+            exact_state_record_worker_panics,
+            exact_state_record_worker,
+            #[cfg(test)]
+            exact_state_worker_received,
+            #[cfg(test)]
+            exact_state_worker_pause,
+            #[cfg(test)]
+            l3_spill_worker_received,
+            #[cfg(test)]
+            l3_spill_worker_pause,
+        } = start_exact_record_worker(RecordWorkerConfig {
+            config,
+            resident: admitted.resident,
             worker_cachegen,
-            EXACT_STATE_RECORD_QUEUE_BYTES,
-            &config.stage_id,
-            #[cfg(test)]
-            worker_l3_spill_received,
-            #[cfg(test)]
-            worker_l3_spill_pause,
-        )?;
-        let worker_durable_spill_tx = durable_spill_tx.clone();
-        let exact_state_record_task = std::thread::Builder::new()
-            .name(format!("skippy-exact-cache-{}", config.stage_id))
-            .spawn(move || {
-                while let Ok(pending) = exact_state_record_rx.recv() {
-                    let fill_claim = pending.l3_fill_claim.clone();
-                    #[cfg(test)]
-                    worker_exact_state_worker_received
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    #[cfg(test)]
-                    while worker_exact_state_pause.load(std::sync::atomic::Ordering::Acquire) {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                    super::run_exact_state_record_job(
-                        super::ExactStateWorkerHandles {
-                            inflight_records: &worker_inflight_records,
-                            dropped: &worker_exact_state_records_dropped,
-                            pending_count: &worker_exact_state_records_pending,
-                            queue_bytes: &worker_exact_state_record_queue_bytes,
-                            worker_healthy: &worker_exact_state_record_worker_healthy,
-                            worker_panics: &worker_exact_state_record_worker_panics,
-                        },
-                        worker_observer.as_ref(),
-                        pending,
-                        |pending| {
-                            if admitted.resident
-                                && let (Some(l2), Some(digest)) =
-                                    (worker_l2.as_ref(), pending.l2_promotion_digest.as_deref())
-                            {
-                                // The native resident prefix already owns L1.
-                                // Publish only the bounded host-RAM mirror.
-                                let _ = l2.promote(
-                                    &pending.namespace,
-                                    &pending.token_ids,
-                                    digest,
-                                    &pending.payload,
-                                    &pending.extra,
-                                );
-                                return Ok(());
-                            }
-                            // The serving worker owns only L1/L2 publication.
-                            // Durable I/O runs on its own bounded fail-open
-                            // worker so an early page spill cannot head-of-line
-                            // block later page records needed by a repeat.
-                            let durable_spill = store_exact_radix_record_with_codec(
-                                &worker_radix,
-                                &worker_exact_blobs,
-                                exact_max_entries,
-                                exact_byte_limits,
-                                worker_l2.as_ref(),
-                                DurableRecordTarget {
-                                    l3: None,
-                                    cachegen_enabled: worker_cachegen,
-                                    #[cfg(test)]
-                                    before_l3_spill: None,
-                                },
-                                pending,
-                            )?;
-                            if let (Some(tx), Some(durable_spill)) =
-                                (worker_durable_spill_tx.as_ref(), durable_spill)
-                            {
-                                // L3 is a durability floor, not a serving
-                                // dependency. A saturated or stopped spill
-                                // worker must leave the valid L1 record alone.
-                                let _ = tx.try_send(durable_spill);
-                            }
-                            Ok(())
-                        },
-                    );
-                    if let Some(fill_claim) = fill_claim {
-                        // The filled entry is radix-resident now (or the
-                        // insert failed, and a re-fill is the right call
-                        // either way): release the claim.
-                        worker_inflight_fills
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&fill_claim);
-                    }
-                }
-            });
-        if exact_state_record_task.is_err()
-            && let Some(observer) = observer.as_ref()
-        {
-            observer.observe(KvLifecycleEvent::KvInitFailed);
-        }
-        let exact_state_record_task = exact_state_record_task?;
-        if let Some(observer) = observer.as_ref() {
-            observer.observe(KvLifecycleEvent::KvInitCompleted);
-        }
-        let shutdown_deadline: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
-        let exact_state_record_worker = Arc::new(super::ExactStateRecordWorker::new(
-            exact_state_record_tx,
-            exact_state_record_task,
-            durable_spill_task,
-            durable_spill_tx,
-            Arc::clone(&shutdown_deadline),
-        ));
+            exact_max_entries,
+            exact_byte_limits,
+            l3: l3.as_ref(),
+            l2: l2.as_ref(),
+            observer: observer.as_ref(),
+            shutdown_deadline: Arc::clone(&shutdown_deadline),
+        })?;
         let integration = Self {
             mode,
             payload,
@@ -475,6 +555,42 @@ impl KvStageIntegration {
 const DEFAULT_L3_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const DEFAULT_L3_MINIMUM_FREE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const L3_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+
+fn warn_cache_without_disk_tier(
+    config: &StageConfig,
+    cache_config: &StageKvCacheConfig,
+    has_resident_cache: bool,
+) {
+    if !has_resident_cache && cache_config.l2_max_bytes > 0 {
+        let _ = skippy_events::diagnostics::emit(
+            skippy_events::diagnostics::ServingDiagnostic::Warning {
+                message: "Skippy L2 host-RAM cache disabled for this model stage".to_string(),
+                context: Some(format!(
+                    "stage_id={} model_id={} reason=L2 requires an active L3 cache",
+                    config.stage_id, config.model_id
+                )),
+            },
+        );
+    }
+    // The per-model budget caps a model's share of the L3 root; with no
+    // disk tier there is no root and nothing for it to bound.
+    let model_disk_budget = cache_config
+        .persistence
+        .as_ref()
+        .and_then(|policy| policy.model_disk_budget);
+    if model_disk_budget.is_some() {
+        let _ = skippy_events::diagnostics::emit(
+            skippy_events::diagnostics::ServingDiagnostic::Warning {
+                message: "Skippy per-model disk cache budget inert for this model stage"
+                    .to_string(),
+                context: Some(format!(
+                    "stage_id={} model_id={} reason=the per-model disk budget requires the disk tier (--kv-cache-disk)",
+                    config.stage_id, config.model_id
+                )),
+            },
+        );
+    }
+}
 
 fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
     let Ok(root) = std::env::var("SKIPPY_L3_DIR") else {

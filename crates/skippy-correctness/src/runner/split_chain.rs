@@ -27,7 +27,9 @@ use super::{
         normalize_runtime_layer_end,
     },
     prediction_return::PredictionReturnListener,
-    single_step::{SingleStepCase, run_full_model_decode, run_single_step_with_baseline},
+    single_step::{
+        SingleStepCase, initial_stage0_decode, run_full_model_decode, run_single_step_with_baseline,
+    },
     stage_execution::{
         BinaryDecodeMessageArgs, CorrectnessTopologyStage, FullModelResult, PackageStageSpec,
         baseline_report, binary_decode_message, configure_child_logs, correctness_topology,
@@ -399,23 +401,95 @@ fn run_binary_chain(args: BinaryChainConfig) -> Result<BinaryChainResult> {
     };
     let stage0 = StageModel::open(&stage0_resolution.path, &stage0_config)
         .context("failed to open stage 0")?;
-    let tokens = stage0
-        .tokenize(&args.prompt, true)
-        .context("failed to tokenize prompt")?;
-    let token_id = *tokens.first().context("prompt produced no tokens")?;
-    let mut session0 = stage0
-        .create_session()
-        .context("failed to create stage 0 session")?;
-    let (_boundary_prediction, boundary) = session0
-        .decode_step_frame(token_id, None, 0)
-        .context("stage 0 failed to produce activation frame")?;
-    if boundary.payload.is_empty() {
-        bail!("stage 0 produced an empty activation frame");
-    }
+    let (mut session0, token_id, boundary) = initial_stage0_decode(&stage0, &args.prompt)?;
     let activation_width = activation_width(&boundary)?;
     let prediction_return = PredictionReturnListener::start()?;
     let stage0_endpoint = prediction_return.endpoint();
 
+    let (_stage2, _stage1, mut stream) = start_chain_workers(
+        &args,
+        &runtime_plans,
+        [stage1_spec, stage2_spec],
+        stage0_endpoint,
+    )?;
+    let request_id = 2;
+    let session_id = 2;
+    send_generation_config(&mut stream, request_id, session_id, 1)
+        .context("send binary chain generation config")?;
+    let message = binary_decode_message(BinaryDecodeMessageArgs {
+        token_id,
+        decode_step: 0,
+        source_stage_index: 0,
+        boundary: &boundary,
+        request_id,
+        session_id,
+    })?;
+    write_stage_message(&mut stream, &message).context("send binary chain decode")?;
+    let reply = prediction_return
+        .receive(Duration::from_secs(args.startup_timeout_secs))
+        .context("receive binary chain direct prediction reply")?;
+    ensure_reply_kind(&reply, WireReplyKind::PredictedToken)?;
+    let native_mtp = native_mtp_sideband_report(&reply);
+    let (second_predicted_token, native_mtp_verification_compute_us) =
+        if args.native_mtp_verification {
+            let verification_timer = Instant::now();
+            let (_boundary_prediction, second_boundary) = session0
+                .decode_step_frame(reply.predicted, None, 0)
+                .context("stage 0 failed to produce second chain activation frame")?;
+            let second_message = binary_decode_message(BinaryDecodeMessageArgs {
+                token_id: reply.predicted,
+                decode_step: 1,
+                source_stage_index: 0,
+                boundary: &second_boundary,
+                request_id,
+                session_id,
+            })?;
+            write_stage_message(&mut stream, &second_message)
+                .context("send second binary chain decode")?;
+            let second_reply = prediction_return
+                .receive(Duration::from_secs(args.startup_timeout_secs))
+                .context("receive second binary chain direct prediction reply")?;
+            ensure_reply_kind(&second_reply, WireReplyKind::PredictedToken)?;
+            (
+                Some(second_reply.predicted),
+                Some(elapsed_us(verification_timer)),
+            )
+        } else {
+            (None, None)
+        };
+    write_stage_message(&mut stream, &StageWireMessage::stop())
+        .context("send binary chain stop")?;
+
+    Ok(BinaryChainResult {
+        token_id,
+        predicted_token: reply.predicted,
+        second_predicted_token,
+        native_mtp,
+        native_mtp_verification_compute_us,
+        activation_width,
+        stage0_wire_payload_bytes: message.activation.len(),
+        stage0_payload_bytes: boundary.desc.payload_bytes,
+        split_layer_1: args.split_layer_1,
+        split_layer_2: args.split_layer_2,
+        layer_end: args.layer_end,
+        stage_models: vec![
+            stage0_resolution.report,
+            stage1_resolution.report,
+            stage2_resolution.report,
+        ],
+    })
+}
+
+fn start_chain_workers(
+    args: &BinaryChainConfig,
+    runtime_plans: &[skippy_runtime::GgufStageRuntimePlan],
+    [stage1_spec, stage2_spec]: [PackageStageSpec; 2],
+    stage0_endpoint: String,
+) -> Result<(
+    crate::support::ChildGuard,
+    crate::support::ChildGuard,
+    std::net::TcpStream,
+)> {
     let run_id = generate_run_id();
     let model_id = args.model_identity.model_id.clone();
     let stage1_config_path = temp_config_path_for(&run_id, "stage-1");
@@ -551,7 +625,7 @@ fn run_binary_chain(args: BinaryChainConfig) -> Result<BinaryChainResult> {
         .context("topology path is not valid UTF-8")?
         .to_string();
     let max_inflight = args.max_inflight.to_string();
-    let (_stage2, stage2_stream) =
+    let (stage2, stage2_stream) =
         spawn_stage_until_ready(args.stage2_bind_addr, args.startup_timeout_secs, || {
             let mut stage2_command =
                 crate::stage_process::command(&args.stage_server_bin, args.startup_timeout_secs);
@@ -572,7 +646,7 @@ fn run_binary_chain(args: BinaryChainConfig) -> Result<BinaryChainResult> {
         .context("stage 2 binary server did not become ready")?;
     drop(stage2_stream);
 
-    let (_stage1, mut stream) =
+    let (stage1, stream) =
         spawn_stage_until_ready(args.stage1_bind_addr, args.startup_timeout_secs, || {
             let mut stage1_command =
                 crate::stage_process::command(&args.stage_server_bin, args.startup_timeout_secs);
@@ -591,70 +665,5 @@ fn run_binary_chain(args: BinaryChainConfig) -> Result<BinaryChainResult> {
             stage1_command
         })
         .context("stage 1 binary server did not become ready")?;
-    let request_id = 2;
-    let session_id = 2;
-    send_generation_config(&mut stream, request_id, session_id, 1)
-        .context("send binary chain generation config")?;
-    let message = binary_decode_message(BinaryDecodeMessageArgs {
-        token_id,
-        decode_step: 0,
-        source_stage_index: 0,
-        boundary: &boundary,
-        request_id,
-        session_id,
-    })?;
-    write_stage_message(&mut stream, &message).context("send binary chain decode")?;
-    let reply = prediction_return
-        .receive(Duration::from_secs(args.startup_timeout_secs))
-        .context("receive binary chain direct prediction reply")?;
-    ensure_reply_kind(&reply, WireReplyKind::PredictedToken)?;
-    let native_mtp = native_mtp_sideband_report(&reply);
-    let (second_predicted_token, native_mtp_verification_compute_us) =
-        if args.native_mtp_verification {
-            let verification_timer = Instant::now();
-            let (_boundary_prediction, second_boundary) = session0
-                .decode_step_frame(reply.predicted, None, 0)
-                .context("stage 0 failed to produce second chain activation frame")?;
-            let second_message = binary_decode_message(BinaryDecodeMessageArgs {
-                token_id: reply.predicted,
-                decode_step: 1,
-                source_stage_index: 0,
-                boundary: &second_boundary,
-                request_id,
-                session_id,
-            })?;
-            write_stage_message(&mut stream, &second_message)
-                .context("send second binary chain decode")?;
-            let second_reply = prediction_return
-                .receive(Duration::from_secs(args.startup_timeout_secs))
-                .context("receive second binary chain direct prediction reply")?;
-            ensure_reply_kind(&second_reply, WireReplyKind::PredictedToken)?;
-            (
-                Some(second_reply.predicted),
-                Some(elapsed_us(verification_timer)),
-            )
-        } else {
-            (None, None)
-        };
-    write_stage_message(&mut stream, &StageWireMessage::stop())
-        .context("send binary chain stop")?;
-
-    Ok(BinaryChainResult {
-        token_id,
-        predicted_token: reply.predicted,
-        second_predicted_token,
-        native_mtp,
-        native_mtp_verification_compute_us,
-        activation_width,
-        stage0_wire_payload_bytes: message.activation.len(),
-        stage0_payload_bytes: boundary.desc.payload_bytes,
-        split_layer_1: args.split_layer_1,
-        split_layer_2: args.split_layer_2,
-        layer_end: args.layer_end,
-        stage_models: vec![
-            stage0_resolution.report,
-            stage1_resolution.report,
-            stage2_resolution.report,
-        ],
-    })
+    Ok((stage2, stage1, stream))
 }

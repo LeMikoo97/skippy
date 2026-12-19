@@ -83,6 +83,57 @@ fn manifest(root: &Path, config: &Value) -> std::path::PathBuf {
     fs::write(&path,serde_json::to_vec(&json!({"schema_version":1,"manifest_kind":"test-model-artifacts","artifacts":artifacts})).unwrap()).unwrap();
     path
 }
+fn native_manifest_baseline(xtask: &Path, root: &Path, reader: &Path) -> String {
+    let seed = root.join("seed.parquet");
+    fs::write(&seed, b"inert protocol fixture; not actual parquet").unwrap();
+    let generated = root.join("expected-manifest.json");
+    let launcher = root.join("manifest-launcher");
+    executable(
+        &launcher,
+        &format!(
+            "#!/bin/sh\nexport SKIPPY_TRAJECTORY_READER_BIN={}\nexec {} \"$@\"\n",
+            quote(reader.to_str().unwrap()),
+            quote(xtask.to_str().unwrap())
+        ),
+    );
+    let (ok, _, error) = call(
+        &launcher,
+        root,
+        &[
+            "automation".into(),
+            "agentic-prompt-manifest".into(),
+            "--dataset-file".into(),
+            seed.to_str().unwrap().into(),
+            "--dataset-revision".into(),
+            "a".repeat(40),
+            "--output".into(),
+            generated.to_str().unwrap().into(),
+            "--families".into(),
+            "1".into(),
+            "--requests-per-family".into(),
+            "2".into(),
+            "--min-isl".into(),
+            "1".into(),
+            "--max-isl".into(),
+            "20".into(),
+            "--min-turns".into(),
+            "1".into(),
+            "--source-dataset".into(),
+            "fixture".into(),
+        ],
+        "expected",
+    );
+    assert!(ok, "native manifest baseline failed: {error}");
+    let bytes = fs::read(generated).unwrap();
+    let produced: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(produced["prompts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        produced["metadata"]["selection"]["sources"],
+        json!(["fixture"])
+    );
+    digest(&bytes)
+}
+
 #[test]
 #[ignore = "requires separately built xtask plus tokenizers locked graph; no acquisition outside owned loopback"]
 fn actual_full_native_prefetch_acquires_four_families_exports_and_generates_manifest_and_readerless_skips()
@@ -104,54 +155,8 @@ fn actual_full_native_prefetch_acquires_four_families_exports_and_generates_mani
         let mut input: Value = serde_json::from_slice(&fs::read(&f.request).unwrap()).unwrap();
         let mut config = f.config;
         if !skip {
-            let seed = root.join("seed.parquet");
-            fs::write(&seed, b"inert protocol fixture; not actual parquet").unwrap();
-            let generated = root.join("expected-manifest.json");
-            let launcher = root.join("manifest-launcher");
-            executable(
-                &launcher,
-                &format!(
-                    "#!/bin/sh\nexport SKIPPY_TRAJECTORY_READER_BIN={}\nexec {} \"$@\"\n",
-                    quote(reader.to_str().unwrap()),
-                    quote(xtask.to_str().unwrap())
-                ),
-            );
-            let (ok, _, error) = call(
-                &launcher,
-                &root,
-                &[
-                    "automation".into(),
-                    "agentic-prompt-manifest".into(),
-                    "--dataset-file".into(),
-                    seed.to_str().unwrap().into(),
-                    "--dataset-revision".into(),
-                    "a".repeat(40),
-                    "--output".into(),
-                    generated.to_str().unwrap().into(),
-                    "--families".into(),
-                    "1".into(),
-                    "--requests-per-family".into(),
-                    "2".into(),
-                    "--min-isl".into(),
-                    "1".into(),
-                    "--max-isl".into(),
-                    "20".into(),
-                    "--min-turns".into(),
-                    "1".into(),
-                    "--source-dataset".into(),
-                    "fixture".into(),
-                ],
-                "expected",
-            );
-            assert!(ok, "native manifest baseline failed: {error}");
-            let bytes = fs::read(generated).unwrap();
-            let produced: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(produced["prompts"].as_array().unwrap().len(), 2);
-            assert_eq!(
-                produced["metadata"]["selection"]["sources"],
-                json!(["fixture"])
-            );
-            config["thoughtworks"]["selection"]["manifest_sha256"] = json!(digest(&bytes));
+            config["thoughtworks"]["selection"]["manifest_sha256"] =
+                json!(native_manifest_baseline(&xtask, &root, &reader));
         } else {
             input["model_keys"] = json!(["granite-h1-hybrid"]);
             for group in ["skip_dataset", "skip_tokenizers", "skip_vllm_configs"] {
@@ -202,43 +207,7 @@ fn actual_full_native_prefetch_acquires_four_families_exports_and_generates_mani
         assert!(ok, "actual finite prefetch refused: {error}");
         let receipt: Value =
             serde_json::from_slice(&fs::read(evidence.join("prefetch.json")).unwrap()).unwrap();
-        assert_eq!(
-            receipt["status"],
-            if skip {
-                "MATERIALIZED_SELECTED"
-            } else {
-                "MATERIALIZED"
-            }
-        );
-        assert!(receipt["error"].is_null());
-        assert_eq!(
-            receipt["helper_final"]["families"]
-                .as_array()
-                .unwrap()
-                .len(),
-            if skip { 1 } else { 4 }
-        );
-        assert_eq!(receipt["before-manifest-process-clean"], true);
-        assert_eq!(receipt["after-manifest-process-clean"], true);
-        if !skip {
-            assert_eq!(
-                receipt["manifest_sha256"],
-                config["thoughtworks"]["selection"]["manifest_sha256"]
-            );
-            assert!(root.join("owned/thoughtworks/manifest.json").is_file());
-            assert!(
-                root.join("owned/tokenizers/granite-h1-hybrid/model.safetensors")
-                    .is_file()
-            );
-            assert!(
-                !root
-                    .join("owned/tokenizers/granite-h1-hybrid/README.md")
-                    .exists()
-            );
-        } else {
-            assert!(!root.join("owned/thoughtworks").exists());
-            assert!(receipt["reader_sha256"].is_null());
-        }
+        assert_native_prefetch_receipt(&receipt, &config, &root, skip);
         let requests = peer.close();
         assert!(
             requests
@@ -252,5 +221,45 @@ fn actual_full_native_prefetch_acquires_four_families_exports_and_generates_mani
                 .all(|r| r.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
         );
         temp.close().unwrap();
+    }
+}
+
+fn assert_native_prefetch_receipt(receipt: &Value, config: &Value, root: &Path, skip: bool) {
+    assert_eq!(
+        receipt["status"],
+        if skip {
+            "MATERIALIZED_SELECTED"
+        } else {
+            "MATERIALIZED"
+        }
+    );
+    assert!(receipt["error"].is_null());
+    assert_eq!(
+        receipt["helper_final"]["families"]
+            .as_array()
+            .unwrap()
+            .len(),
+        if skip { 1 } else { 4 }
+    );
+    assert_eq!(receipt["before-manifest-process-clean"], true);
+    assert_eq!(receipt["after-manifest-process-clean"], true);
+    if !skip {
+        assert_eq!(
+            receipt["manifest_sha256"],
+            config["thoughtworks"]["selection"]["manifest_sha256"]
+        );
+        assert!(root.join("owned/thoughtworks/manifest.json").is_file());
+        assert!(
+            root.join("owned/tokenizers/granite-h1-hybrid/model.safetensors")
+                .is_file()
+        );
+        assert!(
+            !root
+                .join("owned/tokenizers/granite-h1-hybrid/README.md")
+                .exists()
+        );
+    } else {
+        assert!(!root.join("owned/thoughtworks").exists());
+        assert!(receipt["reader_sha256"].is_null());
     }
 }

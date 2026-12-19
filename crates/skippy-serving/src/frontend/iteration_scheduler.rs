@@ -484,6 +484,64 @@ struct SchedulerWorker {
     stopping: bool,
 }
 
+fn scheduler_batch_attributes(
+    config: &skippy_protocol::BatchConfig,
+    batch_tuning: BatchTuning,
+    kind: skippy_protocol::BatchPolicyKind,
+    batch_platform: BatchPlatform,
+) -> [(String, serde_json::Value); 12] {
+    [
+        (
+            "skippy.scheduler.batch_policy".to_string(),
+            json!(kind.as_str()),
+        ),
+        (
+            "skippy.scheduler.batch_platform".to_string(),
+            json!(batch_platform.as_str()),
+        ),
+        (
+            "skippy.scheduler.batch_decode_window_us".to_string(),
+            json!(batch_tuning.decode_window.as_micros()),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_window_per_token_us".to_string(),
+            json!(batch_tuning.prefill_window_per_token.as_micros()),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_window_max_ms".to_string(),
+            json!(batch_tuning.prefill_window_max.as_millis()),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_prompts".to_string(),
+            json!(batch_tuning.prefill_prompts),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_wait".to_string(),
+            json!(batch_tuning.prefill_wait),
+        ),
+        (
+            "skippy.scheduler.batch_mixing".to_string(),
+            json!(batch_tuning.mixing),
+        ),
+        (
+            "skippy.scheduler.batch_wait_sessions".to_string(),
+            json!(batch_tuning.wait_sessions),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_chunk".to_string(),
+            json!(config.prefill_chunk.map(PrefillChunk::as_str)),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_shared_tokens".to_string(),
+            json!(config.prefill_shared_tokens()),
+        ),
+        (
+            "skippy.scheduler.batch_checkpoint_align".to_string(),
+            json!(config.checkpoint_align),
+        ),
+    ]
+}
+
 impl IterationScheduler {
     pub(crate) fn direct_iteration_channel(&self) -> DirectIterationChannel {
         let (reply, result) = std_mpsc::sync_channel(1);
@@ -593,7 +651,7 @@ impl IterationScheduler {
             .max(MIN_COMMAND_QUEUE_CAPACITY);
         telemetry.emit(
             "stage.scheduler_start",
-            BTreeMap::from([
+            [
                 ("skippy.scheduler.safe_mode".to_string(), json!(safe_mode)),
                 (
                     "skippy.scheduler.command_queue_capacity".to_string(),
@@ -612,58 +670,18 @@ impl IterationScheduler {
                     json!(mixed_prefill_decode),
                 ),
                 (
-                    "skippy.scheduler.batch_policy".to_string(),
-                    json!(batch_policy.kind().as_str()),
-                ),
-                (
-                    "skippy.scheduler.batch_platform".to_string(),
-                    json!(batch_platform.as_str()),
-                ),
-                (
-                    "skippy.scheduler.batch_decode_window_us".to_string(),
-                    json!(batch_tuning.decode_window.as_micros()),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_window_per_token_us".to_string(),
-                    json!(batch_tuning.prefill_window_per_token.as_micros()),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_window_max_ms".to_string(),
-                    json!(batch_tuning.prefill_window_max.as_millis()),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_prompts".to_string(),
-                    json!(batch_tuning.prefill_prompts),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_wait".to_string(),
-                    json!(batch_tuning.prefill_wait),
-                ),
-                (
-                    "skippy.scheduler.batch_mixing".to_string(),
-                    json!(batch_tuning.mixing),
-                ),
-                (
-                    "skippy.scheduler.batch_wait_sessions".to_string(),
-                    json!(batch_tuning.wait_sessions),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_chunk".to_string(),
-                    json!(config.batch.prefill_chunk.map(PrefillChunk::as_str)),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_shared_tokens".to_string(),
-                    json!(config.batch.prefill_shared_tokens()),
-                ),
-                (
-                    "skippy.scheduler.batch_checkpoint_align".to_string(),
-                    json!(config.batch.checkpoint_align),
-                ),
-                (
                     "skippy.scheduler.cache_policy".to_string(),
                     json!("weighted_lpm_aging_dfs_waiting_prefix"),
                 ),
-            ]),
+            ]
+            .into_iter()
+            .chain(scheduler_batch_attributes(
+                &config.batch,
+                batch_tuning,
+                batch_policy.kind(),
+                batch_platform,
+            ))
+            .collect(),
         );
         let (commands, receiver) = std_mpsc::sync_channel(command_queue_capacity);
         let direct_sessions = Arc::new(DirectSessions::default());

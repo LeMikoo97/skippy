@@ -126,7 +126,7 @@ embedding-consumer-qualify *args:
 
 lint: llama-prepare
     @cargo fmt --all --check
-    @cargo clippy --workspace --all-targets -- -D warnings
+    @CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets -- -D warnings
 
 # Dependency advisories (needs cargo-deny).
 deny:

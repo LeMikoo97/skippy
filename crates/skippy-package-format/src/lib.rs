@@ -1561,6 +1561,17 @@ fn validate_generation_profile(
             validate_nonempty(&format!("{base}.stop[{index}]"), value, issues);
         }
     }
+    validate_generation_sampling_bounds(&base, profile, issues);
+    validate_generation_sampler_parameters(&base, profile, issues);
+    validate_generation_sampler_configuration(&base, profile, issues);
+    validate_generation_provenance(&base, &profile.provenance, issues);
+}
+
+fn validate_generation_sampling_bounds(
+    base: &str,
+    profile: &GenerationProfile,
+    issues: &mut Vec<ValidationIssue>,
+) {
     for (field, value) in [
         ("temperature", profile.temperature),
         ("top_p", profile.top_p),
@@ -1620,6 +1631,13 @@ fn validate_generation_profile(
             );
         }
     }
+}
+
+fn validate_generation_sampler_parameters(
+    base: &str,
+    profile: &GenerationProfile,
+    issues: &mut Vec<ValidationIssue>,
+) {
     if profile.temperature.is_some_and(|value| value < 0.0) {
         push_issue(
             issues,
@@ -1697,6 +1715,13 @@ fn validate_generation_profile(
             );
         }
     }
+}
+
+fn validate_generation_sampler_configuration(
+    base: &str,
+    profile: &GenerationProfile,
+    issues: &mut Vec<ValidationIssue>,
+) {
     if let Some(samplers) = &profile.samplers {
         for (index, sampler) in samplers.iter().enumerate() {
             validate_nonempty(&format!("{base}.samplers[{index}]"), sampler, issues);
@@ -1779,7 +1804,6 @@ fn validate_generation_profile(
             }
         }
     }
-    validate_generation_provenance(&base, &profile.provenance, issues);
 }
 
 fn validate_generation_provenance(
@@ -1925,6 +1949,55 @@ fn validate_proposer(
     }
 }
 
+fn validate_strategy_window_policy(
+    name: &str,
+    window: Option<&WindowPolicy>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let Some(window) = window else { return };
+    let base = format!("generation.speculative_decoding.strategies[{name}].window_policy");
+    if window.default.trim().is_empty() {
+        push_issue(
+            issues,
+            ValidationCode::InvalidGenerationValue,
+            format!("{base}.default"),
+            "window_policy.default must not be empty",
+        );
+    }
+    if window.initial_window == 0 || window.min_window == 0 || window.max_window == 0 {
+        push_issue(
+            issues,
+            ValidationCode::InvalidGenerationValue,
+            base.as_str(),
+            "window_policy windows must be greater than zero",
+        );
+    }
+    if window.pipeline_depth == Some(0) {
+        push_issue(
+            issues,
+            ValidationCode::InvalidGenerationValue,
+            format!("{base}.pipeline_depth"),
+            "window_policy.pipeline_depth must be greater than zero",
+        );
+    }
+    if window.min_window > window.max_window {
+        push_issue(
+            issues,
+            ValidationCode::InvalidGenerationValue,
+            base.as_str(),
+            "window_policy min_window must not exceed max_window",
+        );
+    }
+    if window.initial_window < window.min_window || window.initial_window > window.max_window {
+        push_issue(
+            issues,
+            ValidationCode::InvalidGenerationValue,
+            base.as_str(),
+            "window_policy initial_window must lie within min_window..max_window",
+        );
+    }
+}
+
 fn validate_strategy(
     name: &str,
     strategy: &StrategySpec,
@@ -1964,57 +2037,6 @@ fn validate_strategy(
             }
         }
     };
-    let validate_window_policy =
-        |window_policy: &Option<WindowPolicy>, issues: &mut Vec<ValidationIssue>| {
-            if let Some(window) = window_policy {
-                if window.default.trim().is_empty() {
-                    push_issue(
-                        issues,
-                        ValidationCode::InvalidGenerationValue,
-                        format!(
-                            "generation.speculative_decoding.strategies[{name}].window_policy.default"
-                        ),
-                        "window_policy.default must not be empty",
-                    );
-                }
-                if window.initial_window == 0 || window.min_window == 0 || window.max_window == 0 {
-                    push_issue(
-                        issues,
-                        ValidationCode::InvalidGenerationValue,
-                        format!("generation.speculative_decoding.strategies[{name}].window_policy"),
-                        "window_policy windows must be greater than zero",
-                    );
-                }
-                if window.pipeline_depth == Some(0) {
-                    push_issue(
-                        issues,
-                        ValidationCode::InvalidGenerationValue,
-                        format!(
-                            "generation.speculative_decoding.strategies[{name}].window_policy.pipeline_depth"
-                        ),
-                        "window_policy.pipeline_depth must be greater than zero",
-                    );
-                }
-                if window.min_window > window.max_window {
-                    push_issue(
-                        issues,
-                        ValidationCode::InvalidGenerationValue,
-                        format!("generation.speculative_decoding.strategies[{name}].window_policy"),
-                        "window_policy min_window must not exceed max_window",
-                    );
-                }
-                if window.initial_window < window.min_window
-                    || window.initial_window > window.max_window
-                {
-                    push_issue(
-                        issues,
-                        ValidationCode::InvalidGenerationValue,
-                        format!("generation.speculative_decoding.strategies[{name}].window_policy"),
-                        "window_policy initial_window must lie within min_window..max_window",
-                    );
-                }
-            }
-        };
     match &strategy.kind {
         StrategyKind::NativeMtp {
             proposer,
@@ -2022,7 +2044,7 @@ fn validate_strategy(
             layer_indices,
             window_policy,
         } => {
-            validate_window_policy(window_policy, issues);
+            validate_strategy_window_policy(name, window_policy.as_ref(), issues);
             match (
                 proposer,
                 prediction_depth.is_some(),
@@ -2087,14 +2109,14 @@ fn validate_strategy(
             proposer,
             window_policy,
         } => {
-            validate_window_policy(window_policy, issues);
+            validate_strategy_window_policy(name, window_policy.as_ref(), issues);
             require_proposer("proposer", proposer, &["ngram-cache"], issues);
         }
         StrategyKind::NgramSuffix {
             proposer,
             window_policy,
         } => {
-            validate_window_policy(window_policy, issues);
+            validate_strategy_window_policy(name, window_policy.as_ref(), issues);
             require_proposer("proposer", proposer, &["ngram-suffix"], issues);
         }
         StrategyKind::Dflash { proposers: names } => {
@@ -2114,7 +2136,7 @@ fn validate_strategy(
             extension_policy,
             window_policy,
         } => {
-            validate_window_policy(window_policy, issues);
+            validate_strategy_window_policy(name, window_policy.as_ref(), issues);
             if extension_policy.max_tokens == 0 {
                 push_issue(
                     issues,
