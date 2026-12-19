@@ -203,8 +203,9 @@ impl StageOpenAiBackend {
                 )
             },
         );
-        let generation_succeeded = result.is_ok();
-        if receipt.cancelled {
+        let cancelled = receipt.cancelled || is_cancelled_error(&result);
+        let completed = result.is_ok() || cancelled;
+        if cancelled {
             lifecycle.mark_cancelled();
         }
         complete_generation_before_cleanup(
@@ -219,16 +220,18 @@ impl StageOpenAiBackend {
                             agent_session_id: ids.agent_session_id.as_deref(),
                             prompt_token_ids: receipt_prompt_token_ids.unwrap_or_default(),
                             observation: receipt.observation,
-                            cancelled: receipt.cancelled,
-                            model_generation_elapsed: receipt.model_generation_elapsed,
+                            cancelled,
+                            model_generation_elapsed: receipt
+                                .model_generation_elapsed
+                                .or_else(|| cancelled.then_some(std::time::Duration::ZERO)),
                             frontend_request_id: ids.frontend_request_id,
                         },
-                        generation_succeeded,
+                        completed,
                     )
                 } else {
                     Ok(())
                 };
-                lifecycle.finish(generation_succeeded);
+                lifecycle.finish(completed);
                 receipt_result
             },
             || session_cleanup.cleanup(),
@@ -413,56 +416,65 @@ impl StageOpenAiBackend {
         let mut post_prefill_hook_checked = false;
         let mut last_mid_generation_hook_at = None;
 
-        while decoded_tokens < execution.max_tokens as usize {
-            if execution
-                .cancellation
-                .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
-            {
-                receipt.cancelled = true;
-                break;
-            }
-            if let Some(injected_current) = self.maybe_run_generation_hooks(
-                execution.session_id,
-                &mut hook_request,
-                execution.hook_runtime.as_ref(),
-                decoded_tokens,
-                &mut post_prefill_hook_checked,
-                &mut last_mid_generation_hook_at,
-                token_signal.take(),
-                signal_window.take(),
-            )? {
-                current = injected_current;
-                continue;
-            }
-            if let Some(observation) = receipt.observation.as_mut() {
-                observation.record_token(current, ids.request_started_at.elapsed());
-            }
-            commit_batcher.commit(current, ids.request_started_at.elapsed());
-            lifecycle.commit(current, ids.request_started_at.elapsed());
-            self.generation_limit.record_output_token();
-            if collector.push_token(current)? == TokenControl::Stop {
-                if let Some(observation) = receipt.observation.as_mut() {
-                    observation.mark_callback_stop();
+        let decode_result = (|| -> InferenceResult<()> {
+            while decoded_tokens < execution.max_tokens as usize {
+                if execution
+                    .cancellation
+                    .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
+                {
+                    receipt.cancelled = true;
+                    break;
                 }
-                lifecycle.mark_callback_stop();
+                if let Some(injected_current) = self.maybe_run_generation_hooks(
+                    execution.session_id,
+                    &mut hook_request,
+                    execution.hook_runtime.as_ref(),
+                    decoded_tokens,
+                    &mut post_prefill_hook_checked,
+                    &mut last_mid_generation_hook_at,
+                    token_signal.take(),
+                    signal_window.take(),
+                )? {
+                    current = injected_current;
+                    continue;
+                }
+                if let Some(observation) = receipt.observation.as_mut() {
+                    observation.record_token(current, ids.request_started_at.elapsed());
+                }
+                commit_batcher.commit(current, ids.request_started_at.elapsed());
+                lifecycle.commit(current, ids.request_started_at.elapsed());
+                self.generation_limit.record_output_token();
+                if collector.push_token(current)? == TokenControl::Stop {
+                    if let Some(observation) = receipt.observation.as_mut() {
+                        observation.mark_callback_stop();
+                    }
+                    lifecycle.mark_callback_stop();
+                    decoded_tokens += 1;
+                    break;
+                }
                 decoded_tokens += 1;
-                break;
-            }
-            decoded_tokens += 1;
-            if decoded_tokens >= execution.max_tokens as usize {
-                break;
-            }
+                if decoded_tokens >= execution.max_tokens as usize {
+                    break;
+                }
 
-            let next =
-                self.decode_local_media_step(&execution, current, decoded_tokens, &mut metrics)?;
-            current = next.token;
-            token_signal = next.token_signal;
-            signal_window = next.signal_window;
-        }
+                let next = self.decode_local_media_step(
+                    &execution,
+                    current,
+                    decoded_tokens,
+                    &mut metrics,
+                )?;
+                current = next.token;
+                token_signal = next.token_signal;
+                signal_window = next.signal_window;
+            }
+            Ok(())
+        })();
         // Before any terminal, so the final partial batch publishes
         // ahead of `finished`/`abort` rather than being rejected as
         // settled behind it.
         commit_batcher.flush();
+        receipt.model_generation_elapsed = Some(decode_timer.start_instant.elapsed());
+        decode_result?;
         let mut attrs = self.openai_attrs(ids);
         attrs.insert(
             "llama_stage.decode_token_count".to_string(),
@@ -502,7 +514,6 @@ impl StageOpenAiBackend {
                 stats,
             );
         }
-        receipt.model_generation_elapsed = Some(decode_timer.start_instant.elapsed());
         self.emit_openai_summary("stage.openai_decode", decode_timer, attrs);
         Ok(())
     }

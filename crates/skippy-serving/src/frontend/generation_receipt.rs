@@ -875,6 +875,13 @@ fn record_generation_receipt(
     Ok(())
 }
 
+pub(crate) fn is_cancelled_error<T>(result: &InferenceResult<T>) -> bool {
+    matches!(
+        result,
+        Err(error) if error.kind() == skippy_inference_api::InferenceErrorKind::Cancelled
+    )
+}
+
 pub(crate) fn complete_generation_before_cleanup<T>(
     generation_result: InferenceResult<T>,
     deliver_receipt: impl FnOnce() -> InferenceResult<()>,

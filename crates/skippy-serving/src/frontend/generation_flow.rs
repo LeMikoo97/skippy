@@ -21,6 +21,7 @@ use crate::frontend::generation::emulation_generation_active;
 use crate::frontend::generation_commit_batcher::GenerationCommitBatcher;
 use crate::frontend::generation_receipt::GenerationLifecycleState;
 use crate::frontend::generation_receipt::complete_generation_before_cleanup;
+use crate::frontend::generation_receipt::is_cancelled_error;
 use crate::frontend::local_generation::LocalGenerationReceiptFinalization;
 use crate::frontend::request::wire_sampling_config;
 use crate::frontend::util::openai_backend_error;
