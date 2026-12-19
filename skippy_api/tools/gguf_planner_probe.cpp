@@ -29,6 +29,9 @@
 
 #include "llama/model_inventory.h"
 #include "probe_arguments.h"
+#include "skippy/narrow.h"
+
+#include <ranges>
 
 namespace {
 
@@ -43,7 +46,7 @@ template <typename F> double milliseconds(F&& work) {
 
 double microseconds(std::size_t iterations, const std::function<void()>& work) {
     const auto start = std::chrono::steady_clock::now();
-    for (std::size_t index = 0; index < iterations; ++index)
+    for ([[maybe_unused]] const std::size_t index : std::views::iota(std::size_t{0}, iterations))
         work();
     const auto stop = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::micro>(stop - start).count() /
@@ -95,10 +98,15 @@ int main(
     std::vector<skippy::PackageTensor> tensors;
     tensors.reserve(inventory->size());
     for (const TensorInfo& info : *inventory) {
+        const auto ggml_type = skippy::narrow<std::int32_t>(info.type);
+        if (!ggml_type) {
+            std::cerr << "tensor ggml_type out of int32 range\n";
+            return 2;
+        }
         skippy::PackageTensor tensor;
         tensor.id = skippy::TensorId{info.name};
         tensor.native_name = info.name;
-        tensor.ggml_type = static_cast<std::int32_t>(info.type);
+        tensor.ggml_type = *ggml_type;
         tensor.dimension_count = info.dimension_count;
         tensor.dimensions = info.dimensions;
         tensor.data_offset = info.offset;
@@ -256,8 +264,10 @@ int main(
             config.activation_export_bindings =
                 export_bindings.empty() ? nullptr : export_bindings.data();
 
+            // NOLINTBEGIN(skippy-no-raw-pointer): C ABI out-parameters for skippy_model_open probe
             skippy_model* model = nullptr;
             skippy_error* error = nullptr;
+            // NOLINTEND(skippy-no-raw-pointer)
             const auto start_ms = std::chrono::steady_clock::now();
             const auto status = skippy_model_open(path.c_str(), &config, &model, &error);
             const double open_ms = std::chrono::duration<double, std::milli>(
@@ -273,7 +283,8 @@ int main(
                           << config.layer_start << ", " << config.layer_end << ")\n";
                 if (const auto freed = skippy_model_free(model, nullptr);
                     freed != SKIPPY_STATUS_OK) {
-                    std::cout << "staged free: status " << static_cast<int>(freed) << "\n";
+                    const int code = static_cast<int>(freed); // bounded by skippy_status (0..7)
+                    std::cout << "staged free: status " << code << "\n";
                 }
             }
         }
@@ -283,7 +294,7 @@ int main(
     // inventory, identity and realize; the second is a cache hit.
     {
         const auto start = std::chrono::steady_clock::now();
-        static skippy::llama::LlamaBackend probe_backend;
+        skippy::llama::LlamaBackend probe_backend;
         auto first_lease = probe_backend.plan_model_stages(
             path, std::array<skippy::LayerRange, 1>{
                       skippy::LayerRange{.start = 0, .end = static_cast<std::int32_t>(layers)},

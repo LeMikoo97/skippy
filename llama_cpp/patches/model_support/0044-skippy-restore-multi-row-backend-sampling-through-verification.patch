@@ -1,0 +1,1410 @@
+From 93dc71d2864ac4366378625582e7df269272ec19 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 14 Dec 2026 00:53:17 -0600
+Subject: [PATCH] Restore multi-row backend sampling for verify
+
+Keep supported greedy backend samplers attached through speculative
+verification instead of retiring them on every verification window.
+Size per-sequence backend output capacity from the planned rollback
+window width (clamped to n_ubatch and 64) and omit unused host logits,
+probs, and candidate buffers when only sampled tokens are consumed.
+
+- Add skippy_context_init_options::sampling_token_only so Skippy
+  contexts allocate and copy only sampled tokens during backend
+  sampling while keeping upstream llama.cpp callers unchanged.
+- Enforce full-backend offload inside llama_context::set_sampler via
+  llama_sampler_chain_backend_init_full when sampling_token_only is
+  set, rejecting partial chains before mutating sampling.samplers or
+  scheduling a reserve and rolling back chain flags for CPU fallback.
+- Reset dist's graph-local transactional draw counters in
+  llama_sampler_dist_clone and validate logit_bias token bounds,
+  uniqueness, and NaN values in llama_sampler_logit_bias_backend_init.
+- Gate multi-row backend offload to greedy-equivalent chains until 2D
+  batched backend sampling lands, avoiding unbatched 1D stochastic GPU
+  launch/VRAM regressions while preserving full multi-row greedy gains.
+- Extract skippy_retire_backend_sampling_for_logprobs across all
+  sampled decode/prefill/verify paths, guard verify sampler prep
+  inside try/catch, and cover multi-row greedy verify, stochastic CPU
+  equivalence, grammar, reasoning budgets, logprobs, transactional dist
+  cloning, OOB/duplicate logit_bias, partial chains, and ubatch clamps
+  in skippy-backend-sample-capacity.
+---
+ src/llama-context.cpp                        | 105 ++--
+ src/llama-context.h                          |  10 +-
+ src/llama-cparams.h                          |   1 +
+ src/llama-sampler.cpp                        |  99 +++-
+ src/llama-sampler.h                          |   4 +
+ src/skippy/execution-batch.cpp               |   6 +
+ src/skippy/execution-single.cpp              |  33 +-
+ src/skippy/model_loading.cpp                 |  26 +-
+ src/skippy/runtime_types.h                   |   8 +-
+ src/skippy/sampling.cpp                      | 130 ++++-
+ src/skippy/sampling_internal.h               |   9 +
+ src/skippy/state.cpp                         |   1 +
+ src/skippy/tests/backend_sample_capacity.cpp | 517 +++++++++++++++++++
+ src/skippy/verification.cpp                  |   6 +-
+ 14 files changed, 864 insertions(+), 91 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c96d5b286..a05fc4a75 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -189,7 +189,8 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+ llama_context::llama_context(
+         const llama_model & model,
+               llama_context_params params,
+-        const skippy_graph_build_inputs & graph_build_inputs) :
++        const skippy_graph_build_inputs & graph_build_inputs,
++        const skippy_context_init_options & init_options) :
+     model(model),
+     graph_build_inputs(graph_build_inputs),
+     cvec(std::make_unique<llama_adapter_cvec>()),
+@@ -398,6 +399,7 @@ llama_context::llama_context(
+     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
++    cparams.sampling_token_only = init_options.sampling_token_only;
+ 
+     // Initialize backend samplers here so they are part of the sampling graph
+     // before the reserve passes run later in this function. This avoids a later
+@@ -1883,7 +1885,17 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+     if (sampler && can_offload) {
+         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
+ 
+-        sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
++        if (cparams.sampling_token_only) {
++            if (!llama_sampler_chain_backend_init_full(sampler, buft, cparams.n_outputs_max_per_seq)) {
++                if (sampling.samplers.count(seq_id) > 0) {
++                    sched_need_reserve = true;
++                }
++                sampling.samplers.erase(seq_id);
++                return false;
++            }
++        } else {
++            sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
++        }
+ 
+         sampling.samplers[seq_id] = sampler;
+ 
+@@ -2952,8 +2964,13 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     // Allocate backend sampling output buffers if there are backend samplers configured.
+     const bool has_sampling = !sampling.samplers.empty();
+     if (has_sampling) {
+-        backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
+-        backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
++        if (cparams.sampling_token_only) {
++            backend_float_count = 0;
++            backend_token_count = n_outputs_max;                    // sampled only
++        } else {
++            backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
++            backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
++        }
+     }
+ 
+     if (output_ids.empty()) {
+@@ -3027,28 +3044,38 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     }
+ 
+     if (has_sampling) {
+-        sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+-        offset += sampling.logits.size * sizeof(float);
++        if (cparams.sampling_token_only) {
++            sampling.logits     = {nullptr, 0};
++            sampling.probs      = {nullptr, 0};
++            sampling.candidates = {nullptr, 0};
++
++            sampling.logits_count.clear();
++            sampling.probs_count.clear();
++            sampling.candidates_count.clear();
++        } else {
++            sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
++            offset += sampling.logits.size * sizeof(float);
+ 
+-        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+-        offset += sampling.probs.size * sizeof(float);
++            sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
++            offset += sampling.probs.size * sizeof(float);
+ 
+-        sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
+-        offset += sampling.sampled.size * sizeof(llama_token);
++            sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
++            offset += sampling.candidates.size * sizeof(llama_token);
+ 
+-        sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+-        offset += sampling.candidates.size * sizeof(llama_token);
++            // The count vectors keep track of the actual number of logits/probs/candidates
++            // copied from the backend for each output row.
+ 
+-        // The count vectors keep track of the actual number of logits/probs/candidates
+-        // copied from the backend for each output row.
++            sampling.logits_count.resize(n_outputs_max);
++            sampling.probs_count.resize(n_outputs_max);
++            sampling.candidates_count.resize(n_outputs_max);
+ 
+-        sampling.logits_count.resize(n_outputs_max);
+-        sampling.probs_count.resize(n_outputs_max);
+-        sampling.candidates_count.resize(n_outputs_max);
++            std::fill(sampling.logits_count.begin(),     sampling.logits_count.end(),     0);
++            std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
++            std::fill(sampling.candidates_count.begin(), sampling.candidates_count.end(), 0);
++        }
+ 
+-        std::fill(sampling.logits_count.begin(),     sampling.logits_count.end(),     0);
+-        std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
+-        std::fill(sampling.candidates_count.begin(), sampling.candidates_count.end(), 0);
++        sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
++        offset += sampling.sampled.size * sizeof(llama_token);
+ 
+         std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
+     } else {
+@@ -3140,30 +3167,29 @@ void llama_context::output_reorder() {
+         }
+ 
+         if (!sampling.samplers.empty()) {
+-            assert(sampling.logits.size > 0);
+-            assert(sampling.probs.size > 0);
+-            assert(sampling.candidates.size > 0);
+             assert(sampling.sampled.size > 0);
+-            assert(sampling.logits_count.size() > 0);
+-            assert(sampling.probs_count.size() > 0);
+-            assert(sampling.candidates_count.size() > 0);
++            std::swap(sampling.sampled.data[i0], sampling.sampled.data[i1]);
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
+-                std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
++            if (sampling.logits.size > 0) {
++                for (uint64_t k = 0; k < n_vocab; ++k) {
++                    std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
++                }
++                std::swap(sampling.logits_count[i0], sampling.logits_count[i1]);
+             }
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
+-                std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
++            if (sampling.probs.size > 0) {
++                for (uint64_t k = 0; k < n_vocab; ++k) {
++                    std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
++                }
++                std::swap(sampling.probs_count[i0], sampling.probs_count[i1]);
+             }
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
+-                std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
++            if (sampling.candidates.size > 0) {
++                for (uint64_t k = 0; k < n_vocab; ++k) {
++                    std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
++                }
++                std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+             }
+-
+-            std::swap(sampling.sampled.data[i0],     sampling.sampled.data[i1]);
+-            std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);
+-            std::swap(sampling.probs_count[i0],      sampling.probs_count[i1]);
+-            std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+         }
+     }
+ 
+@@ -5017,7 +5043,8 @@ llama_context_params llama_context_default_params() {
+ llama_context * llama_init_from_model_with_graph_inputs(
+         llama_model * model,
+         llama_context_params params,
+-        const skippy_graph_build_inputs & graph_build_inputs) {
++        const skippy_graph_build_inputs & graph_build_inputs,
++        const skippy_context_init_options & init_options) {
+     if (!model) {
+         LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
+         return nullptr;
+@@ -5147,7 +5174,7 @@ llama_context * llama_init_from_model_with_graph_inputs(
+     }
+ 
+     try {
+-        auto * ctx = new llama_context(*model, params, graph_build_inputs);
++        auto * ctx = new llama_context(*model, params, graph_build_inputs, init_options);
+         const auto & cparams = ctx->get_cparams();
+ 
+         if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_YARN && cparams.rope_freq_scale != model->hparams.rope_freq_scale_train) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 4b9e2b2a3..c0f042309 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -40,12 +40,17 @@ int64_t llama_decode_input_width(
+         const llama_hparams & hparams, llm_arch arch, llama_context_type ctx_type,
+         bool has_embeddings);
+ 
++struct skippy_context_init_options {
++    bool sampling_token_only = false;
++};
++
+ int skippy_external_decode_observe(llama_context * ctx, const llama_batch & batch);
+ skippy_graph_build_inputs skippy_external_decode_build_inputs(llama_context * ctx);
+ llama_context * llama_init_from_model_with_graph_inputs(
+         llama_model * model,
+         llama_context_params params,
+-        const skippy_graph_build_inputs & graph_build_inputs);
++        const skippy_graph_build_inputs & graph_build_inputs,
++        const skippy_context_init_options & init_options = {});
+ 
+ // "memory" as in abstract memory for the context
+ struct llama_memory_i;
+@@ -102,7 +107,8 @@ struct llama_context {
+     llama_context(
+             const llama_model & model,
+                   llama_context_params params,
+-            const skippy_graph_build_inputs & graph_build_inputs = {});
++            const skippy_graph_build_inputs & graph_build_inputs = {},
++            const skippy_context_init_options & init_options = {});
+ 
+     ~llama_context();
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 1c5f058ed..fcfdc3845 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -18,6 +18,7 @@ struct llama_cparams {
+     uint32_t n_rs_resident;   // recurrent-state cells beyond n_seq_max, for sequences that do not run
+     uint32_t n_outputs_max;   // max outputs supported by the context
+     uint32_t n_outputs_max_per_seq;
++    bool     sampling_token_only; // copy only sampled token ids from backend samplers, skipping logits/probs/candidates
+     int32_t  n_threads;       // number of threads to use for generation
+     int32_t  n_threads_batch; // number of threads to use for batch processing
+ 
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index 8dedb8c5c..87a65cc8f 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -583,6 +583,7 @@ static void llama_sampler_backend_copy_state(const struct llama_sampler * src, s
+ struct llama_sampler_backend_probe {
+     ggml_context_ptr ctx;
+     ggml_cgraph * gf;
++    bool produces_sampled;
+ };
+ 
+ static llama_sampler_backend_probe llama_sampler_backend_probe_graph(
+@@ -626,7 +627,7 @@ static llama_sampler_backend_probe llama_sampler_backend_probe_graph(
+         sampler->iface->backend_reset(sampler);
+     }
+ 
+-    return { std::move(ctx_ptr), gf };
++    return { std::move(ctx_ptr), gf, data.sampled != nullptr };
+ }
+ 
+ static uint32_t llama_sampler_backend_probe_n_nodes(const llama_sampler_backend_probe & probe) {
+@@ -1247,16 +1248,17 @@ static struct llama_sampler * llama_sampler_dist_clone(const struct llama_sample
+     const auto * ctx = (const llama_sampler_dist *) smpl->ctx;
+     auto * result = llama_sampler_init_dist(ctx->seed);
+ 
+-    // copy the state
++    // copy the state; graph-local transactional draw counters belong to the
++    // backend graph that generated them and must not carry onto a CPU clone.
+     {
+         auto * result_ctx = (llama_sampler_dist *) result->ctx;
+ 
+         result_ctx->seed_cur                  = ctx->seed_cur;
+         result_ctx->rng                       = ctx->rng;
+-        result_ctx->backend_transactional     = ctx->backend_transactional;
+-        result_ctx->rng_backend               = ctx->rng_backend;
+-        result_ctx->n_backend_draws_generated = ctx->n_backend_draws_generated;
+-        result_ctx->n_backend_draws_committed = ctx->n_backend_draws_committed;
++        result_ctx->backend_transactional     = false;
++        result_ctx->rng_backend               = ctx->rng;
++        result_ctx->n_backend_draws_generated = 0;
++        result_ctx->n_backend_draws_committed = 0;
+     }
+ 
+     return result;
+@@ -1275,7 +1277,7 @@ static bool llama_sampler_dist_backend_init(
+     const bool res = llama_sampler_backend_support(smpl, buft);
+ 
+     sctx->init(res);
+-    sctx->backend_transactional = n_outputs_max_per_seq > 1;
++    sctx->backend_transactional = res && n_outputs_max_per_seq > 1;
+     sctx->rng_backend = sctx->rng;
+     sctx->n_backend_draws_generated = 0;
+     sctx->n_backend_draws_committed = 0;
+@@ -1447,6 +1449,60 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
+     }
+ }
+ 
++static void llama_sampler_chain_clear_backend(struct llama_sampler_chain * chain) {
++    for (auto & entry : chain->samplers) {
++        entry.is_backend = false;
++        if (entry.ptr != nullptr && entry.ptr->iface == &llama_sampler_dist_i) {
++            auto * dist_ctx = (llama_sampler_dist *) entry.ptr->ctx;
++            dist_ctx->backend_transactional = false;
++            dist_ctx->rng_backend = dist_ctx->rng;
++            dist_ctx->n_backend_draws_generated = 0;
++            dist_ctx->n_backend_draws_committed = 0;
++        }
++    }
++    chain->is_init = false;
++    chain->n_nodes = 0;
++}
++
++bool llama_sampler_chain_backend_init_full(
++        struct llama_sampler       * smpl,
++        ggml_backend_buffer_type_t   buft,
++        uint32_t                     n_outputs_max_per_seq) {
++    if (smpl == nullptr || smpl->iface != &llama_sampler_chain_i) {
++        return false;
++    }
++
++    auto * chain = (llama_sampler_chain *) smpl->ctx;
++    if (chain->is_init || chain->samplers.empty()) {
++        return false;
++    }
++
++    // Fast pre-check before mutating any child sampler: a token-only context
++    // requires every sampler in the chain to support backend offload.
++    for (const auto & entry : chain->samplers) {
++        if (entry.ptr == nullptr || entry.ptr->iface->backend_init == nullptr) {
++            return false;
++        }
++    }
++
++    for (auto & entry : chain->samplers) {
++        if (!entry.ptr->iface->backend_init(entry.ptr, buft, n_outputs_max_per_seq)) {
++            llama_sampler_chain_clear_backend(chain);
++            return false;
++        }
++        entry.is_backend = true;
++    }
++
++    chain->is_init = true;
++    auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
++    if (!probe.produces_sampled) {
++        llama_sampler_chain_clear_backend(chain);
++        return false;
++    }
++    chain->n_nodes = llama_sampler_backend_probe_n_nodes(probe);
++    return true;
++}
++
+ // top-k
+ 
+ struct llama_sampler_top_k : public llama_sampler_backend {
+@@ -4016,18 +4072,35 @@ static bool llama_sampler_logit_bias_backend_init(
+         struct llama_sampler       * smpl,
+         ggml_backend_buffer_type_t   buft,
+         uint32_t                     n_outputs_max_per_seq) {
+-    GGML_UNUSED(buft);
+     GGML_UNUSED(n_outputs_max_per_seq);
+ 
+     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
+ 
+-    sctx->init(true);
+-
+-    if (sctx->logit_bias.empty()) {
+-        return true;
++    bool valid = sctx->n_vocab > 0 && sctx->logit_bias.size() < static_cast<size_t>(sctx->n_vocab);
++    for (size_t i = 0; valid && i < sctx->logit_bias.size(); ++i) {
++        const auto & lb = sctx->logit_bias[i];
++        // Backend set_input asserts 0 <= token < n_vocab and scatters biases
++        // directly; reject out-of-range, NaN, or duplicate entries here so the
++        // chain falls back to CPU instead of aborting or dropping entries.
++        if (lb.token < 0 || lb.token >= sctx->n_vocab || std::isnan(lb.bias)) {
++            valid = false;
++            break;
++        }
++        for (size_t j = i + 1; j < sctx->logit_bias.size(); ++j) {
++            if (sctx->logit_bias[j].token == lb.token) {
++                valid = false;
++                break;
++            }
++        }
+     }
+ 
+-    return true;
++    const bool res = !valid
++            ? false
++            : (sctx->logit_bias.empty() ? true : llama_sampler_backend_support(smpl, buft));
++
++    sctx->init(res);
++
++    return res;
+ }
+ 
+ static struct llama_sampler_i llama_sampler_logit_bias_i = {
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index e5db2982b..d32fc4bd6 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -37,6 +37,10 @@ struct llama_sampler_chain {
+ 
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+ void llama_sampler_backend_begin(llama_sampler * sampler);
++bool llama_sampler_chain_backend_init_full(
++        struct llama_sampler       * smpl,
++        ggml_backend_buffer_type_t   buft,
++        uint32_t                     n_outputs_max_per_seq);
+ 
+ struct llama_sampler * llama_sampler_init_dry_testing(
+         float   dry_multiplier,
+diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
+index 83c290ee2..926148c6c 100644
+--- a/src/skippy/execution-batch.cpp
++++ b/src/skippy/execution-batch.cpp
+@@ -394,6 +394,12 @@ enum skippy_status skippy_iteration_batch_sampled(
+             if (!skippy_retire_backend_sampling(session, out_error)) {
+                 return SKIPPY_STATUS_RUNTIME_ERROR;
+             }
++        } else if (requests[index].sample_last) {
++            const enum skippy_status logprobs_status = skippy_retire_backend_sampling_for_logprobs(
++                    session, requests[index].sampling, out_error);
++            if (logprobs_status != SKIPPY_STATUS_OK) {
++                return logprobs_status;
++            }
+         }
+     }
+ 
+diff --git a/src/skippy/execution-single.cpp b/src/skippy/execution-single.cpp
+index 965880071..7e4071bfd 100644
+--- a/src/skippy/execution-single.cpp
++++ b/src/skippy/execution-single.cpp
+@@ -107,7 +107,12 @@ enum skippy_status skippy_decode_step_sampled(
+         *out_output_activation_bytes = 0;
+     }
+ 
+-    enum skippy_status status = skippy_decode_tokens(
++    enum skippy_status status = skippy_retire_backend_sampling_for_logprobs(session, sampling, out_error);
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
++    }
++
++    status = skippy_decode_tokens(
+             session,
+             &token_id,
+             1,
+@@ -221,6 +226,13 @@ enum skippy_status skippy_decode_batch_sampled(
+             skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "batched token decode requires the first runtime slice or a full model");
+             return SKIPPY_STATUS_UNSUPPORTED;
+         }
++        const skippy_sampling_config * request_sampling = sampling != nullptr ? sampling[i] : nullptr;
++        const enum skippy_status logprobs_status =
++                skippy_retire_backend_sampling_for_logprobs(session, request_sampling, out_error);
++        if (logprobs_status != SKIPPY_STATUS_OK) {
++            llama_batch_free(batch);
++            return logprobs_status;
++        }
+         const enum skippy_status settle_status = skippy_settle_inplace_verify_window(session, out_error);
+         if (settle_status != SKIPPY_STATUS_OK) {
+             llama_batch_free(batch);
+@@ -295,6 +307,13 @@ enum skippy_status skippy_verify_tokens(
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+ 
++    // Raw greedy verification reads full host logits via skippy_greedy_sample_ith,
++    // so retire any attached backend sampler before decoding the verify batch.
++    if (!skippy_retire_backend_sampling(session, out_error)) {
++        return SKIPPY_STATUS_RUNTIME_ERROR;
++    }
++    session->sampling_backend_verifying = true;
++
+     enum skippy_status status = skippy_checkpoint_verify_window(
+             session,
+             token_ids,
+@@ -371,6 +390,13 @@ static enum skippy_status skippy_prefill_chunk_frame_impl(
+         return status;
+     }
+ 
++    if (request_logits) {
++        status = skippy_retire_backend_sampling_for_logprobs(session, sampling, out_error);
++        if (status != SKIPPY_STATUS_OK) {
++            return status;
++        }
++    }
++
+     const bool activation_input = skippy_is_filtered(session) && session->stage_model->config.layer_start > 0;
+     if (activation_input) {
+         status = skippy_decode_activation_frame(
+@@ -571,6 +597,11 @@ enum skippy_status skippy_decode_step_frame_sampled(
+         return status;
+     }
+ 
++    status = skippy_retire_backend_sampling_for_logprobs(session, sampling, out_error);
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
++    }
++
+     if (skippy_is_filtered(session) && session->stage_model->config.layer_start > 0) {
+         status = skippy_decode_activation_frame(
+                 session,
+diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
+index e294ba646..338337576 100644
+--- a/src/skippy/model_loading.cpp
++++ b/src/skippy/model_loading.cpp
+@@ -723,10 +723,6 @@ enum skippy_status skippy_finish_model_open(
+     params.n_threads = config != nullptr && config->n_threads > 0 ? config->n_threads : skippy_default_thread_count();
+     params.n_threads_batch = config != nullptr && config->n_threads_batch > 0 ? config->n_threads_batch : params.n_threads;
+     params.n_seq_max = stage_model->lane_count;
+-    // Ordinary session APIs sample only the final output row per sequence.
+-    // Keep the separate global output capacity for raw verification/readouts.
+-    constexpr uint32_t backend_sampled_rows_per_sequence = 1;
+-    params.n_outputs_max_per_seq = backend_sampled_rows_per_sequence;
+ 
+     // Cache-owned sequence IDs share the attention pool even with one lane.
+     params.kv_unified = true;
+@@ -757,6 +753,23 @@ enum skippy_status skippy_finish_model_open(
+         // physical batch, matching llama-embedding's runtime contract.
+         params.n_ubatch = params.n_batch;
+     }
++    // Ordinary session APIs sample only the final output row per sequence.
++    // Speculative verification needs up to one backend-sampled row per token
++    // in its planned verify window (including its anchor), clamped to the
++    // physical ubatch width and upper cap. Keep 1 when no speculative plan
++    // is attached or when embeddings/activations are exported.
++    constexpr uint32_t kSkippyMaxBackendVerifyOutputs = 64u;
++    const uint32_t effective_ubatch = params.n_ubatch > 0
++            ? std::min(params.n_ubatch, params.n_batch)
++            : std::min<uint32_t>(512u, params.n_batch);
++    const uint32_t planned_verify_outputs =
++            config != nullptr ? config->recurrent_rollback_tokens : 0u;
++    params.n_outputs_max_per_seq = params.embeddings
++            ? 1u
++            : std::min({
++                    std::max<uint32_t>(planned_verify_outputs, 1u),
++                    std::max<uint32_t>(effective_ubatch, 1u),
++                    kSkippyMaxBackendVerifyOutputs});
+     const bool glm_dsa_op_timing_enabled = skippy_glm_dsa_op_timing_enabled();
+     const bool glm_dsa_tensor_trace_enabled = skippy_glm_dsa_tensor_trace_enabled();
+     if (model->arch == LLM_ARCH_GLM_DSA && (glm_dsa_op_timing_enabled || glm_dsa_tensor_trace_enabled)) {
+@@ -837,9 +850,12 @@ enum skippy_status skippy_finish_model_open(
+ 
+     skippy_graph_build_inputs graph_build_inputs = skippy_graph_build_inputs_from_config(config);
+     graph_build_inputs.n_rs_resident = n_rs_resident;
++    const skippy_context_init_options init_options = {
++        /* .sampling_token_only = */ true,
++    };
+     skippy_trace::scope context_trace("llama.context_init");
+     context_trace.set_detail("target");
+-    stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs);
++    stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs, init_options);
+     context_trace.end();
+     stage_model->receipt_ctx_params = params;
+     stage_model->has_receipt_ctx_params = true;
+diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
+index a0ac1630e..31f14292d 100644
+--- a/src/skippy/runtime_types.h
++++ b/src/skippy/runtime_types.h
+@@ -217,10 +217,10 @@ struct skippy_session {
+     // detached -- e.g. so a sampled verify window can output every row --
+     // it must never be re-attached; only building a fresh chain clears this.
+     bool sampling_backend_retired = false;
+-    // Set when the session first verifies a speculative window and kept until the
+-    // session resets: later chains sample on the CPU rather than attach to the
+-    // backend only for the next window to detach them. Every attach and detach
+-    // re-reserves the scheduler, and a rejected window rebuilds the chain.
++    // Set when the session enters an oversized or raw-logit verification window
++    // and kept until the session resets: later chains stay on CPU rather than
++    // attaching to the backend only for the next oversized window to detach
++    // them and re-reserve the scheduler.
+     bool sampling_backend_verifying = false;
+     uint64_t sampling_reuse_hit_count = 0;
+     uint64_t sampling_rebuild_count = 0;
+diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
+index 256eb2182..b7aaee4ea 100644
+--- a/src/skippy/sampling.cpp
++++ b/src/skippy/sampling.cpp
+@@ -10,6 +10,7 @@
+ #include "skippy/trace_scope.h"
+ 
+ #include "llama-impl.h"
++#include "llama-sampler.h"
+ #include "../vendor/nlohmann/json.hpp"
+ 
+ #include <algorithm>
+@@ -136,11 +137,6 @@ enum skippy_status skippy_verify_token_batch(
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+ 
+-    if (!skippy_retire_backend_sampling(session, out_error)) {
+-        return SKIPPY_STATUS_RUNTIME_ERROR;
+-    }
+-    session->sampling_backend_verifying = true;
+-
+     const int32_t n_tokens = static_cast<int32_t>(token_count);
+     llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+     batch.n_tokens = n_tokens;
+@@ -517,7 +513,6 @@ bool skippy_reset_reusable_sampling(skippy_session * session) {
+     session->chat_sampling_metadata.clear();
+     session->grammar_generated_start = 0;
+     session->sampling_accepted_token_count = 0;
+-    skippy_refresh_backend_sampling(session, &session->sampling_config);
+     ++session->sampling_reuse_hit_count;
+     skippy_log_sampling_cache_metrics(session, "reset-reuse");
+     return true;
+@@ -525,7 +520,8 @@ bool skippy_reset_reusable_sampling(skippy_session * session) {
+ 
+ static bool skippy_ensure_plain_sampling_chain(
+         skippy_session * session,
+-        const skippy_sampling_config * sampling) {
++        const skippy_sampling_config * sampling,
++        bool allow_backend_attach) {
+     if (session == nullptr) {
+         return false;
+     }
+@@ -544,7 +540,9 @@ static bool skippy_ensure_plain_sampling_chain(
+     }
+     skippy_store_sampling_config(session, sampling);
+     session->sampling_accepted_token_count = 0;
+-    skippy_refresh_backend_sampling(session, sampling);
++    if (allow_backend_attach) {
++        skippy_refresh_backend_sampling(session, sampling);
++    }
+     return true;
+ }
+ 
+@@ -571,7 +569,7 @@ bool skippy_prepare_concurrent_sample(
+     }
+     try {
+         if (!skippy_uses_session_sampler(session, sampling) &&
+-                !skippy_ensure_plain_sampling_chain(session, sampling)) {
++                !skippy_ensure_plain_sampling_chain(session, sampling, false)) {
+             return false;
+         }
+     } catch (...) {
+@@ -582,6 +580,40 @@ bool skippy_prepare_concurrent_sample(
+     return session->sampler != nullptr && !session->sampling_backend_enabled;
+ }
+ 
++static bool skippy_sampling_config_supports_backend(
++        const skippy_session * session,
++        const skippy_sampling_config * sampling) {
++    if (session == nullptr || session->ctx == nullptr ||
++            // Activation-export and embedding contexts require every output row.
++            session->ctx->get_cparams().embeddings ||
++            session->sampling_chain == nullptr ||
++            session->sampling_has_grammar ||
++            session->sampling_has_reasoning_budget ||
++            skippy_sampling_wants_logprobs(sampling)) {
++        return false;
++    }
++    // Upstream backend sampling builds O(n_seq * n_outputs_max_per_seq)
++    // unbatched 1D per-row chains and issues per-row H2D uniform uploads.
++    // Multi-row greedy wins on GPU with zero extra VRAM or reserves, whereas
++    // multi-row stochastic chains regress latency and VRAM at multi-lane or
++    // top_k=0 configurations. Keep stochastic chains on CPU until 2D batched
++    // backend sampling lands.
++    return skippy_sampling_is_greedy_equivalent(sampling);
++}
++
++enum skippy_status skippy_retire_backend_sampling_for_logprobs(
++        skippy_session * session,
++        const skippy_sampling_config * sampling,
++        skippy_error ** out_error) {
++    if (session == nullptr || !session->sampling_backend_enabled ||
++            !skippy_sampling_wants_logprobs(sampling)) {
++        return SKIPPY_STATUS_OK;
++    }
++    return skippy_retire_backend_sampling(session, out_error)
++            ? SKIPPY_STATUS_OK
++            : SKIPPY_STATUS_RUNTIME_ERROR;
++}
++
+ void skippy_refresh_backend_sampling(
+         skippy_session * session,
+         const skippy_sampling_config * sampling) {
+@@ -590,24 +622,74 @@ void skippy_refresh_backend_sampling(
+         // Backend initialization belongs to the sampler-chain lifetime. The
+         // scheduler may reset and reuse the same chain on every iteration;
+         // attaching it again violates llama_sampler_chain's one-shot init
+-        // contract. A retired chain was detached mid-lifetime (sampled verify
+-        // windows need every output row, which backend sampling forbids) and
+-        // must likewise never be re-attached.
++        // contract. A retired chain was detached mid-lifetime (for example by
++        // an oversized verify window, logprobs, or a readout) and must
++        // likewise never be re-attached until reset.
+         return;
+     }
+     session->sampling_backend_enabled = false;
+-    if (session->ctx != nullptr &&
+-            // Activation-export and embedding contexts require every output
+-            // row. Backend sampling accepts at most one row per sequence.
+-            !session->ctx->get_cparams().embeddings &&
+-            session->sampling_chain != nullptr &&
+-            !session->sampling_has_grammar &&
+-            !session->sampling_has_reasoning_budget &&
+-            !skippy_sampling_wants_logprobs(sampling) &&
+-            skippy_sampling_is_greedy_equivalent(sampling)) {
+-        session->sampling_backend_enabled =
+-                llama_set_sampler(session->ctx, session->seq_id, session->sampling_chain);
++    if (!skippy_sampling_config_supports_backend(session, sampling)) {
++        return;
++    }
++    // Token-only contexts reject partial chains inside llama_context::set_sampler
++    // before mutating sampling.samplers or scheduling a reserve, and roll back
++    // chain backend flags so the chain stays valid on CPU.
++    if (!llama_set_sampler(session->ctx, session->seq_id, session->sampling_chain)) {
++        session->sampling_backend_retired = true;
++        return;
++    }
++    session->sampling_backend_enabled = true;
++}
++
++enum skippy_status skippy_prepare_verify_sampling(
++        skippy_session * session,
++        const skippy_sampling_config * sampling,
++        size_t token_count,
++        skippy_error ** out_error) {
++    if (session == nullptr || session->ctx == nullptr || session->stage_model == nullptr) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "session is required");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    if (!skippy_runtime_is_terminal_stage(&session->stage_model->config)) {
++        if (session->sampling_backend_enabled && !skippy_retire_backend_sampling(session, out_error)) {
++            return SKIPPY_STATUS_RUNTIME_ERROR;
++        }
++        return SKIPPY_STATUS_OK;
++    }
++
++    const auto & cparams = session->ctx->get_cparams();
++    const uint32_t max_backend_rows = std::min(cparams.n_outputs_max_per_seq, cparams.n_ubatch);
++    if (token_count > max_backend_rows) {
++        if (!skippy_retire_backend_sampling(session, out_error)) {
++            return SKIPPY_STATUS_RUNTIME_ERROR;
++        }
++        session->sampling_backend_verifying = true;
++        return SKIPPY_STATUS_OK;
++    }
++
++    if (skippy_sampling_wants_logprobs(sampling)) {
++        return skippy_retire_backend_sampling_for_logprobs(session, sampling, out_error);
++    }
++
++    try {
++        if (!skippy_uses_session_sampler(session, sampling)) {
++            skippy_ensure_plain_sampling_chain(session, sampling, true);
++        } else if (!session->sampling_backend_enabled) {
++            skippy_refresh_backend_sampling(session, sampling);
++        }
++    } catch (const std::invalid_argument & error) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, error.what());
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    } catch (const std::exception & error) {
++        session->reset_required = true;
++        skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, error.what());
++        return SKIPPY_STATUS_RUNTIME_ERROR;
++    } catch (...) {
++        session->reset_required = true;
++        skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to prepare verification sampler");
++        return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
++    return SKIPPY_STATUS_OK;
+ }
+ 
+ static llama_token skippy_sample_token_ith_impl(
+@@ -622,7 +704,7 @@ static llama_token skippy_sample_token_ith_impl(
+         if (skippy_uses_session_sampler(session, sampling)) {
+             return skippy_chat_sample_token(session, logits_index);
+         }
+-        if (skippy_ensure_plain_sampling_chain(session, sampling)) {
++        if (skippy_ensure_plain_sampling_chain(session, sampling, false)) {
+             return skippy_chat_sample_token(session, logits_index);
+         }
+     } catch (const std::exception & error) {
+diff --git a/src/skippy/sampling_internal.h b/src/skippy/sampling_internal.h
+index 9847f95f0..cde22a674 100644
+--- a/src/skippy/sampling_internal.h
++++ b/src/skippy/sampling_internal.h
+@@ -55,6 +55,15 @@ std::vector<llama_logit_bias> skippy_add_vocab_suppress_token_biases(
+         int32_t suppress_token_count);
+ void skippy_refresh_backend_sampling(skippy_session * session, const skippy_sampling_config * sampling);
+ bool skippy_retire_backend_sampling(skippy_session * session, skippy_error ** out_error);
++enum skippy_status skippy_retire_backend_sampling_for_logprobs(
++        skippy_session * session,
++        const skippy_sampling_config * sampling,
++        skippy_error ** out_error);
++enum skippy_status skippy_prepare_verify_sampling(
++        skippy_session * session,
++        const skippy_sampling_config * sampling,
++        size_t token_count,
++        skippy_error ** out_error);
+ bool skippy_sampling_is_greedy_equivalent(const skippy_sampling_config * sampling);
+ bool skippy_reuse_plain_chat_sampling(
+         skippy_session * session,
+diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
+index 1323bd48b..cf017311f 100644
+--- a/src/skippy/state.cpp
++++ b/src/skippy/state.cpp
+@@ -830,6 +830,7 @@ enum skippy_status skippy_trim_session(
+     }
+     skippy_mtp_trim_session_state(session, static_cast<llama_pos>(token_count));
+     skippy_clear_verify_windows(session);
++    session->sampling_backend_row_invalid = true;
+     session->ctx->synchronize();
+ 
+     return skippy_success(out_error);
+diff --git a/src/skippy/tests/backend_sample_capacity.cpp b/src/skippy/tests/backend_sample_capacity.cpp
+index f0341b7b0..91bc3181c 100644
+--- a/src/skippy/tests/backend_sample_capacity.cpp
++++ b/src/skippy/tests/backend_sample_capacity.cpp
+@@ -1,11 +1,14 @@
+ #include "skippy.h"
+ #include "../runtime_types.h"
+ #include "llama-context.h"
++#include "llama-vocab.h"
+ 
+ #include <array>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <limits>
++#include <string>
+ #include <vector>
+ 
+ #define CHECK(condition) do { if (!(condition)) { \
+@@ -209,6 +212,518 @@ void readout_detaches_only_its_lane(skippy_session * a, skippy_session * b) {
+     sampled_multirow(a, b);
+ }
+ 
++skippy_sampling_config stochastic(uint32_t seed) {
++    skippy_sampling_config sampling{};
++    sampling.version = 1;
++    sampling.flags = SKIPPY_SAMPLING_FLAG_ENABLED;
++    sampling.seed = seed;
++    sampling.temperature = 0.8f;
++    sampling.top_k = 32;
++    sampling.top_p = 0.95f;
++    sampling.min_p = 0.05f;
++    sampling.repeat_penalty = 1.0f;
++    sampling.reasoning_budget_tokens = -1;
++    return sampling;
++}
++
++std::vector<llama_token> verify_sampled_window(
++        skippy_session * session,
++        const std::vector<llama_token> & window,
++        const skippy_sampling_config & sampling) {
++    std::vector<llama_token> predicted(window.size(), LLAMA_TOKEN_NULL);
++    size_t count = 0;
++    size_t out_bytes = 0;
++    skippy_error * error = nullptr;
++    const auto status = skippy_verify_tokens_frame_sampled(
++            session, window.data(), window.size(), &sampling,
++            nullptr, nullptr, nullptr, nullptr, 0, &out_bytes,
++            predicted.data(), predicted.size(), &count, 0, nullptr, &error);
++    ok(status, error);
++    CHECK(count >= 1 && count <= window.size());
++    predicted.resize(count);
++    for (const llama_token token : predicted) {
++        CHECK(valid_token(session, token));
++    }
++    return predicted;
++}
++
++llama_token decode_one_sampled(skippy_session * session, llama_token token, const skippy_sampling_config & sampling) {
++    llama_token predicted = LLAMA_TOKEN_NULL;
++    size_t out_bytes = 0;
++    skippy_error * error = nullptr;
++    const auto status = skippy_decode_step_sampled(
++            session, token, &sampling, nullptr, 0, nullptr, 0, &out_bytes, &predicted, &error);
++    ok(status, error);
++    CHECK(valid_token(session, predicted));
++    return predicted;
++}
++
++void trim_to(skippy_session * session, uint64_t pos) {
++    skippy_error * error = nullptr;
++    ok(skippy_trim_session(session, pos, &error), error);
++    CHECK(static_cast<uint64_t>(session->n_past) == pos);
++}
++
++std::string json_escape(const std::string & input) {
++    std::string out;
++    out.reserve(input.size() + 4);
++    for (const char ch : input) {
++        if (ch == '\\' || ch == '"') {
++            out.push_back('\\');
++            out.push_back(ch);
++        } else if (ch == '\n') {
++            out += "\\n";
++        } else if (ch == '\r') {
++            out += "\\r";
++        } else if (ch == '\t') {
++            out += "\\t";
++        } else {
++            out.push_back(ch);
++        }
++    }
++    return out;
++}
++
++void verify_multi_row_backend_sampling(const char * fixture_path) {
++    auto config = skippy_runtime_config_default();
++    config.selected_backend_device = "CPU";
++    config.n_gpu_layers = 0;
++    config.ctx_size = 256;
++    config.n_batch = 32;
++    config.n_ubatch = 32;
++    config.lane_count = 2;
++    config.kv_unified = SKIPPY_TRISTATE_TRUE;
++    config.recurrent_rollback_tokens = 4;
++    skippy_model * model = nullptr;
++    skippy_error * error = nullptr;
++    ok(skippy_model_open(fixture_path, &config, &model, &error), error);
++    CHECK(model->ctx->get_cparams().n_outputs_max_per_seq == 4);
++
++    // 1. Greedy multi-row backend verify: stays attached across verify, trim,
++    //    subsequent verify, and reset without extra scheduler reserves.
++    {
++        auto * serial = create(model);
++        auto * batched = create(model);
++        const auto sampling = greedy();
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(serial, &sampling, "{\"grammar\":\"\"}", 0, &error), error);
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(batched, &sampling, "{\"grammar\":\"\"}", 0, &error), error);
++        CHECK(serial->sampling_backend_enabled && batched->sampling_backend_enabled);
++
++        const std::vector<llama_token> prompt = {1, 2, 3, 4, 5, 6};
++        size_t bytes = 0;
++        error = nullptr;
++        ok(skippy_prefill_chunk(serial, prompt.data(), prompt.size(), nullptr, 0, nullptr, 0, &bytes, &error), error);
++        error = nullptr;
++        ok(skippy_prefill_chunk(batched, prompt.data(), prompt.size(), nullptr, 0, nullptr, 0, &bytes, &error), error);
++
++        const llama_token s0 = decode_one_sampled(serial, 7, sampling);
++        const llama_token mismatch = (s0 == 11) ? 12 : 11;
++        const llama_token s1 = decode_one_sampled(serial, s0, sampling);
++        const llama_token mismatch2 = (s1 == 13) ? 14 : 13;
++
++        const uint64_t reserves_before = batched->ctx->get_sched_reserve_count();
++        const auto out1 = verify_sampled_window(batched, {7, s0, mismatch2, 15}, sampling);
++        CHECK(batched->sampling_backend_enabled && !batched->sampling_backend_retired);
++        CHECK(batched->ctx->get_sched_reserve_count() == reserves_before);
++        CHECK(out1.size() == 2 && out1[0] == s0 && out1[1] == s1);
++
++        // Trim to accepted prefix (prompt + 2 accepted inputs): sampler stays attached.
++        trim_to(batched, prompt.size() + 2);
++        CHECK(batched->sampling_backend_enabled && !batched->sampling_backend_retired);
++        CHECK(batched->ctx->get_sched_reserve_count() == reserves_before);
++
++        // Second verify window with mismatch at row 0.
++        const llama_token s2 = decode_one_sampled(serial, s1, sampling);
++        const auto out2 = verify_sampled_window(batched, {s1, mismatch, 16, 17}, sampling);
++        CHECK(batched->sampling_backend_enabled && !batched->sampling_backend_retired);
++        CHECK(batched->ctx->get_sched_reserve_count() == reserves_before);
++        CHECK(out2.size() == 1 && out2[0] == s2);
++
++        // Reset reuses the attached backend sampler with zero new reserves.
++        error = nullptr;
++        ok(skippy_session_reset(batched, &error), error);
++        CHECK(batched->sampling_backend_enabled && !batched->sampling_backend_retired);
++        CHECK(batched->ctx->get_sched_reserve_count() == reserves_before);
++
++        // Oversized window (5 > n_outputs_max_per_seq=4) retires cleanly to CPU.
++        error = nullptr;
++        ok(skippy_prefill_chunk(batched, prompt.data(), prompt.size(), nullptr, 0, nullptr, 0, &bytes, &error), error);
++        const auto over = verify_sampled_window(batched, {7, s0, mismatch2, 15, 18}, sampling);
++        CHECK(!batched->sampling_backend_enabled && batched->sampling_backend_retired);
++        CHECK(over.size() == 2 && over[0] == s0 && over[1] == s1);
++
++        // Reset clears retirement so the next request can offload again.
++        error = nullptr;
++        ok(skippy_session_reset(batched, &error), error);
++        CHECK(!batched->sampling_backend_retired);
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(batched, &sampling, "{\"grammar\":\"\"}", 0, &error), error);
++        CHECK(batched->sampling_backend_enabled);
++
++        error = nullptr;
++        ok(skippy_session_free(serial, &error), error);
++        error = nullptr;
++        ok(skippy_session_free(batched, &error), error);
++    }
++
++    // 2. Stochastic multi-row verify stays on CPU (avoiding unbatched 1D GPU
++    //    sampling overhead), incurs zero extra reserves, and matches serial
++    //    decode across early mismatches and high-entropy follow-up draws.
++    {
++        auto * serial = create(model);
++        auto * batched = create(model);
++        auto sampling = stochastic(4242);
++        sampling.temperature = 5.0f;
++        sampling.top_k = 0;
++        sampling.top_p = 1.0f;
++        sampling.min_p = 0.0f;
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(serial, &sampling, "{\"grammar\":\"\"}", 0, &error), error);
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(batched, &sampling, "{\"grammar\":\"\"}", 0, &error), error);
++        CHECK(!serial->sampling_backend_enabled && !batched->sampling_backend_enabled);
++
++        const std::vector<llama_token> prompt = {1, 2, 3, 4, 5, 6};
++        size_t bytes = 0;
++        error = nullptr;
++        ok(skippy_prefill_chunk(serial, prompt.data(), prompt.size(), nullptr, 0, nullptr, 0, &bytes, &error), error);
++        error = nullptr;
++        ok(skippy_prefill_chunk(batched, prompt.data(), prompt.size(), nullptr, 0, nullptr, 0, &bytes, &error), error);
++        const uint64_t reserves_before = model->ctx->get_sched_reserve_count();
++
++        llama_token anchor = 7;
++        uint64_t pos = prompt.size();
++        for (int round = 0; round < 3; ++round) {
++            const llama_token r0 = decode_one_sampled(serial, anchor, sampling);
++            const llama_token r1 = decode_one_sampled(serial, r0, sampling);
++            const llama_token wrong = (r1 == 19) ? 20 : 19;
++            const auto got = verify_sampled_window(batched, {anchor, r0, wrong, 21}, sampling);
++            CHECK(!batched->sampling_backend_enabled);
++            CHECK(got.size() == 2 && got[0] == r0 && got[1] == r1);
++            pos += 2;
++            trim_to(batched, pos);
++            anchor = r1;
++        }
++
++        const llama_token tail0 = decode_one_sampled(serial, anchor, sampling);
++        const llama_token wrong_tail = (tail0 == 22) ? 23 : 22;
++        const auto tail_out = verify_sampled_window(batched, {anchor, wrong_tail, 24, 25, 26}, sampling);
++        CHECK(!batched->sampling_backend_enabled);
++        CHECK(tail_out.size() == 1 && tail_out[0] == tail0);
++        pos += 1;
++        trim_to(batched, pos);
++        llama_token next_tok = tail0;
++        for (int step = 0; step < 8; ++step) {
++            const llama_token expected = decode_one_sampled(serial, next_tok, sampling);
++            const llama_token actual = decode_one_sampled(batched, next_tok, sampling);
++            CHECK(actual == expected);
++            next_tok = expected;
++        }
++        CHECK(model->ctx->get_sched_reserve_count() == reserves_before);
++
++        error = nullptr;
++        ok(skippy_session_free(serial, &error), error);
++        error = nullptr;
++        ok(skippy_session_free(batched, &error), error);
++    }
++
++    // 3. Grammar stays on CPU through verification and stops at first mismatch.
++    {
++        auto * session = create(model);
++        auto sampling = greedy();
++        sampling.logit_bias_count = 1;
++        sampling.logit_bias[0] = {42, 100000.0f};
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(
++                session, &sampling, R"({"grammar":"root ::= <[42]> <[43]> <[44]>"})", 3, &error), error);
++        CHECK(!session->sampling_backend_enabled && session->sampling_has_grammar);
++        prefill(session);
++        const auto out = verify_sampled_window(session, {2, 42, 7, 9}, sampling);
++        CHECK(!session->sampling_backend_enabled);
++        CHECK(out.size() == 2 && out[0] == 42 && out[1] == 43);
++        trim_to(session, 4);
++        CHECK(decode_one_sampled(session, 43, sampling) == 44);
++        error = nullptr;
++        ok(skippy_session_free(session, &error), error);
++    }
++
++    // 4. Reasoning budget stays on CPU through verification and stops at first mismatch.
++    {
++        const auto * vocab = llama_model_get_vocab(model->model);
++        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++        std::string start_piece;
++        std::string end_piece;
++        llama_token start_token = LLAMA_TOKEN_NULL;
++        llama_token end_token = LLAMA_TOKEN_NULL;
++        for (llama_token tok = 0; tok < n_vocab && (start_piece.empty() || end_piece.empty()); ++tok) {
++            if (llama_vocab_is_eog(vocab, tok) || llama_vocab_is_control(vocab, tok)) {
++                continue;
++            }
++            const char * raw_text = llama_vocab_get_text(vocab, tok);
++            if (raw_text == nullptr || raw_text[0] == '\0') {
++                continue;
++            }
++            const std::string piece(raw_text);
++            llama_token rt[8];
++            const int32_t rt_len = llama_tokenize(
++                    vocab, piece.data(), static_cast<int32_t>(piece.size()), rt, 8, false, true);
++            if (rt_len <= 0) {
++                continue;
++            }
++            if (start_piece.empty()) {
++                start_piece = piece;
++                start_token = rt[0];
++            } else if (piece != start_piece && rt[0] != start_token) {
++                end_piece = piece;
++                end_token = rt[0];
++            }
++        }
++        CHECK(!start_piece.empty() && !end_piece.empty() && end_token != LLAMA_TOKEN_NULL);
++        llama_token body_token = 42;
++        if (body_token == start_token || body_token == end_token) {
++            body_token = 43;
++        }
++        if (body_token == start_token || body_token == end_token) {
++            body_token = 44;
++        }
++        const std::string metadata =
++                std::string("{\"grammar\":\"\",\"thinking_start_tag\":\"") + json_escape(start_piece) +
++                "\",\"thinking_end_tags\":[\"" + json_escape(end_piece) +
++                "\"],\"generation_prompt\":\"" + json_escape(start_piece) +
++                "\",\"supports_thinking\":true}";
++        auto sampling = greedy();
++        sampling.reasoning_budget_tokens = 1;
++        sampling.logit_bias_count = 1;
++        sampling.logit_bias[0] = {body_token, 100000.0f};
++        auto * session = create(model);
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(session, &sampling, metadata.c_str(), 3, &error), error);
++        CHECK(!session->sampling_backend_enabled && session->sampling_has_reasoning_budget);
++        prefill(session);
++        // Budget is 1: row 0 emits body_token (consuming the 1 allowed thinking token),
++        // and row 1 forces end_token (overriding the +100000 logit bias on body_token).
++        const llama_token first_pred = decode_one_sampled(session, 2, sampling);
++        CHECK(first_pred == body_token);
++        CHECK(decode_one_sampled(session, first_pred, sampling) == end_token);
++
++        error = nullptr;
++        ok(skippy_session_reset(session, &error), error);
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(session, &sampling, metadata.c_str(), 3, &error), error);
++        CHECK(!session->sampling_backend_enabled && session->sampling_has_reasoning_budget);
++        prefill(session);
++        const llama_token wrong_after_0 = (first_pred == 15) ? 16 : 15;
++        const auto out_rb = verify_sampled_window(session, {2, wrong_after_0, 17, 18}, sampling);
++        CHECK(out_rb.size() == 1 && out_rb[0] == first_pred);
++        trim_to(session, 3);
++        // Rejected suffix rows did not exhaust the budget before their turn;
++        // row 1 now forces end_token cleanly.
++        CHECK(decode_one_sampled(session, first_pred, sampling) == end_token);
++
++        error = nullptr;
++        ok(skippy_session_free(session, &error), error);
++    }
++
++    // 5. Requested logprobs retire backend sampling before decode and record
++    //    only the accepted+correction rows with finite logprobs.
++    {
++        auto * ref = create(model);
++        prefill(ref);
++        const llama_token expected0 = decode_one_sampled(ref, 7, greedy());
++        const llama_token mismatch0 = (expected0 == 11) ? 12 : 11;
++        error = nullptr;
++        ok(skippy_session_free(ref, &error), error);
++
++        auto * session = create(model);
++        const auto plain = greedy();
++        error = nullptr;
++        ok(skippy_session_configure_chat_sampling(session, &plain, "{\"grammar\":\"\"}", 0, &error), error);
++        CHECK(session->sampling_backend_enabled);
++        prefill(session);
++
++        auto with_lp = greedy();
++        with_lp.flags |= SKIPPY_SAMPLING_FLAG_LOGPROBS;
++        with_lp.top_logprobs = 3;
++        const auto out = verify_sampled_window(session, {7, mismatch0, 8, 9}, with_lp);
++        CHECK(!session->sampling_backend_enabled && session->sampling_backend_retired);
++        CHECK(out.size() == 1 && out[0] == expected0);
++
++        std::array<skippy_token_logprobs, 4> entries{};
++        size_t lp_count = 0;
++        error = nullptr;
++        ok(skippy_session_take_token_logprobs(session, entries.data(), entries.size(), &lp_count, &error), error);
++        CHECK(lp_count == out.size());
++        CHECK(entries[0].token == out[0]);
++        CHECK(std::isfinite(entries[0].logprob) && entries[0].logprob <= 0.0f);
++        CHECK(entries[0].top_count == 3);
++        for (uint32_t k = 0; k < entries[0].top_count; ++k) {
++            CHECK(std::isfinite(entries[0].top[k].logprob) && entries[0].top[k].logprob <= 0.0f);
++        }
++
++        error = nullptr;
++        ok(skippy_session_free(session, &error), error);
++    }
++
++    // 6. Out-of-range/duplicate logit_bias, non-finite/boundary floats, and
++    //    partial backend chains must stay cleanly on CPU without aborting or
++    //    triggering spurious scheduler reserves.
++    {
++        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model->model));
++        const auto check_cpu_fallback = [&](skippy_sampling_config cfg) {
++            auto * session = create(model);
++            const uint64_t reserves_before = model->ctx->get_sched_reserve_count();
++            error = nullptr;
++            ok(skippy_session_configure_chat_sampling(session, &cfg, "{\"grammar\":\"\"}", 0, &error), error);
++            CHECK(!session->sampling_backend_enabled);
++            CHECK(model->ctx->get_sched_reserve_count() == reserves_before);
++            prefill(session);
++            const auto out = verify_sampled_window(session, {7, 8, 9}, cfg);
++            CHECK(!session->sampling_backend_enabled);
++            CHECK(!out.empty() && out[0] >= 0 && out[0] < n_vocab);
++            CHECK(model->ctx->get_sched_reserve_count() == reserves_before);
++            error = nullptr;
++            ok(skippy_session_free(session, &error), error);
++        };
++
++        auto oob_neg = stochastic(77);
++        oob_neg.logit_bias_count = 1;
++        oob_neg.logit_bias[0] = {-1, 2.0f};
++        check_cpu_fallback(oob_neg);
++
++        auto oob_high = stochastic(78);
++        oob_high.logit_bias_count = 1;
++        oob_high.logit_bias[0] = {n_vocab + 5, 2.0f};
++        check_cpu_fallback(oob_high);
++
++        auto dup_bias = stochastic(79);
++        dup_bias.logit_bias_count = 2;
++        dup_bias.logit_bias[0] = {10, 1.0f};
++        dup_bias.logit_bias[1] = {10, 2.0f};
++        check_cpu_fallback(dup_bias);
++
++        auto nan_min_p = stochastic(80);
++        nan_min_p.min_p = std::numeric_limits<float>::quiet_NaN();
++        check_cpu_fallback(nan_min_p);
++
++        auto near_one_min_p = stochastic(81);
++        near_one_min_p.min_p = 0.9999999f;
++        check_cpu_fallback(near_one_min_p);
++
++        auto dynatemp = stochastic(82);
++        dynatemp.dynatemp_range = 0.5f;
++        dynatemp.dynatemp_exponent = 1.0f;
++        check_cpu_fallback(dynatemp);
++
++        // Direct llama_set_sampler on a token-only context rejects partial chains
++        // and invalid/duplicate logit_bias chains before mutating sampling.samplers
++        // or setting sched_need_reserve.
++        const uint64_t reserves_before = model->ctx->get_sched_reserve_count();
++        {
++            llama_sampler * partial = llama_sampler_chain_init(llama_sampler_chain_default_params());
++            llama_sampler_chain_add(partial, llama_sampler_init_top_k(16));
++            llama_sampler_chain_add(partial, llama_sampler_init_typical(0.9f, 1));
++            llama_sampler_chain_add(partial, llama_sampler_init_dist(99));
++            CHECK(!llama_set_sampler(model->ctx, 0, partial));
++            CHECK(model->ctx->get_sched_reserve_count() == reserves_before);
++            llama_sampler_free(partial);
++        }
++        {
++            const llama_logit_bias oob_entries[1] = {{-1, 2.0f}};
++            llama_sampler * oob_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
++            llama_sampler_chain_add(oob_chain, llama_sampler_init_logit_bias(n_vocab, 1, oob_entries));
++            llama_sampler_chain_add(oob_chain, llama_sampler_init_greedy());
++            CHECK(!llama_set_sampler(model->ctx, 0, oob_chain));
++            CHECK(model->ctx->get_sched_reserve_count() == reserves_before);
++            llama_sampler_free(oob_chain);
++        }
++        {
++            const llama_logit_bias dup_entries[2] = {{10, 1.0f}, {10, 2.0f}};
++            llama_sampler * dup_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
++            llama_sampler_chain_add(dup_chain, llama_sampler_init_logit_bias(n_vocab, 2, dup_entries));
++            llama_sampler_chain_add(dup_chain, llama_sampler_init_greedy());
++            CHECK(!llama_set_sampler(model->ctx, 0, dup_chain));
++            CHECK(model->ctx->get_sched_reserve_count() == reserves_before);
++            llama_sampler_free(dup_chain);
++        }
++        // Cloning a transactional dist sampler after uncommitted backend draws
++        // must clear backend_transactional so CPU accept() calls do not burn
++        // extra RNG draws.
++        {
++            auto * session = create(model);
++            llama_sampler * dist_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
++            llama_sampler_chain_add(dist_chain, llama_sampler_init_dist(4242));
++            CHECK(llama_set_sampler(model->ctx, session->seq_id, dist_chain));
++            llama_batch batch = llama_batch_init(1, 0, 1);
++            batch.n_tokens = 1;
++            batch.token[0] = 1;
++            batch.pos[0] = 0;
++            batch.n_seq_id[0] = 1;
++            batch.seq_id[0][0] = session->seq_id;
++            batch.logits[0] = 1;
++            CHECK(llama_decode(model->ctx, batch) == 0);
++            llama_batch_free(batch);
++            llama_synchronize(model->ctx);
++
++            // dist_chain now has 4 generated and 0 committed backend draws.
++            llama_sampler * cloned = llama_sampler_clone(dist_chain);
++            CHECK(llama_set_sampler(model->ctx, session->seq_id, nullptr));
++            llama_sampler_free(dist_chain);
++
++            llama_sampler * ref = llama_sampler_chain_init(llama_sampler_chain_default_params());
++            llama_sampler_chain_add(ref, llama_sampler_init_dist(4242));
++
++            for (int k = 0; k < 4; ++k) {
++                llama_sampler_accept(cloned, 0);
++                llama_sampler_accept(ref, 0);
++            }
++            std::vector<llama_token_data> cur_a(static_cast<size_t>(n_vocab));
++            std::vector<llama_token_data> cur_b(static_cast<size_t>(n_vocab));
++            for (int step = 0; step < 8; ++step) {
++                for (int32_t t = 0; t < n_vocab; ++t) {
++                    cur_a[static_cast<size_t>(t)] = {t, 0.0f, 0.0f};
++                    cur_b[static_cast<size_t>(t)] = {t, 0.0f, 0.0f};
++                }
++                llama_token_data_array arr_a{cur_a.data(), cur_a.size(), -1, false};
++                llama_token_data_array arr_b{cur_b.data(), cur_b.size(), -1, false};
++                llama_sampler_apply(cloned, &arr_a);
++                llama_sampler_apply(ref, &arr_b);
++                CHECK(arr_a.selected >= 0 && arr_a.selected == arr_b.selected);
++                CHECK(arr_a.data[arr_a.selected].id == arr_b.data[arr_b.selected].id);
++            }
++            llama_sampler_free(cloned);
++            llama_sampler_free(ref);
++            error = nullptr;
++            ok(skippy_session_free(session, &error), error);
++        }
++    }
++
++    error = nullptr;
++    ok(skippy_model_free(model, &error), error);
++
++    // 7. n_outputs_max_per_seq clamps to n_ubatch when n_ubatch < rollback depth.
++    {
++        auto clamped_cfg = skippy_runtime_config_default();
++        clamped_cfg.selected_backend_device = "CPU";
++        clamped_cfg.n_gpu_layers = 0;
++        clamped_cfg.ctx_size = 128;
++        clamped_cfg.n_batch = 32;
++        clamped_cfg.n_ubatch = 3;
++        clamped_cfg.lane_count = 1;
++        clamped_cfg.kv_unified = SKIPPY_TRISTATE_TRUE;
++        clamped_cfg.recurrent_rollback_tokens = 16;
++        skippy_model * clamped_model = nullptr;
++        error = nullptr;
++        ok(skippy_model_open(fixture_path, &clamped_cfg, &clamped_model, &error), error);
++        CHECK(clamped_model->ctx->get_cparams().n_outputs_max_per_seq == 3);
++        error = nullptr;
++        ok(skippy_model_free(clamped_model, &error), error);
++    }
++
++    std::fprintf(stderr, "BACKEND_SAMPLE_VERIFY multirow_limit=4 greedy=PASS stochastic_rng=PASS grammar=PASS reasoning_budget=PASS logprobs=PASS guards=PASS\n");
++}
++
+ } // namespace
+ 
+ #include "backend_transaction_regression.h"
+@@ -223,6 +738,7 @@ int main(int argc, char ** argv) {
+     config.n_ubatch = 32;
+     config.lane_count = 2;
+     config.kv_unified = SKIPPY_TRISTATE_TRUE;
++    config.recurrent_rollback_tokens = 0;
+     skippy_model * model = nullptr;
+     skippy_error * error = nullptr;
+     auto status = skippy_model_open(argv[1], &config, &model, &error);
+@@ -249,6 +765,7 @@ int main(int argc, char ** argv) {
+     error = nullptr;
+     status = skippy_model_free(model, &error);
+     ok(status, error);
++    verify_multi_row_backend_sampling(argv[1]);
+     std::fprintf(stderr, "BACKEND_SAMPLE_CAPACITY total>=32 sampled_per_sequence=1 mixed_raw_rows=3 reset=PASS\n");
+     return 0;
+ }
+diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
+index 2e9b20c48..53ac14f75 100644
+--- a/src/skippy/verification.cpp
++++ b/src/skippy/verification.cpp
+@@ -135,10 +135,10 @@ enum skippy_status skippy_verify_tokens_frame_sampled(
+         }
+     }
+ 
+-    if (!skippy_retire_backend_sampling(session, out_error)) {
+-        return SKIPPY_STATUS_RUNTIME_ERROR;
++    status = skippy_prepare_verify_sampling(session, sampling, token_count, out_error);
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
+     }
+-    session->sampling_backend_verifying = true;
+ 
+     const bool activation_input = skippy_is_filtered(session) && session->stage_model->config.layer_start > 0;
+     status = skippy_checkpoint_verify_window(
+-- 
+2.54.0
+

@@ -121,6 +121,7 @@ std::expected<StagedSession, StagedFailure> StagedModel::create_session() const 
     ErrorSlot error;
     // NOLINTNEXTLINE(skippy-no-raw-pointer): the ABI returns the handle through an out-parameter; the unique_ptr on the next statement owns it from there
     skippy_session* session = nullptr;
+    // NOLINTNEXTLINE(skippy-const-native-mutation): C ABI skippy_session_create takes non-const skippy_model*; Bridge::create_staged_session borrows const StagedModel&
     const skippy_status status = skippy_session_create(model_.get(), &session, &error.raw);
     std::unique_ptr<skippy_session, StagedSessionDeleter> owned{session};
     if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());

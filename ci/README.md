@@ -227,8 +227,8 @@ execution waits up to five minutes for enough free unified memory and an idle
 GPU, since the previous job on a Spark may still be releasing memory. A Spark
 that never becomes ready, or CUDA failing to initialise for lack of memory
 before any model allocation, exits with code 75; the controller records that
-leg, or a split whose member reported it, as `infrastructure`. Approved-fork and Release callers keep manual
-re-runs.
+leg, or a split whose member reported it, as `infrastructure`. Approved-fork
+callers keep manual reruns. See [Cut a release](#cut-a-release) for release retries.
 Split readiness uses a control listener on each reserved machine, bound to the
 JY formation, source SHA, model, profile, role and native attempt ID. The leader
 waits for its own worker's ready response; an unrelated stage listener cannot
@@ -874,6 +874,13 @@ publication fails after promotion, rerun the failed jobs in the original run
 while its artifacts remain available. This reuses the same commit, tag and
 archives. Completed runs remove their temporary refs. Failed runs retain
 theirs for retry and diagnosis.
+
+Release qualification retries command-runner setup once before dispatching
+native jobs. The inference retry controller reruns failed jobs for up to three
+total attempts when only unjudged inference legs blocked the release and the
+original main revision is still current. Missing lab receipts count as
+infrastructure failures. Publication still requires complete, verified
+qualification and package evidence.
 
 ## Llama upgrades
 

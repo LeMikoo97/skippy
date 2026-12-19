@@ -91,7 +91,7 @@ stop = ["END"]
 [chat]
 system_prompt = "Answer clearly and concisely."
 reasoning = "auto"
-reasoning_budget = "auto"
+reasoning_budget = 8192
 
 [api]
 bind_addr = "127.0.0.1:9337"
@@ -553,7 +553,7 @@ overrides this with a fixed positive millisecond ceiling.
 |---|---|---|
 | `--reasoning-format` | `reasoning_format` | Reasoning format: auto, none, deepseek, deepseek-legacy, hidden |
 | `--reasoning` | `reasoning` | Reasoning default: auto, enabled, disabled |
-| `--reasoning-budget` | `reasoning_budget` | JSON: "auto", "unrestricted", {"tokens":N}, or {"effort":"high"} |
+| `--reasoning-budget` | `reasoning_budget` | Reasoning tokens allowed per reasoning block. An integer: 0 disables thinking, -1 is unrestricted. Default 8192 |
 | `--chat-template-kwargs` | `chat_template_kwargs` | JSON template arguments; @file loads JSON |
 | `--prefill-assistant` | `prefill_assistant` | JSON assistant string or message object; @file loads JSON |
 | `--json-schema` | `json_schema` | Default structured-output JSON schema; @file loads JSON |
@@ -569,6 +569,15 @@ observed effort choices in `thinking.efforts`. If the template has a binary
 control and advertises `["none", "high"]`, use `reasoning.effort: "none"`
 for Off and `reasoning.effort: "high"` for On in `POST /v1/responses`.
 Use the model's advertised values when it has additional effort levels.
+
+A reasoning effort level selects the template's own effort value; it does not
+choose a reasoning-token limit. `reasoning_budget` is the only reasoning-token
+control: Skippy caps each reasoning block at that many reasoning tokens, and the
+request's output limit still ends the turn. The built-in default is 8192 tokens.
+A request can set its own budget with `reasoning.max_tokens` (Chat Completions
+and Responses) or the legacy `reasoning_budget_tokens`, `thinking_budget_tokens`,
+`reasoning_budget`, or `thinking_budget` fields; an operator's
+`--reasoning-budget` sets the default for requests that omit one.
 
 ### [speculative]
 

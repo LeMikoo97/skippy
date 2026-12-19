@@ -1090,6 +1090,10 @@ mod tests {
         ledger.record_commit("A", &record("a3"), 50, &[("pack:d".into(), 400)]);
         assert_eq!(ledger.usage_of("A"), 2_100);
         assert_eq!(ledger.objects["pack:d"].refs, 1);
+        assert_shared_pack_eviction(&mut ledger);
+    }
+
+    fn assert_shared_pack_eviction(ledger: &mut ModelLedger) {
         // B references A's first pack: it belongs to neither alone.
         ledger.record_commit("B", &record("b1"), 80, &[("pack:a".into(), 1_000)]);
         assert_eq!(ledger.usage_of("A"), 1_100);

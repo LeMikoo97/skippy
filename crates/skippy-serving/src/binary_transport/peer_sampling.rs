@@ -46,9 +46,10 @@ pub(in crate::binary_transport) fn runtime_sampling_config(
         mirostat_entropy: sampling.mirostat_entropy,
         mirostat_learning_rate: sampling.mirostat_learning_rate,
         samplers: sampling.samplers.clone(),
-        reasoning_budget: skippy_runtime::ReasoningBudget::Resolved(
-            sampling.reasoning_budget_tokens,
-        ),
+        reasoning_budget: match u32::try_from(sampling.reasoning_budget_tokens) {
+            Ok(tokens) => skippy_runtime::ReasoningBudget::Explicit(tokens),
+            Err(_) => skippy_runtime::ReasoningBudget::Unrestricted,
+        },
         indexed_draw: (sampling.flags & sampling_flags::INDEXED_DRAW) != 0,
         ..SamplingConfig::default()
     };

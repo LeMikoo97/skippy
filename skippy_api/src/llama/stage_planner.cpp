@@ -2,6 +2,7 @@
 #include "llama/backend.h"
 
 #include "llama/model_inventory.h"
+#include "skippy/narrow.h"
 
 #include <algorithm>
 #include <deque>
@@ -29,7 +30,7 @@ PlanError code_for(enum skippy_status status) noexcept {
 
 /// Owns the native error until it is consumed, so no path leaks it.
 struct ErrorSlot {
-    skippy_error* raw = nullptr;
+    skippy_error* raw = nullptr; // NOLINT(skippy-no-raw-pointer): owning cell for the ABI's error
 
     ErrorSlot() = default;
     ErrorSlot(const ErrorSlot&) = delete;
@@ -59,6 +60,7 @@ std::expected<void, PlanFailure> check(enum skippy_status status, ErrorSlot& err
 std::expected<std::string_view, PlanFailure> read_view(const skippy_stage_plan& plan,
                                                        skippy_stage_plan_string_ref_v1 reference) {
     ErrorSlot error;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): ABI out-parameter wrapped into std::string_view on return
     const char* data = nullptr;
     std::size_t length = 0;
     const auto status = skippy_stage_plan_string_v1(&plan, reference, &data, &length, &error.raw);
@@ -103,13 +105,28 @@ std::optional<StateResidency> residency_of(std::int32_t value) noexcept {
 namespace {
 /// Appends bytes to an arena and returns the slice naming them; the twin of
 /// the helper in stage_plan.cpp for the direct-to-plan materialise path.
-ArenaSlice arena_put(std::string& arena, std::string_view bytes) {
-    const ArenaSlice slice{
-        .offset = static_cast<std::uint32_t>(arena.size()),
-        .length = static_cast<std::uint32_t>(bytes.size()),
-    };
+std::expected<ArenaSlice, PlanFailure> arena_put(std::string& arena, std::string_view bytes) {
+    const auto offset = skippy::narrow<std::uint32_t>(arena.size());
+    const auto length = skippy::narrow<std::uint32_t>(bytes.size());
+    if (!offset || !length) {
+        return std::unexpected(
+            PlanFailure{.code = PlanError::Rejected, .message = "identity arena exceeds 4 GiB"});
+    }
+    const ArenaSlice slice{.offset = *offset, .length = *length};
     arena.append(bytes);
     return slice;
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): bounds of one contiguous vector slice
+std::expected<ValueRange, PlanFailure> make_value_range(std::size_t start, std::size_t end) {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    const auto offset = skippy::narrow<std::uint32_t>(start);
+    const auto count = skippy::narrow<std::uint32_t>(end - start);
+    if (!offset || !count) {
+        return std::unexpected(
+            PlanFailure{.code = PlanError::Rejected, .message = "plan value range exceeds u32"});
+    }
+    return ValueRange{.offset = *offset, .count = *count};
 }
 } // namespace
 
@@ -134,10 +151,12 @@ append_values(const skippy_stage_plan& plan, std::size_t profile_index,
         // Arena put: append the bytes, remember the slice. One arena growth for
         // the whole plan instead of an allocation per identity.
         const auto identity_slice = arena_put(arena, *identity);
+        if (!identity_slice) return std::unexpected(identity_slice.error());
         const auto binding_slice = arena_put(arena, *binding);
+        if (!binding_slice) return std::unexpected(binding_slice.error());
         storage.push_back(FrontierValue{
-            .identity = ValueIdentitySlice{identity_slice},
-            .binding = ValueBindingSlice{binding_slice},
+            .identity = ValueIdentitySlice{*identity_slice},
+            .binding = ValueBindingSlice{*binding_slice},
         });
     }
     return {};
@@ -234,10 +253,12 @@ std::vector<skippy_stage_planner_profile_v1> native_profiles(const StagePlannerI
 
 } // namespace
 
+// NOLINTNEXTLINE(skippy-no-raw-pointer): the unique_ptr's own cell hands its deleter the pointer it owns (TYPE-RULES.md §4)
 void StagePlanDeleter::operator()(skippy_stage_plan* plan) const noexcept {
     if (plan != nullptr) skippy_stage_plan_free(plan);
 }
 
+// NOLINTNEXTLINE(skippy-no-raw-pointer): the unique_ptr's own cell hands its deleter the pointer it owns (TYPE-RULES.md §4)
 void StagePlannerDeleter::operator()(skippy_stage_planner* planner) const noexcept {
     if (planner != nullptr) skippy_stage_planner_free(planner);
 }
@@ -267,6 +288,7 @@ std::expected<StagePlanner, PlanFailure> StagePlanner::create(const StagePlanner
         config.backend_id = inputs.backend.value.c_str();
 
         ErrorSlot error;
+        // NOLINTNEXTLINE(skippy-no-raw-pointer): ABI out-parameter immediately transferred to unique_ptr
         skippy_stage_planner* planner = nullptr;
         const auto status = skippy_stage_planner_create_v1(&config, &planner, &error.raw);
         if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
@@ -290,6 +312,7 @@ std::expected<StagePlanHandle, PlanFailure> StagePlanner::realize(LayerRange ran
         });
     }
     ErrorSlot error;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): ABI out-parameter immediately transferred to unique_ptr
     skippy_stage_plan* plan = nullptr;
     const auto status =
         skippy_stage_planner_realize_v1(planner_.get(), range.start, range.end, &plan, &error.raw);
@@ -390,22 +413,18 @@ std::expected<void, PlanFailure> materialize_profile(const skippy_stage_plan& pl
 
     // Positions, not spans: a stored span dangles when a later profile's
     // appends grow the flat vectors (StagePlan::append records the same way).
-    profile.activation_imports = ValueRange{
-        .offset = static_cast<std::uint32_t>(imports),
-        .count = static_cast<std::uint32_t>(into.activation_imports.size() - imports),
-    };
-    profile.activation_exports = ValueRange{
-        .offset = static_cast<std::uint32_t>(exports),
-        .count = static_cast<std::uint32_t>(into.activation_exports.size() - exports),
-    };
-    profile.request_inputs = ValueRange{
-        .offset = static_cast<std::uint32_t>(requests),
-        .count = static_cast<std::uint32_t>(into.request_inputs.size() - requests),
-    };
-    profile.state_effects = ValueRange{
-        .offset = static_cast<std::uint32_t>(effects),
-        .count = static_cast<std::uint32_t>(into.state_effects.size() - effects),
-    };
+    const auto import_range = make_value_range(imports, into.activation_imports.size());
+    if (!import_range) return std::unexpected(import_range.error());
+    const auto export_range = make_value_range(exports, into.activation_exports.size());
+    if (!export_range) return std::unexpected(export_range.error());
+    const auto request_range = make_value_range(requests, into.request_inputs.size());
+    if (!request_range) return std::unexpected(request_range.error());
+    const auto effect_range = make_value_range(effects, into.state_effects.size());
+    if (!effect_range) return std::unexpected(effect_range.error());
+    profile.activation_imports = *import_range;
+    profile.activation_exports = *export_range;
+    profile.request_inputs = *request_range;
+    profile.state_effects = *effect_range;
     into.profiles.push_back(std::move(profile));
     return {};
 }
@@ -465,9 +484,9 @@ std::expected<StagePlan, PlanFailure> StagePlanHandle::materialize() const {
         if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
         auto identity = read_view(*plan_, value.identity);
         if (!identity.has_value()) return std::unexpected(identity.error());
-        plan.resident_identities.push_back(TensorSlice{
-            arena_put(plan.identity_arena, *identity),
-        });
+        const auto slice = arena_put(plan.identity_arena, *identity);
+        if (!slice) return std::unexpected(slice.error());
+        plan.resident_identities.push_back(TensorSlice{*slice});
     }
 
     const auto profile_count = static_cast<std::size_t>(desc->profile_count);
@@ -509,8 +528,12 @@ configs_from(const std::vector<std::shared_ptr<const StagePlan>>& plans) {
         if (!config.has_value()) {
             return std::unexpected(PlanFailure{.code = config.error(), .message = {}});
         }
-        // Bounded by the stage-count check above; this is the native ABI width.
-        config->stage_index = static_cast<std::int32_t>(configs.size());
+        const auto stage_index = skippy::narrow<std::int32_t>(configs.size());
+        if (!stage_index) {
+            return std::unexpected(
+                PlanFailure{.code = PlanError::Rejected, .message = "too many stages"});
+        }
+        config->stage_index = *stage_index;
         configs.push_back(std::move(*config));
     }
     return configs;
@@ -569,10 +592,17 @@ std::expected<PlanLease, PlanFailure> plan_model_stages(LlamaBackend& backend,
     inputs.shard_paths = {path};
     inputs.tensors.reserve(inventory->size());
     for (const probe::TensorInfo& info : *inventory) {
+        const auto ggml_type = skippy::narrow<std::int32_t>(info.type);
+        if (!ggml_type) {
+            return std::unexpected(PlanFailure{
+                .code = PlanError::Rejected,
+                .message = "tensor ggml_type out of int32 range",
+            });
+        }
         inputs.tensors.push_back(PackageTensor{
             .id = TensorId{info.name},
             .native_name = info.name,
-            .ggml_type = static_cast<std::int32_t>(info.type),
+            .ggml_type = *ggml_type,
             .dimension_count = info.dimension_count,
             .dimensions = info.dimensions,
             .split_no = 0,

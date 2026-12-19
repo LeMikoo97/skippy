@@ -337,6 +337,10 @@ contract; no downstream product's workflow topology applies here.
   `ci.yml` share one running slot and one pending slot. Newer pushes replace
   the pending run while the active run finishes. Release and upgrade concurrency
   must retain evidence and never cancel another release or an independent CI run.
+  Qualification legs hold one repository-wide concurrency slot per
+  configuration and queue the rest (`queue: max` in `inference.yml`), so
+  concurrent PR, nightly and release runs never dispatch the same
+  configuration into the lab together; a queued leg leaves `PR checks` pending.
 - The code workflow's `CI` summary rejects failed, cancelled, or missing selected jobs;
   `PR checks` additionally covers the separate inference and image workflows.
   Upload diagnostic evidence on failure before cleanup.

@@ -170,6 +170,23 @@ fn peak_rss_bytes() -> Option<u64> {
     None
 }
 
+fn profiler_handshake(args: &Args) -> Result<()> {
+    if let Some(path) = &args.ready_file {
+        std::fs::write(path, std::process::id().to_string())?;
+    }
+    if let Some(path) = &args.start_file {
+        let waiting = Instant::now();
+        while !path.exists() {
+            ensure!(
+                waiting.elapsed().as_secs() < 180,
+                "profiler handshake timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.iterations > 0, "iterations must be positive");
@@ -257,19 +274,7 @@ fn main() -> Result<()> {
     let mut changed_outputs = Vec::new();
     for index in 0..args.warmups + args.iterations {
         if index == args.warmups {
-            if let Some(path) = &args.ready_file {
-                std::fs::write(path, std::process::id().to_string())?;
-            }
-            if let Some(path) = &args.start_file {
-                let waiting = Instant::now();
-                while !path.exists() {
-                    ensure!(
-                        waiting.elapsed().as_secs() < 180,
-                        "profiler handshake timed out"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-            }
+            profiler_handshake(&args)?;
         }
         let start = Instant::now();
         let result = match &mut engine {

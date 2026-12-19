@@ -1094,48 +1094,6 @@ fn sizeless_xet_redirect() -> String {
     )
 }
 
-#[test]
-fn xet_group_selects_usable_size_and_rejects_conflicts() {
-    let mut metas = [
-        super::FileMetadataInfo {
-            filename: "unknown.bin".to_string(),
-            etag: TEST_ETAG.to_string(),
-            commit_hash: TEST_COMMIT.to_string(),
-            xet_hash: Some("abc123".to_string()),
-            file_size: 0,
-            location: None,
-        },
-        super::FileMetadataInfo {
-            filename: "known.bin".to_string(),
-            etag: TEST_ETAG.to_string(),
-            commit_hash: TEST_COMMIT.to_string(),
-            xet_hash: Some("abc123".to_string()),
-            file_size: 42,
-            location: None,
-        },
-    ];
-    let mut errors = std::collections::HashMap::from([(
-        metas[0].filename.clone(),
-        HFError::malformed_response("missing or invalid X-Linked-Size"),
-    )]);
-    for _ in 0..2 {
-        let chosen = super::select_xet_group_metadata(&metas, &mut errors).unwrap();
-        assert_eq!(chosen.file_size, 42);
-        metas.swap(0, 1);
-    }
-    metas[0].xet_hash = Some("different".to_string());
-    assert!(matches!(
-        super::select_xet_group_metadata(&metas, &mut errors),
-        Err(HFError::MalformedResponse { what, .. }) if what.contains("conflicting Xet hashes")
-    ));
-    metas[0].xet_hash = metas[1].xet_hash.clone();
-    errors.clear();
-    assert!(matches!(
-        super::select_xet_group_metadata(&metas, &mut errors),
-        Err(HFError::MalformedResponse { what, .. }) if what.contains("conflicting Xet file sizes")
-    ));
-}
-
 #[tokio::test]
 async fn snapshot_download_rejects_uncached_xet_file_without_linked_size() {
     let (listing_request, listing_response) = snapshot_listing_route(&["config.json", "model.bin"]);

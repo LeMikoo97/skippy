@@ -1,5 +1,4 @@
 use serde_json::Value;
-use skippy_inference_api::ReasoningEffort;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -74,13 +73,44 @@ pub enum EmbeddedReasoningEnabled {
     Enabled,
 }
 
+/// Operator reasoning-token budget.
+///
+/// This is the only control that chooses a reasoning-token cap. A client-facing
+/// reasoning effort level steers the chat template and never selects a token
+/// count. `Tokens(0)` disables thinking; `Unrestricted` lets the model reason
+/// until the turn's output limit ends it.
+///
+/// Settings files and the command line take an integer token count, where `-1`
+/// means unrestricted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(try_from = "i64", into = "i64")]
 pub enum EmbeddedReasoningBudget {
-    Auto,
     Unrestricted,
     Tokens(u32),
-    Effort(ReasoningEffort),
+}
+
+impl TryFrom<i64> for EmbeddedReasoningBudget {
+    type Error = String;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        if value == -1 {
+            return Ok(Self::Unrestricted);
+        }
+        u32::try_from(value).map(Self::Tokens).map_err(|_| {
+            format!(
+                "reasoning budget must be -1 (unrestricted) or a non-negative token count, got {value}"
+            )
+        })
+    }
+}
+
+impl From<EmbeddedReasoningBudget> for i64 {
+    fn from(value: EmbeddedReasoningBudget) -> Self {
+        match value {
+            EmbeddedReasoningBudget::Unrestricted => -1,
+            EmbeddedReasoningBudget::Tokens(tokens) => i64::from(tokens),
+        }
+    }
 }
 
 impl EmbeddedOpenAiRequestDefaults {

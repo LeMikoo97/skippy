@@ -88,6 +88,33 @@ struct DeleteFolderParams {
     create_pr: bool,
 }
 
+struct PreuploadFile<'a> {
+    path: String,
+    size: u64,
+    sample: Vec<u8>,
+    sha256_oid: String,
+    source: &'a AddSource,
+}
+
+fn lfs_batch_objects<'a>(files: &'a [PreuploadFile<'_>]) -> Vec<(&'a str, u64)> {
+    tracing::info!(
+        "collecting pre-computed SHA256 for {} LFS files",
+        files.len()
+    );
+    files
+        .iter()
+        .map(|file| {
+            tracing::info!(
+                path = file.path.as_str(),
+                size = file.size,
+                oid = file.sha256_oid.as_str(),
+                "SHA256 reused"
+            );
+            (file.sha256_oid.as_str(), file.size)
+        })
+        .collect()
+}
+
 impl<T: RepoType> HFRepository<T> {
     async fn create_commit_impl(&self, params: CreateCommitParams) -> HFResult<CommitInfo> {
         let revision = params
@@ -133,6 +160,48 @@ impl<T: RepoType> HFRepository<T> {
             .preupload_and_upload_lfs_files(&params, revision)
             .await?;
 
+        let body = Self::commit_body(&params, &lfs_uploaded).await?;
+
+        params.progress.emit(UploadEvent::Committing);
+
+        let mut headers = self.hf_client.auth_headers();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-ndjson".parse().unwrap(),
+        );
+
+        let create_pr = params.create_pr;
+        let response = retry::retry(self.hf_client.retry_config(), || {
+            let mut req = self
+                .hf_client
+                .http_client()
+                .post(&url)
+                .headers(headers.clone())
+                .body(body.clone());
+            if create_pr {
+                req = req.query(&[("create_pr", "1")]);
+            }
+            req.send()
+        })
+        .await?;
+        let repo_path = self.repo_path();
+        let response = self
+            .hf_client
+            .check_response(
+                response,
+                Some(&repo_path),
+                crate::error::NotFoundContext::Repo,
+            )
+            .await?;
+
+        params.progress.emit(UploadEvent::Complete);
+        Ok(response.json().await?)
+    }
+
+    async fn commit_body(
+        params: &CreateCommitParams,
+        lfs_uploaded: &HashMap<String, (String, u64)>,
+    ) -> HFResult<Vec<u8>> {
         let mut ndjson_lines: Vec<Vec<u8>> = Vec::new();
 
         let mut header_value = serde_json::json!({
@@ -185,48 +254,13 @@ impl<T: RepoType> HFRepository<T> {
             ndjson_lines.push(serde_json::to_vec(&line)?);
         }
 
-        let body: Vec<u8> = ndjson_lines
+        Ok(ndjson_lines
             .into_iter()
             .flat_map(|mut line| {
                 line.push(b'\n');
                 line
             })
-            .collect();
-
-        params.progress.emit(UploadEvent::Committing);
-
-        let mut headers = self.hf_client.auth_headers();
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-ndjson".parse().unwrap(),
-        );
-
-        let create_pr = params.create_pr;
-        let response = retry::retry(self.hf_client.retry_config(), || {
-            let mut req = self
-                .hf_client
-                .http_client()
-                .post(&url)
-                .headers(headers.clone())
-                .body(body.clone());
-            if create_pr {
-                req = req.query(&[("create_pr", "1")]);
-            }
-            req.send()
-        })
-        .await?;
-        let repo_path = self.repo_path();
-        let response = self
-            .hf_client
-            .check_response(
-                response,
-                Some(&repo_path),
-                crate::error::NotFoundContext::Repo,
-            )
-            .await?;
-
-        params.progress.emit(UploadEvent::Complete);
-        Ok(response.json().await?)
+            .collect())
     }
 
     async fn inline_base64_entry(
@@ -414,58 +448,37 @@ impl<T: RepoType> HFRepository<T> {
         params: &CreateCommitParams,
         revision: &str,
     ) -> HFResult<HashMap<String, (String, u64)>> {
-        let add_ops: Vec<(&String, &AddSource)> = params
-            .operations
-            .iter()
-            .filter_map(|op| match op {
-                CommitOperation::Add {
-                    path_in_repo,
+        let mut file_infos = Vec::new();
+        for op in &params.operations {
+            if let CommitOperation::Add {
+                path_in_repo,
+                source,
+            } = op
+            {
+                // Sample and SHA are computed in a single source-read pass.
+                let (size, sample, sha256_oid) = prepare_source(source).await?;
+                file_infos.push(PreuploadFile {
+                    path: path_in_repo.clone(),
+                    size,
+                    sample,
+                    sha256_oid,
                     source,
-                } => Some((path_in_repo, source)),
-                _ => None,
-            })
-            .collect();
-
-        if add_ops.is_empty() {
+                });
+            }
+        }
+        if file_infos.is_empty() {
             return Ok(HashMap::new());
         }
 
-        // Step 1: Gather file info (path, size, sample, sha) for preupload check.
-        // Sample + SHA are computed in a single source-read pass — see prepare_source.
-        let mut file_infos: Vec<(String, u64, Vec<u8>, String, &AddSource)> = Vec::new();
-        for (path_in_repo, source) in &add_ops {
-            let (size, sample, sha256_oid) = prepare_source(source).await?;
-            file_infos.push(((*path_in_repo).clone(), size, sample, sha256_oid, source));
-        }
-
-        // Step 2: Call preupload endpoint to classify files as "lfs" or "regular"
-        tracing::info!(
-            "calling preupload endpoint to classify {} files",
-            file_infos.len()
-        );
-        let upload_modes = self
-            .fetch_upload_modes(
-                &self.repo_path(),
-                self.repo_type.plural(),
-                revision,
-                &file_infos
-                    .iter()
-                    .map(|(path, size, sample, _, _)| (path.as_str(), *size, sample.as_slice()))
-                    .collect::<Vec<_>>(),
-                params.create_pr,
-            )
-            .await?;
-        tracing::info!(?upload_modes, "preupload classification complete");
-
-        // Step 3: Identify LFS files (empty files are always regular)
-        let lfs_files: Vec<&(String, u64, Vec<u8>, String, &AddSource)> = file_infos
-            .iter()
-            .filter(|(path, size, _, _, _)| {
-                *size > 0
+        let upload_modes = self.classify_uploads(params, revision, &file_infos).await?;
+        // Empty files are always regular.
+        let lfs_files: Vec<_> = file_infos
+            .into_iter()
+            .filter(|file| {
+                file.size > 0
                     && upload_modes
-                        .get(path.as_str())
-                        .map(|m| m == "lfs")
-                        .unwrap_or(false)
+                        .get(&file.path)
+                        .is_some_and(|mode| mode == "lfs")
             })
             .collect();
 
@@ -475,12 +488,39 @@ impl<T: RepoType> HFRepository<T> {
 
         tracing::info!(
             lfs_file_count = lfs_files.len(),
-            lfs_files = ?lfs_files.iter().map(|(p, s, _, _, _)| (p.as_str(), *s)).collect::<Vec<_>>(),
+            lfs_files = ?lfs_files.iter().map(|file| (file.path.as_str(), file.size)).collect::<Vec<_>>(),
             "files requiring LFS upload"
         );
 
         self.upload_lfs_files_via_xet(params, revision, &lfs_files)
             .await
+    }
+
+    async fn classify_uploads(
+        &self,
+        params: &CreateCommitParams,
+        revision: &str,
+        files: &[PreuploadFile<'_>],
+    ) -> HFResult<HashMap<String, String>> {
+        tracing::info!(
+            "calling preupload endpoint to classify {} files",
+            files.len()
+        );
+        let samples: Vec<_> = files
+            .iter()
+            .map(|file| (file.path.as_str(), file.size, file.sample.as_slice()))
+            .collect();
+        let upload_modes = self
+            .fetch_upload_modes(
+                &self.repo_path(),
+                self.repo_type.plural(),
+                revision,
+                &samples,
+                params.create_pr,
+            )
+            .await?;
+        tracing::info!(?upload_modes, "preupload classification complete");
+        Ok(upload_modes)
     }
 
     /// Call the Hub preupload endpoint to determine the upload mode per file.
@@ -541,58 +581,17 @@ impl<T: RepoType> HFRepository<T> {
             .collect())
     }
 
-    /// Compute SHA256, negotiate LFS batch transfer, and upload via xet.
+    /// Negotiate LFS batch transfer and upload the files via Xet.
     async fn upload_lfs_files_via_xet(
         &self,
         params: &CreateCommitParams,
         revision: &str,
-        lfs_files: &[&(String, u64, Vec<u8>, String, &AddSource)],
+        lfs_files: &[PreuploadFile<'_>],
     ) -> HFResult<HashMap<String, (String, u64)>> {
-        // Step 4: SHA-256 was already computed alongside the preupload sample in
-        // `prepare_source` — see the per-file `file_infos` tuple. We just
-        // unpack it here instead of re-reading each source.
-        tracing::info!(
-            "collecting pre-computed SHA256 for {} LFS files",
-            lfs_files.len()
-        );
-        let lfs_with_sha: Vec<(String, u64, String, &AddSource)> = lfs_files
-            .iter()
-            .map(|(path, size, _, sha256_oid, source)| {
-                tracing::info!(
-                    path = path.as_str(),
-                    size = *size,
-                    oid = sha256_oid.as_str(),
-                    "SHA256 reused"
-                );
-                ((*path).clone(), *size, sha256_oid.clone(), *source)
-            })
-            .collect();
-
-        // Step 5: Call LFS batch endpoint to negotiate transfer method
-        let objects: Vec<(&str, u64)> = lfs_with_sha
-            .iter()
-            .map(|(_, size, oid, _)| (oid.as_str(), *size))
-            .collect();
-
-        let repo_path = self.repo_path();
-        tracing::info!("calling LFS batch endpoint for transfer negotiation");
-        // PR uploads omit the target branch ref because contributors may not have write access to it.
-        let transfer_revision = if params.create_pr {
-            None
-        } else {
-            Some(revision)
-        };
+        let objects = lfs_batch_objects(lfs_files);
         let chosen_transfer = self
-            .post_lfs_batch_info(
-                &repo_path,
-                self.repo_type.url_prefix(),
-                transfer_revision,
-                &objects,
-            )
+            .negotiate_lfs_transfer(params, revision, &objects)
             .await?;
-        tracing::info!(?chosen_transfer, "LFS batch transfer negotiation complete");
-
-        // Step 6: If server chose xet, upload via xet
         if chosen_transfer.as_deref() != Some("xet") {
             tracing::warn!(
                 ?chosen_transfer,
@@ -601,20 +600,39 @@ impl<T: RepoType> HFRepository<T> {
             return Ok(HashMap::new());
         }
 
-        let xet_files: Vec<(String, AddSource)> = lfs_with_sha
+        let xet_files: Vec<_> = lfs_files
             .iter()
-            .map(|(path, _, _, source)| (path.clone(), (*source).clone()))
+            .map(|file| (file.path.clone(), file.source.clone()))
             .collect();
-
         self.xet_upload(&xet_files, revision, params.create_pr, &params.progress)
             .await?;
 
-        let result: HashMap<String, (String, u64)> = lfs_with_sha
-            .into_iter()
-            .map(|(path, size, oid, _)| (path, (oid, size)))
-            .collect();
+        Ok(lfs_files
+            .iter()
+            .map(|file| (file.path.clone(), (file.sha256_oid.clone(), file.size)))
+            .collect())
+    }
 
-        Ok(result)
+    async fn negotiate_lfs_transfer(
+        &self,
+        params: &CreateCommitParams,
+        revision: &str,
+        objects: &[(&str, u64)],
+    ) -> HFResult<Option<String>> {
+        let repo_path = self.repo_path();
+        tracing::info!("calling LFS batch endpoint for transfer negotiation");
+        // PR uploads omit the target branch ref because contributors may not have write access to it.
+        let transfer_revision = (!params.create_pr).then_some(revision);
+        let chosen_transfer = self
+            .post_lfs_batch_info(
+                &repo_path,
+                self.repo_type.url_prefix(),
+                transfer_revision,
+                objects,
+            )
+            .await?;
+        tracing::info!(?chosen_transfer, "LFS batch transfer negotiation complete");
+        Ok(chosen_transfer)
     }
 
     /// Call the LFS batch endpoint to negotiate the transfer method.

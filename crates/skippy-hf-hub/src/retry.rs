@@ -128,17 +128,19 @@ async fn sleep(duration: Duration) {
 }
 
 fn log_attempt(attempt: usize, transient: bool, result: &Result<Response, ReqwestError>) {
-    match (transient, result) {
-        (true, Ok(resp)) => {
-            debug!(attempt, url = %resp.url(), status = %resp.status(), "retrying request");
+    match result {
+        Ok(resp) => {
+            let message = if transient {
+                "retrying request"
+            } else {
+                "request succeeded"
+            };
+            debug!(attempt, url = %resp.url(), status = %resp.status(), "{message}");
         }
-        (true, Err(e)) => {
+        Err(e) if transient => {
             debug!(attempt, url = %err_url(e), error = %e, "retrying request");
         }
-        (false, Ok(resp)) => {
-            debug!(attempt, url = %resp.url(), status = %resp.status(), "request succeeded");
-        }
-        (false, Err(_)) => {}
+        Err(_) => {}
     }
 }
 

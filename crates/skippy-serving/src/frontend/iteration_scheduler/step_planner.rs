@@ -226,48 +226,7 @@ impl StepPlannerState {
             }
         }
 
-        for index in 0..waiting.len() {
-            let (prefix_key, restorable_now) = prompt_prefixes[index];
-            if prefix_key.is_none() && restorable_now == 0 {
-                continue;
-            }
-            let key = prefix_key.unwrap_or(PrefixKey(0));
-            let current_done = waiting[index].done;
-            let current_order = waiting[index].order;
-            let current_session = queue[prompt_indices[index]].session_id.as_str();
-            let awaitable = prefix_key.and_then(|key| {
-                waiting[index].next_checkpoint.and_then(|_| {
-                    let queued_leader = waiting
-                        .iter()
-                        .enumerate()
-                        .filter(|&(other_idx, other)| {
-                            other_idx != index
-                                && prompt_prefixes[other_idx].0 == Some(key)
-                                && other.next_checkpoint.is_some()
-                                && (other.done, std::cmp::Reverse(other.order))
-                                    > (current_done, std::cmp::Reverse(current_order))
-                        })
-                        .filter_map(|(_, other)| {
-                            let target = other.done + other.next_checkpoint?.get();
-                            NonZeroUsize::new(target.saturating_sub(current_done))
-                        })
-                        .max();
-                    let in_flight_leader = self.in_flight_prefixes.get(&key).and_then(
-                        |(leader_session, boundary, _)| {
-                            (leader_session != current_session)
-                                .then(|| NonZeroUsize::new(boundary.saturating_sub(current_done)))
-                                .flatten()
-                        },
-                    );
-                    queued_leader.max(in_flight_leader)
-                })
-            });
-            waiting[index].prefix = Some(PrefixReuse {
-                key,
-                restorable_now,
-                awaitable,
-            });
-        }
+        self.annotate_prefix_reuse(queue, &mut waiting, &prompt_indices, &prompt_prefixes);
 
         let max_prompts = match limits.prefill_prompts {
             PrefillPrompts::All => None,
@@ -382,41 +341,7 @@ impl StepPlannerState {
             return None;
         }
 
-        let mut batch = Vec::with_capacity(chosen.len());
-        let mut remaining_queue = VecDeque::with_capacity(queue.len());
-        for (index, mut request) in std::mem::take(queue).into_iter().enumerate() {
-            if let Some(planned_tokens) = chosen.get(&index) {
-                if let Some(tokens) = planned_tokens
-                    && *tokens < request.token_ids.len()
-                {
-                    request.token_ids.truncate(*tokens);
-                    // Only the final token of the full offer may sample.
-                    request.sample_last = false;
-                }
-                if let Some(key) = request.step_meta.prefix_key
-                    && let Some(next_cp) = request.step_meta.next_checkpoint
-                {
-                    if request.token_ids.len() >= next_cp.get() {
-                        if self
-                            .in_flight_prefixes
-                            .get(&key)
-                            .is_some_and(|(session, _, _)| session == &request.session_id)
-                        {
-                            self.in_flight_prefixes.remove(&key);
-                        }
-                    } else {
-                        let boundary = request.step_meta.done_tokens.saturating_add(next_cp.get());
-                        self.in_flight_prefixes
-                            .insert(key, (request.session_id.clone(), boundary, Instant::now()));
-                    }
-                }
-                batch.push(request);
-            } else {
-                remaining_queue.push_back(request);
-            }
-        }
-        *queue = remaining_queue;
-        batch.sort_unstable_by(|left, right| left.session_id.cmp(&right.session_id));
+        let batch = self.remove_chosen_batch(queue, &chosen, Instant::now());
 
         let mut held = StepHeldCounts::default();
         for item in decision.plan.held() {
@@ -438,6 +363,105 @@ impl StepPlannerState {
             held,
         };
         Some((batch, summary))
+    }
+
+    fn annotate_prefix_reuse(
+        &self,
+        queue: &VecDeque<DirectIteration>,
+        waiting: &mut [WaitingPrompt],
+        prompt_indices: &[usize],
+        prompt_prefixes: &[(Option<PrefixKey>, usize)],
+    ) {
+        for index in 0..waiting.len() {
+            let (prefix_key, restorable_now) = prompt_prefixes[index];
+            if prefix_key.is_none() && restorable_now == 0 {
+                continue;
+            }
+            let key = prefix_key.unwrap_or(PrefixKey(0));
+            let current_done = waiting[index].done;
+            let current_order = waiting[index].order;
+            let current_session = queue[prompt_indices[index]].session_id.as_str();
+            let awaitable = prefix_key.and_then(|key| {
+                waiting[index].next_checkpoint.and_then(|_| {
+                    let queued_leader = waiting
+                        .iter()
+                        .enumerate()
+                        .filter(|&(other_idx, other)| {
+                            other_idx != index
+                                && prompt_prefixes[other_idx].0 == Some(key)
+                                && other.next_checkpoint.is_some()
+                                && (other.done, std::cmp::Reverse(other.order))
+                                    > (current_done, std::cmp::Reverse(current_order))
+                        })
+                        .filter_map(|(_, other)| {
+                            let target = other.done + other.next_checkpoint?.get();
+                            NonZeroUsize::new(target.saturating_sub(current_done))
+                        })
+                        .max();
+                    let in_flight_leader = self.in_flight_prefixes.get(&key).and_then(
+                        |(leader_session, boundary, _)| {
+                            (leader_session != current_session)
+                                .then(|| NonZeroUsize::new(boundary.saturating_sub(current_done)))
+                                .flatten()
+                        },
+                    );
+                    queued_leader.max(in_flight_leader)
+                })
+            });
+            waiting[index].prefix = Some(PrefixReuse {
+                key,
+                restorable_now,
+                awaitable,
+            });
+        }
+    }
+
+    fn remove_chosen_batch(
+        &mut self,
+        queue: &mut VecDeque<DirectIteration>,
+        chosen: &BTreeMap<usize, Option<usize>>,
+        now: Instant,
+    ) -> Vec<DirectIteration> {
+        let mut batch = Vec::with_capacity(chosen.len());
+        let mut remaining_queue = VecDeque::with_capacity(queue.len());
+        for (index, mut request) in std::mem::take(queue).into_iter().enumerate() {
+            if let Some(planned_tokens) = chosen.get(&index) {
+                if let Some(tokens) = planned_tokens
+                    && *tokens < request.token_ids.len()
+                {
+                    request.token_ids.truncate(*tokens);
+                    // Only the final token of the full offer may sample.
+                    request.sample_last = false;
+                }
+                self.update_prefix_leader(&request, now);
+                batch.push(request);
+            } else {
+                remaining_queue.push_back(request);
+            }
+        }
+        *queue = remaining_queue;
+        batch.sort_unstable_by(|left, right| left.session_id.cmp(&right.session_id));
+        batch
+    }
+
+    fn update_prefix_leader(&mut self, request: &DirectIteration, now: Instant) {
+        if let Some(key) = request.step_meta.prefix_key
+            && let Some(next_cp) = request.step_meta.next_checkpoint
+        {
+            if request.token_ids.len() >= next_cp.get() {
+                if self
+                    .in_flight_prefixes
+                    .get(&key)
+                    .is_some_and(|(session, _, _)| session == &request.session_id)
+                {
+                    self.in_flight_prefixes.remove(&key);
+                }
+            } else {
+                let boundary = request.step_meta.done_tokens.saturating_add(next_cp.get());
+                self.in_flight_prefixes
+                    .insert(key, (request.session_id.clone(), boundary, now));
+            }
+        }
     }
 
     pub(super) fn debug_telemetry(&self) -> StepPlannerDebugTelemetry {

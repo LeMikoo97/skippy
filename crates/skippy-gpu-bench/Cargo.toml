@@ -6,7 +6,6 @@ license.workspace = true
 publish = ["crates-io"]
 description = "Local GPU bandwidth benchmark helpers for Skippy"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [dependencies]
@@ -16,3 +15,6 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
+
+[lints]
+workspace = true

@@ -373,9 +373,8 @@ mod tests {
         assert!(validate_stage_admission_descriptor(&invalid).is_err());
     }
 
-    #[test]
-    fn stage_control_request_validates_generation_sender_and_command() {
-        let frame = StageControlRequest {
+    fn stage_status_request() -> StageControlRequest {
+        StageControlRequest {
             r#gen: STAGE_PROTOCOL_GENERATION,
             requester_id: vec![9u8; 32],
             command: Some(stage_control_request::Command::GetStageStatus(
@@ -387,10 +386,11 @@ mod tests {
             )),
             traceparent: None,
             tracestate: None,
-        };
-        validate_stage_control_request(&frame).unwrap();
+        }
+    }
 
-        let load = StageControlRequest {
+    fn stage_load_request() -> StageControlRequest {
+        StageControlRequest {
             command: Some(stage_control_request::Command::LoadStage(LoadStage {
                 topology_id: "topology-a".to_string(),
                 run_id: "run-a".to_string(),
@@ -419,8 +419,15 @@ mod tests {
                 }],
                 ..Default::default()
             })),
-            ..frame.clone()
-        };
+            ..stage_status_request()
+        }
+    }
+
+    #[test]
+    fn stage_control_request_validates_generation_sender_and_command() {
+        let frame = stage_status_request();
+        validate_stage_control_request(&frame).unwrap();
+        let load = stage_load_request();
         let decoded = StageControlRequest::decode(load.encode_to_vec().as_slice()).unwrap();
         match decoded.command {
             Some(stage_control_request::Command::LoadStage(load)) => {
@@ -501,6 +508,20 @@ mod tests {
             })
         );
 
+        let missing_command = StageControlRequest {
+            command: None,
+            ..frame.clone()
+        };
+        assert!(matches!(
+            validate_stage_control_request(&missing_command),
+            Err(StageFrameError::MissingStageControlCommand)
+        ));
+    }
+
+    #[test]
+    fn stage_local_load_validates_source_policy_reference_and_mode() {
+        let frame = stage_status_request();
+        let load = stage_load_request();
         let mut strict_load_stage = match load.command.clone() {
             Some(stage_control_request::Command::LoadStage(load)) => load,
             _ => unreachable!("load fixture must contain LoadStage"),
@@ -535,40 +556,7 @@ mod tests {
             ..frame.clone()
         };
         validate_stage_control_request(&strict_load).unwrap();
-        for request in [&load, &strict_load] {
-            // End stages can omit the neighbour entirely.
-            validate_stage_control_request(request).unwrap();
-            for upstream in [true, false] {
-                for (node_id, expected) in [
-                    (None, Err(StageFrameError::MissingStagePeerNodeId)),
-                    (
-                        Some(vec![8u8; 31]),
-                        Err(StageFrameError::InvalidEndpointId { got: 31 }),
-                    ),
-                    (Some(vec![8u8; 32]), Ok(())),
-                ] {
-                    let mut with_peer = request.clone();
-                    let stage = match with_peer.command.as_mut() {
-                        Some(
-                            stage_control_request::Command::LoadStage(stage)
-                            | stage_control_request::Command::LoadLocalStage(stage),
-                        ) => stage,
-                        _ => unreachable!("load fixture must contain a stage load"),
-                    };
-                    let peer = Some(super::proto::stage::StagePeer {
-                        stage_id: "neighbour".to_string(),
-                        stage_index: 1,
-                        node_id,
-                    });
-                    if upstream {
-                        stage.upstream = peer;
-                    } else {
-                        stage.downstream = peer;
-                    }
-                    assert_eq!(validate_stage_control_request(&with_peer), expected);
-                }
-            }
-        }
+        assert_stage_load_peer_validation(&load, &strict_load);
         let mut malformed_reference = strict_load.clone();
         let Some(stage_control_request::Command::LoadLocalStage(load)) =
             malformed_reference.command.as_mut()
@@ -622,15 +610,46 @@ mod tests {
             validate_stage_control_request(&fallback_strict),
             Err(StageFrameError::LocalSourcePolicyRequired)
         ));
+    }
 
-        let missing_command = StageControlRequest {
-            command: None,
-            ..frame.clone()
-        };
-        assert!(matches!(
-            validate_stage_control_request(&missing_command),
-            Err(StageFrameError::MissingStageControlCommand)
-        ));
+    fn assert_stage_load_peer_validation(
+        load: &StageControlRequest,
+        strict_load: &StageControlRequest,
+    ) {
+        for request in [load, strict_load] {
+            // End stages can omit the neighbour entirely.
+            validate_stage_control_request(request).unwrap();
+            for upstream in [true, false] {
+                for (node_id, expected) in [
+                    (None, Err(StageFrameError::MissingStagePeerNodeId)),
+                    (
+                        Some(vec![8u8; 31]),
+                        Err(StageFrameError::InvalidEndpointId { got: 31 }),
+                    ),
+                    (Some(vec![8u8; 32]), Ok(())),
+                ] {
+                    let mut with_peer = request.clone();
+                    let stage = match with_peer.command.as_mut() {
+                        Some(
+                            stage_control_request::Command::LoadStage(stage)
+                            | stage_control_request::Command::LoadLocalStage(stage),
+                        ) => stage,
+                        _ => unreachable!("load fixture must contain a stage load"),
+                    };
+                    let peer = Some(super::proto::stage::StagePeer {
+                        stage_id: "neighbour".to_string(),
+                        stage_index: 1,
+                        node_id,
+                    });
+                    if upstream {
+                        stage.upstream = peer;
+                    } else {
+                        stage.downstream = peer;
+                    }
+                    assert_eq!(validate_stage_control_request(&with_peer), expected);
+                }
+            }
+        }
     }
 
     #[test]

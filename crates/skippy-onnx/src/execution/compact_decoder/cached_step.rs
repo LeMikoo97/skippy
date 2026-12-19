@@ -129,51 +129,7 @@ fn lower(mut root: GraphProto, spec: &Spec<'_>) -> Result<(GraphProto, Manifest)
                 || branch_outputs.get(output.name.as_str()) == Some(&output.name.as_str())),
         "cached branch aliases a requested output"
     );
-    let mut input_shapes = BTreeMap::new();
-    let mut root_inputs: BTreeMap<_, _> = root
-        .input
-        .into_iter()
-        .map(|value| (value.name.clone(), value))
-        .collect();
-    let mut token = root_inputs
-        .remove(spec.token)
-        .context("missing cached token input")?;
-    fix_port(&mut token, 7, &[1, 1])?;
-    let mut bias = root_inputs
-        .remove(LOG_MULTIPLICITY)
-        .context("missing compact cross-attention bias")?;
-    fix_port(&mut bias, 1, &[1, 1, spec.encoder_width])?;
-    let mut inputs = vec![token, bias];
-    let mut cache_shape = None;
-    for name in banks.keys().copied() {
-        let mut info = root_inputs
-            .remove(name)
-            .context("missing self-attention cache input")?;
-        let dims = cache_geometry(&info, spec.capacity)?;
-        ensure!(
-            *cache_shape.get_or_insert(dims) == dims,
-            "different self-attention cache geometries"
-        );
-        fix_port(&mut info, 1, &dims)?;
-        input_shapes.insert(name, dims);
-        inputs.push(info);
-    }
-    for &(key, value) in spec.cross_attention {
-        for name in [key, value] {
-            let mut info = root_inputs
-                .remove(name)
-                .context("missing cross-attention cache input")?;
-            let dims = cache_geometry(&info, spec.encoder_width)?;
-            fix_port(&mut info, 1, &dims)?;
-            input_shapes.insert(name, dims);
-            inputs.push(info);
-        }
-        ensure!(
-            input_shapes[key] == input_shapes[value],
-            "different cross-attention key and value geometries"
-        );
-    }
-    let cache_shape = cache_shape.context("missing self-attention cache shape")?;
+    let (mut inputs, cache_shape) = fixed_inputs(root.input, spec, &banks)?;
     let mut outputs = Vec::new();
     for mut port in std::mem::take(&mut graph.output) {
         if port.name == spec.logits {
@@ -287,32 +243,7 @@ fn lower(mut root: GraphProto, spec: &Spec<'_>) -> Result<(GraphProto, Manifest)
         fixed_port(CAUSAL_BIAS, 1, &[1, 1, spec.capacity])?,
     ];
     inputs.extend(added);
-    let consumed: BTreeSet<_> = nodes
-        .iter()
-        .flat_map(|node| node.input.iter().map(String::as_str))
-        .filter(|name| !name.is_empty())
-        .collect();
-    let produced: BTreeSet<_> = nodes
-        .iter()
-        .flat_map(|node| node.output.iter().map(String::as_str))
-        .collect();
-    graph.initializer.retain(|tensor| {
-        consumed.contains(tensor.name.as_str()) || requested.contains(tensor.name.as_str())
-    });
-    let defined: BTreeSet<_> = inputs
-        .iter()
-        .map(|port| port.name.as_str())
-        .chain(graph.initializer.iter().map(|tensor| tensor.name.as_str()))
-        .chain(produced)
-        .collect();
-    ensure!(
-        consumed.is_subset(&defined)
-            && inputs
-                .iter()
-                .all(|port| consumed.contains(port.name.as_str())),
-        "unexpected private decoder boundary"
-    );
-
+    retain_decoder_initializers(&mut graph.initializer, &nodes, &requested, &inputs)?;
     graph.input = inputs;
     graph.output = outputs;
     graph.node = nodes;
@@ -328,6 +259,93 @@ fn lower(mut root: GraphProto, spec: &Spec<'_>) -> Result<(GraphProto, Manifest)
             attention_sites,
         },
     ))
+}
+
+fn retain_decoder_initializers(
+    initializers: &mut Vec<onnx_protobuf::TensorProto>,
+    nodes: &[NodeProto],
+    requested: &BTreeSet<&str>,
+    inputs: &[ValueInfoProto],
+) -> Result<()> {
+    let consumed: BTreeSet<_> = nodes
+        .iter()
+        .flat_map(|node| node.input.iter().map(String::as_str))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let produced: BTreeSet<_> = nodes
+        .iter()
+        .flat_map(|node| node.output.iter().map(String::as_str))
+        .collect();
+    initializers.retain(|tensor| {
+        consumed.contains(tensor.name.as_str()) || requested.contains(tensor.name.as_str())
+    });
+    let defined: BTreeSet<_> = inputs
+        .iter()
+        .map(|port| port.name.as_str())
+        .chain(initializers.iter().map(|tensor| tensor.name.as_str()))
+        .chain(produced)
+        .collect();
+    ensure!(
+        consumed.is_subset(&defined)
+            && inputs
+                .iter()
+                .all(|port| consumed.contains(port.name.as_str())),
+        "unexpected private decoder boundary"
+    );
+
+    Ok(())
+}
+
+fn fixed_inputs(
+    root_inputs: Vec<ValueInfoProto>,
+    spec: &Spec<'_>,
+    banks: &BTreeMap<&str, &str>,
+) -> Result<(Vec<ValueInfoProto>, [usize; 4])> {
+    let mut input_shapes = BTreeMap::new();
+    let mut root_inputs: BTreeMap<_, _> = root_inputs
+        .into_iter()
+        .map(|value| (value.name.clone(), value))
+        .collect();
+    let mut token = root_inputs
+        .remove(spec.token)
+        .context("missing cached token input")?;
+    fix_port(&mut token, 7, &[1, 1])?;
+    let mut bias = root_inputs
+        .remove(LOG_MULTIPLICITY)
+        .context("missing compact cross-attention bias")?;
+    fix_port(&mut bias, 1, &[1, 1, spec.encoder_width])?;
+    let mut inputs = vec![token, bias];
+    let mut cache_shape = None;
+    for name in banks.keys().copied() {
+        let mut info = root_inputs
+            .remove(name)
+            .context("missing self-attention cache input")?;
+        let dims = cache_geometry(&info, spec.capacity)?;
+        ensure!(
+            *cache_shape.get_or_insert(dims) == dims,
+            "different self-attention cache geometries"
+        );
+        fix_port(&mut info, 1, &dims)?;
+        input_shapes.insert(name, dims);
+        inputs.push(info);
+    }
+    for &(key, value) in spec.cross_attention {
+        for name in [key, value] {
+            let mut info = root_inputs
+                .remove(name)
+                .context("missing cross-attention cache input")?;
+            let dims = cache_geometry(&info, spec.encoder_width)?;
+            fix_port(&mut info, 1, &dims)?;
+            input_shapes.insert(name, dims);
+            inputs.push(info);
+        }
+        ensure!(
+            input_shapes[key] == input_shapes[value],
+            "different cross-attention key and value geometries"
+        );
+    }
+    let cache_shape = cache_shape.context("missing self-attention cache shape")?;
+    Ok((inputs, cache_shape))
 }
 
 struct Index<'a> {

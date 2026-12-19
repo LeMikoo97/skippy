@@ -94,7 +94,7 @@ def collect_nightly(pilot, job, row, sha, output, key, profile):
     run_id = successful_run(job, sha)
     prefix = f"/v1/artifacts/{run_id}"
     if profile == "pr":
-        qualification, receipt = await_artifacts(lambda: collect(pilot, job, row, sha, output, key))
+        qualification, receipt = collect(pilot, job, row, sha, output, key)
         measurements = smoke_metrics(receipt)
     else:
         qualification = await_artifacts(lambda: pilot.api("GET", prefix + "/raw/qualification.json"))

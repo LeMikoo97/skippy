@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Rust runtime layer for Skippy staged model execution"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [features]
 default = []
@@ -36,3 +35,6 @@ tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 skippy-ane = { path = "../skippy-ane", version = "0.80.0" }
+
+[lints]
+workspace = true

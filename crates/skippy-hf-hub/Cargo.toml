@@ -6,7 +6,6 @@ description = "Rust client for the Hugging Face Hub API"
 license = "Apache-2.0"
 publish = ["crates-io"]
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [lib]
@@ -68,3 +67,6 @@ http = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

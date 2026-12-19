@@ -6,9 +6,11 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Shared, validated Skippy model package format contracts"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[lints]
+workspace = true
