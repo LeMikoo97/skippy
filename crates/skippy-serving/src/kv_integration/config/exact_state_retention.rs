@@ -150,7 +150,9 @@ fn evict_exact_entries_over(
         let evicted = {
             let mut radix = radix.lock().unwrap_or_else(PoisonError::into_inner);
             let superseded = match interior_reclaim {
-                InteriorReclaim::SupersededFirst => radix.evict_lru_superseded_recurrent(),
+                InteriorReclaim::SupersededFirst => radix.evict_superseded_recurrent_by_retention(
+                    super::super::RadixExactEntry::retention_rank,
+                ),
                 InteriorReclaim::FloorBounded => None,
             };
             superseded.or_else(|| {
@@ -163,7 +165,7 @@ fn evict_exact_entries_over(
                 above_floor
                     .then(|| {
                         radix.evict_recurrent_by_retention(
-                            super::super::RadixExactEntry::retention_priority,
+                            super::super::RadixExactEntry::retention_rank,
                         )
                     })
                     .flatten()

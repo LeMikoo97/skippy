@@ -29,6 +29,14 @@ gh workflow run inference-performance.yml -f candidate=main \
 | `trace` | after the rounds, one diagnostic pass of the candidate with debug telemetry; default off |
 | `split` | run atomic two-Spark pipeline-split JY formations (`backend=cuda`, `reference=false`, and `leader:worker` pairs in `nodes`); default off |
 
+### Running from a pull request
+
+Repository collaborators with write access can trigger a full controlled A/B comparison on an open same-repository PR via comment (`.github/workflows/inference-performance-pr.yml`):
+
+- `/perf` or `/perf cuda` — Spark CUDA (`qwen35-9b` on `spark-001272`, 3 rounds, `reference=true`, against `main`)
+- `/perf metal` — Mac Studio Metal (`qwen36-35b-a3b` on `macstudio-2l0352`, 3 rounds, `reference=true`, against `main`)
+- Optional `key=value` overrides: `backend`, `models`, `nodes`, `servers`, `rounds` (`1..9`), `reference` (`true|false`), `trace` (`true|false`), `baseline` (`main`, 40-char SHA, `pr:N`, or `branch:NAME`)
+
 ## Split formations
 
 Setting `SPLIT=true` (with `BACKEND=cuda`, `REFERENCE=false`, and `NODES=leader:worker[,leader2:worker2]`)
@@ -191,7 +199,8 @@ and an older commit is never asked to run code it does not have.
 1. Builds each arm from its own checkout with release settings: `just
    llama-build` with the backend's build overrides, then `cargo build --release -p
    skippy-cli`; the reference builds `llama-server` with CMake. Qualification
-   uses debug builds; a comparison measures what ships.
+   uses the fast optimised `ci-perf` profile (`opt-level = 2`, no LTO,
+   16 codegen units); a comparison measures full `--release` LTO builds.
 2. Admits each model through the same hash-verified cache as qualification and
    checks the weights plus the backend's reserve against the backend's free memory:
    the lesser of free and inactive memory and Metal's working-set limit on `metal`,
@@ -235,7 +244,10 @@ plan names it in `SERVERS`, so a campaign keeps the same cells. Its flags reach
 Skippy arms only, never `llama-server`, and may not set what the harness sets
 itself (context, lanes, pool, speculation, telemetry). An arm whose build lacks
 one of them fails before any round, since without it the variant would measure
-the server it varies.
+the server it varies. A switch takes its value attached
+(`"prefix-cache-flush-on-shutdown": "false"` reaches Skippy as
+`--prefix-cache-flush-on-shutdown=false`), since Skippy reads a switch's value
+only in that form.
 
 A plan admitted without `BASELINE` compares servers instead of commits: the
 candidate alone, on two or more servers named in `SERVERS` that differ in their
@@ -281,7 +293,13 @@ Every Skippy measurement step receives its own temporary `--kv-cache-disk-dir`
 (and `SKIPPY_KV_CACHE_DISK_DIR`), cleaned up on exit, so rounds and arms never
 share `~/.skippy/kv-cache`. Variant servers may set `kv-cache-disk` (e.g. `off` vs
 `auto`) or prefix-cache flags (`prefix-cache`, `prefix-cache-ram`),
-but never `kv-cache-disk-dir`.
+but never `kv-cache-disk-dir`. The `...-turn-end` variants pair with the
+`...-disk-auto` server of the same points and add
+`prefix-cache-turn-persistence=turn-end`, which captures each finished turn at
+once; their `restart_before` point measures what that leaves in the disk tier.
+`lanes4-sharegpt-turn-end-delta-off` pairs with `lanes4-sharegpt-turn-end` and
+adds `prefix-cache-record-format=full-snapshot`, so that pair measures what delta
+capture saves when every finished turn is captured over the turn before it.
 
 AIPerf's loaders resolve each dataset's main branch, so the point checks main
 against the pin before and after it runs, as qualification does, and keeps both
@@ -337,7 +355,12 @@ Each measured server's startup also reports what it allocated beyond its
 weights, and every sample carries it as `memory`: each KV cache with its cells (a
 sliding-window model has two), the recurrent state, and the largest compute
 buffer on the device. Those are the figures a host's memory reserve is sized
-from, measured rather than estimated.
+from, measured rather than estimated. During each point, `memory.process` also
+samples live and peak OS memory on the serving process (Linux `/proc/<pid>/status`
+`VmRSS`/`VmHWM`/`RssAnon`/`RssFile`/`RssShmem`; macOS `proc_pid_rusage`
+`ri_resident_size`, `ri_phys_footprint`, and `ri_lifetime_max_phys_footprint`,
+which includes unified Metal buffers), exported to flat rows and rendered under
+`## Process memory (peak)` when present.
 
 ## Traces
 
@@ -386,7 +409,10 @@ with the job, when the run started, the host, the arm's commit and when it was
 committed, the model revision, the server's lanes and pool, the lane the model
 was served, the point's concurrency, dataset, depth, token counts, requests and
 duration (null where the point has none), the round, and each metric as its own
-column.
+column. A point that restarts the server first also carries `restart_stop_s`,
+the seconds its stop took (a shutdown prefix flush runs inside it), and
+`restart_ready_s`, the seconds until the restarted server was ready; every
+other point has null in both.
 A rejected point keeps its row, with null metrics and the `rejected` entry as JSON text.
 An arm taken from a pull request has `on_main` false and its number in
 `pull_request`; one taken from a branch has `on_main` false and its name in `branch`;

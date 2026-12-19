@@ -63,6 +63,7 @@ fn main() {
                     grid: ChunkGrid::DEFAULT,
                     min_chunk: MinChunk::DEFAULT,
                     pool_room_tokens: None,
+                    max_prompts: None,
                 };
                 let view = StepView::new(&gens, &prompts, limits).unwrap();
                 let mut policy = SetupAwarePartition::new(params);

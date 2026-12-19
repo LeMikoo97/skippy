@@ -152,6 +152,22 @@ impl Engine {
             _ => bail!("model does not support transcription"),
         }
     }
+
+    #[cfg(feature = "live-transcription")]
+    pub(crate) fn transcribe_pcm(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        max_output_tokens: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Transcription> {
+        match self {
+            Self::Whisper(engine) => {
+                engine.transcribe_pcm(samples, language, max_output_tokens, cancel)
+            }
+            _ => bail!("model does not support transcription"),
+        }
+    }
 }
 
 fn graph(directory: &Path, stem: &str, variant: Variant) -> PathBuf {

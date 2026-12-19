@@ -14,6 +14,7 @@ pub(crate) struct ReadoutIteration<'a> {
     pub tokens: &'a [i32],
     pub selected_tokens: &'a [i32],
     pub input: Option<ActivationFrame>,
+    pub reservation: Option<StageReservation>,
     pub cancellation: Option<CancellationToken>,
 }
 
@@ -58,9 +59,11 @@ impl IterationScheduler {
                     sample_last: false,
                     selected_tokens: Some(request.selected_tokens.to_vec()),
                     work: IterationWork::Prompt(request.prompt),
+                    step_meta: StepRequestMeta::default(),
                     deadline: None,
                     cancellation: request.cancellation,
                     before_execute: None,
+                    reservation: request.reservation,
                     enqueued_at: Instant::now(),
                     reply: sender.into(),
                 })),

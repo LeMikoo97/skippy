@@ -10,11 +10,8 @@ A qualification leg ends in one of three ways:
   candidate is unjudged. These legs are retried and never count as a pass.
 """
 
-from http.client import IncompleteRead
-from urllib.error import URLError
-
 from .ci_artifacts import write_json
-from .jy_qualification import PilotHTTPError
+from .jy_qualification import CONTROL_ERRORS
 
 PASSED, FAILED, INFRASTRUCTURE = "passed", "failed", "infrastructure"
 
@@ -25,8 +22,7 @@ class InfrastructureError(RuntimeError):
 
 def classify(error):
     # An interrupted controller (cancellation, job timeout) judged nothing.
-    if isinstance(error, (KeyboardInterrupt, InfrastructureError, PilotHTTPError,
-                          ConnectionError, TimeoutError, IncompleteRead, URLError)):
+    if isinstance(error, (KeyboardInterrupt, InfrastructureError, *CONTROL_ERRORS)):
         return INFRASTRUCTURE
     return FAILED
 

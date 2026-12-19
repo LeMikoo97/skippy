@@ -198,25 +198,27 @@ impl TraceSink for MooncakeFileTraceSink {
         false
     }
 
-    fn mooncake_hasher(&self) -> Option<&PrefixBlockHasher> {
+    fn flush(&self, timeout: Duration) {
+        self.file.flush(timeout);
+    }
+}
+
+impl MooncakeFileTraceSink {
+    pub(super) fn mooncake_hasher(&self) -> Option<&PrefixBlockHasher> {
         Some(self.file.hasher())
     }
 
-    fn observe_mooncake_arrival(&self, arrival_unix_nanos: u64) {
+    pub(super) fn observe_mooncake_arrival(&self, arrival_unix_nanos: u64) {
         self.file.observe_arrival(arrival_unix_nanos);
     }
 
-    fn record_mooncake_request(&self, record: &MooncakeRequestRecord) {
+    pub(super) fn record_mooncake_request(&self, record: &MooncakeRequestRecord) {
         if record.input_length == 0 {
             return;
         }
         if !self.file.try_send(record.clone()) {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn flush(&self, timeout: Duration) {
-        self.file.flush(timeout);
     }
 }
 
@@ -233,21 +235,7 @@ fn write_loop(
     while let Ok(item) = rx.recv() {
         match item {
             FileItem::Request(record) => {
-                if !record.model_id.is_empty() {
-                    match &first_model {
-                        None => first_model = Some(record.model_id.clone()),
-                        Some(first) if first != &record.model_id && !warned_mixed_models => {
-                            warned_mixed_models = true;
-                            tracing::warn!(
-                                first_model = %first,
-                                second_model = %record.model_id,
-                                "Mooncake trace file received requests for multiple models; \
-                                 Mooncake JSONL is single-model"
-                            );
-                        }
-                        Some(_) => {}
-                    }
-                }
+                warn_if_mixed_models(&record.model_id, &mut first_model, &mut warned_mixed_models);
                 let t0 = first_arrival_unix_nanos.load(Ordering::Acquire);
                 let delta_ns = record.arrival_unix_nanos.saturating_sub(t0);
                 let timestamp = delta_ns.saturating_add(500_000) / 1_000_000;
@@ -272,6 +260,28 @@ fn write_loop(
         }
     }
     let _ = out.flush();
+}
+
+fn warn_if_mixed_models(
+    model_id: &str,
+    first_model: &mut Option<String>,
+    warned_mixed_models: &mut bool,
+) {
+    if !model_id.is_empty() {
+        match first_model.as_ref() {
+            None => *first_model = Some(model_id.to_owned()),
+            Some(first) if first != model_id && !*warned_mixed_models => {
+                *warned_mixed_models = true;
+                tracing::warn!(
+                    first_model = %first,
+                    second_model = %model_id,
+                    "Mooncake trace file received requests for multiple models; \
+                     Mooncake JSONL is single-model"
+                );
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 fn write_line(out: &mut impl Write, line: &MooncakeLine<'_>) -> io::Result<()> {

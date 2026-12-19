@@ -162,6 +162,8 @@ pub struct ServeBinaryArgs {
     #[arg(skip)]
     pub metrics_otlp_grpc: Option<String>,
     #[arg(skip)]
+    pub metrics_otlp_http: Option<String>,
+    #[arg(skip)]
     pub telemetry_queue_capacity: usize,
     #[arg(skip)]
     pub telemetry_level: TelemetryLevel,
@@ -393,6 +395,11 @@ pub struct ServeOpenAiArgs {
     pub startup_timeout_secs: u64,
     #[arg(long)]
     pub metrics_otlp_grpc: Option<String>,
+    #[arg(
+        long,
+        help = "OTLP/HTTP traces endpoint (falls back to OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT)"
+    )]
+    pub metrics_otlp_http: Option<String>,
     #[arg(long, default_value_t = 1024)]
     pub telemetry_queue_capacity: usize,
     #[arg(long, value_enum, default_value_t = TelemetryLevel::Summary)]
@@ -785,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_prefill_policy_matches_mesh_defaults() {
+    fn binary_openai_prefill_policy_matches_mesh_defaults() {
         let cli = Cli::try_parse_from([
             "skippy",
             "serve",
@@ -811,7 +818,10 @@ mod tests {
         assert_eq!(args.openai_adaptive_generation_min_concurrency, None);
         assert_eq!(args.openai_generation_queue_capacity, None);
         assert_eq!(args.openai_generation_admission_timeout_secs, 0);
+    }
 
+    #[test]
+    fn public_openai_prefill_policy_matches_mesh_defaults() {
         let cli = Cli::try_parse_from(["skippy", "serve", "--config", "stage.json"]).unwrap();
 
         let Command::Serve(args) = cli.command else {

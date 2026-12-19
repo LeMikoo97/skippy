@@ -17,6 +17,8 @@ BAR_STYLES = {
     "improved": ("#207956", "Green = improvement"),
     "regressed": ("#B13A4D", "Red = regression"),
     "inconclusive": ("#906318", "Amber = inconclusive"),
+    "noise": ("#6E9CC4", "Light blue = within noise"),
+    "unconfirmed": ("#7E5AA6", "Purple = unconfirmed regression"),
     None: ("#537489", "Slate = measurement without a verdict"),
 }
 

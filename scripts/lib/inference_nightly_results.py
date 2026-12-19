@@ -7,6 +7,8 @@ import sys
 from .ci_artifacts import read_json
 from .inference_ladder import matrix
 from .inference_admission import split_admissions_digest
+from .inference_baselines import TOLERANCE
+from .inference_noise_band import describe
 from .inference_nightly_metrics import METRIC_NAMES, WORKLOADS, contract, metric_value
 from .inference_throughput import successful_run
 
@@ -93,6 +95,6 @@ def nightly_run(root: Path, source, run_id, attempt, started_at, matrix_passed):
         "published": True, "configurations": configs,
         "note": (
             "AgentX values are means of two trial summaries. Request counts are combined. "
-            "The performance tolerance and improvement threshold are 5%."
+            + describe(TOLERANCE)
         ),
     }

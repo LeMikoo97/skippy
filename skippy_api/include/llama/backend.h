@@ -10,10 +10,10 @@
 // Only include/llama/* and src/llama/* include llama.h. No C++ tests by rule;
 // the static_asserts in backend.cpp are the C++ test surface.
 
-#include "atomic_shared.h"
 #include "embed.h"
 #include "encode.h"
 #include "llama/batch.h"
+#include "plan_store.h"
 #include "rerank.h"
 #include "runtime.h"
 #include "stage_load.h"
@@ -165,7 +165,7 @@ public:
 
     // RerankSession
     [[nodiscard]] RerankPromptFormat rerank_prompt_format() const noexcept {
-        return rerank_prompt_ != nullptr ? rerank_prompt_->view() : RerankPromptFormat{};
+        return rerank_prompt_;
     }
     // Returned span borrows session scratch until the next tokenize().
     [[nodiscard]] std::expected<std::span<const Token>, WorkloadFailure>
@@ -195,7 +195,7 @@ private:
     LlamaModel& model_;
     const llama_vocab& vocab_;
     WorkloadInfo workload_;
-    const RerankPromptSource* rerank_prompt_;
+    RerankPromptFormat rerank_prompt_;
     std::optional<Token> decoder_start_;
     std::uint32_t batch_limit_;
     EmbeddingBatchPtr batch_;
@@ -207,49 +207,11 @@ private:
     std::uint32_t sequences_;
 };
 
-/// The immutable index of realized plans. Copy-on-write: publishers build a
-/// new one and install it with a compare-and-swap, so readers always see a
-/// complete index and never block.
-struct PlanIndex {
-    std::unordered_map<std::string, std::vector<std::shared_ptr<const StagePlan>>> by_key;
-};
-
-/// A read lease over the plan store. The configs hold `string_view`s into
-/// plans the store owns, so the lease pins the index (and with it every plan
-/// it references) for exactly as long as the configs are alive — with no lock
-/// held. This is also what makes a borrowed-from-temporary safe: the pinned
-/// index outlives the backend that produced it.
-struct PlanLease {
-    std::vector<StageLoadConfig> configs;
-    std::shared_ptr<const PlanIndex> pinned;
-};
-
-/// Lock-free plan storage: readers snapshot an atomic index pointer, writers
-/// publish copy-on-write via CAS. The handoff is
-/// `skippy::detail::atomic_shared_ptr` — `std::atomic<std::shared_ptr<T>>`
-/// where the library provides it — and both spellings use a short internal
-/// spin on libc++ rather than being truly lock-free. Reads dominate (one per
-/// plan call) and publishes are once per model version, so the snapshot stays
-/// a few uncontended instructions.
-class PlanStore {
-public:
-    PlanStore() : index_(std::make_shared<const PlanIndex>()) {}
-
-    /// A consistent snapshot. Holding the returned pointer keeps every plan in
-    /// it alive; dropping it may free plans nobody else references.
-    [[nodiscard]] std::shared_ptr<const PlanIndex> snapshot() const noexcept {
-        return index_.load(std::memory_order_acquire);
-    }
-
-    /// Publishes `plans` under `key` unless a racing publisher got there
-    /// first; either way returns the index that won, so callers observe the
-    /// other thread's work instead of planning twice.
-    [[nodiscard]] std::shared_ptr<const PlanIndex>
-    publish(const std::string& key, const std::vector<std::shared_ptr<const StagePlan>>& plans);
-
-private:
-    skippy::detail::atomic_shared_ptr<const PlanIndex> index_;
-};
+/// The plan store and its lease are llama-free; the backend owns one store
+/// and hands out leases whose configs borrow from it.
+using skippy::PlanIndex;
+using skippy::PlanLease;
+using skippy::PlanStore;
 
 class LlamaBackend {
 public:

@@ -26,9 +26,9 @@ linking both closures into one executable would introduce two llama copies.
 ## Testing
 
 ```
-cargo test                                  # no model needed for the unit tests
+cargo test -p skippy -p skippy-sys          # no model needed for the unit tests
 SKIPPY_TEST_MODEL=/path/to/embedding.gguf \
-SKIPPY_TEST_RERANKER=/path/to/reranker.gguf cargo test
+SKIPPY_TEST_RERANKER=/path/to/reranker.gguf cargo test -p skippy -p skippy-sys
 ```
 
 Or through the workspace recipe, which passes both paths and turns a missing

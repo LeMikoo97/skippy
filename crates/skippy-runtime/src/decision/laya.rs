@@ -8,8 +8,8 @@
 //! checkpoint was trained on.
 
 use super::{
-    DecisionError, DecisionModel, DecisionOutput, DecisionQuestion, DecisionQuestionKind,
-    DecisionRequest, DecisionValue, check_output,
+    DecisionCancellation, DecisionError, DecisionModel, DecisionOutput, DecisionQuestion,
+    DecisionQuestionKind, DecisionRequest, DecisionValue, check_output,
 };
 use crate::laya::{LayaModel, LayaQuestionType, LayaSequence};
 
@@ -30,6 +30,15 @@ const MAX_BYTES_PER_TOKEN: usize = 16;
 
 impl DecisionModel for LayaModel {
     fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError> {
+        self.decide_cancellable(request, DecisionCancellation::default())
+    }
+
+    fn decide_cancellable(
+        &self,
+        request: &DecisionRequest,
+        cancellation: DecisionCancellation<'_>,
+    ) -> Result<DecisionOutput, DecisionError> {
+        cancellation.checkpoint()?;
         let info = self.info();
         let layout = SequenceLayout {
             max_len: info.max_len,
@@ -41,6 +50,7 @@ impl DecisionModel for LayaModel {
         let state = python_text(&request.state);
         let mut sequences = Vec::with_capacity(request.questions.len());
         for question in &request.questions {
+            cancellation.checkpoint()?;
             let options = render_options(question);
             if options.len() > info.max_markers {
                 return Err(DecisionError::InvalidRequest(format!(
@@ -63,7 +73,9 @@ impl DecisionModel for LayaModel {
             )?);
         }
 
-        let outputs = self.read(&sequences)?;
+        // The native reader packs consecutive sequences up to the model's
+        // context budget. Use the same passes and check between them.
+        let outputs = self.read_cancellable(&sequences, cancellation)?;
         let probabilities = sequences
             .iter()
             .zip(&outputs)

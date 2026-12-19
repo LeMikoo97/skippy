@@ -12,6 +12,7 @@
 use anyhow::{Result, bail};
 use half::f16;
 
+use crate::activation_rounding::WeightRounding;
 use crate::ggml_types::{
     GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_NL, GGML_IQ4_XS, GGML_Q2_K, GGML_Q3_K, GGML_Q4_0,
     GGML_Q4_1, GGML_Q4_K, GGML_Q5_0, GGML_Q5_1, GGML_Q5_K, GGML_Q6_K, GGML_Q8_0, type_layout,
@@ -96,7 +97,25 @@ fn check_row(ggml_type: u32, raw: &[u8], n: usize) -> Result<()> {
 
 /// Reference dequantization of one row of `n` values.
 pub(crate) fn dequantize_row(ggml_type: u32, raw: &[u8], n: usize) -> Result<Vec<f64>> {
+    dequantize_row_with(ggml_type, raw, n, WeightRounding::Exact)
+}
+
+/// Dequantization of one row of `n` values under `rounding`.
+///
+/// [`WeightRounding::MetalF32`] matches `ggml-metal/kernels/dequantize.h`
+/// into `float4x4` (where `Q4_0` and `Q4_1` compute `xb->d / 16.h` in half
+/// precision for the upper nibbles); [`WeightRounding::MetalF16`] rounds
+/// every decoded value to `f16`, as `kernel_mul_mm` and
+/// `kernel_mul_mm_tensor` do when staging weights into threadgroup `half`
+/// tiles.
+pub(crate) fn dequantize_row_with(
+    ggml_type: u32,
+    raw: &[u8],
+    n: usize,
+    rounding: WeightRounding,
+) -> Result<Vec<f64>> {
     check_row(ggml_type, raw, n)?;
+    let metal_d_hi = !matches!(rounding, WeightRounding::Exact);
     let mut out = Vec::with_capacity(n);
     match ggml_type {
         GGML_F32 => out.extend(
@@ -116,12 +135,12 @@ pub(crate) fn dequantize_row(ggml_type: u32, raw: &[u8], n: usize) -> Result<Vec
             .as_chunks::<18>()
             .0
             .iter()
-            .for_each(|b| q4_0(b, &mut out)),
+            .for_each(|b| q4_0(b, metal_d_hi, &mut out)),
         GGML_Q4_1 => raw
             .as_chunks::<20>()
             .0
             .iter()
-            .for_each(|b| q4_1(b, &mut out)),
+            .for_each(|b| q4_1(b, metal_d_hi, &mut out)),
         GGML_Q5_0 => raw
             .as_chunks::<22>()
             .0
@@ -148,11 +167,11 @@ pub(crate) fn dequantize_row(ggml_type: u32, raw: &[u8], n: usize) -> Result<Vec
             .0
             .iter()
             .for_each(|b| q3_k(b, &mut out)),
-        GGML_Q4_K => raw
-            .as_chunks::<144>()
-            .0
-            .iter()
-            .for_each(|b| k_min_blocks(b, None, &b[16..], &mut |s| k_min_values(s, &mut out))),
+        GGML_Q4_K => raw.as_chunks::<144>().0.iter().for_each(|b| {
+            k_min_blocks(b, None, &b[16..], &mut |s| {
+                k_min_values(s, &mut out);
+            });
+        }),
         GGML_Q5_K => raw.as_chunks::<176>().0.iter().for_each(|b| {
             k_min_blocks(b, Some(&b[16..48]), &b[48..], &mut |s| {
                 k_min_values(s, &mut out);
@@ -181,20 +200,43 @@ pub(crate) fn dequantize_row(ggml_type: u32, raw: &[u8], n: usize) -> Result<Vec
     if out.len() != n {
         bail!("row decoded to {} values, expected {n}", out.len());
     }
+    if matches!(rounding, WeightRounding::MetalF16) {
+        for v in &mut out {
+            *v = f64::from(f16::from_f64(*v).to_f32());
+        }
+    }
     Ok(out)
 }
 
-/// `d`, 16 bytes of nibbles: low nibbles are values 0..16, high 16..32.
-fn q4_0(b: &[u8; 18], out: &mut Vec<f64>) {
-    let d = half(b);
-    out.extend(b[2..].iter().map(|&q| d * (f64::from(q & 0xF) - 8.0)));
-    out.extend(b[2..].iter().map(|&q| d * (f64::from(q >> 4) - 8.0)));
+/// `xb->d / 16.h` in IEEE-754 binary16, then multiplied by 16: models
+/// Metal's `dequantize_q4_0` and `dequantize_q4_1`, which divide `xb->d`
+/// by `16.h` in half precision before multiplying unshifted high nibbles
+/// `(q & 0xF0)`.
+fn metal_high_nibble_scale(d: f64) -> f64 {
+    f64::from(f16::from_f32((d as f32) / 16.0).to_f32()) * 16.0
 }
 
-fn q4_1(b: &[u8; 20], out: &mut Vec<f64>) {
+/// `d`, 16 bytes of nibbles: low nibbles are values 0..16, high 16..32.
+fn q4_0(b: &[u8; 18], metal_d_hi: bool, out: &mut Vec<f64>) {
+    let d = half(b);
+    let d_hi = if metal_d_hi {
+        metal_high_nibble_scale(d)
+    } else {
+        d
+    };
+    out.extend(b[2..].iter().map(|&q| d * (f64::from(q & 0xF) - 8.0)));
+    out.extend(b[2..].iter().map(|&q| d_hi * f64::from(q >> 4) - 8.0 * d));
+}
+
+fn q4_1(b: &[u8; 20], metal_d_hi: bool, out: &mut Vec<f64>) {
     let (d, m) = (half(b), half(&b[2..]));
+    let d_hi = if metal_d_hi {
+        metal_high_nibble_scale(d)
+    } else {
+        d
+    };
     out.extend(b[4..].iter().map(|&q| d * f64::from(q & 0xF) + m));
-    out.extend(b[4..].iter().map(|&q| d * f64::from(q >> 4) + m));
+    out.extend(b[4..].iter().map(|&q| d_hi * f64::from(q >> 4) + m));
 }
 
 /// The fifth bit of each value, from a 32-bit mask.
@@ -513,5 +555,51 @@ mod tests {
         assert!(dequantize_row(GGML_Q8_0, &[0u8; 33], 32).is_err());
         assert!(dequantize_row(GGML_F32, &[0u8; 20], 4).is_err());
         assert!(dequantize_row(GGML_F32, &[], 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn metal_dequantization_models_half_subnormal_scale_and_f16_tile_cast() {
+        // d = 0x0455 (~6.61e-5): d / 16.h loses its low mantissa bits in f16
+        let d_bits = 0x0455u16;
+        let d = f16::from_bits(d_bits).to_f64();
+        let d_hi = f64::from(f16::from_f32((d as f32) / 16.0).to_f32()) * 16.0;
+        assert_ne!(d, d_hi);
+
+        // Q4_K divides xb->d by 16.f in float precision on Metal, so MetalF32
+        // stays exact while MetalF16 rounds decoded values to f16.
+        let mut q4k = d_bits.to_le_bytes().to_vec();
+        q4k.extend(0u16.to_le_bytes()); // dmin = 0
+        q4k.extend([1u8; 12]); // scales = 1
+        q4k.extend([0x53u8; 128]); // low nibble 3, high nibble 5
+        let exact = dequantize_row_with(GGML_Q4_K, &q4k, 256, WeightRounding::Exact).unwrap();
+        let metal_f32 =
+            dequantize_row_with(GGML_Q4_K, &q4k, 256, WeightRounding::MetalF32).unwrap();
+        let metal_f16 =
+            dequantize_row_with(GGML_Q4_K, &q4k, 256, WeightRounding::MetalF16).unwrap();
+        assert_eq!(metal_f32, exact);
+        assert_eq!(metal_f16[32], f64::from(f16::from_f64(d * 5.0).to_f32()));
+
+        // Q4_0 and Q4_1 high nibbles (indices 16..32) still use d / 16.h
+        let mut q40 = d_bits.to_le_bytes().to_vec();
+        q40.extend([0xA1u8; 16]);
+        let exact = dequantize_row_with(GGML_Q4_0, &q40, 32, WeightRounding::Exact).unwrap();
+        let metal_f32 = dequantize_row_with(GGML_Q4_0, &q40, 32, WeightRounding::MetalF32).unwrap();
+        let metal_f16 = dequantize_row_with(GGML_Q4_0, &q40, 32, WeightRounding::MetalF16).unwrap();
+        assert_eq!(metal_f32[0], exact[0]);
+        assert_eq!(metal_f32[16], d_hi * 10.0 - 8.0 * d);
+        assert_ne!(metal_f32[16], exact[16]);
+        assert_eq!(
+            metal_f16[16],
+            f64::from(f16::from_f64(d_hi * 10.0 - 8.0 * d).to_f32())
+        );
+
+        let mut q41 = d_bits.to_le_bytes().to_vec();
+        q41.extend(0u16.to_le_bytes()); // m = 0
+        q41.extend([0xA1u8; 16]);
+        let exact = dequantize_row_with(GGML_Q4_1, &q41, 32, WeightRounding::Exact).unwrap();
+        let metal = dequantize_row_with(GGML_Q4_1, &q41, 32, WeightRounding::MetalF32).unwrap();
+        assert_eq!(metal[0], exact[0]);
+        assert_eq!(metal[16], d_hi * 10.0);
+        assert_ne!(metal[16], exact[16]);
     }
 }

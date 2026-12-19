@@ -14,14 +14,7 @@
 #   skippy-no-raw-loops             never — house style
 #   skippy-no-mutex                 never — CAS and atomics are the design
 # Isolation is tree-wide and immediate (TYPE-RULES.md §0).
-#
-# Demoted to warning until their debt is paid — promoted to error at 0 findings
-# (first live gate run 2026-10-26: until then the gate ran without its plugin):
-#   skippy-explicit-narrowing     67 findings (37 in include/llama/model_inventory.h)
-#   skippy-no-raw-loops           28 findings
-#   skippy-single-call-site        6 findings
-#   skippy-no-process-wide-state   2 findings
-#   skippy-const-native-mutation   1 finding
+# All enabled checks are promoted to errors (zero tidy debt).
 #
 # Disabled by judgment, not by accident:
 #   braces-around-statements            single-statement guards stay one line
@@ -38,6 +31,10 @@ Checks: >
   skippy-no-process-wide-state,
   skippy-no-raw-loops,
   skippy-no-mutex,
+  skippy-no-throwing-accessor,
+  skippy-no-raw-pointer,
+  skippy-no-failure-optional,
+  skippy-span-buffer-extent,
   skippy-boundary-isolation,
   -modernize-use-trailing-return-type,
   -readability-magic-numbers,
@@ -46,7 +43,7 @@ Checks: >
   -performance-enum-size,
   -readability-convert-member-functions-to-static
 HeaderFilterRegex: '.*/skippy_api/(include|src)/.*'
-WarningsAsErrors: '*,-skippy-explicit-narrowing,-skippy-no-raw-loops,-skippy-single-call-site,-skippy-no-process-wide-state,-skippy-const-native-mutation'
+WarningsAsErrors: '*'
 
 CheckOptions:
   bugprone-easily-swappable-parameters.MinimumLength: 2

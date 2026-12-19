@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use super::bighead_hidden::LlamaHiddenStateProvider;
 use super::{
-    DecisionError, DecisionModel, DecisionOutput, DecisionQuestion, DecisionQuestionKind,
-    DecisionRequest, DecisionValue, check_output,
+    DecisionCancellation, DecisionError, DecisionModel, DecisionOutput, DecisionQuestion,
+    DecisionQuestionKind, DecisionRequest, DecisionValue, check_output,
 };
 use crate::{ChatTemplateMessage, ChatTemplateOptions, StageModel, SystemOneReadSlot};
 
@@ -54,11 +54,21 @@ enum AnswerFormat {
 
 impl DecisionModel for StageModel {
     fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError> {
+        self.decide_cancellable(request, DecisionCancellation::default())
+    }
+
+    fn decide_cancellable(
+        &self,
+        request: &DecisionRequest,
+        cancellation: DecisionCancellation<'_>,
+    ) -> Result<DecisionOutput, DecisionError> {
+        cancellation.checkpoint()?;
         if let Some(bighead) = self.bighead_backend() {
             let mut session = self.create_session().map_err(DecisionError::from)?;
             let mut provider =
-                LlamaHiddenStateProvider::capture(self, &mut session, bighead.hidden_size())?;
-            return bighead.decide_with_provider(request, &mut provider);
+                LlamaHiddenStateProvider::capture(self, &mut session, bighead.hidden_size())?
+                    .with_cancellation(cancellation);
+            return bighead.decide_with_provider_cancellable(request, &mut provider, cancellation);
         }
 
         let questions = canvas_questions(&request.questions)?;
@@ -87,7 +97,11 @@ impl DecisionModel for StageModel {
         let canvas_token_count = self.system_one_canvas_length()?;
         let (canvas, slots) =
             build_canvas(self, &questions, format, request.seed, canvas_token_count)?;
-        let label_probabilities = self.system_one_read(&prompt_tokens, &canvas, &slots)?;
+        cancellation.checkpoint()?;
+        let label_probabilities =
+            self.system_one_read_cancellable(&prompt_tokens, &canvas, &slots, cancellation);
+        cancellation.checkpoint()?;
+        let label_probabilities = label_probabilities?;
         let probabilities = questions
             .iter()
             .zip(label_probabilities)

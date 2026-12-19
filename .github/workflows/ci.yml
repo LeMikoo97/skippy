@@ -187,6 +187,12 @@ jobs:
       automation: ${{ steps.release.outputs.verified != 'true' && (github.event_name == 'workflow_run' && steps.fork.outputs.automation == 'true' || github.event_name != 'workflow_run' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id) && (!github.event.pull_request || steps.paths.outputs.automation == 'true')) }}
       code: ${{ steps.release.outputs.verified != 'true' && (github.event_name == 'workflow_run' && steps.fork.outputs.code == 'true' || github.event_name != 'workflow_run' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id) && (!github.event.pull_request || steps.paths.outputs.code == 'true' || (github.event_name == 'pull_request' && steps.paths.outputs.packages == 'true'))) }}
       packages: ${{ steps.release.outputs.verified != 'true' && ((github.event_name == 'workflow_run' && steps.fork.outputs.packages == 'true') || (github.event_name == 'pull_request_target' && steps.paths.outputs.packages == 'true') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.main_base.outputs.force == 'true' || steps.paths.outputs.packages == 'true' || steps.paths.outputs.inference == 'true' || steps.paths.outputs.packaging == 'true' || steps.paths.outputs.native == 'true'))) }}
+      # The quality canary runs the CPU checkpoint CTest subset for a
+      # same-repository PR that changes native paths that also count as code
+      # (Quality canary only runs when code is true), and for an approved fork
+      # PR that changes code: fork routes carry no native decision. The full
+      # native contract job stays on main and full profiles.
+      native_tests: ${{ steps.release.outputs.verified != 'true' && ((github.event_name == 'pull_request_target' && steps.paths.outputs.native == 'true' && steps.paths.outputs.code == 'true') || (github.event_name == 'workflow_run' && steps.fork.outputs.code == 'true')) }}
       native: ${{ steps.release.outputs.verified != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.main_base.outputs.force == 'true' || steps.paths.outputs.native == 'true') }}
     steps:
       - name: Verify the approved-fork caller and current source
@@ -431,8 +437,10 @@ jobs:
     defaults:
       run:
         shell: bash
-    # Cold caches can take more than 30 minutes for lint and tests alone.
-    timeout-minutes: ${{ needs.plan.outputs.profile == 'pr' && 60 || 180 }}
+    # Cold caches can take more than 30 minutes for lint and tests alone. The
+    # native checkpoint tests build llama.cpp cold at two jobs in this scope the
+    # first time the patch recipe changes, which takes over an hour more.
+    timeout-minutes: ${{ needs.changes.outputs.native_tests == 'true' && 180 || needs.plan.outputs.profile == 'pr' && 60 || 180 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -489,7 +497,6 @@ jobs:
           download-scope: quality-container
           build-paths: |
             target/debug
-            skippy-api-rs/target/debug
       - uses: ./.github/actions/sccache
         with:
           scope: quality-${{ runner.os }}-${{ runner.arch }}-${{ env.SKIPPY_TOOLCHAIN_CACHE_KEY }}
@@ -505,11 +512,36 @@ jobs:
           phase: ${{ steps.lint.outcome == 'skipped' && 'setup' || 'lint' }}
       - id: test
         run: just test
+      - name: Run native checkpoint tests
+        if: ${{ needs.changes.outputs.native_tests == 'true' }}
+        run: |
+          # A head that predates this recipe also predates its tests; skip rather than fail.
+          if ! just --show native-checkpoint-tests >/dev/null 2>&1; then
+            echo "::notice::native-checkpoint-tests recipe not present at this head; skipping"
+            exit 0
+          fi
+          just native-checkpoint-tests
       - name: Report sccache statistics after tests
         if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
         uses: ./.github/actions/report-sccache
         with:
           phase: tests
+      - name: Check skippy_api formatting
+        env:
+          SKIPPY_LLVM_PREFIX: /usr/lib/llvm-22
+        run: just skippy-api-format-check
+      - name: Build skippy_api clang-tidy plugin
+        env:
+          SKIPPY_LLVM_PREFIX: /usr/lib/llvm-22
+        run: just skippy-tidy-plugin-build
+      - name: Run skippy_api clang-tidy checks
+        env:
+          SKIPPY_LLVM_PREFIX: /usr/lib/llvm-22
+        run: just skippy-llama-api-tidy
+      - name: Run skippy_api ASan, UBSan, and fuzz corpus checks
+        env:
+          SKIPPY_ASAN_CXX: /usr/lib/llvm-22/bin/clang++
+        run: just skippy-api-asan
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -518,6 +550,7 @@ jobs:
             target/ci-evidence/**
             target/skippy-api-build/Testing/**
             target/skippy-llama-api-build/Testing/**
+            .deps/llama-build/**/Testing/**
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
@@ -635,6 +668,34 @@ jobs:
           build-cli: ${{ needs.plan.outputs.profile == 'pr' }}
           candidate-artifact: ${{ inputs.candidate_artifact }}
           candidate-sha: ${{ inputs.candidate_sha }}
+      # ggml enables the Metal tensor-API kernels only on M5-class GPUs, so the
+      # smoke above never compiles them on this runner. Force them on so a
+      # patch that breaks those kernels fails here instead of on users' M5s.
+      - name: Smoke the Metal tensor-API kernels
+        shell: bash
+        env:
+          GGML_METAL_TENSOR_ENABLE: '1'
+        run: |
+          product="$RUNNER_TEMP/metal-tensor-product"
+          rm -rf "$product"
+          cp -R dist/products/darwin-aarch64-metal "$product"
+          just ci-smoke darwin-aarch64-metal "$product"
+      - name: Show and upload Metal tensor smoke evidence
+        if: failure()
+        shell: bash
+        run: |
+          find "$RUNNER_TEMP/metal-tensor-product/evidence" -name "*.log" 2>/dev/null | while read -r f; do
+            [ -f "$f" ] && { echo "::group::$f"; tail -n 200 "$f"; echo "::endgroup::"; }
+          done
+          true
+      - name: Upload Metal tensor smoke evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.SKIPPY_ARTIFACT_SCOPE }}-metal-tensor-smoke-diagnostics
+          path: ${{ runner.temp }}/metal-tensor-product/evidence/**
+          if-no-files-found: ignore
+          retention-days: 7
   package_linux_x86_64_cpu:
     name: Build, package, and smoke · Linux x64 CPU
     needs: [plan, quality]

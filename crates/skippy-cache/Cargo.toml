@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Cache primitives for Skippy staged runtime serving"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [lib]
 name = "skippy_cache"
@@ -20,7 +19,8 @@ fs2 = "0.4"
 libc = "0.2.183"
 serde.workspace = true
 serde_json.workspace = true
-skippy-protocol = { path = "../skippy-protocol", version = "0.80.0"  }
+skippy-protocol = { path = "../skippy-protocol", version = "0.80.0", default-features = false }
+tracing = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
@@ -40,3 +40,6 @@ cachegen-spike = ["dep:cubecl", "cubecl/cpu", "cubecl/wgpu"]
 [[example]]
 name = "cachegen_cubecl_spike"
 required-features = ["cachegen-spike"]
+
+[lints]
+workspace = true

@@ -49,16 +49,11 @@ pub(in crate::binary_transport) fn configure_prediction_return_stream(
     if prediction_return_streams.contains_key(&(request_id, session_id)) {
         return;
     }
-    match prediction_return_sinks.take_wait(request_id, session_id, Duration::from_millis(250)) {
-        Ok(Some(stream)) => {
-            prediction_return_streams.insert((request_id, session_id), stream);
-            tracing::debug!("direct prediction return using upstream-opened sink");
-            return;
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!("direct prediction return sink lookup failed: {error:#}");
-        }
+    if let Some(stream) =
+        take_prediction_return_sink(prediction_return_sinks, request_id, session_id)
+    {
+        prediction_return_streams.insert((request_id, session_id), stream);
+        return;
     }
 
     match direct_return::open_prediction_return_stream(
@@ -78,6 +73,25 @@ pub(in crate::binary_transport) fn configure_prediction_return_stream(
         }
     }
 }
+
+fn take_prediction_return_sink(
+    sinks: &PredictionReturnSinks,
+    request_id: u64,
+    session_id: u64,
+) -> Option<TcpStream> {
+    match sinks.take_wait(request_id, session_id, Duration::from_millis(250)) {
+        Ok(Some(stream)) => {
+            tracing::debug!("direct prediction return using upstream-opened sink");
+            Some(stream)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!("direct prediction return sink lookup failed: {error:#}");
+            None
+        }
+    }
+}
+
 pub(super) fn send_stage_reply(stream: &mut TcpStream, reply: StageReply) -> Result<()> {
     send_reply_message(stream, &reply).context("send stage reply")
 }
@@ -143,6 +157,7 @@ mod tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         };
 
         let reply = reply_window_for_message(&message);

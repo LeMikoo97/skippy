@@ -276,6 +276,33 @@ def health_sections(view):
     return lines
 
 
+def _memory_section(record, shown):
+    grouped = {}
+    for sample in record.get("samples", []):
+        if sample.get("diagnostic"):
+            continue
+        proc = (sample.get("memory") or {}).get("process") or {}
+        peak = proc.get("peak_footprint_bytes")
+        if peak is None:
+            peak = proc.get("peak_rss_bytes")
+        if peak is None:
+            continue
+        key = (sample["model"], sample["server"], sample["point"])
+        grouped.setdefault(key, {}).setdefault(sample["arm"], []).append(peak)
+    if not grouped:
+        return []
+    mem_rows = []
+    for (model, server, point), by_arm in sorted(grouped.items()):
+        medians = {arm: statistics.median(vals) for arm, vals in by_arm.items()}
+        cells = [f"{medians[arm] / (1024 ** 2):.1f} MiB" if arm in medians else "—" for arm in shown]
+        cand, base = medians.get("candidate"), medians.get("baseline")
+        delta = f"{100 * (cand - base) / base:+.1f}%" if cand is not None and base else "—"
+        mem_rows.append([plain(model), plain(server), plain(point), *cells, delta])
+    return ["", "## Process memory (peak)", "",
+            "Peak server process memory per point (physical footprint on macOS, RSS on Linux).", "",
+            *table(["Model", "Server", "Point", *(ARM_TITLES[arm] for arm in shown), "Change"], mem_rows)]
+
+
 def markdown(title, host, rows, record):
     view = report_view(host, rows, record)
     lines = ["# " + plain(title), "", "Host: " + plain(host), "",
@@ -306,6 +333,7 @@ def markdown(title, host, rows, record):
                           ([llama_change(row)] if pinned else []))
     lines.extend(table(["Model", "Server", "Point", "Metric", *(ARM_TITLES[arm] for arm in shown), "Change",
                         *(["llama.cpp change"] if pinned else [])], detail))
+    lines.extend(_memory_section(record, shown))
     return "\n".join(lines) + "\n"
 
 
@@ -329,6 +357,13 @@ def rows(record, shape, committed_at, job, pull_requests, branches=None):
         pull_request = pull_requests.get(sample["arm"])
         branch = (branches or {}).get(sample["arm"])
         server, point = points[(sample["server"], sample["point"])]
+        mem = sample.get("memory") or {}
+        proc = mem.get("process") or {}
+        kv_bytes = (
+            sum(item.get("bytes", 0) for item in mem.get("kv_caches", []))
+            + sum(item.get("bytes", 0) for item in mem.get("recurrent", []))
+            if ("kv_caches" in mem or "recurrent" in mem) else None
+        )
         yield {
             "schema_version": 3, "job": job, "started_at": record.get("started_at"),
             "harness": record["harness"], "scenario_sha256": record["scenario_sha256"],
@@ -348,6 +383,8 @@ def rows(record, shape, committed_at, job, pull_requests, branches=None):
             "point": sample["point"], "concurrency": point["concurrency"], "dataset": point.get("dataset"),
             "depth": point.get("depth"), "prefix_pool_size": point.get("prefix_pool_size"),
             "cache_bust": point.get("cache_bust"), "restart_before": bool(point.get("restart_before", False)),
+            "restart_stop_s": (sample.get("restart") or {}).get("stop_s"),
+            "restart_ready_s": (sample.get("restart") or {}).get("ready_s"),
             "input_tokens": point.get("input_tokens"),
             "output_tokens": point.get("output_tokens"), "requests": point.get("requests"),
             "duration_s": point.get("duration_s"), "request_rate": request_rate(point, host.get("backend")),
@@ -355,5 +392,13 @@ def rows(record, shape, committed_at, job, pull_requests, branches=None):
             "applied": json.dumps(sample["applied"], sort_keys=True),
             "unsupported": json.dumps(sample["unsupported"]),
             "rejected": None if sample["rejected"] is None else json.dumps(sample["rejected"], sort_keys=True),
+            "memory_compute_bytes": mem.get("compute_bytes"),
+            "memory_kv_bytes": kv_bytes,
+            "memory_peak_rss_bytes": proc.get("peak_rss_bytes"),
+            "memory_process_peak_rss_bytes": proc.get("process_peak_rss_bytes"),
+            "memory_peak_footprint_bytes": proc.get("peak_footprint_bytes"),
+            "memory_process_peak_footprint_bytes": proc.get("process_peak_footprint_bytes"),
+            "memory_end_rss_anon_bytes": proc.get("end_rss_anon_bytes"),
+            "memory_end_rss_file_bytes": proc.get("end_rss_file_bytes"),
             **sample["metrics"],
         }

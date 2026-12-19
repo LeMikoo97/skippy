@@ -4,6 +4,7 @@ use crate::frontend::generation::{
     PreparedGenerationPrompt, PreparedTextPrompt, StageOpenAiBackend, TextGenerationCollector,
     emulation_generation_active, gen_ai_attrs,
 };
+use crate::frontend::stage_execution::StageExecution;
 use crate::frontend::util::{generation_stop_values, openai_backend_error, reported_stop_count};
 use crate::telemetry::sink::MooncakeRequestRecord;
 use serde_json::{Value, json};
@@ -133,79 +134,16 @@ impl StageOpenAiBackend {
                 "model workload is {workload:?}; chat and completion endpoints require a generative model"
             )));
         }
-        sampling.resolve_reasoning_budget(max_tokens);
         self.prepare_receipt_draw(&mut sampling, &ids, prompt.chat_parse_metadata.as_deref());
-        // This is an optional cache candidate. The already-rendered prompt is
-        // valid even when its second, assistant-marker-free rendering cannot
-        // be tokenized, so bypass the candidate rather than failing the chat
-        // request.
-        let recurrent_cache_prefix_token_ids = prompt
-            .recurrent_cache_prefix_text
-            .as_deref()
-            .and_then(|prefix| match self.tokenize(prefix) {
-                Ok(prefix) => Some(prefix),
-                Err(_error) => {
-                    let mut attrs = self.openai_attrs(&ids);
-                    attrs.insert(
-                        "skippy.kv.decision".to_string(),
-                        json!("recurrent_prefix_candidate_skipped"),
-                    );
-                    attrs.insert("skippy.kv.error_class".to_string(), json!("tokenize_error"));
-                    self.telemetry
-                        .emit_debug("stage.openai_kv_record_decision", attrs);
-                    None
-                }
-            })
-            .filter(|prefix| {
-                !prefix.is_empty()
-                    && prefix.len() <= prompt_token_ids.len()
-                    && prompt_token_ids.starts_with(prefix)
-            });
-        // Also optional: the rendered system prefix ends in an empty user turn,
-        // so only the tokens it shares with this prompt are the boundary.
-        let shared_system_prefix_tokens = prompt
-            .recurrent_system_prefix_text
-            .as_deref()
-            .and_then(|prefix| self.tokenize(prefix).ok())
-            .map(|prefix| {
-                prefix
-                    .iter()
-                    .zip(&prompt_token_ids)
-                    .take_while(|(system_token, prompt_token)| system_token == prompt_token)
-                    .count()
-            })
-            .filter(|&tokens| tokens > 0 && tokens < prompt_token_ids.len());
+        let (recurrent_cache_prefix_token_ids, shared_system_prefix_tokens) =
+            self.tokenize_recurrent_prefixes(&prompt, &prompt_token_ids, &ids);
         if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
             return Err(InferenceError::backend("request cancelled"));
         }
         if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
             return Err(InferenceError::backend("request cancelled"));
         }
-        let token_admit_timer = PhaseTimer::start();
-        let (reserved_tokens, active_reserved_tokens) = token_budget_stats;
-        let mut token_admit_attrs = self.openai_attrs(&ids);
-        token_admit_attrs.insert(
-            "llama_stage.prompt_token_count".to_string(),
-            json!(prompt_token_ids.len()),
-        );
-        token_admit_attrs.insert("llama_stage.max_tokens".to_string(), json!(max_tokens));
-        token_admit_attrs.insert(
-            "llama_stage.kv_reserved_tokens".to_string(),
-            json!(reserved_tokens),
-        );
-        token_admit_attrs.insert(
-            "llama_stage.kv_active_reserved_tokens".to_string(),
-            json!(active_reserved_tokens),
-        );
-        token_admit_attrs.insert(
-            "llama_stage.kv_capacity_tokens".to_string(),
-            json!(self.generation_token_budget.capacity_tokens()),
-        );
-        self.emit_openai_phase(
-            "stage.openai_generation_token_admit",
-            token_admit_timer,
-            token_admit_attrs,
-        );
+        self.report_text_admission(&ids, prompt_token_ids.len(), max_tokens, token_budget_stats);
         let _resident_capacity_reservation = match self.kv.as_ref() {
             Some(kv) => kv
                 .reserve_resident_capacity(
@@ -268,30 +206,175 @@ impl StageOpenAiBackend {
         // which `stage.openai_generation_summary` closes below.
         let _generation = self.enter_openai_summary(&generation_timer);
         let mut first_token_at = None;
-        let mut push_token = |token: i32| {
+        let push_token = |token: i32| {
             first_token_at.get_or_insert_with(Instant::now);
             collector.push_token(token)
         };
-        let cache_stats = match self.mode.clone() {
+        let mut execution = StageExecution::default();
+        let cache_stats = self.dispatch_text_tokens(
+            LocalGeneration {
+                prompt_token_ids: &prompt_token_ids,
+                recurrent_cache_prefix_token_ids: recurrent_cache_prefix_token_ids.as_deref(),
+                shared_system_prefix_tokens,
+                max_tokens,
+                sampling: &sampling,
+                chat_sampling_metadata,
+                speculative: &gated_speculative,
+                native_mtp_enabled: self.config.native_mtp_enabled
+                    && gated_speculative.native_mtp.enabled,
+                hook_request,
+                hook_runtime,
+                cancellation,
+                ids: &ids,
+            },
+            speculating,
+            &mut execution,
+            push_token,
+        );
+
+        // A stop sequence can hold back the final chunk. The consumer can
+        // still cancel while the collector flushes it after the last decode.
+        let output = cache_stats.and_then(|stats| collector.finish(prompt_token_ids.len(), stats));
+        execution.record_result(&output);
+        drop(execution);
+        let mut output = output?;
+        self.record_mooncake_generation(&prompt_token_ids, &output, &ids);
+        // Offset from this span's start, so a reader can place it absolutely.
+        let first_token_ms = first_token_at.map(|at| {
+            at.duration_since(generation_timer.start_instant)
+                .as_secs_f64()
+                * 1000.0
+        });
+        let summary_attrs =
+            self.generation_summary_attrs(&output, &ids, prompt.shape, first_token_ms);
+        let total_ms = self.emit_openai_summary(
+            "stage.openai_generation_summary",
+            generation_timer,
+            summary_attrs,
+        );
+        // A logprobs request ran with speculation stood down above: its decode
+        // rate must not count toward the speculative window.
+        self.record_speculation_outcome(&output, speculating && sampling.top_logprobs.is_none());
+        if crate::generation_stats::observer_installed() {
+            output.generation_stats = Some(self.generation_stats(
+                &output,
+                GenerationStatsInputs {
+                    speculative_strategy: &gated_speculative.effective_strategy,
+                    speculation_allowed: speculating && sampling.top_logprobs.is_none(),
+                    speculation: speculation_summary,
+                    request_shape: prompt.shape.with_sampling(&sampling),
+                    total_ms,
+                },
+            ));
+        }
+        Ok(output)
+    }
+
+    fn report_text_admission(
+        &self,
+        ids: &InferenceGenerationIds,
+        prompt_token_count: usize,
+        max_tokens: u32,
+        token_budget_stats: (usize, usize),
+    ) {
+        let token_admit_timer = PhaseTimer::start();
+        let (reserved_tokens, active_reserved_tokens) = token_budget_stats;
+        let mut token_admit_attrs = self.openai_attrs(ids);
+        token_admit_attrs.insert(
+            "llama_stage.prompt_token_count".to_string(),
+            json!(prompt_token_count),
+        );
+        token_admit_attrs.insert("llama_stage.max_tokens".to_string(), json!(max_tokens));
+        token_admit_attrs.insert(
+            "llama_stage.kv_reserved_tokens".to_string(),
+            json!(reserved_tokens),
+        );
+        token_admit_attrs.insert(
+            "llama_stage.kv_active_reserved_tokens".to_string(),
+            json!(active_reserved_tokens),
+        );
+        token_admit_attrs.insert(
+            "llama_stage.kv_capacity_tokens".to_string(),
+            json!(self.generation_token_budget.capacity_tokens()),
+        );
+        self.emit_openai_phase(
+            "stage.openai_generation_token_admit",
+            token_admit_timer,
+            token_admit_attrs,
+        );
+    }
+
+    fn tokenize_recurrent_prefixes(
+        &self,
+        prompt: &PreparedGenerationPrompt,
+        prompt_token_ids: &[i32],
+        ids: &InferenceGenerationIds,
+    ) -> (Option<Vec<i32>>, Option<usize>) {
+        // This is an optional cache candidate. The already-rendered prompt is
+        // valid even when its second, assistant-marker-free rendering cannot
+        // be tokenized, so bypass the candidate rather than failing the chat
+        // request.
+        let recurrent_cache_prefix_token_ids = prompt
+            .recurrent_cache_prefix_text
+            .as_deref()
+            .and_then(|prefix| match self.tokenize(prefix) {
+                Ok(prefix) => Some(prefix),
+                Err(_error) => {
+                    let mut attrs = self.openai_attrs(ids);
+                    attrs.insert(
+                        "skippy.kv.decision".to_string(),
+                        json!("recurrent_prefix_candidate_skipped"),
+                    );
+                    attrs.insert("skippy.kv.error_class".to_string(), json!("tokenize_error"));
+                    self.telemetry
+                        .emit_debug("stage.openai_kv_record_decision", attrs);
+                    None
+                }
+            })
+            .filter(|prefix| {
+                !prefix.is_empty()
+                    && prefix.len() <= prompt_token_ids.len()
+                    && prompt_token_ids.starts_with(prefix)
+            });
+        // Also optional: the rendered system prefix ends in an empty user turn,
+        // so only the tokens it shares with this prompt are the boundary.
+        let shared_system_prefix_tokens = prompt
+            .recurrent_system_prefix_text
+            .as_deref()
+            .and_then(|prefix| self.tokenize(prefix).ok())
+            .map(|prefix| {
+                prefix
+                    .iter()
+                    .zip(prompt_token_ids)
+                    .take_while(|(system_token, prompt_token)| system_token == prompt_token)
+                    .count()
+            })
+            .filter(|&tokens| tokens > 0 && tokens < prompt_token_ids.len());
+        (
+            recurrent_cache_prefix_token_ids,
+            shared_system_prefix_tokens,
+        )
+    }
+
+    fn dispatch_text_tokens(
+        &self,
+        request: LocalGeneration<'_>,
+        speculating: bool,
+        execution: &mut StageExecution,
+        mut push_token: impl FnMut(i32) -> InferenceResult<crate::frontend::generation::TokenControl>,
+    ) -> InferenceResult<crate::frontend::generation::GenerationCacheStats> {
+        let gated_speculative = request.speculative;
+        match self.mode.clone() {
             InferenceBackendMode::LocalRuntime => self.generate_local_tokens(
                 LocalGeneration {
-                    prompt_token_ids: &prompt_token_ids,
-                    recurrent_cache_prefix_token_ids: recurrent_cache_prefix_token_ids.as_deref(),
-                    shared_system_prefix_tokens,
-                    max_tokens,
-                    sampling: &sampling,
-                    chat_sampling_metadata,
-                    speculative: &gated_speculative,
-                    native_mtp_enabled: self.config.native_mtp_enabled
-                        && gated_speculative.native_mtp.enabled,
-                    hook_request: hook_request.clone(),
-                    hook_runtime: hook_runtime.clone(),
-                    cancellation,
-                    ids: &ids,
+                    hook_request: request.hook_request.clone(),
+                    hook_runtime: request.hook_runtime.clone(),
+                    ..request
                 },
                 &mut push_token,
-            )?,
+            ),
             InferenceBackendMode::EmbeddedStageZero {
+                stage_coordinator,
                 config,
                 prefill_chunk_policy,
                 activation_width,
@@ -300,12 +383,27 @@ impl StageOpenAiBackend {
                 lane_pool,
                 prediction_returns,
             } => {
+                let LocalGeneration {
+                    prompt_token_ids,
+                    recurrent_cache_prefix_token_ids,
+                    max_tokens,
+                    sampling,
+                    chat_sampling_metadata,
+                    hook_request,
+                    hook_runtime,
+                    cancellation,
+                    ids,
+                    ..
+                } = request;
                 // A split DFlash target drafts on its final stage, whose drafts
                 // stage 0 verifies like native MTP drafts.
-                let split_dflash = crate::split_dflash::split_stage0_plan(&gated_speculative);
-                let speculative = split_dflash.as_ref().unwrap_or(&gated_speculative);
+                let split_dflash = crate::split_dflash::split_stage0_plan(gated_speculative);
+                let speculative = split_dflash.as_ref().unwrap_or(gated_speculative);
+                *execution =
+                    StageExecution::begin(stage_coordinator.as_deref(), ids, cancellation)?;
                 self.generate_embedded_stage_zero_tokens(
                     EmbeddedStageZeroGeneration {
+                        execution,
                         config: &config,
                         prefill_chunk_policy: &prefill_chunk_policy,
                         activation_width,
@@ -335,17 +433,17 @@ impl StageOpenAiBackend {
                             || (config.native_mtp_enabled && gated_speculative.native_mtp.enabled),
                         split_dflash_draft: split_dflash
                             .is_some()
-                            .then(|| gated_speculative.dflash.as_ref())
+                            .then_some(gated_speculative.dflash.as_ref())
                             .flatten()
                             .map(|dflash| dflash.draft_model_path.as_path()),
                         split_dflash_context_window: split_dflash
                             .is_some()
-                            .then(|| gated_speculative.dflash.as_ref())
+                            .then_some(gated_speculative.dflash.as_ref())
                             .flatten()
                             .and_then(|dflash| dflash.context_window),
                         split_dflash_downstream_bytes_per_token: split_dflash
                             .is_some()
-                            .then(|| gated_speculative.dflash.as_ref())
+                            .then_some(gated_speculative.dflash.as_ref())
                             .flatten()
                             .map_or(0, |dflash| {
                                 crate::split_dflash::downstream_feature_bytes_per_token(
@@ -355,53 +453,20 @@ impl StageOpenAiBackend {
                                 )
                             }),
                         split_dflash_health: Default::default(),
-                        prompt_token_ids: &prompt_token_ids,
-                        recurrent_cache_prefix_token_ids: recurrent_cache_prefix_token_ids
-                            .as_deref(),
+                        prompt_token_ids,
+                        recurrent_cache_prefix_token_ids,
                         max_tokens,
-                        sampling: &sampling,
+                        sampling,
                         chat_sampling_metadata,
                         hook_request,
                         hook_runtime,
                         cancellation,
-                        ids: &ids,
+                        ids,
                     },
                     &mut push_token,
-                )?
+                )
             }
-        };
-
-        let mut output = collector.finish(prompt_token_ids.len(), cache_stats)?;
-        self.record_mooncake_generation(&prompt_token_ids, &output, &ids);
-        // Offset from this span's start, so a reader can place it absolutely.
-        let first_token_ms = first_token_at.map(|at| {
-            at.duration_since(generation_timer.start_instant)
-                .as_secs_f64()
-                * 1000.0
-        });
-        let summary_attrs =
-            self.generation_summary_attrs(&output, &ids, prompt.shape, first_token_ms);
-        let total_ms = self.emit_openai_summary(
-            "stage.openai_generation_summary",
-            generation_timer,
-            summary_attrs,
-        );
-        // A logprobs request ran with speculation stood down above: its decode
-        // rate must not count toward the speculative window.
-        self.record_speculation_outcome(&output, speculating && sampling.top_logprobs.is_none());
-        if crate::generation_stats::observer_installed() {
-            output.generation_stats = Some(self.generation_stats(
-                &output,
-                GenerationStatsInputs {
-                    speculative_strategy: &gated_speculative.effective_strategy,
-                    speculation_allowed: speculating && sampling.top_logprobs.is_none(),
-                    speculation: speculation_summary,
-                    request_shape: prompt.shape,
-                    total_ms,
-                },
-            ));
         }
-        Ok(output)
     }
 
     /// Emit one privacy-preserving Mooncake trace row when a Mooncake sink is

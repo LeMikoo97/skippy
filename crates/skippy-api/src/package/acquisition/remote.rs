@@ -66,6 +66,10 @@ fn layer_package_progress_label(repo: &str, revision: &str) -> String {
     }
 }
 
+/// Fetch one package file through the HF cache. `force_download` fetches it
+/// again even when the cache already holds it, which replaces a cached copy
+/// that failed its digest instead of handing the same bytes back.
+#[allow(clippy::too_many_arguments)]
 fn download_layer_package_file(
     model_api: &hf_hub::HFRepositorySync<hf_hub::RepoTypeModel>,
     revision: &str,
@@ -74,6 +78,7 @@ fn download_layer_package_file(
     total_bytes: Option<u64>,
     observer: &dyn PackageProgress,
     completed_before: usize,
+    force_download: bool,
 ) -> Result<PathBuf> {
     let progress = observer.file(label, file_name, total_bytes, completed_before);
     progress.ensuring();
@@ -83,6 +88,7 @@ fn download_layer_package_file(
         .download_file()
         .filename(file_name.to_string())
         .revision(revision.to_string())
+        .force_download(force_download)
         .maybe_progress(progress_handler)
         .send()
         .with_context(|| format!("download layer package file: {file_name}"))?;
@@ -275,6 +281,7 @@ impl PackageAcquisition {
             None,
             self.progress.as_ref(),
             0,
+            false,
         )
         .context("download layer package manifest")?;
 
@@ -310,6 +317,7 @@ impl PackageAcquisition {
                 *total_bytes,
                 package_scope.as_ref(),
                 index + 1,
+                false,
             )?;
         }
 
@@ -357,10 +365,15 @@ impl PackageAcquisition {
         {
             let _download_guard = lock_layer_package_downloads();
             let revision = revision.unwrap_or_else(|| "main".to_string());
+            // An artifact that is on disk but fails its digest is corrupt or
+            // truncated. The HF cache would return it as is, so fetch it again.
             let missing = required
                 .iter()
                 .filter(|artifact| verify_package_v2_artifact(&package_dir, artifact).is_err())
-                .cloned()
+                .map(|artifact| {
+                    let cached = package_dir.join(&artifact.path).exists();
+                    (artifact.clone(), cached)
+                })
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
                 let package_dir_for_download = package_dir.clone();
@@ -372,7 +385,7 @@ impl PackageAcquisition {
                     let model_api = api.model(owner, name);
                     let label = layer_package_progress_label(&repo, &revision);
                     let scope = acquisition.progress.batch(&label, missing.len());
-                    for (index, artifact) in missing.iter().enumerate() {
+                    for (index, (artifact, cached)) in missing.iter().enumerate() {
                         download_layer_package_file(
                             &model_api,
                             &revision,
@@ -381,10 +394,17 @@ impl PackageAcquisition {
                             Some(artifact.byte_size),
                             scope.as_ref(),
                             index,
+                            *cached,
                         )?;
                     }
                     for artifact in &required_for_download {
-                        verify_package_v2_artifact(&package_dir_for_download, artifact)?;
+                        verify_package_v2_artifact(&package_dir_for_download, artifact)
+                            .with_context(|| {
+                                format!(
+                                    "package-v2 artifact at {}",
+                                    package_dir_for_download.join(&artifact.path).display()
+                                )
+                            })?;
                     }
                     Ok(())
                 })?;

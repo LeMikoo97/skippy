@@ -7,8 +7,10 @@ use crate::frontend::generation::{
 };
 use crate::frontend::iteration_scheduler::iteration_work::PromptStart;
 use crate::frontend::iteration_scheduler::readout::ReadoutIteration;
+use crate::frontend::stage_execution::StageExecution;
 use crate::frontend::util::openai_io_error;
 use crate::frontend::wire_messages::{OpenAiPrefillChunk, embedded_prefill_message};
+use crate::stage_session::StageWork;
 use skippy_protocol::binary::{StageStateHeader, WireMessageKind, WireReplyKind, recv_reply};
 use std::net::Shutdown;
 
@@ -24,6 +26,7 @@ pub(super) struct DecisionSequence<'a> {
     prompt_tokens: usize,
     /// Every step of this readout queues as one prompt.
     prompt: PromptStart,
+    execution: StageExecution,
     closed: bool,
 }
 
@@ -34,11 +37,14 @@ pub(super) fn execute(
     ids: &InferenceGenerationIds,
     cancellation: &CancellationToken,
 ) -> Result<ReadoutResult, ReadoutFailure> {
+    // The blocking worker may only start after its owner abandoned the job.
+    ensure_readout_active(cancellation)?;
     let mut sequence = DecisionSequence::new(backend, ids, cancellation)?;
     let result = sequence.score(job).and_then(|scores| {
         sequence.close()?;
         Ok(scores)
     });
+    sequence.execution.record_result(&result);
     result
         .map(|scores| ReadoutResult {
             scores,
@@ -59,10 +65,16 @@ impl<'a> DecisionSequence<'a> {
         ids: &'a InferenceGenerationIds,
         cancellation: &'a CancellationToken,
     ) -> InferenceResult<Self> {
+        let mut execution = StageExecution::default();
         let lane = match &backend.mode {
             InferenceBackendMode::EmbeddedStageZero {
-                config, lane_pool, ..
+                config,
+                lane_pool,
+                stage_coordinator,
+                ..
             } if config.downstream.is_some() => {
+                execution =
+                    StageExecution::begin(stage_coordinator.as_deref(), ids, Some(cancellation))?;
                 let pool = lane_pool.as_ref().ok_or_else(|| {
                     InferenceError::unsupported("decision readout requires a connected stage chain")
                 })?;
@@ -81,6 +93,7 @@ impl<'a> DecisionSequence<'a> {
             cached: 0,
             prompt_tokens: 0,
             prompt: PromptStart::next(),
+            execution,
             closed: false,
         })
     }
@@ -126,10 +139,11 @@ impl<'a> DecisionSequence<'a> {
 
     /// Run one bounded prefill/readout step and account for evaluated tokens.
     fn step(&mut self, tokens: &[i32], selected: &[i32]) -> InferenceResult<Vec<f64>> {
-        if self.cancellation.is_cancelled() {
-            return Err(InferenceError::cancelled("decision request cancelled"));
-        }
-        let mut outputs =
+        ensure_readout_active(self.cancellation)?;
+        let step = self
+            .execution
+            .reserve(StageWork::Prefill(tokens.len() as u64))?;
+        let mut outputs = step.run_batched(|reservation| {
             self.backend
                 .iteration_scheduler
                 .execute_readout_wave(vec![ReadoutIteration {
@@ -139,13 +153,15 @@ impl<'a> DecisionSequence<'a> {
                     tokens,
                     selected_tokens: selected,
                     input: None,
+                    reservation,
                     cancellation: Some(self.cancellation.clone()),
-                }])?;
+                }])
+        })?;
         let output = outputs
             .pop()
             .ok_or_else(|| InferenceError::backend("missing decision iteration"))?;
-        // The local evaluation completed even if forwarding or validation fails.
         self.evaluated += tokens.len();
+        ensure_readout_active(self.cancellation)?;
         let scores = if self.lane.is_some() {
             self.forward(tokens, selected, &output.output)?
         } else {

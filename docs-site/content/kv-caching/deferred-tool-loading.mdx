@@ -1,0 +1,111 @@
+---
+title: Deferred tool loading
+description: Keep discovered tool schemas out of the cached prefix with defer_loading.
+---
+
+# Deferred tool loading
+
+Mark a tool with `defer_loading: true` to keep it available for calls while a compatible
+chat template places its definition after the search result that discovered it. Skippy uses
+the same flag as the tool search APIs from OpenAI and Anthropic.
+[OpenAI Tool search](https://developers.openai.com/api/docs/guides/tools-tool-search) ·
+[Anthropic Deferred tool loading](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool#deferred-tool-loading)
+
+## Prompt cache reuse
+
+The [prefix cache](/kv-caching/) reuses the leading part of the prompt that stays the same.
+Adding a tool to the opening declaration changes that prefix and forces Skippy to process
+the earlier conversation again. Binding each discovered tool to its own search result lets
+the template append the new definition and reuse the cached prompt up to that result.
+
+## Example
+
+Place the GGUF file `Inkling-2-Mini-IQ4_NL.gguf` and the template beside `settings.toml`.
+[Inkling 2 Mini template](https://github.com/Mesh-LLM/skippy/blob/main/crates/skippy-serving/examples/chat-templates/inkling-2-mini-deferred.jinja)
+
+Save this complete configuration as `settings.toml`.
+
+```toml
+version = 1
+
+[model]
+model_path = "./Inkling-2-Mini-IQ4_NL.gguf"
+
+[kv]
+ctx_size = 32768
+
+[scheduling]
+generation_concurrency = 1
+
+[api]
+bind_addr = "127.0.0.1:9337"
+model_id = "inkling-2-mini"
+
+[chat]
+chat_template = "@inkling-2-mini-deferred.jinja"
+```
+
+Start Skippy with `skippy serve --settings settings.toml`. Both file paths are relative to
+`settings.toml`. Send the full definition of each discovered tool on every request.
+
+```json
+{
+  "model": "inkling-2-mini",
+  "messages": [
+    {"role": "user", "content": "Find the launch page and add a note to it."},
+    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
+        "function": {"name": "tool_search", "arguments": "{\"query\":\"update a page\"}"}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "{\"tools\":[{\"name\":\"notion-update-page\"}]}"}
+  ],
+  "tools": [
+    {"type": "function", "function": {"name": "tool_search", "parameters": {"type": "object"}}},
+    {"type": "function", "function": {"name": "notion-update-page", "parameters": {"type": "object"}},
+     "defer_loading": true, "deferred_tool_call_id": "c1"}
+  ]
+}
+```
+
+Set `deferred_tool_call_id` to the ID of the call whose result discovered the tool, as shown
+above. Keep the same ID and schema for that tool on later requests.
+
+## What Skippy does internally
+
+Skippy validates the deferral fields in both locations before applying `tool_choice`, then
+removes `deferred_tool_call_id` from the schemas it passes to the template. `defer_loading`
+remains in `tools_json`; `llama.cpp`'s tool parser normalises effective `defer_loading: true`
+onto `function` and omits `false` before the template runs, so templates that read the field
+keep their own placement. Skippy adds `deferred_tool_names` and, when tools have bindings,
+`deferred_tools_by_call_id` to the template arguments. The enabled tool definitions remain
+available to the sampler.
+
+The Inkling template uses the binding to emit each declaration after its search result, with
+a short instruction to call the newly available tools directly. It uses the standing tool
+declaration for tools without a binding.
+
+## What commonly goes wrong
+
+- **The cache misses after another discovery.** Keep each earlier tool's schema and discovery
+  ID stable. Check that the template places the new schema after its own result. The stock
+  Inkling template declares tools at the start of the prompt.
+- **The binding is rejected.** Match its ID to exactly one tool result in the request. Include
+  that result when replaying history or continuing a conversation.
+- **The template arguments are rejected.** Marking any tool with `defer_loading: true`
+  reserves both deferral variables, even if `tool_choice` selects a different tool.
+  Omit custom values for those variables or set them to `null`.
+
+## Reference
+
+| Item | Value |
+| --- | --- |
+| Request paths | `/v1/chat/completions` and `/v1/responses`, with flat or nested function entries on Responses |
+| `defer_loading` | Boolean on the tool entry or beside the function's fields; both are validated and the latter wins where both carry it. Absent and `false` are equivalent (`llama.cpp` normalises `true` onto `function` and omits `false`). |
+| `deferred_tool_call_id` | Non-empty string on a deferred tool, in either place (`null` is treated as absent; conflicting values return 400). Matches a Chat Completions `tool_call_id` or Responses `function_call_output.call_id`. |
+| `deferred_tool_names` | Deferred names in request order, passed to the template |
+| `deferred_tools_by_call_id` | Map from tool result ID to the names it discovered, passed to the template |
+
+To override the configured template from the command line, use
+`--chat-template @inkling-2-mini-deferred.jinja`. You can also use a model package with a
+compatible embedded template.
+
+For cache namespaces, see
+[Deterministic caching](/getting-started/first-request/#deterministic-caching).

@@ -8,6 +8,7 @@ use crate::frontend::InferenceGuardrailsConfig;
 use crate::frontend::InferenceGuardrailsStatus;
 use crate::frontend::LinearProposalIngressConfig;
 use crate::frontend::admission::GenerationTokenBudget;
+use crate::frontend::generation::DraftRunner;
 use crate::frontend::generation::GenerationConcurrencyController;
 use crate::frontend::generation::GenerationServiceEstimator;
 use crate::frontend::generation::InferenceBackendMode;
@@ -20,7 +21,7 @@ use crate::frontend::generation::ensure_generation_concurrency_fits_lanes;
 use crate::frontend::generation::generation_admission_lane_count;
 use crate::frontend::generation::open_draft_runner;
 use crate::frontend::generation::prewarm_generation_sessions;
-use crate::frontend::iteration_scheduler::IterationScheduler;
+use crate::frontend::iteration_scheduler::{IterationScheduler, StageShutdown};
 use crate::frontend::native_mtp::apply_native_mtp_draft_cap;
 use crate::frontend::prefill::PrefillChunkPolicy;
 use crate::frontend::prefill::PrefillChunkPolicyArgs;
@@ -29,6 +30,7 @@ use crate::kv_integration::KvStageIntegration;
 use crate::listener::bind_serve_listener;
 use crate::runtime_state::RuntimeState;
 use crate::runtime_state::loaded_model_state_kind;
+use crate::stage_coordinator::StageCoordinator;
 use crate::telemetry::Telemetry;
 use crate::telemetry::active_span::{ActiveSpan, SpanLevel};
 use crate::telemetry::lifecycle_attrs;
@@ -199,6 +201,9 @@ pub struct EmbeddedOpenAiRouter {
 
 pub struct EmbeddedOpenAiBackend {
     pub backend: Arc<dyn InferenceBackend>,
+    /// Stops the stage's scheduler with its shutdown prefix flush; an
+    /// unload calls it before releasing the backend.
+    pub stage_shutdown: StageShutdown,
     #[cfg(test)]
     stage_backend: Arc<StageOpenAiBackend>,
     pub model_id: String,
@@ -236,26 +241,29 @@ pub fn embedded_openai_backend(args: EmbeddedOpenAiArgs) -> Result<EmbeddedOpenA
     embedded_openai_backend_with_scheduler(args, None)
 }
 
+impl EmbeddedOpenAiArgs {
+    /// Construct a split backend requiring per-attempt stage authorization.
+    pub fn into_backend_with_stage_coordinator(
+        self,
+        coordinator: Arc<dyn StageCoordinator>,
+    ) -> Result<EmbeddedOpenAiBackend> {
+        if self.config.downstream.is_none() {
+            bail!("stage coordination requires a split model");
+        }
+        let state_kind = loaded_model_state_kind(Some(&self.runtime));
+        embedded_openai_backend_with_state_kind(self, None, state_kind, Some(coordinator))
+    }
+}
+
 fn embedded_openai_backend_with_scheduler(
     args: EmbeddedOpenAiArgs,
     iteration_scheduler: Option<IterationScheduler>,
 ) -> Result<EmbeddedOpenAiBackend> {
     let state_kind = loaded_model_state_kind(Some(&args.runtime));
-    embedded_openai_backend_with_state_kind(args, iteration_scheduler, state_kind)
+    embedded_openai_backend_with_state_kind(args, iteration_scheduler, state_kind, None)
 }
 
-fn embedded_openai_backend_with_state_kind(
-    mut args: EmbeddedOpenAiArgs,
-    iteration_scheduler: Option<IterationScheduler>,
-    state_kind: Option<skippy_runtime::ModelStateKind>,
-) -> Result<EmbeddedOpenAiBackend> {
-    // Startup work (prewarm, cache wiring, scheduler start) nests here.
-    let setup = ActiveSpan::start(
-        Some(&args.telemetry),
-        "stage.openai_server_setup",
-        SpanLevel::Summary,
-    );
-    let _setup = setup.enter();
+fn validate_embedded_generation_args(args: &EmbeddedOpenAiArgs) -> Result<()> {
     if args.prefill_chunk_size == 0 {
         bail!("--prefill-chunk-size must be greater than zero");
     }
@@ -296,6 +304,13 @@ fn embedded_openai_backend_with_state_kind(
     {
         bail!("a DFlash draft cannot be combined with native MTP or a separate draft model");
     }
+    Ok(())
+}
+
+fn prepare_embedded_draft(
+    args: &mut EmbeddedOpenAiArgs,
+    state_kind: Option<skippy_runtime::ModelStateKind>,
+) -> Result<Option<Arc<Mutex<super::DraftRunner>>>> {
     apply_native_mtp_draft_cap(&mut args.speculative, state_kind);
     // Stage 0 of a split sizes its prefill frames by the target layers the
     // draft reads; when the plan leaves them to the draft's header, read them
@@ -335,13 +350,86 @@ fn embedded_openai_backend_with_state_kind(
         );
         args.telemetry.emit("stage.openai_dflash_attached", attrs);
     }
-    let draft = open_draft_runner(
+    open_draft_runner(
         args.draft_model_path.as_deref(),
         &args.config,
         args.draft_n_gpu_layers,
         args.speculative_window,
         &args.speculative,
-    )?;
+    )
+}
+
+fn load_decision_calibration(
+    config: &StageConfig,
+    telemetry: &Telemetry,
+) -> Result<Option<Arc<skippy_runtime::decision::calibration::DecisionCalibration>>> {
+    Ok(config
+        .model_path
+        .as_deref()
+        .or(config.materialized_path.as_deref())
+        .and_then(|path| {
+            skippy_runtime::decision::calibration::discover_beside_model(std::path::Path::new(path))
+        })
+        .map(|path| {
+            let calibration =
+                skippy_runtime::decision::calibration::DecisionCalibration::load(&path);
+            if let Ok(Some(calibration)) = calibration.as_ref() {
+                let mut attrs = lifecycle_attrs(config);
+                attrs.insert("active".to_string(), calibration.is_active().into());
+                telemetry.emit("stage.decision_calibration_loaded", attrs);
+            }
+            calibration
+        })
+        .transpose()
+        .context("load decision calibration beside model")?
+        .flatten()
+        .map(std::sync::Arc::new))
+}
+
+fn embedded_generation_mode(
+    args: &EmbeddedOpenAiArgs,
+    stage_coordinator: Option<Arc<dyn StageCoordinator>>,
+    prefill_chunk_policy: PrefillChunkPolicy,
+) -> Result<InferenceBackendMode> {
+    Ok(if args.config.downstream.is_none() {
+        InferenceBackendMode::LocalRuntime
+    } else {
+        let lane_pool = PersistentStageLanePool::new(
+            &args.config,
+            args.generation_concurrency,
+            args.downstream_connect_timeout_secs,
+            args.telemetry.clone(),
+        )
+        .context("create embedded OpenAI persistent downstream lanes")?;
+        let prefill_reply_credit_limit = args.reply_credit_limit.unwrap_or(3);
+        InferenceBackendMode::EmbeddedStageZero {
+            stage_coordinator,
+            config: args.config.clone(),
+            prefill_chunk_policy,
+            activation_width: args.activation_width,
+            downstream_wire_condition: args.downstream_wire_condition,
+            prefill_reply_credit_limit,
+            lane_pool,
+            prediction_returns: args.prediction_returns.clone(),
+        }
+    })
+}
+
+fn embedded_openai_backend_with_state_kind(
+    mut args: EmbeddedOpenAiArgs,
+    iteration_scheduler: Option<IterationScheduler>,
+    state_kind: Option<skippy_runtime::ModelStateKind>,
+    stage_coordinator: Option<Arc<dyn StageCoordinator>>,
+) -> Result<EmbeddedOpenAiBackend> {
+    // Startup work (prewarm, cache wiring, scheduler start) nests here.
+    let setup = ActiveSpan::start(
+        Some(&args.telemetry),
+        "stage.openai_server_setup",
+        SpanLevel::Summary,
+    );
+    let _setup = setup.enter();
+    validate_embedded_generation_args(&args)?;
+    let draft = prepare_embedded_draft(&mut args, state_kind)?;
     // Render-only probe of the selected chat template, run once at load. This is
     // where every input is in hand: the loaded runtime, the stage config, and the
     // selected template. `/v1/models` publishes the result as `thinking`.
@@ -357,6 +445,7 @@ fn embedded_openai_backend_with_state_kind(
     let thinking = Some(probe_thinking_controls(&args));
     let model_id = ModelId::new(
         args.model_id
+            .take()
             .unwrap_or_else(|| args.config.model_id.clone()),
     )
     .map_err(|error| anyhow!("invalid OpenAI model id: {error}"))?
@@ -372,27 +461,7 @@ fn embedded_openai_backend_with_state_kind(
         schedule_arg: "--prefill-chunk-schedule",
         policy_arg: "--prefill-chunk-policy",
     })?;
-    let mode = if args.config.downstream.is_none() {
-        InferenceBackendMode::LocalRuntime
-    } else {
-        let lane_pool = PersistentStageLanePool::new(
-            &args.config,
-            args.generation_concurrency,
-            args.downstream_connect_timeout_secs,
-            args.telemetry.clone(),
-        )
-        .context("create embedded OpenAI persistent downstream lanes")?;
-        let prefill_reply_credit_limit = args.reply_credit_limit.unwrap_or(3);
-        InferenceBackendMode::EmbeddedStageZero {
-            config: args.config.clone(),
-            prefill_chunk_policy,
-            activation_width: args.activation_width,
-            downstream_wire_condition: args.downstream_wire_condition,
-            prefill_reply_credit_limit,
-            lane_pool,
-            prediction_returns: args.prediction_returns.clone(),
-        }
-    };
+    let mode = embedded_generation_mode(&args, stage_coordinator, prefill_chunk_policy)?;
     let mut server_start_attrs = lifecycle_attrs(&args.config);
     insert_generation_admission_config_attrs(
         &mut server_start_attrs,
@@ -424,6 +493,17 @@ fn embedded_openai_backend_with_state_kind(
         "stage.openai_runtime_prewarm",
     )
     .context("prewarm embedded OpenAI runtime sessions")?;
+    assemble_embedded_openai_backend(args, iteration_scheduler, draft, thinking, model_id, mode)
+}
+
+fn assemble_embedded_openai_backend(
+    args: EmbeddedOpenAiArgs,
+    iteration_scheduler: Option<IterationScheduler>,
+    draft: Option<Arc<Mutex<DraftRunner>>>,
+    thinking: Option<ThinkingControls>,
+    model_id: String,
+    mode: InferenceBackendMode,
+) -> Result<EmbeddedOpenAiBackend> {
     let kv = KvStageIntegration::from_runtime_with_l3_manager(
         &args.config,
         &args.runtime,
@@ -441,7 +521,7 @@ fn embedded_openai_backend_with_state_kind(
         args.telemetry.emit("stage.kv_payload_selected", attrs);
     }
     let ctx_size = usize::try_from(args.config.ctx_size).unwrap_or(usize::MAX);
-    let (generation_token_budget, runtime_lane_admission) = {
+    let (generation_token_budget, runtime_lane_admission, local_stream_link) = {
         let mut runtime = crate::runtime_state::panic_recovery::lock_runtime(&args.runtime);
         (
             GenerationTokenBudget::shared_for_runtime(
@@ -450,6 +530,7 @@ fn embedded_openai_backend_with_state_kind(
                 args.local_kv_reserve_percent,
             ),
             runtime.lane_admission(),
+            runtime.local_stream_link.clone(),
         )
     };
     let iteration_scheduler = match iteration_scheduler {
@@ -463,30 +544,19 @@ fn embedded_openai_backend_with_state_kind(
             args.telemetry.clone(),
         )?,
     };
-    let decision_calibration = args
-        .config
-        .model_path
-        .as_deref()
-        .or(args.config.materialized_path.as_deref())
-        .and_then(|path| {
-            skippy_runtime::decision::calibration::discover_beside_model(std::path::Path::new(path))
-        })
-        .map(|path| {
-            let calibration =
-                skippy_runtime::decision::calibration::DecisionCalibration::load(&path);
-            if let Ok(Some(calibration)) = calibration.as_ref() {
-                let mut attrs = lifecycle_attrs(&args.config);
-                attrs.insert("active".to_string(), calibration.is_active().into());
-                args.telemetry
-                    .emit("stage.decision_calibration_loaded", attrs);
-            }
-            calibration
-        })
-        .transpose()
-        .context("load decision calibration beside model")?
-        .flatten()
-        .map(std::sync::Arc::new);
+    // The worker keeps its own reference to the integration: when the backend
+    // is dropped, the integration's field goes away before the scheduler.
+    iteration_scheduler.set_shutdown_flush(kv.clone());
+    let decision_calibration = load_decision_calibration(&args.config, &args.telemetry)?;
     let model = LoadedModel::from_runtime(&args.runtime);
+    let generation_queue_depth = Arc::new(AtomicUsize::new(0));
+    let generation_limit = match args.adaptive_generation_min_concurrency {
+        Some(initial_limit) => {
+            GenerationConcurrencyController::adaptive(args.generation_concurrency, initial_limit)
+        }
+        None => GenerationConcurrencyController::fixed(args.generation_concurrency),
+    }
+    .with_local_stream_observer(local_stream_link, generation_queue_depth.clone());
     let stage_backend = Arc::new(StageOpenAiBackend {
         runtime: args.runtime,
         model,
@@ -531,14 +601,8 @@ fn embedded_openai_backend_with_state_kind(
             ))
         }),
         speculative: args.speculative,
-        generation_limit: Arc::new(match args.adaptive_generation_min_concurrency {
-            Some(initial_limit) => GenerationConcurrencyController::adaptive(
-                args.generation_concurrency,
-                initial_limit,
-            ),
-            None => GenerationConcurrencyController::fixed(args.generation_concurrency),
-        }),
-        generation_queue_depth: Arc::new(AtomicUsize::new(0)),
+        generation_limit: Arc::new(generation_limit),
+        generation_queue_depth,
         generation_queue_limit: args.generation_queue_capacity,
         generation_admission_timeout: Duration::from_secs(args.generation_admission_timeout_secs),
         generation_service_estimator: Arc::new(GenerationServiceEstimator::new(
@@ -551,7 +615,7 @@ fn embedded_openai_backend_with_state_kind(
         generation_lifecycle: args.generation_lifecycle,
         linear_proposal_ingress: args.linear_proposal_ingress,
         kv,
-        iteration_scheduler,
+        iteration_scheduler: iteration_scheduler.clone(),
         decision_calibration,
     });
     let backend: Arc<dyn InferenceBackend> = stage_backend.clone();
@@ -568,6 +632,7 @@ fn embedded_openai_backend_with_state_kind(
 
     Ok(EmbeddedOpenAiBackend {
         backend,
+        stage_shutdown: StageShutdown::new(iteration_scheduler),
         #[cfg(test)]
         stage_backend,
         model_id,
@@ -828,7 +893,7 @@ mod tests {
             args.speculative.native_mtp.max_draft_tokens = 3;
             args.speculative.native_mtp.min_draft_tokens = 2;
             let binding =
-                super::embedded_openai_backend_with_state_kind(args, None, Some(state_kind))
+                super::embedded_openai_backend_with_state_kind(args, None, Some(state_kind), None)
                     .expect("create backend with recurrent model state");
             let plan = &binding.stage_backend.speculative.native_mtp;
             assert!(plan.enabled);

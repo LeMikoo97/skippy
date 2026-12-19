@@ -486,6 +486,15 @@ fn request_contract_parses_raw_openai_fields() {
         MeshGuardrailsOverride::Unset
     );
 
+    let message_text = request.messages[0].content.clone();
+    assert_eq!(
+        message_text,
+        Some(MessageContent::Text("hello".to_string()))
+    );
+}
+
+#[test]
+fn request_contract_handles_structured_and_malformed_fields() {
     let forced: GenerationRequest = serde_json::from_value::<ChatCompletionRequest>(json!({
         "model": "guarded-model",
         "messages": [{"role": "user", "content": "hello"}],
@@ -524,12 +533,6 @@ fn request_contract_parses_raw_openai_fields() {
     assert_eq!(
         malformed_contract.mesh_guardrails,
         MeshGuardrailsOverride::InvalidType
-    );
-
-    let message_text = request.messages[0].content.clone();
-    assert_eq!(
-        message_text,
-        Some(MessageContent::Text("hello".to_string()))
     );
 }
 

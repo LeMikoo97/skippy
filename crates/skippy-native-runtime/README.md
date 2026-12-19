@@ -183,6 +183,20 @@ capability comes from `nvidia-smi`), a CUDA runtime that lists any is not
 selected; `SKIPPY_CUDA_GPU_ARCHES` (comma-separated, for example `87`)
 supplies them by hand.
 
+### Vulkan
+
+Vulkan counts as available when `vulkaninfo --summary` runs. When
+`vulkaninfo` is not installed, on Linux with glibc, Skippy asks the Vulkan
+loader (`libvulkan.so.1`) itself: it has to be of Vulkan 1.2 and enumerate a
+GPU of Vulkan 1.2 with 16-bit storage buffers, as the Vulkan runtime requires.
+A software rasterizer such as lavapipe is not a GPU.
+
+That check runs the host's Vulkan drivers inside the Skippy process, once per
+process, and gives up after 30 seconds. A driver that crashes there takes the
+process with it: `SKIPPY_VULKAN_AVAILABLE=0` skips the check (`vulkaninfo`
+still decides when it is installed). `SKIPPY_VULKAN_AVAILABLE=1` or
+`SKIPPY_VULKAN_API_VERSION` declare Vulkan available by hand.
+
 ### CUDA toolkit vs driver
 
 `toolkit_majors` and `driver_max_major` are deliberately separate:

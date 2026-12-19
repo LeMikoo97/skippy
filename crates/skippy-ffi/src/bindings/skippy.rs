@@ -6,7 +6,7 @@
 
 pub const SKIPPY_ABI_VERSION_MAJOR: u32 = 0;
 pub const SKIPPY_ABI_VERSION_MINOR: u32 = 2;
-pub const SKIPPY_ABI_VERSION_PATCH: u32 = 1;
+pub const SKIPPY_ABI_VERSION_PATCH: u32 = 2;
 pub const SKIPPY_ACTIVATION_FRAME_VERSION: u32 = 2;
 pub const SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION: u32 = 2;
 pub const SKIPPY_ACTIVATION_IDENTITY_BYTES: u32 = 32;
@@ -1765,6 +1765,21 @@ unsafe extern "C" {
     ) -> skippy_status;
 }
 unsafe extern "C" {
+    #[doc = " @brief Exports full sequence state for a resident prefix without borrowing or modifying an execution lane."]
+    pub fn skippy_session_export_resident_full_state(
+        session: *mut skippy_session,
+        cache_seq_id: i32,
+        token_ids: *const llama_token,
+        token_count: usize,
+        layer_start: i32,
+        layer_end: i32,
+        output: *mut ::std::os::raw::c_void,
+        output_capacity: usize,
+        out_bytes: *mut usize,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
+unsafe extern "C" {
     #[doc = " @brief Reports cache-owned recurrent checkpoint and token identity bytes; shared attention cells remain in the native pool."]
     pub fn skippy_session_resident_prefix_bytes(
         session: *mut skippy_session,
@@ -2602,6 +2617,28 @@ unsafe extern "C" {
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
+pub type skippy_system_one_abort_callback =
+    ::std::option::Option<unsafe extern "C" fn(user_data: *mut ::std::os::raw::c_void) -> bool>;
+unsafe extern "C" {
+    #[doc = " @brief Scores diffusion labels while checking for cancellation.\n\n A non-NULL callback is checked before each prompt chunk and the canvas,\n at supported backend abort points, and after submitted work is drained.\n Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR."]
+    pub fn skippy_system_one_read_cancellable(
+        model: *mut skippy_model,
+        prompt_tokens: *const llama_token,
+        prompt_token_count: usize,
+        canvas_tokens: *const llama_token,
+        canvas_token_count: usize,
+        label_token_ids: *const llama_token,
+        label_token_count: usize,
+        slots: *const skippy_system_one_slot,
+        slot_count: usize,
+        out_probabilities: *mut f32,
+        output_capacity: usize,
+        out_output_count: *mut usize,
+        abort_callback: skippy_system_one_abort_callback,
+        abort_user_data: *mut ::std::os::raw::c_void,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
 #[repr(C)]
 #[derive(Debug)]
 pub struct skippy_laya_model {
@@ -2817,6 +2854,22 @@ unsafe extern "C" {
         out_scores: *mut f32,
         capacity: usize,
         out_score_count: *mut usize,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
+pub type skippy_clef_abort_callback =
+    ::std::option::Option<unsafe extern "C" fn(user_data: *mut ::std::os::raw::c_void) -> bool>;
+unsafe extern "C" {
+    #[doc = " @brief Scores options while checking for cancellation.\n\n The callback may be NULL. The runtime checks it before decoding, at\n supported backend abort points, and after synchronizing submitted work.\n Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR."]
+    pub fn skippy_clef_read_cancellable(
+        model: *mut skippy_clef_model,
+        request_json: *const ::std::os::raw::c_char,
+        request_len: usize,
+        out_scores: *mut f32,
+        capacity: usize,
+        out_score_count: *mut usize,
+        abort_callback: skippy_clef_abort_callback,
+        abort_user_data: *mut ::std::os::raw::c_void,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }

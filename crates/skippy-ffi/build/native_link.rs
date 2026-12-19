@@ -95,118 +95,16 @@ fn link_main() {
         return;
     }
     ensure_static_native_ready(&workspace_root, &build_dir, &target, &backend);
-    emit_static_native_link_fingerprint(&build_dir);
+    link_static_native(&build_dir, &target, &backend);
+}
 
-    let search_dirs = [
-        build_dir.join("tools/mtmd"),
-        build_dir.join("vendor/hash"),
-        build_dir.join("common"),
-        build_dir.join("src"),
-        build_dir.join("whisper/src"),
-        build_dir.join("ggml/src"),
-        build_dir.join("ggml/src/ggml-cpu"),
-        build_dir.join("ggml/src/ggml-blas"),
-        build_dir.join("ggml/src/ggml-cuda"),
-        build_dir.join("ggml/src/ggml-hip"),
-        build_dir.join("ggml/src/ggml-metal"),
-        build_dir.join("ggml/src/ggml-vulkan"),
-    ];
-
-    for dir in search_dirs.iter().filter(|dir| dir.exists()) {
-        println!("cargo:rustc-link-search=native={}", dir.display());
-    }
+fn link_static_native(build_dir: &std::path::Path, target: &str, backend: &str) {
+    emit_static_native_link_fingerprint(build_dir);
     let cmake_cache = build_dir.join("CMakeCache.txt");
-    if cmake_cache.exists() {
-        println!("cargo:rerun-if-changed={}", cmake_cache.display());
-    }
-
-    for (unix_archive, msvc_archive) in [
-        ("src/libllama.a", "src/llama.lib"),
-        ("whisper/src/libwhisper.a", "whisper/src/whisper.lib"),
-        ("tools/mtmd/libmtmd.a", "tools/mtmd/mtmd.lib"),
-        (
-            "vendor/hash/libvendor-hash.a",
-            "vendor/hash/vendor-hash.lib",
-        ),
-        ("common/libllama-common.a", "common/llama-common.lib"),
-        (
-            "common/libllama-common-base.a",
-            "common/llama-common-base.lib",
-        ),
-        ("ggml/src/libggml.a", "ggml/src/ggml.lib"),
-        ("ggml/src/libggml-base.a", "ggml/src/ggml-base.lib"),
-        (
-            "ggml/src/ggml-cpu/libggml-cpu.a",
-            "ggml/src/ggml-cpu/ggml-cpu.lib",
-        ),
-        ("ggml/src/libggml-cpu.a", "ggml/src/ggml-cpu.lib"),
-        (
-            "ggml/src/ggml-blas/libggml-blas.a",
-            "ggml/src/ggml-blas/ggml-blas.lib",
-        ),
-        (
-            "ggml/src/ggml-cuda/libggml-cuda.a",
-            "ggml/src/ggml-cuda/ggml-cuda.lib",
-        ),
-        (
-            "ggml/src/ggml-hip/libggml-hip.a",
-            "ggml/src/ggml-hip/ggml-hip.lib",
-        ),
-        (
-            "ggml/src/ggml-metal/libggml-metal.a",
-            "ggml/src/ggml-metal/ggml-metal.lib",
-        ),
-        (
-            "ggml/src/ggml-vulkan/libggml-vulkan.a",
-            "ggml/src/ggml-vulkan/ggml-vulkan.lib",
-        ),
-    ] {
-        for archive in [unix_archive, msvc_archive]
-            .iter()
-            .map(|path| build_dir.join(path))
-            .filter(|archive| archive.exists())
-        {
-            println!("cargo:rerun-if-changed={}", archive.display());
-        }
-    }
-
-    if static_archive_exists(&build_dir, "tools/mtmd/libmtmd.a", "tools/mtmd/mtmd.lib") {
-        println!("cargo:rustc-link-lib=static=mtmd");
-        // Upstream links mtmd against vendor::hash PRIVATE, so the archive is
-        // not propagated to consumers. It must follow libmtmd.a on the link
-        // line or hash_sha256_hex stays undefined. mtmd without vendor-hash is
-        // not a degraded configuration to link anyway -- it is a guaranteed
-        // undefined symbol, so fail here with the cause rather than emitting a
-        // link line we know cannot resolve.
-        if !static_archive_exists(
-            &build_dir,
-            "vendor/hash/libvendor-hash.a",
-            "vendor/hash/vendor-hash.lib",
-        ) {
-            panic!(
-                "libmtmd is present in {} but vendor/hash/libvendor-hash.a is not; \
-                 mtmd requires vendor::hash for hash_sha256_hex. The llama.cpp \
-                 build or the restored static ABI artifact is incomplete.",
-                build_dir.display()
-            );
-        }
-        println!("cargo:rustc-link-lib=static=vendor-hash");
-    }
-    println!("cargo:rustc-link-lib=static=llama-common");
-    println!("cargo:rustc-link-lib=static=llama-common-base");
-    println!("cargo:rustc-link-lib=static=llama");
-    // Speech recognition builds whisper.cpp into the tree and links it into
-    // libllama, which a static archive does not carry; follow llama with it.
-    if static_archive_exists(
-        &build_dir,
-        "whisper/src/libwhisper.a",
-        "whisper/src/whisper.lib",
-    ) {
-        println!("cargo:rustc-link-lib=static=whisper");
-    }
-    println!("cargo:rustc-link-lib=static=ggml");
+    track_static_native_inputs(build_dir, &cmake_cache);
+    link_static_model_archives(build_dir);
     let has_cuda = configured_backend_archive(
-        &build_dir,
+        build_dir,
         &cmake_cache,
         backend == "cuda",
         "GGML_CUDA",
@@ -217,7 +115,7 @@ fn link_main() {
         println!("cargo:rustc-link-lib=static=ggml-cuda");
     }
     let has_hip = configured_backend_archive(
-        &build_dir,
+        build_dir,
         &cmake_cache,
         backend == "rocm" || backend == "hip",
         "GGML_HIP",
@@ -228,7 +126,7 @@ fn link_main() {
         println!("cargo:rustc-link-lib=static=ggml-hip");
     }
     let has_vulkan = configured_backend_archive(
-        &build_dir,
+        build_dir,
         &cmake_cache,
         backend == "vulkan",
         "GGML_VULKAN",
@@ -241,7 +139,7 @@ fn link_main() {
     println!("cargo:rustc-link-lib=static=ggml-cpu");
     if cmake_bool_enabled(&cmake_cache, "GGML_BLAS")
         && static_archive_exists(
-            &build_dir,
+            build_dir,
             "ggml/src/ggml-blas/libggml-blas.a",
             "ggml/src/ggml-blas/ggml-blas.lib",
         )
@@ -249,7 +147,7 @@ fn link_main() {
         println!("cargo:rustc-link-lib=static=ggml-blas");
     }
     let has_metal = configured_backend_archive(
-        &build_dir,
+        build_dir,
         &cmake_cache,
         backend == "metal",
         "GGML_METAL",
@@ -307,6 +205,118 @@ fn link_main() {
             link_windows_vulkan_libs();
         }
     }
+}
+
+fn track_static_native_inputs(build_dir: &std::path::Path, cmake_cache: &std::path::Path) {
+    let search_dirs = [
+        build_dir.join("tools/mtmd"),
+        build_dir.join("vendor/hash"),
+        build_dir.join("common"),
+        build_dir.join("src"),
+        build_dir.join("whisper/src"),
+        build_dir.join("ggml/src"),
+        build_dir.join("ggml/src/ggml-cpu"),
+        build_dir.join("ggml/src/ggml-blas"),
+        build_dir.join("ggml/src/ggml-cuda"),
+        build_dir.join("ggml/src/ggml-hip"),
+        build_dir.join("ggml/src/ggml-metal"),
+        build_dir.join("ggml/src/ggml-vulkan"),
+    ];
+
+    for dir in search_dirs.iter().filter(|dir| dir.exists()) {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    if cmake_cache.exists() {
+        println!("cargo:rerun-if-changed={}", cmake_cache.display());
+    }
+
+    for (unix_archive, msvc_archive) in [
+        ("src/libllama.a", "src/llama.lib"),
+        ("whisper/src/libwhisper.a", "whisper/src/whisper.lib"),
+        ("tools/mtmd/libmtmd.a", "tools/mtmd/mtmd.lib"),
+        (
+            "vendor/hash/libvendor-hash.a",
+            "vendor/hash/vendor-hash.lib",
+        ),
+        ("common/libllama-common.a", "common/llama-common.lib"),
+        (
+            "common/libllama-common-base.a",
+            "common/llama-common-base.lib",
+        ),
+        ("ggml/src/libggml.a", "ggml/src/ggml.lib"),
+        ("ggml/src/libggml-base.a", "ggml/src/ggml-base.lib"),
+        (
+            "ggml/src/ggml-cpu/libggml-cpu.a",
+            "ggml/src/ggml-cpu/ggml-cpu.lib",
+        ),
+        ("ggml/src/libggml-cpu.a", "ggml/src/ggml-cpu.lib"),
+        (
+            "ggml/src/ggml-blas/libggml-blas.a",
+            "ggml/src/ggml-blas/ggml-blas.lib",
+        ),
+        (
+            "ggml/src/ggml-cuda/libggml-cuda.a",
+            "ggml/src/ggml-cuda/ggml-cuda.lib",
+        ),
+        (
+            "ggml/src/ggml-hip/libggml-hip.a",
+            "ggml/src/ggml-hip/ggml-hip.lib",
+        ),
+        (
+            "ggml/src/ggml-metal/libggml-metal.a",
+            "ggml/src/ggml-metal/ggml-metal.lib",
+        ),
+        (
+            "ggml/src/ggml-vulkan/libggml-vulkan.a",
+            "ggml/src/ggml-vulkan/ggml-vulkan.lib",
+        ),
+    ] {
+        for archive in [unix_archive, msvc_archive]
+            .iter()
+            .map(|path| build_dir.join(path))
+            .filter(|archive| archive.exists())
+        {
+            println!("cargo:rerun-if-changed={}", archive.display());
+        }
+    }
+}
+
+fn link_static_model_archives(build_dir: &std::path::Path) {
+    if static_archive_exists(build_dir, "tools/mtmd/libmtmd.a", "tools/mtmd/mtmd.lib") {
+        println!("cargo:rustc-link-lib=static=mtmd");
+        // Upstream links mtmd against vendor::hash PRIVATE, so the archive is
+        // not propagated to consumers. It must follow libmtmd.a on the link
+        // line or hash_sha256_hex stays undefined. mtmd without vendor-hash is
+        // not a degraded configuration to link anyway -- it is a guaranteed
+        // undefined symbol, so fail here with the cause rather than emitting a
+        // link line we know cannot resolve.
+        if !static_archive_exists(
+            build_dir,
+            "vendor/hash/libvendor-hash.a",
+            "vendor/hash/vendor-hash.lib",
+        ) {
+            panic!(
+                "libmtmd is present in {} but vendor/hash/libvendor-hash.a is not; \
+                 mtmd requires vendor::hash for hash_sha256_hex. The llama.cpp \
+                 build or the restored static ABI artifact is incomplete.",
+                build_dir.display()
+            );
+        }
+        println!("cargo:rustc-link-lib=static=vendor-hash");
+    }
+    println!("cargo:rustc-link-lib=static=llama-common");
+    println!("cargo:rustc-link-lib=static=llama-common-base");
+    println!("cargo:rustc-link-lib=static=llama");
+    // Speech recognition builds whisper.cpp into the tree and links it into
+    // libllama, which a static archive does not carry; follow llama with it.
+    if static_archive_exists(
+        build_dir,
+        "whisper/src/libwhisper.a",
+        "whisper/src/whisper.lib",
+    ) {
+        println!("cargo:rustc-link-lib=static=whisper");
+    }
+    println!("cargo:rustc-link-lib=static=ggml");
 }
 
 fn emit_static_native_link_fingerprint(build_dir: &std::path::Path) {

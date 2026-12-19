@@ -540,7 +540,8 @@ impl StageSession {
                     .checked_add(1)
                     .context("session token count overflow")
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+            .map_err(|error| PartialBatchExecution::new(requests.len(), error))?;
         for (row, (request, updated)) in requests.iter_mut().zip(updated_counts).enumerate() {
             request.session.token_count = updated;
             request
@@ -802,8 +803,8 @@ fn decode_request_requires_one_at_a_time(request: &DecodeFrameBatchRequest<'_>) 
     frame_has_optional_parts(request.input) || exporting_stage_requires_one_request(request.session)
 }
 
-/// A batch that executed one request at a time and then failed part way
-/// through.
+/// A failed batch with known native progress. A serial batch can stop after
+/// a prefix. A shared batch can execute in full and fail output validation.
 ///
 /// Every request before `executed` has already advanced its session natively,
 /// so a caller that tracks its own positions has to account for them before it
@@ -818,6 +819,15 @@ pub struct PartialBatchExecution {
 impl PartialBatchExecution {
     fn new(executed: usize, error: anyhow::Error) -> Self {
         Self { executed, error }
+    }
+
+    /// A serial readout runs as a one-request batch. Include it if native
+    /// execution succeeded before its output was rejected.
+    fn after_prefix(prefix: usize, error: anyhow::Error) -> Self {
+        match error.downcast::<Self>() {
+            Ok(inner) => Self::new(prefix + inner.executed, inner.error),
+            Err(error) => Self::new(prefix, error),
+        }
     }
 
     /// Number of requests that executed and advanced their sessions.

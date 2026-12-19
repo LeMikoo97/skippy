@@ -32,6 +32,7 @@ fn an_agent_turn_is_tools_offered_with_tool_results() {
             tool_results: true,
             system_prompt: true,
             user_turns: 2,
+            ..RequestShape::default()
         }
     );
 }
@@ -70,4 +71,32 @@ fn the_shape_never_holds_message_text() {
 #[test]
 fn a_completion_prompt_is_not_a_chat() {
     assert!(!RequestShape::default().chat);
+}
+
+#[test]
+fn the_shape_takes_logprobs_and_sampling_from_the_settings() {
+    let greedy = skippy_runtime::SamplingConfig {
+        enabled: true,
+        temperature: 0.0,
+        top_logprobs: Some(20),
+        ..Default::default()
+    };
+    let shape = RequestShape::default().with_sampling(&greedy);
+    assert_eq!(shape.top_logprobs, Some(20));
+    assert!(!shape.sampled);
+
+    let sampled = skippy_runtime::SamplingConfig {
+        enabled: true,
+        temperature: 0.7,
+        ..Default::default()
+    };
+    let shape = RequestShape::default().with_sampling(&sampled);
+    assert_eq!(shape.top_logprobs, None);
+    assert!(shape.sampled);
+
+    let off = skippy_runtime::SamplingConfig {
+        temperature: 0.7,
+        ..Default::default()
+    };
+    assert!(!RequestShape::default().with_sampling(&off).sampled);
 }

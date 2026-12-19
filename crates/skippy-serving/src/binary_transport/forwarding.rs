@@ -181,6 +181,12 @@ pub(crate) fn forwarded_stage_message_timed(
             activation,
             readout_tokens: incoming.readout_tokens.clone(),
             raw_bytes: Vec::new(),
+            #[cfg(feature = "trace")]
+            trace_context: crate::telemetry::trace_context::current_frame()
+                .map(|frame| skippy_protocol::binary::StageTraceContext::from(frame.context()))
+                .or(incoming.trace_context),
+            #[cfg(not(feature = "trace"))]
+            trace_context: incoming.trace_context,
         },
         activation_encode_ms: encode_started.elapsed().as_secs_f64() * 1000.0,
         dflash_feature_bytes: skippy_runtime::dflash_feature_payload_bytes(output),
@@ -296,6 +302,7 @@ mod tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         }
     }
 

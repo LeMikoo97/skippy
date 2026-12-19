@@ -4,21 +4,23 @@ import json
 import re
 import shutil
 import tarfile
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from .ci_artifacts import read_json, write_json
 from .ci_process import command
 from .ci_smoke import curl
-from .inference_inputs import downloaded_path, safe_relative
+from .inference_inputs import BIN_DIR, downloaded_path, safe_relative
 
 ENDPOINT = "http://127.0.0.1:9337"
+AGENTX_GRACE_PERIOD_S = 300
 
 
 def numerical(model, coordinate, fixture, output):
     layers = fixture["layers"]
     for kind in ("chain", "state-handoff"):
         args = [
-            "target/debug/skippy-correctness", kind, "--model", str(model), "--model-id",
+            str(BIN_DIR / "skippy-correctness"), kind, "--model", str(model), "--model-id",
             coordinate, "--layer-end", str(layers), "--n-gpu-layers", "0", "--ctx-size", "512",
             "--report-out", str(output / f"{kind}.json"),
         ]
@@ -227,6 +229,7 @@ def performance(profile, coordinate, context, output, fixture):
         str(tokenizer), "--max-context-length", str(context), "--endpoint-type", "chat", "--streaming",
         "--cache-bust", "first-turn-prefix", "--public-dataset", corpus["alias"], "--concurrency", "1",
         "--use-server-token-count", "--random-seed", "42", "--benchmark-duration", duration,
+        "--benchmark-grace-period", str(AGENTX_GRACE_PERIOD_S),
         "--artifact-dir", str(directory),
     ]
     if profile == "pr":
@@ -234,7 +237,9 @@ def performance(profile, coordinate, context, output, fixture):
     else:
         args += ["--num-profile-runs", "2", "--no-profile-run-disable-warmup-after-first"]
     try:
-        command(args, timeout=15000)
+        # Keep AIPerf's ZeroMQ socket paths short even under a nested JY job home.
+        with TemporaryDirectory(prefix="aiperf-", dir="/tmp") as short_tmp:
+            command(args, timeout=15000, overrides={"TMPDIR": short_tmp})
     finally:
         try:
             verify_corpus(corpus, output, "after")

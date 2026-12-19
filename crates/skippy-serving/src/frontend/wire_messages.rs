@@ -7,6 +7,18 @@ use skippy_protocol::binary::StageStateHeader;
 use skippy_protocol::binary::StageWireMessage;
 use skippy_protocol::binary::WireMessageKind;
 
+fn current_wire_trace_context() -> Option<skippy_protocol::binary::StageTraceContext> {
+    #[cfg(feature = "trace")]
+    {
+        crate::telemetry::trace_context::current_frame()
+            .map(|frame| skippy_protocol::binary::StageTraceContext::from(frame.context()))
+    }
+    #[cfg(not(feature = "trace"))]
+    {
+        None
+    }
+}
+
 pub(super) struct DecodeMessageArgs {
     pub(super) request_id: u64,
     pub(super) session_id: u64,
@@ -87,6 +99,7 @@ impl ReusableDecodeMessage {
                 activation: Vec::new(),
                 readout_tokens: Vec::new(),
                 raw_bytes: Vec::new(),
+                trace_context: current_wire_trace_context(),
             },
             base_pos_start: args.base_pos_start,
         })
@@ -127,6 +140,7 @@ impl ReusableDecodeMessage {
         self.message.state.current_token = current;
         self.message.tokens.clear();
         self.message.tokens.extend_from_slice(tokens);
+        self.message.trace_context = current_wire_trace_context();
         Ok(&self.message)
     }
 
@@ -192,6 +206,7 @@ pub(super) fn embedded_verify_window_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: current_wire_trace_context(),
     })
 }
 
@@ -237,6 +252,7 @@ pub(super) fn discard_stale_windows_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     })
 }
 
@@ -264,6 +280,7 @@ pub(super) fn retire_verify_window_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     })
 }
 
@@ -326,6 +343,7 @@ pub(super) fn embedded_prefill_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: current_wire_trace_context(),
     })
 }
 
@@ -358,6 +376,7 @@ pub(super) fn embedded_prefix_cache_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: None,
     })
 }
 
@@ -407,6 +426,7 @@ pub(super) fn embedded_restore_prefill_decode_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: current_wire_trace_context(),
     })
 }
 
@@ -463,5 +483,115 @@ pub(super) fn multimodal_prefill_message(
         activation: Vec::new(),
         readout_tokens: Vec::new(),
         raw_bytes: Vec::new(),
+        trace_context: current_wire_trace_context(),
     })
+}
+
+#[cfg(all(test, feature = "trace"))]
+mod tests {
+    use super::*;
+    use crate::telemetry::trace_context::{Frame, SpanContext};
+
+    fn sample_context() -> SpanContext {
+        SpanContext::from_traceparent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            None,
+        )
+        .expect("valid traceparent")
+    }
+
+    #[test]
+    fn compute_wire_messages_stamp_active_trace_context_only_when_entered() {
+        assert!(current_wire_trace_context().is_none());
+
+        let unentered = embedded_prefill_message(OpenAiPrefillChunk {
+            seq_id: 0,
+            pos_start: 0,
+            prefill_token_count: 1,
+            tokens: &[1],
+            request_id: 1,
+            session_id: 2,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("prefill");
+        assert!(unentered.trace_context.is_none());
+
+        let frame = Frame::from_remote_parent(sample_context());
+        let expected = skippy_protocol::binary::StageTraceContext::from(frame.context());
+        let _entered = frame.enter();
+
+        let mut reusable = ReusableDecodeMessage::new(ReusableDecodeMessageArgs {
+            request_id: 1,
+            session_id: 2,
+            prompt_token_count: 4,
+            base_pos_start: 4,
+            sampling: None,
+            sideband_capacity: 1,
+            native_mtp_draft_tokens: 0,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("reusable");
+        assert_eq!(reusable.message.trace_context, Some(expected));
+
+        let updated = reusable.update(0, 9).expect("update");
+        assert_eq!(updated.trace_context, Some(expected));
+
+        let prefill = embedded_prefill_message(OpenAiPrefillChunk {
+            seq_id: 0,
+            pos_start: 0,
+            prefill_token_count: 1,
+            tokens: &[1],
+            request_id: 1,
+            session_id: 2,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("prefill");
+        assert_eq!(prefill.trace_context, Some(expected));
+
+        let verify = embedded_verify_window_message(VerifyWindowMessageArgs {
+            window_id: 1,
+            request_id: 1,
+            session_id: 2,
+            prompt_token_count: 4,
+            pos_start: 4,
+            decode_step: 0,
+            tokens: &[5],
+            sampling: None,
+            native_mtp_draft_tokens: 0,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("verify");
+        assert_eq!(verify.trace_context, Some(expected));
+
+        let restore = embedded_restore_prefill_decode_message(RestorePrefillDecodeMessageArgs {
+            request_id: 1,
+            session_id: 2,
+            prompt_token_count: 4,
+            pos_start: 4,
+            decode_step: 0,
+            prefix_tokens: &[1, 2],
+            current: 3,
+            sampling: None,
+            chat_sampling_metadata: None,
+            native_mtp_draft_tokens: 0,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("restore");
+        assert_eq!(restore.trace_context, Some(expected));
+
+        let multimodal = multimodal_prefill_message(MultimodalPrefillArgs {
+            request_id: 1,
+            session_id: 2,
+            prompt_token_count: 2,
+            pos_start: 0,
+            token_count: 1,
+            tokens: vec![1],
+            positions: vec![0],
+            sampling: None,
+            final_chunk: true,
+            request_class: InferenceRequestClass::default(),
+        })
+        .expect("multimodal");
+        assert_eq!(multimodal.trace_context, Some(expected));
+    }
 }

@@ -101,9 +101,16 @@ Native artifacts include flat AgentX profile summaries and `agentx.tar.gz` with
 the complete nested request evidence, including when the client fails.
 
 `.gi/templates.yaml` defines standalone native jobs and atomic two-Spark
-formations. The controller chooses an idle pair from the registered Spark inventory, excluding
-its own runner and active native work, then passes explicit per-role node names
-because the formation renderer does not apply job hardware selectors.
+formations. For a PR revision carrying `inference-pr-split-queued`, the protected
+matrix selects that template from the admitted commit. The controller sends JY
+the eligible Spark pool, including busy machines, and requests both members
+on one network. The template bounds both roles to the approved Sparks. JY
+can hold the first available machine while waiting for the second. The
+controller saves the formation ID for cleanup before waiting for any member,
+and records placement status and queue time in the evidence. The 90-minute
+placement and start deadline is separate from the 31-minute native execution
+budget. PR revisions with the older template and the extended qualification
+profiles submit an explicitly selected pair.
 Each native member independently verifies Linux/aarch64 and an actual GB10.
 The process supervisor bounds foreground commands; serving process groups are
 terminated on normal and error paths. JY leases bound abrupt termination.
@@ -131,7 +138,14 @@ PR runs a short endpoint smoke at context 4096: real GPU startup, the three
 scored cases with deterministic repeats, and a streamed answer with a 60-second
 request deadline and 16-token output cap. It does not run CPU parity or AgentX.
 Nightly uses two 900-second AgentX measurements; release uses two 1800-second
-measurements, both at context 65536. Streaming and first-turn-prefix cache busting are explicit. Extended
+measurements, both at context 65536, with an explicit 300-second drain grace
+period (`--benchmark-grace-period 300`). AIPerf 0.14.0 requires at least 95%
+profiling metric coverage over the configured duration; at concurrency 1 on
+slow dense models (for example Qwen3.8-27B on GB10), a boundary turn can exceed
+the default 30-second grace period, get cancelled, and drop its telemetry below
+95%. Extending the drain window to 300 seconds returns as soon as the in-flight
+turn finishes while bounding a stalled server to five minutes and preserving
+`submission_valid=true`. Streaming and first-turn-prefix cache busting are explicit. Extended
 runs require exactly two complete, valid AIPerf trial exports; every profile
 rejects nonzero request error rates, error summaries and missing error evidence.
 These capacity-limited runs are not full-native-context leaderboard submissions.
@@ -144,8 +158,12 @@ by toolchains, lockfile and build settings so dependency artifacts survive fresh
 checkouts. A separate bounded sccache stores compiler results across commits;
 its base directories are refreshed for each workspace. Model shards are copied once into host-local
 content-addressed storage, verified by SHA-256 on every admission, then hardlinked
-into each fresh job workspace. Hosted CI caches Cargo dependencies and debug
-build outputs per OS, architecture, job, matrix row and toolchain/lockfile.
+into each fresh job workspace. Native qualification builds `skippy` and
+`skippy-correctness` with the `ci-perf` Cargo profile (`opt-level = 2`, no LTO,
+16 codegen units) into `target/ci-perf` so PR smoke throughput reflects
+optimised Rust execution while preserving fast incremental compilation. Hosted
+CI caches Cargo dependencies and build outputs per OS, architecture, job,
+matrix row and toolchain/lockfile.
 Cache hits accelerate execution and never replace the required smoke evidence.
 Cold model startup has a separate five-minute allowance; scored PR requests have
 a 60-second deadline and 64-token output cap. Streaming remains capped at 16 tokens.
@@ -224,12 +242,30 @@ Rates describe the first response of each of the three scored quality cases at
 concurrency 1, excluding the deterministic repeats. They are total phase tokens
 divided by total server-reported phase seconds, rather than an average of request
 rates. Prefill counts prompt tokens minus cached tokens; decode counts generated
-tokens. These very short samples include startup/warmup effects and do not
-establish sustained throughput or a controlled speedup comparison.
+tokens. For `qwen35-4b-standalone`, PR qualification also runs a 20-request
+Mooncake multi-turn micro-trace (`ci/inference-pr-trace.jsonl`, concurrency 4,
+2 warmup requests, context 8192) via pinned AIPerf against the `ci-perf`-built
+server and renders `output_tok_s`, `ttft_ms_p50`, and `itl_ms_p50` in the PR
+comment. These short samples do not establish AgentX performance scores or a
+controlled same-host speedup comparison.
+
+Each trace row supplies a user message delta. AIPerf accumulates these deltas
+and live assistant responses in file order within each session. At every turn,
+the validator checks that all input and output tokens through that turn plus
+32 chat-template tokens per turn fit the 8,192-token trace context. The fourth
+turn budgets 6,400 tokens for messages and 128 for the template, or 6,528 total.
+Rows without a session ID are independent single-turn requests.
+
+Each hash ID identifies a block of one fixed length across all sessions.
+Every user delta starts with the same 512-token block `100`. Session
+`sX` uses `10X1` through `10X4` for its full 512-token blocks and reserves
+`10X5` for the 256-token tail of the 1,792-token turn. The 2,560-token turn
+reuses the first three full blocks and continues with `10X3` and `10X4`.
 
 The comment also shows each phase's percentage change and main TPS against the
 latest successful `main` inference workflow run, with its run, attempt and commit
-linked. It reuses the matching PR-profile smoke artifacts, including those
+linked, and flags regressions worse than 10% (`⚠️`) with an advisory warning
+pointing to `/perf` for a controlled same-host A/B run. It reuses the matching PR-profile smoke artifacts, including those
 produced alongside nightly AgentX by the nightly publisher. This is distinct
 from the saved performance baseline in the public dataset, which can be older.
 Comparison requires unchanged harness/model/template inputs, matching serving

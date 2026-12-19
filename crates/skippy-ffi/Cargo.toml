@@ -7,7 +7,6 @@ version.workspace = true
 build = "build.rs"
 description = "Rust FFI bindings for the Skippy native runtime ABI"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [features]
 default = ["dynamic-runtime"]
@@ -21,3 +20,8 @@ libloading = { version = "0.9", optional = true }
 # not require libclang; generation does (see bindgen/README.md and the
 # SKIPPY_FFI_BINDGEN modes in build.rs).
 bindgen = "0.73"
+prettyplease = { version = "0.3", features = ["verbatim"] }
+syn = { version = "3", features = ["full", "visit-mut"] }
+
+[lints]
+workspace = true

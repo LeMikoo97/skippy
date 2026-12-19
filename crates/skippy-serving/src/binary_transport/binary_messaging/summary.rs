@@ -307,6 +307,15 @@ impl BinaryRequestSummary {
                 json!(self.session_auto_align_ms / self.session_auto_align_count as f64),
             );
         }
+        self.append_verify_window_attrs(&mut attrs);
+        self.append_kv_attrs(&mut attrs);
+        telemetry.emit("stage.binary_request_summary", attrs);
+    }
+
+    fn append_verify_window_attrs(
+        &self,
+        attrs: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    ) {
         attrs.insert(
             "skippy.verify_window_count".to_string(),
             json!(self.verify_window_count),
@@ -419,6 +428,9 @@ impl BinaryRequestSummary {
                 json!(self.verify_window_upstream_message_wait_ms / verify_window_count),
             );
         }
+    }
+
+    fn append_kv_attrs(&self, attrs: &mut std::collections::BTreeMap<String, serde_json::Value>) {
         let lookups = self.reply_stats.kv_lookup_hits + self.reply_stats.kv_lookup_misses;
         let hit_rate = if lookups > 0 {
             self.reply_stats.kv_lookup_hits as f64 / lookups as f64
@@ -466,7 +478,6 @@ impl BinaryRequestSummary {
             "skippy.kv.record_stage_mask".to_string(),
             json!(self.reply_stats.kv_record_stage_mask),
         );
-        telemetry.emit("stage.binary_request_summary", attrs);
     }
 }
 
@@ -474,14 +485,18 @@ impl BinaryRequestSummary {
 mod tests {
     use super::{BinaryMessageObservation, BinaryRequestSummary};
     use crate::binary_transport::stage_execution::prefix_cache_test_config;
+    #[cfg(feature = "trace")]
     use crate::kv_integration::StagePrefixCachePayload;
+    #[cfg(feature = "trace")]
     use crate::telemetry::{Telemetry, TelemetryLevel};
+    #[cfg(feature = "trace")]
     use serde_json::json;
     use skippy_protocol::StageConfig;
     use skippy_protocol::binary::{
         StageReplyStats, StageStateHeader, StageWireMessage, WireMessageKind,
     };
 
+    #[cfg(feature = "trace")]
     #[test]
     fn request_summary_exposes_selected_payload_and_lookup_totals_together() {
         let config = prefix_cache_test_config();
@@ -573,6 +588,7 @@ mod tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         }
     }
 

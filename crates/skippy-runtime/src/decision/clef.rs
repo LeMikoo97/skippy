@@ -14,8 +14,8 @@ use std::num::NonZeroUsize;
 use serde_json::{Value, json};
 
 use super::{
-    DecisionError, DecisionModel, DecisionOutput, DecisionQuestion, DecisionQuestionKind,
-    DecisionRequest, check_output,
+    DecisionCancellation, DecisionError, DecisionModel, DecisionOutput, DecisionQuestion,
+    DecisionQuestionKind, DecisionRequest, check_output,
 };
 use crate::{Status, clef::ClefModel, error::NativeError};
 
@@ -25,6 +25,15 @@ impl DecisionModel for ClefModel {
     }
 
     fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError> {
+        self.decide_cancellable(request, DecisionCancellation::default())
+    }
+
+    fn decide_cancellable(
+        &self,
+        request: &DecisionRequest,
+        cancellation: DecisionCancellation<'_>,
+    ) -> Result<DecisionOutput, DecisionError> {
+        cancellation.checkpoint()?;
         let questions = request
             .questions
             .iter()
@@ -37,8 +46,12 @@ impl DecisionModel for ClefModel {
         })
         .to_string();
 
+        cancellation.checkpoint()?;
         let (tokens, _orders) = self.plan(&body).map_err(invalid_or_backend)?;
-        let scores = self.read(&body, option_count).map_err(invalid_or_backend)?;
+        cancellation.checkpoint()?;
+        let scores = self.read_cancellable(&body, option_count, cancellation);
+        cancellation.checkpoint()?;
+        let scores = scores.map_err(invalid_or_backend)?;
 
         let calibration = Calibration::from_metadata(&self.info().decision_metadata);
         let mut offset = 0;
@@ -485,6 +498,40 @@ mod tests {
             Err(DecisionError::InvalidRequest(message)) => eprintln!("rejected: {message}"),
             other => panic!("expected an invalid request, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[ignore = "needs a Clef GGUF and a native runtime bundle with cancellable reads"]
+    fn native_cancellation_leaves_the_clef_lane_reusable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::test_support::require_native_runtime();
+        assert!(skippy_ffi::skippy_clef_read_cancellable_fn().is_some());
+        let path = std::env::var("SKIPPY_CLEF_MODEL").expect("SKIPPY_CLEF_MODEL");
+        let model = ClefModel::open(&path, 1024, 8, None).unwrap();
+        let body = json!({
+            "state": "I want a refund.",
+            "questions": [{
+                "id": "refund",
+                "type": "noul",
+                "instructions": "Is the caller asking for a refund?",
+                "options": [{"key": "true", "description": null}, {"key": "false", "description": null}]
+            }]
+        })
+        .to_string();
+        let calls = AtomicUsize::new(0);
+        // The first check admits the native read. The second cancels it
+        // before launching compute, while holding the model's native lane.
+        let cancel = || calls.fetch_add(1, Ordering::Relaxed) >= 1;
+        let result = model.read_cancellable(&body, 2, DecisionCancellation::new(&cancel));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("read Clef decision")
+        );
+        assert!(calls.load(Ordering::Relaxed) >= 2);
+        assert_eq!(model.read(&body, 2).unwrap().len(), 2);
     }
 
     #[test]

@@ -25,11 +25,12 @@ pub use admission::{
 };
 pub use config::{
     ActivationDType, ActivationDescriptor, ActivationLayout, BatchConfig, BatchMixing,
-    BatchPolicyKind, CheckpointAlign, FlashAttentionType, GlmDsaPolicy, HostExpertLayers,
-    HostExpertPolicy, LoadMode, PeerConfig, PrefillChunk, PrefillPrompts, PrefillWait,
-    SampleThreads, SplitMode, StageActivationCodec, StageActivationCodecPolicy, StageConfig,
-    StageDevice, StageIdentity, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode,
-    StageKvRetention, StagePrefillAdmission, StageTopology, StageTopologyEntry, WaitSessions,
+    BatchPolicyKind, CachePersistencePolicy, CheckpointAlign, FlashAttentionType, GlmDsaPolicy,
+    HostExpertLayers, HostExpertPolicy, L3RecordFormat, LoadMode, LowWaterPercent, ModelDiskBudget,
+    PeerConfig, PrefillChunk, PrefillPrompts, PrefillWait, SampleThreads, ShutdownFlushPolicy,
+    SplitMode, StageActivationCodec, StageActivationCodecPolicy, StageConfig, StageDevice,
+    StageIdentity, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode, StageKvRetention,
+    StagePrefillAdmission, StageTopology, StageTopologyEntry, TurnPersistenceTrigger, WaitSessions,
 };
 pub use messages::{
     AckMessage, DecodeTokenMessage, ErrorMessage, FinalPrefillChunkMessage, MessageBase,
@@ -44,7 +45,7 @@ pub use validation::{
     STAGE_SUBPROTOCOL_FEATURE_LOCAL_GGUF_CONTENT_ID_V1,
     STAGE_SUBPROTOCOL_FEATURE_PERSISTENT_LANE_MARKER, STAGE_SUBPROTOCOL_FEATURE_STAGE_CONTROL,
     STAGE_SUBPROTOCOL_FEATURE_STAGE_GENERATION,
-    STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V20, STAGE_SUBPROTOCOL_FEATURE_STATUS_LIST,
+    STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V21, STAGE_SUBPROTOCOL_FEATURE_STATUS_LIST,
     STAGE_SUBPROTOCOL_MAJOR, STAGE_SUBPROTOCOL_NAME, StageFrameError,
     validate_stage_admission_descriptor, validate_stage_artifact_transfer_request,
     validate_stage_artifact_transfer_response, validate_stage_control_request,
@@ -305,7 +306,7 @@ mod tests {
         );
     }
     use super::{
-        STAGE_PROTOCOL_GENERATION, STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V20,
+        STAGE_PROTOCOL_GENERATION, STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V21,
         StageFrameError, validate_stage_admission_descriptor,
         validate_stage_artifact_transfer_request, validate_stage_artifact_transfer_response,
         validate_stage_control_request, validate_stage_control_response,
@@ -316,7 +317,11 @@ mod tests {
     #[test]
     fn stage_protocol_generation_feature_names_current_generation() {
         assert_eq!(
-            STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V20,
+            super::STAGE_SUBPROTOCOL_FEATURE_STAGE_GENERATION,
+            STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V21
+        );
+        assert_eq!(
+            STAGE_SUBPROTOCOL_FEATURE_STAGE_PROTOCOL_GENERATION_V21,
             format!("stage-generation-{STAGE_PROTOCOL_GENERATION}")
         );
     }
@@ -368,9 +373,8 @@ mod tests {
         assert!(validate_stage_admission_descriptor(&invalid).is_err());
     }
 
-    #[test]
-    fn stage_control_request_validates_generation_sender_and_command() {
-        let frame = StageControlRequest {
+    fn stage_status_request() -> StageControlRequest {
+        StageControlRequest {
             r#gen: STAGE_PROTOCOL_GENERATION,
             requester_id: vec![9u8; 32],
             command: Some(stage_control_request::Command::GetStageStatus(
@@ -380,10 +384,13 @@ mod tests {
                     stage_id: Some("stage-0".to_string()),
                 },
             )),
-        };
-        validate_stage_control_request(&frame).unwrap();
+            traceparent: None,
+            tracestate: None,
+        }
+    }
 
-        let load = StageControlRequest {
+    fn stage_load_request() -> StageControlRequest {
+        StageControlRequest {
             command: Some(stage_control_request::Command::LoadStage(LoadStage {
                 topology_id: "topology-a".to_string(),
                 run_id: "run-a".to_string(),
@@ -412,8 +419,15 @@ mod tests {
                 }],
                 ..Default::default()
             })),
-            ..frame.clone()
-        };
+            ..stage_status_request()
+        }
+    }
+
+    #[test]
+    fn stage_control_request_validates_generation_sender_and_command() {
+        let frame = stage_status_request();
+        validate_stage_control_request(&frame).unwrap();
+        let load = stage_load_request();
         let decoded = StageControlRequest::decode(load.encode_to_vec().as_slice()).unwrap();
         match decoded.command {
             Some(stage_control_request::Command::LoadStage(load)) => {
@@ -481,6 +495,33 @@ mod tests {
             Err(StageFrameError::InvalidSourceResolutionPolicy { got: 99 })
         ));
 
+        let previous_generation = STAGE_PROTOCOL_GENERATION - 1;
+        validate_stage_control_request(&load).unwrap();
+        let previous_peer_load = StageControlRequest {
+            r#gen: previous_generation,
+            ..load.clone()
+        };
+        assert_eq!(
+            validate_stage_control_request(&previous_peer_load),
+            Err(StageFrameError::BadGeneration {
+                got: previous_generation,
+            })
+        );
+
+        let missing_command = StageControlRequest {
+            command: None,
+            ..frame.clone()
+        };
+        assert!(matches!(
+            validate_stage_control_request(&missing_command),
+            Err(StageFrameError::MissingStageControlCommand)
+        ));
+    }
+
+    #[test]
+    fn stage_local_load_validates_source_policy_reference_and_mode() {
+        let frame = stage_status_request();
+        let load = stage_load_request();
         let mut strict_load_stage = match load.command.clone() {
             Some(stage_control_request::Command::LoadStage(load)) => load,
             _ => unreachable!("load fixture must contain LoadStage"),
@@ -515,40 +556,7 @@ mod tests {
             ..frame.clone()
         };
         validate_stage_control_request(&strict_load).unwrap();
-        for request in [&load, &strict_load] {
-            // End stages can omit the neighbour entirely.
-            validate_stage_control_request(request).unwrap();
-            for upstream in [true, false] {
-                for (node_id, expected) in [
-                    (None, Err(StageFrameError::MissingStagePeerNodeId)),
-                    (
-                        Some(vec![8u8; 31]),
-                        Err(StageFrameError::InvalidEndpointId { got: 31 }),
-                    ),
-                    (Some(vec![8u8; 32]), Ok(())),
-                ] {
-                    let mut with_peer = request.clone();
-                    let stage = match with_peer.command.as_mut() {
-                        Some(
-                            stage_control_request::Command::LoadStage(stage)
-                            | stage_control_request::Command::LoadLocalStage(stage),
-                        ) => stage,
-                        _ => unreachable!("load fixture must contain a stage load"),
-                    };
-                    let peer = Some(super::proto::stage::StagePeer {
-                        stage_id: "neighbour".to_string(),
-                        stage_index: 1,
-                        node_id,
-                    });
-                    if upstream {
-                        stage.upstream = peer;
-                    } else {
-                        stage.downstream = peer;
-                    }
-                    assert_eq!(validate_stage_control_request(&with_peer), expected);
-                }
-            }
-        }
+        assert_stage_load_peer_validation(&load, &strict_load);
         let mut malformed_reference = strict_load.clone();
         let Some(stage_control_request::Command::LoadLocalStage(load)) =
             malformed_reference.command.as_mut()
@@ -602,30 +610,46 @@ mod tests {
             validate_stage_control_request(&fallback_strict),
             Err(StageFrameError::LocalSourcePolicyRequired)
         ));
+    }
 
-        let missing_command = StageControlRequest {
-            command: None,
-            ..frame.clone()
-        };
-        assert!(matches!(
-            validate_stage_control_request(&missing_command),
-            Err(StageFrameError::MissingStageControlCommand)
-        ));
-
-        let previous_generation = STAGE_PROTOCOL_GENERATION - 1;
-        let wrong_gen = StageControlRequest {
-            r#gen: previous_generation,
-            ..frame
-        };
-        // Compared against the computed previous generation rather than a
-        // literal, so the assertion keeps testing rejection of the previous
-        // generation across bumps instead of failing on the number.
-        assert_eq!(
-            validate_stage_control_request(&wrong_gen),
-            Err(StageFrameError::BadGeneration {
-                got: previous_generation,
-            })
-        );
+    fn assert_stage_load_peer_validation(
+        load: &StageControlRequest,
+        strict_load: &StageControlRequest,
+    ) {
+        for request in [load, strict_load] {
+            // End stages can omit the neighbour entirely.
+            validate_stage_control_request(request).unwrap();
+            for upstream in [true, false] {
+                for (node_id, expected) in [
+                    (None, Err(StageFrameError::MissingStagePeerNodeId)),
+                    (
+                        Some(vec![8u8; 31]),
+                        Err(StageFrameError::InvalidEndpointId { got: 31 }),
+                    ),
+                    (Some(vec![8u8; 32]), Ok(())),
+                ] {
+                    let mut with_peer = request.clone();
+                    let stage = match with_peer.command.as_mut() {
+                        Some(
+                            stage_control_request::Command::LoadStage(stage)
+                            | stage_control_request::Command::LoadLocalStage(stage),
+                        ) => stage,
+                        _ => unreachable!("load fixture must contain a stage load"),
+                    };
+                    let peer = Some(super::proto::stage::StagePeer {
+                        stage_id: "neighbour".to_string(),
+                        stage_index: 1,
+                        node_id,
+                    });
+                    if upstream {
+                        stage.upstream = peer;
+                    } else {
+                        stage.downstream = peer;
+                    }
+                    assert_eq!(validate_stage_control_request(&with_peer), expected);
+                }
+            }
+        }
     }
 
     #[test]

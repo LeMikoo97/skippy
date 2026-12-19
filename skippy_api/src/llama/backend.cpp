@@ -1,4 +1,6 @@
 #include "llama/backend.h"
+#include "llama/classifier_head.h"
+#include "llama/context_capacity.h"
 #include "llama/model_inventory.h"
 #include "workload_profile.h"
 
@@ -7,9 +9,11 @@
 #include "batch.h"
 #include "pooling.h"
 #include "selector.h"
+#include "skippy/narrow.h"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -27,22 +31,29 @@ namespace {
 constexpr std::uint32_t kMaxSequences = 64;
 
 std::string token_piece(const llama_vocab& vocab, llama_token token) {
-    std::string piece(32, '\0');
-    const std::int32_t written = llama_token_to_piece(
-        &vocab, token, piece.data(), static_cast<std::int32_t>(piece.size()), 0, true);
+    constexpr std::int32_t kInitialPieceSize = 32;
+    std::string piece(static_cast<std::size_t>(kInitialPieceSize), '\0');
+    const std::int32_t written =
+        llama_token_to_piece(&vocab, token, piece.data(), kInitialPieceSize, 0, true);
     if (written >= 0) {
-        piece.resize(static_cast<std::size_t>(written));
+        piece.resize(skippy::narrow<std::size_t>(written).value_or(0));
         return piece;
     }
-    piece.resize(static_cast<std::size_t>(-written));
-    const std::int32_t rewritten = llama_token_to_piece(
-        &vocab, token, piece.data(), static_cast<std::int32_t>(piece.size()), 0, true);
-    piece.resize(static_cast<std::size_t>(std::max(rewritten, 0)));
+    if (written == std::numeric_limits<std::int32_t>::min()) return {};
+    const auto needed = skippy::narrow<std::size_t>(-written);
+    if (!needed) return {};
+    piece.resize(*needed);
+    const auto capacity = skippy::narrow<std::int32_t>(piece.size());
+    if (!capacity) return {};
+    const std::int32_t rewritten =
+        llama_token_to_piece(&vocab, token, piece.data(), *capacity, 0, true);
+    piece.resize(skippy::narrow<std::size_t>(std::max(rewritten, 0)).value_or(0));
     return piece;
 }
 
 RerankPromptSource rerank_prompt_source(const llama_model& model, const llama_vocab& vocab) {
     RerankPromptSource source;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): llama_model_chat_template returns a nullable C string; copied into std::string immediately
     if (const char* prompt_template = llama_model_chat_template(&model, "rerank")) {
         source.prompt_template = prompt_template;
     }
@@ -54,24 +65,22 @@ RerankPromptSource rerank_prompt_source(const llama_model& model, const llama_vo
 }
 
 // Metadata is text; a malformed value must not silently become pooling type
-// zero. The buffer meta_val_str fills is NUL-terminated, so strtol can consume
-// the whole value and report where it stopped.
-std::optional<enum llama_pooling_type> parse_pooling(const char* value) noexcept {
-    if (value == nullptr || *value == '\0') return std::nullopt;
-    char* end = nullptr;
-    errno = 0;
-    const long parsed = std::strtol(value, &end, 10);
-    if (errno != 0 || end == value || *end != '\0') return std::nullopt;
+// zero. from_chars consumes the whole view and reports where it stopped.
+std::optional<enum llama_pooling_type> parse_pooling(std::string_view value) noexcept {
+    if (value.empty()) return std::nullopt;
+    std::int32_t parsed = 0;
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) return std::nullopt;
     // A corrupted GGUF can declare any integer; only the values llama knows
     // are meaningful, so anything else is a rejection rather than a silent
     // context with an undefined pooling mode.
     switch (parsed) {
-    case LLAMA_POOLING_TYPE_UNSPECIFIED:
-    case LLAMA_POOLING_TYPE_NONE:
-    case LLAMA_POOLING_TYPE_MEAN:
-    case LLAMA_POOLING_TYPE_CLS:
-    case LLAMA_POOLING_TYPE_LAST:
-    case LLAMA_POOLING_TYPE_RANK: return static_cast<enum llama_pooling_type>(parsed);
+    case LLAMA_POOLING_TYPE_UNSPECIFIED: return LLAMA_POOLING_TYPE_UNSPECIFIED;
+    case LLAMA_POOLING_TYPE_NONE: return LLAMA_POOLING_TYPE_NONE;
+    case LLAMA_POOLING_TYPE_MEAN: return LLAMA_POOLING_TYPE_MEAN;
+    case LLAMA_POOLING_TYPE_CLS: return LLAMA_POOLING_TYPE_CLS;
+    case LLAMA_POOLING_TYPE_LAST: return LLAMA_POOLING_TYPE_LAST;
+    case LLAMA_POOLING_TYPE_RANK: return LLAMA_POOLING_TYPE_RANK;
     default: return std::nullopt;
     }
 }
@@ -100,7 +109,7 @@ enum llama_pooling_type model_pooling_type(const llama_model& model) {
     if (llama_model_meta_val_str(&model, key.c_str(), value.data(), value.size()) < 0) {
         return LLAMA_POOLING_TYPE_UNSPECIFIED;
     }
-    return parse_pooling(value.data()).value_or(LLAMA_POOLING_TYPE_UNSPECIFIED);
+    return parse_pooling(std::string_view{value.data()}).value_or(LLAMA_POOLING_TYPE_UNSPECIFIED);
 }
 
 llama_context_params session_params(std::uint32_t max_tokens, enum llama_pooling_type pooling,
@@ -126,11 +135,19 @@ PooledGeometry pooled_geometry(const llama_context& context) noexcept {
     // The pool labels from the context, never from a caller: llama pads n_ctx
     // to 256 while n_batch/n_ubatch keep the requested size, so the smallest
     // of the three per sequence is the batch a recycled context can serve.
-    const std::uint32_t sequences = std::max(1U, llama_n_seq_max(&context));
-    const std::uint32_t tokens =
-        std::min({llama_n_ctx(&context), llama_n_batch(&context), llama_n_ubatch(&context)}) /
-        sequences;
-    return {.tokens = tokens, .sequences = sequences};
+    const ContextCapacity capacity{context};
+    return {.tokens = capacity.tokens().value, .sequences = capacity.sequences().value};
+}
+
+std::uint32_t context_batch_limit(const llama_context& context) noexcept {
+    const ContextCapacity capacity{context};
+    return capacity.tokens().value * capacity.sequences().value;
+}
+
+// NOLINTNEXTLINE(skippy-no-raw-pointer): bridges llama_get_embeddings_{ith,seq}'s raw ABI return into std::span in the same statement
+detail::NativeEmbeddingResult embedding_span(const float* raw, std::size_t width) noexcept {
+    if (raw == nullptr) return std::nullopt;
+    return detail::NativeEmbeddingView{raw, width};
 }
 
 std::optional<Token> decoder_start_token(const llama_model& model, const llama_vocab& vocab) {
@@ -140,13 +157,9 @@ std::optional<Token> decoder_start_token(const llama_model& model, const llama_v
     return Token{start};
 }
 
-// The session's rerank prompt source, or null when the model ships none. One
-// lookup bound to a reference: a ternary that calls traits() twice reads as
-// two independent optionals to bugprone-unchecked-optional-access, and a
-// member-initializer cannot name a local first.
-const RerankPromptSource* session_rerank_prompt(const LlamaModel& model) {
+RerankPromptFormat session_rerank_prompt(const LlamaModel& model) noexcept {
     const auto& rerank = model.traits().rerank_prompt;
-    return rerank.has_value() ? &*rerank : nullptr;
+    return rerank.has_value() ? rerank->view() : RerankPromptFormat{};
 }
 
 } // namespace
@@ -155,7 +168,8 @@ LlamaModel::LlamaModel(llama_model_ptr model, Traits traits) noexcept
     : model_(std::move(model)), has_encoder_(llama_model_has_encoder(model_.get())),
       has_decoder_(llama_model_has_decoder(model_.get())),
       embedding_dimensions_(
-          static_cast<std::size_t>(std::max(llama_model_n_embd_out(model_.get()), 0))),
+          skippy::narrow<std::size_t>(std::max(llama_model_n_embd_out(model_.get()), 0))
+              .value_or(0)),
       traits_(std::move(traits)) {}
 
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): T2 SessionGeometry, TYPE-RULES §0
@@ -165,7 +179,7 @@ LlamaSession::LlamaSession(llama_context_ptr context, LlamaModel& model, const l
     // NOLINTEND(bugprone-easily-swappable-parameters)
     : context_(std::move(context)), model_(model), vocab_(vocab), workload_(workload),
       rerank_prompt_(session_rerank_prompt(model)), decoder_start_(decoder_start),
-      batch_limit_(llama_n_ubatch(context_.get())), max_tokens_(max_tokens), sequences_(sequences) {
+      batch_limit_(context_batch_limit(*context_)), max_tokens_(max_tokens), sequences_(sequences) {
     // Pre-size the tokenize scratch to the session's whole budget: the first
     // tokenize on a fresh session then runs in one native call, and
     // create_session bounds max_tokens by the context's batch, so this is
@@ -199,23 +213,24 @@ llama_context_ptr LlamaModel::take_idle_context(std::uint32_t max_tokens,
     // Best fit, not first fit: taking the smallest context that serves the
     // request keeps the large geometries available for the requests that need
     // them, so an alternating small/large workload stops churning the pool.
-    const IdleContext* best = nullptr;
-    for (const auto& slot : idle_contexts_) {
+    std::optional<std::size_t> best;
+    std::uint32_t best_tokens = 0;
+    for (const std::size_t index : std::views::iota(std::size_t{0}, idle_contexts_.size())) {
+        const auto& slot = idle_contexts_[index];
         if (!slot) continue;
         const IdleContext& idle = *slot;
         if (idle.geometry.tokens < max_tokens || idle.geometry.sequences < sequences) continue;
-        if (best == nullptr || idle.geometry.tokens < best->geometry.tokens) best = &idle;
+        if (!best || idle.geometry.tokens < best_tokens) {
+            best = index;
+            best_tokens = idle.geometry.tokens;
+        }
     }
-    if (best == nullptr) return {};
-    // The slot still owns the context; move it out and free the slot. Finding
-    // the owner again by address keeps the optional access visibly checked.
-    for (auto& slot : idle_contexts_) {
-        if (!slot || &*slot != best) continue;
-        llama_context_ptr context = std::move(slot->context);
-        slot.reset();
-        return context;
-    }
-    return {};
+    if (!best) return {};
+    auto& chosen = idle_contexts_[*best];
+    if (!chosen) return {};
+    llama_context_ptr context = std::move(chosen->context);
+    chosen.reset();
+    return context;
 }
 
 void LlamaModel::recycle(llama_context_ptr context) noexcept {
@@ -224,9 +239,11 @@ void LlamaModel::recycle(llama_context_ptr context) noexcept {
         .geometry = pooled_geometry(*context),
         .context = std::move(context),
     };
-    auto* const free = std::ranges::find_if(idle_contexts_, [](const auto& slot) { return !slot; });
-    if (free != idle_contexts_.end()) {
-        free->emplace(std::move(released));
+    const auto indices = std::views::iota(std::size_t{0}, idle_contexts_.size());
+    if (const auto free = std::ranges::find_if(
+            indices, [&](std::size_t index) { return !idle_contexts_[index].has_value(); });
+        free != indices.end()) {
+        idle_contexts_[*free].emplace(std::move(released));
         return;
     }
     // Every slot is taken: evict round-robin rather than by age.
@@ -236,11 +253,12 @@ void LlamaModel::recycle(llama_context_ptr context) noexcept {
 
 std::expected<void, WorkloadFailure> LlamaSession::reserve_batch(std::int32_t count) {
     if (batch_ && count <= batch_capacity_) return {};
-    return allocate_embedding_batch(count, static_cast<std::int32_t>(sequences_))
-        .transform([&](EmbeddingBatchPtr batch) {
-            batch_ = std::move(batch);
-            batch_capacity_ = count;
-        });
+    const auto seq = skippy::narrow<std::int32_t>(sequences_);
+    if (!seq) return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManySequences));
+    return allocate_embedding_batch(count, *seq).transform([&](EmbeddingBatchPtr batch) {
+        batch_ = std::move(batch);
+        batch_capacity_ = count;
+    });
 }
 
 std::expected<void, WorkloadFailure>
@@ -272,7 +290,10 @@ LlamaSession::process_sequences(std::span<const std::span<const Token>> inputs) 
     if (total > batch_limit_)
         return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
 
-    if (auto reserved = reserve_batch(static_cast<std::int32_t>(total)); !reserved) {
+    const auto total_i32 = skippy::narrow<std::int32_t>(total);
+    if (!total_i32)
+        return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
+    if (auto reserved = reserve_batch(*total_i32); !reserved) {
         return reserved;
     }
     detail::fill_embedding_batches(*batch_, inputs);
@@ -307,17 +328,19 @@ LlamaSession::embed_many(std::span<const std::span<const Token>> inputs) {
     batch_output_.resize(inputs.size() * width);
     std::int32_t batch_at = 0;
     for (const std::size_t row : std::views::iota(std::size_t{0}, inputs.size())) {
-        const float* data = nullptr;
-        if (*workload_.embedding_pooling == Pooling::None) {
-            data = llama_get_embeddings_ith(
-                context_.get(), batch_at + static_cast<std::int32_t>(inputs[row].size()) - 1);
-        } else {
-            data = llama_get_embeddings_seq(context_.get(), static_cast<llama_seq_id>(row));
+        const auto row_len = skippy::narrow<std::int32_t>(inputs[row].size());
+        const auto seq_id = skippy::narrow<llama_seq_id>(row);
+        if (!row_len || !seq_id) {
+            return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
         }
-        if (data == nullptr)
-            return std::unexpected(WorkloadFailure::code_only(WorkloadError::NoOutput));
-        std::copy_n(data, width, batch_output_.data() + (row * width));
-        batch_at += static_cast<std::int32_t>(inputs[row].size());
+        const detail::NativeEmbeddingResult data =
+            (*workload_.embedding_pooling == Pooling::None)
+                ? embedding_span(llama_get_embeddings_ith(context_.get(), batch_at + *row_len - 1),
+                                 width)
+                : embedding_span(llama_get_embeddings_seq(context_.get(), *seq_id), width);
+        if (!data) return std::unexpected(WorkloadFailure::code_only(WorkloadError::NoOutput));
+        std::copy_n(data->data(), width, batch_output_.data() + (row * width));
+        batch_at += *row_len;
     }
     return detail::NativeEmbeddingView{batch_output_};
 }
@@ -336,19 +359,34 @@ LlamaSession::score_many(std::span<const std::span<const Token>> inputs) {
 
     batch_output_.resize(inputs.size());
     for (const std::size_t row : std::views::iota(std::size_t{0}, inputs.size())) {
-        const float* ranks =
-            llama_get_embeddings_seq(context_.get(), static_cast<llama_seq_id>(row));
-        if (ranks == nullptr)
-            return std::unexpected(WorkloadFailure::code_only(WorkloadError::NoOutput));
-        batch_output_[row] = ranks[0];
+        const auto seq_id = skippy::narrow<llama_seq_id>(row);
+        if (!seq_id) {
+            return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManySequences));
+        }
+        const detail::NativeEmbeddingResult ranks =
+            embedding_span(llama_get_embeddings_seq(context_.get(), *seq_id), 1);
+        if (!ranks) return std::unexpected(WorkloadFailure::code_only(WorkloadError::NoOutput));
+        batch_output_[row] = (*ranks)[0];
     }
     return std::span<const float>{batch_output_};
 }
 
 std::expected<void, std::string> LlamaSession::run_pass(Pass pass) {
     try {
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         const int status = pass == Pass::Decode ? llama_decode(context_.get(), *batch_)
                                                 : llama_encode(context_.get(), *batch_);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#elifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
         if (status != 0) return std::unexpected("native status " + std::to_string(status));
         return {};
     } catch (const std::exception& failure) {
@@ -374,8 +412,9 @@ std::expected<void, WorkloadFailure> LlamaSession::process_tokens(std::span<cons
         tokens.size() > batch_limit_) {
         return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
     }
-    const auto count = static_cast<std::int32_t>(tokens.size());
-    if (auto reserved = reserve_batch(count); !reserved) return reserved;
+    const auto count = skippy::narrow<std::int32_t>(tokens.size());
+    if (!count) return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
+    if (auto reserved = reserve_batch(*count); !reserved) return reserved;
     detail::fill_embedding_batch(*batch_, tokens, sequence_);
 
     // Same contract as process_sequences: quiesce before clearing memory.
@@ -403,11 +442,11 @@ LlamaSession::embed(std::span<const Token> tokens) {
     }
 
     const std::size_t width = workload_.output_dimensions;
-    const auto view = [width](const float* data) -> detail::NativeEmbeddingResult {
-        if (data == nullptr) return std::nullopt;
-        return detail::NativeEmbeddingView{data, width};
-    };
-    const auto last = TokenIndex{static_cast<std::int32_t>(tokens.size()) - 1};
+    const auto token_count = skippy::narrow<std::int32_t>(tokens.size());
+    if (!token_count) {
+        return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
+    }
+    const auto last = TokenIndex{*token_count - 1};
 
     const detail::NativeEmbeddingResult selected =
         with_pooling(*workload_.embedding_pooling, [&](auto tag) {
@@ -417,13 +456,15 @@ LlamaSession::embed(std::span<const Token> tokens) {
             // output. Only the lookup differs, so only the lookup branches.
             if constexpr (mode == Pooling::None) {
                 return detail::EmbeddingSelector<mode>::select(last, [&](TokenIndex index) {
-                    return view(
-                        llama_get_embeddings_ith(context_.get(), static_cast<std::int32_t>(index)));
+                    return embedding_span(
+                        llama_get_embeddings_ith(context_.get(), static_cast<std::int32_t>(index)),
+                        width);
                 });
             } else {
                 return detail::EmbeddingSelector<mode>::select(sequence_, [&](SequenceId sequence) {
-                    return view(llama_get_embeddings_seq(context_.get(),
-                                                         static_cast<llama_seq_id>(sequence)));
+                    return embedding_span(llama_get_embeddings_seq(
+                                              context_.get(), static_cast<llama_seq_id>(sequence)),
+                                          width);
                 });
             }
         });
@@ -434,21 +475,24 @@ LlamaSession::embed(std::span<const Token> tokens) {
 
 std::expected<std::span<const Token>, WorkloadFailure>
 LlamaSession::tokenize(std::string_view text) {
-    if (text.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+    const auto length = skippy::narrow<std::int32_t>(text.size());
+    if (!length) {
         return std::unexpected(WorkloadFailure::code_only(WorkloadError::TokenizationFailed));
     }
-    const auto length = static_cast<std::int32_t>(text.size());
 
     // The buffer stays at its capacity between calls. Growing it back from
     // `count` on every call would value-initialise the tail, which is most of
     // what a short tokenize costs.
     if (native_tokens_.empty()) native_tokens_.resize(1);
+    const auto initial_cap = skippy::narrow<std::int32_t>(native_tokens_.size());
+    if (!initial_cap) {
+        return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
+    }
     // llama_tokenize takes an explicit length, so the view need not be
     // null-terminated; the check cannot see that through the call.
-    // NOLINTBEGIN(bugprone-suspicious-stringview-data-usage)
-    std::int32_t count =
-        llama_tokenize(&vocab_, text.data(), length, native_tokens_.data(),
-                       static_cast<std::int32_t>(native_tokens_.size()), true, true);
+    // NOLINTBEGIN(bugprone-suspicious-stringview-data-usage): llama_tokenize takes an explicit length
+    std::int32_t count = llama_tokenize(&vocab_, text.data(), *length, native_tokens_.data(),
+                                        *initial_cap, true, true);
     // llama_tokenize returns INT32_MIN (not a negative length) when the text
     // itself cannot fit any token buffer, and -count when the buffer is merely
     // too small. Only the first is unfixable by growing.
@@ -456,15 +500,27 @@ LlamaSession::tokenize(std::string_view text) {
         return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
     }
     if (count < 0) {
-        native_tokens_.resize(static_cast<std::size_t>(-count));
-        count = llama_tokenize(&vocab_, text.data(), length, native_tokens_.data(),
-                               static_cast<std::int32_t>(native_tokens_.size()), true, true);
+        const auto needed = skippy::narrow<std::size_t>(-count);
+        if (!needed) {
+            return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
+        }
+        native_tokens_.resize(*needed);
+        const auto resized_cap = skippy::narrow<std::int32_t>(native_tokens_.size());
+        if (!resized_cap) {
+            return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
+        }
+        count = llama_tokenize(&vocab_, text.data(), *length, native_tokens_.data(), *resized_cap,
+                               true, true);
         if (count < 0)
             return std::unexpected(WorkloadFailure::code_only(WorkloadError::TokenizationFailed));
     }
     // NOLINTEND(bugprone-suspicious-stringview-data-usage)
-    return detail::tokens_from_native(
-        std::span<std::int32_t>{native_tokens_.data(), static_cast<std::size_t>(count)}, tokens_);
+    const auto count_sz = skippy::narrow<std::size_t>(count);
+    if (!count_sz) {
+        return std::unexpected(WorkloadFailure::code_only(WorkloadError::TokenizationFailed));
+    }
+    return detail::tokens_from_native(std::span<std::int32_t>{native_tokens_.data(), *count_sz},
+                                      tokens_);
 }
 
 std::expected<float, WorkloadFailure> LlamaSession::score(std::span<const Token> tokens) {
@@ -477,11 +533,10 @@ std::expected<float, WorkloadFailure> LlamaSession::score(std::span<const Token>
         return std::unexpected(processed.error());
     }
     // Rank pooling: the sequence output is float[n_cls_out].
-    const float* ranks =
-        llama_get_embeddings_seq(context_.get(), static_cast<llama_seq_id>(sequence_));
-    if (ranks == nullptr)
-        return std::unexpected(WorkloadFailure::code_only(WorkloadError::NoOutput));
-    return ranks[0];
+    const detail::NativeEmbeddingResult ranks = embedding_span(
+        llama_get_embeddings_seq(context_.get(), static_cast<llama_seq_id>(sequence_)), 1);
+    if (!ranks) return std::unexpected(WorkloadFailure::code_only(WorkloadError::NoOutput));
+    return (*ranks)[0];
 }
 
 std::expected<Token, WorkloadFailure> LlamaSession::encode(std::span<const Token> tokens) {
@@ -533,8 +588,9 @@ LlamaBackend::load_model(const ModelConfig& config) {
         return std::unexpected(
             LoadFailure{.code = RuntimeError::LoadFailed, .message = inventory.error()});
     }
+    const auto classifier_head = ClassifierHead::detect(*inventory);
     const std::uint32_t classifier_outputs =
-        probe::has_classifier_head(*inventory) ? llama_model_n_cls_out(model.get()) : 0;
+        classifier_head.has_value() ? classifier_head->outputs() : 0U;
     // Patch 0011's table, evaluated once: the facts are load-time properties.
     const WorkloadProfile profile = classify(ModelFacts{
         .has_encoder = llama_model_has_encoder(model.get()),

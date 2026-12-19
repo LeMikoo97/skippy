@@ -145,7 +145,7 @@ fn temporary_warmup_releases_capacity_with_idle_pool_disabled() -> Result<()> {
 
 #[test]
 #[ignore = "requires SKIPPY_WARMUP_STAGE_CONFIG and a local causal GGUF"]
-fn failed_warmup_discards_dirty_session_and_reclaims_native_lane() -> Result<()> {
+fn a_dirty_borrowed_lane_is_dropped_and_its_lane_reclaimed() -> Result<()> {
     let runtime = fixture(1)?;
     let mut runtime = runtime.lock().unwrap();
     runtime.prewarm_idle_sessions(1)?;
@@ -153,12 +153,14 @@ fn failed_warmup_discards_dirty_session_and_reclaims_native_lane() -> Result<()>
     let token = runtime.model.tokenize("Hello", true)?[0];
     lane.session.decode_step(token)?;
     assert_eq!(lane.session.token_count(), 1);
-    // Exercise failure cleanup with a real, dirty native session. Both decode
-    // and reset errors reach this branch; neither may park the session again.
-    let error = runtime
-        .finish_generation_warmup(lane, Err(anyhow::anyhow!("warmup reset failed")), true)
-        .unwrap_err();
-    assert_eq!(error.to_string(), "warmup reset failed");
+    // A real, dirty native session: neither its work nor its reset may park it again.
+    runtime.park_borrowed_lane(
+        BorrowedLane {
+            lane,
+            from_pool: true,
+        },
+        false,
+    );
     assert!(runtime.idle_sessions.is_empty());
     assert_eq!(runtime.free_lane_indices, [0]);
     runtime.prewarm_idle_sessions(1)?;

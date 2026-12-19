@@ -405,14 +405,28 @@ impl<R, E> UnifiedRadixCache<R, E> {
         })
     }
 
-    /// Evict the least-recently-used unreferenced recurrent entry that is a
-    /// strict prefix of another recurrent entry in its namespace. A longer
-    /// entry already continues that conversation, so the shorter one is the
-    /// cheapest snapshot to lose.
     pub fn evict_lru_superseded_recurrent(&mut self) -> Option<RadixEviction<E>> {
+        self.evict_superseded_recurrent_by_retention(|_| 0)
+    }
+
+    /// Evict the unreferenced recurrent entry with the lowest `retention`
+    /// that is a strict prefix of another recurrent entry in its namespace,
+    /// least recently used first among equals. A longer entry already
+    /// continues that conversation, so the shorter one is the cheapest
+    /// snapshot to lose.
+    pub fn evict_superseded_recurrent_by_retention(
+        &mut self,
+        retention: impl Fn(&E) -> u64,
+    ) -> Option<RadixEviction<E>> {
         let mut victim = None;
         for (namespace, root) in &self.roots {
-            collect_lru_superseded_recurrent(namespace, root, &mut Vec::new(), &mut victim);
+            collect_lru_superseded_recurrent(
+                namespace,
+                root,
+                &retention,
+                &mut Vec::new(),
+                &mut victim,
+            );
         }
         let victim = victim?;
         let value = self.remove_recurrent(&victim.namespace, &victim.tokens)?;
@@ -978,10 +992,12 @@ fn count_recurrent_leaves<R, E>(node: &RadixNode<R, E>) -> (usize, bool) {
     (leaves, here || below)
 }
 
-/// Returns whether the subtree holds any recurrent entry.
+/// Returns whether the subtree holds any recurrent entry, tracking the
+/// superseded entry with the lowest `(retention, last_used)`.
 fn collect_lru_superseded_recurrent<R, E>(
     namespace: &str,
     node: &RadixNode<R, E>,
+    retention: &dyn Fn(&E) -> u64,
     path: &mut Vec<i32>,
     victim: &mut Option<Victim>,
 ) -> bool {
@@ -989,13 +1005,15 @@ fn collect_lru_superseded_recurrent<R, E>(
     path.extend_from_slice(&node.edge);
     let mut below = false;
     for child in node.children.values() {
-        below |= collect_lru_superseded_recurrent(namespace, child, path, victim);
+        below |= collect_lru_superseded_recurrent(namespace, child, retention, path, victim);
     }
     let entry = node.components.recurrent.as_ref();
     if below && let Some(entry) = entry.filter(|entry| entry.active_refs == 0) {
+        let retention = retention(&entry.value);
         let replace = victim.as_ref().is_none_or(|current| {
-            (entry.last_used, namespace, path.as_slice())
+            (retention, entry.last_used, namespace, path.as_slice())
                 < (
+                    current.retention,
                     current.last_used,
                     current.namespace.as_str(),
                     current.tokens.as_slice(),
@@ -1007,7 +1025,7 @@ fn collect_lru_superseded_recurrent<R, E>(
                 tokens: path.clone(),
                 logical_bytes: entry.logical_bytes,
                 last_used: entry.last_used,
-                retention: 0,
+                retention,
             });
         }
     }
@@ -1474,6 +1492,41 @@ mod tests {
     }
 
     #[test]
+    fn superseded_recurrent_eviction_ranks_retention_above_recency() {
+        let mut cache = UnifiedRadixCache::<(), &str>::new();
+        // The older shared boundary outranks the newer conversation entry
+        // that is equally superseded.
+        for (tokens, value) in [
+            (&[1, 2][..], "shared"),
+            (&[1, 2, 3][..], "shared-decode"),
+            (&[7, 8][..], "other"),
+            (&[7, 8, 9][..], "other-decode"),
+        ] {
+            cache.insert_recurrent("stage", tokens, 1, value).unwrap();
+        }
+        let retention = |value: &&str| u64::from(*value == "shared");
+        assert_eq!(
+            cache
+                .evict_superseded_recurrent_by_retention(retention)
+                .unwrap()
+                .value,
+            "other"
+        );
+        assert_eq!(
+            cache
+                .evict_superseded_recurrent_by_retention(retention)
+                .unwrap()
+                .value,
+            "shared"
+        );
+        assert!(
+            cache
+                .evict_superseded_recurrent_by_retention(retention)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn component_eviction_preserves_other_payload_at_same_prefix() {
         let mut cache = UnifiedRadixCache::new();
         cache
@@ -1647,23 +1700,23 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct LeaseEntry {
+        value: u64,
+        bytes: u64,
+        refs: u32,
+    }
+
     #[test]
     fn randomized_leases_and_evictions_preserve_ownership_stats() {
-        #[derive(Clone, Copy, Default)]
-        struct Entry {
-            value: u64,
-            bytes: u64,
-            refs: u32,
-        }
-
         let (seed_count, steps) = state_machine_budget();
         for seed_index in 0..seed_count {
             let seed = 0x19a4_7c2e_d18b_5601_u64
                 .wrapping_add((seed_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut rng = DeterministicRng(seed);
             let mut cache = UnifiedRadixCache::<u64, u64>::new();
-            let mut resident = HashMap::<i32, Entry>::new();
-            let mut recurrent = HashMap::<i32, Entry>::new();
+            let mut resident = HashMap::<i32, LeaseEntry>::new();
+            let mut recurrent = HashMap::<i32, LeaseEntry>::new();
             let mut resident_evictions = 0_u64;
             let mut recurrent_evictions = 0_u64;
 
@@ -1673,75 +1726,49 @@ mod tests {
                 let value = (seed_index as u64) << 32 | step as u64;
                 let bytes = (rng.below(8) + 1) as u64;
                 match rng.below(8) {
-                    0 => {
-                        let active = resident.get(&token).is_some_and(|entry| entry.refs > 0);
-                        let result = cache.insert_resident("state", &tokens, bytes, value);
-                        if active {
-                            assert!(result.is_err(), "seed={seed:#x} step={step}");
-                        } else {
-                            let expected = resident.insert(
-                                token,
-                                Entry {
-                                    value,
-                                    bytes,
-                                    refs: 0,
-                                },
-                            );
-                            assert_eq!(
-                                result.unwrap(),
-                                expected.map(|entry| entry.value),
-                                "seed={seed:#x} step={step}"
-                            );
-                        }
-                    }
-                    1 => {
-                        let active = recurrent.get(&token).is_some_and(|entry| entry.refs > 0);
-                        let result = cache.insert_recurrent("state", &tokens, bytes, value);
-                        if active {
-                            assert!(result.is_err(), "seed={seed:#x} step={step}");
-                        } else {
-                            let expected = recurrent.insert(
-                                token,
-                                Entry {
-                                    value,
-                                    bytes,
-                                    refs: 0,
-                                },
-                            );
-                            assert_eq!(
-                                result.unwrap(),
-                                expected.map(|entry| entry.value),
-                                "seed={seed:#x} step={step}"
-                            );
-                        }
-                    }
+                    0 => assert_lease_insert(
+                        &mut resident,
+                        token,
+                        LeaseEntry {
+                            value,
+                            bytes,
+                            refs: 0,
+                        },
+                        cache.insert_resident("state", &tokens, bytes, value),
+                        seed,
+                        step,
+                    ),
+                    1 => assert_lease_insert(
+                        &mut recurrent,
+                        token,
+                        LeaseEntry {
+                            value,
+                            bytes,
+                            refs: 0,
+                        },
+                        cache.insert_recurrent("state", &tokens, bytes, value),
+                        seed,
+                        step,
+                    ),
                     2 => {
-                        let actual = cache.acquire_resident("state", &tokens);
-                        let expected = resident.get_mut(&token);
-                        assert_eq!(
-                            actual.is_some(),
-                            expected.is_some(),
-                            "seed={seed:#x} step={step}"
-                        );
-                        if let (Some(hit), Some(entry)) = (actual, expected) {
+                        let actual = cache
+                            .acquire_resident("state", &tokens)
+                            .map(|hit| (hit.value, hit.active_refs));
+                        let expected = resident.get_mut(&token).map(|entry| {
                             entry.refs = entry.refs.saturating_add(1);
-                            assert_eq!(hit.value, entry.value, "seed={seed:#x} step={step}");
-                            assert_eq!(hit.active_refs, entry.refs, "seed={seed:#x} step={step}");
-                        }
+                            (entry.value, entry.refs)
+                        });
+                        assert_eq!(actual, expected, "seed={seed:#x} step={step}");
                     }
                     3 => {
-                        let actual = cache.acquire_recurrent("state", &tokens);
-                        let expected = recurrent.get_mut(&token);
-                        assert_eq!(
-                            actual.is_some(),
-                            expected.is_some(),
-                            "seed={seed:#x} step={step}"
-                        );
-                        if let (Some(hit), Some(entry)) = (actual, expected) {
+                        let actual = cache
+                            .acquire_recurrent("state", &tokens)
+                            .map(|hit| (hit.value, hit.active_refs));
+                        let expected = recurrent.get_mut(&token).map(|entry| {
                             entry.refs = entry.refs.saturating_add(1);
-                            assert_eq!(hit.value, entry.value, "seed={seed:#x} step={step}");
-                            assert_eq!(hit.active_refs, entry.refs, "seed={seed:#x} step={step}");
-                        }
+                            (entry.value, entry.refs)
+                        });
+                        assert_eq!(actual, expected, "seed={seed:#x} step={step}");
                     }
                     4 => {
                         let expected = resident.get_mut(&token).is_some_and(|entry| {
@@ -1811,67 +1838,97 @@ mod tests {
                     _ => unreachable!(),
                 }
 
-                let stats = cache.stats();
-                assert_eq!(
-                    stats.namespaces,
-                    usize::from(!resident.is_empty() || !recurrent.is_empty()),
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.resident_entries,
-                    resident.len(),
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.resident_tokens,
-                    resident.len() as u64,
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.recurrent_entries,
-                    recurrent.len(),
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.resident_pinned_tokens,
-                    resident.values().filter(|entry| entry.refs > 0).count() as u64,
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.resident_logical_bytes,
-                    resident.values().map(|entry| entry.bytes).sum::<u64>(),
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.recurrent_logical_bytes,
-                    recurrent.values().map(|entry| entry.bytes).sum::<u64>(),
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.resident_active_refs,
-                    resident
-                        .values()
-                        .map(|entry| u64::from(entry.refs))
-                        .sum::<u64>(),
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.recurrent_active_refs,
-                    recurrent
-                        .values()
-                        .map(|entry| u64::from(entry.refs))
-                        .sum::<u64>(),
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.resident_evictions, resident_evictions,
-                    "seed={seed:#x} step={step}"
-                );
-                assert_eq!(
-                    stats.recurrent_evictions, recurrent_evictions,
-                    "seed={seed:#x} step={step}"
+                assert_lease_model_stats(
+                    cache.stats(),
+                    (&resident, resident_evictions),
+                    (&recurrent, recurrent_evictions),
+                    seed,
+                    step,
                 );
             }
         }
+    }
+    fn assert_lease_insert(
+        entries: &mut HashMap<i32, LeaseEntry>,
+        token: i32,
+        entry: LeaseEntry,
+        result: Result<Option<u64>>,
+        seed: u64,
+        step: usize,
+    ) {
+        if entries.get(&token).is_some_and(|entry| entry.refs > 0) {
+            assert!(result.is_err(), "seed={seed:#x} step={step}");
+        } else {
+            let expected = entries.insert(token, entry).map(|entry| entry.value);
+            assert_eq!(result.unwrap(), expected, "seed={seed:#x} step={step}");
+        }
+    }
+
+    fn assert_lease_model_stats(
+        stats: UnifiedRadixCacheStats,
+        (resident, resident_evictions): (&HashMap<i32, LeaseEntry>, u64),
+        (recurrent, recurrent_evictions): (&HashMap<i32, LeaseEntry>, u64),
+        seed: u64,
+        step: usize,
+    ) {
+        assert_eq!(
+            stats.namespaces,
+            usize::from(!resident.is_empty() || !recurrent.is_empty()),
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.resident_entries,
+            resident.len(),
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.resident_tokens,
+            resident.len() as u64,
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.recurrent_entries,
+            recurrent.len(),
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.resident_pinned_tokens,
+            resident.values().filter(|entry| entry.refs > 0).count() as u64,
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.resident_logical_bytes,
+            resident.values().map(|entry| entry.bytes).sum::<u64>(),
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.recurrent_logical_bytes,
+            recurrent.values().map(|entry| entry.bytes).sum::<u64>(),
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.resident_active_refs,
+            resident
+                .values()
+                .map(|entry| u64::from(entry.refs))
+                .sum::<u64>(),
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.recurrent_active_refs,
+            recurrent
+                .values()
+                .map(|entry| u64::from(entry.refs))
+                .sum::<u64>(),
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.resident_evictions, resident_evictions,
+            "seed={seed:#x} step={step}"
+        );
+        assert_eq!(
+            stats.recurrent_evictions, recurrent_evictions,
+            "seed={seed:#x} step={step}"
+        );
     }
 }

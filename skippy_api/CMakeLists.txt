@@ -6,7 +6,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(SKIPPY_LINK_COMPILE_COMMANDS
   "Symlink compile_commands.json into the source tree"
-  ON)
+  OFF)
 
 if(SKIPPY_LINK_COMPILE_COMMANDS
    AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR
@@ -47,6 +47,16 @@ if(SKIPPY_SANITIZERS)
 
   message(STATUS "skippy: sanitizers enabled: ${_skippy_sanitize}")
 endif()
+
+set(_skippy_has_sanitizers OFF)
+if(SKIPPY_SANITIZERS)
+  set(_skippy_has_sanitizers ON)
+endif()
+
+add_compile_definitions(
+  "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<OR:$<CONFIG:Debug>,$<BOOL:${_skippy_has_sanitizers}>>>:_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG>"
+  "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<OR:$<CONFIG:Debug>,$<BOOL:${_skippy_has_sanitizers}>>>:_GLIBCXX_ASSERTIONS>"
+)
 option(SKIPPY_ENABLE_CLANG_TIDY "Run clang-tidy while compiling skippy targets" OFF)
 if(SKIPPY_ENABLE_CLANG_TIDY)
   find_program(SKIPPY_CLANG_TIDY_EXE NAMES clang-tidy REQUIRED)
@@ -65,13 +75,78 @@ if(SKIPPY_ENABLE_CLANG_TIDY)
 endif()
 
 
+# The platform seam: the OS is selected here, never by an #ifdef in a shared
+# source. One file per platform implements each seam header
+# (src/platform/logit_tile.h, src/platform/cpu_topology.h,
+# src/platform/file_mapping.h); exactly one of each joins skippy_core.
+set(skippy_platform_sources
+    src/platform/portable_logit_tile.cpp
+)
+if(APPLE)
+  list(APPEND skippy_platform_sources src/platform/apple_logit_tile.cpp)
+else()
+  list(APPEND skippy_platform_sources src/platform/default_logit_tile.cpp)
+endif()
+if(APPLE)
+  list(APPEND skippy_platform_sources src/platform/apple_cpu_topology.cpp)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND skippy_platform_sources src/platform/linux_cpu_topology.cpp)
+elseif(WIN32)
+  list(APPEND skippy_platform_sources src/platform/windows_cpu_topology.cpp)
+  set_source_files_properties(src/platform/windows_cpu_topology.cpp PROPERTIES
+    COMPILE_DEFINITIONS "NOMINMAX;WIN32_LEAN_AND_MEAN")
+else()
+  list(APPEND skippy_platform_sources src/platform/portable_cpu_topology.cpp)
+endif()
+if(WIN32)
+  list(APPEND skippy_platform_sources src/platform/windows_file_mapping.cpp)
+  set_source_files_properties(src/platform/windows_file_mapping.cpp PROPERTIES
+    COMPILE_DEFINITIONS "NOMINMAX;WIN32_LEAN_AND_MEAN")
+else()
+  list(APPEND skippy_platform_sources src/platform/posix_file_mapping.cpp)
+endif()
+
+find_package(Threads REQUIRED)
+
 add_library(skippy_core STATIC
     src/runtime.cpp
     src/normalize.cpp
+    src/selected_log_probs.cpp
+    src/host_experts.cpp
+    src/argmax_sampling.cpp
+    src/sampling_policy.cpp
+    src/model_load_config.cpp
+    src/chat_sampling.cpp
+    src/chat_parser_registry.cpp
     src/stage_plan.cpp
     src/execution_contract.cpp
+    src/stage_execution.cpp
     src/family.cpp
     src/stage_load.cpp
+    src/logit_math.cpp
+    src/logprobs.cpp
+    src/signals.cpp
+    src/task_pool.cpp
+    src/asr.cpp
+    src/clef.cpp
+    src/events.cpp
+    src/laya.cpp
+    src/model_package.cpp
+    src/ngram_cache.cpp
+    src/receipts_draw.cpp
+    src/receipts_layers.cpp
+    src/receipts_replay.cpp
+    src/receipts_values.cpp
+    src/session_state.cpp
+    src/kv_page.cpp
+    src/verify_window.cpp
+    src/system_one.cpp
+    src/receipts_digest.cpp
+    src/tracing.cpp
+    src/checkpoint_pool.cpp
+    src/activation_layout.cpp
+    src/mtp_draft.cpp
+    ${skippy_platform_sources}
 )
 add_library(Skippy::Core ALIAS skippy_core)
 
@@ -82,6 +157,12 @@ target_include_directories(skippy_core
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+target_link_libraries(skippy_core PUBLIC Threads::Threads)
+if(APPLE)
+  # src/platform/apple_logit_tile.cpp uses vDSP and vvexpf; every core-only
+  # consumer (tests, benchmarks, the ASAN tree) needs the framework too.
+  target_link_libraries(skippy_core PUBLIC "-framework Accelerate")
+endif()
 
 
 option(SKIPPY_BUILD_LLAMA "Build the llama.cpp backend (needs SKIPPY_LLAMA_SOURCE_DIR)" ON)
@@ -101,6 +182,7 @@ if(SKIPPY_BUILD_LLAMA)
     set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 
     add_subdirectory(
             "${SKIPPY_LLAMA_SOURCE_DIR}"
@@ -108,6 +190,22 @@ if(SKIPPY_BUILD_LLAMA)
             EXCLUDE_FROM_ALL
         )
   endif()
+
+  add_library(skippy_laya STATIC
+    src/laya/laya.cpp
+  )
+  add_library(Skippy::Laya ALIAS skippy_laya)
+  target_compile_features(skippy_laya PRIVATE cxx_std_23)
+  set_target_properties(skippy_laya PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(skippy_laya PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_include_directories(skippy_laya
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:include>
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/laya"
+  )
+  target_link_libraries(skippy_laya PRIVATE ggml Skippy::Core)
 
   add_library(skippy_llama STATIC
     src/llama/backend.cpp
@@ -117,10 +215,11 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/staged.cpp
     src/llama/stage_chain.cpp
     src/llama/type_contracts.cpp
+    src/llama/laya.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
-  target_link_libraries(skippy_llama PUBLIC Skippy::Core llama)
+  target_link_libraries(skippy_llama PUBLIC Skippy::Core llama Skippy::Laya)
 
   # What the Rust side links
   # Core, plus the llama backend
@@ -134,6 +233,7 @@ option(SKIPPY_API_BUILD_TESTS "Build Skippy API tests" OFF)
 if(SKIPPY_API_BUILD_TESTS)
   include(FetchContent)
   enable_testing()
+  find_package(Threads REQUIRED)
 
   if(NOT TARGET GTest::gmock_main)
     FetchContent_Declare(
@@ -165,11 +265,19 @@ if(SKIPPY_API_BUILD_TESTS)
   endif()
 
   add_executable(skippy_api_tests
+      tests/all_core_headers_test.cpp
       tests/runtime_test.cpp
       tests/pooling_test.cpp
       tests/selector_test.cpp
       tests/batch_test.cpp
       tests/normalize_test.cpp
+      tests/selected_log_probs_test.cpp
+      tests/host_experts_test.cpp
+      tests/argmax_sampling_test.cpp
+      tests/sampling_policy_test.cpp
+      tests/model_load_config_test.cpp
+      tests/chat_sampling_test.cpp
+      tests/chat_parser_registry_test.cpp
       tests/workload_test.cpp
       tests/rerank_template_test.cpp
       tests/rerank_prompt_test.cpp
@@ -179,30 +287,69 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/types_test.cpp
       tests/stage_plan_test.cpp
       tests/execution_contract_test.cpp
+      tests/stage_execution_test.cpp
     tests/family_test.cpp
     tests/stage_chain_test.cpp
       tests/stage_load_test.cpp
       tests/workload_profile_test.cpp
       tests/borrow_stress_test.cpp
       tests/inventory_parser_test.cpp
+      tests/range_collect_fallback_test.cpp
+      tests/range_collect_test.cpp
+      tests/state_wire_test.cpp
       tests/type_contracts_test.cpp
+      tests/verify_rollback_test.cpp
       tests/toolchain_test.cpp
       tests/probe_arguments_test.cpp
       tests/properties_test.cpp
       tests/native_message_test.cpp
       tests/rules_consistency_test.cpp
+      tests/logit_math_test.cpp
+      tests/logprobs_test.cpp
+      tests/signals_test.cpp
+      tests/task_pool_test.cpp
+      tests/asr_test.cpp
+      tests/clef_test.cpp
+      tests/events_test.cpp
+      tests/laya_test.cpp
+      tests/model_package_test.cpp
+      tests/ngram_cache_test.cpp
+      tests/receipts_draw_test.cpp
+      tests/receipts_layers_test.cpp
+      tests/receipts_replay_test.cpp
+      tests/receipts_values_test.cpp
+      tests/session_state_test.cpp
+      tests/kv_page_test.cpp
+      tests/verify_window_test.cpp
+      tests/vocab_test.cpp
+      tests/system_one_test.cpp
+      tests/receipts_digest_test.cpp
+      tests/tracing_test.cpp
+      tests/checkpoint_pool_test.cpp
+      tests/activation_layout_test.cpp
+      tests/mtp_draft_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_compile_definitions(skippy_api_tests
+    PRIVATE
+      SKIPPY_API_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
   target_link_libraries(skippy_api_tests
         PRIVATE
             Skippy::Core
             GTest::gmock_main
             rapidcheck
             rapidcheck_gtest
+            Threads::Threads
     )
   include(GoogleTest)
   gtest_discover_tests(skippy_api_tests)
+
+  if(SKIPPY_BUILD_LLAMA)
+    target_compile_definitions(skippy_api_tests PRIVATE SKIPPY_HAS_LAYA=1)
+    target_link_libraries(skippy_api_tests PRIVATE Skippy::Laya)
+  endif()
 endif()
 
 option(SKIPPY_API_BUILD_FUZZERS "Build Skippy API libFuzzer targets (clang only)" OFF)
@@ -249,17 +396,17 @@ if(SKIPPY_API_BUILD_BENCHMARKS)
 
   add_executable(skippy_api_benchmarks
         benchmarks/embedding_benchmark.cpp
+        benchmarks/logit_math_benchmark.cpp
     )
+  target_compile_options(skippy_api_benchmarks PRIVATE -Wall -Wextra -Wpedantic -Werror)
   target_link_libraries(skippy_api_benchmarks
         PRIVATE Skippy::Core benchmark::benchmark_main
     )
 
   # Old C ABI (skippy.h) against the facade, in one process on one llama build.
   # Needs the backend, since the C ABI lives inside the llama target.
-  option(SKIPPY_API_BUILD_PLANNER_PROBE
-  "Build the stage planner probe (needs SKIPPY_BUILD_LLAMA)" OFF)
-option(SKIPPY_API_BUILD_FFI_BENCHMARKS
-    "Build the old C ABI vs skippy_api benchmark (requires the llama backend)" OFF)
+  option(SKIPPY_API_BUILD_FFI_BENCHMARKS
+      "Build the old C ABI vs skippy_api benchmark (requires the llama backend)" OFF)
 
   if(SKIPPY_API_BUILD_FFI_BENCHMARKS)
     if(NOT SKIPPY_BUILD_LLAMA)
@@ -270,6 +417,8 @@ option(SKIPPY_API_BUILD_FFI_BENCHMARKS
     add_executable(skippy_api_ffi_benchmarks
         benchmarks/ffi_vs_api_benchmark.cpp
         benchmarks/stage_plan_benchmark.cpp
+        benchmarks/argmax_benchmark.cpp
+        benchmarks/ngram_cache_benchmark.cpp
       )
     target_compile_options(skippy_api_ffi_benchmarks PRIVATE -Wall -Wextra -Wpedantic -Werror)
     target_include_directories(skippy_api_ffi_benchmarks PRIVATE
@@ -281,6 +430,9 @@ option(SKIPPY_API_BUILD_FFI_BENCHMARKS
       )
   endif()
 endif()
+
+option(SKIPPY_API_BUILD_PLANNER_PROBE
+  "Build the stage planner probe (needs SKIPPY_BUILD_LLAMA)" OFF)
 
 if(SKIPPY_API_BUILD_PLANNER_PROBE)
   if(NOT SKIPPY_BUILD_LLAMA)
@@ -353,7 +505,7 @@ endif()
 # orphans), never silent.
 if(PROJECT_IS_TOP_LEVEL)
   set(skippy_guard_targets
-    skippy_core skippy_llama skippy_api_tests
+    skippy_core skippy_laya skippy_llama skippy_api_tests
     fuzz_inventory fuzz_arena_slice fuzz_stage_plan_chain
     skippy_api_benchmarks skippy_api_ffi_benchmarks
     skippy_api_planner_probe skippy_api_stage_pipeline_probe
@@ -387,13 +539,16 @@ if(PROJECT_IS_TOP_LEVEL)
   file(GLOB_RECURSE skippy_guard_tree_cpp CONFIGURE_DEPENDS RELATIVE
     "${CMAKE_CURRENT_SOURCE_DIR}" ${skippy_guard_globs})
   # The llama backend sources are gated on SKIPPY_BUILD_LLAMA like an option:
-  # the fuzz tree builds core-only and must not see them as orphans.
-  list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^src/llama/")
+  # the fuzz tree builds core-only and must not see them as orphans. The
+  # platform seam is selected above: only the file this build compiled joins
+  # the list, so the other OS's implementation is not an orphan either.
+  list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^src/(llama|laya|platform)/")
   if(SKIPPY_BUILD_LLAMA)
     file(GLOB_RECURSE skippy_guard_llama_cpp CONFIGURE_DEPENDS RELATIVE
-      "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp")
+      "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp" "src/laya/*.cpp")
     list(APPEND skippy_guard_tree_cpp ${skippy_guard_llama_cpp})
   endif()
+  list(APPEND skippy_guard_tree_cpp ${skippy_platform_sources})
   foreach(skippy_guard_file IN LISTS skippy_guard_tree_cpp)
     if(NOT skippy_guard_file IN_LIST skippy_guard_known)
       list(APPEND skippy_guard_orphans "${skippy_guard_file}")
@@ -402,5 +557,25 @@ if(PROJECT_IS_TOP_LEVEL)
   if(DEFINED skippy_guard_orphans)
     message(FATAL_ERROR
       "source files outside every target (give them a target or delete them):\n  ${skippy_guard_orphans}")
+  endif()
+
+  if(SKIPPY_API_BUILD_TESTS)
+    file(GLOB skippy_public_core_headers CONFIGURE_DEPENDS RELATIVE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/include/skippy/*.h")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/tests/all_core_headers_test.cpp"
+      skippy_all_core_headers_contents)
+    foreach(skippy_hdr IN LISTS skippy_public_core_headers)
+      string(FIND "${skippy_all_core_headers_contents}" "#include \"${skippy_hdr}\""
+        skippy_hdr_pos)
+      if(skippy_hdr_pos EQUAL -1)
+        list(APPEND skippy_missing_core_headers "${skippy_hdr}")
+      endif()
+    endforeach()
+    if(DEFINED skippy_missing_core_headers)
+      message(FATAL_ERROR
+        "tests/all_core_headers_test.cpp is missing public headers:\n  ${skippy_missing_core_headers}")
+    endif()
   endif()
 endif()

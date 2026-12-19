@@ -733,10 +733,15 @@ impl Telemetry {
         let event = SpanEvent {
             name: "skippy.resources".to_string(),
             time_unix_nanos: u64::try_from(now_unix_nanos()).unwrap_or_default(),
-            attributes,
+            attributes: super::typed_attributes(attributes),
         };
         if let Err(event) = frame.record_event(event) {
-            self.emit(&event.name, event.attributes);
+            let json_attrs = event
+                .attributes
+                .into_iter()
+                .map(|(key, value)| (key, value.to_json()))
+                .collect();
+            self.emit(&event.name, json_attrs);
         }
     }
 }

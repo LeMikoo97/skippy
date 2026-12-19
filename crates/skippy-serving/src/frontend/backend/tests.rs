@@ -397,6 +397,7 @@ pub(super) fn hooks_test_backend(
 /// Construct a stage-zero embedded topology for non-chat admission tests.
 fn embedded_non_chat_test_mode(config: skippy_protocol::StageConfig) -> InferenceBackendMode {
     InferenceBackendMode::EmbeddedStageZero {
+        stage_coordinator: None,
         config,
         prefill_chunk_policy: PrefillChunkPolicy::Fixed { chunk_size: 64 },
         activation_width: 0,
@@ -944,6 +945,7 @@ fn openai_identity_attrs_omit_the_frontend_request_uuid_without_one() {
 /// event with the OpenAI request identity (numeric + frontend UUID) and the
 /// intended downstream identity, and propagates the original io error
 /// unchanged.
+#[cfg(feature = "trace")]
 #[test]
 fn embedded_forward_seam_emits_error_event_on_write_failure() {
     let mut config = identity_config();
@@ -1010,6 +1012,7 @@ fn embedded_forward_seam_emits_error_event_on_write_failure() {
     assert!(rx.try_recv().is_err(), "no additional events on failure");
 }
 
+#[cfg(feature = "trace")]
 #[test]
 fn embedded_forward_seam_emits_nothing_on_success() {
     let mut config = identity_config();
@@ -1037,6 +1040,7 @@ fn embedded_forward_seam_emits_nothing_on_success() {
 /// `stage.binary_downstream_connect_error` carrying the request identity and
 /// the intended downstream, and the checkout still fails with an OpenAI
 /// backend error.
+#[cfg(feature = "trace")]
 #[test]
 fn lane_checkout_connect_failure_emits_connect_event() {
     // Controlled refusal: hold a kernel-assigned loopback port bound

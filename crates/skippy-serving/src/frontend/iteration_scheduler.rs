@@ -10,6 +10,7 @@ mod direct_reply;
 mod direct_sessions;
 pub(crate) mod iteration_work;
 pub(crate) mod readout;
+mod step_planner;
 mod step_telemetry;
 
 use self::batch_policy::{
@@ -22,6 +23,7 @@ use self::cache_runtime::{
     should_suppress_cache_runtime,
 };
 use self::command_queue::WhenQueueFull;
+use self::command_waits::step_prefix_capture;
 use self::direct_batch::{
     PIPELINE_DECODE_GROUPS_ENV, effective_scheduler_lane_count, pipeline_group_batch_size,
     resolve_pipeline_decode_groups, scheduler_safe_mode_from_value, should_serve_direct,
@@ -32,15 +34,19 @@ use self::direct_batch::{direct_coalesce_target, take_direct_iteration_batch};
 use self::direct_reply::DirectReply;
 pub(crate) use self::direct_sessions::DirectSession;
 use self::direct_sessions::{DirectRole, DirectSessions};
-use self::iteration_work::IterationWork;
+use self::iteration_work::{IterationWork, StepRequestMeta};
+use self::step_planner::{StepPlanSummary, StepPlannerState};
 use self::step_telemetry::{StepTiming, sample_kv_used_cells};
 use crate::frontend::admission::DECODE_BATCH_HEADROOM_TOKENS;
 use crate::frontend::generation::TokenControl;
 use crate::frontend::generation::generation_queue_full_error;
 use crate::frontend::util::openai_backend_error;
+use crate::kv_integration::KvStageIntegration;
+use crate::kv_integration::ShutdownFlush;
 use crate::kv_integration::scheduling::CacheSchedulingPolicy;
-use crate::runtime_state::panic_recovery::lock_runtime;
+use crate::runtime_state::panic_recovery::{lock_runtime, try_lock_runtime};
 use crate::runtime_state::{RuntimeIterationBatchRequest, RuntimeSessionAlignStats, RuntimeState};
+use crate::stage_session::StageReservation;
 use crate::telemetry::Telemetry;
 use crate::telemetry::active_span::{ActiveSpan, SpanLevel};
 use crate::telemetry::resource_metrics;
@@ -49,6 +55,7 @@ use serde_json::json;
 use skippy_inference_api::{InferenceError, InferenceResult};
 use skippy_protocol::{BatchConfig, PrefillChunk, StageConfig};
 use skippy_runtime::{ActivationFrame, IterationBatchPhase, SamplingConfig};
+use skippy_scheduler::step_plan::OnlineStepCost;
 use skippy_scheduler::{
     AdmissionError, IterationPhase, IterationPrediction, MemoryComponent, Scheduler,
     SchedulerConfig, Sequence,
@@ -69,6 +76,10 @@ const MIN_COMMAND_QUEUE_CAPACITY: usize = 8;
 const MAX_COMMANDS_PER_TURN: usize = 64;
 const DIRECT_ITERATION_COALESCE_WINDOW: Duration = Duration::from_millis(2);
 const CACHE_AGING_COST_PER_TURN: u64 = 4_096;
+/// The pause between shutdown flush steps that copied nothing, and between
+/// attempts to take the runtime lock for one: long enough for the durable
+/// writer to make room or a request thread to finish its iteration.
+const SHUTDOWN_STEP_RETRY: Duration = Duration::from_millis(1);
 const SAFE_MODE_ENV: &str = "SKIPPY_ITERATION_SCHEDULER_SAFE_MODE";
 
 /// One planned iteration's native outputs and the pool occupancy observed
@@ -116,6 +127,7 @@ pub(super) struct ScheduledResumeRequest<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct SchedulerIterationOutcome {
     pub(crate) predicted: i32,
+    pub(crate) consumed_tokens: usize,
     pub(crate) log_probabilities: Vec<f32>,
     pub(crate) output: ActivationFrame,
     pub(crate) batch_size: usize,
@@ -141,9 +153,21 @@ pub(crate) struct DirectIterationChannel {
 struct IterationSchedulerShared {
     commands: std_mpsc::SyncSender<SchedulerCommand>,
     max_direct_iteration_tokens: usize,
+    uses_step_planner: bool,
     direct_sessions: Arc<DirectSessions>,
     owner_count: AtomicUsize,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Set by the backend once its KV integration exists; the worker takes it
+    /// at its first stop, so the flush runs once per worker.
+    shutdown_flush: Arc<Mutex<Option<Arc<KvStageIntegration>>>>,
+    /// When the stop in progress must be over, published by the worker as its
+    /// shutdown flush begins. Every wait for that worker is then bounded by
+    /// what remains of it instead of by a bound of its own.
+    shutdown_deadline: Arc<Mutex<Option<Instant>>>,
+    /// The step policy's cost model as its latest copy: handed to the KV
+    /// integration with the shutdown flush, so a restore is priced with the
+    /// terms the policy plans with. `None` without a step policy.
+    step_cost: Option<Arc<std::sync::RwLock<OnlineStepCost>>>,
 }
 
 struct ScheduledRequest {
@@ -174,14 +198,23 @@ struct DirectIteration {
     sample_last: bool,
     selected_tokens: Option<Vec<i32>>,
     work: IterationWork,
+    step_meta: StepRequestMeta,
     deadline: Option<Instant>,
     cancellation: Option<skippy_inference_api::CancellationToken>,
     before_execute: Option<DirectBeforeExecute>,
     enqueued_at: Instant,
+    // Drop before the fallback reply even when the worker unwinds.
+    reservation: Option<StageReservation>,
     reply: DirectReply,
 }
 
 impl DirectIteration {
+    fn fail(self, error: InferenceError) {
+        // The caller can close the attempt as soon as it receives the reply.
+        drop(self.reservation);
+        self.reply.send(Err(error));
+    }
+
     fn ensure_active(&self) -> InferenceResult<()> {
         ensure_direct_iteration_active(self.deadline, self.cancellation.as_ref())
     }
@@ -426,6 +459,7 @@ struct SchedulerWorker {
     direct_group_batch_size: usize,
     /// The ceiling on how long a prefill waits for others to join its wave.
     batch_policy: Box<dyn BatchPolicy>,
+    step_planner: Option<StepPlannerState>,
     max_direct_iteration_tokens: usize,
     max_commands_per_turn: usize,
     iteration_interval: Duration,
@@ -438,6 +472,74 @@ struct SchedulerWorker {
     last_served_direct: bool,
     last_served_cache_runtime: bool,
     last_emitted_lifecycle_counters: (u64, u64, u64, u64),
+    /// The stage's KV integration while a shutdown flush is still owed. The
+    /// worker keeps its own reference because the backend that owns the
+    /// integration may drop it before this scheduler.
+    shutdown_flush: Arc<Mutex<Option<Arc<KvStageIntegration>>>>,
+    /// When the stop in progress must be over; see the scheduler handle's
+    /// slot of the same name.
+    shutdown_deadline: Arc<Mutex<Option<Instant>>>,
+    /// Shutdown began: a panic after this point must not restart the loop,
+    /// or the thread joining this worker would wait forever.
+    stopping: bool,
+}
+
+fn scheduler_batch_attributes(
+    config: &skippy_protocol::BatchConfig,
+    batch_tuning: BatchTuning,
+    kind: skippy_protocol::BatchPolicyKind,
+    batch_platform: BatchPlatform,
+) -> [(String, serde_json::Value); 12] {
+    [
+        (
+            "skippy.scheduler.batch_policy".to_string(),
+            json!(kind.as_str()),
+        ),
+        (
+            "skippy.scheduler.batch_platform".to_string(),
+            json!(batch_platform.as_str()),
+        ),
+        (
+            "skippy.scheduler.batch_decode_window_us".to_string(),
+            json!(batch_tuning.decode_window.as_micros()),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_window_per_token_us".to_string(),
+            json!(batch_tuning.prefill_window_per_token.as_micros()),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_window_max_ms".to_string(),
+            json!(batch_tuning.prefill_window_max.as_millis()),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_prompts".to_string(),
+            json!(batch_tuning.prefill_prompts),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_wait".to_string(),
+            json!(batch_tuning.prefill_wait),
+        ),
+        (
+            "skippy.scheduler.batch_mixing".to_string(),
+            json!(batch_tuning.mixing),
+        ),
+        (
+            "skippy.scheduler.batch_wait_sessions".to_string(),
+            json!(batch_tuning.wait_sessions),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_chunk".to_string(),
+            json!(config.prefill_chunk.map(PrefillChunk::as_str)),
+        ),
+        (
+            "skippy.scheduler.batch_prefill_shared_tokens".to_string(),
+            json!(config.prefill_shared_tokens()),
+        ),
+        (
+            "skippy.scheduler.batch_checkpoint_align".to_string(),
+            json!(config.checkpoint_align),
+        ),
+    ]
 }
 
 impl IterationScheduler {
@@ -468,6 +570,11 @@ impl IterationScheduler {
         self.shared.max_direct_iteration_tokens
     }
 
+    /// Whether the active batch policy delegates step formation to `StepPlannerState`.
+    pub(crate) fn uses_step_planner(&self) -> bool {
+        self.shared.uses_step_planner
+    }
+
     pub(crate) fn new(
         runtime: Arc<Mutex<RuntimeState>>,
         config: &StageConfig,
@@ -492,6 +599,18 @@ impl IterationScheduler {
             config.prefill_coalesce_max_ms,
         );
         let batch_policy = batch_policy(config.batch.policy.unwrap_or_default(), batch_tuning);
+        let (step_planner, step_cost) = match StepPlannerState::for_policy(
+            batch_policy.kind(),
+            config.n_ubatch,
+            config.batch.stall_cap_ms,
+        ) {
+            Some(mut planner) => {
+                let cell = planner.publish_cost();
+                (Some(planner), Some(cell))
+            }
+            None => (None, None),
+        };
+        let uses_step_planner = step_planner.is_some();
         let pipeline_decode_groups = resolve_pipeline_decode_groups(
             env::var(PIPELINE_DECODE_GROUPS_ENV).ok().as_deref(),
             planned_pipeline_decode_groups,
@@ -532,7 +651,7 @@ impl IterationScheduler {
             .max(MIN_COMMAND_QUEUE_CAPACITY);
         telemetry.emit(
             "stage.scheduler_start",
-            BTreeMap::from([
+            [
                 ("skippy.scheduler.safe_mode".to_string(), json!(safe_mode)),
                 (
                     "skippy.scheduler.command_queue_capacity".to_string(),
@@ -551,62 +670,26 @@ impl IterationScheduler {
                     json!(mixed_prefill_decode),
                 ),
                 (
-                    "skippy.scheduler.batch_policy".to_string(),
-                    json!(batch_policy.kind().as_str()),
-                ),
-                (
-                    "skippy.scheduler.batch_platform".to_string(),
-                    json!(batch_platform.as_str()),
-                ),
-                (
-                    "skippy.scheduler.batch_decode_window_us".to_string(),
-                    json!(batch_tuning.decode_window.as_micros()),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_window_per_token_us".to_string(),
-                    json!(batch_tuning.prefill_window_per_token.as_micros()),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_window_max_ms".to_string(),
-                    json!(batch_tuning.prefill_window_max.as_millis()),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_prompts".to_string(),
-                    json!(batch_tuning.prefill_prompts),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_wait".to_string(),
-                    json!(batch_tuning.prefill_wait),
-                ),
-                (
-                    "skippy.scheduler.batch_mixing".to_string(),
-                    json!(batch_tuning.mixing),
-                ),
-                (
-                    "skippy.scheduler.batch_wait_sessions".to_string(),
-                    json!(batch_tuning.wait_sessions),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_chunk".to_string(),
-                    json!(config.batch.prefill_chunk.map(PrefillChunk::as_str)),
-                ),
-                (
-                    "skippy.scheduler.batch_prefill_shared_tokens".to_string(),
-                    json!(config.batch.prefill_shared_tokens()),
-                ),
-                (
-                    "skippy.scheduler.batch_checkpoint_align".to_string(),
-                    json!(config.batch.checkpoint_align),
-                ),
-                (
                     "skippy.scheduler.cache_policy".to_string(),
                     json!("weighted_lpm_aging_dfs_waiting_prefix"),
                 ),
-            ]),
+            ]
+            .into_iter()
+            .chain(scheduler_batch_attributes(
+                &config.batch,
+                batch_tuning,
+                batch_policy.kind(),
+                batch_platform,
+            ))
+            .collect(),
         );
         let (commands, receiver) = std_mpsc::sync_channel(command_queue_capacity);
         let direct_sessions = Arc::new(DirectSessions::default());
         let worker_direct_sessions = Arc::clone(&direct_sessions);
+        let shutdown_flush: Arc<Mutex<Option<Arc<KvStageIntegration>>>> = Arc::default();
+        let worker_shutdown_flush = Arc::clone(&shutdown_flush);
+        let shutdown_deadline: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let worker_shutdown_deadline = Arc::clone(&shutdown_deadline);
         // The worker outlives whatever constructs it, so its span hangs off
         // the process root rather than the setup section that starts it.
         let scheduler_span = ActiveSpan::start_under_process(
@@ -634,6 +717,7 @@ impl IterationScheduler {
                         pipeline_decode_groups,
                     ),
                     batch_policy,
+                    step_planner,
                     max_direct_iteration_tokens,
                     max_commands_per_turn: command_queue_capacity.min(MAX_COMMANDS_PER_TURN),
                     iteration_interval,
@@ -646,6 +730,9 @@ impl IterationScheduler {
                     last_served_direct: false,
                     last_served_cache_runtime: false,
                     last_emitted_lifecycle_counters: (0, 0, 0, 0),
+                    shutdown_flush: worker_shutdown_flush,
+                    shutdown_deadline: worker_shutdown_deadline,
+                    stopping: false,
                 }
                 .run();
             })
@@ -656,11 +743,81 @@ impl IterationScheduler {
             shared: Arc::new(IterationSchedulerShared {
                 commands,
                 max_direct_iteration_tokens,
+                uses_step_planner,
                 direct_sessions,
                 owner_count: AtomicUsize::new(1),
                 worker: Mutex::new(Some(worker)),
+                shutdown_flush,
+                shutdown_deadline,
+                step_cost,
             }),
         })
+    }
+
+    /// Hand the worker the stage's KV integration for its shutdown flush, and
+    /// the integration the step policy's cost model, with which it prices a
+    /// restore. Call it before the owner of the integration can go away; a
+    /// worker that already stopped keeps nothing from this call.
+    pub(crate) fn set_shutdown_flush(&self, kv: Option<Arc<KvStageIntegration>>) {
+        if let (Some(kv), Some(step_cost)) = (&kv, &self.shared.step_cost) {
+            kv.set_step_cost(Arc::clone(step_cost));
+        }
+        let mut slot = self
+            .shared
+            .shutdown_flush
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = kv;
+    }
+
+    /// Stop the worker and wait up to `timeout` for it to finish its shutdown
+    /// flush and exit. Once the worker publishes the stop's deadline the wait
+    /// ends there when that is sooner: the flush, the durable writer's drain
+    /// and this join share one budget. False when the worker is still running.
+    pub(crate) fn shutdown_and_join(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.shared.commands.try_send(SchedulerCommand::Shutdown) {
+                // A disconnected queue means the worker already left its loop.
+                Ok(()) | Err(std_mpsc::TrySendError::Disconnected(_)) => break,
+                Err(std_mpsc::TrySendError::Full(_)) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        let mut worker = self
+            .shared
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match worker.as_ref() {
+                None => return true,
+                Some(handle) if handle.is_finished() => {
+                    let _ = worker.take().map(JoinHandle::join);
+                    return true;
+                }
+                Some(_) => {
+                    if Instant::now() >= self.stop_deadline(deadline) {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// When a wait for the worker that began its stop must end: the sooner of
+    /// `outer` and the deadline the worker published for its shutdown flush.
+    fn stop_deadline(&self, outer: Instant) -> Instant {
+        self.shared
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_or(outer, |published| outer.min(published))
     }
 
     pub(super) fn generate(
@@ -835,6 +992,7 @@ impl IterationScheduler {
 
     /// Submit one iteration. Every chunk of a prompt passes the same
     /// [`IterationWork::Prompt`], so the batch policy can order prompts.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_iteration_on(
         &self,
@@ -863,6 +1021,69 @@ impl IterationScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_iteration_with_meta(
+        &self,
+        channel: &DirectIterationChannel,
+        session_id: &str,
+        token_ids: &[i32],
+        positions: &[i32],
+        sampling: Option<&SamplingConfig>,
+        sample_last: bool,
+        work: IterationWork,
+        step_meta: StepRequestMeta,
+        deadline: Option<Instant>,
+        cancellation: Option<&skippy_inference_api::CancellationToken>,
+    ) -> InferenceResult<SchedulerIterationOutcome> {
+        self.execute_iteration_with_meta_and_before_execute(
+            channel,
+            session_id,
+            token_ids,
+            positions,
+            sampling,
+            sample_last,
+            work,
+            step_meta,
+            deadline,
+            cancellation,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_iteration_with_meta_and_before_execute(
+        &self,
+        channel: &DirectIterationChannel,
+        session_id: &str,
+        token_ids: &[i32],
+        positions: &[i32],
+        sampling: Option<&SamplingConfig>,
+        sample_last: bool,
+        work: IterationWork,
+        step_meta: StepRequestMeta,
+        deadline: Option<Instant>,
+        cancellation: Option<&skippy_inference_api::CancellationToken>,
+        before_execute: Option<DirectBeforeExecute>,
+    ) -> InferenceResult<SchedulerIterationOutcome> {
+        self.execute_direct_iteration(
+            channel,
+            session_id,
+            None,
+            token_ids,
+            positions,
+            sampling,
+            None,
+            sample_last,
+            work,
+            step_meta,
+            deadline,
+            cancellation,
+            before_execute,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_iteration_on_with_before_execute(
         &self,
         channel: &DirectIterationChannel,
@@ -886,9 +1107,11 @@ impl IterationScheduler {
             None,
             sample_last,
             work,
+            StepRequestMeta::default(),
             deadline,
             cancellation,
             before_execute,
+            None,
         )
     }
 
@@ -902,6 +1125,7 @@ impl IterationScheduler {
         sampling: Option<&SamplingConfig>,
         input: Option<ActivationFrame>,
         sample_last: bool,
+        reservation: Option<StageReservation>,
     ) -> InferenceResult<SchedulerIterationOutcome> {
         let channel = self.direct_iteration_channel();
         self.execute_direct_iteration(
@@ -914,9 +1138,11 @@ impl IterationScheduler {
             input,
             sample_last,
             IterationWork::Generation,
+            StepRequestMeta::default(),
             None,
             None,
             None,
+            reservation,
         )
     }
 
@@ -933,9 +1159,11 @@ impl IterationScheduler {
         input: Option<ActivationFrame>,
         sample_last: bool,
         work: IterationWork,
+        step_meta: StepRequestMeta,
         deadline: Option<Instant>,
         cancellation: Option<&skippy_inference_api::CancellationToken>,
         before_execute: Option<DirectBeforeExecute>,
+        reservation: Option<StageReservation>,
     ) -> InferenceResult<SchedulerIterationOutcome> {
         validate_direct_iteration(
             token_ids,
@@ -955,10 +1183,12 @@ impl IterationScheduler {
                 sample_last,
                 selected_tokens: None,
                 work,
+                step_meta,
                 deadline,
                 cancellation: cancellation.cloned(),
                 before_execute,
                 enqueued_at: Instant::now(),
+                reservation,
                 reply: channel.reply.clone().into(),
             })),
             WhenQueueFull::Wait {
@@ -1049,9 +1279,54 @@ impl Drop for IterationScheduler {
             Ok(mut worker) => worker.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
-        if let Some(worker) = worker {
-            let _ = worker.join();
+        let Some(worker) = worker else {
+            return;
+        };
+        // A worker that published its stop's deadline is waited for until
+        // then and no longer: past it the flush is over by its own bound, and
+        // the handle is dropped rather than joined. A worker that published
+        // none is joined as before.
+        loop {
+            if worker.is_finished() {
+                let _ = worker.join();
+                return;
+            }
+            let published = self
+                .shared
+                .shutdown_deadline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some_and(|deadline| Instant::now() >= deadline);
+            if published {
+                tracing::warn!(
+                    "stage scheduler outlived its shutdown flush deadline; the worker is detached"
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+/// The scheduler handle an unload stops through: it sends the shutdown the
+/// worker answers with its prefix flush, and waits for that worker.
+#[derive(Clone)]
+pub struct StageShutdown(IterationScheduler);
+
+impl StageShutdown {
+    pub(crate) fn new(scheduler: IterationScheduler) -> Self {
+        Self(scheduler)
+    }
+
+    /// Stop the worker and wait up to `timeout` for its shutdown flush and
+    /// exit. The wait ends sooner when the worker publishes the stop's
+    /// deadline (`kv_cache.persistence.shutdown_flush.timeout_ms`, 5 s by
+    /// default) and it arrives first, so the flush, the durable writer's
+    /// drain and this join share one budget. False when the worker is still
+    /// running: the last handle's drop then detaches it once that deadline
+    /// has passed, or joins it when it published none.
+    pub fn flush_and_join(&self, timeout: Duration) -> bool {
+        self.0.shutdown_and_join(timeout)
     }
 }
 
@@ -1060,7 +1335,9 @@ impl SchedulerWorker {
         // A panic must not end the worker: every later request would find a
         // disconnected command channel and never reach the runtime lock's
         // recovery. Fail the work that was in flight, then keep serving the
-        // commands the panic never touched.
+        // commands the panic never touched. After a shutdown began there is
+        // nothing left to serve, and the thread joining this worker waits
+        // for it to leave.
         while catch_unwind(AssertUnwindSafe(|| self.run_loop())).is_err() {
             if let Some(telemetry) = self.telemetry.as_ref() {
                 telemetry.emit(
@@ -1075,7 +1352,94 @@ impl SchedulerWorker {
                 "iteration scheduler worker panicked",
             ));
             self.cache_runtime_queue.clear();
+            if self.stopping {
+                break;
+            }
         }
+    }
+
+    /// The stop every exit shares: flush the hot resident prefixes once, on
+    /// this thread, before the requests in flight are failed and the runtime
+    /// is released with them.
+    ///
+    /// One deadline bounds the whole stop. It is published here, before any
+    /// work, so the durable writer's drain and every join that follows wait
+    /// for what remains of it rather than for bounds of their own. The flush
+    /// holds the runtime lock only per step: the plan is copied out under one
+    /// short hold, and each capture then advances one bounded step per hold,
+    /// with the durable tier consulted and the pauses between refused steps
+    /// taken outside it.
+    fn begin_shutdown(&mut self) {
+        self.stopping = true;
+        let kv = self
+            .shutdown_flush
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(kv) = kv else {
+            return;
+        };
+        let Some(limits) = kv.shutdown_flush_limits() else {
+            return;
+        };
+        let started = Instant::now();
+        let deadline = started + limits.timeout;
+        *self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
+        kv.set_shutdown_deadline(deadline);
+        let mut flush = {
+            let mut runtime = lock_runtime(&self.runtime);
+            ShutdownFlush::plan(kv, &mut runtime, started, deadline)
+        };
+        // Ordering the entries asks the durable tier which a record covers.
+        flush.rank();
+        // Measuring reads the resident pages the capture will copy, so it
+        // runs under the lock as well, in capture order and in one pass.
+        while !flush.finished() && Instant::now() < deadline {
+            let Some(mut runtime) = try_lock_runtime(&self.runtime) else {
+                thread::sleep(SHUTDOWN_STEP_RETRY);
+                continue;
+            };
+            flush.measure(&mut runtime);
+            break;
+        }
+        while !flush.finished() && Instant::now() < deadline {
+            let Some(mut runtime) = try_lock_runtime(&self.runtime) else {
+                thread::sleep(SHUTDOWN_STEP_RETRY);
+                continue;
+            };
+            flush.offer(&mut runtime);
+            // The flush's captures are shutdown captures: the step policy
+            // admits them over the prompts still waiting. When it forms no
+            // plan at all the step runs unpriced, as a stage without a step
+            // policy runs it, so the stop stays bounded either way.
+            let limits = self.batch_limits();
+            let ran = step_prefix_capture(
+                self.step_planner.as_mut(),
+                &mut runtime,
+                &self.direct_iterations,
+                limits,
+            )
+            .is_some()
+                || runtime.run_prefix_capture_step().is_some();
+            let progressed = ran && flush.resolve();
+            drop(runtime);
+            flush.resolve_stopped();
+            // A step that copied nothing laid the capture out or found the
+            // writer's queue full; the lock is free while the next one waits.
+            if !progressed {
+                thread::sleep(SHUTDOWN_STEP_RETRY);
+            }
+        }
+        if !flush.finished()
+            && let Some(mut runtime) = try_lock_runtime(&self.runtime)
+        {
+            runtime.cancel_prefix_captures();
+        }
+        flush.time_out();
+        flush.finish();
     }
 
     fn run_loop(&mut self) {
@@ -1090,12 +1454,16 @@ impl SchedulerWorker {
             for _ in 0..self.max_commands_per_turn {
                 match self.commands.try_recv() {
                     Ok(SchedulerCommand::Shutdown) => {
+                        self.begin_shutdown();
                         self.fail_all(InferenceError::backend("iteration scheduler stopped"));
                         return;
                     }
                     Ok(command) => self.handle_command(command),
                     Err(std_mpsc::TryRecvError::Empty) => break,
-                    Err(std_mpsc::TryRecvError::Disconnected) => return,
+                    Err(std_mpsc::TryRecvError::Disconnected) => {
+                        self.begin_shutdown();
+                        return;
+                    }
                 }
             }
             if self.requests.is_empty()
@@ -1691,7 +2059,7 @@ impl SchedulerWorker {
             }
         }
         for request in self.direct_iterations.drain(..) {
-            request.reply.send(Err(error.clone()));
+            request.fail(error.clone());
         }
     }
 
@@ -1835,6 +2203,9 @@ fn stage_recurrent_bytes_per_native_sequence(config: &StageConfig) -> u64 {
     };
     let start = usize::try_from(config.layer_start).unwrap_or(usize::MAX);
     let end = usize::try_from(config.layer_end).unwrap_or(usize::MAX);
+    // Indexed by stored layer, each entry counting every execution of that
+    // layer, so this range is the stage's whole recurrent state: a looped
+    // model's core blocks keep state at each of their passes.
     meta.recurrent_bytes_per_native_sequence_by_layer()
         .get(start..end)
         .unwrap_or_default()

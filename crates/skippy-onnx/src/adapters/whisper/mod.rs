@@ -2,6 +2,8 @@
 
 mod audio;
 #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
+mod native_review;
+#[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
 mod review_scores;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,115 +199,55 @@ impl Whisper {
         check_cancel(cancel)?;
         self.validate_request(language, max_output_tokens)?;
         let samples = audio::decode_wav(wav)?;
-        let features = audio::log_mel_with_threads(&samples, cancel, self.frontend_threads)?;
+        self.transcribe_validated(&samples, language, max_output_tokens, cancel)
+    }
+
+    #[cfg(feature = "live-transcription")]
+    pub(super) fn transcribe_pcm(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        max_output_tokens: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Transcription> {
+        check_cancel(cancel)?;
+        self.validate_request(language, max_output_tokens)?;
+        anyhow::ensure!(
+            samples.len() <= audio::SAMPLES,
+            "Whisper input exceeds 30 seconds"
+        );
+        self.transcribe_validated(samples, language, max_output_tokens, cancel)
+    }
+
+    fn transcribe_validated(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        max_output_tokens: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Transcription> {
+        let features = audio::log_mel_with_threads(samples, cancel, self.frontend_threads)?;
         check_cancel(cancel)?;
         #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
-        let mut review = None;
-        #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
-        let mut uncertain_opening = false;
-        #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
-        let features = if let Some(worker) = &self.native
-            && (language != "auto" || worker.supports_selection())
-        {
-            let automatic = language == "auto";
-            let prefix = if automatic {
-                self.generation.prefix_tokens(self.generation.start)
-            } else {
-                self.generation.prefix(language)?
-            };
-            // Ask the original decoder to check an exceptionally sparse
-            // result, while honoring the caller's requested token limit.
-            let seconds = samples.len() / audio::SAMPLE_RATE;
-            let minimum_completion = if seconds >= 4 {
-                seconds.min(max_output_tokens)
-            } else {
-                0
-            };
-            match worker.run(
-                features,
-                &prefix,
-                automatic,
-                max_output_tokens,
-                minimum_completion,
-                cancel,
-            )? {
-                service::Outcome::Tokens(result) => {
-                    let detected = match result.selected {
-                        Some(token) => self.generation.language_name(token)?.to_owned(),
-                        None => language.to_owned(),
-                    };
-                    return self.finish(result.tokens, detected, cancel);
-                }
-                service::Outcome::Review {
-                    candidate,
-                    features,
-                } => {
-                    let detected = match candidate.selected {
-                        Some(token) => self.generation.language_name(token)?.to_owned(),
-                        None => language.to_owned(),
-                    };
-                    review = Some((candidate.tokens, detected, candidate.review));
-                    features
-                }
-                service::Outcome::Uncertain(features) => {
-                    uncertain_opening = true;
-                    features
-                }
-                service::Outcome::Fallback(features) => features,
-            }
-        } else {
-            features
+        let native_review::Pending {
+            features,
+            candidate: review,
+            uncertain_opening,
+        } = match self.run_native(features, samples.len(), language, max_output_tokens, cancel)? {
+            native_review::Attempt::Complete(result) => return Ok(result),
+            native_review::Attempt::Pending(pending) => pending,
         };
         #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
-        let reference_review = if let Some(worker) = &self.reference_review
-            && let Some((candidate, detected, reason)) = &review
-            && *reason != crate::execution::packed_sequence::Review::Completion
-            && candidate.len() < max_output_tokens
-        {
-            let prefix = self.generation.prefix(detected)?;
-            match worker.run(
-                features.clone(),
-                &prefix,
-                false,
-                max_output_tokens,
-                0,
-                cancel,
-            )? {
-                service::Outcome::Tokens(result) if result.tokens.len() < max_output_tokens => {
-                    Some(result.tokens)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let reference_review =
+            self.reference_tokens(&features, review.as_ref(), max_output_tokens, cancel)?;
         let (encoder, decoder) = (&mut self.encoder, &mut self.decoder);
         #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
-        let mut original_review = false;
-        #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
-        let (encoder, decoder) = if (review.is_some() || uncertain_opening)
-            && let Some(cpu) = &mut self.cpu_retry
-        {
-            match cpu.sessions() {
-                Ok(sessions) => {
-                    original_review = true;
-                    if uncertain_opening {
-                        tracing::trace!(target: "mesh_onnx::execution::packed_sequence::service",
-                            "uncertain opening retried with original CPU graphs");
-                    } else {
-                        tracing::trace!(target: "mesh_onnx::execution::packed_sequence::service",
-                            "review retry uses original CPU graphs");
-                    }
-                    sessions
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "CPU review graphs unavailable");
-                    (encoder, decoder)
-                }
-            }
-        } else {
-            (encoder, decoder)
-        };
+        let ((encoder, decoder), original_review) = native_review::sessions(
+            (encoder, decoder),
+            self.cpu_retry.as_mut(),
+            review.is_some(),
+            uncertain_opening,
+        );
         let encoder_outputs = encoder.run(ort::inputs!["input_features" => Tensor::from_array(([1, audio::MELS, audio::FRAMES], features))?])?;
         let hidden = encoder_outputs
             .get("last_hidden_state")
@@ -315,29 +257,16 @@ impl Whisper {
             bail!("invalid Whisper Tiny encoder output: expected finite [1, 1500, 384]");
         }
         #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
-        let reviewed_prefix = if original_review
-            && let Some((candidate, candidate_language, _)) = &review
-            && candidate.len() < max_output_tokens
-        {
-            match review_scores::resume_greedy(
-                decoder,
-                &self.generation,
-                hidden,
-                language,
-                candidate,
-                candidate_language,
-                cancel,
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    check_cancel(cancel)?;
-                    tracing::debug!(%error, "CPU review could not verify the transcript prefix");
-                    None
-                }
-            }
-        } else {
-            None
+        let review_decode = native_review::OriginalDecoder {
+            generation: &self.generation,
+            hidden,
+            requested_language: language,
+            max_output_tokens,
+            cancel,
+            available: original_review,
         };
+        #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
+        let reviewed_prefix = review_decode.resume(decoder, review.as_ref())?;
         #[cfg(not(all(feature = "coreml", target_os = "macos", target_arch = "aarch64")))]
         let reviewed_prefix = None;
         let (mut state, mut next, detected_language, mut text_tokens) = match reviewed_prefix {
@@ -361,60 +290,13 @@ impl Whisper {
             }
         }
         #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
-        if let Some((candidate, candidate_language, reason)) = review
-            && candidate_language == detected_language
-        {
-            if service::prefer_complete_candidate(&candidate, &text_tokens) {
-                tracing::trace!(target: "mesh_onnx::execution::packed_sequence::service", "using complete native transcript after a shorter retry");
-                text_tokens = candidate;
-            } else if original_review
-                && reason != crate::execution::packed_sequence::Review::Completion
-                && candidate.len() < max_output_tokens
-                && text_tokens.len() < max_output_tokens
-            {
-                match review_scores::prefer_native(
-                    decoder,
-                    &self.generation,
-                    hidden,
-                    &detected_language,
-                    (&candidate, &text_tokens),
-                    reason,
-                    cancel,
-                ) {
-                    Ok(true) => {
-                        tracing::trace!(target: "mesh_onnx::execution::packed_sequence::service", "original decoder preferred the complete native transcript");
-                        text_tokens = candidate;
-                    }
-                    Ok(false) => {}
-                    Err(error) => tracing::debug!(%error, "review transcript scoring unavailable"),
-                }
-            }
-            if original_review
-                && let Some(reference) = reference_review
-                && text_tokens.len() < max_output_tokens
-                && reference.len() * 4 >= text_tokens.len() * 3
-            {
-                match review_scores::reference_breaks_local_tie(
-                    decoder,
-                    &self.generation,
-                    hidden,
-                    &detected_language,
-                    (&reference, &text_tokens),
-                    cancel,
-                ) {
-                    Ok(true) => {
-                        tracing::trace!(target: "mesh_onnx::execution::packed_sequence::service",
-                            "using packed CPU transcript after an original-decoder near tie");
-                        text_tokens = reference;
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        check_cancel(cancel)?;
-                        tracing::debug!(%error, "packed CPU transcript comparison unavailable");
-                    }
-                }
-            }
-        }
+        review_decode.choose(
+            decoder,
+            review,
+            reference_review,
+            &detected_language,
+            &mut text_tokens,
+        )?;
         drop(encoder_outputs);
         self.finish(text_tokens, detected_language, cancel)
     }
@@ -927,6 +809,9 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "live-transcription"))]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {

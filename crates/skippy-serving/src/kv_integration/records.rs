@@ -1,7 +1,52 @@
 use skippy_runtime::ActivationFrame;
 
+use super::CaptureAdmission;
 use crate::kv_proto::{KvPageManifest, PageIdentity};
 use skippy_cache::{CacheBytesReconstructStats, CacheDedupeStats, ExactStatePayloadKind};
+
+/// Combined eviction priority for exact-state entries, lower evicted first:
+/// request tier outranks capture class, and within a tier a session's
+/// post-decode continuations leave before shared prefill boundaries sibling
+/// requests still reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExactStateRetentionPriority {
+    tier: skippy_inference_api::InferenceRequestTier,
+    capture: CaptureAdmission,
+}
+
+impl ExactStateRetentionPriority {
+    pub const fn new(
+        tier: skippy_inference_api::InferenceRequestTier,
+        capture: CaptureAdmission,
+    ) -> Self {
+        Self { tier, capture }
+    }
+
+    pub const fn tier(self) -> skippy_inference_api::InferenceRequestTier {
+        self.tier
+    }
+
+    pub const fn capture(self) -> CaptureAdmission {
+        self.capture
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        let capture_bit = match self.capture {
+            CaptureAdmission::Continuation => 0,
+            CaptureAdmission::BestEffort => 1,
+        };
+        (self.tier.priority() << 1) | capture_bit
+    }
+}
+
+impl Default for ExactStateRetentionPriority {
+    fn default() -> Self {
+        Self::new(
+            skippy_inference_api::InferenceRequestTier::Local,
+            CaptureAdmission::Continuation,
+        )
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PrefillKvIdentity {
@@ -12,13 +57,27 @@ pub struct PrefillKvIdentity {
 }
 
 impl PrefillKvIdentity {
-    /// Eviction order for entries recorded under this identity: the tier
-    /// priority of the request class its cache namespace was built for.
-    pub fn retention_priority(&self) -> u64 {
+    /// Request tier its cache namespace was built for.
+    pub fn request_tier(&self) -> skippy_inference_api::InferenceRequestTier {
         let namespace = Some(self.identity.chat_template_id.as_str()).filter(|ns| !ns.is_empty());
-        skippy_inference_api::InferenceRequestClass::from_cache_namespace(namespace)
-            .tier()
-            .priority()
+        skippy_inference_api::InferenceRequestClass::from_cache_namespace(namespace).tier()
+    }
+
+    /// Eviction order for resident entries recorded under this identity: the
+    /// tier priority of the request class its cache namespace was built for.
+    pub fn retention_priority(&self) -> u64 {
+        self.request_tier().priority()
+    }
+
+    /// Eviction order for exact-state entries, lower first: request tier
+    /// outranks capture class, and within a tier a session's post-decode
+    /// continuations leave before shared prefill boundaries sibling requests
+    /// still reuse.
+    pub fn exact_state_retention_priority(
+        &self,
+        capture: CaptureAdmission,
+    ) -> ExactStateRetentionPriority {
+        ExactStateRetentionPriority::new(self.request_tier(), capture)
     }
 }
 
@@ -198,6 +257,65 @@ mod resident_miss_reason_tests {
                 reason
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod exact_state_retention_priority_tests {
+    use super::{CaptureAdmission, ExactStateRetentionPriority, PrefillKvIdentity};
+    use skippy_inference_api::{InferenceRequestClass, InferenceRequestTier};
+
+    fn identity(namespace: Option<String>) -> PrefillKvIdentity {
+        let mut id = crate::kv_proto::PageIdentity::default();
+        if let Some(namespace) = namespace {
+            id.chat_template_id = namespace;
+        }
+        PrefillKvIdentity {
+            identity: id,
+            page_id: String::new(),
+            namespace: String::new(),
+            token_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tier_outranks_capture_class_and_shared_boundaries_outrank_continuations() {
+        let ordered = [
+            (InferenceRequestTier::Mesh, CaptureAdmission::Continuation),
+            (InferenceRequestTier::Mesh, CaptureAdmission::BestEffort),
+            (
+                InferenceRequestTier::Trusted,
+                CaptureAdmission::Continuation,
+            ),
+            (InferenceRequestTier::Trusted, CaptureAdmission::BestEffort),
+            (InferenceRequestTier::Local, CaptureAdmission::Continuation),
+            (InferenceRequestTier::Local, CaptureAdmission::BestEffort),
+        ]
+        .map(|(tier, capture)| ExactStateRetentionPriority::new(tier, capture));
+
+        for pair in ordered.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} < {:?}", pair[0], pair[1]);
+            assert!(pair[0].as_u64() < pair[1].as_u64());
+        }
+
+        let mesh_shared = identity(
+            InferenceRequestClass::new(InferenceRequestTier::Mesh, true).cache_namespace(None),
+        )
+        .exact_state_retention_priority(CaptureAdmission::BestEffort);
+        let trusted_cont = identity(
+            InferenceRequestClass::new(InferenceRequestTier::Trusted, false).cache_namespace(None),
+        )
+        .exact_state_retention_priority(CaptureAdmission::Continuation);
+        let local_cont =
+            identity(None).exact_state_retention_priority(CaptureAdmission::Continuation);
+        let local_shared =
+            identity(None).exact_state_retention_priority(CaptureAdmission::BestEffort);
+
+        assert!(mesh_shared < trusted_cont);
+        assert!(trusted_cont < local_cont);
+        assert!(local_cont < local_shared);
+        assert_eq!(local_cont.tier(), InferenceRequestTier::Local);
+        assert_eq!(local_cont.capture(), CaptureAdmission::Continuation);
     }
 }
 

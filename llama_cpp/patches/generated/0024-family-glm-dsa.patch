@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/glm-dsa.cpp b/src/models/glm-dsa.cpp
-index 998a8f98f870c2e9806d52c8647b2f355d0e492d..1b2f2e3453ac0931ed65dbea5b2038c76df127f6 100644
+index c27a61999b6aef4c6a4ed7b2eaa8ab5b17284e36..f541d8203e6476cdf92acc971cb2415414454153 100644
 --- a/src/models/glm-dsa.cpp
 +++ b/src/models/glm-dsa.cpp
 @@ -308,6 +308,8 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
@@ -21,7 +21,7 @@ index 998a8f98f870c2e9806d52c8647b2f355d0e492d..1b2f2e3453ac0931ed65dbea5b2038c7
          ggml_tensor * inpSA = inpL;
  
          // norm
-@@ -521,6 +523,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
+@@ -520,6 +522,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
  
          // input for next layer
          inpL = cur;

@@ -13,24 +13,26 @@ A rule entry — here or in `AGENTS.md` — is not complete until it names:
 
 ---
 
-## 0. Current phase: isolate the boundaries with clang-tidy; defer the strong types
+## 0. Current phase: enforce strong types in core and Rust; isolate boundaries with clang-tidy
 
-**Policy for the next ports.** No new strong types are introduced for now, except where a code change
-closes a P0 and that change is not a type (the pool's capacity label, classifier-head detection), and
-except a rung-1 fix for a reviewed defect (`WorkloadFailure` for P1-2). The type designs stay
-deferred otherwise. The
-ladder in §1 stays the long-term order and the reason the type designs exist; the immediate mechanism
-is clang-tidy, used to do one thing well: **keep the llama and Rust boundaries where they are**, so that
-every native call, native type and native header lives in `src/llama`, `include/llama`, `tools`,
-`benchmarks` and `skippy-sys/cpp`, and nowhere else.
+**Active policy (Wave 2–3 onwards).** Pure C++23 domain modules in `skippy_api/include/` and Rust
+crates in `crates/` enforce Rung 1–2 strong types immediately: `private` constructors with fallible
+`make()` or `NonZero*` invariants, zero `-1`/`0` sentinels, zero `bool` outcome or capacity returns,
+zero `is_*_arch` family booleans, and zero dead error enumerators. Only legacy C-ABI wrappers whose
+types are pinned by `docs/TYPE_DESIGN.md` await their scheduled cutover card; new core and Rust
+modules never defer strong types. Alongside Rung 1–2 types, `clang-tidy` keeps **the llama, Laya,
+and Rust boundaries where they are**, so that every native call, native type and native header lives
+in `src/llama`, `include/llama`, `src/laya`, `tools`, `benchmarks` and `skippy-sys/cpp`, and nowhere
+else.
 
 - `skippy-boundary-isolation` (tree-wide) rejects a native include, a native call, or a native type
   outside those directories. The core keeps compiling without llama by construction, not by the test
   link happening to fail.
 - The boundary checks (§5) run only inside those directories through their own `.clang-tidy`; the
-  migration checks run everywhere.
-- When the type designs are picked up again (`docs/TYPE_DESIGN.md`, `skippy-ownership-design.md`),
-  each type replaces a check or a rule here; the check is deleted in the same commit, per §1.
+  migration checks run everywhere at zero tidy debt (`WarningsAsErrors: '*'` in
+  `skippy_api/.clang-tidy`).
+- As legacy C-ABI wrappers cut over to `docs/TYPE_DESIGN.md`, each new strong type replaces the
+  check or prose rule it supersedes; the check is deleted in the same commit, per §1.
 
 ## 1. The enforcement ladder
 
@@ -137,7 +139,7 @@ A type that is none of these (a copyable class holding a raw pointer, a struct w
 - **Results live in C++-owned, object-local storage and cross the bridge as views, never as copies.** Session scratch (`tokens_`, `embedding_`, `scores_`) and the plan arena are sized once and reused; Rust reads them through `&[T]`/`&[u8]` and copies only when the caller asks (`to_vec()`). The per-call copies in today's bridge (`tokens.push_back`, normalise-into-caller-buffer, hex `String`s) go. A C++-side convenience that fills a caller buffer may exist for C++ callers; it is not the bridge surface.
 - **Nothing from cxx is stored.** `rust::Str`, `rust::Slice`, `rust::Vec&` are consumed within the call that received them; the bridge copies or converts, never keeps.
 - **Threading is declared per type, once.** Every owner states its thread model in its header comment in these words: *not thread-affine; serialise calls* (→ `unsafe impl Send`, no `Sync`), *immutable after construction* (→ `Send + Sync`), or *single-threaded, owner serialises* (→ neither). The bridge's `unsafe impl Send` list must match that declaration type-for-type; a type missing from one list is a rule violation (`StagedModel`/`StagedSession`/`StageChainHandle` today).
-- **Destruction order is encoded, not remembered.** Members that depend on another are declared after it, with the one-line comment that says so (`idle_contexts_` after `model_`; `backend_` first in `NativeRuntime`). Every owner's destructor is `noexcept` and complete; there is no fallible `close()`.
+- **Destruction order is encoded, not remembered.** Members that depend on another are declared after it, with the one-line comment that says so (`idle_contexts_` after `model_`; `backend_` first in `NativeRuntime`; `configs_` after `pinned_` in `PlanLease`). Every owner's destructor is `noexcept` and complete; there is no fallible `close()`.
 - **No exceptions cross the surface.** Every public function is `noexcept` and returns a result, or returns `expected<T, Failure<Code>>` / `expected<void, Failure<Code>>` and is not `noexcept`. The bridge is the exception barrier; nothing above it may assume one. (*Check at the boundary:* `skippy-bridge-barrier`, `skippy-no-alloc-in-oom-handler`.)
 - **A native failure code cannot be constructed without its message.**
   (pattern: `WorkloadFailure::native`, pattern: `LoadFailure`.) Two
@@ -169,11 +171,19 @@ Each rule names its type; the types are specified in `docs/TYPE_DESIGN.md` and l
 - **Admission is a type.** Anything llama will assert on (batch size vs `n_ubatch`, sequence count vs `n_seq_max`) is checked by a function that returns the only type the native call accepts (`BatchLimit::admit → AdmittedBatch`; `run_pass(const AdmittedBatch&)`). A field that "should be checked" (`batch_limit_`) is not a rule.
 - **A native getter with a non-zero default, a padded value, or a sentinel is read in exactly one place, behind a type that records what it means.** `n_cls_out` (defaults to 1) → `std::optional<ClassifierHead>` detected from the tensor table; `n_ctx` (padded to 256) → `ContextCapacity`. The pure tables (`classify`) take `optional`/structural facts only and never a family. *Boundary check:* `skippy-single-call-site`.
 - **Presence is structural, not nominal.** Whether a model has a head, a frontier, a pooling mode is decided by the tensor table or the plan, never by an architecture-name table. `ModelFamily` is a Rust-facing label and never appears in a classification decision.
+- **Every error enumerator is live, and planners carry no sentinels or family booleans.** Every failure enum enumerator must have a reachable producer and a test assertion, capacity or backpressure failures use a typed enum or `std::expected` (never `bool`), and shared planners use `std::optional` and structural facts instead of `-1` or `0` sentinels or model-family `bool` flags (anti-pattern: `is_inkling_arch`; duplicate pool anti-pattern: `VerifyCheckpointPool`).
+  Rung 1 (typed outcomes, `std::optional`, structural facts) + Rung 4 (reachability and rules-consistency tests); artefact: `include/events.h`, `include/stage_execution.h`, `include/mtp_draft.h`, `include/activation_layout.h`, `include/checkpoint_pool.h`, `tests/rules_consistency_test.cpp`; proof: `tests/events_test.cpp`, `tests/stage_execution_test.cpp`, `tests/mtp_draft_test.cpp`, `tests/activation_layout_test.cpp`, `tests/checkpoint_pool_test.cpp`, `RulesConsistency.AntiPatternSymbolsAreGoneFromSources`.
+  Would have caught: `Mesh-LLM/skippy#517` (dead failure enumerators, `-1`/`0` planner sentinels, `is_inkling_arch` family boolean, `bool` capacity/backpressure returns, and duplicate `VerifyCheckpointPool` state).
+- **Mark every pure factory, query, admission, and fallible/outcome-returning function `[[nodiscard]]` (C++23) or `#[must_use]` (Rust).** Silently discarding a constructed value, status, capacity decision, or `std::expected` / `Result` turns a rejected operation into a silent drop; annotating the declaration makes ignored outcomes a compile error under `-Werror` / `-D warnings`.
+  Rung 2 (compiler-enforced at every call site under `-Werror` / `-D warnings`); artefact: `[[nodiscard]]` on pure C++23 declarations in `skippy_api/include/` and `#[must_use]` on Rust declarations in `crates/`; proof: `-Werror` compilation of `skippy_api/` and `cargo clippy -- -D warnings`.
+  Would have caught: `Mesh-LLM/skippy#517` (discardable pure factories, queries, and fallible/outcome returns lacking `[[nodiscard]]` / `#[must_use]`).
 - **Views over raw pointers, everywhere we can.** `std::span`, `std::string_view`, references and `std::reference_wrapper` are the vocabulary; a raw pointer may appear in exactly two places: inside an owning cell (`unique_ptr`, `AtomicOwned`) and in the C struct the ABI defines, produced by one `native()` function. A native call that returns a pointer becomes a span or `nullopt` in the same statement. (*Check, tree-wide:* `skippy-no-raw-pointer`; ABI PODs and `native` are allow-listed by name.)
 - **The ABI gets views too.** Where the C ABI takes `const char*` for bytes the planner hands out as `(offset, length)`, the fix is an upstream-shaped patch (`skippy_bytes_ref`, `skippy_runtime_config_v2`) with an `UPSTREAM.md` entry and a `blocked-upstream` row, not a string type in the façade. Until it lands, the arena-terminated fallback is feature-tested on the ABI version macro with a test that flags when it can go.
 - **Integer width changes go through `narrow<To>()` (→ `optional`) or `checked_mul`/`checked_add`.** A `static_cast` between integer types is allowed only in `narrow.h`, on a constant that fits, or with `// bounded by <the proof>` on the line. *Boundary check:* `skippy-explicit-narrowing`; flags `-Wconversion -Wsign-conversion` everywhere.
 - **Bytes from a file decode through `WireScalar`.** `Reader::read` is constrained to integral/floating types, swaps on big-endian hosts, and file integers become enums only through a bounded `parse` that returns `optional`. `static_assert(sizeof(std::size_t) >= 8)` where the parser assumes a 64-bit address space.
 - **A member that returns something borrowing `*this` is `&`-qualified, and its `&&` overload is deleted with a reason.** (`LlamaBackend::plan_model_stages`, `PlanLease::configs`.) A temporary cannot hand out a view; this is the one borrow fact C++ can state, so it states it.
+  Rung 2: `tests/type_contracts_test.cpp`; proof: the `PlanLease` pins (`ConfigsOfTemporary`, the by-value `span` return).
+  Would have caught: the public `configs` field at `535d1f61` (AGENTS.md, "A pin declared before what it pins dies first").
 - **Out of memory is a code, never text.** `Failure<Code>::out_of_memory()` allocates nothing; the barrier's `bad_alloc` arm returns it. A `noexcept` function is nothrow by construction, not by care.
 - **Configuration is a type with a private constructor.** `BackendId::detect()` / `BackendId::named()`; no `BackendId{"metal"}` can be spelled. Everything that selects a plan (`StageRequest`) is one value and its `key()` is the only cache-key producer.
 - **Row-major buffers are `std::mdspan`** (`[row][dim]`), feature-tested with a fallback and a "fallback can go" test; `data + row * dims` does not appear outside the fallback.
@@ -184,18 +194,17 @@ Each rule names its type; the types are specified in `docs/TYPE_DESIGN.md` and l
 ## 5. Lint rules (rung 3, boundaries only)
 
 The checks live in `tidy/`; the verify recipe loads them by absolute path and
-proves liveness before running. Errors come from `.clang-tidy`'s
-`WarningsAsErrors`, not the command line: the five demoted checks
-(`skippy-explicit-narrowing`, `skippy-no-raw-loops`, `skippy-single-call-site`,
-`skippy-no-process-wide-state`, `skippy-const-native-mutation`) print as
-warnings until each reaches zero findings, then is promoted. Sunset (removed
-from the config once their migration completed, 2026-10-26):
+proves liveness before running. All enabled checks run at zero tidy debt with
+`WarningsAsErrors: '*'` in `skippy_api/.clang-tidy` (the former per-check debt
+file has been deleted and all previously demoted checks are promoted to errors).
+Sunset (removed from the config once their migration completed, 2026-10-26):
 `skippy-no-expected-void`, `skippy-optional-error-polarity`. Scope is set by
-per-directory `.clang-tidy` files, not by discipline.
+per-directory `.clang-tidy` files (`src/llama/`, `src/laya/`, `tools/`,
+`skippy-api-rs/skippy-sys/cpp/`), not by discipline.
 
 **Isolation check** — tree-wide: `skippy-boundary-isolation` (native includes, calls and types only inside the boundary directories). This is the one that makes the rest scoped.
 
-**Boundary checks** — enabled by `src/llama/.clang-tidy`, `tools/.clang-tidy` and `skippy-api-rs/skippy-sys/cpp/.clang-tidy`. Each encodes a best practice at the llama or Rust boundary that no signature can carry:
+**Boundary checks** — enabled by `src/llama/.clang-tidy`, `src/laya/.clang-tidy`, `tools/.clang-tidy` and `skippy-api-rs/skippy-sys/cpp/.clang-tidy`. Each encodes a best practice at the llama, Laya, or Rust boundary that no signature can carry:
 
 | check | boundary | rule |
 |---|---|---|
@@ -237,6 +246,10 @@ per-directory `.clang-tidy` files, not by discipline.
 - **A benchmark gate must be able to fail.** Before timing, assert the compared artefact is non-empty on both sides and byte-equal; a gate guarded by `has_value()` on a frame that is empty by design proves nothing (`stage_chain`, P1-15). The manifest note names what was compared.
 - **The causal fixture is required in the CI lane that has models** (`SKIPPY_TEST_CAUSAL` under `SKIPPY_TEST_REQUIRE_MODELS=1`).
 - **Every rung-1 type lands with its negative compile test in the same commit; every borrow-returning method lands with its ASan stress case.**
+- **Guard `.error()` reads on `std::expected` in tests.** Assert `ASSERT_FALSE(r.has_value())` before calling `r.error()`, because hardened libc++ traps on reading `.error()` when a value is present instead of reporting a diagnostic test failure.
+  Rung 4 (test discipline + hardened libc++ under ASan/UBSan); artefact: `just skippy-api-asan`, `tests/events_test.cpp`, `tests/mtp_draft_test.cpp`, `tests/receipts_layers_test.cpp`; proof: ASan/UBSan test runs with hardened libc++.
+  Would have caught: `Mesh-LLM/skippy#517` (unguarded `.error()` calls trapping under hardened libc++).
+  Why not rung 1–3: `std::expected::error()` is a standard-library precondition on a runtime branch; tests legitimately inspect errors after asserting failure.
 
 ---
 
@@ -259,6 +272,7 @@ Run before opening the PR. Each line names the rung and the artefact.
 | a `static` or namespace-scope variable | who owns it, who resets it in tests? | the owning object, or an allowlist entry with the reason |
 | shared mutable state | can it be a snapshot or a CAS? | `atomic_shared_ptr` RCU or atomics; never a mutex |
 | a result type | can it carry a message? void-on-success? | `expected<T, Failure<Code>>` or `expected<void, Failure<Code>>` |
+| a pure factory, query, admission, or fallible function | can a caller silently drop the outcome? | `[[nodiscard]]` (C++23) or `#[must_use]` (Rust) |
 | a classification decision | structural (tensor table, plan) or nominal (family)? | structural |
 | the same change at a third site | §2 | the rule commit first |
 | a benchmark row | can the gate fail? | non-empty, byte-equal comparison before timing |

@@ -125,6 +125,7 @@ pub(in crate::frontend) struct StageOpenAiBackend {
 pub(in crate::frontend) enum InferenceBackendMode {
     LocalRuntime,
     EmbeddedStageZero {
+        stage_coordinator: Option<Arc<dyn crate::stage_coordinator::StageCoordinator>>,
         config: StageConfig,
         prefill_chunk_policy: PrefillChunkPolicy,
         activation_width: i32,
@@ -206,6 +207,7 @@ pub(in crate::frontend) struct LocalGeneration<'a> {
 }
 
 pub(in crate::frontend) struct EmbeddedStageZeroGeneration<'a> {
+    pub(in crate::frontend) execution: &'a crate::frontend::stage_execution::StageExecution,
     pub(in crate::frontend) config: &'a StageConfig,
     pub(in crate::frontend) prefill_chunk_policy: &'a PrefillChunkPolicy,
     pub(in crate::frontend) activation_width: i32,

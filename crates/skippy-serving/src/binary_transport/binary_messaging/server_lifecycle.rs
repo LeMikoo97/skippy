@@ -21,11 +21,13 @@ pub async fn serve_binary_stage_with_shutdown(
     options: BinaryStageOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    serve_binary_stage_with_shutdown_and_boundary_observer(options, shutdown, |_, _, _| {}).await
+    serve_binary_stage_with_shutdown_and_boundary_observer(options, None, shutdown, |_, _, _| {})
+        .await
 }
 
 pub(crate) async fn serve_binary_stage_with_shutdown_and_boundary_observer(
     options: BinaryStageOptions,
+    sessions: Option<Arc<dyn crate::stage_session::StageSessions>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
     boundary_observer: impl FnOnce(
         Option<ActivationBoundaryDesc>,
@@ -35,7 +37,7 @@ pub(crate) async fn serve_binary_stage_with_shutdown_and_boundary_observer(
     + 'static,
 ) -> Result<()> {
     run_blocking_stage_with_shutdown(shutdown, move |stop| {
-        run_binary_stage(options, stop, boundary_observer)
+        run_binary_stage(options, sessions, stop, boundary_observer)
     })
     .await
 }

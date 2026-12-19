@@ -32,6 +32,9 @@ impl StageOpenAiBackend {
         let prefill_deadline = self.prefill_deadline(request.prompt_token_ids.len());
         let prompt = PromptPrefill::begin(
             session_id,
+            request.prompt_token_ids.len(),
+            std::num::NonZeroU32::new(request.max_tokens),
+            0,
             prefill_deadline,
             request.cancellation,
             self.iteration_scheduler.prefilling(),
@@ -39,6 +42,8 @@ impl StageOpenAiBackend {
         .with_session_batch_size(session_batch_size);
         let outcome = self.prefill_suffix(
             &prompt,
+            0,
+            None,
             request.prompt_token_ids,
             request.sampling.enabled.then_some(request.sampling),
             true,

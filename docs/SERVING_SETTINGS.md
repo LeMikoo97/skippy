@@ -71,8 +71,14 @@ flash_attention = "auto"
 prefix_cache = "auto"
 prefix_cache_budget = "auto"
 prefix_cache_ram = "off"
+prefix_cache_flush_on_shutdown = true
+prefix_cache_flush_budget = "1GiB"
+prefix_cache_flush_timeout = 5000
 kv_cache_disk = "off"
-
+prefix_cache_record_format = "append-only-delta"
+prefix_cache_turn_persistence = "idle-only"
+prefix_cache_disk_budget = "auto"
+prefix_cache_disk_low_water = 75
 [scheduling]
 generation_concurrency = 2
 continuous_batching = true
@@ -85,7 +91,7 @@ stop = ["END"]
 [chat]
 system_prompt = "Answer clearly and concisely."
 reasoning = "auto"
-reasoning_budget = "auto"
+reasoning_budget = 8192
 
 [api]
 bind_addr = "127.0.0.1:9337"
@@ -464,10 +470,27 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--prefix-cache-record-limit` | `prefix_cache_record_limit` | Maximum shared-prefix checkpoints per recording |
 | `--prefix-cache-retention-tokens` | `prefix_cache_retention_tokens` | KV cells finished requests keep resident for reuse: a token count or unbounded |
 | `--prefill-admission` | `prefill_admission` | How a prompt's uncached suffix is prefilled: cooperative or serialized |
+| `--prefix-cache-record-format` | `prefix_cache_record_format` | How a prefix is written to the disk tier: `append-only-delta` (default) chains a capture onto its longest durable ancestor and writes only the tokens beyond it; `full-snapshot` re-exports the whole prefix. |
+| `--prefix-cache-turn-persistence` | `prefix_cache_turn_persistence` | When finished turns' resident prefixes are captured to the disk tier: `idle-only` (default, only while the runtime is idle between requests), `turn-end` (also at once when a turn completes, as work the step policy runs ahead of idle captures and behind waiting prompts), or `off` (no resident captures and no shutdown flush; restore still works, and a nonresident runtime still writes its exact-state checkpoint through to the tier). A finished turn shorter than `--prefix-cache-min-tokens` is not offered. |
+| `--prefix-cache-flush-on-shutdown` | `prefix_cache_flush_on_shutdown` | Flush hot resident prefixes to the disk tier when the model unloads or the server stops (bounded). On by default once `--kv-cache-disk` is on; inert without it. |
+| `--prefix-cache-flush-budget` | `prefix_cache_flush_budget` | Total capture bytes one shutdown flush may offer: a positive IEC size, default 1GiB |
+| `--prefix-cache-flush-timeout` | `prefix_cache_flush_timeout` | Wall-clock limit of the whole stop once the shutdown flush begins, in milliseconds: the flush's capture steps, the durable writer's drain and the wait for the scheduler to exit all end at it; a positive integer, default 5000 |
 | `--prefix-cache-exact-budget` | `prefix_cache_exact_budget` | Exact-state retention ceiling: auto, unbounded, or IEC size; one snapshot may exceed it |
 | `--kv-cache-disk` | `kv_cache_disk` | `off` (default), `auto` (up to 64 GiB), or a fixed IEC size. |
 | `--kv-cache-disk-dir` | `kv_cache_disk_dir` | See `skippy serve --help` for values and defaults. |
 | `--kv-cache-min-free` | `kv_cache_min_free` | See `skippy serve --help` for values and defaults. |
+| `--prefix-cache-disk-budget` | `prefix_cache_disk_budget` | Cap on this model's own records in the disk cache: `auto` (default) or a fixed IEC size. Requires `--kv-cache-disk`; never evicts another model's records. |
+| `--prefix-cache-disk-low-water` | `prefix_cache_disk_low_water` | Percent of the per-model disk budget a model evicts its own records down to, 1-99. Default 75. |
+
+The three flush settings name one stage policy, `kv_cache.persistence.shutdown_flush`:
+`--prefix-cache-flush-on-shutdown=false` is `{ mode = "disabled" }`, and any
+other flush setting is `{ mode = "bounded", budget_bytes, timeout_ms }` with
+the default above for a bound no setting gives. A model whose settings name no
+flush setting flushes within those defaults whenever `--kv-cache-disk` is on:
+a stage config that already bounds its flush keeps its bounds, and one that
+says `{ mode = "disabled" }` is given the defaults too, so the flag is what
+turns the flush off. The policy's own default is `disabled`: outside these
+serving settings, a stage config flushes only when it says so.
 
 ### [scheduling]
 
@@ -477,9 +500,9 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--pipeline-decode-groups` | `pipeline_decode_groups` | Number of decode dispatch groups |
 | `--prefill-coalesce-max-ms` | `prefill_coalesce_max_ms` | Longest a prompt waits for others to join its prefill wave, in milliseconds; zero never waits |
 | `--sample-threads` | `sample_threads` | Threads that sample one decode wave: 0 as many as the wave and the hardware allow, 1 the scheduler thread alone, N at most N |
-| `--batch-policy` | `batch_policy` | Algorithm that forms the scheduler's batches: arrival_order, or prompt_order to prefill the oldest prompts first |
+| `--batch-policy` | `batch_policy` | Algorithm that forms the scheduler's batches: arrival_order (default), prompt_order, shortest_first, or co_finish |
 | `--batch-prefill-prompts` | `batch_prefill_prompts` | How many prompts one batch prefills: all, or at most N; unset, all under arrival_order and 1 under prompt_order |
-| `--batch-prefill-wait` | `batch_prefill_wait` | How long a batch that holds a prompt waits for more requests: wave (default) for a full set of lanes, or active for the sessions already running |
+| `--batch-prefill-wait` | `batch_prefill_wait` | How long a batch that holds a prompt waits for more requests: wave for a full set of lanes (default under arrival_order and prompt_order), or active for the sessions already running (default under shortest_first and co_finish, whose step planner groups prompts itself) |
 | `--batch-mixing` | `batch_mixing` | Whether a batch may hold prompt chunks and generated tokens together: mixed (default), or separate for one kind per batch |
 | `--batch-wait-sessions` | `batch_wait_sessions` | Which sessions a batch waits for: runtime (default) for every session the runtime holds, or direct for only the prompts in their chunked prefill and the requests generating tokens |
 | `--batch-prefill-chunk` | `batch_prefill_chunk` | How many prompt tokens one step takes: microbatch (default) for one microbatch, or adaptive for up to a whole batch while no other request is generating tokens and batch-prefill-shared-tokens while some are; single-stage servers with cooperative admission only |
@@ -500,6 +523,12 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--prefill-adaptive-step` | `prefill_adaptive_step` | Tokens the adaptive-ramp policy adds when it grows a chunk. Split stage 0 only |
 | `--prefill-adaptive-max` | `prefill_adaptive_max` | Largest adaptive-ramp chunk. Split stage 0 only |
 | `--prefill-adaptive-target-ms` | `prefill_adaptive_target_ms` | Processing time per chunk the adaptive-ramp policy aims for, in milliseconds. Split stage 0 only |
+
+When `batch_policy` is `shortest_first` or `co_finish`, the setup-aware step
+planner defaults to an automatic decode-scaled stall cap (`250–750 ms`, `6×`
+decode-step latency, with whole-offer setup snap for short prompts and sub-grid
+tail capture). In a stage configuration (`--config`), `batch.stall_cap_ms`
+overrides this with a fixed positive millisecond ceiling.
 
 ### [sampling]
 
@@ -541,7 +570,7 @@ known size. Use them without `--prompt` or `--stage-transport`.
 |---|---|---|
 | `--reasoning-format` | `reasoning_format` | Reasoning format: auto, none, deepseek, deepseek-legacy, hidden |
 | `--reasoning` | `reasoning` | Reasoning default: auto, enabled, disabled |
-| `--reasoning-budget` | `reasoning_budget` | JSON: "auto", "unrestricted", {"tokens":N}, or {"effort":"high"} |
+| `--reasoning-budget` | `reasoning_budget` | Reasoning tokens allowed per reasoning block. An integer: 0 disables thinking, -1 is unrestricted. Default 8192 |
 | `--chat-template-kwargs` | `chat_template_kwargs` | JSON template arguments; @file loads JSON |
 | `--prefill-assistant` | `prefill_assistant` | JSON assistant string or message object; @file loads JSON |
 | `--json-schema` | `json_schema` | Default structured-output JSON schema; @file loads JSON |
@@ -557,6 +586,15 @@ observed effort choices in `thinking.efforts`. If the template has a binary
 control and advertises `["none", "high"]`, use `reasoning.effort: "none"`
 for Off and `reasoning.effort: "high"` for On in `POST /v1/responses`.
 Use the model's advertised values when it has additional effort levels.
+
+A reasoning effort level selects the template's own effort value; it does not
+choose a reasoning-token limit. `reasoning_budget` is the only reasoning-token
+control: Skippy caps each reasoning block at that many reasoning tokens, and the
+request's output limit still ends the turn. The built-in default is 8192 tokens.
+A request can set its own budget with `reasoning.max_tokens` (Chat Completions
+and Responses) or the legacy `reasoning_budget_tokens`, `thinking_budget_tokens`,
+`reasoning_budget`, or `thinking_budget` fields; an operator's
+`--reasoning-budget` sets the default for requests that omit one.
 
 ### [speculative]
 
@@ -738,7 +776,10 @@ ubatch, `llama.process_ubatch` (detail `build` or `reuse`, for graph reuse)
 holding `llama.memory_apply`, `llama.graph_build`, `llama.graph_alloc`,
 `llama.set_inputs` and `llama.graph_compute` (encoding and submitting the
 graph), then `llama.output_extract` and, for recurrent and hybrid models,
-`llama.recurrent_sync`. `llama.synchronize` is the host waiting for the
+`llama.recurrent_sync` after an ubatch with outputs, after the last ubatch, and
+after every ubatch when the scheduler cannot order the next ubatch's inputs
+behind the running graph (several devices, or one that reads host inputs in
+place). `llama.synchronize` is the host waiting for the
 device, and `skippy.sample` and `skippy.token_logprobs` follow. Phase spans
 carry `skippy.native.detail` and one measured value such as
 `skippy.native.tokens` or `skippy.native.nodes`. Compilation appears where it

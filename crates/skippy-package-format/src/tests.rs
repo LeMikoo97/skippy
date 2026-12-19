@@ -535,31 +535,31 @@ fn generation_with_all_variants_round_trips_and_passes() {
     let decoded: PackageManifest = serde_json::from_str(&encoded).unwrap();
     assert!(decoded.model_metadata.is_empty());
     assert!(decoded.tensor_catalog.entries.is_empty());
-    assert_eq!(
-        serde_json::to_value(&decoded).unwrap(),
-        serde_json::to_value(&manifest).unwrap()
-    );
+    let value = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), value);
     decoded.validate_root().unwrap();
 
-    let value = serde_json::to_value(&manifest).unwrap();
-    let strategy = &value["generation"]["speculative_decoding"]["strategies"]["mtp"];
+    assert_speculative_decoding_json(&value["generation"]["speculative_decoding"]);
+}
+
+fn assert_speculative_decoding_json(speculative: &serde_json::Value) {
+    let strategy = &speculative["strategies"]["mtp"];
     assert_eq!(strategy["type"], "native-mtp");
     assert_eq!(strategy["proposer"], "mtp-head");
     assert_eq!(strategy["window_policy"]["default"], "fixed");
     assert_eq!(strategy["window_policy"]["max_window"], 4);
     assert_eq!(strategy["window_policy"]["pipeline_depth"], 2);
-    let proposer = &value["generation"]["speculative_decoding"]["proposers"]["mtp-head"];
+    let proposer = &speculative["proposers"]["mtp-head"];
     assert_eq!(proposer["type"], "native-mtp");
     assert_eq!(proposer["prediction_depth"], 1);
     assert_eq!(proposer["layer_indices"], serde_json::json!([0]));
-    let cache_proposer = &value["generation"]["speculative_decoding"]["proposers"]["cache-head"];
+    let cache_proposer = &speculative["proposers"]["cache-head"];
     assert_eq!(cache_proposer["type"], "ngram-cache");
-    let suffix_proposer = &value["generation"]["speculative_decoding"]["proposers"]["suffix"];
+    let suffix_proposer = &speculative["proposers"]["suffix"];
     assert_eq!(suffix_proposer["type"], "ngram-suffix");
-    let suffix_strategy =
-        &value["generation"]["speculative_decoding"]["strategies"]["suffix-strategy"];
+    let suffix_strategy = &speculative["strategies"]["suffix-strategy"];
     assert_eq!(suffix_strategy["type"], "ngram-suffix");
-    let combined = &value["generation"]["speculative_decoding"]["strategies"]["combined"];
+    let combined = &speculative["strategies"]["combined"];
     assert_eq!(combined["type"], "composite");
     assert_eq!(combined["extension_policy"]["max_tokens"], 8);
     assert_eq!(combined["extension_policy"]["initial_tokens"], 4);

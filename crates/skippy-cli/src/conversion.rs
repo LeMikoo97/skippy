@@ -129,6 +129,7 @@ pub fn binary_stage_options(args: ServeBinaryArgs) -> Result<BinaryStageOptions>
         speculative: openai_speculative,
     });
     let receipts = args.receipts.stage_options(&config.model_id)?;
+    let trace = trace_options_from_otlp_http(args.metrics_otlp_http);
     let native_mtp_enabled = config.native_mtp_enabled;
     Ok(BinaryStageOptions {
         tuning: tuning.clone(),
@@ -136,6 +137,7 @@ pub fn binary_stage_options(args: ServeBinaryArgs) -> Result<BinaryStageOptions>
         topology,
         bind_addr,
         metrics_otlp_grpc: args.metrics_otlp_grpc,
+        trace,
         telemetry_queue_capacity: args.telemetry_queue_capacity,
         telemetry_level: args.telemetry_level.into(),
         max_inflight: args.max_inflight,
@@ -270,13 +272,18 @@ pub fn local_openai_options(
         }
     }
 
-    let disk_cache = crate::disk_cache::from_public_settings(
+    // After `apply_stage`: a per-model disk budget is a stage setting.
+    let disk_cache = crate::disk_cache::from_public_settings_for_model(
         args.kv_cache_disk.as_deref(),
         args.kv_cache_disk_dir.clone(),
         args.kv_cache_min_free.as_deref(),
+        Some(&config),
     )?;
+    args.settings
+        .apply_default_shutdown_flush(&mut config, disk_cache.is_some());
     args.settings.validate_cache_dependencies(&config)?;
     args.settings.validate_prefill_chunking(&config)?;
+    let trace = trace_options_from_otlp_http(args.metrics_otlp_http);
     Ok(skippy_api::serving::LocalOpenAiOptions {
         tuning,
         config,
@@ -300,12 +307,54 @@ pub fn local_openai_options(
         prefill_adaptive_max: args.prefill_adaptive_max,
         prefill_adaptive_target_ms: args.prefill_adaptive_target_ms,
         metrics_otlp_grpc: args.metrics_otlp_grpc,
+        trace,
         telemetry_queue_capacity: args.telemetry_queue_capacity,
         telemetry_level: args.telemetry_level.into(),
         openai_guardrails: args.openai_guardrails.into(),
         model_open_events: skippy_api::serving::ModelOpenEvents::Disabled,
         disk_cache,
     })
+}
+
+fn resolve_otlp_http_endpoint(
+    cli: Option<String>,
+    env_traces: Option<String>,
+    env_base: Option<String>,
+) -> Option<String> {
+    let trimmed = |value: Option<String>| {
+        value.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+    };
+    if let Some(endpoint) = trimmed(cli).or_else(|| trimmed(env_traces)) {
+        return Some(endpoint);
+    }
+    trimmed(env_base).map(|base| {
+        let stripped = base.trim_end_matches('/');
+        if stripped.ends_with("/v1/traces") {
+            stripped.to_string()
+        } else {
+            format!("{stripped}/v1/traces")
+        }
+    })
+}
+
+fn trace_options_from_otlp_http(cli: Option<String>) -> skippy_serving::telemetry::TraceOptions {
+    let endpoint = resolve_otlp_http_endpoint(
+        cli,
+        std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").ok(),
+        std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok(),
+    );
+    let options = skippy_serving::telemetry::TraceOptions::default();
+    let Some(endpoint) = endpoint else {
+        return options;
+    };
+    #[cfg(not(feature = "trace"))]
+    eprintln!(
+        "warning: OTLP HTTP trace endpoint {endpoint} ignored because the `trace` Cargo feature is disabled"
+    );
+    options.with_otlp_http_endpoint(endpoint)
 }
 
 impl From<crate::cli::TelemetryLevel> for skippy_serving::telemetry::TelemetryLevel {
@@ -360,6 +409,7 @@ mod tests {
         };
         crate::serve::apply_public_frontend_tuning(&args.public, &mut args.stage);
         args.stage.config = args.public.config.expect("stage config");
+        args.stage.metrics_otlp_http = args.public.metrics_otlp_http;
         args.stage.api_bind_addr = Some(
             args.public
                 .bind_addr
@@ -669,5 +719,77 @@ mod tests {
         };
 
         assert!(error.contains("requires --draft-model-path"));
+    }
+
+    #[test]
+    fn resolves_otlp_http_endpoint_with_cli_precedence_and_env_fallbacks() {
+        assert_eq!(
+            resolve_otlp_http_endpoint(
+                Some("  http://cli:4318/custom  ".into()),
+                Some("http://env-traces:4318/v1/traces".into()),
+                Some("http://env-base:4318".into()),
+            )
+            .as_deref(),
+            Some("http://cli:4318/custom")
+        );
+        assert_eq!(
+            resolve_otlp_http_endpoint(
+                Some("   ".into()),
+                Some("http://env-traces:4318/v1/traces".into()),
+                Some("http://env-base:4318".into()),
+            )
+            .as_deref(),
+            Some("http://env-traces:4318/v1/traces")
+        );
+        assert_eq!(
+            resolve_otlp_http_endpoint(None, None, Some("http://collector:4318".into())).as_deref(),
+            Some("http://collector:4318/v1/traces")
+        );
+        assert_eq!(
+            resolve_otlp_http_endpoint(None, None, Some("http://collector:4318/".into()))
+                .as_deref(),
+            Some("http://collector:4318/v1/traces")
+        );
+        assert_eq!(
+            resolve_otlp_http_endpoint(None, None, Some("http://collector:4318/v1/traces".into()))
+                .as_deref(),
+            Some("http://collector:4318/v1/traces")
+        );
+        assert_eq!(
+            resolve_otlp_http_endpoint(Some("".into()), Some(" ".into()), None),
+            None
+        );
+    }
+
+    #[test]
+    fn binary_stage_options_forwards_metrics_otlp_http_flag() {
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let stage_path = dir.path().join("stage.json");
+        fs::write(
+            &stage_path,
+            serde_json::to_vec(&stage_config()).expect("serialize stage config"),
+        )
+        .expect("write stage config");
+
+        let cli = Cli::try_parse_from([
+            "skippy",
+            "serve",
+            "--config",
+            stage_path.to_str().expect("UTF-8 stage path"),
+            "--stage-transport",
+            "binary",
+            "--metrics-otlp-http",
+            "http://127.0.0.1:4318/v1/traces",
+        ])
+        .expect("parse binary stage CLI");
+        let options = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
+        if cfg!(feature = "trace") {
+            assert_eq!(
+                options.trace.otlp_http_endpoint(),
+                Some("http://127.0.0.1:4318/v1/traces")
+            );
+        } else {
+            assert_eq!(options.trace.otlp_http_endpoint(), None);
+        }
     }
 }

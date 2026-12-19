@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from .ci_artifacts import read_json
@@ -14,6 +15,7 @@ from .inference_checks import ENDPOINT, memory_figures, offload
 from .inference_peer import PeerControl, port_available
 from .performance_arms import may_reject, split_server_args
 from .performance_load import request_rate, run_point
+from .process_memory import MemoryMonitor
 
 
 def split_role():
@@ -81,8 +83,10 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
     shutil.rmtree(kv_cache_dir, ignore_errors=True)
     kv_cache_dir.mkdir(parents=True, exist_ok=True)
     samples = []
+    segments = split_segments(server["points"])
+    restart_stop_s = None
     try:
-        for seg_index, segment in enumerate(split_segments(server["points"])):
+        for seg_index, segment in enumerate(segments):
             step_id = f"{name}-s{seg_index}"
             log = output / f"{step_id}-{role}.log"
             plan_dir = work / "split" / step_id
@@ -119,23 +123,35 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
                     process = start(args, overrides, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream)
                     segment_error = None
                     try:
+                        opening = time.monotonic()
                         ready_fn(process, 900)
+                        restart = None
+                        if seg_index > 0 and restart_stop_s is not None:
+                            # The previous segment's leader stopped and came back for this one.
+                            restart = {"stop_s": round(restart_stop_s, 3),
+                                       "ready_s": round(time.monotonic() - opening, 3)}
+                            restart_stop_s = None
                         offload(log, prefixes)
                         memory = memory_figures(log, prefixes)
-                        for point in segment:
+                        for point_index, point in enumerate(segment):
                             warmup = point.get("warmup_requests", shape["warmup_requests"])
-                            metrics, rejected = run_point(
-                                ENDPOINT, point, coordinate, inputs["tokenizer_path"], warmup,
-                                work / "aiperf" / name / point["id"],
-                                may_reject=may_reject(built, server, point), server_log=log,
-                                rate=request_rate(point, backend), context=context)
+                            with MemoryMonitor(getattr(process, "pid", None)) as monitor:
+                                metrics, rejected = run_point(
+                                    ENDPOINT, point, coordinate, inputs["tokenizer_path"], warmup,
+                                    work / "aiperf" / name / point["id"],
+                                    may_reject=may_reject(built, server, point), server_log=log,
+                                    rate=request_rate(point, backend), context=context)
                             if rejected is not None and process.poll() is not None:
                                 raise RuntimeError("server exited while it was rejecting requests; inspect its log")
+                            process_memory = monitor.summary()
+                            sample_memory = ({**memory, "process": process_memory}
+                                             if process_memory is not None else dict(memory))
                             samples.append({
                                 "model": key, "round": None if index is None else index + 1,
                                 "arm": built["label"], "server": server["id"], "point": point["id"],
                                 "applied": applied, "unsupported": missing, "metrics": metrics,
-                                "rejected": rejected, "memory": memory,
+                                "rejected": rejected, "memory": sample_memory,
+                                "restart": restart if point_index == 0 else None,
                                 "split_admissions_sha256": admissions_sha256,
                             })
                     except Exception as error:
@@ -153,7 +169,12 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
                                 if segment_error is None:
                                     stop(process)
                                     raise
-                        stop(process)
+                        if not worker and segment_error is None and seg_index + 1 < len(segments):
+                            stopped = time.monotonic()
+                            stop(process)
+                            restart_stop_s = time.monotonic() - stopped
+                        else:
+                            stop(process)
                     if segment_error is not None:
                         raise segment_error
     finally:

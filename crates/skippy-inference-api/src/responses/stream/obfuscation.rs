@@ -96,7 +96,7 @@ fn eligible(event: &str) -> bool {
 /// eligible; callers gate this on `stream_options.include_obfuscation`.
 /// Returns false when serialization or randomness failed — the caller sends
 /// the event unpadded rather than failing the stream.
-pub(crate) fn pad_to_profile(data: &mut Value) -> bool {
+pub fn pad_to_profile(data: &mut Value) -> bool {
     apply_with(data, || {
         <[u8; PROFILE_BLOCK_BYTES]>::try_generate().map_err(|_| ObfuscationError)
     })

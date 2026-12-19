@@ -28,9 +28,11 @@
 namespace skippy::llama {
 
 struct StagePlanDeleter {
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): the unique_ptr's own cell hands its deleter the pointer it owns (TYPE-RULES.md §4)
     void operator()(skippy_stage_plan* plan) const noexcept;
 };
 struct StagePlannerDeleter {
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): the unique_ptr's own cell hands its deleter the pointer it owns (TYPE-RULES.md §4)
     void operator()(skippy_stage_planner* planner) const noexcept;
 };
 

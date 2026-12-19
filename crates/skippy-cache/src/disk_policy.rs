@@ -1,10 +1,10 @@
 //! Disk cache budget policy shared by standalone Skippy and Mesh.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 
-use crate::{L3CacheManager, StoreLimits};
+use crate::{L3CacheManager, L3EvictionRanker, StoreLimits};
 
 const AUTO_MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
@@ -59,10 +59,41 @@ pub fn acquire_disk_cache(
     budget: DiskCacheBudget,
     minimum_free_bytes: u64,
 ) -> Result<Option<L3CacheManager>> {
-    match budget {
-        DiskCacheBudget::Off | DiskCacheBudget::Fixed(0) => Ok(None),
-        DiskCacheBudget::Auto => L3CacheManager::acquire_auto(root, minimum_free_bytes),
-        DiskCacheBudget::Fixed(bytes) => Ok(Some(L3CacheManager::acquire(
+    acquire_disk_cache_with(root, budget, minimum_free_bytes, None)
+}
+
+/// [`acquire_disk_cache`] with the store's eviction ranker, which orders
+/// the records a budget pass gives up. A live owner of the root keeps the
+/// ranker it was opened with.
+pub fn acquire_disk_cache_with_eviction_ranker(
+    root: &Path,
+    budget: DiskCacheBudget,
+    minimum_free_bytes: u64,
+    ranker: Arc<dyn L3EvictionRanker>,
+) -> Result<Option<L3CacheManager>> {
+    acquire_disk_cache_with(root, budget, minimum_free_bytes, Some(ranker))
+}
+
+fn acquire_disk_cache_with(
+    root: &Path,
+    budget: DiskCacheBudget,
+    minimum_free_bytes: u64,
+    ranker: Option<Arc<dyn L3EvictionRanker>>,
+) -> Result<Option<L3CacheManager>> {
+    match (budget, ranker) {
+        (DiskCacheBudget::Off | DiskCacheBudget::Fixed(0), _) => Ok(None),
+        (DiskCacheBudget::Auto, Some(ranker)) => {
+            L3CacheManager::acquire_auto_with_eviction_ranker(root, minimum_free_bytes, ranker)
+        }
+        (DiskCacheBudget::Auto, None) => L3CacheManager::acquire_auto(root, minimum_free_bytes),
+        (DiskCacheBudget::Fixed(bytes), Some(ranker)) => {
+            Ok(Some(L3CacheManager::acquire_with_eviction_ranker(
+                root,
+                StoreLimits::new(bytes, minimum_free_bytes),
+                ranker,
+            )?))
+        }
+        (DiskCacheBudget::Fixed(bytes), None) => Ok(Some(L3CacheManager::acquire(
             root,
             StoreLimits::new(bytes, minimum_free_bytes),
         )?)),

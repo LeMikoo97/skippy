@@ -26,7 +26,10 @@ contract; no downstream product's workflow topology applies here.
   or incomplete sections fail. Comments and code examples are not evidence.
   Description edits re-evaluate the gate; re-read the live body before publishing
   success. This validates contributor declarations, not the truth of those
-  declarations; retain CI and review requirements.
+  declarations; retain CI and review requirements. Verified Dependabot
+  dependency-update PRs (same-repository `dependabot/*` branch targeting `main`,
+  authored by the Dependabot bot account ID `49699333`) are exempt because the
+  bot cannot complete human contributor declarations.
 
 - `.github/workflows/ci.yml` owns code checks and package builds. Declarative
   native paths trigger CI on automation, code, package or qualification inputs.
@@ -252,7 +255,10 @@ contract; no downstream product's workflow topology applies here.
   The configured upgrade publisher App is also admitted on same-repository
   upgrade branches targeting main by its immutable bot account ID. Protected
   publisher preflight binds that configured ID to the authenticated App; native
-  jobs receive no App credential. Other bots are not admitted by branch name.
+  jobs receive no App credential. Dependabot dependency-update PRs are admitted
+  on same-repository `dependabot/*` branches targeting main by Dependabot's
+  immutable bot account ID `49699333`. Other bots are not admitted by branch
+  name.
   Dispatch and admission policy run from protected code, never from PR source.
   Fork PRs enter native execution only through `fork-native.yml`, after the
   expected fork `pull_request` CI run succeeds under the repository's required
@@ -331,6 +337,10 @@ contract; no downstream product's workflow topology applies here.
   `ci.yml` share one running slot and one pending slot. Newer pushes replace
   the pending run while the active run finishes. Release and upgrade concurrency
   must retain evidence and never cancel another release or an independent CI run.
+  Qualification legs hold one repository-wide concurrency slot per
+  configuration and queue the rest (`queue: max` in `inference.yml`), so
+  concurrent PR, nightly and release runs never dispatch the same
+  configuration into the lab together; a queued leg leaves `PR checks` pending.
 - The code workflow's `CI` summary rejects failed, cancelled, or missing selected jobs;
   `PR checks` additionally covers the separate inference and image workflows.
   Upload diagnostic evidence on failure before cleanup.

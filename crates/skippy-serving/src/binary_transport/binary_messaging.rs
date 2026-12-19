@@ -56,6 +56,8 @@ mod session_tracker;
 mod stale_discard;
 mod summary;
 mod telemetry;
+#[cfg(test)]
+mod work_admission_tests;
 
 use self::connection::handle_binary_connection;
 use self::idle::{IdleDeadlines, first_message_prefix};
@@ -418,6 +420,7 @@ fn finish_connection_workers(
 
 fn run_binary_stage(
     options: BinaryStageOptions,
+    sessions: Option<Arc<dyn crate::stage_session::StageSessions>>,
     shutdown: Arc<AtomicBool>,
     boundary_observer: impl FnOnce(
         Option<ActivationBoundaryDesc>,
@@ -434,6 +437,7 @@ fn run_binary_stage(
         topology,
         bind_addr,
         metrics_otlp_grpc,
+        trace,
         telemetry_queue_capacity,
         telemetry_level,
         max_inflight,
@@ -463,21 +467,18 @@ fn run_binary_stage(
     // borrows loaded; the stage keeps its plain config to fall back on.
     let plain_config = config.clone();
     let mut config = config;
-    let borrowing = match split_dflash.as_ref() {
-        Some(plan) => crate::split_dflash::load_borrowed_target_tensors(&mut config, plan)
-            .unwrap_or_else(|error| {
-                tracing::warn!(
-                    stage = config.stage_id,
-                    error = format!("{error:#}"),
-                    "cannot load the tensors the split DFlash draft borrows"
-                );
-                false
-            }),
-        None => false,
-    };
+    let borrowing = prepare_split_dflash_config(&mut config, split_dflash.as_ref());
     validate_config(&config, topology.as_ref())?;
-    let telemetry = Telemetry::new(
-        metrics_otlp_grpc,
+    #[cfg(not(feature = "trace"))]
+    let _ = trace;
+    let telemetry = Telemetry::new_with_options(
+        crate::telemetry::TelemetryOptions {
+            metrics_otlp_grpc,
+            #[cfg(feature = "trace")]
+            metrics_otlp_http: trace.otlp_http,
+            #[cfg(feature = "trace")]
+            extra_trace_sinks: trace.extra_sinks,
+        },
         telemetry_queue_capacity,
         config.clone(),
         telemetry_level,
@@ -505,24 +506,8 @@ fn run_binary_stage(
         loaded => loaded?,
     }
     .context("binary stage server requires model_path")?;
-    // The draft this final stage attached, which the stage reports so stage
-    // 0 knows whether it can drive DFlash and which feature rows it reads.
-    let split_dflash_attached = split_dflash.as_ref().and_then(|plan| {
-        crate::split_dflash::attach_split_dflash(
-            &mut lock_runtime(&runtime),
-            &config,
-            &overrides,
-            plan,
-        )
-        .unwrap_or_else(|error| {
-            tracing::warn!(
-                stage = config.stage_id,
-                error = format!("{error:#}"),
-                "split DFlash did not attach; serving without speculation"
-            );
-            None
-        })
-    });
+    let split_dflash_attached =
+        attach_binary_stage_draft(&runtime, &config, &overrides, split_dflash.as_ref());
     // In-flight admission is bounded by the lanes the runtime actually serves.
     // The native encoder-decoder clamp can hold that below `config.lane_count`
     let max_inflight = max_inflight
@@ -541,31 +526,7 @@ fn run_binary_stage(
         activation_width_from_graph("input", input_boundary, config.layer_start > 0)?;
     let output_activation_width =
         activation_width_from_graph("output", output_boundary, config.downstream.is_some())?;
-    if max_inflight > 0 {
-        let timer = Instant::now();
-        let sessions = lock_runtime(&runtime)
-            .prewarm_idle_sessions(max_inflight)
-            .context("prewarm binary stage runtime sessions")?;
-        let mut attrs = lifecycle_attrs(&config);
-        attrs.insert("llama_stage.max_inflight".to_string(), json!(max_inflight));
-        attrs.insert(
-            "llama_stage.lane_count".to_string(),
-            json!(sessions.lane_count),
-        );
-        attrs.insert(
-            "llama_stage.runtime_sessions_active".to_string(),
-            json!(sessions.active_sessions),
-        );
-        attrs.insert(
-            "llama_stage.runtime_sessions_idle".to_string(),
-            json!(sessions.idle_sessions),
-        );
-        attrs.insert(
-            "llama_stage.elapsed_ms".to_string(),
-            json!(timer.elapsed().as_secs_f64() * 1000.0),
-        );
-        telemetry.emit("stage.binary_runtime_prewarm", attrs);
-    }
+    prewarm_binary_stage(&runtime, &config, max_inflight, &telemetry)?;
     if let Some(meter) = compute_meter {
         lock_runtime(&runtime).set_compute_meter(meter);
     }
@@ -582,22 +543,7 @@ fn run_binary_stage(
         telemetry.clone(),
     )
     .map_err(|error| anyhow!("create binary iteration scheduler: {error}"))?;
-    let kv = KvStageIntegration::from_runtime_with_l3_manager(
-        &config,
-        &runtime,
-        l3_manager.clone(),
-        None,
-    )?
-    .map(Arc::new);
-    if let Some(kv) = kv.as_ref() {
-        let mut attrs = lifecycle_attrs(&config);
-        attrs.extend(
-            kv.attrs()
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value)),
-        );
-        telemetry.emit("stage.kv_payload_selected", attrs);
-    }
+    let kv = select_binary_stage_kv(&config, &runtime, l3_manager.clone(), &telemetry)?;
     let prediction_returns = Arc::new(PredictionReturnHub::default());
     let prediction_return_sinks = Arc::new(PredictionReturnSinks::default());
     // Connections may outnumber native lanes. Reserve each logical session
@@ -606,7 +552,6 @@ fn run_binary_stage(
     let session_ownership = Arc::new(ConnectionSessionOwnership::with_runtime_lanes(
         lock_runtime(&runtime).lane_admission(),
     ));
-    let mut connection_workers = ConnectionWorkers::default();
     let listener = TcpListener::bind(bind_addr)?;
     listener.set_nonblocking(true)?;
     boundary_observer(input_boundary, output_boundary, split_dflash_attached);
@@ -643,25 +588,181 @@ fn run_binary_stage(
         output_activation_width,
     );
 
-    // Each accepted connection gets a dedicated worker thread plus a reader
-    // thread; admit them against a bounded permit so one peer cannot
-    // exhaust the process. Covers the main and the prediction-return
-    // connections of every in-flight request, plus headroom.
-    let connection_limit = 2 * max_inflight.max(1) + 8;
-    let mut connection_admission = ConnectionAdmission::new(connection_limit);
-    let accept_result = (|| -> Result<()> {
-        while !shutdown.load(Ordering::SeqCst) {
-            if frontend_task
-                .as_ref()
-                .is_some_and(EmbeddedFrontendTask::is_finished)
-            {
+    let handler = BinaryConnectionHandler {
+        config,
+        topology,
+        iteration_scheduler,
+        kv,
+        telemetry,
+        warm_downstream,
+        shutdown,
+        prediction_returns,
+        prediction_return_sinks,
+        runtime,
+        session_ownership,
+        sessions,
+        input_activation_width,
+        output_activation_width,
+        max_inflight,
+        reply_credit_limit,
+        async_prefill_forward,
+        downstream_wire_condition,
+        downstream_connect_timeout_secs,
+        native_mtp_enabled,
+        last_stage_decode_batch,
+    };
+    let mut connection_workers = ConnectionWorkers::default();
+    let accept_result = handler.accept(&listener, frontend_task.as_ref(), &mut connection_workers);
+    handler.shutdown.store(true, Ordering::SeqCst);
+    finish_connection_workers(accept_result, connection_workers)?;
+    Ok(frontend_task)
+}
+
+fn prepare_split_dflash_config(
+    config: &mut StageConfig,
+    plan: Option<&crate::split_dflash::SplitDFlashStage>,
+) -> bool {
+    match plan {
+        Some(plan) => crate::split_dflash::load_borrowed_target_tensors(config, plan)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    stage = config.stage_id,
+                    error = format!("{error:#}"),
+                    "cannot load the tensors the split DFlash draft borrows"
+                );
+                false
+            }),
+        None => false,
+    }
+}
+
+fn attach_binary_stage_draft(
+    runtime: &Arc<Mutex<crate::runtime_state::RuntimeState>>,
+    config: &StageConfig,
+    overrides: &RuntimeLaunchOverrides,
+    plan: Option<&crate::split_dflash::SplitDFlashStage>,
+) -> Option<crate::split_dflash::SplitDFlashAttached> {
+    // The draft this final stage attached, which the stage reports so stage
+    // 0 knows whether it can drive DFlash and which feature rows it reads.
+    plan.and_then(|plan| {
+        crate::split_dflash::attach_split_dflash(
+            &mut lock_runtime(runtime),
+            config,
+            overrides,
+            plan,
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                stage = config.stage_id,
+                error = format!("{error:#}"),
+                "split DFlash did not attach; serving without speculation"
+            );
+            None
+        })
+    })
+}
+
+fn select_binary_stage_kv(
+    config: &StageConfig,
+    runtime: &Arc<Mutex<crate::runtime_state::RuntimeState>>,
+    l3_manager: Option<skippy_cache::L3CacheManager>,
+    telemetry: &Telemetry,
+) -> Result<Option<Arc<KvStageIntegration>>> {
+    let kv = KvStageIntegration::from_runtime_with_l3_manager(config, runtime, l3_manager, None)?
+        .map(Arc::new);
+    if let Some(kv) = kv.as_ref() {
+        let mut attrs = lifecycle_attrs(config);
+        attrs.extend(
+            kv.attrs()
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value)),
+        );
+        telemetry.emit("stage.kv_payload_selected", attrs);
+    }
+    Ok(kv)
+}
+
+fn prewarm_binary_stage(
+    runtime: &Arc<Mutex<crate::runtime_state::RuntimeState>>,
+    config: &StageConfig,
+    max_inflight: usize,
+    telemetry: &Telemetry,
+) -> Result<()> {
+    if max_inflight > 0 {
+        let timer = Instant::now();
+        let sessions = lock_runtime(runtime)
+            .prewarm_idle_sessions(max_inflight)
+            .context("prewarm binary stage runtime sessions")?;
+        let mut attrs = lifecycle_attrs(config);
+        attrs.insert("llama_stage.max_inflight".to_string(), json!(max_inflight));
+        attrs.insert(
+            "llama_stage.lane_count".to_string(),
+            json!(sessions.lane_count),
+        );
+        attrs.insert(
+            "llama_stage.runtime_sessions_active".to_string(),
+            json!(sessions.active_sessions),
+        );
+        attrs.insert(
+            "llama_stage.runtime_sessions_idle".to_string(),
+            json!(sessions.idle_sessions),
+        );
+        attrs.insert(
+            "llama_stage.elapsed_ms".to_string(),
+            json!(timer.elapsed().as_secs_f64() * 1000.0),
+        );
+        telemetry.emit("stage.binary_runtime_prewarm", attrs);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct BinaryConnectionHandler {
+    config: StageConfig,
+    topology: Option<skippy_protocol::StageTopology>,
+    iteration_scheduler: IterationScheduler,
+    kv: Option<Arc<KvStageIntegration>>,
+    telemetry: Telemetry,
+    warm_downstream: Arc<Mutex<Option<TcpStream>>>,
+    shutdown: Arc<AtomicBool>,
+    prediction_returns: Arc<PredictionReturnHub>,
+    prediction_return_sinks: Arc<PredictionReturnSinks>,
+    runtime: Arc<Mutex<crate::runtime_state::RuntimeState>>,
+    session_ownership: Arc<ConnectionSessionOwnership>,
+    sessions: Option<Arc<dyn crate::stage_session::StageSessions>>,
+    input_activation_width: i32,
+    output_activation_width: i32,
+    max_inflight: usize,
+    reply_credit_limit: Option<usize>,
+    async_prefill_forward: bool,
+    downstream_wire_condition: WireCondition,
+    downstream_connect_timeout_secs: u64,
+    native_mtp_enabled: bool,
+    last_stage_decode_batch: Option<bool>,
+}
+
+impl BinaryConnectionHandler {
+    fn accept(
+        &self,
+        listener: &TcpListener,
+        frontend_task: Option<&EmbeddedFrontendTask>,
+        connection_workers: &mut ConnectionWorkers,
+    ) -> Result<()> {
+        // Each accepted connection gets a dedicated worker thread plus a reader
+        // thread; admit them against a bounded permit so one peer cannot
+        // exhaust the process. Covers the main and the prediction-return
+        // connections of every in-flight request, plus headroom.
+        let connection_limit = 2 * self.max_inflight.max(1) + 8;
+        let mut connection_admission = ConnectionAdmission::new(connection_limit);
+        while !self.shutdown.load(Ordering::SeqCst) {
+            if frontend_task.is_some_and(EmbeddedFrontendTask::is_finished) {
                 break;
             }
             let live_before = connection_workers.0.len();
             let panicked_workers = connection_workers.reap_finished();
             connection_admission.release(live_before.saturating_sub(connection_workers.0.len()));
             if panicked_workers > 0 {
-                telemetry.emit(
+                self.telemetry.emit(
                     "stage.connection_worker_panic",
                     BTreeMap::from([
                         ("llama_stage.failure_contained".to_string(), json!(true)),
@@ -672,7 +773,7 @@ fn run_binary_stage(
                     ]),
                 );
             }
-            let (mut upstream, _) = match listener.accept() {
+            let (upstream, _) = match listener.accept() {
                 Ok(conn) => conn,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(50));
@@ -682,7 +783,7 @@ fn run_binary_stage(
             };
             prepare_binary_stage_connection(&upstream)?;
             if !connection_admission.try_acquire() {
-                telemetry.emit(
+                self.telemetry.emit(
                     "stage.connection_admission_rejected",
                     BTreeMap::from([
                         (
@@ -698,146 +799,168 @@ fn run_binary_stage(
                 let _ = upstream.shutdown(std::net::Shutdown::Both);
                 continue;
             }
-            let peer_addr = upstream.peer_addr().ok();
-            tracing::debug!(
-                "binary accepted connection: stage_id={} peer={peer_addr:?}",
-                config.stage_id
-            );
-            let config = config.clone();
-            let topology = topology.clone();
-            let iteration_scheduler = iteration_scheduler.clone();
-            let kv = kv.clone();
-            let telemetry = telemetry.clone();
-            let warm_downstream = warm_downstream.clone();
-            let worker_shutdown = shutdown.clone();
-            let prediction_returns = prediction_returns.clone();
-            let prediction_return_sinks = prediction_return_sinks.clone();
-            let receipts_runtime = runtime.clone();
-            let session_ownership = session_ownership.clone();
-            let worker_control = Arc::new(ConnectionWorkerControl::default());
-            worker_control
-                .track(&upstream)
-                .context("track upstream binary stage connection")?;
-            let task_control = worker_control.clone();
-            let task = thread::spawn(move || {
-                let connection_result = (|| -> Result<()> {
-                    tracing::debug!(
-                        "binary sending ready: stage_id={} peer={peer_addr:?}",
-                        config.stage_id
-                    );
-                    consume_optional_client_ready_hello(&mut upstream)
-                        .context("consume optional client ready hello")?;
-                    send_ready(&mut upstream).context("failed to send binary ready")?;
-                    upstream.flush().ok();
-                    tracing::debug!(
-                        "binary sent ready: stage_id={} peer={peer_addr:?}",
-                        config.stage_id
-                    );
-                    let Some(first_message) = first_message::read_first_message(
-                        &task_control,
-                        &mut upstream,
-                        &config,
-                        input_activation_width,
-                        STAGE_HANDSHAKE_DEADLINE,
-                    )
-                    .context("read the first binary stage message")?
-                    else {
-                        return Ok(());
-                    };
-                    if first_message.kind == WireMessageKind::PredictionReturnOpen {
-                        if config.stage_index == 0 {
-                            return prediction_returns
-                                .handle_return_connection(first_message, upstream);
-                        }
-                        return prediction_return_sinks.insert_opened_sink(first_message, upstream);
-                    }
-                    if first_message.kind == WireMessageKind::Receipts {
-                        return crate::receipts::serve_stage_connection(
-                            &receipts_runtime,
-                            upstream,
-                            first_message,
-                        );
-                    }
-                    // Dedicated connect-failure event at the fallible
-                    // boundary (see acquire_downstream_or_emit_connect_error):
-                    // the first message's request/session ids are real, the
-                    // configured downstream is the intended target. The outer
-                    // connection error below stays generic — it also catches
-                    // upstream/protocol/processing failures, so downstream
-                    // fields there would imply causality this event does not.
-                    let downstream = acquire_downstream_or_emit_connect_error(
-                        &config,
-                        &first_message,
-                        &telemetry,
-                        || {
-                            take_ready_downstream(
-                                &config,
-                                &warm_downstream,
-                                downstream_connect_timeout_secs,
-                                &worker_shutdown,
-                            )
-                        },
-                    )?;
-                    if let Some(stream) = downstream.as_ref() {
-                        task_control
-                            .track(stream)
-                            .context("track downstream binary stage connection")?;
-                    }
-                    handle_binary_connection(
-                        &config,
-                        topology.as_ref(),
-                        &iteration_scheduler,
-                        kv.as_ref(),
-                        &telemetry,
-                        &mut upstream,
-                        downstream,
-                        input_activation_width,
-                        output_activation_width,
-                        max_inflight,
-                        reply_credit_limit,
-                        async_prefill_forward,
-                        downstream_wire_condition,
-                        downstream_connect_timeout_secs,
-                        native_mtp_enabled,
-                        last_stage_decode_batch,
-                        &prediction_return_sinks,
-                        session_ownership,
-                        task_control.clone(),
-                        first_message,
-                    )
-                })()
-                .context("binary stage connection failed");
-                if let Err(error) = connection_result {
-                    let mut attrs = lifecycle_attrs(&config);
-                    if let Some(peer_addr) = peer_addr {
-                        attrs.insert("llama_stage.peer_addr".to_string(), json!(peer_addr));
-                    }
-                    let message = format!("{error:#}");
-                    attrs.insert("llama_stage.error".to_string(), json!(message));
-                    tracing::warn!("{error:#}");
-                    let _ = skippy_events::diagnostics::emit(
-                        skippy_events::diagnostics::ServingDiagnostic::Warning {
-                            message,
-                            context: Some(format!(
-                                "run_id={} stage_id={} peer={peer_addr:?}",
-                                config.run_id, config.stage_id
-                            )),
-                        },
-                    );
-                    telemetry.emit("stage.binary_connection_error", attrs);
-                }
-                task_control.clear();
-            });
-            connection_workers.push(ConnectionWorker {
-                control: worker_control,
-                task,
-            });
+            connection_workers.push(self.spawn_connection(upstream)?);
         }
         Ok(())
-    })();
-    shutdown.store(true, Ordering::SeqCst);
-    finish_connection_workers(accept_result, connection_workers)?;
-    Ok(frontend_task)
+    }
+
+    fn spawn_connection(&self, upstream: TcpStream) -> Result<ConnectionWorker> {
+        let peer_addr = upstream.peer_addr().ok();
+        tracing::debug!(
+            "binary accepted connection: stage_id={} peer={peer_addr:?}",
+            self.config.stage_id
+        );
+        let worker_control = Arc::new(ConnectionWorkerControl::default());
+        worker_control
+            .track(&upstream)
+            .context("track upstream binary stage connection")?;
+        let task_control = worker_control.clone();
+        let handler = self.clone();
+        let task = thread::spawn(move || {
+            let result = handler
+                .run_connection(upstream, peer_addr, task_control.clone())
+                .context("binary stage connection failed");
+            if let Err(error) = result {
+                handler.report_connection_error(peer_addr, error);
+            }
+            task_control.clear();
+        });
+        Ok(ConnectionWorker {
+            control: worker_control,
+            task,
+        })
+    }
+
+    fn run_connection(
+        &self,
+        mut upstream: TcpStream,
+        peer_addr: Option<std::net::SocketAddr>,
+        task_control: Arc<ConnectionWorkerControl>,
+    ) -> Result<()> {
+        let Self {
+            config,
+            topology,
+            iteration_scheduler,
+            kv,
+            telemetry,
+            warm_downstream,
+            shutdown,
+            prediction_returns,
+            prediction_return_sinks,
+            runtime,
+            session_ownership,
+            sessions,
+            input_activation_width,
+            output_activation_width,
+            max_inflight,
+            reply_credit_limit,
+            async_prefill_forward,
+            downstream_wire_condition,
+            downstream_connect_timeout_secs,
+            native_mtp_enabled,
+            last_stage_decode_batch,
+        } = self;
+        tracing::debug!(
+            "binary sending ready: stage_id={} peer={peer_addr:?}",
+            config.stage_id
+        );
+        consume_optional_client_ready_hello(&mut upstream)
+            .context("consume optional client ready hello")?;
+        send_ready(&mut upstream).context("failed to send binary ready")?;
+        upstream.flush().ok();
+        tracing::debug!(
+            "binary sent ready: stage_id={} peer={peer_addr:?}",
+            config.stage_id
+        );
+        let Some(first_message) = first_message::read_first_message(
+            &task_control,
+            &mut upstream,
+            config,
+            *input_activation_width,
+            STAGE_HANDSHAKE_DEADLINE,
+        )
+        .context("read the first binary stage message")?
+        else {
+            return Ok(());
+        };
+        if first_message.kind == WireMessageKind::PredictionReturnOpen {
+            if config.stage_index == 0 {
+                return prediction_returns.handle_return_connection(first_message, upstream);
+            }
+            return prediction_return_sinks.insert_opened_sink(first_message, upstream);
+        }
+        if first_message.kind == WireMessageKind::Receipts {
+            return crate::receipts::serve_stage_connection(runtime, upstream, first_message);
+        }
+        // Dedicated connect-failure event at the fallible
+        // boundary (see acquire_downstream_or_emit_connect_error):
+        // the first message's request/session ids are real, the
+        // configured downstream is the intended target. The outer
+        // connection error below stays generic — it also catches
+        // upstream/protocol/processing failures, so downstream
+        // fields there would imply causality this event does not.
+        let downstream =
+            acquire_downstream_or_emit_connect_error(config, &first_message, telemetry, || {
+                take_ready_downstream(
+                    config,
+                    warm_downstream,
+                    *downstream_connect_timeout_secs,
+                    shutdown,
+                )
+            })?;
+        if let Some(stream) = downstream.as_ref() {
+            task_control
+                .track(stream)
+                .context("track downstream binary stage connection")?;
+        }
+        handle_binary_connection(
+            config,
+            sessions.as_deref(),
+            topology.as_ref(),
+            iteration_scheduler,
+            kv.as_ref(),
+            telemetry,
+            &mut upstream,
+            downstream,
+            *input_activation_width,
+            *output_activation_width,
+            *max_inflight,
+            *reply_credit_limit,
+            *async_prefill_forward,
+            *downstream_wire_condition,
+            *downstream_connect_timeout_secs,
+            *native_mtp_enabled,
+            *last_stage_decode_batch,
+            prediction_return_sinks,
+            session_ownership.clone(),
+            task_control.clone(),
+            first_message,
+        )
+    }
+
+    fn report_connection_error(
+        &self,
+        peer_addr: Option<std::net::SocketAddr>,
+        error: anyhow::Error,
+    ) {
+        let mut attrs = lifecycle_attrs(&self.config);
+        if let Some(peer_addr) = peer_addr {
+            attrs.insert("llama_stage.peer_addr".to_string(), json!(peer_addr));
+        }
+        let message = format!("{error:#}");
+        attrs.insert("llama_stage.error".to_string(), json!(message));
+        tracing::warn!("{error:#}");
+        let _ = skippy_events::diagnostics::emit(
+            skippy_events::diagnostics::ServingDiagnostic::Warning {
+                message,
+                context: Some(format!(
+                    "run_id={} stage_id={} peer={peer_addr:?}",
+                    self.config.run_id, self.config.stage_id
+                )),
+            },
+        );
+        self.telemetry.emit("stage.binary_connection_error", attrs);
+    }
 }
 
 fn activation_width_from_graph(
@@ -1197,6 +1320,7 @@ mod shutdown_tests {
 mod downstream_error_telemetry_tests {
     use super::super::stage_execution::prefix_cache_test_config;
     use super::*;
+    #[cfg(feature = "trace")]
     use crate::telemetry::{Telemetry, TelemetryLevel};
     use skippy_protocol::binary::{StageStateHeader, WireMessageKind};
 
@@ -1216,6 +1340,7 @@ mod downstream_error_telemetry_tests {
             activation: Vec::new(),
             readout_tokens: Vec::new(),
             raw_bytes: Vec::new(),
+            trace_context: None,
         }
     }
 
@@ -1302,6 +1427,7 @@ mod downstream_error_telemetry_tests {
     /// The production acquisition boundary emits exactly one connect event on
     /// failure, with the first message's identity, and propagates the error
     /// unchanged.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_boundary_emits_once_on_acquisition_failure_and_propagates() {
         let config = config_with_downstream();
@@ -1335,6 +1461,7 @@ mod downstream_error_telemetry_tests {
 
     /// Success through the same boundary emits nothing and returns the
     /// acquisition result unchanged.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_boundary_emits_nothing_on_acquisition_success() {
         let config = config_with_downstream();
@@ -1351,6 +1478,7 @@ mod downstream_error_telemetry_tests {
 
     /// The production sync-forward boundary emits the failure event with the
     /// frame's identity when the write fails against a reset peer.
+    #[cfg(feature = "trace")]
     #[test]
     fn sync_forward_boundary_emits_error_event_on_write_failure() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1419,6 +1547,7 @@ mod downstream_error_telemetry_tests {
 
     /// Success through the same boundary emits nothing and delivers the frame
     /// to the peer.
+    #[cfg(feature = "trace")]
     #[test]
     fn sync_forward_boundary_emits_nothing_on_success() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1472,6 +1601,7 @@ mod downstream_error_telemetry_tests {
 
     /// Emission at normal level: the connect event is observable at
     /// `Summary` telemetry and lands exactly once with its attributes.
+    #[cfg(feature = "trace")]
     #[test]
     fn connect_error_event_emits_once_at_summary_level() {
         let config = config_with_downstream();

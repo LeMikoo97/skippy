@@ -4,10 +4,11 @@ use hf_hub::progress::{ProgressEvent, ProgressHandler};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    io::{BufRead, BufReader, ErrorKind, Write},
+    net::TcpListener,
     sync::atomic::{AtomicBool, Ordering},
     thread::JoinHandle,
+    time::Duration,
 };
 
 const COMMIT: &str = "0123456789012345678901234567890123456789";
@@ -90,6 +91,7 @@ struct PackageServer {
 impl PackageServer {
     fn new(files: BTreeMap<String, Vec<u8>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = stop.clone();
@@ -108,13 +110,21 @@ impl PackageServer {
         .unwrap();
         let revision_info = serde_json::to_vec(&serde_json::json!({ "sha": COMMIT })).unwrap();
         let worker = std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            while !shutdown.load(Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(err) => panic!("PackageServer accept failed: {err}"),
+                };
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                let mut stream = stream.unwrap();
+                stream.set_nonblocking(false).unwrap();
                 stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut request = String::new();
@@ -158,8 +168,9 @@ impl PackageServer {
 impl Drop for PackageServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.endpoint.trim_start_matches("http://"));
-        self.worker.take().unwrap().join().unwrap();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

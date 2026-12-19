@@ -34,3 +34,6 @@ block2 = "0.6"
 objc2 = "0.6"
 objc2-core-ml = { version = "0.3", default-features = false, features = ["block2", "MLModel", "MLModel_MLModelCompilation", "MLModel_MLState", "MLState", "MLModelDescription", "MLFeatureDescription", "MLMultiArrayConstraint", "MLMultiArray", "MLFeatureValue", "MLFeatureProvider", "MLDictionaryFeatureProvider", "MLComputePlan", "MLComputePlanDeviceUsage", "MLComputeDeviceProtocol", "MLNeuralEngineComputeDevice", "MLModelConfiguration", "MLModelStructure", "MLModelStructureProgram", "MLModelStructureProgramFunction", "MLModelStructureProgramBlock", "MLModelStructureProgramOperation"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSDictionary", "NSError", "NSProcessInfo", "NSString", "NSURL"] }
+
+[lints]
+workspace = true

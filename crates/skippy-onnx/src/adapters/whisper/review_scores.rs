@@ -8,7 +8,7 @@ use std::{ops::Range, sync::atomic::AtomicBool};
 
 const COMPARISON_TOKENS: usize = 3;
 
-type VerifiedPrefix = (DecodeState, i64, String, Vec<u32>);
+pub(super) type VerifiedPrefix = (DecodeState, i64, String, Vec<u32>);
 
 pub(super) fn resume_greedy(
     decoder: &mut Session,

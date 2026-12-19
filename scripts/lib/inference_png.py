@@ -17,6 +17,8 @@ HISTORY_MARKERS = {
     "improved": ("^", "Improvement"),
     "regressed": ("D", "Regression"),
     "inconclusive": ("s", "Inconclusive"),
+    "noise": ("o", "Within noise"),
+    "unconfirmed": ("v", "Unconfirmed regression"),
     None: ("o", "No verdict"),
 }
 

@@ -297,12 +297,26 @@ fn logits_left_out_or_malformed_are_the_nodes_fault() {
         &weights,
         &receipt(0),
         &[opening(&residual(), Some(&logits))],
-        "Metal",
+        "Vulkan0",
         SEED,
         (&TokenRule::Greedy, &Forcing::Free),
     )
     .unwrap_err();
     assert!(NodeFault::find(&error).is_none(), "{error:#}");
+    // Metal uses Raw for Q8_0 heads (not CpuQ8), so exact raw logits pass on MTL0
+    let head = OutputHead::from_weights(&weights).unwrap();
+    let raw_logits = head.logits(&weights, &[residual()]).unwrap();
+    let raw_logits_f32: Vec<f32> = raw_logits[0].iter().map(|&v| v as f32).collect();
+    let verdict = check_head_on_every_row(
+        &weights,
+        &receipt(1),
+        &[opening(&residual(), Some(&raw_logits_f32))],
+        "MTL0",
+        SEED,
+        (&TokenRule::Greedy, &Forcing::Free),
+    )
+    .unwrap();
+    assert!(verdict.pass, "{verdict:?}");
 }
 
 #[test]

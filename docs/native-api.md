@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **22 headers** and **163 exported functions**.
+Current generated surface: **22 headers** and **166 exported functions**.
 
 ## Quick navigation
 
@@ -43,7 +43,7 @@ Current generated surface: **22 headers** and **163 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-clef-h"><code>clef.h</code><span>6 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-clef-h"><code>clef.h</code><span>7 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-clef-model-open"><code>skippy_clef_model_open</code></a>
         <a href="#skippy-fn-skippy-clef-model-free"><code>skippy_clef_model_free</code></a>
@@ -51,6 +51,7 @@ Current generated surface: **22 headers** and **163 exported functions**.
         <a href="#skippy-fn-skippy-clef-model-decision-metadata"><code>skippy_clef_model_decision_metadata</code></a>
         <a href="#skippy-fn-skippy-clef-plan"><code>skippy_clef_plan</code></a>
         <a href="#skippy-fn-skippy-clef-read"><code>skippy_clef_read</code></a>
+        <a href="#skippy-fn-skippy-clef-read-cancellable"><code>skippy_clef_read_cancellable</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -216,7 +217,7 @@ Current generated surface: **22 headers** and **163 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>27 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>28 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-model-memory-cache-capabilities"><code>skippy_model_memory_cache_capabilities</code></a>
         <a href="#skippy-fn-skippy-model-kv-pool-cells"><code>skippy_model_kv_pool_cells</code></a>
@@ -242,16 +243,18 @@ Current generated surface: **22 headers** and **163 exported functions**.
         <a href="#skippy-fn-skippy-session-export-resident-kv-component"><code>skippy_session_export_resident_kv_component</code></a>
         <a href="#skippy-fn-skippy-session-export-resident-recurrent-state"><code>skippy_session_export_resident_recurrent_state</code></a>
         <a href="#skippy-fn-skippy-session-copy-resident-recurrent-range"><code>skippy_session_copy_resident_recurrent_range</code></a>
+        <a href="#skippy-fn-skippy-session-export-resident-full-state"><code>skippy_session_export_resident_full_state</code></a>
         <a href="#skippy-fn-skippy-session-resident-prefix-bytes"><code>skippy_session_resident_prefix_bytes</code></a>
         <a href="#skippy-fn-skippy-session-memory-used-cells"><code>skippy_session_memory_used_cells</code></a>
         <a href="#skippy-fn-skippy-session-drop-sequence"><code>skippy_session_drop_sequence</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-system-one-h"><code>system_one.h</code><span>2 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-system-one-h"><code>system_one.h</code><span>3 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-system-one-canvas-length"><code>skippy_system_one_canvas_length</code></a>
         <a href="#skippy-fn-skippy-system-one-read"><code>skippy_system_one_read</code></a>
+        <a href="#skippy-fn-skippy-system-one-read-cancellable"><code>skippy_system_one_read_cancellable</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -555,6 +558,24 @@ LLAMA_API enum skippy_status skippy_clef_read(
         float * out_scores,
         size_t capacity,
         size_t * out_score_count,
+        struct skippy_error ** out_error);
+```
+
+<a id="skippy-fn-skippy-clef-read-cancellable"></a>
+#### `skippy_clef_read_cancellable`
+
+Scores options while checking for cancellation. The callback may be NULL. The runtime checks it before decoding, at supported backend abort points, and after synchronizing submitted work. Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR.
+
+```cpp
+LLAMA_API enum skippy_status skippy_clef_read_cancellable(
+         struct skippy_clef_model * model,
+        const char * request_json,
+        size_t request_len,
+        float * out_scores,
+        size_t capacity,
+        size_t * out_score_count,
+        skippy_clef_abort_callback abort_callback,
+        void * abort_user_data,
         struct skippy_error ** out_error);
 ```
 
@@ -2371,6 +2392,25 @@ LLAMA_API enum skippy_status skippy_session_copy_resident_recurrent_range(
         struct skippy_error ** out_error);
 ```
 
+<a id="skippy-fn-skippy-session-export-resident-full-state"></a>
+#### `skippy_session_export_resident_full_state`
+
+Exports full sequence state for a resident prefix without borrowing or modifying an execution lane.
+
+```cpp
+LLAMA_API enum skippy_status skippy_session_export_resident_full_state(
+         struct skippy_session * session,
+        int32_t cache_seq_id,
+        const llama_token * token_ids,
+        size_t token_count,
+        int32_t layer_start,
+        int32_t layer_end,
+        void * output,
+        size_t output_capacity,
+        size_t * out_bytes,
+        struct skippy_error ** out_error);
+```
+
 <a id="skippy-fn-skippy-session-resident-prefix-bytes"></a>
 #### `skippy_session_resident_prefix_bytes`
 
@@ -2444,6 +2484,30 @@ LLAMA_API enum skippy_status skippy_system_one_read(
         float * out_probabilities,
         size_t output_capacity,
         size_t * out_output_count,
+        struct skippy_error ** out_error);
+```
+
+<a id="skippy-fn-skippy-system-one-read-cancellable"></a>
+#### `skippy_system_one_read_cancellable`
+
+Scores diffusion labels while checking for cancellation. A non-NULL callback is checked before each prompt chunk and the canvas, at supported backend abort points, and after submitted work is drained. Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR.
+
+```cpp
+LLAMA_API enum skippy_status skippy_system_one_read_cancellable(
+         struct skippy_model * model,
+        const llama_token * prompt_tokens,
+        size_t prompt_token_count,
+        const llama_token * canvas_tokens,
+        size_t canvas_token_count,
+        const llama_token * label_token_ids,
+        size_t label_token_count,
+        const struct skippy_system_one_slot * slots,
+        size_t slot_count,
+        float * out_probabilities,
+        size_t output_capacity,
+        size_t * out_output_count,
+        skippy_system_one_abort_callback abort_callback,
+        void * abort_user_data,
         struct skippy_error ** out_error);
 ```
 
@@ -2694,7 +2758,7 @@ The headers also define the following enums, structs, opaque handles, and ABI co
 - `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
 - `asr.h`: `skippy_asr_model`, `skippy_asr_result`, `skippy_asr_info_v1`, `skippy_asr_transcribe_params_v1`, `skippy_asr_segment_v1`, `SKIPPY_ASR_INFO_V1_ABI_VERSION = 1`, `SKIPPY_ASR_TRANSCRIBE_PARAMS_V1_ABI_VERSION = 1`, `SKIPPY_ASR_SEGMENT_V1_ABI_VERSION = 1`, `SKIPPY_ASR_SAMPLE_RATE = 16000`, `SKIPPY_ASR_MAX_SAMPLES = (SKIPPY_ASR_SAMPLE_RATE * 60 * 30)`
 - `clef.h`: `skippy_clef_model`, `skippy_clef_order`, `skippy_clef_info_v1`, `SKIPPY_CLEF_INFO_V1_ABI_VERSION = 1`
-- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 2`, `SKIPPY_ABI_VERSION_PATCH = 1`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`, `SKIPPY_FEATURE_SPEECH_RECOGNITION = (UINT64_C(1) << 41)`, `SKIPPY_FEATURE_CLEF_DECISIONS = (UINT64_C(1) << 42)`, `SKIPPY_FEATURE_TURBO4_KV = (UINT64_C(1) << 44)`
+- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 2`, `SKIPPY_ABI_VERSION_PATCH = 2`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`, `SKIPPY_FEATURE_SPEECH_RECOGNITION = (UINT64_C(1) << 41)`, `SKIPPY_FEATURE_CLEF_DECISIONS = (UINT64_C(1) << 42)`, `SKIPPY_FEATURE_TURBO4_KV = (UINT64_C(1) << 44)`
 - `devices.h`: `skippy_backend_device_type`, `skippy_backend_device_cap`, `skippy_backend_device`
 - `events.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`
 - `execution.h`: `skippy_token_score_request`, `skippy_iteration_request`

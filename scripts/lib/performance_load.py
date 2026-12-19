@@ -107,19 +107,25 @@ def conversation_args(endpoint, point, coordinate, tokenizer_path, warmup, direc
         args += ["--benchmark-duration", str(point["duration_s"])]
         return args + (["--unsafe-override"] if point["duration_s"] < AGENTX_MINIMUM_S else [])
     # Each turn asks for its recorded reply's length and gets all of it, so every arm
-    # generates the same tokens whatever its model would have stopped at.
-    return args + ["--request-count", str(point["requests"]), "--warmup-request-count", str(warmup),
-                   "--extra-inputs", "ignore_eos:true"]
+    # generates the same tokens whatever its model would have stopped at. Aiperf only
+    # accepts a warmup count above zero; leaving the flag out is how a point asks for none,
+    # so a restart point measures a cold server from its first sent request.
+    args = args + ["--request-count", str(point["requests"]), "--extra-inputs", "ignore_eos:true"]
+    return args + (["--warmup-request-count", str(warmup)] if warmup else [])
 
 
 def profile_args(endpoint, point, coordinate, tokenizer_path, warmup, directory, rate=None):
     args = [
         *common_args(endpoint, point, coordinate, tokenizer_path, directory),
-        "--request-count", str(point["requests"]), "--warmup-request-count", str(warmup),
+        "--request-count", str(point["requests"]),
         "--synthetic-input-tokens-mean", str(point["input_tokens"]),
         "--synthetic-input-tokens-stddev", "0", "--output-tokens-mean", str(point["output_tokens"]),
         "--output-tokens-stddev", "0", "--extra-inputs", "ignore_eos:true",
     ]
+    # Warmup zero means none: aiperf rejects a zero count, and omits the phase when the
+    # flag is absent, which is what a restart point needs to measure a cold server.
+    if warmup:
+        args += ["--warmup-request-count", str(warmup)]
     if rate is not None:
         # Requests arrive on their own schedule, seeded so every arm sees the same one, and the
         # concurrency is only a ceiling. Kept in flight instead, requests that finish together

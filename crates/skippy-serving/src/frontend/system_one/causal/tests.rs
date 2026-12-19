@@ -178,11 +178,43 @@ fn malformed_or_duplicate_backend_results_fail_closed() {
 /// Dropping frontend ownership cancels its admitted readout work.
 #[test]
 fn abandoned_frontend_cancels_admitted_readouts() {
-    let cancellation = CancellationToken::new();
+    let context = InferenceRequestContext::new();
+    let cancellation = context.cancellation_token();
     {
-        let _guard = CancelOnDrop(cancellation.clone());
+        let _guard = CancelOnDrop(Some(&context));
     }
-    assert!(cancellation.is_cancelled());
+    assert!(ensure_readout_active(&cancellation).is_err());
+}
+
+#[test]
+fn jobs_share_frontend_identity_but_keep_independent_wire_attempts() {
+    let request_id =
+        skippy_inference_api::parse_request_id("c0a801ef-2a39-4f52-99f5-bdc849127cde").unwrap();
+    let context = InferenceRequestContext::with_request_id(request_id);
+    let guard = CancelOnDrop(Some(&context));
+    let first = readout_ids(&context).unwrap();
+    let second = readout_ids(&context).unwrap();
+    assert_eq!(
+        first.frontend_request_id,
+        Some(request_id.as_uuid().into_bytes())
+    );
+    assert_eq!(first.frontend_request_id, second.frontend_request_id);
+    assert_ne!(first.request_id, second.request_id);
+    assert_ne!(first.session_id, second.session_id);
+    guard.disarm();
+    assert!(!context.is_cancelled());
+}
+
+#[test]
+fn explicit_parent_cancellation_stops_new_and_running_readouts() {
+    let context = InferenceRequestContext::new();
+    let running = context.cancellation_token();
+    context.cancel();
+    assert!(readout_ids(&context).is_err());
+    assert_eq!(
+        ensure_readout_active(&running).unwrap_err().kind(),
+        skippy_inference_api::InferenceErrorKind::Cancelled
+    );
 }
 
 /// Context admission includes teacher-forced inputs but no generated answer token.

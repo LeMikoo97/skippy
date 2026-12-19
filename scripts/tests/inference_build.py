@@ -18,7 +18,7 @@ BUILD = run_path(str(Path(__file__).resolve().parents[1] / "inference-build.py")
 
 class NativeCacheTests(unittest.TestCase):
     def test_native_transition_isolates_dependencies_but_rust_edits_reuse_them(self):
-        old = {"schema": 2, "source": "a" * 40, "native_inputs_sha256": "1" * 64}
+        old = {"schema": 3, "source": "a" * 40, "native_inputs_sha256": "1" * 64, "profile": "ci-perf"}
         new = dict(old, source="b" * 40, native_inputs_sha256="2" * 64)
         rust_edit = dict(new, source="c" * 40)
         self.assertNotEqual(BUILD["dependency_key"](old), BUILD["dependency_key"](new))
@@ -38,6 +38,7 @@ class NativeCacheTests(unittest.TestCase):
     def test_moved_qualification_recipes_are_part_of_native_identity(self):
         native_inputs = BUILD["native_inputs"]
         def capture(args):
+            self.assertIn("Cargo.toml", args)
             self.assertIn("ci/inference.just", args)
             return "100644 blob recipe ci/inference.just\n"
         with patch.dict(native_inputs.__globals__, capture=capture):
@@ -46,14 +47,16 @@ class NativeCacheTests(unittest.TestCase):
     def test_build_hashes_native_identity_in_compiler_cache_and_retains_extra_files(self):
         build = BUILD["build"]
         calls = []
-        inputs = {"schema": 2, "source": "a" * 40, "native_inputs_sha256": "1" * 64}
+        installed = []
+        inputs = {"schema": 3, "source": "a" * 40, "native_inputs_sha256": "1" * 64, "profile": "ci-perf"}
         def command(args, overrides, timeout):
             calls.append((args, overrides))
             # The command helper merges overrides into the complete inherited environment.
             self.assertEqual(os.environ["PROVIDER_CONFIGURATION"], "retained")
         with TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, {
             "SCCACHE_EXTRAFILES": "/existing/input", "PROVIDER_CONFIGURATION": "retained",
-        }), patch.dict(build.__globals__, command=command, install_binaries=lambda _: None,
+        }), patch.dict(build.__globals__, command=command,
+                       install_binaries=lambda directory: installed.append(directory),
                        identity=lambda _: {}), \
                 patch("shutil.which", return_value="/bin/sccache"), \
                 patch("shutil.copy"), patch("pathlib.Path.rename"):
@@ -62,6 +65,7 @@ class NativeCacheTests(unittest.TestCase):
             build(inputs["source"], root, inputs, "key", root / "key")
         compiler = next(env for args, env in calls if args == ["just", "inference-build-uncached"])
         self.assertIn("cargo-v2", compiler["CARGO_TARGET_DIR"])
+        self.assertTrue(str(installed[0]).endswith("ci-perf"))
         self.assertEqual(compiler["SCCACHE_EXTRAFILES"].split(os.pathsep)[0], "/existing/input")
         self.assertTrue(compiler["SCCACHE_EXTRAFILES"].endswith("target/inference-native-inputs.json"))
         self.assertNotIn("SCCACHE_RECACHE", compiler)

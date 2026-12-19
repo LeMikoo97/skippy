@@ -1,0 +1,259 @@
+From 8d6ac338ec08c55292c2b17ae6b8119c2e4dd278 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Fri, 11 Dec 2026 14:37:39 +1100
+Subject: [PATCH] fix(llama): avoid padding non-empty logits for backend
+ sampling
+
+llm_graph_context::build_sampling() unconditionally called ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0). Because res->t_logits carries GGML_TENSOR_FLAG_OUTPUT, ggml_gallocr kept [n_vocab, n_outputs] live concurrently with [n_vocab, n_outputs + 1], doubling logits compute allocation (+509.55 MB on n_vocab=248320, n_ubatch=512) whenever a backend sampler was attached. Only pad when res->t_logits->ne[1] == 0 so non-empty graphs reuse res->t_logits directly.
+---
+ src/llama-graph.cpp                   |   7 +-
+ src/skippy/tests/sampling_history.cpp | 189 ++++++++++++++++++++++++++
+ 2 files changed, 194 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8d502e907..7735037ac 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5762,8 +5762,11 @@ void llm_graph_context::build_sampling() const {
+     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
+     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+ 
+-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
+-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
++    // Only pad when a ubatch emits zero output rows so inactive sampler chains
++    // still have a valid row 0 without duplicating [n_vocab, n_outputs].
++    ggml_tensor * logits_t = res->t_logits->ne[1] > 0
++            ? res->t_logits
++            : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+ 
+     for (const auto & entry : samplers) {
+         if (entry.second->iface->backend_reset) {
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index 6e244612a..d5d14d854 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -5,8 +5,10 @@
+ #include "../runtime_support.h"
+ #include "../verify_window.h"
+ #include "llama-model.h"
++#include "llama-context.h"
+ #include "llama-graph.h"
+ #include "ggml-backend.h"
++#include "gguf.h"
+ #include "../../../common/sampling.h"
+ #include "../../../vendor/nlohmann/json.hpp"
+ 
+@@ -15,9 +17,12 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
+ 
+ #include <cstdio>
+ #include <algorithm>
++#include <array>
++#include <chrono>
+ #include <cstdlib>
+ #include <cmath>
+ #include <cstring>
++#include <filesystem>
+ #include <vector>
+ #include <limits>
+ #include <iterator>
+@@ -582,6 +587,189 @@ void argmax_path(skippy_model * model) {
+     }
+ }
+ 
++void write_large_vocab_qwen3_fixture(const std::filesystem::path & path, uint32_t n_vocab) {
++    gguf_context * ctx = gguf_init_empty();
++    const uint32_t n_embd = 64, n_head = 1, n_ff = 128, n_layer = 1, n_ctx = 512;
++    gguf_set_val_str(ctx, "general.architecture", "qwen3");
++    gguf_set_val_str(ctx, "general.name", "sampling-compute-probe");
++    gguf_set_val_u32(ctx, "qwen3.context_length", n_ctx);
++    gguf_set_val_u32(ctx, "qwen3.embedding_length", n_embd);
++    gguf_set_val_u32(ctx, "qwen3.feed_forward_length", n_ff);
++    gguf_set_val_u32(ctx, "qwen3.block_count", n_layer);
++    gguf_set_val_u32(ctx, "qwen3.attention.head_count", n_head);
++    gguf_set_val_u32(ctx, "qwen3.attention.head_count_kv", n_head);
++    gguf_set_val_u32(ctx, "qwen3.attention.key_length", 64);
++    gguf_set_val_u32(ctx, "qwen3.attention.value_length", 64);
++    gguf_set_val_f32(ctx, "qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
++    gguf_set_val_u32(ctx, "qwen3.rope.dimension_count", 64);
++    gguf_set_val_f32(ctx, "qwen3.rope.freq_base", 1000000.0f);
++    std::vector<std::string> tokens(n_vocab);
++    std::vector<const char *> ptrs(n_vocab);
++    std::vector<float> scores(n_vocab, 0.0f);
++    std::vector<int32_t> ttype(n_vocab, 1);
++    for (uint32_t i = 0; i < n_vocab; ++i) {
++        tokens[i] = "t" + std::to_string(i);
++        ptrs[i] = tokens[i].c_str();
++    }
++    gguf_set_val_str(ctx, "tokenizer.ggml.model", "llama");
++    gguf_set_arr_str(ctx, "tokenizer.ggml.tokens", ptrs.data(), n_vocab);
++    gguf_set_arr_data(ctx, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), n_vocab);
++    gguf_set_arr_data(ctx, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttype.data(), n_vocab);
++    gguf_set_val_u32(ctx, "tokenizer.ggml.bos_token_id", 0);
++    gguf_set_val_u32(ctx, "tokenizer.ggml.eos_token_id", 1);
++
++    ggml_init_params gp{32 * 1024 * 1024, nullptr, false};
++    ggml_context * gctx = ggml_init(gp);
++    auto fill_f16 = [](ggml_tensor * t, uint32_t salt) {
++        auto * dst = static_cast<ggml_fp16_t *>(t->data);
++        const int64_t n = ggml_nelements(t);
++        for (int64_t i = 0; i < n; ++i) {
++            uint32_t h = static_cast<uint32_t>(i) * 747796405u + 2891336453u + salt;
++            h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
++            h ^= h >> 22u;
++            const float v = 0.02f * (static_cast<float>(h & 0x3ffu) / 512.0f - 1.0f);
++            dst[i] = ggml_fp32_to_fp16(v);
++        }
++    };
++    auto fill_f32 = [](ggml_tensor * t) {
++        auto * dst = static_cast<float *>(t->data);
++        std::fill_n(dst, ggml_nelements(t), 1.0f);
++    };
++    auto add2 = [&](const char * name, int64_t ne0, int64_t ne1, uint32_t salt) {
++        ggml_tensor * ts = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, ne0, ne1);
++        ggml_set_name(ts, name);
++        fill_f16(ts, salt);
++        gguf_add_tensor(ctx, ts);
++    };
++    auto add1 = [&](const char * name, int64_t ne0) {
++        ggml_tensor * ts = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, ne0);
++        ggml_set_name(ts, name);
++        fill_f32(ts);
++        gguf_add_tensor(ctx, ts);
++    };
++    add2("token_embd.weight", n_embd, n_vocab, 1);
++    add1("output_norm.weight", n_embd);
++    add2("output.weight", n_embd, n_vocab, 3);
++    add1("blk.0.attn_norm.weight", n_embd);
++    add2("blk.0.attn_q.weight", n_embd, 64, 5);
++    add2("blk.0.attn_k.weight", n_embd, 64, 7);
++    add2("blk.0.attn_v.weight", n_embd, 64, 11);
++    add2("blk.0.attn_output.weight", 64, n_embd, 13);
++    add1("blk.0.attn_q_norm.weight", 64);
++    add1("blk.0.attn_k_norm.weight", 64);
++    add1("blk.0.ffn_norm.weight", n_embd);
++    add2("blk.0.ffn_gate.weight", n_embd, n_ff, 17);
++    add2("blk.0.ffn_down.weight", n_ff, n_embd, 19);
++    add2("blk.0.ffn_up.weight", n_embd, n_ff, 23);
++    CHECK(gguf_write_to_file(ctx, path.c_str(), false));
++    ggml_free(gctx);
++    gguf_free(ctx);
++}
++
++size_t total_compute_bytes(const llama_context * ctx) {
++    size_t total = 0;
++    for (const auto & [buft, data] : ctx->memory_breakdown()) {
++        (void) buft;
++        total += data.compute;
++    }
++    return total;
++}
++
++void backend_sampler_avoids_logits_pad_bloat(const skippy_runtime_config & base_config) {
++    constexpr uint32_t n_vocab = 16384;
++    constexpr uint32_t n_ubatch = 512;
++    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
++    const auto fixture_path = std::filesystem::temp_directory_path() /
++            ("skippy-sampler-compute-" + std::to_string(stamp) + ".gguf");
++    struct path_guard {
++        std::filesystem::path path;
++        ~path_guard() { std::error_code ec; std::filesystem::remove(path, ec); }
++    } cleanup{fixture_path};
++    write_large_vocab_qwen3_fixture(fixture_path, n_vocab);
++
++    auto config = base_config;
++    config.ctx_size = 512;
++    config.n_batch = 512;
++    config.n_ubatch = n_ubatch;
++    config.lane_count = 2;
++    config.kv_unified = SKIPPY_TRISTATE_TRUE;
++    skippy_model * model = nullptr;
++    skippy_error * error = nullptr;
++    ok(skippy_model_open(fixture_path.c_str(), &config, &model, &error), error);
++
++    const size_t baseline_compute = total_compute_bytes(model->ctx);
++
++    auto * s0 = create(model);
++    auto * s1 = create(model);
++    const std::vector<llama_token> prompt0 = {3, 4, 5};
++    const std::vector<llama_token> prompt1 = {6, 7};
++    const llama_token next0 = 8;
++
++    error = nullptr;
++    ok(skippy_decode_tokens(s0, prompt0.data(), prompt0.size(), true,
++            SKIPPY_GLM_DSA_PHASE_HINT_AUTO, &error), error);
++    const llama_token expected_single = skippy_greedy_sample_ith(s0, -1);
++    error = nullptr;
++    ok(skippy_decode_tokens(s0, &next0, 1, true, SKIPPY_GLM_DSA_PHASE_HINT_AUTO, &error), error);
++    const llama_token expected_row0 = skippy_greedy_sample_ith(s0, -1);
++    error = nullptr;
++    ok(skippy_decode_tokens(s1, prompt1.data(), prompt1.size(), true,
++            SKIPPY_GLM_DSA_PHASE_HINT_AUTO, &error), error);
++    const llama_token expected_row1 = skippy_greedy_sample_ith(s1, -1);
++
++    error = nullptr;
++    ok(skippy_session_reset(s0, &error), error);
++    error = nullptr;
++    ok(skippy_session_reset(s1, &error), error);
++
++    const auto greedy = temperature_zero_config();
++    error = nullptr;
++    ok(skippy_session_configure_chat_sampling(s0, &greedy, "{\"grammar\":\"\"}", 0, &error), error);
++    error = nullptr;
++    ok(skippy_session_configure_chat_sampling(s1, &greedy, "{\"grammar\":\"\"}", 0, &error), error);
++    CHECK(s0->sampling_backend_enabled && s1->sampling_backend_enabled);
++
++    prefill(s0, {3, 4});
++    llama_token single_predicted = -1;
++    size_t out_bytes = 0;
++    error = nullptr;
++    ok(skippy_decode_step_sampled(s0, 5, &greedy, nullptr, 0, nullptr, 0,
++            &out_bytes, &single_predicted, &error), error);
++    CHECK(single_predicted == expected_single);
++
++    const size_t after_compute = total_compute_bytes(model->ctx);
++    CHECK(after_compute == baseline_compute);
++
++    std::array<skippy_iteration_request, 2> requests{};
++    requests[0].session = s0;
++    requests[0].token_ids = &next0;
++    requests[0].token_count = 1;
++    requests[0].sampling = &greedy;
++    requests[0].sample_last = true;
++    requests[1].session = s1;
++    requests[1].token_ids = prompt1.data();
++    requests[1].token_count = prompt1.size();
++    requests[1].sampling = &greedy;
++    requests[1].sample_last = true;
++    std::array<size_t, 2> indexes{};
++    std::array<llama_token, 2> multi_predicted = {-1, -1};
++    size_t count = 0;
++    error = nullptr;
++    ok(skippy_iteration_batch_sampled(requests.data(), requests.size(), nullptr, nullptr, nullptr, nullptr,
++            indexes.data(), multi_predicted.data(), multi_predicted.size(), &count, &error), error);
++    CHECK(count == 2 && indexes[0] == 0 && indexes[1] == 1);
++    CHECK(multi_predicted[0] == expected_row0 && multi_predicted[1] == expected_row1);
++    CHECK(total_compute_bytes(model->ctx) == baseline_compute);
++
++    std::fprintf(stderr, "sampler compute bytes: baseline=%zu after=%zu (n_vocab=%u n_ubatch=%u)\n",
++            baseline_compute, after_compute, n_vocab, n_ubatch);
++
++    release(s0);
++    release(s1);
++    error = nullptr;
++    ok(skippy_model_free(model, &error), error);
++}
++
+ int32_t stage_layers(skippy_session * session) {
+     return session->stage_model->model->hparams.n_layer();
+ }
+@@ -1205,6 +1393,7 @@ int main(int argc, char ** argv) {
+         state_round_trip(model);
+     } else if (argmax) {
+         argmax_path(model);
++        backend_sampler_avoids_logits_pad_bloat(config);
+     } else if (raw_reclaim) {
+         raw_import_reclaims_chunks(model);
+     } else {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -16,10 +16,10 @@ use skippy_protocol::{
 use skippy_runtime::{ModelStateKind, RuntimeKvPageDesc};
 
 use super::{
-    EXACT_STATE_RECORD_CAPACITY, EXACT_STATE_RECORD_QUEUE_BYTES, ExactStateByteLimits,
-    KvLifecycleEvent, KvLifecycleObserver, KvStageIntegration, PendingExactStateRecord,
-    RadixExactEntry, ResidentSequencePool, StageKvMode, StagePrefixCachePayload,
-    output_tokens::OutputTokenCache,
+    EXACT_STATE_RECORD_CAPACITY, EXACT_STATE_RECORD_QUEUE_BYTES, ExactStateAdmissionBudget,
+    ExactStateByteLimits, KvLifecycleEvent, KvLifecycleObserver, KvStageIntegration,
+    PendingExactStateRecord, RadixExactEntry, ResidentSequencePool, SchedulerL3EvictionRanker,
+    StageKvMode, StagePrefixCachePayload, output_tokens::OutputTokenCache,
 };
 
 use super::cache_payload::{durable_cache_payload, effective_cache_payload};
@@ -35,14 +35,237 @@ use durable_spill::{
 use exact_state_limits::exact_state_byte_limits;
 use exact_state_retention::enforce_exact_state_limits;
 
-// Recurrent and hybrid payloads share the native n_ctx cell pool across
-// sequence lanes, so their exact-state catalog must remain deliberately small.
-const RECURRENT_CACHE_MAX_ENTRIES: usize = 16;
-
-// Operator override for the limit above, in bytes, for workers whose memory
-// headroom does not match the attention-derived estimate. The last indivisible
-// snapshot may exceed it. Zero disables the limit.
+// Operator override for the catalog's hard byte limit, in bytes, for workers
+// whose memory headroom does not match the attention-derived estimate. The
+// last indivisible snapshot may exceed it. Zero disables the limit.
 const EXACT_STATE_MAX_BYTES_ENV: &str = "SKIPPY_KV_CACHE_EXACT_MAX_BYTES";
+
+struct StartedRecordWorker {
+    radix: Arc<Mutex<UnifiedRadixCache<super::RadixResidentEntry, RadixExactEntry>>>,
+    exact_blobs: Arc<Mutex<CacheBlobStore>>,
+    inflight_records: Arc<Mutex<BTreeSet<String>>>,
+    inflight_fills: Arc<Mutex<BTreeSet<String>>>,
+    exact_state_record_queue_bytes: Arc<std::sync::atomic::AtomicU64>,
+    exact_state_records_queued: Arc<std::sync::atomic::AtomicU64>,
+    exact_state_records_dropped: Arc<std::sync::atomic::AtomicU64>,
+    exact_state_records_pending: Arc<std::sync::atomic::AtomicUsize>,
+    admission_outstanding: Arc<std::sync::atomic::AtomicUsize>,
+    admission_best_effort_outstanding: Arc<std::sync::atomic::AtomicUsize>,
+    exact_state_record_worker_healthy: Arc<std::sync::atomic::AtomicBool>,
+    exact_state_record_worker_panics: Arc<std::sync::atomic::AtomicU64>,
+    exact_state_record_worker: Arc<super::ExactStateRecordWorker>,
+    #[cfg(test)]
+    exact_state_worker_received: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    exact_state_worker_pause: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    l3_spill_worker_received: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    l3_spill_worker_pause: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct RecordWorkerConfig<'a> {
+    config: &'a StageConfig,
+    resident: bool,
+    worker_cachegen: bool,
+    exact_max_entries: usize,
+    exact_byte_limits: ExactStateByteLimits,
+    l3: Option<&'a Arc<L3Tier>>,
+    l2: Option<&'a super::l2_serving::StageL2>,
+    observer: Option<&'a Arc<dyn KvLifecycleObserver>>,
+    shutdown_deadline: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+fn start_exact_record_worker(settings: RecordWorkerConfig<'_>) -> Result<StartedRecordWorker> {
+    let RecordWorkerConfig {
+        config,
+        resident,
+        worker_cachegen,
+        exact_max_entries,
+        exact_byte_limits,
+        l3,
+        l2,
+        observer,
+        shutdown_deadline,
+    } = settings;
+    let radix = Arc::new(Mutex::new(UnifiedRadixCache::new()));
+    let exact_blobs = Arc::new(Mutex::new(CacheBlobStore::default()));
+    let (exact_state_record_tx, exact_state_record_rx) =
+        std::sync::mpsc::sync_channel::<PendingExactStateRecord>(EXACT_STATE_RECORD_CAPACITY);
+    let worker_radix = radix.clone();
+    let worker_exact_blobs = exact_blobs.clone();
+    let worker_l3 = l3.cloned();
+    let worker_l2 = l2.cloned();
+    let inflight_records: Arc<Mutex<BTreeSet<String>>> = l3.map_or_else(
+        || Arc::new(Mutex::new(BTreeSet::new())),
+        |tier| tier.manager().record_claims(tier.state_identity()),
+    );
+    let worker_inflight_records = inflight_records.clone();
+    let inflight_fills: Arc<Mutex<BTreeSet<String>>> = l3.map_or_else(
+        || Arc::new(Mutex::new(BTreeSet::new())),
+        |tier| tier.manager().fill_claims(),
+    );
+    let worker_inflight_fills = inflight_fills.clone();
+    let exact_state_record_queue_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let worker_exact_state_record_queue_bytes = exact_state_record_queue_bytes.clone();
+    let exact_state_records_queued = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let exact_state_records_dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let worker_exact_state_records_dropped = exact_state_records_dropped.clone();
+    let exact_state_records_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_exact_state_records_pending = exact_state_records_pending.clone();
+    let admission_outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let admission_best_effort_outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(test)]
+    let exact_state_worker_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(test)]
+    let worker_exact_state_worker_received = exact_state_worker_received.clone();
+    #[cfg(test)]
+    let exact_state_worker_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(test)]
+    let worker_exact_state_pause = exact_state_worker_pause.clone();
+    #[cfg(test)]
+    let l3_spill_worker_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(test)]
+    let worker_l3_spill_received = l3_spill_worker_received.clone();
+    #[cfg(test)]
+    let l3_spill_worker_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(test)]
+    let worker_l3_spill_pause = l3_spill_worker_pause.clone();
+    let exact_state_record_worker_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let worker_exact_state_record_worker_healthy = exact_state_record_worker_healthy.clone();
+    let exact_state_record_worker_panics = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let worker_exact_state_record_worker_panics = exact_state_record_worker_panics.clone();
+    let worker_observer = observer.cloned();
+    let (durable_spill_tx, durable_spill_task) = start_durable_spill_worker(
+        worker_l3.clone(),
+        worker_cachegen,
+        EXACT_STATE_RECORD_QUEUE_BYTES,
+        &config.stage_id,
+        #[cfg(test)]
+        worker_l3_spill_received,
+        #[cfg(test)]
+        worker_l3_spill_pause,
+    )?;
+    let worker_durable_spill_tx = durable_spill_tx.clone();
+    let exact_state_record_task = std::thread::Builder::new()
+        .name(format!("skippy-exact-cache-{}", config.stage_id))
+        .spawn(move || {
+            while let Ok(pending) = exact_state_record_rx.recv() {
+                let fill_claim = pending.l3_fill_claim.clone();
+                #[cfg(test)]
+                worker_exact_state_worker_received
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                #[cfg(test)]
+                while worker_exact_state_pause.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                super::run_exact_state_record_job(
+                    super::ExactStateWorkerHandles {
+                        inflight_records: &worker_inflight_records,
+                        dropped: &worker_exact_state_records_dropped,
+                        pending_count: &worker_exact_state_records_pending,
+                        queue_bytes: &worker_exact_state_record_queue_bytes,
+                        worker_healthy: &worker_exact_state_record_worker_healthy,
+                        worker_panics: &worker_exact_state_record_worker_panics,
+                    },
+                    worker_observer.as_ref(),
+                    pending,
+                    |pending| {
+                        if resident
+                            && let (Some(l2), Some(digest)) =
+                                (worker_l2.as_ref(), pending.l2_promotion_digest.as_deref())
+                        {
+                            // The native resident prefix already owns L1.
+                            // Publish only the bounded host-RAM mirror.
+                            let _ = l2.promote(
+                                &pending.namespace,
+                                &pending.token_ids,
+                                digest,
+                                &pending.payload,
+                                &pending.extra,
+                            );
+                            return Ok(());
+                        }
+                        // The serving worker owns only L1/L2 publication.
+                        // Durable I/O runs on its own bounded fail-open
+                        // worker so an early page spill cannot head-of-line
+                        // block later page records needed by a repeat.
+                        let durable_spill = store_exact_radix_record_with_codec(
+                            &worker_radix,
+                            &worker_exact_blobs,
+                            exact_max_entries,
+                            exact_byte_limits,
+                            worker_l2.as_ref(),
+                            DurableRecordTarget {
+                                l3: None,
+                                cachegen_enabled: worker_cachegen,
+                                #[cfg(test)]
+                                before_l3_spill: None,
+                            },
+                            pending,
+                        )?;
+                        if let (Some(tx), Some(durable_spill)) =
+                            (worker_durable_spill_tx.as_ref(), durable_spill)
+                        {
+                            // L3 is a durability floor, not a serving
+                            // dependency. A saturated or stopped spill
+                            // worker must leave the valid L1 record alone.
+                            let _ = tx.try_send(durable_spill);
+                        }
+                        Ok(())
+                    },
+                );
+                if let Some(fill_claim) = fill_claim {
+                    // The filled entry is radix-resident now (or the
+                    // insert failed, and a re-fill is the right call
+                    // either way): release the claim.
+                    worker_inflight_fills
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&fill_claim);
+                }
+            }
+        });
+    if exact_state_record_task.is_err()
+        && let Some(observer) = observer
+    {
+        observer.observe(KvLifecycleEvent::KvInitFailed);
+    }
+    let exact_state_record_task = exact_state_record_task?;
+    if let Some(observer) = observer {
+        observer.observe(KvLifecycleEvent::KvInitCompleted);
+    }
+    let exact_state_record_worker = Arc::new(super::ExactStateRecordWorker::new(
+        exact_state_record_tx,
+        exact_state_record_task,
+        durable_spill_task,
+        durable_spill_tx,
+        shutdown_deadline,
+    ));
+    Ok(StartedRecordWorker {
+        radix,
+        exact_blobs,
+        inflight_records,
+        inflight_fills,
+        exact_state_record_queue_bytes,
+        exact_state_records_queued,
+        exact_state_records_dropped,
+        exact_state_records_pending,
+        admission_outstanding,
+        admission_best_effort_outstanding,
+        exact_state_record_worker_healthy,
+        exact_state_record_worker_panics,
+        exact_state_record_worker,
+        #[cfg(test)]
+        exact_state_worker_received,
+        #[cfg(test)]
+        exact_state_worker_pause,
+        #[cfg(test)]
+        l3_spill_worker_received,
+        #[cfg(test)]
+        l3_spill_worker_pause,
+    })
+}
 
 impl KvStageIntegration {
     /// Opens KV integration for an ALREADY-LOADED model runtime.
@@ -103,7 +326,7 @@ impl KvStageIntegration {
             std::env::var_os("SKIPPY_KV_CACHE_PAYLOAD").is_none(),
             "SKIPPY_KV_CACHE_PAYLOAD was removed; the loaded runtime selects complete cache state"
         );
-        let Some(mut cache_config) = effective_cache_config(config) else {
+        let Some(cache_config) = effective_cache_config(config) else {
             return Ok(None);
         };
         let mode = match cache_config.mode {
@@ -137,16 +360,8 @@ impl KvStageIntegration {
         } else {
             None
         };
-        if !admitted.resident && cache_config.l2_max_bytes > 0 && l3_manager.is_none() {
-            let _ = skippy_events::diagnostics::emit(
-                skippy_events::diagnostics::ServingDiagnostic::Warning {
-                    message: "Skippy L2 host-RAM cache disabled for this model stage".to_string(),
-                    context: Some(format!(
-                        "stage_id={} model_id={} reason=L2 requires an active L3 cache",
-                        config.stage_id, config.model_id
-                    )),
-                },
-            );
+        if l3_manager.is_none() {
+            warn_cache_without_disk_tier(config, &cache_config, admitted.resident);
         }
         let durable_payload = l3_manager
             .as_ref()
@@ -166,16 +381,6 @@ impl KvStageIntegration {
                     exact_state_identity_for_stage(config, l3_payload_kind(payload)),
                 )
             });
-        // Complete exporters are admitted by the native graph and memory; state
-        // kind only limits retention for larger recurrent snapshots.
-        if !admitted.resident
-            && matches!(
-                model_state_kind,
-                Some(ModelStateKind::Recurrent | ModelStateKind::Hybrid)
-            )
-        {
-            cache_config.max_entries = cache_config.max_entries.min(RECURRENT_CACHE_MAX_ENTRIES);
-        }
         let mut checkpoint_policy = SparseCheckpointPolicy::from_cache(&cache_config);
         let admission_override = std::env::var(super::scheduling::PREFILL_ADMISSION_ENV).ok();
         let prefill_admission = super::scheduling::resolve_prefill_admission(
@@ -210,161 +415,45 @@ impl KvStageIntegration {
             cache_config.max_bytes,
             cache_config.exact_max_bytes,
             std::env::var(EXACT_STATE_MAX_BYTES_ENV).ok().as_deref(),
+            // Without a native resident tier the exact-state catalog is the
+            // stage's host-RAM checkpoint store, so it owns that budget.
+            (!admitted.resident).then_some(resident_checkpoint_max_bytes),
         );
-        let radix = Arc::new(Mutex::new(UnifiedRadixCache::new()));
-        let exact_blobs = Arc::new(Mutex::new(CacheBlobStore::default()));
-        let (exact_state_record_tx, exact_state_record_rx) =
-            std::sync::mpsc::sync_channel::<PendingExactStateRecord>(EXACT_STATE_RECORD_CAPACITY);
-        let worker_radix = radix.clone();
-        let worker_exact_blobs = exact_blobs.clone();
-        let worker_l3 = l3.clone();
-        let worker_l2 = l2.clone();
         let worker_cachegen = cachegen_serving_enabled(config, cache_config.codec);
-        let inflight_records: Arc<Mutex<BTreeSet<String>>> = l3.as_ref().map_or_else(
-            || Arc::new(Mutex::new(BTreeSet::new())),
-            |tier| tier.manager().record_claims(tier.state_identity()),
-        );
-        let worker_inflight_records = inflight_records.clone();
-        let inflight_fills: Arc<Mutex<BTreeSet<String>>> = l3.as_ref().map_or_else(
-            || Arc::new(Mutex::new(BTreeSet::new())),
-            |tier| tier.manager().fill_claims(),
-        );
-        let worker_inflight_fills = inflight_fills.clone();
-        let exact_state_record_queue_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker_exact_state_record_queue_bytes = exact_state_record_queue_bytes.clone();
-        let exact_state_records_queued = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let exact_state_records_dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker_exact_state_records_dropped = exact_state_records_dropped.clone();
-        let exact_state_records_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let worker_exact_state_records_pending = exact_state_records_pending.clone();
-        let admission_outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let admission_best_effort_outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(test)]
-        let exact_state_worker_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(test)]
-        let worker_exact_state_worker_received = exact_state_worker_received.clone();
-        #[cfg(test)]
-        let exact_state_worker_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
-        let worker_exact_state_pause = exact_state_worker_pause.clone();
-        #[cfg(test)]
-        let l3_spill_worker_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(test)]
-        let worker_l3_spill_received = l3_spill_worker_received.clone();
-        #[cfg(test)]
-        let l3_spill_worker_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
-        let worker_l3_spill_pause = l3_spill_worker_pause.clone();
-        let exact_state_record_worker_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let worker_exact_state_record_worker_healthy = exact_state_record_worker_healthy.clone();
-        let exact_state_record_worker_panics = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let worker_exact_state_record_worker_panics = exact_state_record_worker_panics.clone();
-        let worker_observer = observer.clone();
-        let (durable_spill_tx, durable_spill_task) = start_durable_spill_worker(
-            worker_l3.clone(),
+        let shutdown_deadline = Arc::default();
+        let StartedRecordWorker {
+            radix,
+            exact_blobs,
+            inflight_records,
+            inflight_fills,
+            exact_state_record_queue_bytes,
+            exact_state_records_queued,
+            exact_state_records_dropped,
+            exact_state_records_pending,
+            admission_outstanding,
+            admission_best_effort_outstanding,
+            exact_state_record_worker_healthy,
+            exact_state_record_worker_panics,
+            exact_state_record_worker,
+            #[cfg(test)]
+            exact_state_worker_received,
+            #[cfg(test)]
+            exact_state_worker_pause,
+            #[cfg(test)]
+            l3_spill_worker_received,
+            #[cfg(test)]
+            l3_spill_worker_pause,
+        } = start_exact_record_worker(RecordWorkerConfig {
+            config,
+            resident: admitted.resident,
             worker_cachegen,
-            EXACT_STATE_RECORD_QUEUE_BYTES,
-            &config.stage_id,
-            #[cfg(test)]
-            worker_l3_spill_received,
-            #[cfg(test)]
-            worker_l3_spill_pause,
-        )?;
-        let worker_durable_spill_tx = durable_spill_tx.clone();
-        let exact_state_record_task = std::thread::Builder::new()
-            .name(format!("skippy-exact-cache-{}", config.stage_id))
-            .spawn(move || {
-                while let Ok(pending) = exact_state_record_rx.recv() {
-                    let fill_claim = pending.l3_fill_claim.clone();
-                    #[cfg(test)]
-                    worker_exact_state_worker_received
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    #[cfg(test)]
-                    while worker_exact_state_pause.load(std::sync::atomic::Ordering::Acquire) {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                    super::run_exact_state_record_job(
-                        super::ExactStateWorkerHandles {
-                            inflight_records: &worker_inflight_records,
-                            dropped: &worker_exact_state_records_dropped,
-                            pending_count: &worker_exact_state_records_pending,
-                            queue_bytes: &worker_exact_state_record_queue_bytes,
-                            worker_healthy: &worker_exact_state_record_worker_healthy,
-                            worker_panics: &worker_exact_state_record_worker_panics,
-                        },
-                        worker_observer.as_ref(),
-                        pending,
-                        |pending| {
-                            if admitted.resident
-                                && let (Some(l2), Some(digest)) =
-                                    (worker_l2.as_ref(), pending.l2_promotion_digest.as_deref())
-                            {
-                                // The native resident prefix already owns L1.
-                                // Publish only the bounded host-RAM mirror.
-                                let _ = l2.promote(
-                                    &pending.namespace,
-                                    &pending.token_ids,
-                                    digest,
-                                    &pending.payload,
-                                    &pending.extra,
-                                );
-                                return Ok(());
-                            }
-                            // The serving worker owns only L1/L2 publication.
-                            // Durable I/O runs on its own bounded fail-open
-                            // worker so an early page spill cannot head-of-line
-                            // block later page records needed by a repeat.
-                            let durable_spill = store_exact_radix_record_with_codec(
-                                &worker_radix,
-                                &worker_exact_blobs,
-                                exact_max_entries,
-                                exact_byte_limits,
-                                worker_l2.as_ref(),
-                                DurableRecordTarget {
-                                    l3: None,
-                                    cachegen_enabled: worker_cachegen,
-                                    #[cfg(test)]
-                                    before_l3_spill: None,
-                                },
-                                pending,
-                            )?;
-                            if let (Some(tx), Some(durable_spill)) =
-                                (worker_durable_spill_tx.as_ref(), durable_spill)
-                            {
-                                // L3 is a durability floor, not a serving
-                                // dependency. A saturated or stopped spill
-                                // worker must leave the valid L1 record alone.
-                                let _ = tx.try_send(durable_spill);
-                            }
-                            Ok(())
-                        },
-                    );
-                    if let Some(fill_claim) = fill_claim {
-                        // The filled entry is radix-resident now (or the
-                        // insert failed, and a re-fill is the right call
-                        // either way): release the claim.
-                        worker_inflight_fills
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&fill_claim);
-                    }
-                }
-            });
-        if exact_state_record_task.is_err()
-            && let Some(observer) = observer.as_ref()
-        {
-            observer.observe(KvLifecycleEvent::KvInitFailed);
-        }
-        let exact_state_record_task = exact_state_record_task?;
-        if let Some(observer) = observer.as_ref() {
-            observer.observe(KvLifecycleEvent::KvInitCompleted);
-        }
-        let exact_state_record_worker = Arc::new(super::ExactStateRecordWorker::new(
-            exact_state_record_tx,
-            exact_state_record_task,
-            durable_spill_task,
-            durable_spill_tx,
-        ));
+            exact_max_entries,
+            exact_byte_limits,
+            l3: l3.as_ref(),
+            l2: l2.as_ref(),
+            observer: observer.as_ref(),
+            shutdown_deadline: Arc::clone(&shutdown_deadline),
+        })?;
         let integration = Self {
             mode,
             payload,
@@ -377,9 +466,18 @@ impl KvStageIntegration {
             checkpoint_policy,
             shared_checkpoint_align: shared_checkpoint_align(config),
             prefill_admission,
+            record_format: cache_config.record_format(),
+            turn_persistence: cache_config.turn_persistence(),
             inflight_records,
             resident_config,
             retention: cache_config.retention,
+            // A flush needs somewhere to flush to: the policy is inert
+            // without a disk tier.
+            shutdown_flush_limits: l3
+                .as_ref()
+                .and_then(|_| super::resident_offload::FlushLimits::resolve(&cache_config)),
+            shutdown_deadline,
+            step_cost: std::sync::OnceLock::new(),
             resident_capacity_reservations: Default::default(),
             resident_sequences: Arc::new(Mutex::new(ResidentSequencePool::new(
                 resident_config.reserved_seq_count,
@@ -398,6 +496,7 @@ impl KvStageIntegration {
             exact_state_records_pending,
             admission_outstanding,
             admission_best_effort_outstanding,
+            exact_state_admission_budget: ExactStateAdmissionBudget::for_lanes(config.lane_count),
             #[cfg(test)]
             exact_state_captures_outstanding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -456,17 +555,42 @@ impl KvStageIntegration {
 const DEFAULT_L3_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const DEFAULT_L3_MINIMUM_FREE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const L3_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
-/// Cap on rows per segment.
-///
-/// Windows are the dedupe granularity: a turn leaves a partial window in every
-/// run, and those rows are rewritten next turn, so amplification is roughly
-/// `1 + (tokens_so_far mod window) / new_tokens`. Measured on an M4 mini with
-/// 2000-token base and 300-token turns: 512 rows gives 1.92x over the soak
-/// (worst turn 2.55x) and misses §13.4's 1.2x gate; 128 rows gives 1.18x with
-/// no margin; 64 rows gives 1.07x (worst turn 1.17x). The cost of the smaller
-/// window is segment count, which is why it is capped rather than shrunk
-/// further.
-const L3_MAX_WINDOW_ROWS: u64 = 64;
+
+fn warn_cache_without_disk_tier(
+    config: &StageConfig,
+    cache_config: &StageKvCacheConfig,
+    has_resident_cache: bool,
+) {
+    if !has_resident_cache && cache_config.l2_max_bytes > 0 {
+        let _ = skippy_events::diagnostics::emit(
+            skippy_events::diagnostics::ServingDiagnostic::Warning {
+                message: "Skippy L2 host-RAM cache disabled for this model stage".to_string(),
+                context: Some(format!(
+                    "stage_id={} model_id={} reason=L2 requires an active L3 cache",
+                    config.stage_id, config.model_id
+                )),
+            },
+        );
+    }
+    // The per-model budget caps a model's share of the L3 root; with no
+    // disk tier there is no root and nothing for it to bound.
+    let model_disk_budget = cache_config
+        .persistence
+        .as_ref()
+        .and_then(|policy| policy.model_disk_budget);
+    if model_disk_budget.is_some() {
+        let _ = skippy_events::diagnostics::emit(
+            skippy_events::diagnostics::ServingDiagnostic::Warning {
+                message: "Skippy per-model disk cache budget inert for this model stage"
+                    .to_string(),
+                context: Some(format!(
+                    "stage_id={} model_id={} reason=the per-model disk budget requires the disk tier (--kv-cache-disk)",
+                    config.stage_id, config.model_id
+                )),
+            },
+        );
+    }
+}
 
 fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
     let Ok(root) = std::env::var("SKIPPY_L3_DIR") else {
@@ -494,9 +618,10 @@ fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
         Some(bytes) => bytes,
         None => DEFAULT_L3_BUDGET_BYTES,
     };
-    let manager = match L3CacheManager::acquire(
+    let manager = match L3CacheManager::acquire_with_eviction_ranker(
         &root,
         StoreLimits::new(budget_bytes, DEFAULT_L3_MINIMUM_FREE_BYTES),
+        Arc::new(SchedulerL3EvictionRanker),
     ) {
         Ok(manager) => manager,
         Err(error) => {
@@ -626,11 +751,16 @@ pub(super) fn kv_page_geometry(
     }
     // The window must depend only on the model's shape, never on this entry's
     // token count, or the boundaries move between turns and nothing dedupes.
+    // Its cap is the dedupe granularity: a turn leaves a partial window in
+    // every run, and those rows are rewritten next turn, so amplification is
+    // roughly `1 + (tokens_so_far mod window) / new_tokens`. Measured on an
+    // M4 mini with 2000-token base and 300-token turns: 512 rows gives 1.92x
+    // over the soak (worst turn 2.55x) and misses §13.4's 1.2x gate; 128 rows
+    // gives 1.18x with no margin; 64 rows gives 1.07x (worst turn 1.17x). The
+    // cost of the smaller window is segment count, which is why the cap is 64
+    // rows rather than a smaller one.
     let widest = blocks.iter().map(|block| block.stride).max()?;
-    let window_rows = (L3_SEGMENT_BYTES as u64 / widest.max(1))
-        .clamp(1, L3_MAX_WINDOW_ROWS)
-        .next_power_of_two()
-        .min(L3_MAX_WINDOW_ROWS);
+    let window_rows = PayloadGeometry::window_tokens(widest, L3_SEGMENT_BYTES as u64);
     let geometry = PayloadGeometry {
         blocks,
         rows,
@@ -645,6 +775,36 @@ pub(super) fn kv_page_geometry(
         tail_bytes: tail,
         ..geometry
     })
+}
+
+/// The page descriptor of the tokens from `from_token` to the end of `desc`:
+/// the same layout over the rows a delta capture holds.
+pub(super) fn kv_range_descriptor(
+    desc: &RuntimeKvPageDesc,
+    from_token: u64,
+) -> Option<RuntimeKvPageDesc> {
+    if desc.token_count == 0 {
+        return None;
+    }
+    let mut range = desc.clone();
+    range.token_start = desc.token_start.checked_add(from_token)?;
+    range.token_count = desc.token_count.checked_sub(from_token)?;
+    range.payload_bytes =
+        token_share_bytes(desc.payload_bytes, desc.token_count, range.token_count)?;
+    Some(range)
+}
+
+/// The bytes of `count` of a page's `tokens`: their share of `payload_bytes`,
+/// rounded to the nearest byte. A page whose bytes do not divide evenly by
+/// its tokens has no whole bytes per token, and truncating that ratio would
+/// under-count every range cut from it.
+fn token_share_bytes(payload_bytes: u64, tokens: u64, count: u64) -> Option<u64> {
+    if tokens == 0 || count > tokens {
+        return None;
+    }
+    let share = (u128::from(payload_bytes) * u128::from(count) + u128::from(tokens) / 2)
+        / u128::from(tokens);
+    u64::try_from(share).ok()
 }
 
 fn emit_cache_disabled_warning(config: &StageConfig, reason: &str) {
@@ -763,15 +923,15 @@ fn store_exact_radix_record_with_codec(
                 // `exact_state_retention`.
                 while radix.stats().recurrent_entries > max_entries {
                     let Some(victim_retention) =
-                        radix.recurrent_victim_retention(RadixExactEntry::retention_priority)
+                        radix.recurrent_victim_retention(RadixExactEntry::retention_rank)
                     else {
                         break;
                     };
-                    if victim_retention > retention_priority {
+                    if victim_retention > retention_priority.as_u64() {
                         break;
                     }
                     let Some(evicted) =
-                        radix.evict_recurrent_by_retention(RadixExactEntry::retention_priority)
+                        radix.evict_recurrent_by_retention(RadixExactEntry::retention_rank)
                     else {
                         break;
                     };
@@ -815,6 +975,7 @@ fn store_exact_radix_record_with_codec(
         extra,
         namespace,
         token_ids,
+        chain: None,
         l3_cost,
     });
     if write_through_l3 && let Some(l3) = l3 {
@@ -951,6 +1112,7 @@ pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCach
         shared_prefix_record_limit,
         prefill_admission: Default::default(),
         retention: Default::default(),
+        persistence: None,
     })
 }
 
@@ -975,6 +1137,7 @@ mod tests {
     mod durable_spill;
     mod exact_state_retention;
     mod runtime_admission;
+    mod turn_persistence;
 
     fn limits(soft_bytes: u64, hard_bytes: u64) -> ExactStateByteLimits {
         ExactStateByteLimits {
@@ -982,6 +1145,43 @@ mod tests {
             hard_bytes,
             hard_is_explicit: false,
         }
+    }
+
+    #[test]
+    fn a_range_descriptor_takes_its_tokens_rounded_share_of_the_page_bytes() {
+        let mut page = skippy_runtime::RuntimeKvPageDesc {
+            version: 1,
+            layer_start: 0,
+            layer_end: 1,
+            token_start: 0,
+            token_count: 3,
+            layer_count: 1,
+            k_type: skippy_runtime::GGML_TYPE_F32,
+            v_type: skippy_runtime::GGML_TYPE_F32,
+            k_row_bytes: 16,
+            v_row_bytes: 16,
+            v_element_bytes: 4,
+            k_idx_row_bytes: 0,
+            payload_bytes: 100,
+            flags: 0,
+            codec: 0,
+            component_count: 0,
+            components: Default::default(),
+        };
+        let two_thirds = kv_range_descriptor(&page, 1).unwrap();
+        assert_eq!(two_thirds.token_start, 1);
+        assert_eq!(two_thirds.token_count, 2);
+        assert_eq!(
+            two_thirds.payload_bytes, 67,
+            "two of three tokens of 100 bytes round to 67"
+        );
+        assert_eq!(kv_range_descriptor(&page, 3).unwrap().payload_bytes, 0);
+        assert_eq!(kv_range_descriptor(&page, 4), None);
+        page.payload_bytes = 96;
+        let whole = kv_range_descriptor(&page, 2).unwrap();
+        assert_eq!(whole.payload_bytes, 32, "an even split stays exact");
+        page.token_count = 0;
+        assert_eq!(kv_range_descriptor(&page, 0), None);
     }
 
     /// A test-private observable budget: independent storage tests must never
@@ -1002,6 +1202,7 @@ mod tests {
 
         fn credit(&self) -> crate::kv_integration::exact_state::ExactStateAdmissionCredit {
             crate::kv_integration::exact_state::ExactStateAdmissionCredit::acquire(
+                ExactStateAdmissionBudget::for_lanes(1),
                 &self.total,
                 &self.best_effort,
                 crate::kv_integration::exact_state::CaptureAdmission::Continuation,
@@ -1023,7 +1224,7 @@ mod tests {
             payload: skippy_cache::ExactStatePayload::full_state(bytes.to_vec()),
             extra: super::super::ExactStateExtra::default(),
             namespace: "model".to_string(),
-            retention_priority: 0,
+            retention_priority: super::super::ExactStateRetentionPriority::default(),
             token_ids: tokens.to_vec(),
             l3_fill_claim: None,
             write_through_l3: true,
@@ -1076,7 +1277,7 @@ mod tests {
                 kv_desc: Some(desc),
             },
             namespace: "model".to_string(),
-            retention_priority: 0,
+            retention_priority: super::super::ExactStateRetentionPriority::default(),
             token_ids: tokens.to_vec(),
             l3_fill_claim: None,
             write_through_l3: true,
@@ -1630,6 +1831,7 @@ mod tests {
             shared_prefix_record_limit: 1,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            persistence: None,
         });
         config
     }
@@ -1653,6 +1855,8 @@ mod reserved_admission_harness {
         StageConfig {
             stage_id: "stage-0".to_string(),
             model_id: NAMESPACE.to_string(),
+            // One lane: the delivery test below walks the budget slot by slot.
+            lane_count: 1,
             kv_cache: Some(StageKvCacheConfig {
                 exact_max_bytes: None,
                 mode: StageKvCacheMode::LookupRecord,
@@ -1666,6 +1870,7 @@ mod reserved_admission_harness {
                 shared_prefix_record_limit: 0,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..StageConfig::default()
         }
@@ -1713,7 +1918,7 @@ mod reserved_admission_harness {
             payload: ExactStatePayload::full_state(vec![1, 2, 3]),
             extra: ExactStateExtra::default(),
             namespace: NAMESPACE.to_string(),
-            retention_priority: 0,
+            retention_priority: crate::kv_integration::ExactStateRetentionPriority::default(),
             token_ids,
             l3_fill_claim: None,
             write_through_l3: true,
@@ -1728,6 +1933,7 @@ mod reserved_admission_harness {
         class: CaptureAdmission,
     ) -> Option<ExactStateAdmissionCredit> {
         ExactStateAdmissionCredit::acquire(
+            kv.exact_state_admission_budget,
             &kv.admission_outstanding,
             &kv.admission_best_effort_outstanding,
             class,

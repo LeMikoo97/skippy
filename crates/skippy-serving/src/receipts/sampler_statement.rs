@@ -265,10 +265,7 @@ fn reasoning_budget_tokens(budget: skippy_runtime::ReasoningBudget) -> Option<i6
     use skippy_runtime::ReasoningBudget;
     match budget {
         ReasoningBudget::Unrestricted => None,
-        ReasoningBudget::Explicit(tokens) | ReasoningBudget::Capped(tokens) => {
-            Some(i64::from(tokens))
-        }
-        ReasoningBudget::Resolved(tokens) => (tokens >= 0).then_some(i64::from(tokens)),
+        ReasoningBudget::Explicit(tokens) => Some(i64::from(tokens)),
     }
 }
 
@@ -419,8 +416,12 @@ mod tests {
     const THINKING: &str = r#"{"grammar":"root ::= \"a\"","generation_prompt":"<|im_start|>assistant\n","thinking_start_tag":"<think>","thinking_end_tags":["</think>","",7],"supports_thinking":true}"#;
 
     fn budgeted(tokens: i32) -> SamplingConfig {
+        let reasoning_budget = match u32::try_from(tokens) {
+            Ok(tokens) => skippy_runtime::ReasoningBudget::Explicit(tokens),
+            Err(_) => skippy_runtime::ReasoningBudget::Unrestricted,
+        };
         SamplingConfig {
-            reasoning_budget: skippy_runtime::ReasoningBudget::Resolved(tokens),
+            reasoning_budget,
             ..warm()
         }
     }

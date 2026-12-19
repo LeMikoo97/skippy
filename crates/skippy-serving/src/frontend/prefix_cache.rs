@@ -12,6 +12,7 @@ use crate::frontend::generation::InferenceGenerationIds;
 use crate::frontend::generation::MAX_EXACT_REPLAY_TOKENS;
 use crate::frontend::generation::PhaseTimer;
 use crate::frontend::generation::StageOpenAiBackend;
+use crate::frontend::local_generation::ExactStateCheckpoint;
 use crate::frontend::sampling_cache_key::{sampling_replay_safe, sampling_semantic_fingerprint};
 use crate::frontend::util::openai_backend_error;
 use crate::frontend::util::openai_io_error;
@@ -26,6 +27,7 @@ use crate::kv_integration::KvStageIntegration;
 use crate::kv_integration::proactive_eviction_attrs;
 use crate::kv_integration::proactive_eviction_error_kind;
 use crate::runtime_state::panic_recovery::lock_runtime;
+use crate::stage_session::StageWork;
 use anyhow::Context;
 use serde_json::Value;
 use serde_json::json;
@@ -580,9 +582,12 @@ impl StageOpenAiBackend {
                 session_id,
                 ids,
                 token_ids.to_vec(),
-                "embedded_full_prefill_state",
-                checkpoint_aligned,
-                kv_export,
+                ExactStateCheckpoint {
+                    decision_prefix: "embedded_full_prefill_state",
+                    write_through_l3: checkpoint_aligned,
+                    kv_export,
+                    turn_end: false,
+                },
             );
         let mut recorded_any = exact_record_queued;
         for record in records.into_iter().flatten() {
@@ -665,9 +670,12 @@ impl StageOpenAiBackend {
                     &scheduler_session_id,
                     &scheduler_ids,
                     &scheduler_checkpoint_tokens,
-                    "embedded_shared_checkpoint",
-                    write_through_l3,
-                    ExactStateKvExport::Now,
+                    ExactStateCheckpoint {
+                        decision_prefix: "embedded_shared_checkpoint",
+                        write_through_l3,
+                        kv_export: ExactStateKvExport::Now,
+                        turn_end: false,
+                    },
                 ))
             },
         )
@@ -854,6 +862,7 @@ impl StageOpenAiBackend {
                 self.drop_embedded_split_restore(request, session_key, downstream);
                 continue;
             }
+            request.execution.ensure_cached_admission()?;
             let replay = replay_tokens[..replay_len].to_vec();
             let mut attrs = self.openai_attrs(request.ids);
             attrs.insert(
@@ -953,6 +962,7 @@ impl StageOpenAiBackend {
             self.drop_embedded_split_restore(request, session_key, downstream);
             return Ok(None);
         }
+        request.execution.ensure_cached_admission()?;
         let mut attrs = self.openai_attrs(request.ids);
         attrs.insert(
             "skippy.kv.decision".to_string(),
@@ -1035,6 +1045,7 @@ impl StageOpenAiBackend {
         let native_mtp_enabled = request.native_mtp_enabled;
         let native_mtp_max_tokens = request.speculative.native_mtp.max_draft_tokens;
         let scheduler_decode_message = decode_message.clone();
+        let step = request.execution.reserve(StageWork::Decode(1))?;
         let outcome = self.iteration_scheduler.execute_runtime_timed(
             "embedded-fused-prefix-decode",
             move |runtime| {
@@ -1091,6 +1102,7 @@ impl StageOpenAiBackend {
         let Some((restored_token_count, output)) = outcome.value else {
             return Ok(None);
         };
+        step.complete();
         reply_stats.kv_lookup_hits += 1;
         reply_stats.kv_imported_pages += 1;
         reply_stats.kv_imported_tokens += restored_token_count as i64;
@@ -1132,6 +1144,7 @@ impl StageOpenAiBackend {
             downstream,
             request.prediction_return.as_ref(),
             &[WireReplyKind::PredictedToken, WireReplyKind::Ack],
+            request.cancellation,
         )?;
         let downstream_wait_ms = wait_timer.elapsed_ms();
         let downstream_missed = downstream_reply.kind != WireReplyKind::PredictedToken
@@ -1342,6 +1355,7 @@ mod tests {
                 shared_prefix_record_limit: 1,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..Default::default()
         };
@@ -1433,6 +1447,7 @@ mod tests {
                 shared_prefix_record_limit: 1,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                persistence: None,
             }),
             ..Default::default()
         };

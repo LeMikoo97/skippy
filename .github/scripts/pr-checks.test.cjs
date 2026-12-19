@@ -355,6 +355,27 @@ test('acceptance criteria block otherwise successful checks and pending workflow
   }
 });
 
+test('verified Dependabot PRs are exempt from acceptance criteria; other bots are not', async () => {
+  const dependabot = {
+    user: { login: 'dependabot[bot]', type: 'Bot', id: 49699333 },
+    head: { sha, ref: 'dependabot/cargo/sha2-0.11.3', repo: { id: 42 } },
+    base: { ref: 'main', repo: { id: 42 } },
+    body: '',
+  };
+  assert.equal((await evaluate({ pr: dependabot, runs: [run('ci.yml'), run('inference.yml')] })).state, 'success');
+  for (const change of [
+    { user: { login: 'other-bot[bot]', type: 'Bot', id: 49699333 } },
+    { user: { login: 'dependabot[bot]', type: 'Bot', id: 999 } },
+    { user: { login: 'dependabot', type: 'User', id: 49699333 } },
+    { head: { ...dependabot.head, ref: 'feature' } },
+    { base: { ref: 'release' } },
+  ]) {
+    const result = await evaluate({ pr: { ...dependabot, ...change } });
+    assert.equal(result.state, 'failure');
+    assert.match(result.failures[0], /Acceptance criteria/);
+  }
+});
+
 test('live description governs edits, including an edit while workflows are inspected', async () => {
   const payload = { action: 'edited', pull_request: { number: 52, head: { sha }, body: '' } };
   assert.equal((await evaluate({ payload })).state, 'success');
