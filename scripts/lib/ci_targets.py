@@ -5,7 +5,7 @@ import platform
 import shutil
 
 from .ci_artifacts import read_json
-from .ci_process import capture
+from .ci_process import command
 
 
 def targets():
@@ -13,7 +13,10 @@ def targets():
     bash = shutil.which("bash") if platform.system() == "Windows" else "bash"
     if not bash:
         raise ValueError("target planning requires Git Bash on Windows")
-    plan = json.loads(capture([bash, "scripts/ci-plan.sh"]))
+    # Workflow routing chooses the jobs. A selected package can be a full
+    # target even when the rest of the workflow uses the PR profile.
+    plan = json.loads(command([bash, "scripts/ci-plan.sh"], capture_stdout=True,
+                              overrides={"SKIPPY_CI_PROFILE": "full"}))
     return (
         {row["id"]: row for row in plan["hosts"]["include"]},
         {row["id"]: row for row in plan["runtimes"]["include"]},

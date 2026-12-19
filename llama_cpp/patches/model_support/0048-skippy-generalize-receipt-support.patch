@@ -1,4 +1,4 @@
-From c5e40bf2fb02ed5930fca2db9b022dd459c0290d Mon Sep 17 00:00:00 2001
+From af2656e6f8d90411a689cf2a4b0bd4c86388f60e Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Fri, 18 Dec 2026 16:50:16 -0600
 Subject: [PATCH] skippy: generalize receipt support across architectures
@@ -12,8 +12,8 @@ routing, and Hyper-Connection multi-stream residuals in receipts.
  include/skippy/receipts.h          |   4 +
  src/llama-context.cpp              |   7 +-
  src/llama-cparams.h                |   1 +
- src/llama-graph.cpp                |  51 +++++++++---
- src/llama-graph.h                  |   1 +
+ src/llama-graph.cpp                |  63 ++++++++++++---
+ src/llama-graph.h                  |   5 ++
  src/llama-memory-recurrent.cpp     |  20 +++++
  src/llama-memory-recurrent.h       |  11 +++
  src/models/gemma4.cpp              |   2 +-
@@ -25,7 +25,7 @@ routing, and Hyper-Connection multi-stream residuals in receipts.
  src/skippy/receipts_attention.cpp  |  62 +++++++++++++--
  src/skippy/receipts_attention.h    |   3 +
  src/skippy/receipts_glue.cpp       |  14 ++--
- src/skippy/receipts_graph.cpp      |  52 +++++++++---
+ src/skippy/receipts_graph.cpp      |  56 ++++++++++---
  src/skippy/receipts_internal.h     |  23 +++++-
  src/skippy/receipts_layers.cpp     | 109 ++++++++++++++++++++------
  src/skippy/receipts_readback.cpp   |  38 ++++++---
@@ -33,7 +33,7 @@ routing, and Hyper-Connection multi-stream residuals in receipts.
  src/skippy/receipts_token_axis.cpp | 122 +++++++++++++++++++++++++++++
  src/skippy/receipts_token_axis.h   |   4 +
  src/skippy/resident_prefix.cpp     |   8 ++
- 24 files changed, 611 insertions(+), 107 deletions(-)
+ 24 files changed, 630 insertions(+), 108 deletions(-)
 
 diff --git a/include/skippy/receipts.h b/include/skippy/receipts.h
 index 231e6e073..9a709582f 100644
@@ -58,10 +58,10 @@ index 231e6e073..9a709582f 100644
  
  /**
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 311633002..fad7018ac 100644
+index 0d46fe611..e1e3db454 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1532,6 +1532,7 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
+@@ -1534,6 +1534,7 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
  
  void llama_context::set_receipt_capture(std::shared_ptr<skippy_receipt_capture> capture) {
      receipt_capture = std::move(capture);
@@ -69,7 +69,7 @@ index 311633002..fad7018ac 100644
      if (receipt_capture) {
          // receipts follow tokens through the dense-mask attention of a unified
          // cache: the classifier, the replay and the attention opening do not
-@@ -2054,7 +2055,7 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2066,7 +2067,7 @@ llm_graph_result * llama_context::process_ubatch(
              return nullptr;
          }
  
@@ -78,7 +78,7 @@ index 311633002..fad7018ac 100644
              // the reserved allocation would let later nodes overwrite the receipt tensors
              if (!ggml_backend_sched_reserve(sched.get(), gf)) {
                  LLAMA_LOG_ERROR("%s: failed to plan the allocation of the receipt tensors\n", __func__);
-@@ -2071,7 +2072,7 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2083,7 +2084,7 @@ llm_graph_result * llama_context::process_ubatch(
                  ret = GGML_STATUS_FAILED;
                  return nullptr;
              }
@@ -87,7 +87,7 @@ index 311633002..fad7018ac 100644
          }
  
          skippy_trace::scope alloc_trace("llama.graph_alloc");
-@@ -3474,7 +3475,7 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_t
+@@ -3500,7 +3501,7 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_t
      auto * gf = model.build_graph(gparams);
      if (gf && receipt_capture) {
          // the allocation planned here is reused by later graphs of the same shape
@@ -97,10 +97,10 @@ index 311633002..fad7018ac 100644
      const uint32_t cache_capabilities = skippy_graph_cache_capabilities(*gf_res_reserve);
      if ((cache_capabilities & skippy_cache_admitted_capabilities) != skippy_cache_admitted_capabilities) {
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 1c5f058ed..5cc78d4d0 100644
+index fcfdc3845..04276531b 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -49,6 +49,7 @@ struct llama_cparams {
+@@ -50,6 +50,7 @@ struct llama_cparams {
      bool auto_ftkm;
      bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
      bool auto_fkvr;
@@ -109,7 +109,7 @@ index 1c5f058ed..5cc78d4d0 100644
      bool op_offload;
      bool kv_unified;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1648ee81f..84176f59e 100644
+index 1648ee81f..507af6250 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -373,7 +373,7 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
@@ -173,7 +173,33 @@ index 1648ee81f..84176f59e 100644
          GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
          int32_t * data = (int32_t *) inp_rs->s_copy->data;
  
-@@ -2306,6 +2317,7 @@ void llm_graph_context::request_inputs(llm_graph_input_mem_hybrid_iswa_rel * inp
+@@ -1782,6 +1793,7 @@ void llm_graph_result::reset() {
+     fused_nodes.clear();
+     hdmd_inputs.clear();
+     block_boundaries.clear();
++    receipt_layer_boundaries.clear();
+     stage_block_boundaries.clear();
+     state_effects.clear();
+     input_choices.clear();
+@@ -2182,6 +2194,17 @@ void llm_graph_context::end_block(ggml_tensor * cur, int il) const {
+     res->block_boundaries.push_back({skippy_block_boundary_kind::exit, il, cur});
+ }
+ 
++void llm_graph_context::record_receipt_layer_boundary(
++        skippy_block_boundary_kind kind, int il, ggml_tensor * cur) const {
++    if (!cparams.receipt_capture) {
++        return;
++    }
++    if (kind == skippy_block_boundary_kind::exit) {
++        ggml_build_forward_expand(gf, cur);
++    }
++    res->receipt_layer_boundaries.push_back({kind, il, cur});
++}
++
+ void llm_graph_context::state_read(skippy_state_kind kind, ggml_tensor * storage, int il) const {
+     res->state_effects.push_back({kind, skippy_state_access::read,
+             il, skippy_state_canonical_storage(storage), nullptr, -1,
+@@ -2306,6 +2329,7 @@ void llm_graph_context::request_inputs(llm_graph_input_mem_hybrid_iswa_rel * inp
  
  void llm_graph_context::request_inputs(llm_graph_input_rs * input) const {
      request_input(input->s_copy, "recurrent.copy_indices");
@@ -181,7 +207,7 @@ index 1648ee81f..84176f59e 100644
      request_input(input->rep_cols, "recurrent.replay_columns");
      request_input(input->rep_n, "recurrent.replay_counts");
  }
-@@ -5090,7 +5102,15 @@ ggml_tensor * llm_graph_context::build_rs_impl(
+@@ -5090,7 +5114,15 @@ ggml_tensor * llm_graph_context::build_rs_impl(
  
      ggml_tensor * output_states;
      if (get_state_rows) {
@@ -198,7 +224,7 @@ index 1648ee81f..84176f59e 100644
      } else if (!from_cache) {
          // rollback snapshots: the states are never in place, so the readers read the gathered states directly
          output_states = ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
-@@ -5136,6 +5156,11 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -5136,6 +5168,11 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
  
      inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
      inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
@@ -210,7 +236,7 @@ index 1648ee81f..84176f59e 100644
  
      inp->head = mctx_cur->get_head();
      inp->rs_z = mctx_cur->get_rs_z();
-@@ -5196,17 +5221,18 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -5196,17 +5233,18 @@ ggml_tensor * llm_graph_context::build_rs(
                 bool   gathered) const {
      const auto * kv_state = inp->mctx;
  
@@ -233,7 +259,7 @@ index 1648ee81f..84176f59e 100644
                      kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
                      get_state_rows, in_place, from_cache);
  }
-@@ -5348,15 +5374,16 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -5348,15 +5386,16 @@ ggml_tensor * llm_graph_context::build_rs(
                 bool   gathered) const {
      const auto * kv_state = inp->mctx;
  
@@ -254,7 +280,7 @@ index 1648ee81f..84176f59e 100644
              get_state_rows, in_place, from_cache, &kind, il);
  }
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 51a15d670..0f4888a3a 100644
+index 51a15d670..a7ea0759d 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -425,6 +425,7 @@ public:
@@ -265,6 +291,24 @@ index 51a15d670..0f4888a3a 100644
  
      // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
      bool          has_rep  = false;
+@@ -1260,6 +1261,7 @@ public:
+     std::vector<llm_graph_input_ptr> inputs;
+     std::vector<llm_graph_fused_node> fused_nodes;
+     std::vector<skippy_block_boundary> block_boundaries;
++    std::vector<skippy_block_boundary> receipt_layer_boundaries;
+     // skippy receipts: (built tensor, stage graph tensor) of each replaced block boundary
+     std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> stage_block_boundaries;
+     std::vector<skippy_state_effect> state_effects;
+@@ -1399,6 +1401,9 @@ struct llm_graph_context {
+     void begin_block(ggml_tensor * cur, int il) const;
+     void end_block(ggml_tensor * cur, int il) const;
+ 
++    // Whole-model graphs can capture layer tensors without declaring stage cuts.
++    void record_receipt_layer_boundary(skippy_block_boundary_kind kind, int il, ggml_tensor * cur) const;
++
+     // register a persistent-state read or ordered write established by a
+     // generic helper; owned by the exact graph result, stage-independent
+     void state_read(skippy_state_kind kind, ggml_tensor * storage, int il) const;
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
 index 09a2e4583..3c961c8f7 100644
 --- a/src/llama-memory-recurrent.cpp
@@ -418,14 +462,14 @@ index 26ac9201a..77e7074bf 100644
                          !cparams.embeddings;
      for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
 diff --git a/src/models/hrm-text.cpp b/src/models/hrm-text.cpp
-index 06e59bc2d..77283464b 100644
+index 06e59bc2d..abea35ab2 100644
 --- a/src/models/hrm-text.cpp
 +++ b/src/models/hrm-text.cpp
 @@ -111,6 +111,7 @@ ggml_tensor * llama_model_hrm_text::graph::build_stack(llm_graph_input_attn_kv *
          const int    s     = slot_base + il;
          const auto & layer = model.layers[s];
  
-+        begin_block(cur, s);
++        record_receipt_layer_boundary(skippy_block_boundary_kind::entry, s, cur);
          ggml_tensor * inpSA = cur;
  
          cur = build_norm(cur, nullptr, nullptr, LLM_NORM_RMS, s);
@@ -433,7 +477,7 @@ index 06e59bc2d..77283464b 100644
  
          cur = build_cvec(cur, s);
          cb(cur, "l_out", s);
-+        end_block(cur, s);
++        record_receipt_layer_boundary(skippy_block_boundary_kind::exit, s, cur);
      }
  
      cur = build_norm(cur, nullptr, nullptr, LLM_NORM_RMS, slot_base);
@@ -903,10 +947,10 @@ index 8256e6476..349b66778 100644
              return "the residual has " + std::to_string(request.residual_len) + " values per column, the model at most " +
                     std::to_string(widest);
 diff --git a/src/skippy/receipts_graph.cpp b/src/skippy/receipts_graph.cpp
-index d6d7b10ab..8b1ae2024 100644
+index d6d7b10ab..f302fc8d3 100644
 --- a/src/skippy/receipts_graph.cpp
 +++ b/src/skippy/receipts_graph.cpp
-@@ -42,7 +42,7 @@ bool selects_state(const std::string & name) {
+@@ -42,12 +42,14 @@ bool selects_state(const std::string & name) {
  }
  
  skippy_receipt_graph_facts graph_facts(const skippy_receipt_capture & capture, const llm_graph_result & res,
@@ -915,7 +959,15 @@ index d6d7b10ab..8b1ae2024 100644
      skippy_receipt_graph_facts facts;
      facts.n_tokens = n_tokens;
      facts.n_seqs = n_seqs;
-@@ -101,10 +101,29 @@ skippy_receipt_graph_facts graph_facts(const skippy_receipt_capture & capture, c
+     std::map<int32_t, skippy_receipt_graph_facts::layer_bounds> layers;
+-    for (const auto & boundary : res.get_block_boundaries()) {
++    const auto & boundaries = res.receipt_layer_boundaries.empty()
++            ? res.get_block_boundaries() : res.receipt_layer_boundaries;
++    for (const auto & boundary : boundaries) {
+         auto & bounds = layers[boundary.layer];
+         bounds.layer = boundary.layer;
+         // a stage holds its import in place of the boundary it was built with
+@@ -101,10 +103,29 @@ skippy_receipt_graph_facts graph_facts(const skippy_receipt_capture & capture, c
              facts.recurrent_storage.insert(effect.storage);
          }
      }
@@ -946,7 +998,7 @@ index d6d7b10ab..8b1ae2024 100644
          } else if (name == "output.indices") {
              facts.output_indices.insert(binding.tensor);
          } else if (name == "attention.key_indices" || name == "attention.value_indices" ||
-@@ -211,7 +230,12 @@ void add_glue(skippy_receipt_capture & capture, const skippy_receipt_layer_plan
+@@ -211,7 +232,12 @@ void add_glue(skippy_receipt_capture & capture, const skippy_receipt_layer_plan
      }
      for (size_t i = 0; i < plan.selections.size(); ++i) {
          const auto & s = plan.selections[i];
@@ -960,7 +1012,7 @@ index d6d7b10ab..8b1ae2024 100644
          capture.substitutes.push_back({s.node, s.output.axis, SKIPPY_RECEIPT_TENSOR_SELECTION, static_cast<int32_t>(i)});
      }
      for (const ggml_tensor * w : plan.unchecked_weights) {
-@@ -468,7 +492,7 @@ void describe_attention(skippy_receipt_capture & capture, llm_graph_result & res
+@@ -468,7 +494,7 @@ void describe_attention(skippy_receipt_capture & capture, llm_graph_result & res
          if (plan.layer >= 0 && static_cast<size_t>(plan.layer) < capture.windows.size()) {
              window = capture.windows[static_cast<size_t>(plan.layer)];
          }
@@ -969,7 +1021,7 @@ index d6d7b10ab..8b1ae2024 100644
              capture.attention.push_back(std::move(op));
          }
      }
-@@ -499,9 +523,10 @@ void preserve_record_flags(const std::vector<skippy_receipt_layer_plan> & plans)
+@@ -499,9 +525,10 @@ void preserve_record_flags(const std::vector<skippy_receipt_layer_plan> & plans)
      }
  }
  
@@ -982,7 +1034,7 @@ index d6d7b10ab..8b1ae2024 100644
      std::string error = skippy_receipt_classify(res.get_gf(), facts, plans);
      if (!error.empty()) {
          return error;
-@@ -739,7 +764,8 @@ void force_f32_glue_matmuls(ggml_cgraph * gf, const skippy_receipt_capture & cap
+@@ -739,7 +766,8 @@ void force_f32_glue_matmuls(ggml_cgraph * gf, const skippy_receipt_capture & cap
      }
  }
  
@@ -992,7 +1044,7 @@ index d6d7b10ab..8b1ae2024 100644
      if (capture.f32_matmuls) {
          force_f32_matmuls(res.get_gf());
      } else {
-@@ -760,7 +786,7 @@ void mark(skippy_receipt_capture & capture, llm_graph_result & res, int64_t n_to
+@@ -760,7 +788,7 @@ void mark(skippy_receipt_capture & capture, llm_graph_result & res, int64_t n_to
      capture.stop_after.clear();
      // a new graph has new targets, which the device may be able to hash
      capture.digest_refused = false;
@@ -1001,7 +1053,7 @@ index d6d7b10ab..8b1ae2024 100644
      if (!capture.graph_error.empty()) {
          capture.targets.clear();
          capture.state_views.clear();
-@@ -949,8 +975,9 @@ std::string fill_substitutes(const skippy_receipt_capture & capture, const skipp
+@@ -949,8 +977,9 @@ std::string fill_substitutes(const skippy_receipt_capture & capture, const skipp
  
  }  // namespace
  
@@ -1013,7 +1065,7 @@ index d6d7b10ab..8b1ae2024 100644
      if (!capture.replan || !capture.graph_error.empty()) {
          return false;
      }
-@@ -959,7 +986,8 @@ bool skippy_receipt_mark_graph(skippy_receipt_capture & capture, llm_graph_resul
+@@ -959,7 +988,8 @@ bool skippy_receipt_mark_graph(skippy_receipt_capture & capture, llm_graph_resul
  }
  
  void skippy_receipt_mark_reserve_graph(
@@ -1023,7 +1075,7 @@ index d6d7b10ab..8b1ae2024 100644
      skippy_receipt_capture reserve;
      reserve.mode = capture.mode;
      reserve.layers = capture.layers;
-@@ -969,7 +997,7 @@ void skippy_receipt_mark_reserve_graph(
+@@ -969,7 +999,7 @@ void skippy_receipt_mark_reserve_graph(
      reserve.f32_matmuls = capture.f32_matmuls;
      reserve.f32_attention = capture.f32_attention;
      reserve.model_weights = capture.model_weights;
@@ -1622,7 +1674,7 @@ index 59930711f..28f46a27e 100644
  
  }  // namespace skippy_receipt_token_axis
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 6e8a5b4aa..9aace342f 100644
+index ec47e90c4..ee4453771 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
 @@ -241,10 +241,16 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
@@ -1642,7 +1694,7 @@ index 6e8a5b4aa..9aace342f 100644
              }
          }
          if (count) { copy_attention_prefix(memory, cache_seq_id, session->seq_id, static_cast<llama_pos>(count)); }
-@@ -304,6 +310,7 @@ void capture_recurrent(skippy_session * session, llama_memory_recurrent & recurr
+@@ -305,6 +311,7 @@ void capture_recurrent(skippy_session * session, llama_memory_recurrent & recurr
      // Finish them while the destination and resident owner are stable,
      // before publishing either the checkpoint or its attention alias.
      writer.reset();
@@ -1650,7 +1702,7 @@ index 6e8a5b4aa..9aace342f 100644
  }
  
  // The cache sequence leaves its cell, which stays the lane's until the lane moves on;
-@@ -312,6 +319,7 @@ void release_recurrent(skippy_model & model, llama_memory_recurrent * recurrent,
+@@ -313,6 +320,7 @@ void release_recurrent(skippy_model & model, llama_memory_recurrent * recurrent,
          skippy_resident_recurrent & held) {
      if (auto * bytes = std::get_if<skippy_checkpoint_buffer>(&held)) {
          model.checkpoint_pool.give_back(std::move(*bytes));
@@ -1658,6 +1710,3 @@ index 6e8a5b4aa..9aace342f 100644
      } else if (std::holds_alternative<skippy_resident_cell>(held)) {
          if (recurrent) { recurrent->seq_rm(cache_seq_id, -1, -1); }
          model.resident_cells.give();
--- 
-2.54.0
-

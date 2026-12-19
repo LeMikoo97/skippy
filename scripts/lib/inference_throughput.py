@@ -74,7 +74,9 @@ def collect(pilot, job, row, sha, output, key):
     }
     write_json(output / f'{row["id"]}-throughput.json', receipt)
     if qualification.get("pr_trace") is True:
-        pr_trace = fetch_artifact(pilot, run_id, "pr-trace.json")
+        # Older native runs only published the standalone artifact.
+        pr_trace = (qualification["pr_trace_receipt"] if "pr_trace_receipt" in qualification
+                    else fetch_artifact(pilot, run_id, "pr-trace.json"))
         validate_pr_trace(pr_trace, sha, row["id"], trace_digest())
         pr_trace_receipt = {**pr_trace, "job_id": job["id"], "run_id": run_id}
         validate_pr_trace(pr_trace_receipt, sha, row["id"], trace_digest(), with_job=True)
