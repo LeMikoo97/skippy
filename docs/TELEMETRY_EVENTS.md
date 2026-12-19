@@ -22,6 +22,8 @@ Severity numbers follow OpenTelemetry: 9 is info, 13 warn, 17 error.
 |---|---|---|---|
 | `skippy.kv.lookup` | 9 | A prefix lookup at one cache tier decided whether reusable state exists: L1 when a request probes the resident radix cache, L2 and L3 when an L1 miss falls through to them | `skippy.kv.tier` (`l1`, `l2`, `l3`), `skippy.kv.result` (`hit`, `miss`), `skippy.kv.matched_tokens` on a hit |
 | `skippy.kv.eviction` | 9 | The resident cache released prefixes to make room | `skippy.kv.tier`, `skippy.kv.evicted_entries`, `skippy.kv.evicted_tokens` |
+| `skippy.kv.record_settled` | 9 | The record worker finished with a captured exact-state record: published it to the in-process cache, or dropped it | `skippy.kv.record_tokens`, `skippy.kv.pending_ms` (from queueing to settling), `skippy.kv.result` (`published`, `dropped`) |
+| `skippy.kv.pending_record_wait` | 9 | A prompt lookup waited for a captured record of its own token path that was not yet published | `skippy.kv.published_tokens` (longest published match when the wait began), `skippy.kv.pending_tokens`, `skippy.kv.waited_ms`, `skippy.kv.result` (`settled`, `timed_out`) |
 | `skippy.kv.admission_shortfall` | 13 | A request was admitted below the KV pool's free-space watermark after every releasable prefix was evicted | `skippy.kv.shortfall_tokens` |
 | `skippy.graph.reserved` | 13 | After the model was ready, the backend scheduler reserved compute buffers again (`llama.sched_reserve`), blocking the next graph | `skippy.native.duration_ms`, `skippy.native.detail` when the runtime names what it reserved for |
 | `skippy.gpu.pipeline_compiled` | 13 | After the model was ready, a GPU kernel pipeline was compiled on first use (`mtl.pipeline_compile`) | as above; the detail names the kernel |

@@ -3,8 +3,8 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use skippy_protocol::{
-    L3RecordFormat, LowWaterPercent, ShutdownFlushPolicy, StageConfig, StageKvCacheMode,
-    StagePrefillAdmission, TurnPersistenceTrigger,
+    L3RecordFormat, LowWaterPercent, PendingRecordWait, ShutdownFlushPolicy, StageConfig,
+    StageKvCacheMode, StagePrefillAdmission, TurnPersistenceTrigger,
 };
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -246,6 +246,14 @@ impl ServeSettings {
                     })
                     .context("prefix-cache-turn-persistence must be idle-only, turn-end, or off")?;
                 serde_json::to_value(trigger).expect("a turn persistence trigger serializes")
+            } else if spec.name == "prefix-cache-pending-record-wait" {
+                let wait = value
+                    .as_str()
+                    .and_then(|text| {
+                        serde_json::from_value::<PendingRecordWait>(Value::String(text.into())).ok()
+                    })
+                    .context("prefix-cache-pending-record-wait must be bounded or off")?;
+                serde_json::to_value(wait).expect("a pending record wait serializes")
             } else if spec.name == "prefix-cache-retention-tokens" {
                 retention(value)?
             } else if spec.name == "batch-prefill-prompts" {

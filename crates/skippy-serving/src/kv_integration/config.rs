@@ -27,6 +27,8 @@ use super::cache_payload::{durable_cache_payload, effective_cache_payload};
 pub(super) mod durable_spill;
 mod exact_state_limits;
 mod exact_state_retention;
+#[cfg(test)]
+mod pending_record_tests;
 mod resident_policy;
 mod runtime_identity;
 use durable_spill::{
@@ -232,6 +234,8 @@ impl KvStageIntegration {
             |tier| tier.manager().record_claims(tier.state_identity()),
         );
         let worker_inflight_records = inflight_records.clone();
+        let pending_records = Arc::new(super::pending_records::PendingRecords::default());
+        let worker_pending_records = Arc::clone(&pending_records);
         let inflight_fills: Arc<Mutex<BTreeSet<String>>> = l3.as_ref().map_or_else(
             || Arc::new(Mutex::new(BTreeSet::new())),
             |tier| tier.manager().fill_claims(),
@@ -281,7 +285,13 @@ impl KvStageIntegration {
         let exact_state_record_task = std::thread::Builder::new()
             .name(format!("skippy-exact-cache-{}", config.stage_id))
             .spawn(move || {
-                while let Ok(pending) = exact_state_record_rx.recv() {
+                let mut backlog = super::record_backlog::RecordBacklog::new(
+                    |pending: &PendingExactStateRecord| {
+                        pending.admission_credit.class()
+                            == super::exact_state::CaptureAdmission::Continuation
+                    },
+                );
+                while let Some(pending) = backlog.next(&exact_state_record_rx) {
                     let fill_claim = pending.l3_fill_claim.clone();
                     #[cfg(test)]
                     worker_exact_state_worker_received
@@ -293,6 +303,7 @@ impl KvStageIntegration {
                     super::run_exact_state_record_job(
                         super::ExactStateWorkerHandles {
                             inflight_records: &worker_inflight_records,
+                            pending_records: &worker_pending_records,
                             dropped: &worker_exact_state_records_dropped,
                             pending_count: &worker_exact_state_records_pending,
                             queue_bytes: &worker_exact_state_record_queue_bytes,
@@ -389,6 +400,13 @@ impl KvStageIntegration {
             record_format: cache_config.record_format(),
             turn_persistence: cache_config.turn_persistence(),
             inflight_records,
+            pending_records,
+            pending_record_wait: super::pending_records::resolve_pending_record_wait(
+                std::env::var(super::pending_records::PENDING_RECORD_WAIT_ENV)
+                    .ok()
+                    .as_deref(),
+                cache_config.pending_record_wait,
+            ),
             resident_config,
             retention: cache_config.retention,
             // A flush needs somewhere to flush to: the policy is inert
@@ -996,6 +1014,7 @@ pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCach
         shared_prefix_record_limit,
         prefill_admission: Default::default(),
         retention: Default::default(),
+        pending_record_wait: Default::default(),
         persistence: None,
     })
 }
@@ -1715,6 +1734,7 @@ mod tests {
             shared_prefix_record_limit: 1,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            pending_record_wait: Default::default(),
             persistence: None,
         });
         config
@@ -1733,7 +1753,7 @@ mod reserved_admission_harness {
 
     const NAMESPACE: &str = "reserved-admission-test";
     const SESSION: &str = "harness-session";
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     fn harness_config() -> StageConfig {
         StageConfig {
@@ -1754,13 +1774,14 @@ mod reserved_admission_harness {
                 shared_prefix_record_limit: 0,
                 prefill_admission: Default::default(),
                 retention: Default::default(),
+                pending_record_wait: Default::default(),
                 persistence: None,
             }),
             ..StageConfig::default()
         }
     }
 
-    fn harness() -> (Arc<KvStageIntegration>, StageConfig) {
+    pub(super) fn harness() -> (Arc<KvStageIntegration>, StageConfig) {
         let config = harness_config();
         let kv = KvStageIntegration::from_test_state(&config, ModelStateKind::Recurrent)
             .expect("kv integration init")
@@ -1784,7 +1805,7 @@ mod reserved_admission_harness {
         }
     }
 
-    fn identity(
+    pub(super) fn identity(
         kv: &KvStageIntegration,
         config: &StageConfig,
         token_ids: &[i32],
@@ -1792,7 +1813,7 @@ mod reserved_admission_harness {
         kv.prefill_identity(config, &message_base(), 0, token_ids)
     }
 
-    fn record(
+    pub(super) fn record(
         page_id: &str,
         token_ids: Vec<i32>,
         admission_credit: ExactStateAdmissionCredit,
@@ -1812,7 +1833,7 @@ mod reserved_admission_harness {
         }
     }
 
-    fn acquire(
+    pub(super) fn acquire(
         kv: &KvStageIntegration,
         class: CaptureAdmission,
     ) -> Option<ExactStateAdmissionCredit> {

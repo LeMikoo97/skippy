@@ -295,6 +295,13 @@ pub const OPTIONS: &[OptionSpec] = &[
         "How a prompt's uncached suffix is prefilled: cooperative or serialized",
     ),
     option(
+        "prefix-cache-pending-record-wait",
+        "cache",
+        "kv_cache.pending_record_wait",
+        Kind::Text,
+        "Whether a lookup waits for its own conversation's checkpoint that is captured but not yet published: bounded (default) waits at most the prefill it saves, off never waits",
+    ),
+    option(
         "prefix-cache-record-format",
         "cache",
         "kv_cache.persistence.record_format",

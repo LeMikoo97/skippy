@@ -27,10 +27,11 @@ pub use config::{
     ActivationDType, ActivationDescriptor, ActivationLayout, BatchConfig, BatchMixing,
     BatchPolicyKind, CachePersistencePolicy, CheckpointAlign, FlashAttentionType, GlmDsaPolicy,
     HostExpertLayers, HostExpertPolicy, L3RecordFormat, LoadMode, LowWaterPercent, ModelDiskBudget,
-    PeerConfig, PrefillChunk, PrefillPrompts, PrefillWait, SampleThreads, ShutdownFlushPolicy,
-    SplitMode, StageActivationCodec, StageActivationCodecPolicy, StageConfig, StageDevice,
-    StageIdentity, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode, StageKvRetention,
-    StagePrefillAdmission, StageTopology, StageTopologyEntry, TurnPersistenceTrigger, WaitSessions,
+    PeerConfig, PendingRecordWait, PrefillChunk, PrefillPrompts, PrefillWait, SampleThreads,
+    ShutdownFlushPolicy, SplitMode, StageActivationCodec, StageActivationCodecPolicy, StageConfig,
+    StageDevice, StageIdentity, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode,
+    StageKvRetention, StagePrefillAdmission, StageTopology, StageTopologyEntry,
+    TurnPersistenceTrigger, WaitSessions,
 };
 pub use messages::{
     AckMessage, DecodeTokenMessage, ErrorMessage, FinalPrefillChunkMessage, MessageBase,

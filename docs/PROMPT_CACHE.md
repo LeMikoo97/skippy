@@ -37,6 +37,26 @@ For an admitted resident representation:
   is neither split at nor recorded. Identical system messages map to one cached
   checkpoint.
 
+A runtime without a resident tier records these checkpoints as serialized
+exact-state payloads. The capture happens during the prefill, but a
+background record worker publishes each payload to the in-process cache, and
+for a long prompt that takes seconds: a full-state payload is hundreds of
+MiB. The next request of a conversation, such as the next call of an agent's
+tool loop, can arrive right after the previous response and before its
+prompt-end checkpoint is published. With
+`kv_cache.pending_record_wait = "bounded"` (the default;
+`--prefix-cache-pending-record-wait`), the lookup waits for the longest
+checkpoint still pending on the prompt's own token path that would restore
+more than the longest published one, for at most the estimated time to
+prefill the tokens it would save, so the wait never costs more than the
+recompute it avoids. A record the worker drops releases the waiting lookup
+at once. `off`, or `SKIPPY_KV_PENDING_RECORD_WAIT=off`, looks up published
+checkpoints only. The worker stores a prompt's checkpoints ahead of waiting
+post-decode continuations, which cover generated tokens a client usually
+drops when it replays a reasoning model's turn. `skippy.kv.record_settled`
+reports each record's time from capture to publication, and
+`skippy.kv.pending_record_wait` each wait.
+
 This follows SGLang's radix ownership model: token paths identify shared KV
 blocks, while recurrent state has separate checkpoint ownership. It is an
 adaptation to llama.cpp's native memory interfaces, rather than a dependency

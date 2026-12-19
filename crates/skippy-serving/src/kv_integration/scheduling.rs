@@ -126,6 +126,7 @@ mod tests {
                 shared_prefix_record_limit: 0,
                 prefill_admission: admission,
                 retention: Default::default(),
+                pending_record_wait: Default::default(),
                 persistence: None,
             }),
             ..StageConfig::default()

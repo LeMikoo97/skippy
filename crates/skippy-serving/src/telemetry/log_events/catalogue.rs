@@ -89,6 +89,63 @@ impl Event for KvEviction {
     }
 }
 
+/// `skippy.kv.record_settled`: the record worker finished with a captured
+/// exact-state record, publishing it to L1 or dropping it, this long after
+/// it was queued.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KvRecordSettled {
+    pub(crate) tokens: u64,
+    pub(crate) pending_ms: f64,
+    pub(crate) published: bool,
+}
+
+impl Event for KvRecordSettled {
+    const NAME: &'static str = "skippy.kv.record_settled";
+    const SEVERITY: Severity = Severity::Info;
+
+    fn attributes(&self) -> BTreeMap<String, Value> {
+        attrs([
+            ("skippy.kv.record_tokens", json!(self.tokens)),
+            ("skippy.kv.pending_ms", json!(self.pending_ms)),
+            (
+                "skippy.kv.result",
+                json!(if self.published {
+                    "published"
+                } else {
+                    "dropped"
+                }),
+            ),
+        ])
+    }
+}
+
+/// `skippy.kv.pending_record_wait`: a lookup waited for a captured record of
+/// its own token path that the record worker had not yet published.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KvPendingRecordWait {
+    pub(crate) published_tokens: u64,
+    pub(crate) pending_tokens: u64,
+    pub(crate) waited_ms: f64,
+    pub(crate) settled: bool,
+}
+
+impl Event for KvPendingRecordWait {
+    const NAME: &'static str = "skippy.kv.pending_record_wait";
+    const SEVERITY: Severity = Severity::Info;
+
+    fn attributes(&self) -> BTreeMap<String, Value> {
+        attrs([
+            ("skippy.kv.published_tokens", json!(self.published_tokens)),
+            ("skippy.kv.pending_tokens", json!(self.pending_tokens)),
+            ("skippy.kv.waited_ms", json!(self.waited_ms)),
+            (
+                "skippy.kv.result",
+                json!(if self.settled { "settled" } else { "timed_out" }),
+            ),
+        ])
+    }
+}
+
 /// `skippy.kv.admission_shortfall`: a request was admitted below the KV
 /// pool's free-space watermark, after every releasable prefix was evicted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

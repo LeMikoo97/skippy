@@ -31,6 +31,7 @@ mod cache_payload;
 mod config;
 mod exact_state;
 pub(crate) mod scheduling;
+pub use pending_records::PENDING_RECORD_WAIT_ENV;
 pub use scheduling::{PREFILL_ADMISSION_ENV, prefill_admission_override};
 mod snapshot_validation;
 pub(crate) use exact_state::PreparedExactStateRestore;
@@ -42,6 +43,8 @@ mod l2_serving;
 mod l3_eviction;
 pub mod lifecycle;
 mod output_tokens;
+mod pending_records;
+mod record_backlog;
 mod record_worker;
 mod records;
 mod resident_offload;
@@ -202,6 +205,10 @@ pub struct KvStageIntegration {
     /// read only for this model.
     pub(crate) turn_persistence: TurnPersistenceTrigger,
     pub(crate) inflight_records: Arc<Mutex<BTreeSet<String>>>,
+    /// Exact-state records queued for the record worker and not yet settled.
+    pub(crate) pending_records: Arc<pending_records::PendingRecords>,
+    /// Whether a lookup waits for a pending record on its own token path.
+    pub(crate) pending_record_wait: skippy_protocol::PendingRecordWait,
     pub(crate) resident_config: ResidentCacheConfig,
     /// What finished requests may keep resident beyond the active sessions.
     pub(crate) retention: StageKvRetention,
@@ -522,6 +529,7 @@ fn finish_exact_state_record(
 /// the duration of one job.
 struct ExactStateWorkerHandles<'a> {
     inflight_records: &'a Mutex<BTreeSet<String>>,
+    pending_records: &'a pending_records::PendingRecords,
     dropped: &'a AtomicU64,
     pending_count: &'a AtomicUsize,
     queue_bytes: &'a AtomicU64,
@@ -542,6 +550,7 @@ fn run_exact_state_record_job(
     };
     let page_id = pending.page_id.clone();
     let bytes = pending.payload.byte_len();
+    let tokens = pending.token_ids.len();
     if !handles
         .worker_healthy
         .load(std::sync::atomic::Ordering::Acquire)
@@ -557,10 +566,15 @@ fn run_exact_state_record_job(
             &page_id,
             bytes,
         );
+        handles
+            .pending_records
+            .settle_record(&page_id, tokens, false);
         return;
     }
 
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(pending))) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(pending)));
+    let published = matches!(outcome, Ok(Ok(())));
+    match outcome {
         Ok(Ok(())) => notify(KvLifecycleEvent::ExactStateRecordCompleted),
         Ok(Err(_)) => {
             handles
@@ -588,6 +602,9 @@ fn run_exact_state_record_job(
         &page_id,
         bytes,
     );
+    handles
+        .pending_records
+        .settle_record(&page_id, tokens, published);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1003,6 +1020,11 @@ impl KvStageIntegration {
         &self,
         pending: PendingExactStateRecord,
     ) -> ExactStateRecordAdmission {
+        let page_id = pending.page_id.clone();
+        // Registered before the send, so the worker cannot settle the record
+        // before a lookup can see it is pending.
+        self.pending_records
+            .register(&page_id, &pending.namespace, &pending.token_ids);
         let admission = self.exact_state_record_worker.with_sender(|sender| {
             let Some(sender) = sender else {
                 self.finish_record(&pending.page_id);
@@ -1026,6 +1048,7 @@ impl KvStageIntegration {
             admission,
             ExactStateRecordAdmission::DroppedFull | ExactStateRecordAdmission::WorkerStopped
         ) {
+            self.pending_records.settle(&page_id);
             self.notify_kv_lifecycle(KvLifecycleEvent::ExactStateRecordFailed);
         }
         admission
@@ -1730,6 +1753,7 @@ mod exact_state_record_queue_tests {
         run_exact_state_record_job(
             ExactStateWorkerHandles {
                 inflight_records: &inflight,
+                pending_records: &super::pending_records::PendingRecords::default(),
                 dropped: &dropped,
                 pending_count: &pending_count,
                 queue_bytes: &queue_bytes,
@@ -1922,6 +1946,7 @@ mod exact_state_record_queue_tests {
         run_exact_state_record_job(
             ExactStateWorkerHandles {
                 inflight_records: &inflight,
+                pending_records: &super::pending_records::PendingRecords::default(),
                 dropped: &dropped,
                 pending_count: &pending_count,
                 queue_bytes: &queue_bytes,
@@ -1963,6 +1988,7 @@ mod exact_state_record_queue_tests {
         run_exact_state_record_job(
             ExactStateWorkerHandles {
                 inflight_records: &inflight,
+                pending_records: &super::pending_records::PendingRecords::default(),
                 dropped: &dropped,
                 pending_count: &pending_count,
                 queue_bytes: &queue_bytes,
@@ -2005,6 +2031,7 @@ mod exact_state_record_queue_tests {
         run_exact_state_record_job(
             ExactStateWorkerHandles {
                 inflight_records: &inflight,
+                pending_records: &super::pending_records::PendingRecords::default(),
                 dropped: &dropped,
                 pending_count: &pending_count,
                 queue_bytes: &queue_bytes,
