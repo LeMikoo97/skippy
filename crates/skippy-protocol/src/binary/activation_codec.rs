@@ -61,6 +61,7 @@ impl ActivationShape {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn encode_activation(
     codec: StageActivationCodec,
     shape: ActivationShape,
@@ -100,6 +101,7 @@ pub(crate) fn encode_activation(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decode_activation(
     codec: StageActivationCodec,
     shape: ActivationShape,
@@ -116,6 +118,116 @@ pub(crate) fn decode_activation(
         StageActivationCodec::Fp8E5m2RowF32RneV1 => fp8::decode_rows(fp8::E5M2, shape, payload),
         StageActivationCodec::Fp8E4m3Block32E8m0RneV1 => {
             fp8::decode_blocks(fp8::E4M3, shape, payload)
+        }
+    }
+}
+
+pub(crate) fn encode_activation_f32_bytes_into(
+    codec: StageActivationCodec,
+    shape: ActivationShape,
+    f32_bytes: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let elements = shape.elements()?;
+    let decoded_bytes = shape.validate_decoded_limit()?;
+    if f32_bytes.len() != decoded_bytes {
+        return Err(invalid_data("activation value count does not match shape"));
+    }
+    match codec {
+        StageActivationCodec::RawF32V1 => {
+            checked_wire_bytes(elements, std::mem::size_of::<f32>())?;
+            out.extend_from_slice(f32_bytes);
+            Ok(())
+        }
+        StageActivationCodec::F16RneV1 => {
+            validate_finite_f32_bytes(f32_bytes)?;
+            encode_f16_bytes_into(f32_bytes, elements, out)
+        }
+        StageActivationCodec::Bf16RneV1 => {
+            validate_finite_f32_bytes(f32_bytes)?;
+            encode_bf16_bytes_into(f32_bytes, elements, out)
+        }
+        StageActivationCodec::S8RowF32RneV1 => {
+            validate_finite_f32_bytes(f32_bytes)?;
+            encode_s8_rows_bytes_into(shape, f32_bytes, out)
+        }
+        StageActivationCodec::Fp8E4m3RowF32RneV1 => {
+            validate_finite_f32_bytes(f32_bytes)?;
+            fp8::encode_rows_f32_bytes_into(fp8::E4M3, shape, f32_bytes, out)
+        }
+        StageActivationCodec::Fp8E5m2RowF32RneV1 => {
+            validate_finite_f32_bytes(f32_bytes)?;
+            fp8::encode_rows_f32_bytes_into(fp8::E5M2, shape, f32_bytes, out)
+        }
+        StageActivationCodec::Fp8E4m3Block32E8m0RneV1 => {
+            validate_finite_f32_bytes(f32_bytes)?;
+            fp8::encode_blocks_f32_bytes_into(fp8::E4M3, shape, f32_bytes, out)
+        }
+    }
+}
+
+pub(crate) fn decode_activation_into_f32_bytes(
+    codec: StageActivationCodec,
+    shape: ActivationShape,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let elements = shape.elements()?;
+    shape.validate_decoded_limit()?;
+    match codec {
+        StageActivationCodec::RawF32V1 => {
+            validate_payload_bytes(payload.len(), checked_wire_bytes(elements, 4)?)?;
+            out.extend_from_slice(payload);
+            Ok(())
+        }
+        StageActivationCodec::F16RneV1 => decode_f16_into_f32_bytes(payload, elements, out),
+        StageActivationCodec::Bf16RneV1 => decode_bf16_into_f32_bytes(payload, elements, out),
+        StageActivationCodec::S8RowF32RneV1 => decode_s8_rows_into_f32_bytes(shape, payload, out),
+        StageActivationCodec::Fp8E4m3RowF32RneV1 => {
+            fp8::decode_rows_into_f32_bytes(fp8::E4M3, shape, payload, out)
+        }
+        StageActivationCodec::Fp8E5m2RowF32RneV1 => {
+            fp8::decode_rows_into_f32_bytes(fp8::E5M2, shape, payload, out)
+        }
+        StageActivationCodec::Fp8E4m3Block32E8m0RneV1 => {
+            fp8::decode_blocks_into_f32_bytes(fp8::E4M3, shape, payload, out)
+        }
+    }
+}
+
+pub(crate) fn is_lossless_f32_bytes(
+    codec: StageActivationCodec,
+    shape: ActivationShape,
+    f32_bytes: &[u8],
+) -> io::Result<bool> {
+    let decoded_bytes = shape.validate_decoded_limit()?;
+    if f32_bytes.len() != decoded_bytes {
+        return Err(invalid_data("activation value count does not match shape"));
+    }
+    match codec {
+        StageActivationCodec::RawF32V1 => Ok(true),
+        StageActivationCodec::Bf16RneV1 => Ok(f32_bytes.as_chunks::<4>().0.iter().all(|chunk| {
+            let value = f32::from_le_bytes(*chunk);
+            value.is_finite() && value.to_bits() & 0xffff == 0
+        })),
+        StageActivationCodec::F16RneV1 => Ok(f32_bytes.as_chunks::<4>().0.iter().all(|chunk| {
+            let value = f32::from_le_bytes(*chunk);
+            value.is_finite()
+                && f16_bits_to_f32(f32_to_f16_bits(value)).to_bits() == value.to_bits()
+        })),
+        StageActivationCodec::S8RowF32RneV1
+        | StageActivationCodec::Fp8E4m3RowF32RneV1
+        | StageActivationCodec::Fp8E5m2RowF32RneV1
+        | StageActivationCodec::Fp8E4m3Block32E8m0RneV1 => {
+            let mut encoded = Vec::with_capacity(encoded_len(codec, shape)?);
+            if encode_activation_f32_bytes_into(codec, shape, f32_bytes, &mut encoded).is_err() {
+                return Ok(false);
+            }
+            let mut decoded = Vec::with_capacity(f32_bytes.len());
+            if decode_activation_into_f32_bytes(codec, shape, &encoded, &mut decoded).is_err() {
+                return Ok(false);
+            }
+            Ok(decoded == f32_bytes)
         }
     }
 }
@@ -197,6 +309,7 @@ fn select_lossless_activation_codec_from_values(
     Ok(StageActivationCodec::RawF32V1)
 }
 
+#[cfg(test)]
 fn encode_raw_f32(values: &[f32]) -> io::Result<Vec<u8>> {
     let wire_bytes = checked_wire_bytes(values.len(), std::mem::size_of::<f32>())?;
     let mut out = Vec::with_capacity(wire_bytes);
@@ -206,6 +319,7 @@ fn encode_raw_f32(values: &[f32]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn decode_raw_f32(payload: &[u8], elements: usize) -> io::Result<Vec<f32>> {
     validate_payload_bytes(payload.len(), checked_wire_bytes(elements, 4)?)?;
     let mut out = Vec::with_capacity(elements);
@@ -215,6 +329,7 @@ fn decode_raw_f32(payload: &[u8], elements: usize) -> io::Result<Vec<f32>> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn encode_f16(values: &[f32]) -> io::Result<Vec<u8>> {
     let wire_bytes = checked_wire_bytes(values.len(), 2)?;
     let mut out = Vec::with_capacity(wire_bytes);
@@ -229,6 +344,7 @@ fn encode_f16(values: &[f32]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn decode_f16(payload: &[u8], elements: usize) -> io::Result<Vec<f32>> {
     validate_payload_bytes(payload.len(), checked_wire_bytes(elements, 2)?)?;
     let mut out = Vec::with_capacity(elements);
@@ -242,6 +358,7 @@ fn decode_f16(payload: &[u8], elements: usize) -> io::Result<Vec<f32>> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn encode_bf16(values: &[f32]) -> io::Result<Vec<u8>> {
     let wire_bytes = checked_wire_bytes(values.len(), 2)?;
     let mut out = Vec::with_capacity(wire_bytes);
@@ -255,6 +372,7 @@ fn encode_bf16(values: &[f32]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn decode_bf16(payload: &[u8], elements: usize) -> io::Result<Vec<f32>> {
     validate_payload_bytes(payload.len(), checked_wire_bytes(elements, 2)?)?;
     let mut out = Vec::with_capacity(elements);
@@ -271,6 +389,7 @@ fn decode_bf16(payload: &[u8], elements: usize) -> io::Result<Vec<f32>> {
 // Each row is self-contained: little-endian finite positive f32 scale followed
 // by `columns` signed i8 values. This makes concatenating independently encoded
 // row chunks byte-identical to encoding the complete shape at once.
+#[cfg(test)]
 fn encode_s8_rows(shape: ActivationShape, values: &[f32]) -> io::Result<Vec<u8>> {
     let rows = shape.rows()?;
     let row_bytes = shape
@@ -306,6 +425,7 @@ fn encode_s8_rows(shape: ActivationShape, values: &[f32]) -> io::Result<Vec<u8>>
     Ok(out)
 }
 
+#[cfg(test)]
 fn decode_s8_rows(shape: ActivationShape, payload: &[u8]) -> io::Result<Vec<f32>> {
     let rows = shape.rows()?;
     let row_bytes = shape
@@ -339,8 +459,149 @@ fn decode_s8_rows(shape: ActivationShape, payload: &[u8]) -> io::Result<Vec<f32>
     Ok(out)
 }
 
+fn encode_f16_bytes_into(f32_bytes: &[u8], elements: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    checked_wire_bytes(elements, 2)?;
+    for chunk in f32_bytes.as_chunks::<4>().0 {
+        let bits = f32_to_f16_bits(f32::from_le_bytes(*chunk));
+        if !f16_bits_to_f32(bits).is_finite() {
+            return Err(invalid_data("F16 activation value is out of range"));
+        }
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn decode_f16_into_f32_bytes(payload: &[u8], elements: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    validate_payload_bytes(payload.len(), checked_wire_bytes(elements, 2)?)?;
+    for bytes in payload.as_chunks::<2>().0 {
+        let value = f16_bits_to_f32(u16::from_le_bytes(*bytes));
+        if !value.is_finite() {
+            return Err(invalid_data("activation payload contains non-finite value"));
+        }
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn encode_bf16_bytes_into(f32_bytes: &[u8], elements: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    checked_wire_bytes(elements, 2)?;
+    for chunk in f32_bytes.as_chunks::<4>().0 {
+        let bits = f32_to_bf16_bits(f32::from_le_bytes(*chunk));
+        if !f32::from_bits(u32::from(bits) << 16).is_finite() {
+            return Err(invalid_data("BF16 activation value is out of range"));
+        }
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn decode_bf16_into_f32_bytes(
+    payload: &[u8],
+    elements: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    validate_payload_bytes(payload.len(), checked_wire_bytes(elements, 2)?)?;
+    for bytes in payload.as_chunks::<2>().0 {
+        let value = f32::from_bits(u32::from(u16::from_le_bytes(*bytes)) << 16);
+        if !value.is_finite() {
+            return Err(invalid_data("activation payload contains non-finite value"));
+        }
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn encode_s8_rows_bytes_into(
+    shape: ActivationShape,
+    f32_bytes: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let rows = shape.rows()?;
+    let row_bytes = shape
+        .columns
+        .checked_add(4)
+        .ok_or_else(|| invalid_data("S8 row byte count overflow"))?;
+    checked_wire_bytes(rows, row_bytes)?;
+    let row_f32_bytes = shape.columns * std::mem::size_of::<f32>();
+
+    for row in f32_bytes.chunks_exact(row_f32_bytes) {
+        let max_abs = row.as_chunks::<4>().0.iter().fold(0.0_f32, |acc, chunk| {
+            acc.max(f32::from_le_bytes(*chunk).abs())
+        });
+        let scale = if max_abs == 0.0 {
+            1.0
+        } else {
+            ((f64::from(max_abs) / 127.0) as f32).max(f32::from_bits(1))
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(invalid_data(
+                "S8 activation row scale is not finite and positive",
+            ));
+        }
+        out.extend_from_slice(&scale.to_le_bytes());
+        for chunk in row.as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*chunk);
+            let quantized = round_to_even_i8(f64::from(value) / f64::from(scale));
+            if !(f32::from(quantized) * scale).is_finite() {
+                return Err(invalid_data("S8 activation value is out of range"));
+            }
+            out.push(quantized as u8);
+        }
+    }
+    Ok(())
+}
+
+fn decode_s8_rows_into_f32_bytes(
+    shape: ActivationShape,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let rows = shape.rows()?;
+    let row_bytes = shape
+        .columns
+        .checked_add(4)
+        .ok_or_else(|| invalid_data("S8 row byte count overflow"))?;
+    validate_payload_bytes(payload.len(), checked_wire_bytes(rows, row_bytes)?)?;
+
+    for row in payload.chunks_exact(row_bytes) {
+        let scale = f32::from_le_bytes(row[..4].try_into().expect("S8 scale prefix"));
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(invalid_data(
+                "S8 activation row scale is not finite and positive",
+            ));
+        }
+        for value in &row[4..] {
+            let quantized = *value as i8;
+            if quantized == i8::MIN {
+                return Err(invalid_data(
+                    "S8 activation payload contains reserved -128 value",
+                ));
+            }
+            let decoded = f32::from(quantized) * scale;
+            if !decoded.is_finite() {
+                return Err(invalid_data("activation payload contains non-finite value"));
+            }
+            out.extend_from_slice(&decoded.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn validate_finite(values: &[f32]) -> io::Result<()> {
     if values.iter().any(|value| !value.is_finite()) {
+        return Err(invalid_data("activation values must be finite"));
+    }
+    Ok(())
+}
+
+fn validate_finite_f32_bytes(f32_bytes: &[u8]) -> io::Result<()> {
+    if f32_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|chunk| !f32::from_le_bytes(*chunk).is_finite())
+    {
         return Err(invalid_data("activation values must be finite"));
     }
     Ok(())

@@ -166,6 +166,7 @@ fn out_of_range() -> io::Error {
     invalid_data("FP8 activation value is out of range")
 }
 
+#[cfg(test)]
 fn max_abs(values: &[f32]) -> f32 {
     values
         .iter()
@@ -173,6 +174,7 @@ fn max_abs(values: &[f32]) -> f32 {
 }
 
 /// Encode finite values with one F32 scale per logical row.
+#[cfg(test)]
 pub(super) fn encode_rows(
     format: Fp8Format,
     shape: ActivationShape,
@@ -204,6 +206,7 @@ pub(super) fn encode_rows(
     Ok(out)
 }
 
+#[cfg(test)]
 pub(super) fn decode_rows(
     format: Fp8Format,
     shape: ActivationShape,
@@ -247,6 +250,7 @@ fn block_exponent(format: Fp8Format, max_abs: f32) -> i32 {
 }
 
 /// Encode finite values with one E8M0 scale per 32-value block of each row.
+#[cfg(test)]
 pub(super) fn encode_blocks(
     format: Fp8Format,
     shape: ActivationShape,
@@ -278,6 +282,7 @@ pub(super) fn encode_blocks(
     Ok(out)
 }
 
+#[cfg(test)]
 pub(super) fn decode_blocks(
     format: Fp8Format,
     shape: ActivationShape,
@@ -317,6 +322,134 @@ fn decode_code(decoded: &[f32; 256], code: u8, scale: f64) -> io::Result<f32> {
         return Err(invalid_data("activation payload contains non-finite value"));
     }
     Ok(value)
+}
+
+fn max_abs_f32_bytes(bytes: &[u8]) -> f32 {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .fold(0.0_f32, |max_abs, chunk| {
+            max_abs.max(f32::from_le_bytes(*chunk).abs())
+        })
+}
+
+pub(super) fn encode_rows_f32_bytes_into(
+    format: Fp8Format,
+    shape: ActivationShape,
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let expected = row_encoded_len(shape)?;
+    out.reserve(expected);
+    let decoded = format.values();
+    let row_f32_bytes = shape.columns * std::mem::size_of::<f32>();
+    for row in bytes.chunks_exact(row_f32_bytes) {
+        let max_abs = max_abs_f32_bytes(row);
+        let scale = if max_abs == 0.0 {
+            1.0
+        } else {
+            ((f64::from(max_abs) / format.max_finite()) as f32).max(f32::from_bits(1))
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(invalid_data(
+                "FP8 activation row scale is not finite and positive",
+            ));
+        }
+        out.extend_from_slice(&scale.to_le_bytes());
+        for chunk in row.as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*chunk);
+            let code = format.encode(f64::from(value) / f64::from(scale));
+            if !((f64::from(decoded[usize::from(code)]) * f64::from(scale)) as f32).is_finite() {
+                return Err(out_of_range());
+            }
+            out.push(code);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn decode_rows_into_f32_bytes(
+    format: Fp8Format,
+    shape: ActivationShape,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let row_bytes = row_bytes(shape)?;
+    validate_payload_bytes(payload.len(), row_encoded_len(shape)?)?;
+    let decoded = format.values();
+    for row in payload.chunks_exact(row_bytes) {
+        let scale = f32::from_le_bytes(row[..4].try_into().expect("FP8 scale prefix"));
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(invalid_data(
+                "FP8 activation row scale is not finite and positive",
+            ));
+        }
+        for code in &row[4..] {
+            out.extend_from_slice(&decode_code(decoded, *code, f64::from(scale))?.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn encode_blocks_f32_bytes_into(
+    format: Fp8Format,
+    shape: ActivationShape,
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let expected = block_encoded_len(shape)?;
+    out.reserve(expected);
+    let decoded = format.values();
+    let row_f32_bytes = shape.columns * std::mem::size_of::<f32>();
+    let block_f32_bytes = BLOCK_VALUES * std::mem::size_of::<f32>();
+    for row in bytes.chunks_exact(row_f32_bytes) {
+        let scales_start = out.len();
+        for block in row.chunks(block_f32_bytes) {
+            let exponent = block_exponent(format, max_abs_f32_bytes(block));
+            out.push((exponent + E8M0_BIAS) as u8);
+        }
+        for (block_idx, block) in row.chunks(block_f32_bytes).enumerate() {
+            let exponent = i32::from(out[scales_start + block_idx]) - E8M0_BIAS;
+            let scale = 2_f64.powi(exponent);
+            for chunk in block.as_chunks::<4>().0 {
+                let value = f32::from_le_bytes(*chunk);
+                let code = format.encode(f64::from(value) / scale);
+                if !((f64::from(decoded[usize::from(code)]) * scale) as f32).is_finite() {
+                    return Err(out_of_range());
+                }
+                out.push(code);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn decode_blocks_into_f32_bytes(
+    format: Fp8Format,
+    shape: ActivationShape,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let row_bytes = block_row_bytes(shape)?;
+    let blocks = row_bytes - shape.columns;
+    validate_payload_bytes(payload.len(), block_encoded_len(shape)?)?;
+    let decoded = format.values();
+    for row in payload.chunks_exact(row_bytes) {
+        let (scales, codes) = row.split_at(blocks);
+        for (scale, block) in scales.iter().zip(codes.chunks(BLOCK_VALUES)) {
+            if *scale == E8M0_RESERVED {
+                return Err(invalid_data(
+                    "FP8 activation payload contains reserved E8M0 scale",
+                ));
+            }
+            let scale = 2_f64.powi(i32::from(*scale) - E8M0_BIAS);
+            for code in block {
+                out.extend_from_slice(&decode_code(decoded, *code, scale)?.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

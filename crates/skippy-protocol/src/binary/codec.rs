@@ -11,7 +11,10 @@ use super::{
     STAGE_STATE_VERSION, STAGE_WIRE_FIXED_HEADER_BYTES, StageLogitBias, StageNativeMtpDraft,
     StageReply, StageReplyStats, StageReplyWindow, StageSamplingConfig, StageStateHeader,
     StageWireMessage, WireMessageKind, WireReplyKind,
-    activation::{decode_activation_frame, encode_raw_activation_frame},
+    activation::{
+        decode_activation_frame, encode_raw_activation_frame,
+        validate_encoded_activation_frame_header,
+    },
     invalid_data, invalid_input,
 };
 
@@ -418,8 +421,12 @@ pub fn write_stage_message(mut writer: impl Write, message: &StageWireMessage) -
                 "activation payload byte count exceeds maximum",
             ));
         }
-        let frame = decode_activation_frame(state.activation_codec, &message.activation)?;
-        validate_activation_frame_header(&frame, message.token_count, state.source_stage_index)?;
+        validate_encoded_activation_frame_header(
+            state.activation_codec,
+            &message.activation,
+            message.token_count,
+            state.source_stage_index,
+        )?;
         i32::try_from(message.activation.len())
             .map_err(|_| invalid_input("activation payload byte count exceeds maximum"))?
     };
@@ -697,6 +704,14 @@ fn read_stage_message_inner(
     }
     let activation = if wire_activation.is_empty() {
         Vec::new()
+    } else if state.activation_codec == StageActivationCodec::RawF32V1 {
+        validate_encoded_activation_frame_header(
+            StageActivationCodec::RawF32V1,
+            &wire_activation,
+            token_count,
+            state.source_stage_index,
+        )?;
+        wire_activation
     } else {
         let frame = decode_activation_frame(state.activation_codec, &wire_activation)?;
         validate_activation_frame_header(&frame, token_count, state.source_stage_index)?;
