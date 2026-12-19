@@ -41,12 +41,16 @@ impl std::fmt::Display for LocalStreamMode {
     }
 }
 
-/// Purely observational runtime load snapshot pushed over [`tokio::sync::watch`].
+/// Observational runtime load snapshot from the embedded generation controller.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LocalPressureSnapshot {
     pub generation: u64,
     pub active_lanes: u32,
     pub queued_requests: u32,
+    #[serde(default)]
+    pub lane_limit: u32,
+    #[serde(default)]
+    pub queue_capacity: u32,
     pub captured_at_unix_nanos: u64,
 }
 

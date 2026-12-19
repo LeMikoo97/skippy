@@ -557,7 +557,7 @@ fn assemble_embedded_openai_backend(
         }
         None => GenerationConcurrencyController::fixed(args.generation_concurrency),
     }
-    .with_local_stream_observer(local_stream_link, generation_queue_depth.clone());
+    .with_local_stream_observer(local_stream_link, args.generation_queue_capacity);
     let stage_backend = Arc::new(StageOpenAiBackend {
         runtime: args.runtime,
         model,

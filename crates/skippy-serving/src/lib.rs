@@ -79,6 +79,6 @@ pub use frontend::{
 #[cfg(feature = "test-support")]
 pub use frontend::{RegisteredRequestDefaultsProbe, register_request_defaults_probe};
 #[doc(hidden)]
-pub use local_stream_link::LocalStreamLink;
+pub use local_stream_link::{LocalPressurePublisher, LocalPressureSubscriber, LocalStreamLink};
 pub use skippy_protocol::StageConfig;
 pub use tokenizer::{MAX_TOKENIZE_TOKENS, TokenizerCapability, TokenizerCapabilityError};

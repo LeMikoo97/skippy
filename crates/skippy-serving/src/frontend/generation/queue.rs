@@ -560,6 +560,7 @@ pub(in crate::frontend) enum GenerationAdmissionClaim {
 pub(in crate::frontend) struct GenerationAdmissionResources {
     pub(in crate::frontend) lane: OwnedSemaphorePermit,
     pub(in crate::frontend) token_budget: GenerationTokenReservation,
+    pub(in crate::frontend) promoted_reservation: Option<GenerationQueueReservation>,
 }
 
 pub(in crate::frontend) struct GenerationAdmissionQueueLease {
@@ -591,13 +592,13 @@ impl GenerationAdmissionQueueLease {
             let token_released = self.token_budget.release_notification().notified();
             tokio::pin!(token_released);
             token_released.as_mut().enable();
-            if let Some(resources) = self.queue.claim_if_selected(
+            if let Some(mut resources) = self.queue.claim_if_selected(
                 self.id,
                 generation_limit.clone(),
                 &self.token_budget,
                 self.token_budget_request,
             )? {
-                self.reservation.take();
+                resources.promoted_reservation = self.reservation.take();
                 return Ok(resources);
             }
             if let Some(deadline) = deadline {
@@ -642,7 +643,11 @@ fn try_acquire_generation_resources(
         drop(lane);
         return Ok(None);
     };
-    Ok(Some(GenerationAdmissionResources { lane, token_budget }))
+    Ok(Some(GenerationAdmissionResources {
+        lane,
+        token_budget,
+        promoted_reservation: None,
+    }))
 }
 
 impl Drop for GenerationAdmissionQueueLease {
@@ -661,11 +666,19 @@ pub(in crate::frontend) struct GenerationQueueReservation {
     observer: Option<Arc<super::concurrency::LocalStreamObserver>>,
 }
 
+impl GenerationQueueReservation {
+    pub(in crate::frontend) fn take_observer(
+        &mut self,
+    ) -> Option<Arc<super::concurrency::LocalStreamObserver>> {
+        self.observer.take()
+    }
+}
+
 impl Drop for GenerationQueueReservation {
     fn drop(&mut self) {
         self.depth.fetch_sub(1, Ordering::AcqRel);
         if let Some(observer) = &self.observer {
-            observer.publish();
+            observer.on_queue_exit();
         }
     }
 }
@@ -776,6 +789,9 @@ fn reserve_generation_queue_with_observer(
             Ordering::Acquire,
         ) {
             Ok(_) => {
+                if let Some(observer) = &observer {
+                    observer.on_enqueue();
+                }
                 return Some(GenerationQueueReservation {
                     depth: generation_queue_depth,
                     observer,

@@ -570,7 +570,9 @@ impl GenerationAdmissionController {
         match claim {
             GenerationAdmissionClaim::Acquired(resources) => Ok(GenerationAdmissionPermit {
                 _runtime_lane: None,
-                _lane: self.generation_limit.wrap_permit(resources.lane),
+                _lane: self
+                    .generation_limit
+                    .wrap_permit_with_reservation(resources.lane, resources.promoted_reservation),
                 token_budget: resources.token_budget,
                 _active_work: self.generation_service_estimator.start_active(work),
                 predicted_wait_ms: Some(0.0),
@@ -596,7 +598,10 @@ impl GenerationAdmissionController {
                     .await?;
                 Ok(GenerationAdmissionPermit {
                     _runtime_lane: None,
-                    _lane: self.generation_limit.wrap_permit(resources.lane),
+                    _lane: self.generation_limit.wrap_permit_with_reservation(
+                        resources.lane,
+                        resources.promoted_reservation,
+                    ),
                     token_budget: resources.token_budget,
                     _active_work: queued_work.promote(),
                     predicted_wait_ms,
