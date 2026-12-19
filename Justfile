@@ -193,6 +193,7 @@ test-compose-mtp-native backend="cpu": llama-prepare
     export LLAMA_STAGE_BACKEND="{{ backend }}" LLAMA_STAGE_LINK_MODE=dynamic SKIPPY_SPEECH_RECOGNITION=OFF
     scripts/build-llama.sh --build-only
     build_dir="$(scripts/build-llama.sh --print-build-dir)"
+    LD_LIBRARY_PATH="$build_dir/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     SKIPPY_COMPOSE_MTP_NATIVE_TEST=1 \
     SKIPPY_NATIVE_RUNTIME_BUNDLE_DIR="$build_dir/bin" \
       cargo test --locked -p skippy-quantize --features dynamic-skippy-runtime --test compose_mtp_native_load -- --nocapture

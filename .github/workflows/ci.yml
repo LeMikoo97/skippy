@@ -524,8 +524,8 @@ jobs:
       - name: Run compose-mtp native runtime load test
         if: ${{ needs.changes.outputs.native_tests == 'true' }}
         run: |
-          if ! just --show test-compose-mtp-native >/dev/null 2>&1; then
-            echo "::notice::test-compose-mtp-native recipe not present at this head; skipping"
+          if [[ ! -f crates/skippy-quantize/tests/compose_mtp_native_load.rs ]]; then
+            echo "::notice::compose_mtp_native_load test not present at this head; skipping"
             exit 0
           fi
           just test-compose-mtp-native
@@ -607,6 +607,13 @@ jobs:
           scope: native-contracts-${{ runner.os }}-${{ runner.arch }}-${{ env.SKIPPY_TOOLCHAIN_CACHE_KEY }}
       - uses: ./.github/actions/native-source
       - run: just llama-check
+      - name: Run compose-mtp native runtime load test
+        run: |
+          if [[ ! -f crates/skippy-quantize/tests/compose_mtp_native_load.rs ]]; then
+            echo "::notice::compose_mtp_native_load test not present at this head; skipping"
+            exit 0
+          fi
+          just test-compose-mtp-native
       - uses: ./.github/actions/report-sccache
         if: ${{ !cancelled() && env.SCCACHE != '' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,12 +1,68 @@
 use std::env;
+use std::ffi::OsStr;
 
 const GATE_ENV: &str = "SKIPPY_COMPOSE_MTP_NATIVE_TEST";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateState {
+    Unset,
+    Disabled,
+    Enabled,
+}
+
+fn parse_gate_value(raw: Option<&OsStr>) -> Result<GateState, String> {
+    let Some(raw) = raw else {
+        return Ok(GateState::Unset);
+    };
+    let Some(text) = raw.to_str() else {
+        return Err(format!(
+            "invalid non-UTF-8 {GATE_ENV}={raw:?}; expected \"1\", \"0\", empty, or unset"
+        ));
+    };
+    match text {
+        "" | "0" => Ok(GateState::Disabled),
+        "1" => Ok(GateState::Enabled),
+        other => Err(format!(
+            "invalid {GATE_ENV}={other:?}; expected \"1\", \"0\", empty, or unset"
+        )),
+    }
+}
+
+#[test]
+fn gate_env_parsing_rejects_ambiguous_values() {
+    assert_eq!(parse_gate_value(None), Ok(GateState::Unset));
+    for disabled in ["", "0"] {
+        assert_eq!(
+            parse_gate_value(Some(OsStr::new(disabled))),
+            Ok(GateState::Disabled),
+            "case {disabled:?}"
+        );
+    }
+    assert_eq!(
+        parse_gate_value(Some(OsStr::new("1"))),
+        Ok(GateState::Enabled)
+    );
+    for invalid in ["true", "false", "yes", "on", "2", "1 ", " 1"] {
+        assert!(
+            parse_gate_value(Some(OsStr::new(invalid))).is_err(),
+            "ambiguous opt-in value {invalid:?} must fail hard rather than skip"
+        );
+    }
+}
+
 #[test]
 fn compose_mtp_native_runtime_load_and_malformed_rejection() {
-    if env::var(GATE_ENV).ok().as_deref() != Some("1") {
-        println!("BLOCKED: {GATE_ENV} unset");
-        return;
+    match parse_gate_value(env::var_os(GATE_ENV).as_deref()) {
+        Ok(GateState::Unset) => {
+            println!("BLOCKED: {GATE_ENV} unset");
+            return;
+        }
+        Ok(GateState::Disabled) => {
+            println!("BLOCKED: {GATE_ENV} disabled");
+            return;
+        }
+        Ok(GateState::Enabled) => {}
+        Err(message) => panic!("{message}"),
     }
 
     #[cfg(not(feature = "dynamic-skippy-runtime"))]
@@ -149,13 +205,16 @@ mod native {
 
         let bad_split_count_shard1 = temp.path().join("BadSplitCount-00001-of-00002.gguf");
         rewrite_shard_with_mutated_kv(&composed_shard_1, &bad_split_count_shard1, |kv| {
+            let mut mutated = false;
             for entry in kv.iter_mut() {
                 if let GgufKv::I32 { key, value } = entry
                     && key == "split.tensors.count"
                 {
                     *value = TARGET_TOTAL_TENSORS;
+                    mutated = true;
                 }
             }
+            assert!(mutated, "composed shard 1 missing split.tensors.count KV");
         });
         let split_log_offset = file_len(&native_log_path);
         let split_err = match skippy_runtime::StageModel::open_from_parts(
@@ -181,13 +240,19 @@ mod native {
 
         let bad_array_len_shard1 = temp.path().join("BadArrayLen-00001-of-00002.gguf");
         rewrite_shard_with_mutated_kv(&composed_shard_1, &bad_array_len_shard1, |kv| {
+            let mut mutated = false;
             for entry in kv.iter_mut() {
                 if let GgufKv::ArrayU32 { key, value } = entry
                     && key == "qwen3moe.feed_forward_length"
                 {
                     value.truncate(N_LAYER_TRUNK as usize);
+                    mutated = true;
                 }
             }
+            assert!(
+                mutated,
+                "composed shard 1 missing qwen3moe.feed_forward_length ArrayU32 KV"
+            );
         });
         let array_log_offset = file_len(&native_log_path);
         let array_err = match skippy_runtime::StageModel::open_from_parts(
@@ -203,8 +268,9 @@ mod native {
             "unexpected native open error: {array_err}"
         );
         assert!(
-            array_native_log.contains("qwen3moe.feed_forward_length")
-                && array_native_log.contains("wrong"),
+            array_native_log.contains(
+                "key qwen3moe.feed_forward_length has wrong array length; expected 3, got 2"
+            ),
             "expected per-layer array length diagnostic in retained native log, got:\n{array_native_log}"
         );
         println!(
@@ -342,11 +408,20 @@ mod native {
         if skippy_runtime::native_runtime_loaded() {
             return;
         }
-        let bundle_dir = env::var(BUNDLE_DIR_ENV).unwrap_or_else(|_| {
-            println!("BLOCKED: {BUNDLE_DIR_ENV} unset");
-            panic!("{GATE_ENV}=1 requires {BUNDLE_DIR_ENV} to point at a dynamic native runtime");
-        });
+        let bundle_dir = env::var_os(BUNDLE_DIR_ENV)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                println!("BLOCKED: {BUNDLE_DIR_ENV} unset");
+                panic!(
+                    "{GATE_ENV}=1 requires {BUNDLE_DIR_ENV} to point at a dynamic native runtime"
+                );
+            });
         let bundle_dir = PathBuf::from(bundle_dir);
+        assert!(
+            bundle_dir.is_dir(),
+            "{BUNDLE_DIR_ENV} does not name an existing directory: {}",
+            bundle_dir.display()
+        );
         let libraries = discover_runtime_libraries(&bundle_dir);
         assert!(
             !libraries.is_empty(),
@@ -389,37 +464,78 @@ mod native {
     }
 
     fn libraries_from_manifest(runtime_dir: &Path) -> Option<Vec<PathBuf>> {
-        let manifest_text = fs::read_to_string(runtime_dir.join("manifest.json")).ok()?;
-        let manifest: serde_json::Value = serde_json::from_str(&manifest_text).ok()?;
-        let libraries: Vec<PathBuf> = manifest
-            .get("runtime")?
-            .get("libraries")?
-            .as_array()?
+        let manifest_path = runtime_dir.join("manifest.json");
+        if !manifest_path.exists() {
+            return None;
+        }
+        let manifest_text = fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", manifest_path.display()));
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_text)
+            .unwrap_or_else(|err| panic!("parse {}: {err}", manifest_path.display()));
+        let entries = manifest
+            .get("runtime")
+            .and_then(|runtime| runtime.get("libraries"))
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} missing runtime.libraries array",
+                    manifest_path.display()
+                )
+            });
+        let libraries: Vec<PathBuf> = entries
             .iter()
-            .filter_map(|value| value.as_str())
-            .map(|relative| runtime_dir.join(relative))
-            .filter(|path| path.is_file())
+            .map(|value| {
+                let relative = value.as_str().unwrap_or_else(|| {
+                    panic!(
+                        "{} contains non-string entry in runtime.libraries",
+                        manifest_path.display()
+                    )
+                });
+                let path = runtime_dir.join(relative);
+                assert!(
+                    path.is_file(),
+                    "runtime library declared in {} is missing: {}",
+                    manifest_path.display(),
+                    path.display()
+                );
+                path
+            })
             .collect();
-        (!libraries.is_empty()).then_some(libraries)
+        assert!(
+            !libraries.is_empty(),
+            "{} declared an empty runtime.libraries list",
+            manifest_path.display()
+        );
+        Some(libraries)
+    }
+
+    fn is_unversioned_shared_library(name: &str) -> bool {
+        if let Some(stem) = name.strip_suffix(".dylib") {
+            !stem.rsplit_once('.').is_some_and(|(_, suffix)| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            })
+        } else {
+            name.ends_with(".so") || name.ends_with(".dll")
+        }
     }
 
     fn libraries_from_flat_dir(dir: &Path) -> Option<Vec<PathBuf>> {
         let entries = fs::read_dir(dir).ok()?;
-        let mut seen_canonical = BTreeSet::new();
-        let mut libraries: Vec<PathBuf> = entries
+        let mut candidates: Vec<PathBuf> = entries
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| {
-                let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-                    return false;
-                };
-                let is_unversioned =
-                    (name.ends_with(".dylib") && !name.contains(".0.") && !name.contains(".1."))
-                        || name.ends_with(".so")
-                        || name.ends_with(".dll");
-                if !is_unversioned || !path.is_file() {
-                    return false;
-                }
+                path.file_name()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(is_unversioned_shared_library)
+                    && path.is_file()
+            })
+            .collect();
+        candidates.sort();
+        let mut seen_canonical = BTreeSet::new();
+        let mut libraries: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|path| {
                 let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                 seen_canonical.insert(canonical)
             })
@@ -892,15 +1008,25 @@ mod native {
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("{prefix}-{}-{nanos}-{counter}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            for _ in 0..64 {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("{prefix}-{pid}-{nanos}-{counter}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create temp dir {}: {err}", path.display()),
+                }
+            }
+            panic!(
+                "failed to allocate unique temp dir under {}",
+                base.display()
+            );
         }
 
         fn path(&self) -> &Path {
