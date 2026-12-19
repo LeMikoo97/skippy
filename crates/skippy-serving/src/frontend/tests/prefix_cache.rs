@@ -48,13 +48,40 @@ fn resident_capacity_rejection_is_side_effect_free_and_retryable() {
     let before = runtime.session_stats();
 
     let first = kv
-        .admit_resident_capacity(&mut runtime, "request", 9, 1, 1, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "request",
+            9,
+            1,
+            1,
+            None,
+        )
         .unwrap();
     let second = kv
-        .admit_resident_capacity(&mut runtime, "request", 9, 1, 1, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "request",
+            9,
+            1,
+            1,
+            None,
+        )
         .unwrap();
     let recovered = kv
-        .admit_resident_capacity(&mut runtime, "request", 4, 1, 1, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "request",
+            4,
+            1,
+            1,
+            None,
+        )
         .unwrap();
 
     assert!(!first.admitted);
@@ -81,7 +108,16 @@ fn resident_capacity_unknown_fails_closed() {
     let mut runtime = crate::runtime_state::RuntimeState::new_modelless_for_test(1);
 
     let decision = kv
-        .admit_resident_capacity(&mut runtime, "unknown", 1, 0, 0, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "unknown",
+            1,
+            0,
+            0,
+            None,
+        )
         .unwrap();
 
     assert!(!decision.capacity_known);
@@ -105,7 +141,16 @@ fn resident_capacity_keeps_decode_watermark_separate_from_prompt_reservation() {
         .expect("resident reservation");
 
     let decision = kv
-        .admit_resident_capacity(&mut runtime, "active", 0, 512, 512, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "active",
+            0,
+            512,
+            512,
+            None,
+        )
         .unwrap();
 
     assert!(decision.admitted);
@@ -144,7 +189,16 @@ fn resident_capacity_yields_the_cells_promised_to_admitted_generations() {
     runtime.generation_token_budget = Some(budget);
 
     let decision = kv
-        .admit_resident_capacity(&mut runtime, "decoding", 0, 0, 0, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "decoding",
+            0,
+            0,
+            0,
+            None,
+        )
         .unwrap();
 
     assert!(decision.admitted);
@@ -210,7 +264,16 @@ fn resident_capacity_admission_evicts_for_the_aggregate_active_four_wave() {
     }
 
     let decision = kv
-        .admit_resident_capacity(&mut runtime, "measured-1", 9_241, 2_048, 2_080, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "measured-1",
+            9_241,
+            2_048,
+            2_080,
+            None,
+        )
         .unwrap();
 
     assert_eq!(decision.inflight_reservations, 4);
@@ -223,7 +286,16 @@ fn resident_capacity_admission_evicts_for_the_aggregate_active_four_wave() {
 
     drop(reservations);
     let after_release = kv
-        .admit_resident_capacity(&mut runtime, "measured-1", 0, 0, 0, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "measured-1",
+            0,
+            0,
+            0,
+            None,
+        )
         .unwrap();
     assert_eq!(after_release.inflight_reservations, 0);
     assert_eq!(after_release.inflight_outstanding_tokens, 0);

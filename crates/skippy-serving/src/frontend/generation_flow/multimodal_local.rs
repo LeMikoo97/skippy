@@ -336,7 +336,7 @@ impl StageOpenAiBackend {
         if let Some(kv) = self.kv.as_ref() {
             let scheduler_kv = Arc::clone(kv);
             let scheduler_session_id = session_id.to_owned();
-            match self.iteration_scheduler.execute_runtime(
+            match self.iteration_scheduler.execute_global_mutation(
                 "openai-proactive-eviction",
                 move |runtime| {
                     scheduler_kv

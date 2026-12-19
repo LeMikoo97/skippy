@@ -131,6 +131,8 @@ struct AdaptiveGenerationConcurrencyState {
 #[derive(Default)]
 struct PermitRetirementState {
     pending: usize,
+    active: usize,
+    load_epoch: u64,
 }
 
 #[derive(Default)]
@@ -177,6 +179,8 @@ impl Drop for GenerationConcurrencyPermit {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        retirement.active -= 1;
+        retirement.load_epoch = retirement.load_epoch.wrapping_add(1);
         if retirement.pending > 0 {
             retirement.pending -= 1;
             permit.forget();
@@ -316,6 +320,15 @@ impl GenerationConcurrencyController {
         &self,
         permit: OwnedSemaphorePermit,
     ) -> GenerationConcurrencyPermit {
+        {
+            let mut state = self
+                .retirement
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.active += 1;
+            state.load_epoch = state.load_epoch.wrapping_add(1);
+        }
         self.active_requests.fetch_add(1, Ordering::AcqRel);
         if let Some(observer) = &self.local_stream_observer {
             observer.publish();
@@ -327,6 +340,20 @@ impl GenerationConcurrencyController {
             admission_queue: Arc::clone(&self.admission_queue),
             local_stream_observer: self.local_stream_observer.clone(),
         }
+    }
+
+    /// Active generation permits and a revision that changes on every arrival
+    /// and departure, including a departure followed by a replacement lane.
+    pub(in crate::frontend) fn generation_load(&self) -> skippy_scheduler::SpeculativeLoad {
+        let state = self
+            .retirement
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        skippy_scheduler::SpeculativeLoad::new(
+            std::num::NonZeroUsize::new(state.active.max(1)).expect("at least 1"),
+            state.load_epoch,
+        )
     }
 
     #[cfg(test)]
@@ -772,6 +799,24 @@ mod tests {
                 })
                 .expect("window decision")
         }
+    }
+
+    #[test]
+    fn generation_load_counts_owned_lanes_and_detects_replacements() {
+        let controller = GenerationConcurrencyController::fixed(2);
+        assert_eq!(controller.generation_load().lanes.get(), 1);
+        assert_eq!(controller.generation_load().generation, 0);
+        let first = controller.try_acquire_owned().unwrap();
+        let second = controller.try_acquire_owned().unwrap();
+        let full = controller.generation_load();
+        assert_eq!(full.lanes.get(), 2);
+        drop(second);
+        assert_eq!(controller.generation_load().lanes.get(), 1);
+        let replacement = controller.try_acquire_owned().unwrap();
+        assert_eq!(controller.generation_load().lanes.get(), 2);
+        assert_ne!(controller.generation_load().generation, full.generation);
+        drop((first, replacement));
+        assert_eq!(controller.generation_load().lanes.get(), 1);
     }
 
     #[test]

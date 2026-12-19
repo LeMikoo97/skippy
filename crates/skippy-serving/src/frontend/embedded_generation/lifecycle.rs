@@ -430,6 +430,7 @@ impl StageOpenAiBackend {
                 hook_runtime: request.hook_runtime,
                 cancellation: request.cancellation,
                 ids: request.ids,
+                stop_contract: request.stop_contract,
             },
             on_token,
         )

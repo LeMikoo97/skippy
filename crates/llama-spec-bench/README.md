@@ -101,3 +101,34 @@ generation may legitimately diverge from the baseline at a near-tie token.
 
 The default corpus path is
 `evals/corpora/kv_mixed_prompts.jsonl`.
+
+## Packaged native runtimes and shared verification diagnostics
+
+Build with `--features dynamic-native-runtime` to use a separately packaged
+runtime, setting `SKIPPY_NATIVE_RUNTIME_BUNDLE_DIR` to the matching runtime
+bundle directory. The default build retains static linking.
+
+Device feature capture and backend readout default to `Auto` (enabled when
+supported by the backend). To compare against host fallbacks, run `--dflash`
+with `SKIPPY_DFLASH_GPU_READOUT=0` or `SKIPPY_DFLASH_DEVICE_FEATURES=0` and
+interleave repeated runs on the same corpus, token budget, and window. JSON
+reports include `draft_backend_readout`, `draft_backend_token_rows`,
+`draft_host_fallback_rows`, and `draft_device_feature_rows`, plus
+`*_decode_wall_ms` and `*_wall_tokens_per_second` for the full post-prefill
+loop.
+
+DFlash target contexts default to `window + 1` recurrent rollback snapshots
+(`target_recurrent_rollback_tokens`). Pass `--recurrent-rollback-tokens 0`
+only when explicitly measuring checkpoint fallback.
+
+`--verify-reference` replays the serial continuation as forced inputs to
+diagnose target batching independently of a drafter, stopping at the first
+divergence with top-5 raw log probabilities (`--allow-mismatch` requests a
+diagnostic report rather than failing). Combine `--verify-reference` with
+`--dflash-lanes 2 --shared-verify` (and optionally `--dflash`) to trace
+multi-lane shared verification with or without feature capture.
+
+For concurrent DFlash lanes, pass two prompts with `--dflash-lanes 2`.
+`--shared-verify` combines equal-length windows via native ABI `0.2.2`, and
+`--shared-draft` combines compatible draft noise blocks (reporting
+`shared_draft_lane_proposals` alongside shared versus single verify forwards).

@@ -107,6 +107,11 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: 512,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -125,6 +130,8 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             stopping: false,
@@ -135,12 +142,14 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
     let (release_worker, release_worker_rx) = std_mpsc::sync_channel(0);
     commands
         .send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+            kind: RuntimeOperationKind::Mutation,
             label: "deadline-test-gate",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 worker_blocked.send(()).unwrap();
                 release_worker_rx.recv().unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         }))
         .unwrap();
@@ -178,13 +187,17 @@ fn direct_iteration_rechecks_deadline_after_worker_reply() {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             uses_step_planner: false,
+            shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+            shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+            adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
             direct_sessions: Arc::default(),
+            off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
+            step_cost: None,
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
-            step_cost: None,
         }),
     };
     // The caller checks the deadline before it enqueues, so a short deadline can
@@ -294,6 +307,11 @@ fn server_scheduler_worker_batches_and_completes_default_generations() {
         scheduler: Scheduler::new(build_scheduler_config(2, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        verifications: VerificationQueue::new(),
+        drafts: VecDeque::new(),
+        deferred_commands: DeferredCommandQueue::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
+        max_verify_iteration_tokens: 512,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
         commands: receiver,
         kv_capacity_tokens: 64,
@@ -312,6 +330,8 @@ fn server_scheduler_worker_batches_and_completes_default_generations() {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
         shutdown_flush: Arc::default(),
         shutdown_deadline: Arc::default(),
         stopping: false,
@@ -411,6 +431,11 @@ fn token_control_is_applied_without_blocking_the_scheduler_iteration() {
         scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        verifications: VerificationQueue::new(),
+        drafts: VecDeque::new(),
+        deferred_commands: DeferredCommandQueue::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
+        max_verify_iteration_tokens: 512,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
         commands: receiver,
         kv_capacity_tokens: 64,
@@ -429,6 +454,8 @@ fn token_control_is_applied_without_blocking_the_scheduler_iteration() {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
         shutdown_flush: Arc::default(),
         shutdown_deadline: Arc::default(),
         stopping: false,
@@ -475,13 +502,17 @@ fn tokens_queued_after_a_stop_are_not_delivered() {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             uses_step_planner: false,
+            shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+            shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+            adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
             direct_sessions: Arc::default(),
+            off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
+            step_cost: None,
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
-            step_cost: None,
         }),
     };
     let (reply, events) = std_mpsc::channel();
@@ -536,6 +567,11 @@ fn resumed_request_cancellation_leaves_runtime_for_caller_cleanup() {
         scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        verifications: VerificationQueue::new(),
+        drafts: VecDeque::new(),
+        deferred_commands: DeferredCommandQueue::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
+        max_verify_iteration_tokens: 512,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
         commands: receiver,
         kv_capacity_tokens: 64,
@@ -554,6 +590,8 @@ fn resumed_request_cancellation_leaves_runtime_for_caller_cleanup() {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
         shutdown_flush: Arc::default(),
         shutdown_deadline: Arc::default(),
         stopping: false,
@@ -602,6 +640,11 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             scheduler: Scheduler::new(build_scheduler_config(3, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: 512,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -620,6 +663,8 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::default(),
             shutdown_deadline: worker_shutdown,
             stopping: false,
@@ -631,7 +676,11 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             uses_step_planner: false,
+            shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+            shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+            adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
             direct_sessions: Arc::default(),
+            off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
             shutdown_flush: Arc::default(),
@@ -663,6 +712,11 @@ fn detached_runtime_operation_returns_before_work_completes() {
             scheduler: Scheduler::new(build_scheduler_config(3, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: 512,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -681,6 +735,8 @@ fn detached_runtime_operation_returns_before_work_completes() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::default(),
             shutdown_deadline: worker_shutdown,
             stopping: false,
@@ -692,7 +748,11 @@ fn detached_runtime_operation_returns_before_work_completes() {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             uses_step_planner: false,
+            shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+            shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+            adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
             direct_sessions: Arc::default(),
+            off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
             shutdown_flush: Arc::default(),
@@ -819,6 +879,11 @@ fn full_direct_wave_suppresses_cache_runtime_while_direct_queue_is_temporarily_e
         scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        verifications: VerificationQueue::new(),
+        drafts: VecDeque::new(),
+        deferred_commands: DeferredCommandQueue::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
+        max_verify_iteration_tokens: 512,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
         commands: receiver,
         kv_capacity_tokens: 64,
@@ -837,17 +902,21 @@ fn full_direct_wave_suppresses_cache_runtime_while_direct_queue_is_temporarily_e
         last_served_direct: true,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
         shutdown_flush: Arc::default(),
         shutdown_deadline: Arc::default(),
         stopping: false,
     };
     worker.cache_runtime_queue.enqueue_with_policy(
         RuntimeOperation {
+            kind: RuntimeOperationKind::Mutation,
             label: "full-wave-cache",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 selected.send(()).unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         },
         skippy_scheduler::CacheAffinity::default(),
@@ -874,6 +943,11 @@ fn resident_kv_does_not_engage_direct_wave_gate() {
         scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        verifications: VerificationQueue::new(),
+        drafts: VecDeque::new(),
+        deferred_commands: DeferredCommandQueue::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
+        max_verify_iteration_tokens: 512,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
         commands: receiver,
         kv_capacity_tokens: 64,
@@ -892,17 +966,21 @@ fn resident_kv_does_not_engage_direct_wave_gate() {
         last_served_direct: true,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
         shutdown_flush: Arc::default(),
         shutdown_deadline: Arc::default(),
         stopping: false,
     };
     worker.cache_runtime_queue.enqueue(
         RuntimeOperation {
+            kind: RuntimeOperationKind::Mutation,
             label: "resident-cache",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 selected.send(()).unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         },
         skippy_scheduler::CacheAffinity::default(),
@@ -950,13 +1028,17 @@ fn scheduler_with_full_queue() -> (IterationScheduler, std_mpsc::Receiver<Schedu
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             uses_step_planner: false,
+            shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+            shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+            adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
             direct_sessions: Arc::default(),
+            off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
+            step_cost: None,
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
-            step_cost: None,
         }),
     };
     (scheduler, receiver)
@@ -1074,6 +1156,11 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: 512,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -1092,6 +1179,8 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             stopping: false,
@@ -1102,12 +1191,14 @@ fn worker_panic_is_contained_and_fails_active_requests() {
     let (release_worker, release_worker_rx) = std_mpsc::sync_channel(0);
     commands
         .send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+            kind: RuntimeOperationKind::Mutation,
             label: "panic-test-gate",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 worker_blocked.send(()).unwrap();
                 release_worker_rx.recv().unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         }))
         .unwrap();
@@ -1130,9 +1221,13 @@ fn worker_panic_is_contained_and_fails_active_requests() {
         .unwrap();
     commands
         .send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+            kind: RuntimeOperationKind::Mutation,
             label: "panic-test",
             control: None,
-            run: Box::new(|_| -> Duration { panic!("injected scheduler worker panic") }),
+            fail: None,
+            run: Box::new(|_| -> RuntimeOperationMetrics {
+                panic!("injected scheduler worker panic")
+            }),
         }))
         .unwrap();
     release_worker.send(()).unwrap();
@@ -1202,6 +1297,11 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: 512,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -1220,6 +1320,8 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             stopping: false,
@@ -1231,12 +1333,14 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
     let run_guard = CaptureTaskOutstandingGuard::new(run_counter);
     commands
         .send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
+            kind: RuntimeOperationKind::Mutation,
             label: "capture-unit-run",
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 let _guard = run_guard;
                 ran.send(()).unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         }))
         .unwrap();
@@ -1253,11 +1357,13 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
 fn capture_operation(counter: &Arc<AtomicUsize>, label: &'static str) -> RuntimeOperation {
     let guard = CaptureTaskOutstandingGuard::new(counter.clone());
     RuntimeOperation {
+        kind: RuntimeOperationKind::Mutation,
         label,
         control: None,
+        fail: None,
         run: Box::new(move |_| {
             let _guard = guard;
-            Duration::ZERO
+            RuntimeOperationMetrics::from_compute(Duration::ZERO)
         }),
     }
 }
@@ -1303,6 +1409,11 @@ fn scheduler_worker_keeps_serving_after_an_operation_panics() {
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: 512,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -1321,6 +1432,8 @@ fn scheduler_worker_keeps_serving_after_an_operation_panics() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             stopping: false,
@@ -1372,6 +1485,11 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: 512,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -1390,6 +1508,8 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             stopping: false,
@@ -1429,13 +1549,17 @@ fn execute_decode_stream_preserves_stop_completion_when_cancelled_during_drain()
             commands,
             max_direct_iteration_tokens: 8,
             uses_step_planner: false,
+            shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+            shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+            adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
             direct_sessions: Arc::default(),
+            off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
+            step_cost: None,
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
-            step_cost: None,
         }),
     };
     let cancellation = skippy_inference_api::CancellationToken::new();
@@ -1571,7 +1695,11 @@ fn execute_decode_stream_preserves_stop_on_lookahead_error_and_propagates_earlie
             commands,
             max_direct_iteration_tokens: 8,
             uses_step_planner: false,
+            shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+            shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+            adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
             direct_sessions: Arc::default(),
+            off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
             shutdown_flush: Arc::default(),
@@ -1652,7 +1780,11 @@ fn execute_decode_stream_preserves_stop_on_lookahead_error_and_propagates_earlie
                 commands,
                 max_direct_iteration_tokens: 8,
                 uses_step_planner: false,
+                shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+                shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+                adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
                 direct_sessions: Arc::default(),
+                off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
                 owner_count: AtomicUsize::new(1),
                 worker: Mutex::new(None),
                 shutdown_flush: Arc::default(),
@@ -1712,7 +1844,6 @@ fn execute_decode_stream_preserves_stop_on_lookahead_error_and_propagates_earlie
         driver.join().unwrap();
     }
 }
-
 #[derive(Default)]
 struct RecordingFlushObserver(Mutex<Vec<crate::kv_integration::KvLifecycleEvent>>);
 
@@ -1815,6 +1946,11 @@ fn shutdown_runs_the_prefix_flush_once_and_reports_it() {
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -1833,6 +1969,8 @@ fn shutdown_runs_the_prefix_flush_once_and_reports_it() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::new(Mutex::new(Some(kv))),
             shutdown_deadline: Arc::default(),
             stopping: false,
@@ -1868,6 +2006,11 @@ fn shutdown_runs_the_prefix_flush_once_and_reports_it() {
         scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        verifications: VerificationQueue::new(),
+        drafts: VecDeque::new(),
+        deferred_commands: DeferredCommandQueue::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
+        max_verify_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
         commands: receiver,
         kv_capacity_tokens: 64,
@@ -1886,6 +2029,8 @@ fn shutdown_runs_the_prefix_flush_once_and_reports_it() {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
         shutdown_flush: Arc::new(Mutex::new(Some(kv))),
         shutdown_deadline: Arc::default(),
         stopping: false,
@@ -1917,6 +2062,11 @@ fn a_stop_publishes_one_deadline_for_the_flush_the_drain_and_the_join() {
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -1935,6 +2085,8 @@ fn a_stop_publishes_one_deadline_for_the_flush_the_drain_and_the_join() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::new(Mutex::new(Some(kv))),
             shutdown_deadline: worker_deadline,
             stopping: false,
@@ -2002,6 +2154,11 @@ fn a_stage_without_the_flush_configured_stops_without_a_flush_event() {
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
             requests: BTreeMap::new(),
             direct_iterations: VecDeque::new(),
+            verifications: VerificationQueue::new(),
+            drafts: VecDeque::new(),
+            deferred_commands: DeferredCommandQueue::new(),
+            verify_cost_estimator: VerifyCostEstimator::default(),
+            max_verify_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
             commands: receiver,
             kv_capacity_tokens: 64,
@@ -2020,6 +2177,8 @@ fn a_stage_without_the_flush_configured_stops_without_a_flush_event() {
             last_served_direct: false,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            projection_scratch: Vec::new(),
+            projection_tokens_scratch: Vec::new(),
             shutdown_flush: Arc::default(),
             shutdown_deadline: Arc::default(),
             stopping: false,
@@ -2055,7 +2214,11 @@ fn drop_with_stalled_worker_and_full_command_queue_detaches_within_deadline() {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             uses_step_planner: false,
+            shared_verify: skippy_protocol::SharedVerifyPolicy::Enabled,
+            shared_draft: skippy_protocol::SharedDraftPolicy::Enabled,
+            adaptive_block_mode: skippy_protocol::AdaptiveBlockMode::Adaptive,
             direct_sessions: Arc::default(),
+            off_primary_batcher: Arc::new(OffPrimaryWaveBatcher::default()),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
             shutdown_flush: Arc::default(),
@@ -2144,6 +2307,11 @@ fn begin_shutdown_bounds_runtime_lock_wait_to_deadline() {
         scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        verifications: VerificationQueue::new(),
+        drafts: VecDeque::new(),
+        deferred_commands: DeferredCommandQueue::new(),
+        verify_cost_estimator: VerifyCostEstimator::with_moe_saturation_rows(0),
+        max_verify_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
         commands: receiver,
         kv_capacity_tokens: 64,
@@ -2162,6 +2330,8 @@ fn begin_shutdown_bounds_runtime_lock_wait_to_deadline() {
         last_served_direct: false,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
         shutdown_flush: Arc::new(Mutex::new(Some(kv))),
         shutdown_deadline: Arc::default(),
         stopping: false,

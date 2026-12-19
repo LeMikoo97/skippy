@@ -1,6 +1,9 @@
 mod execution;
 
-pub(crate) use execution::{LinearProposalExecution, LinearProposalExecutionParams, elapsed_us};
+pub(crate) use execution::{
+    LinearProposalExecution, LinearProposalExecutionParams, LinearProposalVerifyValue,
+    VerifyStopContract, elapsed_us,
+};
 
 use std::{
     collections::BTreeMap,

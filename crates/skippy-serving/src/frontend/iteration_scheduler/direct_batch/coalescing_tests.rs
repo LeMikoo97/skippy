@@ -10,6 +10,11 @@ fn worker(commands: std_mpsc::Receiver<SchedulerCommand>) -> SchedulerWorker {
         scheduler: Scheduler::new(build_scheduler_config(4, 64, 0, Some(8), Some(8), 8, false)),
         requests: BTreeMap::new(),
         direct_iterations: VecDeque::new(),
+        verifications: VerificationQueue::new(),
+        drafts: VecDeque::new(),
+        deferred_commands: DeferredCommandQueue::new(),
+        verify_cost_estimator: VerifyCostEstimator::default(),
+        max_verify_iteration_tokens: 512,
         cache_runtime_queue: CacheRuntimeQueue::new(CACHE_AGING_COST_PER_TURN, true),
         commands,
         kv_capacity_tokens: 64,
@@ -29,6 +34,8 @@ fn worker(commands: std_mpsc::Receiver<SchedulerCommand>) -> SchedulerWorker {
         last_served_direct: true,
         last_served_cache_runtime: false,
         last_emitted_lifecycle_counters: (0, 0, 0, 0),
+        projection_scratch: Vec::new(),
+        projection_tokens_scratch: Vec::new(),
         shutdown_flush: Arc::default(),
         shutdown_deadline: Arc::default(),
         stopping: false,
@@ -162,6 +169,30 @@ fn planned_work_reaches_runtime_admission_without_coalescing_an_empty_direct_que
 }
 
 #[test]
+fn verification_interrupts_direct_gather_without_waiting_for_its_target() {
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    worker
+        .direct_iterations
+        .push_back(tests::direct_iteration("direct", 1));
+    commands
+        .send(SchedulerCommand::Verify(
+            shared_verification::tests::operation("verify", 4),
+        ))
+        .unwrap();
+    commands.send(SchedulerCommand::Shutdown).unwrap();
+    assert!(worker.coalesce_direct_iterations());
+    assert_eq!(worker.verifications.len(), 1);
+    assert_eq!(worker.direct_iterations.len(), 1);
+    assert!(matches!(
+        worker.commands.try_recv(),
+        Ok(SchedulerCommand::Shutdown)
+    ));
+    worker.iteration_interval = Duration::from_secs(1);
+    assert!(worker.wait_iteration_interval());
+}
+
+#[test]
 fn coalesce_preserves_cold_wave_while_scheduled_request_is_prefilling() {
     for kind in [
         skippy_protocol::BatchPolicyKind::ArrivalOrder,
@@ -229,7 +260,6 @@ fn coalesce_excludes_single_inline_runtime_work_and_bounds_additional_work() {
     let mut first = tests::direct_iteration("first", 1);
     first.work = IterationWork::Generation;
     worker.direct_iterations.push_back(first);
-
     let (op1, res1) = runtime_operation("save-prefix-1", |_| Ok(()));
     commands
         .send(SchedulerCommand::ExecuteRuntime(op1))

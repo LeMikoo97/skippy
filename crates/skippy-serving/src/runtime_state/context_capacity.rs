@@ -176,7 +176,16 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let decision = cache
-            .admit_resident_capacity(&mut runtime, "next-wave", 94_000, 0, 0, None)
+            .admit_resident_capacity(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "next-wave",
+                94_000,
+                0,
+                0,
+                None,
+            )
             .unwrap();
         assert!(decision.admitted);
         assert_eq!(decision.capacity_tokens, 524_288);
@@ -186,7 +195,16 @@ mod tests {
 
         runtime.context_capacity = ContextCapacity::modelless(config.ctx_size);
         let understated = cache
-            .admit_resident_capacity(&mut runtime, "next-wave", 94_000, 0, 0, None)
+            .admit_resident_capacity(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "next-wave",
+                94_000,
+                0,
+                0,
+                None,
+            )
             .unwrap();
         assert!(!understated.admitted);
         assert_eq!(understated.admission_deficit_tokens, 244_928);

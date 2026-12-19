@@ -5892,6 +5892,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "skippy-ane-scheduler"
+version = "0.80.0"
+dependencies = [
+ "skippy-offload",
+ "tokio",
+]
+
+[[package]]
 name = "skippy-api"
 version = "0.80.0"
 dependencies = [
@@ -6286,6 +6294,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "skippy-offload"
+version = "0.80.0"
+dependencies = [
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "skippy-onnx"
 version = "0.80.0"
 dependencies = [
@@ -6449,6 +6466,7 @@ dependencies = [
  "skippy-ffi",
  "skippy-model",
  "skippy-model-ref",
+ "skippy-offload",
  "skippy-package-format",
  "skippy-protocol",
  "tempfile",
@@ -6484,7 +6502,9 @@ version = "0.80.0"
 dependencies = [
  "serde",
  "serde_json",
+ "skippy-ane-scheduler",
  "skippy-cache",
+ "skippy-offload",
  "skippy-runtime",
  "thiserror 2.0.21",
  "tokio",

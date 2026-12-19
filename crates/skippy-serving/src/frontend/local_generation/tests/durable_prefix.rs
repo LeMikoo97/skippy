@@ -364,6 +364,9 @@ fn failed_long_l3_import_rolls_back_then_reuses_the_short_native_owner() -> Resu
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |_| Ok(TokenControl::Continue),
     )?;
@@ -403,8 +406,12 @@ fn checkpoint_preference_case(root: &Path) -> Result<CheckpointPreferenceCase> {
         assert!(kv.capture_resident_prefix_for_l3(&mut rt, &long)?);
         rt.ensure_session_active("eviction")?;
         assert_eq!(
-            kv.evict_resident_prefix_for_tokens(&mut rt, "eviction", u64::MAX)?
-                .evicted_entries,
+            kv.evict_resident_prefix_for_tokens(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(&mut rt),
+                "eviction",
+                u64::MAX
+            )?
+            .evicted_entries,
             1
         );
         rt.drop_session_timed("eviction")?;
@@ -514,8 +521,13 @@ fn capture_and_commit(root: &Path) -> Result<PrefixReference> {
         {
             let mut runtime = backend.runtime.lock().unwrap();
             runtime.ensure_session_active("eviction")?;
-            let evicted =
-                kv.evict_resident_prefix_for_tokens(&mut runtime, "eviction", u64::MAX)?;
+            let evicted = kv.evict_resident_prefix_for_tokens(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "eviction",
+                u64::MAX,
+            )?;
             assert_eq!(evicted.evicted_entries, 1);
             assert_eq!(runtime.memory_used_cells("eviction")?, 0);
         }
@@ -657,8 +669,14 @@ fn capture_extension(
         runtime.ensure_session_active("eviction")?;
         // The ancestor's record and the longer prefix's are both resident.
         assert_eq!(
-            kv.evict_resident_prefix_for_tokens(&mut runtime, "eviction", u64::MAX)?
-                .evicted_entries,
+            kv.evict_resident_prefix_for_tokens(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "eviction",
+                u64::MAX
+            )?
+            .evicted_entries,
             2
         );
         // The fixture has one lane; the restored session takes it.
@@ -865,8 +883,14 @@ fn native_cold_offload_refusal_keeps_inference_usable() -> Result<()> {
         runtime.ensure_session_active("reuse")?;
         assert!(!kv.capture_resident_prefix_for_l3(&mut runtime, &stored)?);
         assert_eq!(
-            kv.evict_resident_prefix_for_tokens(&mut runtime, "reuse", u64::MAX)?
-                .evicted_entries,
+            kv.evict_resident_prefix_for_tokens(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "reuse",
+                u64::MAX
+            )?
+            .evicted_entries,
             1
         );
         assert_eq!(
@@ -1079,6 +1103,9 @@ fn generate_turn(
             hook_runtime: None,
             cancellation: cancel_after.map(|_| &cancellation),
             ids: &ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |token| {
             generated.push(token);

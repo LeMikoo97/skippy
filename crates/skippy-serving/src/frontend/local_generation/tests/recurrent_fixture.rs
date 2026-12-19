@@ -193,6 +193,9 @@ pub(super) fn recurrent_test_backend_with_lanes(
         linear_proposal_ingress: None,
         kv: Some(kv),
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     };
     Ok((backend, speculative))
@@ -254,6 +257,9 @@ fn recurrent_prefill_can_use_its_context_without_a_decode_batch_reserve() -> Res
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |token| {
             output.push(token);

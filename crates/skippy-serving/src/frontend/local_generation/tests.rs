@@ -216,6 +216,9 @@ fn modelless_backend(config: StageConfig) -> StageOpenAiBackend {
         linear_proposal_ingress: None,
         kv: None,
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     }
 }
@@ -430,6 +433,9 @@ fn recurrent_post_decode_checkpoint_reuses_a_growing_prompt() -> Result<()> {
             hook_runtime: None,
             cancellation: None,
             ids: &first_ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |token_id| {
             first_output.push(token_id);
@@ -492,6 +498,9 @@ fn recurrent_post_decode_checkpoint_reuses_a_growing_prompt() -> Result<()> {
             hook_runtime: None,
             cancellation: None,
             ids: &second_ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |_| Ok(TokenControl::Continue),
     )?;
@@ -748,6 +757,31 @@ fn recurrent_chat_checkpoint_preserves_cached_output_parity() -> Result<()> {
     })
 }
 
+fn receipt_test_stage_config(model_path: String, layer_count: u32) -> StageConfig {
+    StageConfig {
+        run_id: "generation-receipt-test".to_string(),
+        topology_id: "generation-receipt-test".to_string(),
+        model_id: "generation-receipt-test".to_string(),
+        model_path: Some(model_path),
+        stage_id: "stage-0".to_string(),
+        stage_index: 0,
+        layer_start: 0,
+        layer_end: layer_count,
+        ctx_size: 128,
+        lane_count: 1,
+        n_batch: Some(32),
+        n_ubatch: Some(32),
+        n_gpu_layers: 0,
+        mmap: Some(true),
+        split_mode: skippy_protocol::SplitMode::Auto,
+        cache_type_k: "f16".to_string(),
+        cache_type_v: "f16".to_string(),
+        load_mode: LoadMode::RuntimeSlice,
+        bind_addr: "127.0.0.1:0".to_string(),
+        ..StageConfig::default()
+    }
+}
+
 #[test]
 #[ignore = "requires SKIPPY_GENERATION_RECEIPT_MODEL and _LAYERS; run explicitly with --ignored"]
 fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_errors() -> Result<()> {
@@ -764,55 +798,7 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
         .to_string_lossy()
         .parse::<u32>()
         .map_err(|error| anyhow::anyhow!("invalid receipt test layer count: {error}"))?;
-    let config = StageConfig {
-        run_id: "generation-receipt-test".to_string(),
-        topology_id: "generation-receipt-test".to_string(),
-        model_id: "generation-receipt-test".to_string(),
-        package_ref: None,
-        manifest_sha256: None,
-        source_model_path: None,
-        source_model_sha256: None,
-        source_model_bytes: None,
-        materialized_path: None,
-        materialized_pinned: false,
-        model_path: Some(model_path.to_string_lossy().into_owned()),
-        projector_path: None,
-        stage_id: "stage-0".to_string(),
-        stage_index: 0,
-        layer_start: 0,
-        layer_end: layer_count,
-        ctx_size: 128,
-        lane_count: 1,
-        n_batch: Some(32),
-        n_ubatch: Some(32),
-        n_gpu_layers: 0,
-        mmap: Some(true),
-        mlock: false,
-        repack: false,
-        op_offload: None,
-        no_host_buffer: false,
-        check_tensors: false,
-        direct_io: false,
-        main_gpu: None,
-        split_mode: skippy_protocol::SplitMode::Auto,
-        host_expert_layers: None,
-        cache_type_k: "f16".to_string(),
-        cache_type_v: "f16".to_string(),
-        flash_attn_type: Default::default(),
-        kv_offload: None,
-        kv_unified: None,
-        swa_full: None,
-        cache_idle_slots: None,
-        resident_tensor_names: Vec::new(),
-        selected_device: None,
-        kv_cache: None,
-        native_mtp_enabled: false,
-        load_mode: LoadMode::RuntimeSlice,
-        bind_addr: "127.0.0.1:0".to_string(),
-        upstream: None,
-        downstream: None,
-        ..StageConfig::default()
-    };
+    let config = receipt_test_stage_config(model_path.to_string_lossy().into_owned(), layer_count);
     let runtime = load_runtime(&config)?
         .ok_or_else(|| anyhow::anyhow!("receipt test runtime was not loaded"))?;
     let sink = Arc::new(RecordingReceiptSink::default());
@@ -854,6 +840,9 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
         linear_proposal_ingress: None,
         kv: None,
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     };
     let sampling = SamplingConfig::default();
@@ -878,6 +867,9 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |token_id| {
             emitted.push(token_id);
@@ -934,6 +926,9 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
             hook_runtime: None,
             cancellation: None,
             ids: &failing_ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         },
         |_| Ok(TokenControl::Continue),
     )?;
@@ -1002,7 +997,7 @@ fn decode_headroom_evicts_idle_prefixes_without_recording_prompt_end_checkpoint(
             codec: skippy_protocol::StageKvCacheCodec::Native,
             prefill_admission: Default::default(),
             retention: Default::default(),
-            persistence: None,
+            persistence: Default::default(),
         }),
         ..StageConfig::default()
     };
@@ -1083,6 +1078,7 @@ fn decode_headroom_evicts_idle_prefixes_without_recording_prompt_end_checkpoint(
         kv: Some(kv.clone()),
         iteration_scheduler,
         decision_calibration: None,
+        speculative_block_policy: Arc::default(),
     };
 
     let mut record = KvRecordResult::default();
@@ -1217,6 +1213,9 @@ fn saturated_command_queue_defers_decode_headroom_eviction_to_first_decode_on_ti
         linear_proposal_ingress: None,
         kv: Some(kv.clone()),
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     };
 
@@ -1412,6 +1411,7 @@ fn resumed_scheduler_decode_does_not_count_as_direct_generating_session() {
         kv: None,
         iteration_scheduler,
         decision_calibration: None,
+        speculative_block_policy: Arc::default(),
     });
 
     let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -1450,6 +1450,9 @@ fn resumed_scheduler_decode_does_not_count_as_direct_generating_session() {
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         };
         let mut cache_stats = crate::frontend::generation::GenerationCacheStats::default();
         let mut receipt_cancelled = false;
@@ -1478,4 +1481,108 @@ fn resumed_scheduler_decode_does_not_count_as_direct_generating_session() {
     assert_eq!(backend.iteration_scheduler.generating_sessions(), 0);
     release_tx.send(()).unwrap();
     handle.join().unwrap();
+}
+#[test]
+fn warm_session_non_dflash_turn_resets_paused_capture_mode_to_active() {
+    let backend = modelless_backend(StageConfig {
+        run_id: "warm-turn-capture-reset".to_string(),
+        topology_id: "warm-turn-capture-reset".to_string(),
+        model_id: "warm-turn-capture-reset".to_string(),
+        ..StageConfig::default()
+    });
+    let session_id = "warm-turn-session";
+
+    // Drive a real AdaptiveBlockSession into paused state to obtain a valid
+    // borrowed AdaptivePauseToken without touching the disallowed seal.
+    let mut policy = skippy_scheduler::SpeculativeBlockPolicy::new();
+    let load = skippy_scheduler::SpeculativeLoad::new(std::num::NonZeroUsize::MIN, 0);
+    let mut adaptive = policy.start_session_for_domain(
+        skippy_scheduler::SpeculativeModelKey::new(std::path::PathBuf::from("/test/warm.gguf")),
+        skippy_scheduler::SpeculativeCostDomain::LocalSerial,
+        load,
+        skippy_scheduler::WindowAlignment::Independent,
+    );
+    for rows in [3, 5, 3, 5] {
+        adaptive.record_verify(
+            &mut policy,
+            skippy_scheduler::VerifyObservation::new(
+                load,
+                skippy_scheduler::DraftOutcome::new(
+                    std::num::NonZeroUsize::new(rows - 1).unwrap(),
+                    0,
+                )
+                .unwrap(),
+                90_000.0,
+                2_000.0,
+                skippy_scheduler::SpeculativeCycleCosts::ZERO,
+            )
+            .unwrap(),
+        );
+    }
+    for _ in 0..4 {
+        adaptive.record_serial_compute(&mut policy, load, 1_000.0);
+    }
+    assert_eq!(
+        adaptive.next_drafts(&mut policy, 4),
+        skippy_scheduler::BlockChoice::SerialDecode
+    );
+    let token = adaptive.pause_token().expect("adaptive session paused");
+
+    // Seed Turn 1's warm session in SuspendedClearDraftKv state.
+    {
+        let mut session = skippy_runtime::StageSession::detached_dflash_for_test();
+        session.dflash_set_capture_mode(skippy_runtime::DFlashCaptureMode::SuspendedClearDraftKv(
+            token,
+        ));
+        assert_eq!(
+            session.dflash_capture_mode(),
+            Some(skippy_runtime::DFlashCaptureState::SuspendedClearDraftKv)
+        );
+        backend
+            .runtime
+            .lock()
+            .unwrap()
+            .insert_active_session_for_test(session_id, session);
+    }
+
+    // Turn 2 disables DFlash (`speculative.dflash == None`, `speculation_admitted == false`).
+    let prompt_tokens = vec![1, 2, 3];
+    let sampling = SamplingConfig::default();
+    let speculative = SpeculativeDecodeConfig::default();
+    let ids = InferenceGenerationIds::new_with_trust(
+        InferenceCacheHints::default(),
+        Some(session_id),
+        true,
+        None,
+    );
+    let request = LocalGeneration {
+        prompt_token_ids: &prompt_tokens,
+        recurrent_cache_prefix_token_ids: None,
+        shared_system_prefix_tokens: None,
+        max_tokens: 4,
+        sampling: &sampling,
+        chat_sampling_metadata: None,
+        speculative: &speculative,
+        native_mtp_enabled: false,
+        hook_request: None,
+        hook_runtime: None,
+        cancellation: None,
+        ids: &ids,
+        stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+            &sampling,
+        ),
+    };
+
+    let admitted = backend
+        .admit_dflash(&request, session_id, false, false)
+        .unwrap();
+    assert!(admitted.is_none());
+    assert_eq!(
+        backend
+            .runtime
+            .lock()
+            .unwrap()
+            .dflash_capture_mode_for_test(session_id),
+        Some(skippy_runtime::DFlashCaptureState::Active)
+    );
 }

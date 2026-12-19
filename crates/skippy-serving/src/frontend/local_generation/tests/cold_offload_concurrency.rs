@@ -197,7 +197,7 @@ fn offload_while_disk_is_paused(
     let worker_kv = kv.clone();
     let (started_tx, started_rx) = mpsc::channel();
     paused.worker = Some(thread::spawn(move || {
-        scheduler.execute_runtime("large-native-eviction", move |runtime| {
+        scheduler.execute_global_mutation("large-native-eviction", move |runtime| {
             let started = Instant::now();
             let _ = started_tx.send(());
             let eviction = worker_kv

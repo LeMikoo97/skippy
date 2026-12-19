@@ -158,15 +158,15 @@ fn serving_config_attrs(config: &StageConfig) -> BTreeMap<String, Value> {
         ),
         (
             "skippy.kv.lazy_clear",
-            config.kv_lazy_clear.map(Value::from),
+            config.kv_lazy_clear.as_bool_override().map(Value::from),
         ),
         (
             "skippy.kv.release_pages",
-            config.kv_release_pages.map(Value::from),
+            config.kv_release_pages.as_bool_override().map(Value::from),
         ),
         (
             "skippy.kv.row_attention",
-            config.kv_row_attention.map(Value::from),
+            config.kv_row_attention.as_bool_override().map(Value::from),
         ),
         (
             "skippy.kv.retention_tokens",

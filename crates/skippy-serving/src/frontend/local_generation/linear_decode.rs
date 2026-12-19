@@ -182,6 +182,7 @@ impl StageOpenAiBackend {
                     sampling: request.sampling,
                     chat_sampling_metadata: request.chat_sampling_metadata,
                     prompt_token_count: request.prompt_token_ids.len(),
+                    stop_contract: request.stop_contract,
                 },
                 queried,
                 request.cancellation,
@@ -461,6 +462,9 @@ mod tests {
             linear_proposal_ingress: Some(config),
             kv: None,
             iteration_scheduler,
+            speculative_block_policy: Arc::new(Mutex::new(
+                skippy_scheduler::SpeculativeBlockPolicy::new(),
+            )),
             decision_calibration: None,
         };
         let sampling = SamplingConfig::default();
@@ -484,6 +488,9 @@ mod tests {
             hook_runtime: None,
             cancellation: None,
             ids: &ids,
+            stop_contract: crate::frontend::linear_proposal::VerifyStopContract::conservative_for(
+                &sampling,
+            ),
         };
         let mut state = DecodeState {
             decoded_tokens: 0,

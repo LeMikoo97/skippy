@@ -8,10 +8,10 @@ use crate::runtime_state::RuntimeState;
 use skippy_protocol::{BatchMixing, BatchPolicyKind, PrefillPrompts};
 use skippy_scheduler::step_plan::{
     CacheCaptureOffer, CacheCapturePolicy, CacheCaptureShape, CaptureMode, ChunkGrid, ChunkOffer,
-    DecodeRows, GeneratingRequest, HoldReason, MinChunk, OnlineStepCost, OutputBoundHint,
-    PartitionParams, PrefixKey, PrefixReuse, SetupAwarePartition, StallCap, StepClass,
-    StepCostModel, StepCostTerms, StepLimits, StepMixing, StepPolicy, StepShape, StepTokens,
-    StepView, Ubatch, WaitingPrompt,
+    DecodeRows, EngineFacts, GeneratingRequest, GenerationMode, HoldReason, MinChunk,
+    OnlineStepCost, OutputBoundHint, PartitionParams, PrefixKey, PrefixReuse, SetupAwarePartition,
+    StallCap, StepClass, StepCostModel, StepCostTerms, StepLimits, StepMixing, StepPolicy,
+    StepShape, StepTokens, StepView, Ubatch, WaitingPrompt,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -38,7 +38,7 @@ impl StepHeldCounts {
 
 pub(super) struct StepPlannerDebugTelemetry {
     pub(super) policy: Vec<(&'static str, f64)>,
-    pub(super) cost_terms: [(&'static str, f64); 10],
+    pub(super) cost_terms: [(&'static str, f64); StepCostTerms::COUNT],
     pub(super) observed_steps: u64,
 }
 
@@ -227,6 +227,7 @@ impl StepPlannerState {
                         since_last_token,
                         output_bound: request.step_meta.output_bound,
                         context_tokens,
+                        mode: GenerationMode::Serial,
                     });
                 }
                 IterationWork::Prompt(start) => {
@@ -296,6 +297,7 @@ impl StepPlannerState {
                 min_chunk: MinChunk::DEFAULT,
                 pool_room_tokens: None,
                 max_prompts,
+                verify_batch: None,
             },
             mixing: match limits.mixing {
                 BatchMixing::Mixed => StepMixing::Mixed,
@@ -345,11 +347,24 @@ impl StepPlannerState {
         outcome
     }
 
+    #[cfg(test)]
     pub(super) fn run_capture_step(
         &mut self,
         runtime: &mut RuntimeState,
         queue: &VecDeque<DirectIteration>,
         limits: BatchLimits,
+    ) -> Option<crate::runtime_state::CaptureStepOutcome> {
+        self.run_capture_step_with_engine(runtime, queue, limits, EngineFacts::default())
+    }
+
+    /// Run the pending capture's next step when the policy admits it, carrying
+    /// live engine facts (including active off-primary speculative cycling).
+    pub(super) fn run_capture_step_with_engine(
+        &mut self,
+        runtime: &mut RuntimeState,
+        queue: &VecDeque<DirectIteration>,
+        limits: BatchLimits,
+        engine: EngineFacts,
     ) -> Option<crate::runtime_state::CaptureStepOutcome> {
         self.observe_restores(runtime);
         if runtime.has_unshaped_shutdown_capture() {
@@ -358,7 +373,9 @@ impl StepPlannerState {
         runtime.prefix_capture_offers_into(&mut self.capture_offers);
         if !self.capture_offers.is_empty()
             && let Some(queued) = self.queued_view(queue, limits)
-            && let Some(view) = queued.view(&self.capture_offers)
+            && let Some(view) = queued
+                .view(&self.capture_offers)
+                .map(|view| view.with_engine(engine))
         {
             let decision = match &mut self.policy {
                 StepPolicyKind::Full(policy) => policy.plan_capture(&view, &self.cost),
@@ -376,9 +393,10 @@ impl StepPlannerState {
         let has_waiting_prompt = queue
             .iter()
             .any(|request| matches!(request.work, IterationWork::Prompt(_)));
-        let has_generating = queue
-            .iter()
-            .any(|request| matches!(request.work, IterationWork::Generation));
+        let has_generating = engine.off_primary_cycling
+            || queue
+                .iter()
+                .any(|request| matches!(request.work, IterationWork::Generation));
         if has_waiting_prompt || (has_generating && self.policy.last_step_stalled_decode()) {
             return None;
         }
@@ -612,6 +630,8 @@ impl StepPlannerState {
         }
         let shape = StepShape {
             decode_rows,
+            verify_requests: 0,
+            verify_rows: 0,
             prompt_tokens,
             prompts,
             deepest_context: usize::try_from(max_context_tokens).unwrap_or(usize::MAX),

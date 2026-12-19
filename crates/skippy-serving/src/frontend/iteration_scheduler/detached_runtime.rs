@@ -24,6 +24,17 @@ impl IterationScheduler {
         Ok(())
     }
 
+    pub(crate) fn execute_global_mutation_detached(
+        &self,
+        label: &'static str,
+        operation: impl FnOnce(&mut GlobalRuntimeMutation<'_>) + Send + 'static,
+    ) -> InferenceResult<()> {
+        self.execute_runtime_detached(label, move |runtime| {
+            let mut global = GlobalRuntimeMutation::from_global_worker_lock(runtime);
+            operation(&mut global);
+        })
+    }
+
     /// Deadline-bounded variant of [`Self::execute_runtime_timed`] for
     /// cache-side work (KV record/evict, checkpoint export) that must not
     /// hold a scheduler lane or a caller past the cache operation deadline.
@@ -36,7 +47,7 @@ impl IterationScheduler {
         operation_id: String,
         deadline: Instant,
         cancellation: Option<&skippy_inference_api::CancellationToken>,
-        operation: impl FnOnce(&mut RuntimeState) -> InferenceResult<T> + Send + 'static,
+        operation: impl FnOnce(&mut GlobalRuntimeMutation<'_>) -> InferenceResult<T> + Send + 'static,
     ) -> InferenceResult<SchedulerRuntimeOutcome<T>>
     where
         T: Send + 'static,

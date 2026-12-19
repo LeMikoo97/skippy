@@ -167,9 +167,9 @@ impl KvStageIntegration {
     /// free-space watermark. Native sequence deletion always precedes radix
     /// mutation, and each deletion is reflected in the radix before physical
     /// occupancy is measured again.
-    pub fn admit_resident_capacity(
+    pub(crate) fn admit_resident_capacity(
         &self,
-        runtime: &mut RuntimeState,
+        runtime: &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
         session_id: &str,
         request_tokens: u64,
         minimum_free_tokens: u64,
@@ -395,16 +395,18 @@ impl KvStageIntegration {
         })
     }
 
-    pub fn restore_resident_prefix(
+    pub(crate) fn restore_resident_prefix(
         &self,
-        runtime: &mut RuntimeState,
+        runtime: &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
         session_id: &str,
         identities: &[PrefillKvIdentity],
         token_ids: &[i32],
     ) -> Result<Option<ResidentPrefixRestore>> {
-        runtime.restore_transaction(session_id, |runtime| {
-            self.restore_resident_prefix_inner(runtime, session_id, identities, token_ids)
-        })
+        runtime
+            .runtime_mut()
+            .restore_transaction(session_id, |runtime| {
+                self.restore_resident_prefix_inner(runtime, session_id, identities, token_ids)
+            })
     }
 
     fn restore_resident_prefix_inner(
@@ -477,9 +479,9 @@ impl KvStageIntegration {
 
     /// Evict enough resident-prefix entries to release `target_tokens` KV
     /// cells, or all currently releasable entries.
-    pub fn evict_resident_prefix_for_tokens(
+    pub(crate) fn evict_resident_prefix_for_tokens(
         &self,
-        runtime: &mut RuntimeState,
+        runtime: &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
         session_id: &str,
         target_tokens: u64,
     ) -> Result<ResidentPrefixEviction> {
@@ -532,9 +534,9 @@ impl KvStageIntegration {
     /// active-lane and resident-prefix occupancy first, then evict only the
     /// actual deficit. A zero pool size is the modelless/unknown-capacity
     /// fallback and conservatively reserves one complete decode batch.
-    pub fn evict_resident_prefix_for_decode_batch(
+    pub(crate) fn evict_resident_prefix_for_decode_batch(
         &self,
-        runtime: &mut RuntimeState,
+        runtime: &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
         session_id: &str,
     ) -> Result<ResidentPrefixEviction> {
         let decode_batch_tokens = runtime.active_session_batch_size(session_id)? as u64;
@@ -562,9 +564,9 @@ impl KvStageIntegration {
     /// Admit the remaining prefill against physical KV occupancy. Nested
     /// checkpoints can share cells, so summing their logical depths does not
     /// establish that deleting those checkpoints actually released space.
-    pub fn evict_resident_prefix_for_prefill(
+    pub(crate) fn evict_resident_prefix_for_prefill(
         &self,
-        runtime: &mut RuntimeState,
+        runtime: &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation<'_>,
         session_id: &str,
         remaining_tokens: u64,
     ) -> Result<ResidentPrefixEviction> {
@@ -836,7 +838,16 @@ mod proactive_eviction_tests {
         let mut runtime =
             crate::runtime_state::RuntimeState::new_modelless_with_capacity_for_test(1, 10);
         let decision = integration
-            .admit_resident_capacity(&mut runtime, "session", 5, 0, 0, None)
+            .admit_resident_capacity(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "session",
+                5,
+                0,
+                0,
+                None,
+            )
             .unwrap();
 
         assert!(decision.admitted);
@@ -928,7 +939,16 @@ mod proactive_eviction_tests {
         let mut runtime =
             crate::runtime_state::RuntimeState::new_modelless_with_capacity_for_test(1, 12);
         let decision = integration
-            .admit_resident_capacity(&mut runtime, "session", 4, 0, 0, Some(leaf_seq_id))
+            .admit_resident_capacity(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "session",
+                4,
+                0,
+                0,
+                Some(leaf_seq_id),
+            )
             .unwrap();
 
         assert!(decision.admitted);
@@ -1010,7 +1030,16 @@ mod proactive_eviction_tests {
         let mut runtime =
             crate::runtime_state::RuntimeState::new_modelless_with_capacity_for_test(1, 1000);
         let decision = integration
-            .admit_resident_capacity(&mut runtime, "session", 5, 0, 0, None)
+            .admit_resident_capacity(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "session",
+                5,
+                0,
+                0,
+                None,
+            )
             .unwrap();
 
         assert!(decision.admitted, "the pool itself had room");
@@ -1022,7 +1051,16 @@ mod proactive_eviction_tests {
 
         integration.retention = StageKvRetention::Unbounded;
         let decision = integration
-            .admit_resident_capacity(&mut runtime, "session", 5, 0, 0, None)
+            .admit_resident_capacity(
+                &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                    &mut runtime,
+                ),
+                "session",
+                5,
+                0,
+                0,
+                None,
+            )
             .unwrap();
         assert_eq!(
             decision.evicted_entries, 0,

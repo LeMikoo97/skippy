@@ -539,6 +539,97 @@ impl RuntimeState {
             .dflash_propose(anchor, max_tokens)
     }
 
+    pub(crate) fn dflash_execution_mode(
+        &self,
+        session_id: &str,
+    ) -> skippy_runtime::DraftExecutionMode {
+        self.sessions
+            .get(session_id)
+            .map_or(skippy_runtime::DraftExecutionMode::InBand, |lane| {
+                lane.session.dflash_execution_mode()
+            })
+    }
+
+    pub(crate) fn dflash_prepare_off_primary_propose(
+        &mut self,
+        session_id: &str,
+        anchor: i32,
+        max_drafts: usize,
+    ) -> Result<Option<skippy_runtime::OffPrimaryDraftJob>> {
+        self.active_session(session_id)?
+            .dflash_prepare_off_primary_propose(anchor, max_drafts)
+    }
+
+    pub(crate) fn dflash_prepare_off_primary_propose_at(
+        &mut self,
+        session_id: &str,
+        anchor: i32,
+        anchor_position: u64,
+        max_drafts: usize,
+    ) -> Result<Option<skippy_runtime::OffPrimaryDraftJob>> {
+        self.active_session(session_id)?
+            .dflash_prepare_off_primary_propose_at(anchor, anchor_position, max_drafts)
+    }
+
+    pub(crate) fn dflash_commit_off_primary_draft(
+        &mut self,
+        session_id: &str,
+        draft: skippy_runtime::UncommittedOffPrimaryDraft,
+    ) -> Result<(Option<skippy_runtime::OffPrimaryDraftOutput>, u64)> {
+        Ok(self
+            .active_session(session_id)?
+            .dflash_commit_off_primary_draft(draft))
+    }
+
+    pub(crate) fn dflash_abort_off_primary_draft(
+        &mut self,
+        session_id: &str,
+        draft: skippy_runtime::UncommittedOffPrimaryDraft,
+    ) {
+        if let Ok(session) = self.active_session(session_id) {
+            session.dflash_abort_off_primary_draft(draft);
+        }
+    }
+
+    pub(crate) fn dflash_reset_off_primary_state(
+        &mut self,
+        session_id: &str,
+        anchor_position: u64,
+    ) {
+        if let Ok(session) = self.active_session(session_id) {
+            session.dflash_reset_off_primary_state(anchor_position);
+        }
+    }
+
+    pub(crate) fn dflash_project_output_head_batch(
+        &self,
+        hidden: skippy_runtime::HiddenMatrixView<'_>,
+    ) -> Result<Vec<skippy_runtime::TokenId>> {
+        self.model.dflash_project_output_head_batch(hidden)
+    }
+
+    pub(crate) fn dflash_project_output_head_into(
+        &self,
+        hidden: skippy_runtime::HiddenMatrixView<'_>,
+        out_tokens: &mut [skippy_runtime::TokenId],
+    ) -> Result<()> {
+        self.model
+            .dflash_project_output_head_into(hidden, out_tokens)
+    }
+
+    pub(crate) fn dflash_off_primary_telemetry(
+        &self,
+    ) -> Option<skippy_runtime::OffPrimaryTelemetry> {
+        self.model.dflash_off_primary_telemetry()
+    }
+
+    pub(crate) fn dflash_off_primary_queue_eta(
+        &self,
+    ) -> Option<skippy_runtime::OffPrimaryQueueEta> {
+        self.dflash_off_primary_telemetry()
+            .and_then(|telemetry| telemetry.queue_eta())
+    }
+
     /// Whether this stage drafts DFlash blocks for a split target.
     pub(crate) fn dflash_drafts(&self) -> bool {
         #[cfg(test)]
@@ -671,6 +762,17 @@ impl RuntimeState {
     pub(crate) fn dflash_defer_next_ingest(&mut self, session_id: &str) {
         if let Ok(session) = self.session(session_id) {
             session.dflash_defer_next_ingest();
+        }
+    }
+
+    /// Sets the DFlash feature-capture mode for decode steps on an existing session.
+    pub(crate) fn dflash_set_capture_mode(
+        &mut self,
+        session_id: &str,
+        mode: skippy_runtime::DFlashCaptureMode<'_>,
+    ) {
+        if let Some(lane) = self.sessions.get_mut(session_id) {
+            lane.session.dflash_set_capture_mode(mode);
         }
     }
 

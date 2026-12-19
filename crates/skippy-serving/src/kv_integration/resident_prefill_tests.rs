@@ -65,7 +65,11 @@ fn prefill_keeps_a_healthy_resident_cache() -> Result<()> {
     )?;
     let mut runtime =
         crate::runtime_state::RuntimeState::new_modelless_with_capacity_for_test(1, 512);
-    let result = kv.evict_resident_prefix_for_prefill(&mut runtime, "request", 128)?;
+    let result = kv.evict_resident_prefix_for_prefill(
+        &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(&mut runtime),
+        "request",
+        128,
+    )?;
     assert_eq!(result.evicted_entries, 0);
     assert_eq!(kv.radix.lock().unwrap().stats().resident_entries, 1);
     Ok(())
@@ -76,7 +80,11 @@ fn prefill_can_fill_the_pool_without_a_decode_batch_reserve() -> Result<()> {
     let kv = integration(&config(512))?;
     let mut runtime =
         crate::runtime_state::RuntimeState::new_modelless_with_capacity_for_test(1, 512);
-    let result = kv.evict_resident_prefix_for_prefill(&mut runtime, "request", 512)?;
+    let result = kv.evict_resident_prefix_for_prefill(
+        &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(&mut runtime),
+        "request",
+        512,
+    )?;
     assert_eq!(result.evicted_entries, 0);
     Ok(())
 }
@@ -87,7 +95,13 @@ fn prefill_rejects_demand_that_cannot_fit_the_pool() -> Result<()> {
     let mut runtime =
         crate::runtime_state::RuntimeState::new_modelless_with_capacity_for_test(1, 512);
     let error = kv
-        .evict_resident_prefix_for_prefill(&mut runtime, "request", 513)
+        .evict_resident_prefix_for_prefill(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "request",
+            513,
+        )
         .unwrap_err();
     assert!(
         error
@@ -132,9 +146,17 @@ fn shared_checkpoint_aliases_release_physical_capacity_before_prefill() -> Resul
     assert_eq!(runtime.memory_used_cells("fresh")?, 256);
     // Logical checkpoint depths can be evicted without releasing the cells
     // still referenced by the longest checkpoint.
-    kv.evict_resident_prefix_for_tokens(&mut runtime, "fresh", 384)?;
+    kv.evict_resident_prefix_for_tokens(
+        &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(&mut runtime),
+        "fresh",
+        384,
+    )?;
     assert!(runtime.memory_used_cells("fresh")? + 384 > 512);
-    kv.evict_resident_prefix_for_prefill(&mut runtime, "fresh", 384)?;
+    kv.evict_resident_prefix_for_prefill(
+        &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(&mut runtime),
+        "fresh",
+        384,
+    )?;
     assert!(runtime.memory_used_cells("fresh")? + 384 <= 512);
     runtime.prefill("fresh", &vec![8; 384])?;
     runtime.drop_session_timed("fresh")?;
@@ -198,7 +220,11 @@ fn an_evicted_prefix_without_a_complete_page_is_durable_as_whole_state() -> Resu
 
     assert!(kv.capture_resident_prefix_for_l3(&mut runtime, &identity)?);
     runtime.ensure_session_active("fresh")?;
-    let evicted = kv.evict_resident_prefix_for_tokens(&mut runtime, "fresh", u64::MAX)?;
+    let evicted = kv.evict_resident_prefix_for_tokens(
+        &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(&mut runtime),
+        "fresh",
+        u64::MAX,
+    )?;
     assert_eq!(evicted.evicted_entries, 1);
     let l3 = kv.l3.as_ref().context("durable tier")?;
     let location = {
@@ -289,7 +315,11 @@ fn resident_l3_full_state_offload_succeeds_when_all_lanes_are_busy() -> Result<(
         runtime.decode(lane, 9)?;
     }
     assert!(kv.capture_resident_prefix_for_l3(&mut runtime, &identity)?);
-    let evicted = kv.evict_resident_prefix_for_tokens(&mut runtime, "busy-0", u64::MAX)?;
+    let evicted = kv.evict_resident_prefix_for_tokens(
+        &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(&mut runtime),
+        "busy-0",
+        u64::MAX,
+    )?;
     assert_eq!(evicted.evicted_entries, 1);
     let l3 = kv.l3.as_ref().context("durable tier")?;
     let location = {

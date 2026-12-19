@@ -1,9 +1,9 @@
 use super::{
-    CacheRuntimeContext, IterationScheduler, RuntimeOperation, SchedulerCommand,
-    SchedulerRuntimeOutcome, WhenQueueFull, cache_runtime_operation, wait_for_cache_runtime,
+    CacheRuntimeContext, GlobalRuntimeMutation, IterationScheduler, RuntimeOperation,
+    SchedulerCommand, SchedulerRuntimeOutcome, WhenQueueFull, cache_runtime_operation,
+    wait_for_cache_runtime,
 };
 use crate::kv_integration::scheduling::CacheSchedulingPolicy;
-use crate::runtime_state::RuntimeState;
 use skippy_inference_api::InferenceResult;
 use skippy_scheduler::{
     CacheAffinity, CacheAwareCandidate, PriorityPassovers, order_cache_aware_candidates,
@@ -347,7 +347,10 @@ impl IterationScheduler {
         &self,
         label: &'static str,
         request: CacheAwareRuntimeRequest<'_>,
-        operation: impl FnOnce(&mut RuntimeState, &CacheRuntimeContext) -> InferenceResult<T>
+        operation: impl FnOnce(
+            &mut GlobalRuntimeMutation<'_>,
+            &CacheRuntimeContext,
+        ) -> InferenceResult<T>
         + Send
         + 'static,
     ) -> InferenceResult<SchedulerRuntimeOutcome<T>>
@@ -380,6 +383,7 @@ impl IterationScheduler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::RuntimeOperationMetrics;
     use super::*;
     use skippy_scheduler::StageCacheAffinity;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -389,11 +393,13 @@ mod tests {
     fn operation(selected: &mpsc::Sender<&'static str>, label: &'static str) -> RuntimeOperation {
         let selected = selected.clone();
         RuntimeOperation {
+            kind: super::super::RuntimeOperationKind::Mutation,
             label,
             control: None,
+            fail: None,
             run: Box::new(move |_| {
                 selected.send(label).unwrap();
-                Duration::ZERO
+                RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         }
     }

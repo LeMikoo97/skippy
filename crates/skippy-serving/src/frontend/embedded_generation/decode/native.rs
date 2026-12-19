@@ -3,16 +3,22 @@
 use super::*;
 
 impl NativeDecode {
-    pub(super) fn next_split_dflash_drafts(&mut self, remaining: usize) -> Option<usize> {
+    pub(super) fn next_split_dflash_drafts(
+        &mut self,
+        remaining: usize,
+    ) -> Option<skippy_scheduler::BlockChoice> {
         self.split_dflash_blocks.as_mut().map(|blocks| {
             blocks.finish_serial_step();
-            self.split_dflash_owed_drafts.take().unwrap_or_else(|| {
-                blocks.next_drafts(
-                    self.options
-                        .max_draft_tokens
-                        .min(remaining.saturating_sub(1)),
-                )
-            })
+            self.split_dflash_owed_drafts
+                .take()
+                .map(skippy_scheduler::BlockChoice::Draft)
+                .unwrap_or_else(|| {
+                    blocks.next_drafts(
+                        self.options
+                            .max_draft_tokens
+                            .min(remaining.saturating_sub(1)),
+                    )
+                })
         })
     }
 }
@@ -30,7 +36,7 @@ impl DecodeLoop<'_, '_> {
 
     pub(super) fn verify_mtp_window(
         &mut self,
-        split_dflash_drafts: Option<usize>,
+        split_dflash_drafts: Option<skippy_scheduler::BlockChoice>,
         decode_step: u32,
         on_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
     ) -> InferenceResult<NativeMtpVerifyWindowControl> {
@@ -41,11 +47,15 @@ impl DecodeLoop<'_, '_> {
         .flatten();
         let mut split_dflash_window = None;
         match (split_dflash_drafts, pending_native_mtp_draft.as_mut()) {
-            (Some(0), _) => pending_native_mtp_draft = None,
-            (Some(drafts), None) => self.native.split_dflash_owed_drafts = Some(drafts),
-            (drafts, Some(pending)) if self.request.split_dflash_draft.is_some() => {
-                if let Some(drafts) = drafts {
-                    pending.tokens.truncate(drafts);
+            (Some(skippy_scheduler::BlockChoice::SerialDecode), _) => {
+                pending_native_mtp_draft = None
+            }
+            (Some(skippy_scheduler::BlockChoice::Draft(drafts)), None) => {
+                self.native.split_dflash_owed_drafts = Some(drafts)
+            }
+            (choice, Some(pending)) if self.request.split_dflash_draft.is_some() => {
+                if let Some(skippy_scheduler::BlockChoice::Draft(drafts)) = choice {
+                    pending.tokens.truncate(drafts.get());
                 }
                 split_dflash_window = Some((
                     pending.tokens.len(),
@@ -109,14 +119,15 @@ impl DecodeLoop<'_, '_> {
                 .saturating_sub(1)
                 .min(drafts);
             let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-            if let Some(blocks) = self.native.split_dflash_blocks.as_mut() {
+            if let Some(blocks) = self.native.split_dflash_blocks.as_mut()
+                && let Some(drafts_nz) = std::num::NonZeroUsize::new(drafts)
+                && let Ok(outcome) = skippy_scheduler::DraftOutcome::new(drafts_nz, accepted)
+            {
                 blocks.record(
-                    drafts + 1,
+                    outcome,
                     elapsed_ms * 1_000.0,
                     // The final stage drafts inside the window's reply.
                     0.0,
-                    drafts,
-                    accepted,
                 );
             }
             // Per-window costs for the response timings: stage 0's

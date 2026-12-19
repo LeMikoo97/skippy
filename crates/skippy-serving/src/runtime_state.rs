@@ -18,6 +18,7 @@ use skippy_runtime::{
 };
 
 mod context_capacity;
+pub(crate) mod draft_batch;
 mod expert_placement;
 mod frame_operations;
 pub(crate) use frame_operations::slice_activation_frame;
@@ -32,6 +33,8 @@ pub(crate) use resident_prefix::{CaptureStep, CaptureStepOutcome, PrefixCaptureS
 mod restore_transaction;
 mod session_end_exports;
 mod state_transfer;
+mod verification_batch;
+pub(crate) use verification_batch::RuntimeVerificationRequest;
 
 #[cfg(test)]
 use context_capacity::lane_count_for_workload;
@@ -310,6 +313,34 @@ impl RuntimeState {
         });
         runtime.next_lane_index = 1;
         runtime
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_active_session_for_test(
+        &mut self,
+        session_id: &str,
+        session: skippy_runtime::StageSession,
+    ) {
+        let index = self.next_lane_index;
+        self.next_lane_index = self.next_lane_index.saturating_add(1);
+        self.sessions.insert(
+            session_id.to_string(),
+            RuntimeLaneSession {
+                index,
+                session,
+                resident_prefix: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dflash_capture_mode_for_test(
+        &self,
+        session_id: &str,
+    ) -> Option<skippy_runtime::DFlashCaptureState> {
+        self.sessions
+            .get(session_id)
+            .and_then(|lane| lane.session.dflash_capture_mode())
     }
 
     /// A runtime with no model behind it, for tests that exercise code paths

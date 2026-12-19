@@ -463,6 +463,16 @@ where
         self
     }
 
+    /// Speculative verify stop semantics matching [`Self::push_token`].
+    pub(in crate::frontend) fn verify_stop_contract(
+        &self,
+    ) -> crate::frontend::linear_proposal::VerifyStopContract {
+        crate::frontend::linear_proposal::VerifyStopContract {
+            stop_on_eog: !self.ignore_eos,
+            can_stop_on_non_eog: !self.stop_values.is_empty() || self.emulation_active,
+        }
+    }
+
     pub(in crate::frontend) fn push_token(&mut self, token: i32) -> InferenceResult<TokenControl> {
         let model = self
             .model
@@ -771,5 +781,38 @@ mod tests {
             &reasoning.to_string(),
             false,
         ));
+    }
+
+    #[test]
+    fn verify_stop_contract_tracks_ignore_eos_and_non_eog_stop_sources() {
+        let collector = TextGenerationCollector::without_model(Vec::new(), |_| Ok(()))
+            .unwrap()
+            .with_ignore_eos(true);
+        let contract = collector.verify_stop_contract();
+        assert!(!contract.stops_on_eog());
+        assert!(contract.allows_folded_recurrent_trim());
+
+        let default_collector =
+            TextGenerationCollector::without_model(Vec::new(), |_| Ok(())).unwrap();
+        let default_contract = default_collector.verify_stop_contract();
+        assert!(default_contract.stops_on_eog());
+        assert!(default_contract.allows_folded_recurrent_trim());
+
+        let stop_collector =
+            TextGenerationCollector::without_model(vec!["END"], |_| Ok(())).unwrap();
+        assert!(stop_collector.verify_stop_contract().stops_on_eog());
+        assert!(
+            !stop_collector
+                .verify_stop_contract()
+                .allows_folded_recurrent_trim()
+        );
+
+        let emulated_collector = TextGenerationCollector::without_model(Vec::new(), |_| Ok(()))
+            .unwrap()
+            .with_emulation_stop(true)
+            .with_ignore_eos(true);
+        let emulated_contract = emulated_collector.verify_stop_contract();
+        assert!(!emulated_contract.stops_on_eog());
+        assert!(!emulated_contract.allows_folded_recurrent_trim());
     }
 }

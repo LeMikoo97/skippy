@@ -184,7 +184,16 @@ fn capacity_rejection_notifies_the_real_admission_deficit() {
     );
 
     let rejected = kv
-        .admit_resident_capacity(&mut runtime, "request", 9, 1, 1, None)
+        .admit_resident_capacity(
+            &mut crate::frontend::iteration_scheduler::GlobalRuntimeMutation::for_test(
+                &mut runtime,
+            ),
+            "request",
+            9,
+            1,
+            1,
+            None,
+        )
         .unwrap();
 
     assert!(!rejected.admitted);

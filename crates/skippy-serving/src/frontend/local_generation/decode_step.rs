@@ -13,6 +13,42 @@ use crate::frontend::{NativeMtpDraft, NativeMtpDraftOrigin};
 
 use super::token_generation::{DecodeState, decode_native_mtp};
 
+fn apply_capture_mode_update(
+    runtime: &mut crate::runtime_state::RuntimeState,
+    sid: &str,
+    update: super::dflash_decode::CaptureModeUpdate,
+) {
+    let mode = match &update {
+        super::dflash_decode::CaptureModeUpdate::Active => {
+            skippy_runtime::DFlashCaptureMode::Active
+        }
+        super::dflash_decode::CaptureModeUpdate::Suspend(session) => match session.pause_token() {
+            Some(token) => skippy_runtime::DFlashCaptureMode::SuspendedClearDraftKv(token),
+            None => skippy_runtime::DFlashCaptureMode::Active,
+        },
+    };
+    runtime.dflash_set_capture_mode(sid, mode);
+}
+
+fn compose_before_decode(
+    before_headroom: Option<crate::frontend::iteration_scheduler::DirectBeforeExecute>,
+    capture_mode: Option<(super::dflash_decode::CaptureModeUpdate, String)>,
+) -> Option<crate::frontend::iteration_scheduler::DirectBeforeExecute> {
+    match (before_headroom, capture_mode) {
+        (None, None) => None,
+        (Some(headroom), None) => Some(headroom),
+        (None, Some((update, sid))) => Some(Box::new(move |runtime| {
+            apply_capture_mode_update(runtime, &sid, update);
+            Ok(())
+        })),
+        (Some(headroom), Some((update, sid))) => Some(Box::new(move |runtime| {
+            headroom(runtime)?;
+            apply_capture_mode_update(runtime, &sid, update);
+            Ok(())
+        })),
+    }
+}
+
 struct ScheduledDecode {
     predicted: i32,
     native_mtp_draft: Option<NativeMtpDraft>,
@@ -57,6 +93,13 @@ impl StageOpenAiBackend {
             token_runtime_lock_hold_ms,
         } = self.schedule_single_decode(request, session_id, state)?;
         state.current = predicted;
+        if let Some(dflash) = state.dflash.as_mut() {
+            dflash.finish_serial_compute(
+                self.generation_limit.generation_load(),
+                token_batch_size,
+                token_runtime_lock_hold_ms * 1000.0 / token_batch_size.max(1) as f64,
+            );
+        }
         if native_mtp_draft
             .as_ref()
             .is_some_and(|draft: &NativeMtpDraft| {
@@ -193,6 +236,7 @@ impl StageOpenAiBackend {
         receipt_cancelled: &mut bool,
         emit_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
     ) -> InferenceResult<()> {
+        debug_assert!(state.dflash.is_none());
         let max_steps = (request.max_tokens as usize).saturating_sub(state.decoded_tokens);
         if max_steps == 0 {
             return Ok(());
@@ -310,20 +354,26 @@ impl StageOpenAiBackend {
         session_id: &str,
         state: &mut DecodeState,
     ) -> InferenceResult<ScheduledDecode> {
-        let before_decode = self.take_pending_decode_headroom(session_id, state);
+        let before_headroom = self.take_pending_decode_headroom(session_id, state);
+        let capture_mode = state
+            .dflash
+            .as_mut()
+            .and_then(super::dflash_decode::DFlashDecodeState::take_capture_mode_update)
+            .map(|mode| (mode, session_id.to_string()));
+        let before_decode = compose_before_decode(before_headroom, capture_mode);
         let scheduled = if request.native_mtp_enabled {
             let session_id = session_id.to_string();
             let sampling = request.sampling.enabled.then_some(request.sampling.clone());
             let max_draft_tokens = state.native_mtp_options.max_draft_tokens;
             let current = state.current;
-            let outcome = self.iteration_scheduler.execute_runtime_timed(
+            let outcome = self.iteration_scheduler.execute_global_mutation_timed(
                 "native-mtp-decode",
                 move |runtime| {
                     if let Some(before_decode) = before_decode {
                         before_decode(runtime)?;
                     }
                     decode_native_mtp(
-                        runtime,
+                        runtime.runtime_mut(),
                         &session_id,
                         current,
                         sampling.as_ref(),
@@ -355,7 +405,7 @@ impl StageOpenAiBackend {
                     .prompt_token_ids
                     .len()
                     .saturating_add(state.decoded_tokens),
-                output_bound: std::num::NonZeroU32::new(request.max_tokens),
+                output_bound: request.token_limit().decode_bound(),
                 ..StepRequestMeta::default()
             };
             let outcome = self
