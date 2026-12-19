@@ -51,11 +51,17 @@ impl Vocabulary for Toy {
 
 /// The tokens the sampler forces over `sampled`, by index: one entry per
 /// sampled token, `Some` where the sampler forced it.
-fn forced(budget: i32, prefill: &[i32], sampled: &[i32]) -> Vec<Option<i32>> {
+fn forced_with(
+    budget: i32,
+    ends: &[&[i32]],
+    forced_tokens: &[i32],
+    prefill: &[i32],
+    sampled: &[i32],
+) -> Vec<Option<i32>> {
     let mut machine = Machine::new(
         vec![vec![START]],
-        vec![END.to_vec(), vec![OTHER_END]],
-        END.to_vec(),
+        ends.iter().map(|seq| seq.to_vec()).collect(),
+        forced_tokens.to_vec(),
         budget,
     );
     let mut whole = |token: i32| Ok(ends_a_character(&Toy.piece(token)?));
@@ -70,6 +76,10 @@ fn forced(budget: i32, prefill: &[i32], sampled: &[i32]) -> Vec<Option<i32>> {
             forced
         })
         .collect()
+}
+
+fn forced(budget: i32, prefill: &[i32], sampled: &[i32]) -> Vec<Option<i32>> {
+    forced_with(budget, &[&END, &[OTHER_END]], &END, prefill, sampled)
 }
 
 #[test]
@@ -201,6 +211,98 @@ fn a_prefill_that_opens_the_reasoning_starts_the_count() {
     assert_eq!(
         forced(0, &[START], &[END[0], END[1], 1]),
         [Some(END[0]), Some(END[1]), None]
+    );
+}
+
+#[test]
+fn prompt_tokens_do_not_consume_the_forced_end_sequence() {
+    struct Case<'a> {
+        label: &'a str,
+        budget: i32,
+        ends: &'a [&'a [i32]],
+        forced: &'a [i32],
+        prefill: &'a [i32],
+        sampled: &'a [i32],
+        expected: &'a [Option<i32>],
+    }
+
+    let cases = [
+        Case {
+            label: "single-token forced end after open prompt with trailing token",
+            budget: 0,
+            ends: &[&[OTHER_END]],
+            forced: &[OTHER_END],
+            prefill: &[START, 1],
+            sampled: &[OTHER_END, 2, 3],
+            expected: &[Some(OTHER_END), None, None],
+        },
+        Case {
+            label: "multi-token forced end after open prompt with trailing tokens",
+            budget: 0,
+            ends: &[&[20, 21, 22]],
+            forced: &[20, 21, 22],
+            prefill: &[START, 1, 2],
+            sampled: &[20, 21, 22, 3],
+            expected: &[Some(20), Some(21), Some(22), None],
+        },
+        Case {
+            label: "prompt closes reasoning after trailing token",
+            budget: 0,
+            ends: &[&[OTHER_END]],
+            forced: &[OTHER_END],
+            prefill: &[START, 1, OTHER_END],
+            sampled: &[2, 3],
+            expected: &[None, None],
+        },
+        Case {
+            label: "prompt closes multi-token reasoning after trailing token",
+            budget: 0,
+            ends: &[&END],
+            forced: &END,
+            prefill: &[START, 1, END[0], END[1]],
+            sampled: &[2, 3],
+            expected: &[None, None],
+        },
+        Case {
+            label: "generated forcing preserves trailing suffix after end tag",
+            budget: 0,
+            ends: &[&[OTHER_END]],
+            forced: &[OTHER_END, 20, 21],
+            prefill: &[START, 1],
+            sampled: &[OTHER_END, 20, 21, 2],
+            expected: &[Some(OTHER_END), Some(20), Some(21), None],
+        },
+        Case {
+            label: "budget exhausted mid-prompt keeps forced sequence intact",
+            budget: 1,
+            ends: &[&[OTHER_END]],
+            forced: &[OTHER_END],
+            prefill: &[START, 1, 2],
+            sampled: &[OTHER_END, 3],
+            expected: &[Some(OTHER_END), None],
+        },
+    ];
+    for case in cases {
+        assert_eq!(
+            forced_with(
+                case.budget,
+                case.ends,
+                case.forced,
+                case.prefill,
+                case.sampled,
+            ),
+            case.expected,
+            "{}",
+            case.label,
+        );
+    }
+
+    let open_single = json!({ "start": "<think>", "ends": ["<|end|>"], "prefill": "<think> 1" });
+    let turn = receipt(&statement(0, open_single), &[OTHER_END, 2]);
+    let forcing = replay(&turn, Some(&Toy));
+    assert_eq!(
+        (4..6).map(|p| forcing.forced_at(p)).collect::<Vec<_>>(),
+        [Some(OTHER_END), None]
     );
 }
 

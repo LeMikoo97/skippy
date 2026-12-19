@@ -466,10 +466,14 @@ impl Machine {
             }
             State::Forcing => {
                 let ended = self.end.advance(token);
+                if !self.forcing_started {
+                    if ended {
+                        self.state = State::Done;
+                    }
+                    return Ok(());
+                }
                 self.force_position += 1;
-                // tokens the sampler only reads can end the reasoning
-                // early; tokens it forces must also reach the tag's end
-                if (!self.forcing_started && ended) || self.force_position >= self.forced.len() {
+                if self.force_position >= self.forced.len() {
                     self.state = State::Done;
                 }
             }

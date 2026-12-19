@@ -9053,7 +9053,21 @@ index a50a10824db72654ee93c61cec753551e290cf72..e87e0b064b88b88e5e29f93b8c26ba6f
  
  #include "llama.h"
  #include "ggml.h"
-@@ -333,6 +334,29 @@ static void test_reasoning_budget_end_match() {
+@@ -304,10 +305,13 @@ static void test_reasoning_budget_end_match() {
+     {
+         auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102, 103, 104}, 0, REASONING_BUDGET_FORCING);
+ 
++        GGML_ASSERT(get_forced_token(sampler, 104) == 102);
+         llama_sampler_accept(sampler, 102);
++        GGML_ASSERT(get_forced_token(sampler, 104) == 103);
+         llama_sampler_accept(sampler, 103);
+         GGML_ASSERT(common_reasoning_budget_get_end_match(sampler) == nullptr);
++        GGML_ASSERT(get_forced_token(sampler, 104) == 104);
+         llama_sampler_accept(sampler, 104); // forced sequence complete, DONE
+ 
+         const llama_tokens * matched = common_reasoning_budget_get_end_match(sampler);
+         GGML_ASSERT(matched != nullptr);
+@@ -333,11 +337,78 @@ static void test_reasoning_budget_end_match() {
          llama_sampler_free(sampler);
      }
  
@@ -9080,9 +9094,58 @@ index a50a10824db72654ee93c61cec753551e290cf72..e87e0b064b88b88e5e29f93b8c26ba6f
 +        llama_sampler_free(sampler);
 +    }
 +
++    // Prompt tokens after an open start tag do not consume a single-token forced end sequence.
++    {
++        auto * sampler = common_reasoning_budget_init(nullptr, start, {{101}}, {101}, 0, REASONING_BUDGET_IDLE);
++        llama_sampler_accept(sampler, 100);
++        llama_sampler_accept(sampler, 50);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
++        GGML_ASSERT(get_forced_token(sampler, 101) == 101);
++        llama_sampler_accept(sampler, 101);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
++        const auto * matched = common_reasoning_budget_get_end_match(sampler);
++        GGML_ASSERT(matched != nullptr && *matched == llama_tokens({101}));
++        llama_sampler_free(sampler);
++    }
++
++    // Prompt tokens after an open start tag do not consume a multi-token forced end sequence.
++    {
++        auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102, 103, 104}, 0, REASONING_BUDGET_IDLE);
++        llama_sampler_accept(sampler, 100);
++        llama_sampler_accept(sampler, 50);
++        llama_sampler_accept(sampler, 51);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
++        for (llama_token token : {102, 103, 104}) {
++            GGML_ASSERT(get_forced_token(sampler, 104) == token);
++            llama_sampler_accept(sampler, token);
++        }
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
++        const auto * matched = common_reasoning_budget_get_end_match(sampler);
++        GGML_ASSERT(matched != nullptr && *matched == llama_tokens({103, 104}));
++        llama_sampler_free(sampler);
++    }
++
++    // A prompt end tag after trailing prompt tokens still closes the reasoning block.
++    {
++        auto * sampler = common_reasoning_budget_init(nullptr, start, {{101}}, {101}, 0, REASONING_BUDGET_IDLE);
++        llama_sampler_accept(sampler, 100);
++        llama_sampler_accept(sampler, 50);
++        llama_sampler_accept(sampler, 101);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
++        const auto * matched = common_reasoning_budget_get_end_match(sampler);
++        GGML_ASSERT(matched != nullptr && *matched == llama_tokens({101}));
++        llama_sampler_free(sampler);
++    }
++
      // forced_tokens not ending with a known end sequence records nothing
      {
          auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102}, 0, REASONING_BUDGET_FORCING);
+ 
++        GGML_ASSERT(get_forced_token(sampler, 102) == 102);
+         llama_sampler_accept(sampler, 102); // forced sequence complete, DONE
+         GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+         GGML_ASSERT(common_reasoning_budget_get_end_match(sampler) == nullptr);
+ 
 diff --git a/tests/test-skippy-activation-validation.cpp b/tests/test-skippy-activation-validation.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..7466f03c119202b9501d3042adc95c2ec48cb84a

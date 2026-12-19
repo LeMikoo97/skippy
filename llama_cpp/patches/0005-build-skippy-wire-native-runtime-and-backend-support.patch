@@ -1292,10 +1292,10 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
                      }
                  }
              }
-@@ -140,11 +165,12 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+@@ -140,11 +165,17 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
              // track the end sequence within forced_tokens so it is also reported on DONE
              const int32_t match = ctx->end_matcher.advance(token);
-             ctx->force_pos++;
+-            ctx->force_pos++;
 -            // an end tag that is already in the prompt (e.g. "<think></think>") also ends forcing
 -            if (match >= 0 || ctx->force_pos >= ctx->forced_tokens.size()) {
 -                ctx->state = REASONING_BUDGET_DONE;
@@ -1303,13 +1303,19 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
                  ctx->end_match = match;
 -                COM_TRC("%s", "forced sequence complete, done\n");
 +            }
-+            // Prompt history can already close the block. Generated forcing must also emit its suffix.
-+            if ((!ctx->forcing_started && match >= 0) || ctx->force_pos >= ctx->forced_tokens.size()) {
++            if (!ctx->forcing_started) {
++                if (match >= 0) {
++                    ctx->state = REASONING_BUDGET_DONE;
++                }
++                break;
++            }
++            ctx->force_pos++;
++            if (ctx->force_pos >= ctx->forced_tokens.size()) {
 +                ctx->state = REASONING_BUDGET_DONE;
              }
              break;
          }
-@@ -156,12 +182,10 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+@@ -156,12 +187,10 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                  ctx->remaining = ctx->budget;
                  ctx->end_matcher.reset();
                  ctx->end_match = -1;
@@ -1323,7 +1329,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
                  }
              }
              break;
-@@ -180,6 +204,7 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
+@@ -180,6 +209,7 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
          return;
      }
  
@@ -1331,7 +1337,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
      const llama_token forced = ctx->forced_tokens[ctx->force_pos];
  
      // set all logits to -inf except the forced token
-@@ -197,12 +222,13 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
+@@ -197,12 +227,13 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
      ctx->start_matcher.reset();
      ctx->end_matcher.reset();
      ctx->force_pos = 0;
@@ -1347,7 +1353,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
          int32_t budget, common_reasoning_budget_state initial_state);
  
  static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
-@@ -237,9 +263,9 @@ static struct llama_sampler * common_reasoning_budget_clone(const struct llama_s
+@@ -237,9 +268,9 @@ static struct llama_sampler * common_reasoning_budget_clone(const struct llama_s
  
  static struct llama_sampler * common_reasoning_budget_init_state(
          const struct llama_vocab        * vocab,
@@ -1360,7 +1366,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
          int32_t                           budget,
          common_reasoning_budget_state     initial_state) {
      // promote COUNTING with budget <= 0 to FORCING
-@@ -258,6 +284,7 @@ static struct llama_sampler * common_reasoning_budget_init_state(
+@@ -258,6 +289,7 @@ static struct llama_sampler * common_reasoning_budget_init_state(
              /* .remaining     = */ budget,
              /* .state         = */ initial_state,
              /* .force_pos     = */ 0,
@@ -1368,7 +1374,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
              /* .end_match     = */ -1,
          }
      );
-@@ -265,9 +292,9 @@ static struct llama_sampler * common_reasoning_budget_init_state(
+@@ -265,9 +297,9 @@ static struct llama_sampler * common_reasoning_budget_init_state(
  
  struct llama_sampler * common_reasoning_budget_init(
          const struct llama_vocab        * vocab,
@@ -1381,7 +1387,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
          int32_t                           budget,
          common_reasoning_budget_state     initial_state) {
      return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
-@@ -280,13 +307,13 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
+@@ -280,13 +312,13 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
      return ((const common_reasoning_budget_ctx *)smpl->ctx)->state;
  }
  
@@ -1397,7 +1403,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
          return nullptr;
      }
  
-@@ -308,8 +335,7 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
+@@ -308,8 +340,7 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
  
      ctx->state = REASONING_BUDGET_FORCING;
      ctx->force_pos = 0;
