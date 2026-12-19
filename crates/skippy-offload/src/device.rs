@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::hash::Hash;
+use std::marker::PhantomData;
 
 use crate::plan::{OffloadCostTerms, OffloadSlots};
 
@@ -11,6 +12,26 @@ pub trait OffloadWorkload: Copy + Eq + Hash + fmt::Debug + Send + Sync + 'static
 
     fn is_sequence(self) -> bool {
         false
+    }
+}
+
+/// Zero-sized borrowed capability token proving adaptive block sizing is paused
+/// in serial calibration and authorized to suspend DFlash feature capture.
+///
+/// Bound to `&'a AdaptiveBlockSession` and non-`Copy` so it cannot be cached
+/// across steps. Constructible only by `skippy-scheduler`'s
+/// `AdaptiveBlockSession::pause_token`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct AdaptivePauseToken<'a>(PhantomData<&'a ()>);
+
+#[doc(hidden)]
+pub mod __adaptive_pause_seal {
+    use std::marker::PhantomData;
+
+    use super::AdaptivePauseToken;
+
+    pub const fn mint_for_adaptive_pause<'a>() -> AdaptivePauseToken<'a> {
+        AdaptivePauseToken(PhantomData)
     }
 }
 

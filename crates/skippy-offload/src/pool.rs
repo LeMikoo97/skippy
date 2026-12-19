@@ -60,6 +60,48 @@ pub enum OffloadPoolRunError {
     Pool(#[from] OffloadPoolError),
 }
 
+/// Deterministic preferred-slot hint for [`OffloadPool::run_with_affinity`].
+///
+/// Maps callers working on the same lane or sorted lane cohort to the same
+/// preferred pool slot when free, falling back to any free slot under
+/// contention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RunnerAffinity(u64);
+
+const fn splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+impl RunnerAffinity {
+    pub const fn new(hash: u64) -> Self {
+        Self(hash)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Deterministically mixes one or more lane indices into an affinity key.
+    /// Single-lane inputs preserve their index directly so consecutive lanes
+    /// spread evenly across small pools; multi-lane inputs mix via SplitMix64.
+    pub const fn from_lanes(lanes: &[usize]) -> Self {
+        if lanes.len() == 1 {
+            return Self(lanes[0] as u64);
+        }
+        let mut acc = 0x9e37_79b9_7f4a_7c15u64 ^ (lanes.len() as u64);
+        let mut i = 0;
+        while i < lanes.len() {
+            acc = splitmix64(acc ^ (lanes[i] as u64));
+            i += 1;
+        }
+        Self(acc)
+    }
+}
+
 fn thread_probe_seed() -> usize {
     static NEXT_THREAD_SEED: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
@@ -244,7 +286,18 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
     /// ```
     pub fn run_with<T>(
         &self,
+        grant: OffloadGrant<D>,
+        f: impl FnOnce(&mut R, &OffloadGrant<D>) -> T,
+    ) -> Result<T, OffloadPoolError> {
+        self.run_with_affinity(grant, None, f)
+    }
+
+    /// Like [`Self::run_with`], but probes starting from `affinity % capacity`
+    /// before falling back to a circular scan when that slot is busy.
+    pub fn run_with_affinity<T>(
+        &self,
         mut grant: OffloadGrant<D>,
+        affinity: Option<RunnerAffinity>,
         f: impl FnOnce(&mut R, &OffloadGrant<D>) -> T,
     ) -> Result<T, OffloadPoolError> {
         if !Arc::ptr_eq(&self.inner, grant.scheduler_inner()) {
@@ -255,7 +308,7 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
             grant.defer_observation();
             return Err(OffloadPoolError::WrongModel);
         }
-        let Some(checkout) = self.checkout_slot() else {
+        let Some(checkout) = self.checkout_slot(affinity) else {
             grant.defer_observation();
             return Err(OffloadPoolError::Exhausted);
         };
@@ -267,11 +320,18 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
         }))
     }
 
-    fn checkout_slot(&self) -> Option<PoolCheckout<'_, R>> {
+    fn checkout_slot(&self, affinity: Option<RunnerAffinity>) -> Option<PoolCheckout<'_, R>> {
         let word_count = self.free_masks.len();
-        let seed = thread_probe_seed();
-        let start_word = seed % word_count;
-        let bit_offset = ((seed.wrapping_mul(17)) & 63) as u32;
+        let (start_word, bit_offset) = match affinity {
+            Some(affinity) => {
+                let target = (affinity.get() % self.slots.len() as u64) as usize;
+                (target / 64, (target % 64) as u32)
+            }
+            None => {
+                let seed = thread_probe_seed();
+                (seed % word_count, ((seed.wrapping_mul(17)) & 63) as u32)
+            }
+        };
 
         loop {
             let epoch_before = self.return_epoch.load(Ordering::Acquire);
@@ -280,11 +340,16 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
             for step in 0..word_count {
                 let word_idx = (start_word + step) % word_count;
                 let word = &self.free_masks[word_idx];
+                let step_bit_offset = if affinity.is_some() && step > 0 {
+                    0
+                } else {
+                    bit_offset
+                };
                 let mut mask = word.load(Ordering::Relaxed);
                 while mask != 0 {
-                    let rotated = mask.rotate_right(bit_offset);
+                    let rotated = mask.rotate_right(step_bit_offset);
                     let rel_bit = rotated.trailing_zeros();
-                    let bit_idx = ((rel_bit + bit_offset) & 63) as usize;
+                    let bit_idx = ((rel_bit + step_bit_offset) & 63) as usize;
                     let bit = 1u64 << bit_idx;
                     match word.compare_exchange_weak(
                         mask,
@@ -679,9 +744,9 @@ mod tests {
             // Hold all slots via direct checkout, then verify `run_with` returns `Exhausted`.
             let mut held = Vec::with_capacity(slot_count);
             for _ in 0..slot_count {
-                held.push(pool.checkout_slot().unwrap());
+                held.push(pool.checkout_slot(None).unwrap());
             }
-            assert!(pool.checkout_slot().is_none());
+            assert!(pool.checkout_slot(None).is_none());
             let grant = next_grant(&scheduler, "pool-fast-path", ModelConcurrency::Shared);
             assert_eq!(
                 pool.run_with(grant, |_, _| ()).err(),
@@ -761,7 +826,7 @@ mod tests {
             Some(OffloadPoolError::WrongModel)
         );
 
-        let held = pool.checkout_slot().unwrap();
+        let held = pool.checkout_slot(None).unwrap();
         let exhausted_grant = next_grant(&scheduler, "m1", ModelConcurrency::Shared);
         assert_eq!(
             pool.run_with(exhausted_grant, |_, _| ()).err(),
@@ -771,5 +836,69 @@ mod tests {
 
         assert_eq!(scheduler.snapshot().terms, Some(terms_before));
         assert!(scheduler.queue_eta_snapshot().ewma_service_time.is_none());
+    }
+
+    #[test]
+    fn run_with_affinity_sticks_when_free_falls_back_when_busy_and_runs_concurrently() {
+        let scheduler = test_scheduler(2);
+        let model = OffloadModelKey::from_name("dual-runner");
+        let pool = Arc::new(scheduler.pool(model, vec![0usize, 1usize]).unwrap());
+        let aff0 = RunnerAffinity::new(0);
+        let aff1 = RunnerAffinity::new(1);
+
+        // Sticky checkout: repeated calls always hit their preferred slot when free.
+        for _ in 0..4 {
+            let g0 = next_grant(&scheduler, "dual-runner", ModelConcurrency::Shared);
+            assert_eq!(
+                pool.run_with_affinity(g0, Some(aff0), |slot, _| *slot)
+                    .unwrap(),
+                0
+            );
+            let g1 = next_grant(&scheduler, "dual-runner", ModelConcurrency::Shared);
+            assert_eq!(
+                pool.run_with_affinity(g1, Some(aff1), |slot, _| *slot)
+                    .unwrap(),
+                1
+            );
+        }
+
+        // Single-lane affinities map consecutive lanes to distinct slots; multi-lane is deterministic.
+        assert_eq!(RunnerAffinity::from_lanes(&[0]).get() % 2, 0);
+        assert_eq!(RunnerAffinity::from_lanes(&[1]).get() % 2, 1);
+        assert_eq!(
+            RunnerAffinity::from_lanes(&[0, 1]),
+            RunnerAffinity::from_lanes(&[0, 1])
+        );
+
+        // Fallback when preferred slot is busy.
+        let held_slot0 = pool.checkout_slot(Some(aff0)).unwrap();
+        assert_eq!(*held_slot0, 0);
+        let g_fallback = next_grant(&scheduler, "dual-runner", ModelConcurrency::Shared);
+        assert_eq!(
+            pool.run_with_affinity(g_fallback, Some(aff0), |slot, _| *slot)
+                .unwrap(),
+            1
+        );
+        drop(held_slot0);
+
+        // Concurrent P=2 execution: both runners execute simultaneously with distinct affinities.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for aff in [aff0, aff1] {
+            let pool = Arc::clone(&pool);
+            let scheduler = Arc::clone(&scheduler);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let grant = next_grant(&scheduler, "dual-runner", ModelConcurrency::Shared);
+                pool.run_with_affinity(grant, Some(aff), |slot, _| {
+                    barrier.wait();
+                    *slot
+                })
+                .unwrap()
+            }));
+        }
+        let observed: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(observed, vec![0, 1]);
+        assert_eq!(scheduler.snapshot().active, 0);
     }
 }

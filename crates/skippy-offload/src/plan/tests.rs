@@ -296,6 +296,65 @@ fn latency_bounded_respects_priority_aging_contention_and_fallback() {
 }
 
 #[test]
+fn latency_bounded_admits_two_concurrent_shared_drafts_under_p2_pool() {
+    let apple_silicon_cost = FixedOffloadCost::<TestDevice>::new(OffloadCostTerms {
+        fixed_ms: 0.5,
+        per_unit_ms: 1.5,
+        per_concurrent_ms: 0.8,
+        concurrent_per_unit_ms: 0.35,
+        cold_ms: 25.0,
+        sequence_overhead_ms: 6.0,
+        per_mib_ms: 0.005,
+    });
+    let mut policy = LatencyBoundedPolicy::<TestDevice>::default();
+    let model = OffloadModelKey::from_name("dflash-draft");
+    let pools = [ModelPoolInfo {
+        model,
+        capacity: NonZeroUsize::new(2).unwrap(),
+        residency: ResidencyTier::DeviceLocal,
+    }];
+    let lim = OffloadLimits::default();
+
+    for (units, residency) in [
+        (0.5, ProgramResidency::Warm),
+        (4.0, ProgramResidency::Warm),
+        (16.0, ProgramResidency::Warm),
+        (16.0, ProgramResidency::Cold),
+    ] {
+        let req = |order: u64| {
+            let mut item = waiting(order, "dflash-draft", units);
+            item.priority = OffloadPriority::Interactive;
+            item.model_concurrency = ModelConcurrency::Shared;
+            item.program_residency = residency;
+            item
+        };
+
+        let queue_two = [req(0), req(1)];
+        let view_two = OffloadView::new(&[], &queue_two, lim)
+            .unwrap()
+            .with_model_pools(&pools);
+        let decision_two = policy.plan(&view_two, &apple_silicon_cost).unwrap();
+        assert_eq!(decision_two.plan.device_count(), 2);
+        assert!(decision_two.plan.held().is_empty());
+
+        let active_one = [active("dflash-draft", ModelConcurrency::Shared)];
+        let queue_more = [req(2), req(3)];
+        let view_more = OffloadView::new(&active_one, &queue_more, lim)
+            .unwrap()
+            .with_model_pools(&pools);
+        let decision_more = policy.plan(&view_more, &apple_silicon_cost).unwrap();
+        assert_eq!(decision_more.plan.device_count(), 1);
+        assert_eq!(
+            decision_more.plan.held(),
+            &[OffloadHeld {
+                waiting: 1,
+                reason: OffloadHoldReason::ModelBusy,
+            }]
+        );
+    }
+}
+
+#[test]
 fn online_cost_model_learns_and_bounds_unexcited_directions() {
     let truth = OffloadCostTerms {
         fixed_ms: 2.0,

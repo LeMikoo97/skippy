@@ -6,7 +6,7 @@ pub mod plan;
 pub mod pool;
 pub mod scheduler;
 
-pub use device::{DraftExecutionMode, OffloadDevice, OffloadWorkload};
+pub use device::{AdaptivePauseToken, DraftExecutionMode, OffloadDevice, OffloadWorkload};
 pub use plan::{
     ActiveDispatch, BackgroundGap, BackgroundPacing, ContentionCap, FallbackPolicy, FallbackWait,
     FixedOffloadCost, HintEta, HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams,
@@ -19,7 +19,9 @@ pub use plan::{
     PublishedCostTerms, ReservationSlack, ResidencyTier, SharedCostTerms, TransferBytes,
     UpcomingDispatch, WaitingDispatch, WorkBalancedPolicy, assign_workers,
 };
-pub use pool::{OffloadPool, OffloadPoolError, OffloadPoolOutcome, OffloadPoolRunError};
+pub use pool::{
+    OffloadPool, OffloadPoolError, OffloadPoolOutcome, OffloadPoolRunError, RunnerAffinity,
+};
 pub use scheduler::{
     OffloadAssignment, OffloadGrant, OffloadHintGuard, OffloadQueueEta, OffloadRequest,
     OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig, OffloadSchedulerSnapshot,
