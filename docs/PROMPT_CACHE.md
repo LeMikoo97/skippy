@@ -48,9 +48,12 @@ prompt-end checkpoint is published. With
 `--prefix-cache-pending-record-wait`), the lookup waits for the longest
 checkpoint still pending on the prompt's own token path that would restore
 more than the longest published one, for at most the estimated time to
-prefill the tokens it would save, so the wait never costs more than the
-recompute it avoids. A record the worker drops releases the waiting lookup
-at once. `off`, or `SKIPPY_KV_PENDING_RECORD_WAIT=off`, looks up published
+prefill the tokens it would save, and never past the request's remaining
+prefill deadline. The estimate is what the saved prefill is expected to
+cost, not what the wait is guaranteed to save: the lookup proceeds without
+the checkpoint when it is still pending at the deadline. The selected
+checkpoint's publication or drop ends the wait at once; another checkpoint's
+does not. `off`, or `SKIPPY_KV_PENDING_RECORD_WAIT=off`, looks up published
 checkpoints only. The worker stores a prompt's checkpoints ahead of waiting
 post-decode continuations, which cover generated tokens a client usually
 drops when it replays a reasoning model's turn. `skippy.kv.record_settled`

@@ -9,6 +9,7 @@ use skippy_protocol::PendingRecordWait;
 use super::reserved_admission_harness::{WAIT, acquire, harness, identity, record};
 use crate::kv_integration::ExactStateRecordAdmission;
 use crate::kv_integration::exact_state::CaptureAdmission;
+use crate::kv_integration::pending_records::PendingRecordWaitEnd;
 
 const PROMPT_END: [i32; 6] = [1, 2, 3, 4, 5, 6];
 const NEXT_PROMPT: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -51,9 +52,14 @@ fn the_next_prompt_waits_until_the_prompt_end_record_is_published() {
     let (kv, config) = harness();
     queue_paused_prompt_end(&kv, &config);
     assert_eq!(published_tokens(&kv, &config), 0);
+    // The worker resumes only once the lookup entered its wait: the budget
+    // callback runs after the pending record was found, so settlement cannot
+    // race the lookup's entry.
+    let (entered, entered_rx) = std::sync::mpsc::channel::<()>();
     let worker = {
         let kv = std::sync::Arc::clone(&kv);
         std::thread::spawn(move || {
+            entered_rx.recv().expect("the lookup entered its wait");
             std::thread::sleep(Duration::from_millis(100));
             kv.exact_state_worker_pause.store(false, Ordering::Release);
         })
@@ -64,13 +70,14 @@ fn the_next_prompt_waits_until_the_prompt_end_record_is_published() {
             &identity(&kv, &config, &NEXT_PROMPT),
             |saved| {
                 assert_eq!(saved, PROMPT_END.len());
+                let _ = entered.send(());
                 Some(WAIT)
             },
             || false,
         )
         .expect("the prompt-end record was pending");
 
-    assert!(outcome.settled);
+    assert_eq!(outcome.end, PendingRecordWaitEnd::Settled);
     assert!(outcome.waited < WAIT);
     assert_eq!(
         published_tokens(&kv, &config),
@@ -84,12 +91,16 @@ fn the_next_prompt_waits_until_the_prompt_end_record_is_published() {
 fn a_dropped_record_releases_the_waiting_lookup() {
     let (kv, config) = harness();
     queue_paused_prompt_end(&kv, &config);
-    // The worker drops the held record once it resumes.
+    // The worker drops the held record once it resumes, which it does only
+    // after the lookup entered its wait: the budget callback runs after the
+    // pending record was found, so settlement cannot race the entry.
     kv.exact_state_record_worker_healthy
         .store(false, Ordering::Release);
+    let (entered, entered_rx) = std::sync::mpsc::channel::<()>();
     let worker = {
         let kv = std::sync::Arc::clone(&kv);
         std::thread::spawn(move || {
+            entered_rx.recv().expect("the lookup entered its wait");
             std::thread::sleep(Duration::from_millis(100));
             kv.exact_state_worker_pause.store(false, Ordering::Release);
         })
@@ -98,12 +109,15 @@ fn a_dropped_record_releases_the_waiting_lookup() {
     let outcome = kv
         .wait_for_pending_exact_record(
             &identity(&kv, &config, &NEXT_PROMPT),
-            |_| Some(WAIT),
+            |_| {
+                let _ = entered.send(());
+                Some(WAIT)
+            },
             || false,
         )
         .expect("the prompt-end record was pending");
 
-    assert!(outcome.settled);
+    assert_eq!(outcome.end, PendingRecordWaitEnd::Settled);
     assert!(outcome.waited < WAIT);
     assert_eq!(published_tokens(&kv, &config), 0);
     worker.join().unwrap();

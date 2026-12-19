@@ -30,19 +30,33 @@ fn only_longer_records_on_the_path_are_pending() {
 fn a_lookup_waits_for_the_record_on_its_path_to_settle() {
     let records = Arc::new(PendingRecords::default());
     records.register("prompt-end", "ns", &tokens(96));
+    // Settlement must not race the lookup's entry into its wait: the worker
+    // starts its delay only once the budget callback ran, which happens
+    // after the pending record was found.
+    let (entered, entered_rx) = std::sync::mpsc::channel::<()>();
     let worker = {
         let records = Arc::clone(&records);
         std::thread::spawn(move || {
+            entered_rx.recv().expect("the lookup entered its wait");
             std::thread::sleep(Duration::from_millis(100));
             records.settle("prompt-end")
         })
     };
 
     let outcome = records
-        .wait_for_path("ns", &tokens(110), 32, |_| Some(LONG), || false)
+        .wait_for_path(
+            "ns",
+            &tokens(110),
+            32,
+            |_| {
+                let _ = entered.send(());
+                Some(LONG)
+            },
+            || false,
+        )
         .expect("a longer record is pending");
 
-    assert!(outcome.settled);
+    assert_eq!(outcome.end, PendingRecordWaitEnd::Settled);
     assert_eq!(outcome.pending_tokens, 96);
     assert!(outcome.waited >= Duration::from_millis(50));
     assert!(outcome.waited < LONG);
@@ -70,7 +84,7 @@ fn the_wait_is_bounded_by_the_prefill_it_would_save() {
         .expect("a longer record is pending");
 
     assert_eq!(saved, Some(64));
-    assert!(!outcome.settled);
+    assert_eq!(outcome.end, PendingRecordWaitEnd::TimedOut);
     assert!(outcome.waited >= Duration::from_millis(30));
     assert!(outcome.waited < LONG);
 }
@@ -105,7 +119,7 @@ fn a_cancelled_lookup_stops_waiting() {
         .wait_for_path("ns", &tokens(110), 0, |_| Some(LONG), || true)
         .expect("a longer record is pending");
 
-    assert!(!outcome.settled);
+    assert_eq!(outcome.end, PendingRecordWaitEnd::Cancelled);
     assert!(outcome.waited < LONG);
 }
 

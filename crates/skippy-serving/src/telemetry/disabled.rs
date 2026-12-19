@@ -326,7 +326,7 @@ pub(crate) mod log_events {
         pub(crate) published_tokens: u64,
         pub(crate) pending_tokens: u64,
         pub(crate) waited_ms: f64,
-        pub(crate) settled: bool,
+        pub(crate) result: &'static str,
     }
     impl Event for KvPendingRecordWait {}
 

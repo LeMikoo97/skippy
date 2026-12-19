@@ -126,7 +126,8 @@ pub(crate) struct KvPendingRecordWait {
     pub(crate) published_tokens: u64,
     pub(crate) pending_tokens: u64,
     pub(crate) waited_ms: f64,
-    pub(crate) settled: bool,
+    /// How the wait ended: `settled`, `timed_out`, or `cancelled`.
+    pub(crate) result: &'static str,
 }
 
 impl Event for KvPendingRecordWait {
@@ -138,10 +139,7 @@ impl Event for KvPendingRecordWait {
             ("skippy.kv.published_tokens", json!(self.published_tokens)),
             ("skippy.kv.pending_tokens", json!(self.pending_tokens)),
             ("skippy.kv.waited_ms", json!(self.waited_ms)),
-            (
-                "skippy.kv.result",
-                json!(if self.settled { "settled" } else { "timed_out" }),
-            ),
+            ("skippy.kv.result", json!(self.result)),
         ])
     }
 }
