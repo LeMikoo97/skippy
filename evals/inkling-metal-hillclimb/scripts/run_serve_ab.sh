@@ -2,7 +2,9 @@
 # Skippy serve decode, speculation off vs DFlash2 (maternion Q8_0 draft), on any Skippy checkout:
 # SKIPPY_REPO points at a tree where `just build backend="metal"` has run (default: this repo).
 # INKLING_ROUNDS interleaved rounds (default 3); INKLING_DFLASH_MAX sets --dflash-max-tokens
-# (default: the server's own choice). Prints INKLING_SERVE_AB per arm and round and a summary
+# (default: the server's own choice). INKLING_SERVE_EXTRA adds serve arguments to both arms, e.g.
+# "--kv-cache-disk 16GiB" (a --kv-cache-disk-dir under the job's work area is added and emptied).
+# Prints INKLING_SERVE_AB per arm and round and a summary
 # with decode tok/s, acceptance, and drafted/accepted tokens per generated token. Bash 3.2.
 set +e
 set -uo pipefail
@@ -21,10 +23,15 @@ log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 log "skippy $(git -C "$SR" rev-parse --short HEAD) $(git -C "$SR" log -1 --format=%s | cut -c1-70)"
 INKLING_MODEL_DIR="$MODELS" bash "$HERE/stage_model.sh" || exit 1
 [[ -x "$SKIPPY" ]] || { log "no skippy binary at $SKIPPY"; exit 1; }
+SERVE_EXTRA="${INKLING_SERVE_EXTRA:-}"
+if [[ "$SERVE_EXTRA" == *--kv-cache-disk* && "$SERVE_EXTRA" != *--kv-cache-disk-dir* ]]; then
+  KVD="${TMPDIR:-/tmp}/inkling-kv-disk-$$"; rm -rf "$KVD"; mkdir -p "$KVD"; SERVE_EXTRA="$SERVE_EXTRA --kv-cache-disk-dir $KVD"
+fi
+log "serve extra: ${SERVE_EXTRA:-none}"
 SP=""
 start() { local tag="$1"; shift; local i ready=0
   "$SKIPPY" --runtime-bundle "$BUNDLE" serve --model-path "$M" --model-id "$MODEL_ID" --ctx-size 16384 --n-gpu-layers 999 \
-    --bind-addr "127.0.0.1:$PORT" --generation-concurrency 1 --startup-timeout-secs 1500 "$@" >"$OUT/srv_$tag.out" 2>"$OUT/srv_$tag.err" &
+    --bind-addr "127.0.0.1:$PORT" --generation-concurrency 1 --startup-timeout-secs 1500 $SERVE_EXTRA "$@" >"$OUT/srv_$tag.out" 2>"$OUT/srv_$tag.err" &
   SP=$!; for i in $(seq 1 1800); do curl -sf -m 5 "$BASE/v1/models" >/dev/null 2>&1 && { ready=1; break; }; kill -0 $SP 2>/dev/null || break; sleep 1; done
   [[ "$ready" == 1 ]] || { log "server $tag not ready"; tail -n 20 "$OUT/srv_$tag.out" "$OUT/srv_$tag.err" | cut -c1-250; SP=""; return 1; }
 }
