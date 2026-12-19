@@ -19,6 +19,7 @@ HISTORY_MARKERS = {
     "inconclusive": ("s", "Inconclusive"),
     "noise": ("o", "Within noise"),
     "unconfirmed": ("v", "Unconfirmed regression"),
+    "unconfirmed_improvement": ("^", "Unconfirmed improvement"),
     None: ("o", "No verdict"),
 }
 

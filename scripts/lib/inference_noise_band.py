@@ -27,15 +27,18 @@ def run_and_attempt(run_id):
     return number, int(attempt)
 
 
-def earlier_runs(history, current_id):
+def earlier_runs(history, current_id, *, profile=None):
     """Keep the latest attempt of each earlier scheduled run, newest first.
 
     Earlier attempts of the current run, and superseded attempts of other runs,
     neither confirm a regression nor add changes to the noise window.
+    When profile is given, runs from other profiles are excluded.
     """
     current, _ = run_and_attempt(current_id)
     latest = {}
     for run in history:
+        if profile is not None and run.get("profile") != profile:
+            continue
         number, attempt = run_and_attempt(run["id"])
         if number != current and (number not in latest or attempt > run_and_attempt(latest[number]["id"])[1]):
             latest[number] = run
@@ -62,14 +65,27 @@ def nightly_changes(history, metrics):
 
 
 def latest_measurements(history, metrics):
-    """Return the most recent published run's comparable measurements per series."""
-    if not history:
-        return {}
-    return {
-        (config["id"], row["workload"], row["metric"]): (row.get("contract_sha256"), row["measured"])
-        for config in history[0]["configurations"] if config["outcome"] == "passed"
-        for row in config["metrics"] if row["metric"] in metrics and row["measured"] is not None
-    }
+    """Return the newest prior observation per series as (contract_sha256, measured, source_sha).
+
+    Scans newest-first per key; a failed configuration or missing measurement
+    records (None, None, None) so failures cannot bridge confirmation.
+    """
+    latest = {}
+    for run in history:
+        source_sha = run.get("source_sha")
+        for config in run["configurations"]:
+            passed = config["outcome"] == "passed"
+            for row in config["metrics"]:
+                if row["metric"] not in metrics:
+                    continue
+                key = (config["id"], row["workload"], row["metric"])
+                if key in latest:
+                    continue
+                if not passed or row["measured"] is None:
+                    latest[key] = (None, None, None)
+                else:
+                    latest[key] = (row.get("contract_sha256"), row["measured"], source_sha)
+    return latest
 
 
 def noise_band(changes, tolerance):
@@ -83,10 +99,15 @@ def noise_band(changes, tolerance):
 
 def describe(tolerance):
     floor = f"{tolerance * 100:.0f}%"
+    confirm = (
+        "Regressions fail and baselines promote only when the previous nightly also exceeded "
+        "the band, promoting the more conservative of the two measurements. "
+        if CONFIRM else
+        "Regressions fail the run and improvements promote the baseline. "
+    )
     return (f"A change counts as a regression or improvement only beyond its noise band: the larger "
             f"of the {floor} tolerance and {NOISE_SPREADS} robust standard deviations of that "
             f"series' night-to-night change across the last {NOISE_RUNS} scheduled runs. Changes "
-            f"beyond {floor} but inside the band are shown as within noise. A regression fails "
-            + ("only when the previous nightly also exceeded the band. " if CONFIRM else "the run. ")
-            + f"Series with fewer than {MIN_CHANGES} comparable changes report regressions as "
-            "inconclusive without failing.")
+            f"beyond {floor} but inside the band are shown as within noise. {confirm}"
+            f"Series with fewer than {MIN_CHANGES} comparable changes are reported as "
+            "inconclusive without failing or promoting.")

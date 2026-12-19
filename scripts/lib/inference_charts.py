@@ -19,6 +19,7 @@ BAR_STYLES = {
     "inconclusive": ("#906318", "Amber = inconclusive"),
     "noise": ("#6E9CC4", "Light blue = within noise"),
     "unconfirmed": ("#7E5AA6", "Purple = unconfirmed regression"),
+    "unconfirmed_improvement": ("#5EA384", "Sage = unconfirmed improvement"),
     None: ("#537489", "Slate = measurement without a verdict"),
 }
 
@@ -144,7 +145,7 @@ def run_charts(run, metrics):
 
 def baseline_after(row):
     if row.get("baseline_update") in ("seeded", "promoted"):
-        return row["measured"]
+        return row.get("promoted_value", row["measured"])
     if row.get("reference"):
         return row["reference"]["value"]
     return None

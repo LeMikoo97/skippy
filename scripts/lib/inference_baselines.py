@@ -49,7 +49,7 @@ def classify(metric, measured, saved, band=FLAT, *, tolerance=TOLERANCE):
     if band is FLAT:
         return "improved" if signed > 0 else "regressed"
     if band is None:
-        return "improved" if signed > 0 else "inconclusive"
+        return "inconclusive"
     if abs(signed) <= baseline * Decimal(str(band)):
         return "noise"
     return "improved" if signed > 0 else "regressed"
@@ -61,7 +61,7 @@ def apply_baselines(run, baselines, history=None):
     active = baseline_index(deepcopy(baselines))
     changes = previous = None
     if history is not None:
-        history = noise.earlier_runs(history, result["id"])
+        history = noise.earlier_runs(history, result["id"], profile=result.get("profile"))
         changes = noise.nightly_changes(history, DIRECTION)
         previous = noise.latest_measurements(history, DIRECTION)
     regression = False
@@ -79,6 +79,7 @@ def apply_baselines(run, baselines, history=None):
             key = metric_key(config["id"], row)
             saved = active.get(key)
             latest = {"value": current, "source_sha": result["source_sha"], "run_id": result["id"]}
+            baseline_value = current
             if saved is None or saved["contract_sha256"] != contract:
                 row["baseline_update"] = "seeded"
             else:
@@ -89,10 +90,20 @@ def apply_baselines(run, baselines, history=None):
                     band = row["noise_band"]["band"]
                 verdict = classify(metric, current, saved["value"], band)
                 if verdict == "regressed" and previous is not None and noise.CONFIRM:
-                    prior_contract, prior = previous.get(key, (None, None))
-                    if (prior_contract != contract
+                    prior_contract, prior, _ = previous.get(key, (None, None, None))
+                    if (prior_contract != contract or prior is None
                             or classify(metric, prior, saved["value"], band) != "regressed"):
                         verdict = "unconfirmed"
+                elif (verdict == "improved" and previous is not None and noise.CONFIRM
+                        and saved["source_sha"] != result["source_sha"]):
+                    prior_contract, prior, prior_sha = previous.get(key, (None, None, None))
+                    if (prior_contract != contract or prior is None
+                            or prior_sha == saved["source_sha"]
+                            or classify(metric, prior, saved["value"], band) != "improved"):
+                        row["verdict"] = "unconfirmed_improvement"
+                        continue
+                    baseline_value = min(prior, current) if DIRECTION[metric] == 1 else max(prior, current)
+                    row["promoted_value"] = baseline_value
                 row["verdict"] = verdict
                 if verdict == "regressed":
                     regression = True
@@ -105,7 +116,9 @@ def apply_baselines(run, baselines, history=None):
                 row["baseline_update"] = "promoted"
             active[key] = {
                 "configuration": config["id"], "workload": row["workload"], "metric": metric,
-                "contract_sha256": contract, **latest, "latest_passing": latest,
+                "contract_sha256": contract, "value": baseline_value,
+                "source_sha": result["source_sha"], "run_id": result["id"],
+                "latest_passing": latest,
             }
     if regression:
         result["outcome"] = "failed"

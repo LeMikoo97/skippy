@@ -41,6 +41,7 @@ VERDICTS = {
     "inconclusive": "Inconclusive",
     "noise": "Within noise",
     "unconfirmed": "Unconfirmed regression",
+    "unconfirmed_improvement": "Unconfirmed improvement",
 }
 SHA = re.compile(r"[0-9a-f]{40}")
 HTTPS = re.compile(r"https://[a-zA-Z0-9.-]+[/a-zA-Z0-9_.~%?&=#:+-]*")
@@ -218,7 +219,7 @@ def run_sections(run, heading, charts=(), *, show_baseline_link=True):
                 action = {"seeded": "Seeded", "promoted": "Promoted"}[row["baseline_update"]]
                 updates.append([
                     display_config, plain(workload_label(workload)), METRICS[metric][0], action,
-                    measurement(metric, row["measured"]),
+                    measurement(metric, row.get("promoted_value", row["measured"])),
                 ])
     for workload, rows in workloads.items():
         sections.extend([

@@ -13,9 +13,11 @@ CONTRACT = "c" * 64
 WORKLOAD = "DGX Spark warm probe v2"
 
 
-def night(number, value, *, contract=CONTRACT, outcome="passed", metric="prefill_tok_s", attempt=1):
+def night(number, value, *, contract=CONTRACT, outcome="passed", metric="prefill_tok_s",
+          attempt=1, profile="nightly", sha=None):
     return {
-        "id": f"{number}-{attempt}", "profile": "nightly", "source_sha": f"{number:040x}",
+        "id": f"{number}-{attempt}", "profile": profile,
+        "source_sha": sha or f"{number:040x}",
         "started_at": f"2026-11-{number:02d}T14:00:00Z", "outcome": "passed", "published": True,
         "configurations": [{"id": "example", "workload": WORKLOAD, "outcome": outcome, "metrics": [
             {"workload": WORKLOAD, "metric": metric, "contract_sha256": contract,
@@ -53,7 +55,7 @@ class NoiseBandTests(unittest.TestCase):
         self.assertEqual(classify("ttft_p95_ms", 111, 100, 0.10), "regressed")
         self.assertEqual(classify("decode_tok_s", 111, 100, 0.10), "improved")
         self.assertEqual(classify("decode_tok_s", 80, 100, None), "inconclusive")
-        self.assertEqual(classify("decode_tok_s", 120, 100, None), "improved")
+        self.assertEqual(classify("decode_tok_s", 120, 100, None), "inconclusive")
 
     def test_changes_use_consecutive_comparable_measurements_within_the_window(self):
         runs = history(100, 110, 99)
@@ -147,6 +149,89 @@ class NoiseBandTests(unittest.TestCase):
         self.assertEqual(saved[0]["value"], 100)
         summary = run_summary({"schema_version": 1, "runs": [result]}, result["id"])
         self.assertIn("| -20.00% | Too little history (1 change) | Inconclusive |", summary)
+        improved, kept = apply_baselines(night(3, 120), baseline(100), history(100, 100))
+        self.assertEqual(row(improved)["verdict"], "inconclusive")
+        self.assertNotIn("baseline_update", row(improved))
+        self.assertEqual(kept[0]["value"], 100)
+
+    def test_alternating_profiles_keep_full_noise_window_and_confirmation(self):
+        interleaved = []
+        for idx in range(1, 15):
+            interleaved.append(night(idx * 2 - 1, 100, profile="nightly"))
+            interleaved.append(night(idx * 2, 100, profile="nightly-performance"))
+        published = interleaved[::-1]
+        self.assertEqual(len(noise.earlier_runs(published, "99-1", profile="nightly")), 14)
+        first, saved = apply_baselines(night(29, 80, profile="nightly"), baseline(100), published)
+        self.assertEqual(row(first)["verdict"], "unconfirmed")
+        self.assertEqual(row(first)["noise_band"]["changes"], 13)
+        other_profile = night(30, 100, profile="nightly-performance")
+        confirmed, _ = apply_baselines(
+            night(31, 80, profile="nightly"), saved, [other_profile, first, *published],
+        )
+        self.assertEqual(row(confirmed)["verdict"], "regressed")
+        self.assertEqual(confirmed["outcome"], "failed")
+        failed_night = night(32, None, outcome="failed", profile="nightly")
+        unbridged, _ = apply_baselines(
+            night(33, 80, profile="nightly"), saved, [failed_night, first, *published],
+        )
+        self.assertEqual(row(unbridged)["verdict"], "unconfirmed")
+
+    def test_improvements_require_two_nights_and_promote_conservatively(self):
+        published = history(100, 101, 100, 101, 100)
+        first, saved = apply_baselines(night(6, 120), baseline(100), published)
+        self.assertEqual(row(first)["verdict"], "unconfirmed_improvement")
+        self.assertNotIn("baseline_update", row(first))
+        self.assertEqual(saved[0]["value"], 100)
+        summary = run_summary({"schema_version": 1, "runs": [first]}, first["id"])
+        self.assertIn("Unconfirmed improvement", summary)
+
+        confirmed, promoted = apply_baselines(night(7, 115), saved, [first, *published])
+        self.assertEqual(row(confirmed)["verdict"], "improved")
+        self.assertEqual(row(confirmed)["baseline_update"], "promoted")
+        self.assertEqual(row(confirmed)["measured"], 115)
+        self.assertEqual(row(confirmed)["promoted_value"], 115)
+        self.assertEqual(promoted[0]["value"], 115)
+
+        confirmed_hi, promoted_hi = apply_baselines(night(7, 125), saved, [first, *published])
+        self.assertEqual(row(confirmed_hi)["measured"], 125)
+        self.assertEqual(row(confirmed_hi)["promoted_value"], 120)
+        self.assertEqual(promoted_hi[0]["value"], 120)
+        promoted_summary = run_summary({"schema_version": 1, "runs": [confirmed_hi]}, confirmed_hi["id"])
+        self.assertIn("| Prefill throughput | Promoted | 120 tok/s |", promoted_summary)
+
+        lat_hist = [night(n, v, metric="ttft_p95_ms") for n, v in enumerate((100, 101, 100, 101, 100), 1)][::-1]
+        lat_first, lat_saved = apply_baselines(night(6, 80, metric="ttft_p95_ms"), baseline(100, "ttft_p95_ms"), lat_hist)
+        self.assertEqual(row(lat_first)["verdict"], "unconfirmed_improvement")
+        lat_second, lat_promoted = apply_baselines(
+            night(7, 70, metric="ttft_p95_ms"), lat_saved, [lat_first, *lat_hist],
+        )
+        self.assertEqual(row(lat_second)["verdict"], "improved")
+        self.assertEqual(row(lat_second)["measured"], 70)
+        self.assertEqual(row(lat_second)["promoted_value"], 80)
+        self.assertEqual(lat_promoted[0]["value"], 80)
+
+    def test_old_baseline_sha_cannot_confirm_new_sha_improvement(self):
+        published = history(100, 101, 100, 101, 100)
+        same_sha = night(6, 120, sha="a" * 40)
+        first, saved = apply_baselines(same_sha, baseline(100), published)
+        self.assertEqual(row(first)["verdict"], "improved")
+        self.assertNotIn("baseline_update", row(first))
+        self.assertEqual(saved[0]["value"], 100)
+        next_run, kept = apply_baselines(night(7, 120, sha="b" * 40), saved, [first, *published])
+        self.assertEqual(row(next_run)["verdict"], "unconfirmed_improvement")
+        self.assertNotIn("baseline_update", row(next_run))
+        self.assertEqual(kept[0]["value"], 100)
+
+    def test_issue_446_flash_next_sequence_produces_zero_false_regressions_or_ratchets(self):
+        published = history(23.78, 23.90, 23.70, 23.85, 23.78)
+        saved = baseline(23.78)
+        for day, value in ((6, 26.32), (7, 23.06), (8, 23.95)):
+            result, saved = apply_baselines(night(day, value), saved, published)
+            self.assertEqual(result["outcome"], "passed")
+            self.assertNotEqual(row(result)["verdict"], "regressed")
+            self.assertNotIn("baseline_update", row(result))
+            self.assertEqual(saved[0]["value"], 23.78)
+            published = [result, *published]
 
     def test_lab_failures_still_fail_whatever_the_performance_verdict(self):
         failed = {**night(6, 100), "outcome": "failed"}
