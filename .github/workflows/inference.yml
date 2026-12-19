@@ -118,6 +118,13 @@ jobs:
       max-parallel: 3
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    # One dispatch per configuration runs repository-wide across PR, nightly
+    # and release runs, so runs that select the same configuration queue for
+    # its lab nodes instead of competing for them. A queued leg keeps PR
+    # checks pending; superseded PR heads still cancel at the workflow level.
+    concurrency:
+      group: inference-qualification-${{ matrix.configuration }}
+      queue: max
     # PR: up to 90 minutes queued, 31 minutes executing, plus cleanup/upload.
     timeout-minutes: ${{ matrix.profile == 'pr' && 130 || 360 }}
     env:
