@@ -10,6 +10,7 @@ repository = "https://github.com/Mesh-LLM/skippy"
 [features]
 default = []
 dynamic-native-runtime = ["skippy-ffi/dynamic-runtime"]
+ane-scheduler = ["skippy-ane/ane-scheduler"]
 # Test-only runtime loading for crates whose tests call into the native
 # runtime; enable it from [dev-dependencies] only.
 test-support = []
@@ -35,7 +36,10 @@ tokio = { version = "1", features = ["sync"] }
 tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-skippy-ane = { path = "../skippy-ane", version = "0.80.0" }
+skippy-ane = { path = "../skippy-ane", version = "0.80.0", default-features = false, features = ["conversion", "ane-scheduler"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+skippy-ane = { path = "../skippy-ane", version = "0.80.0", features = ["test-support"] }
 
 [lints]
 workspace = true

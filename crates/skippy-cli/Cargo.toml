@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [features]
 default = ["trace"]
+ane-scheduler = ["skippy-runtime/ane-scheduler", "skippy-serving/ane-scheduler"]
 trace = [
     "skippy-api/trace",
     "skippy-serving/trace",

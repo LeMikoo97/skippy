@@ -83,6 +83,17 @@ impl DraftContext {
         anchor_position > self.from && self.fed.is_some_and(|fed| fed >= anchor_position)
     }
 
+    /// Whether the draft will be able to propose at `anchor_position` once a
+    /// pending contiguous ingest reaching `pending_end` is applied.
+    pub(crate) fn can_propose_with_pending(&self, anchor_position: u64, pending_end: u64) -> bool {
+        anchor_position > self.from && self.fed.is_some() && pending_end >= anchor_position
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_anchor_base(&self) -> u64 {
+        self.from
+    }
+
     /// Plans the injection of target positions `start..end`. A gap after the
     /// rows the draft holds makes the context incomplete.
     pub(crate) fn plan_ingest(&mut self, start: u64, end: u64) -> IngestPlan {

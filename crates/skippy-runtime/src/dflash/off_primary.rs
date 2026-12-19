@@ -86,6 +86,20 @@ impl fmt::Display for BackendLaneGeneration {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl From<skippy_ane::dflash::LaneGeneration> for BackendLaneGeneration {
+    fn from(generation: skippy_ane::dflash::LaneGeneration) -> Self {
+        Self::new(generation.as_u64())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<BackendLaneGeneration> for skippy_ane::dflash::LaneGeneration {
+    fn from(generation: BackendLaneGeneration) -> Self {
+        Self::new(generation.as_u64())
+    }
+}
+
 /// Checked `[rows, width]` hidden-state batch emitted by a body-only
 /// off-primary draft prior to primary-device output-head projection.
 #[derive(Debug, Clone, PartialEq)]
@@ -168,9 +182,9 @@ pub(crate) struct OffPrimaryIngestReceipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OffPrimaryExecutionDisposition {
     Executed,
-    #[expect(dead_code, reason = "used by off-primary draft backends")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     StaleBeforeExecution,
-    #[expect(dead_code, reason = "used by off-primary draft backends")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     CancelledBeforeMutation,
 }
 
@@ -255,7 +269,7 @@ impl UncommittedOffPrimaryDraft {
         }
     }
 
-    #[expect(dead_code, reason = "used by off-primary draft backends")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn new_disarmed(
         link_id: u64,
         link_generation: SessionLinkGeneration,
@@ -443,12 +457,12 @@ impl OffPrimaryDraftJob {
         self.0.batch_group_id()
     }
 
-    #[expect(dead_code, reason = "used by off-primary draft backends")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn concrete_type_id(&self) -> Option<TypeId> {
         self.0.concrete_type_id()
     }
 
-    #[expect(dead_code, reason = "used by off-primary draft backends")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn into_any(self) -> Option<Box<dyn Any + Send>> {
         self.0.into_any()
     }

@@ -126,10 +126,10 @@ impl DFlashDraft {
         &mut self,
         blocks: &[NoiseBlock],
         planned: &PlannedNoiseBatch,
-        _model_owner: Option<&crate::native::StageModelInner>,
+        model_owner: Option<&crate::native::StageModelInner>,
     ) -> Result<Vec<Vec<i32>>> {
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
+        if let Some(ane) = self.ane.as_ref() {
             let mut outputs = Vec::with_capacity(blocks.len());
             for (block, span) in blocks.iter().zip(&planned.spans) {
                 if span.drafts == 0 {
@@ -139,15 +139,24 @@ impl DFlashDraft {
                 if let Some(clear_from) = block.clear_from {
                     ane.truncate(block.seq_id.get(), clear_from);
                 }
-                outputs.push(ane.propose(
-                    block.seq_id.get(),
-                    block.position,
-                    block.anchor,
-                    span.drafts,
+                let pending = ane
+                    .propose_ane_direct(
+                        None,
+                        block.seq_id.get(),
+                        block.position,
+                        block.anchor,
+                        span.drafts,
+                    )?
+                    .context("ANE DFlash lane state changed during proposal")?;
+                outputs.push(super::ane::finish_pending_ane_proposal(
+                    pending,
+                    model_owner,
                 )?);
             }
             return Ok(outputs);
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = model_owner;
         let ctx = self
             .native_ctx
             .context("DFlash has no native draft context")?;

@@ -273,7 +273,9 @@ pub(crate) struct DFlashDraft {
     noise_batch_layout: heads::NoiseBatchLayout,
     batch: DraftBatch,
     #[cfg(target_os = "macos")]
-    ane: Option<AneDraft>,
+    ane: Option<Arc<AneDraft>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    native_head_projection: bool,
     backend_readout: Option<backend_readout::BackendReadout>,
     device_features: Option<device_features::DeviceFeatures>,
 }
@@ -293,7 +295,7 @@ impl DFlashDraft {
         options: &DFlashDraftOptions,
         policy: DFlashExecutionPolicy,
         config: &RuntimeConfig,
-        _model_inner: &crate::native::StageModelInner,
+        model_inner: &crate::native::StageModelInner,
     ) -> Result<Self> {
         let api = skippy_ffi::llama_draft::llama_draft_api()
             .ok_or_else(|| anyhow!("native runtime does not export the draft-context API"))?;
@@ -301,6 +303,21 @@ impl DFlashDraft {
         if target_model.is_null() {
             bail!("target context has no model");
         }
+        #[cfg(target_os = "macos")]
+        if ane::requested(options, path) {
+            return ane::open_ane_draft(
+                target_ctx,
+                target_model,
+                api,
+                path,
+                target_path,
+                options,
+                config,
+                model_inner,
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = model_inner;
         let tensors = inspect_draft_tensors(path)?;
         if !tensors.embeds
             && let Some(tensor) = missing_borrowed_tensor(&config.resident_tensor_names)
@@ -342,6 +359,7 @@ impl DFlashDraft {
             device_features: None,
             #[cfg(target_os = "macos")]
             ane: None,
+            native_head_projection: false,
         };
         // From here the Drop impl owns the native handles.
         draft.configure(
@@ -364,8 +382,8 @@ impl DFlashDraft {
         policy: DFlashExecutionPolicy,
         config: &RuntimeConfig,
         tensors: &DraftTensors,
-        draft_path: &Path,
-        target_path: Option<&Path>,
+        _draft_path: &Path,
+        _target_path: Option<&Path>,
     ) -> Result<()> {
         let api = self.api;
         let architecture =
@@ -457,10 +475,6 @@ impl DFlashDraft {
         let causal =
             unsafe { skippy_ffi::llama_model_meta_val_str(self.model, "dflash.attention.causal") }
                 .is_some_and(|value| value == "true");
-        #[cfg(target_os = "macos")]
-        ane::attach(self, options, config, draft_path, target_path)?;
-        #[cfg(not(target_os = "macos"))]
-        let _ = (draft_path, target_path);
         #[cfg(target_os = "macos")]
         let use_native_context = self.ane.is_none();
         #[cfg(not(target_os = "macos"))]
@@ -575,8 +589,23 @@ impl DFlashDraft {
         &self.info
     }
 
+    pub(crate) fn uses_ane(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.ane.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn execution_mode(&self) -> DraftExecutionMode {
-        DraftExecutionMode::InBand
+        if self.uses_ane() {
+            DraftExecutionMode::OffPrimary
+        } else {
+            DraftExecutionMode::InBand
+        }
     }
 
     fn owns_lane(&self, seq_id: i32) -> bool {
@@ -600,7 +629,7 @@ impl DFlashDraft {
         #[cfg(target_os = "macos")]
         if self.ane.is_some() {
             let features = self.gather_features(first_row, positions, remote)?;
-            if let Some(ane) = self.ane.as_mut() {
+            if let Some(ane) = self.ane.as_ref() {
                 return ane.ingest(seq_id, &features, positions);
             }
         }
@@ -749,7 +778,7 @@ impl DFlashDraft {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
+        if let Some(ane) = self.ane.as_ref() {
             return ane.ingest(seq_id, features, positions);
         }
         let row_len = features.len() / positions.len();
@@ -787,7 +816,7 @@ impl DFlashDraft {
     /// Drops draft cache entries at or after `position` for one lane.
     pub(crate) fn truncate(&mut self, seq_id: i32, position: i32) {
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
+        if let Some(ane) = self.ane.as_ref() {
             ane.truncate(seq_id, position);
             return;
         }
@@ -800,7 +829,7 @@ impl DFlashDraft {
     /// Drops every lane's draft cache.
     fn clear_all(&mut self) {
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
+        if let Some(ane) = self.ane.as_ref() {
             ane.clear_all();
             return;
         }
@@ -812,7 +841,7 @@ impl DFlashDraft {
 
     pub(crate) fn clear(&mut self, seq_id: i32) {
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
+        if let Some(ane) = self.ane.as_ref() {
             ane.clear(seq_id);
             return;
         }
@@ -972,7 +1001,7 @@ fn load_draft_model(
         bail!("ANE DFlash requires macOS and Apple Neural Engine");
     }
     #[cfg(target_os = "macos")]
-    let use_ane = ane::requested(options);
+    let use_ane = ane::requested(options, path);
     #[cfg(not(target_os = "macos"))]
     let use_ane = false;
     let path = path_to_cstring(path, "DFlash draft model path")?;
@@ -1117,6 +1146,10 @@ pub(crate) struct DFlashSessionLink {
     seq_id: i32,
     execution_mode: DraftExecutionMode,
     uses_device_features: bool,
+    #[cfg(target_os = "macos")]
+    ane: Option<Arc<AneDraft>>,
+    #[cfg(target_os = "macos")]
+    native_head_projection: bool,
     /// The draft's layer read from this stage's input activation, and the
     /// target width.
     pub(crate) input_layer: Option<(u32, usize)>,
@@ -1140,6 +1173,16 @@ impl DFlashSessionLink {
         if !locked.owns_lane(seq_id) {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        let ane = locked.ane.clone();
+        #[cfg(target_os = "macos")]
+        let native_head_projection = locked.native_head_projection;
+        #[cfg(target_os = "macos")]
+        let last_known_generation = ane
+            .as_ref()
+            .and_then(|ane| ane.lane_generation(seq_id).ok())
+            .map(BackendLaneGeneration::from);
+        #[cfg(not(target_os = "macos"))]
         let last_known_generation = None;
         let input_layer = locked
             .input_layer
@@ -1157,6 +1200,10 @@ impl DFlashSessionLink {
             seq_id,
             execution_mode,
             uses_device_features,
+            #[cfg(target_os = "macos")]
+            ane,
+            #[cfg(target_os = "macos")]
+            native_head_projection,
             input_layer,
             feature_width: Some(feature_width),
             context: DraftContext::empty(),
@@ -1180,6 +1227,10 @@ impl DFlashSessionLink {
             seq_id,
             execution_mode: DraftExecutionMode::InBand,
             uses_device_features: false,
+            #[cfg(target_os = "macos")]
+            ane: None,
+            #[cfg(target_os = "macos")]
+            native_head_projection: false,
             input_layer: None,
             feature_width: None,
             context: DraftContext::empty(),
@@ -1221,6 +1272,15 @@ impl DFlashSessionLink {
         Some(operation(&mut draft, self.seq_id))
     }
 
+    #[cfg(target_os = "macos")]
+    fn current_ane_generation(&self) -> Option<BackendLaneGeneration> {
+        self.ane
+            .as_ref()
+            .and_then(|ane| ane.lane_generation(self.seq_id).ok())
+            .map(BackendLaneGeneration::from)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn current_ane_generation(&self) -> Option<BackendLaneGeneration> {
         None
     }
@@ -1527,8 +1587,19 @@ impl StageSession {
         anchor: i32,
         max_drafts: usize,
     ) -> Result<Option<OffPrimaryDraftJob>> {
-        let _ = (anchor, max_drafts);
-        Ok(None)
+        #[cfg(target_os = "macos")]
+        {
+            if self.dflash_execution_mode() != DraftExecutionMode::OffPrimary {
+                return Ok(None);
+            }
+            let anchor_position = self.native_position()?;
+            self.dflash_prepare_off_primary_propose_from(anchor, anchor_position, max_drafts)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (anchor, max_drafts);
+            Ok(None)
+        }
     }
 
     /// Prepares an off-primary draft proposal job anchored at a caller-verified
@@ -1539,8 +1610,90 @@ impl StageSession {
         anchor_position: u64,
         max_drafts: usize,
     ) -> Result<Option<OffPrimaryDraftJob>> {
-        let _ = (anchor, anchor_position, max_drafts);
-        Ok(None)
+        #[cfg(target_os = "macos")]
+        {
+            if self.dflash_execution_mode() != DraftExecutionMode::OffPrimary {
+                return Ok(None);
+            }
+            self.dflash_prepare_off_primary_propose_from(anchor, anchor_position, max_drafts)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (anchor, anchor_position, max_drafts);
+            Ok(None)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dflash_prepare_off_primary_propose_from(
+        &mut self,
+        anchor: i32,
+        anchor_position: u64,
+        max_drafts: usize,
+    ) -> Result<Option<OffPrimaryDraftJob>> {
+        let _ = i32::try_from(anchor_position).context("anchor position exceeds i32")?;
+        let Some(link) = self.dflash.as_mut() else {
+            return Ok(None);
+        };
+        let Some(ane) = link.ane.clone() else {
+            return Ok(None);
+        };
+        let native_head_projection = link.native_head_projection;
+        let ane_lane_generation = ane.lane_generation(link.seq_id)?;
+        link.reconcile_ane_generation_with(ane_lane_generation.into(), anchor_position);
+        let pending = link.pending.clone();
+        let pending_clear_from = pending
+            .as_ref()
+            .and_then(|p| link.context.peek_clear_for_ingest(p.truncate_from));
+        let context_can_propose = link.context.can_propose(anchor_position)
+            || pending.as_ref().is_some_and(|p| {
+                link.context
+                    .can_propose_with_pending(anchor_position, p.end)
+            });
+        let can_propose = max_drafts > 0 && context_can_propose;
+        let initial_propose_clear_from = if context_can_propose {
+            if let Some(pending) = pending.as_ref() {
+                (pending.end > anchor_position).then_some(anchor_position)
+            } else {
+                link.context.peek_clear_for_propose(anchor_position)
+            }
+        } else {
+            None
+        };
+        let propose_clear_from = if can_propose {
+            initial_propose_clear_from
+        } else {
+            None
+        };
+        let consumed_pending = pending.is_some();
+        let consumed_clear = pending_clear_from.is_some() || propose_clear_from.is_some();
+        if !can_propose && !consumed_pending && !consumed_clear {
+            return Ok(None);
+        }
+        let supported_batch_lanes = ane.supported_batch_lanes();
+        Ok(Some(OffPrimaryDraftJob::new(Box::new(
+            ane::PreparedAneDraft {
+                ane,
+                supported_batch_lanes,
+                native_head_projection,
+                link_id: link.link_id,
+                expected_link_generation: link.current_generation(),
+                live_link_generation: Arc::clone(&link.generation),
+                seq_id: link.seq_id,
+                ane_lane_generation,
+                anchor,
+                anchor_position,
+                max_drafts,
+                pending,
+                pending_clear_from,
+                context_can_propose,
+                can_propose,
+                initial_propose_clear_from,
+                propose_clear_from,
+                consumed_pending,
+                consumed_clear,
+            },
+        ))))
     }
 
     /// Commits an [`UncommittedOffPrimaryDraft`] into this session's draft
@@ -2123,6 +2276,9 @@ impl DFlashAttachment {
         let info = draft.info().clone();
         let backend_readout_enabled = draft.backend_readout.is_some();
         let execution_mode = draft.execution_mode();
+        #[cfg(target_os = "macos")]
+        let off_primary_telemetry = draft.ane.as_ref().map(ane::telemetry_from_arc);
+        #[cfg(not(target_os = "macos"))]
         let off_primary_telemetry = None;
         Self {
             draft: Arc::new(Mutex::new(draft)),
@@ -2198,7 +2354,12 @@ fn plan_verify_ingest_lane(
             return None;
         }
     };
-    let defer_ane = false;
+    #[cfg(target_os = "macos")]
+    let is_ane_lane = link.ane.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let is_ane_lane = false;
+    let defer_ane =
+        is_ane_lane && entry.accepted_rows > 0 && entry.accepted_rows <= MAX_BLOCK_SIZE + 1;
     let clear_from = if defer_ane {
         None
     } else {
@@ -2457,6 +2618,24 @@ impl StageModel {
             .and_then(|attachment| attachment.off_primary_telemetry.clone())
     }
 
+    fn ensure_output_head_projector(&self) -> Result<bool> {
+        if self.inner.has_output_head_projector() {
+            return Ok(true);
+        }
+        if !self.has_native_model() {
+            return Ok(false);
+        }
+        if let Some(model_ctx_fn) = skippy_ffi::skippy_model_llama_context_fn() {
+            let target_ctx = unsafe { (model_ctx_fn)(self.raw_model()) };
+            if !target_ctx.is_null() {
+                return self
+                    .inner
+                    .ensure_output_head_projector_with_ctx(target_ctx.cast_mut().cast());
+            }
+        }
+        Ok(false)
+    }
+
     /// Projects `[rows, width]` hidden states from a body-only draft into
     /// caller-owned `out_tokens` using the target model's native output head.
     pub fn dflash_project_output_head_into(
@@ -2464,8 +2643,8 @@ impl StageModel {
         hidden: HiddenMatrixView<'_>,
         out_tokens: &mut [TokenId],
     ) -> Result<()> {
-        let _ = (hidden, out_tokens);
-        bail!("output-head projector is not configured")
+        let _ = self.ensure_output_head_projector()?;
+        self.inner.project_output_head_into(hidden, out_tokens)
     }
 
     /// Projects a batch of `[rows, width]` hidden states from body-only
@@ -2475,8 +2654,8 @@ impl StageModel {
         &self,
         hidden: HiddenMatrixView<'_>,
     ) -> Result<Vec<TokenId>> {
-        let _ = hidden;
-        bail!("output-head projector is not configured")
+        let _ = self.ensure_output_head_projector()?;
+        self.inner.project_output_head_batch(hidden)
     }
 }
 
@@ -2742,5 +2921,731 @@ mod tests {
         let attended_link = attended.dflash.as_ref().unwrap();
         assert_eq!(attended_link.current_generation(), attended_gen_before);
         assert!(attended_link.context.can_propose(6));
+    }
+
+    #[cfg(target_os = "macos")]
+    mod ane_off_primary_tests {
+        use super::*;
+        use skippy_ane::dflash::OutputHeadProjector;
+        use std::time::Duration;
+
+        struct FixedProjector(i32);
+        impl OutputHeadProjector for FixedProjector {
+            fn project_argmax(
+                &self,
+                _hidden: &[f32],
+                rows: usize,
+                _width: usize,
+            ) -> Result<Vec<i32>> {
+                Ok(vec![self.0; rows])
+            }
+        }
+
+        fn mock_ane_model_and_sessions(
+            lanes: usize,
+        ) -> (
+            tempfile::TempDir,
+            Arc<AneDraft>,
+            StageModel,
+            Vec<StageSession>,
+        ) {
+            let api = skippy_ffi::llama_draft::llama_draft_api().expect("draft API");
+            let (dir, ane) =
+                AneDraft::mock_for_test(lanes, Some(Arc::new(FixedProjector(3)))).unwrap();
+            let ane = Arc::new(ane);
+            let draft = DFlashDraft {
+                api,
+                target_ctx: ptr::null_mut(),
+                model: ptr::null_mut(),
+                native_ctx: None,
+                info: DFlashDraftInfo {
+                    variant: DFlashVariant::DFlash,
+                    block_size: 3,
+                    max_draft_tokens: 2,
+                    target_layer_ids: Vec::new(),
+                    selector_top_k: 0,
+                },
+                local_layers: Vec::new(),
+                input_layer: None,
+                lanes: lanes as i32,
+                n_embd_target: 2,
+                n_embd_draft: 2,
+                n_vocab: 4,
+                n_batch: 0,
+                n_ubatch: 0,
+                target_n_batch: 0,
+                mask_token: 1,
+                mrope: false,
+                layout: BlockLayout::BonusAnchor,
+                noise_batch_layout: heads::NoiseBatchLayout::Independent,
+                batch: DraftBatch::default(),
+                ane: Some(Arc::clone(&ane)),
+                native_head_projection: false,
+                backend_readout: None,
+                device_features: None,
+            };
+            let mut model = StageModel::new_dummy();
+            model
+                .install_dflash_draft(DFlashAttachment::new(draft))
+                .unwrap();
+            let shared_draft = model.dflash_draft().unwrap();
+            let sessions = (0..lanes)
+                .map(|lane| StageSession {
+                    raw: ptr::null_mut(),
+                    token_count: 0,
+                    terminal_stage: true,
+                    batched_activation_exports: true,
+                    dflash: DFlashSessionLink::new(shared_draft, lane as i32),
+                    dflash_split: None,
+                    _model_owner: Some(Arc::clone(&model.inner)),
+                })
+                .collect();
+            (dir, ane, model, sessions)
+        }
+
+        fn seed_fed_context(session: &mut StageSession, end: u64) {
+            let link = session.dflash.as_mut().unwrap();
+            link.context.plan_ingest(0, end);
+            link.context.ingested(end);
+        }
+
+        #[test]
+        fn lock_free_queries_do_not_deadlock_while_draft_mutex_is_held() {
+            let (_dir, _ane, model, mut sessions) = mock_ane_model_and_sessions(1);
+            seed_fed_context(&mut sessions[0], 2);
+
+            let _held = lock_draft(model.dflash_draft().unwrap());
+
+            assert_eq!(model.dflash_info().unwrap().max_draft_tokens, 2);
+            assert!(!model.dflash_backend_readout_enabled());
+            assert_eq!(
+                model.dflash_execution_mode(),
+                DraftExecutionMode::OffPrimary
+            );
+            let telemetry = model.dflash_off_primary_telemetry().unwrap();
+            let _ = telemetry.queue_eta();
+            assert_eq!(
+                sessions[0].dflash_execution_mode(),
+                DraftExecutionMode::OffPrimary
+            );
+            assert!(!sessions[0].dflash.as_ref().unwrap().uses_device_features);
+            assert!(
+                sessions[0]
+                    .dflash
+                    .as_ref()
+                    .unwrap()
+                    .current_ane_generation()
+                    .is_some()
+            );
+            let job = sessions[0]
+                .dflash_prepare_off_primary_propose_from(2, 2, 2)
+                .unwrap()
+                .expect("prepare must not lock Mutex<DFlashDraft>");
+            drop(job);
+        }
+
+        #[test]
+        fn dropping_prepared_off_primary_draft_preserves_pending_and_dirty_state() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            seed_fed_context(session, 2);
+            {
+                let link = session.dflash.as_mut().unwrap();
+                link.context.mark_dirty_from(2);
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([0.1, 0.2]),
+                    positions: Arc::from([2]),
+                    end: 3,
+                    truncate_from: None,
+                });
+            }
+
+            let job = session
+                .dflash_prepare_off_primary_propose_from(2, 3, 2)
+                .unwrap()
+                .unwrap();
+            drop(job);
+
+            assert!(session.dflash_ingest_pending());
+            assert_eq!(
+                session
+                    .dflash
+                    .as_ref()
+                    .unwrap()
+                    .context
+                    .peek_clear_for_propose(3),
+                Some(2)
+            );
+
+            let job2 = session
+                .dflash_prepare_off_primary_propose_from(2, 3, 2)
+                .unwrap()
+                .unwrap();
+            let outcome = job2.execute(None);
+            let (output, _) = session.dflash_commit_off_primary_draft(outcome);
+            assert!(matches!(output, Some(OffPrimaryDraftOutput::Tokens(ref t)) if t == &[3, 3]));
+            assert!(!session.dflash_ingest_pending());
+            assert_eq!(
+                session
+                    .dflash
+                    .as_ref()
+                    .unwrap()
+                    .context
+                    .peek_clear_for_propose(3),
+                Some(3)
+            );
+        }
+
+        #[test]
+        fn off_primary_commit_rejects_cross_session_link_id() {
+            let (_dir, _ane, model, mut sessions) = mock_ane_model_and_sessions(1);
+            let mut s0 = sessions.pop().unwrap();
+            seed_fed_context(&mut s0, 2);
+            let mut s1 = StageSession {
+                raw: ptr::null_mut(),
+                token_count: 0,
+                terminal_stage: true,
+                batched_activation_exports: true,
+                dflash: DFlashSessionLink::new(model.dflash_draft().unwrap(), 0),
+                dflash_split: None,
+                _model_owner: Some(Arc::clone(&model.inner)),
+            };
+            seed_fed_context(&mut s1, 4);
+            s1.dflash.as_mut().unwrap().pending = Some(PendingIngest {
+                features: Arc::from([0.3, 0.4]),
+                positions: Arc::from([4]),
+                end: 5,
+                truncate_from: None,
+            });
+            let s1_gen_before = s1.dflash.as_ref().unwrap().current_generation();
+            let s1_stats_before = s1.dflash_draft_stats().unwrap();
+
+            let job = s0
+                .dflash_prepare_off_primary_propose_from(2, 2, 2)
+                .unwrap()
+                .unwrap();
+            let outcome = job.execute(None);
+            let (committed, _) = s1.dflash_commit_off_primary_draft(outcome);
+
+            assert!(committed.is_none());
+            assert_eq!(s1.dflash_draft_stats().unwrap(), s1_stats_before);
+            assert!(s1.dflash_ingest_pending());
+            assert_eq!(
+                s1.dflash.as_ref().unwrap().current_generation(),
+                s1_gen_before
+            );
+            assert!(s1.dflash.as_ref().unwrap().context.can_propose(4));
+        }
+
+        #[test]
+        fn off_primary_commit_rejects_stale_link_generation_after_replace() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            seed_fed_context(session, 2);
+
+            let job_before_exec = session
+                .dflash_prepare_off_primary_propose_from(2, 2, 2)
+                .unwrap()
+                .unwrap();
+            let job_after_exec = session
+                .dflash_prepare_off_primary_propose_from(2, 2, 2)
+                .unwrap()
+                .unwrap();
+            let executed_before_replace = job_after_exec.execute(None);
+
+            session.dflash_after_replace();
+            session.dflash.as_mut().unwrap().pending = Some(PendingIngest {
+                features: Arc::from([0.5, 0.6]),
+                positions: Arc::from([0]),
+                end: 1,
+                truncate_from: None,
+            });
+            let gen_after_replace = session.dflash.as_ref().unwrap().current_generation();
+            let stats_after_replace = session.dflash_draft_stats().unwrap();
+
+            // Pre-execute generation check skips Core ML when executed after replace.
+            let skipped = job_before_exec.execute(None);
+            assert_eq!(skipped.compute_us(), 0);
+            let (committed_skipped, us_skipped) = session.dflash_commit_off_primary_draft(skipped);
+            assert!(committed_skipped.is_none());
+            assert_eq!(us_skipped, 0);
+
+            // Post-execute draft from before replace is also rejected without touching live link.
+            let (committed_stale, _) =
+                session.dflash_commit_off_primary_draft(executed_before_replace);
+            assert!(committed_stale.is_none());
+            assert_eq!(session.dflash_draft_stats().unwrap(), stats_after_replace);
+            assert!(session.dflash_ingest_pending());
+            assert_eq!(
+                session.dflash.as_ref().unwrap().current_generation(),
+                gen_after_replace
+            );
+        }
+
+        #[test]
+        fn off_primary_draft_compute_us_excludes_lane_wait() {
+            let (_dir, ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            seed_fed_context(session, 2);
+
+            let job = session
+                .dflash_prepare_off_primary_propose_from(2, 2, 2)
+                .unwrap()
+                .unwrap();
+
+            let holder_ane = Arc::clone(&ane);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _guard = holder_ane.lock_lane_for_test(0).unwrap();
+                tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            });
+            rx.recv().unwrap();
+
+            let wall_started = Instant::now();
+            let outcome = job.execute(None);
+            let wall = wall_started.elapsed();
+            holder.join().unwrap();
+
+            assert!(wall >= Duration::from_millis(25), "wall={wall:?}");
+            let compute_us = outcome.compute_us();
+            assert!(
+                compute_us < 15_000,
+                "compute_us={compute_us} should exclude wait (wall={wall:?})"
+            );
+            let (committed, committed_us) = session.dflash_commit_off_primary_draft(outcome);
+            assert!(committed.is_some());
+            assert_eq!(committed_us, compute_us);
+        }
+
+        #[test]
+        fn zero_width_off_primary_preserves_dirty_mark_and_context() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            seed_fed_context(session, 2);
+            session.dflash.as_mut().unwrap().context.mark_dirty_from(2);
+
+            assert!(
+                session
+                    .dflash_prepare_off_primary_propose_from(2, 2, 0)
+                    .unwrap()
+                    .is_none()
+            );
+
+            let link = session.dflash.as_ref().unwrap();
+            assert!(link.context.can_propose(2));
+            assert_eq!(link.context.peek_clear_for_propose(2), Some(2));
+        }
+
+        #[test]
+        fn after_target_rows_bumps_generation_and_fences_stale_off_primary_draft() {
+            let (_dir, _ane, model, mut sessions) = mock_ane_model_and_sessions(1);
+            lock_draft(model.dflash_draft().unwrap()).target_n_batch = 16;
+            let session = &mut sessions[0];
+            seed_fed_context(session, 2);
+
+            let stale_job = session
+                .dflash_prepare_off_primary_propose_from(2, 2, 2)
+                .unwrap()
+                .unwrap();
+            let stale_draft = stale_job.execute(None);
+
+            // Intervening deferred decode mutates pending and must bump generation.
+            let gen_before = session.dflash.as_ref().unwrap().current_generation();
+            session.dflash_defer_next_ingest();
+            session.dflash.as_mut().unwrap().after_target_rows(
+                DecodedRows::trailing(0, 1),
+                1,
+                TargetPhase::Decode,
+                Some(3),
+                None,
+            );
+            let gen_after_defer = session.dflash.as_ref().unwrap().current_generation();
+            assert!(gen_after_defer > gen_before);
+            assert!(session.dflash_ingest_pending());
+
+            let (committed, _) = session.dflash_commit_off_primary_draft(stale_draft);
+            assert!(committed.is_none());
+            assert!(session.dflash_ingest_pending());
+            assert_eq!(
+                session.dflash.as_ref().unwrap().current_generation(),
+                gen_after_defer
+            );
+
+            // Unknown-end and skip paths also bump generation.
+            session.dflash.as_mut().unwrap().after_target_rows(
+                DecodedRows::trailing(0, 1),
+                1,
+                TargetPhase::Decode,
+                None,
+                None,
+            );
+            let gen_after_unknown = session.dflash.as_ref().unwrap().current_generation();
+            assert!(gen_after_unknown > gen_after_defer);
+
+            session.dflash.as_mut().unwrap().after_target_rows(
+                DecodedRows::trailing(0, 1),
+                1,
+                TargetPhase::Decode,
+                Some(4),
+                None,
+            );
+            let gen_after_skip = session.dflash.as_ref().unwrap().current_generation();
+            assert!(gen_after_skip > gen_after_unknown);
+        }
+
+        #[test]
+        fn stale_uncommitted_pre_mutation_cancel_and_set_max_drafts_zero_preserve_warm_ane_lane() {
+            use std::sync::atomic::AtomicBool;
+
+            let (_dir, ane, _model, mut sessions) = mock_ane_model_and_sessions(2);
+            seed_fed_context(&mut sessions[0], 2);
+            seed_fed_context(&mut sessions[1], 2);
+
+            // 1. Pre-execution fenced stale_uncommitted must be disarmed so drop preserves warm ANE KV.
+            let ane_gen_before = ane.lane_generation(0).unwrap();
+            let stale_job = sessions[0]
+                .dflash_prepare_off_primary_propose_from(2, 2, 2)
+                .unwrap()
+                .unwrap();
+            sessions[0].dflash.as_ref().unwrap().bump_generation();
+            let stale_outcome = stale_job.execute(None);
+            drop(stale_outcome);
+            assert_eq!(ane.lane_generation(0).unwrap(), ane_gen_before);
+
+            // 2. Pre-mutation cancellation preserves pending, dirty mark, context, and ANE lane.
+            {
+                let link = sessions[0].dflash.as_mut().unwrap();
+                link.context.mark_dirty_from(2);
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([0.1, 0.2]),
+                    positions: Arc::from([2]),
+                    end: 3,
+                    truncate_from: None,
+                });
+            }
+            let cancel = AtomicBool::new(true);
+            let cancelled_job = sessions[0]
+                .dflash_prepare_off_primary_propose_from(2, 3, 2)
+                .unwrap()
+                .unwrap();
+            let cancelled_outcome = cancelled_job.execute(Some(&cancel));
+            let (committed, us) = sessions[0].dflash_commit_off_primary_draft(cancelled_outcome);
+            assert!(committed.is_none());
+            assert_eq!(us, 0);
+            assert_eq!(ane.lane_generation(0).unwrap(), ane_gen_before);
+            assert!(sessions[0].dflash_ingest_pending());
+            assert_eq!(
+                sessions[0]
+                    .dflash
+                    .as_ref()
+                    .unwrap()
+                    .context
+                    .peek_clear_for_propose(3),
+                Some(2)
+            );
+            assert!(
+                sessions[0]
+                    .dflash
+                    .as_ref()
+                    .unwrap()
+                    .context
+                    .health()
+                    .is_clean()
+            );
+
+            // 3. set_max_drafts(0) clears can_propose and consumed_clear cleanly.
+            sessions[1]
+                .dflash
+                .as_mut()
+                .unwrap()
+                .context
+                .mark_dirty_from(2);
+            let ane_gen_lane1 = ane.lane_generation(1).unwrap();
+            let mut zeroed_job = sessions[1]
+                .dflash_prepare_off_primary_propose_from(2, 2, 2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(zeroed_job.draft_row_count(), 2);
+            zeroed_job.set_max_drafts(0);
+            assert_eq!(zeroed_job.draft_row_count(), 0);
+            let zeroed_outcome = zeroed_job.execute(None);
+            assert_eq!(zeroed_outcome.compute_us(), 0);
+            let (committed_zero, us_zero) =
+                sessions[1].dflash_commit_off_primary_draft(zeroed_outcome);
+            assert!(committed_zero.is_none());
+            assert_eq!(us_zero, 0);
+            assert_eq!(ane.lane_generation(1).unwrap(), ane_gen_lane1);
+            assert_eq!(
+                sessions[1]
+                    .dflash
+                    .as_ref()
+                    .unwrap()
+                    .context
+                    .peek_clear_for_propose(2),
+                Some(2)
+            );
+        }
+
+        #[test]
+        fn dflash_after_verify_batch_defers_ane_ingest_into_pending() {
+            let (_dir, ane, model, mut sessions) = mock_ane_model_and_sessions(2);
+            lock_draft(model.dflash_draft().unwrap()).target_n_batch = 16;
+            for session in &mut sessions {
+                seed_fed_context(session, 4);
+                session.dflash.as_mut().unwrap().context.mark_dirty_from(4);
+            }
+            let ane_gens_before = [
+                ane.lane_generation(0).unwrap(),
+                ane.lane_generation(1).unwrap(),
+            ];
+            let (left, right) = sessions.split_at_mut(1);
+            StageSession::dflash_after_verify_batch(&mut [
+                VerifyIngestEntry {
+                    session: &mut left[0],
+                    base: 4,
+                    first_row: 0,
+                    accepted_rows: 2,
+                },
+                VerifyIngestEntry {
+                    session: &mut right[0],
+                    base: 4,
+                    first_row: 4,
+                    accepted_rows: 2,
+                },
+            ]);
+
+            for (lane, session) in sessions.iter().enumerate() {
+                let link = session.dflash.as_ref().unwrap();
+                assert_eq!(link.stats.ingests, 0);
+                assert_eq!(
+                    ane.lane_generation(lane as i32).unwrap(),
+                    ane_gens_before[lane]
+                );
+                let pending = link.pending.as_ref().expect("ANE verify ingest deferred");
+                assert_eq!(pending.positions.as_ref(), &[4, 5]);
+                assert_eq!(pending.end, 6);
+                assert_eq!(
+                    link.context.peek_clear_for_ingest(pending.truncate_from),
+                    Some(4)
+                );
+                let cloned = pending.clone();
+                assert!(Arc::ptr_eq(&pending.features, &cloned.features));
+                assert!(Arc::ptr_eq(&pending.positions, &cloned.positions));
+            }
+        }
+
+        #[test]
+        fn dflash_on_prefix_restore_resets_stale_state_and_reanchors_on_suffix_tokens() {
+            let (_dir, ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            seed_fed_context(session, 12);
+            {
+                let link = session.dflash.as_mut().unwrap();
+                link.context.mark_dirty_from(12);
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([0.1, 0.2]),
+                    positions: Arc::from([12]),
+                    end: 13,
+                    truncate_from: None,
+                });
+            }
+            let gen_before = session.dflash.as_ref().unwrap().current_generation();
+            let ane_gen_before = ane.lane_generation(0).unwrap();
+
+            session.dflash_on_prefix_restore(2048);
+
+            let link = session.dflash.as_ref().unwrap();
+            assert!(link.current_generation() > gen_before);
+            assert!(ane.lane_generation(0).unwrap() > ane_gen_before);
+            assert!(link.pending.is_none());
+            assert_eq!(link.context.local_anchor_base(), 2048);
+            assert!(link.context.health().is_clean());
+            assert!(!link.context.can_propose(2048));
+
+            assert!(
+                session
+                    .dflash_prepare_off_primary_propose_from(2, 2048, 2)
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Once suffix/decode tokens warm the local context starting at 2048, proposing resumes.
+            {
+                let link = session.dflash.as_mut().unwrap();
+                assert_eq!(
+                    link.context.plan_ingest(2048, 2052),
+                    IngestPlan::Ingest {
+                        truncate_from: None
+                    }
+                );
+                link.context.ingested(2052);
+            }
+            assert!(session.dflash.as_ref().unwrap().context.can_propose(2052));
+            let warm_job = session
+                .dflash_prepare_off_primary_propose_from(2, 2052, 2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(warm_job.draft_row_count(), 2);
+            drop(warm_job);
+        }
+
+        #[test]
+        fn capture_mode_resets_to_active_across_all_turn_boundaries() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+
+            type BoundaryReset = (&'static str, fn(&mut StageSession));
+            let transitions: [BoundaryReset; 6] = [
+                ("after_replace", |s| s.dflash_after_replace()),
+                ("reset_health", |s| s.dflash_reset_health()),
+                ("reset_off_primary", |s| s.dflash_reset_off_primary_state(0)),
+                ("prefix_restore", |s| s.dflash_on_prefix_restore(4)),
+                ("rewind_reset_zero", |s| s.dflash_after_rewind_to(Some(0))),
+                ("rewind_reset_unknown", |s| s.dflash_after_rewind_to(None)),
+            ];
+            for (name, reset_fn) in transitions {
+                session.dflash.as_mut().unwrap().capture_state =
+                    DFlashCaptureState::SuspendedClearDraftKv;
+                assert_eq!(
+                    session.dflash_capture_mode(),
+                    Some(DFlashCaptureState::SuspendedClearDraftKv),
+                    "precondition failed for {name}"
+                );
+                reset_fn(session);
+                assert_eq!(
+                    session.dflash_capture_mode(),
+                    Some(DFlashCaptureState::Active),
+                    "{name} must restore Active capture mode"
+                );
+            }
+
+            session.dflash.as_mut().unwrap().capture_state =
+                DFlashCaptureState::SuspendedClearDraftKv;
+            session.dflash_after_prefill(DecodedRows::trailing(0, 0));
+            assert_eq!(
+                session.dflash_capture_mode(),
+                Some(DFlashCaptureState::Active)
+            );
+        }
+
+        #[test]
+        fn rewind_reset_restores_active_capture_even_with_pending_rows() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            for pos in [Some(0), None] {
+                {
+                    let link = session.dflash.as_mut().unwrap();
+                    link.capture_state = DFlashCaptureState::SuspendedClearDraftKv;
+                    link.pending = Some(PendingIngest {
+                        features: Arc::from([1.0, 2.0]),
+                        positions: Arc::from([0]),
+                        end: 0,
+                        truncate_from: None,
+                    });
+                }
+                session.dflash_after_rewind_to(pos);
+                assert_eq!(
+                    session.dflash_capture_mode(),
+                    Some(DFlashCaptureState::Active),
+                    "rewind({pos:?}) must restore Active capture mode before pending early returns"
+                );
+            }
+        }
+
+        #[test]
+        fn reset_health_clears_transient_link_and_split_buffers() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            let mut rows = DFlashFeatureRows::new(1, 1);
+            rows.insert(2, vec![1.0]).unwrap();
+            let mut split = DFlashSplitSession::with_captured(rows.clone());
+            split.remote = Some((rows, 0));
+            split.unattended = true;
+            split.rows_dropped = 3;
+            session.dflash_split = Some(Box::new(split));
+            {
+                let link = session.dflash.as_mut().unwrap();
+                link.capture_state = DFlashCaptureState::SuspendedClearDraftKv;
+                link.defer_next_ingest = true;
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([1.0, 2.0]),
+                    positions: Arc::from([0]),
+                    end: 1,
+                    truncate_from: None,
+                });
+            }
+
+            session.dflash_reset_health();
+
+            let link = session.dflash.as_ref().unwrap();
+            assert_eq!(link.capture_state, DFlashCaptureState::Active);
+            assert!(!link.defer_next_ingest);
+            assert!(link.pending.is_none());
+            let split = session.dflash_split.as_ref().unwrap();
+            assert!(!split.unattended);
+            assert_eq!(split.rows_dropped, 0);
+            assert!(split.remote.is_none());
+        }
+
+        #[test]
+        fn dflash_after_rewind_trims_deferred_pending_in_host_memory_without_ingesting() {
+            let (_dir, ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            seed_fed_context(session, 10);
+
+            {
+                let link = session.dflash.as_mut().unwrap();
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+                    positions: Arc::from([10, 11, 12, 13]),
+                    end: 14,
+                    truncate_from: None,
+                });
+            }
+            let ane_gen_before = ane.lane_generation(0).unwrap();
+            let gen_before = session.dflash.as_ref().unwrap().current_generation();
+
+            // Partial rewind within deferred rows trims host buffer with zero Core ML ingests.
+            session.dflash_after_rewind_to(Some(12));
+            {
+                let link = session.dflash.as_ref().unwrap();
+                assert_eq!(link.stats.ingests, 0);
+                assert_eq!(ane.lane_generation(0).unwrap(), ane_gen_before);
+                assert!(link.current_generation() > gen_before);
+                let pending = link.pending.as_ref().expect("trimmed pending remains");
+                assert_eq!(pending.positions.as_ref(), &[10, 11]);
+                assert_eq!(pending.features.as_ref(), &[1.0, 2.0, 3.0, 4.0]);
+                assert_eq!(pending.end, 12);
+            }
+
+            // Rewind to `start` drops pending completely with zero Core ML ingests or truncates.
+            session.dflash_after_rewind_to(Some(10));
+            {
+                let link = session.dflash.as_ref().unwrap();
+                assert_eq!(link.stats.ingests, 0);
+                assert_eq!(ane.lane_generation(0).unwrap(), ane_gen_before);
+                assert!(link.pending.is_none());
+            }
+
+            // Rewind past `start` with pending `truncate_from` folds dirty mark and truncates backend
+            // without flushing the dropped pending rows.
+            {
+                let link = session.dflash.as_mut().unwrap();
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([9.0, 10.0]),
+                    positions: Arc::from([10]),
+                    end: 11,
+                    truncate_from: Some(8),
+                });
+            }
+            session.dflash_after_rewind_to(Some(10));
+            {
+                let link = session.dflash.as_ref().unwrap();
+                assert_eq!(link.stats.ingests, 0);
+                assert!(link.pending.is_none());
+                assert!(ane.lane_generation(0).unwrap() > ane_gen_before);
+            }
+        }
     }
 }

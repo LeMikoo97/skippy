@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["trace"]
+ane-scheduler = ["skippy-runtime/ane-scheduler"]
 trace = [
     "dep:skippy-trace",
     "dep:opentelemetry-proto",

@@ -162,6 +162,12 @@ pub(crate) struct StageModelInner {
     dflash: Option<crate::dflash::DFlashAttachment>,
     /// Target-layer capture for a split DFlash draft on a later stage.
     dflash_capture: Option<SharedDFlashCapture>,
+    /// Native target output-head projector borrowing `raw`'s model weights.
+    /// Initialised lazily under `output_head_projector_init`, read lock-free
+    /// on the hot path, and cleared strictly before `skippy_model_free`.
+    pub(crate) output_head_projector:
+        std::sync::OnceLock<Option<crate::dflash::output_head::NativeOutputHeadProjector>>,
+    pub(crate) output_head_projector_init: std::sync::Mutex<()>,
     receipt_recorder: receipts::InstalledRecorder,
 }
 
@@ -297,6 +303,8 @@ impl StageModel {
                 bighead_lora: None,
                 dflash: None,
                 dflash_capture: None,
+                output_head_projector: std::sync::OnceLock::new(),
+                output_head_projector_init: std::sync::Mutex::new(()),
                 receipt_recorder: Default::default(),
             }),
             media: None,
@@ -561,6 +569,8 @@ impl StageModel {
                 bighead_lora: None,
                 dflash: None,
                 dflash_capture: None,
+                output_head_projector: std::sync::OnceLock::new(),
+                output_head_projector_init: std::sync::Mutex::new(()),
                 receipt_recorder: Default::default(),
             }),
             media: None,
@@ -1612,10 +1622,11 @@ fn apply_chat_template_json(
 
 impl Drop for StageModelInner {
     fn drop(&mut self) {
-        // The draft context borrows tensors from this model's context/model.
-        // Free it strictly before `skippy_model_free`.
+        // The draft context and output-head projector borrow tensors from this
+        // model's context/model. Free them strictly before `skippy_model_free`.
         self.dflash.take();
         self.dflash_capture.take();
+        drop(self.output_head_projector.take());
         // llama.cpp adapters are associated with their base model and must be
         // freed while it is still live.
         drop(self.bighead_lora.take());

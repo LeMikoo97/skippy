@@ -39,6 +39,42 @@ pub fn set_native_call_observer(observer: Box<dyn NativeCallObserver>) -> bool {
     OBSERVER.set(observer).is_ok()
 }
 
+/// Forward ANE execution spans (`ane.*`) to a telemetry span observer.
+/// Returns `false` on non-macOS targets or when an observer is already installed.
+pub fn set_ane_span_observer(
+    enter: impl Fn(&'static str) -> u64 + Send + Sync + 'static,
+    exit: impl Fn(u64) + Send + Sync + 'static,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        struct Observer<FEnter, FExit> {
+            enter: FEnter,
+            exit: FExit,
+        }
+
+        impl<FEnter, FExit> skippy_ane::SpanObserver for Observer<FEnter, FExit>
+        where
+            FEnter: Fn(&'static str) -> u64 + Send + Sync,
+            FExit: Fn(u64) + Send + Sync,
+        {
+            fn enter(&self, name: &'static str) -> u64 {
+                (self.enter)(name)
+            }
+
+            fn exit(&self, token: u64) {
+                (self.exit)(token)
+            }
+        }
+
+        skippy_ane::set_span_observer(Box::new(Observer { enter, exit }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enter, exit);
+        false
+    }
+}
+
 /// Run `call`, reporting its wall time as `symbol` when observed.
 pub(crate) fn timed<T>(symbol: &'static str, call: impl FnOnce() -> T) -> T {
     let Some(observer) = OBSERVER.get() else {
