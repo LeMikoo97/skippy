@@ -141,57 +141,53 @@ fn connect_downstream_socket_inner(
     // held a 2 s attempt for 10 s.
     let deadline = Instant::now() + timeout;
 
-    macro_rules! try_connect {
-        ($mode:literal, |$timeout:ident| $connect:expr_2021) => {{
-            if shutdown.is_some_and(|shutdown| shutdown.load(Ordering::Acquire)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "downstream connection cancelled during shutdown",
-                ));
+    type Connect = fn(SocketAddr, Option<IpAddr>, Duration) -> io::Result<TcpStream>;
+    let immediate: [(&str, Connect); 3] = [
+        ("route-selected", connect_route_selected_with_timeout),
+        ("bound-interface", |addr, ip, remaining| {
+            connect_bound_with_timeout(addr, ip, remaining, true)
+        }),
+        ("source-bound", |addr, ip, remaining| {
+            connect_bound_with_timeout(addr, ip, remaining, false)
+        }),
+    ];
+    let blocking: [(&str, Connect); 2] = [
+        ("blocking-source-bound", |addr, ip, remaining| {
+            connect_blocking_with_timeout(addr, ip, remaining, false)
+        }),
+        (
+            "blocking-route-selected",
+            connect_route_selected_blocking_with_timeout,
+        ),
+    ];
+    // Blocking fallbacks spawn helper threads that cannot be interrupted.
+    // Only the legacy, non-cancellable path may leave one running.
+    let blocking = if shutdown.is_none() {
+        &blocking[..]
+    } else {
+        &[]
+    };
+    for (mode, connect) in immediate.into_iter().chain(blocking.iter().copied()) {
+        if shutdown.is_some_and(|shutdown| shutdown.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "downstream connection cancelled during shutdown",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            errors.push(format!("{mode} not tried: deadline reached"));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, errors.join("; ")));
+        }
+        match connect(downstream_addr, source_ip, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                tracing::debug!(
+                    "downstream connect retry: source={source_ip:?} remote={downstream_addr} mode={mode} error={error}"
+                );
+                errors.push(format!("{mode} failed: {error}"));
             }
-            let $timeout = deadline.saturating_duration_since(Instant::now());
-            if $timeout.is_zero() {
-                errors.push(format!("{} not tried: deadline reached", $mode));
-                return Err(io::Error::new(io::ErrorKind::TimedOut, errors.join("; ")));
-            }
-            match $connect {
-                Ok(stream) => return Ok(stream),
-                Err(error) => {
-                    tracing::debug!(
-                        "downstream connect retry: source={source_ip:?} remote={downstream_addr} mode={} error={error}",
-                        $mode
-                    );
-                    errors.push(format!("{} failed: {error}", $mode));
-                }
-            }
-        }};
-    }
-
-    try_connect!("route-selected", |timeout| {
-        connect_route_selected_with_timeout(downstream_addr, source_ip, timeout)
-    });
-    try_connect!("bound-interface", |timeout| connect_bound_with_timeout(
-        downstream_addr,
-        source_ip,
-        timeout,
-        true
-    ));
-    try_connect!("source-bound", |timeout| connect_bound_with_timeout(
-        downstream_addr,
-        source_ip,
-        timeout,
-        false
-    ));
-    // The blocking fallbacks spawn helper threads that cannot be interrupted.
-    // Keep them only on the legacy non-cancellable path so shutdown never
-    // returns while a downstream acquisition helper is still running.
-    if shutdown.is_none() {
-        try_connect!("blocking-source-bound", |timeout| {
-            connect_blocking_with_timeout(downstream_addr, source_ip, timeout, false)
-        });
-        try_connect!("blocking-route-selected", |timeout| {
-            connect_route_selected_blocking_with_timeout(downstream_addr, source_ip, timeout)
-        });
+        }
     }
 
     Err(io::Error::other(errors.join("; ")))

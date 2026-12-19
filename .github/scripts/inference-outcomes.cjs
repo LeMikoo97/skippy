@@ -90,9 +90,14 @@ async function runJobs(github, repo, run) {
 
 // Whether a newer run or PR head has already superseded this run's source.
 async function superseded(github, repo, run) {
+  const release = run.name === 'Release';
+  if (release) {
+    const { data: main } = await github.rest.git.getRef({ ...repo, ref: 'heads/main' });
+    if (main.object.sha !== run.head_sha) return 'protected main advanced';
+  }
   const { data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRuns({
     ...repo, workflow_id: run.workflow_id, head_sha: run.head_sha, per_page: 20 });
-  if (runs.some(other => other.id > run.id && other.event === run.event)) return 'a newer run exists';
+  if (runs.some(other => other.id > run.id && (release || other.event === run.event))) return 'a newer run exists';
   if (run.event !== 'pull_request_target') return '';
   const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
     ...repo, commit_sha: run.head_sha });

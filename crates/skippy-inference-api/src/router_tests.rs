@@ -427,6 +427,90 @@ fn assert_stream_terminal_usage(
     )));
 }
 
+fn documented_system_one_response(request: SystemOneRequest) -> SystemOneResponse {
+    // Deterministic Strands Decider fixtures mirroring the published
+    // documentation examples (the payouts routing choice and the
+    // urgency noul). These numbers pin the wire contract, not model
+    // output: real decisions come from the served decision model.
+    let mut answers = std::collections::BTreeMap::new();
+    if let Some(crate::SystemOneQuestion::Choice { criteria, .. }) =
+        request.questions.get("which_team")
+    {
+        let options: Vec<String> = criteria.iter().map(|(key, _)| key.to_string()).collect();
+        let probabilities: std::collections::BTreeMap<String, f32> = if options.len() == 3 {
+            let documented = [0.773f32, 0.121, 0.106];
+            options
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (key.clone(), documented[index]))
+                .collect()
+        } else {
+            options
+                .iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    (
+                        key.clone(),
+                        if index == 0 {
+                            0.75
+                        } else {
+                            0.25 / (options.len().saturating_sub(1).max(1)) as f32
+                        },
+                    )
+                })
+                .collect()
+        };
+        answers.insert(
+            "which_team".to_string(),
+            crate::SystemOneAnswer::Choice {
+                choice: options.first().cloned().unwrap_or_default(),
+                probabilities,
+                confidence: 0.66,
+            },
+        );
+    }
+    if request.questions.contains_key("is_urgent") {
+        answers.insert(
+            "is_urgent".to_string(),
+            crate::SystemOneAnswer::Noul { noul: 0.858 },
+        );
+    }
+    if let Some(crate::SystemOneQuestion::Score { criteria, .. }) =
+        request.questions.get("sentiment")
+        && criteria.len() == 3
+    {
+        let mut legend = std::collections::BTreeMap::new();
+        for (index, level) in criteria.iter().enumerate() {
+            legend.insert(index.to_string(), level.to_value());
+        }
+        answers.insert(
+            "sentiment".to_string(),
+            crate::SystemOneAnswer::Score {
+                score: 1.6,
+                legend,
+                probabilities: [
+                    ("0".to_string(), 0.1),
+                    ("1".to_string(), 0.2),
+                    ("2".to_string(), 0.7),
+                ]
+                .into(),
+                confidence: 0.55,
+            },
+        );
+    }
+    SystemOneResponse {
+        readouts: Default::default(),
+        readout_usage: None,
+        model: request.model,
+        answers,
+        usage: crate::SystemOneUsage {
+            input_tokens: 37,
+            output_tokens: 0,
+            cached_tokens: 0,
+        },
+    }
+}
+
 #[async_trait]
 impl InferenceBackend for FakeBackend {
     fn served_model_id(&self) -> Option<&str> {
@@ -442,88 +526,7 @@ impl InferenceBackend for FakeBackend {
         if request.questions.contains_key("which_team")
             || request.questions.contains_key("is_urgent")
         {
-            // Deterministic Strands Decider fixtures mirroring the published
-            // documentation examples (the payouts routing choice and the
-            // urgency noul). These numbers pin the wire contract, not model
-            // output: real decisions come from the served decision model.
-            let mut answers = std::collections::BTreeMap::new();
-            if let Some(crate::SystemOneQuestion::Choice { criteria, .. }) =
-                request.questions.get("which_team")
-            {
-                let options: Vec<String> =
-                    criteria.iter().map(|(key, _)| key.to_string()).collect();
-                let probabilities: std::collections::BTreeMap<String, f32> = if options.len() == 3 {
-                    let documented = [0.773f32, 0.121, 0.106];
-                    options
-                        .iter()
-                        .enumerate()
-                        .map(|(index, key)| (key.clone(), documented[index]))
-                        .collect()
-                } else {
-                    options
-                        .iter()
-                        .enumerate()
-                        .map(|(index, key)| {
-                            (
-                                key.clone(),
-                                if index == 0 {
-                                    0.75
-                                } else {
-                                    0.25 / (options.len().saturating_sub(1).max(1)) as f32
-                                },
-                            )
-                        })
-                        .collect()
-                };
-                answers.insert(
-                    "which_team".to_string(),
-                    crate::SystemOneAnswer::Choice {
-                        choice: options.first().cloned().unwrap_or_default(),
-                        probabilities,
-                        confidence: 0.66,
-                    },
-                );
-            }
-            if request.questions.contains_key("is_urgent") {
-                answers.insert(
-                    "is_urgent".to_string(),
-                    crate::SystemOneAnswer::Noul { noul: 0.858 },
-                );
-            }
-            if let Some(crate::SystemOneQuestion::Score { criteria, .. }) =
-                request.questions.get("sentiment")
-                && criteria.len() == 3
-            {
-                let mut legend = std::collections::BTreeMap::new();
-                for (index, level) in criteria.iter().enumerate() {
-                    legend.insert(index.to_string(), level.to_value());
-                }
-                answers.insert(
-                    "sentiment".to_string(),
-                    crate::SystemOneAnswer::Score {
-                        score: 1.6,
-                        legend,
-                        probabilities: [
-                            ("0".to_string(), 0.1),
-                            ("1".to_string(), 0.2),
-                            ("2".to_string(), 0.7),
-                        ]
-                        .into(),
-                        confidence: 0.55,
-                    },
-                );
-            }
-            return Ok(SystemOneResponse {
-                readouts: Default::default(),
-                readout_usage: None,
-                model: request.model,
-                answers,
-                usage: crate::SystemOneUsage {
-                    input_tokens: 37,
-                    output_tokens: 0,
-                    cached_tokens: 0,
-                },
-            });
+            return Ok(documented_system_one_response(request));
         }
         if request.questions.contains_key("question_0") {
             let answers = request

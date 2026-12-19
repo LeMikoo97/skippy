@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Native runtime manifest, selection, and cache policy for Skippy"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [lints]
 workspace = true

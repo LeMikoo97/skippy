@@ -180,7 +180,7 @@ pub(crate) async fn http_exchange_middleware(
         )
         .await;
     let host_exchange_id = admission.exchange_id;
-    let mut response = match admission.denial {
+    let response = match admission.denial {
         Some(error) => error.into_response(),
         None => {
             let call = next.run(Request::from_parts(parts, Body::from(body)));
@@ -197,11 +197,27 @@ pub(crate) async fn http_exchange_middleware(
             }
         }
     };
+    finalize_exchange_response(
+        response,
+        policy.as_ref(),
+        host_exchange_id,
+        admission.response_headers,
+        admission.observer,
+    )
+}
+
+fn finalize_exchange_response(
+    mut response: Response,
+    policy: &dyn HttpExchangePolicy,
+    host_exchange_id: Option<String>,
+    admission_headers: Vec<(String, String)>,
+    observer: Option<Arc<dyn WireBytesObserver>>,
+) -> Response {
     let mut headers = std::collections::BTreeMap::new();
-    for (name, value) in admission.response_headers {
+    for (name, value) in admission_headers {
         headers.insert(name.to_ascii_lowercase(), value);
     }
-    if let Some(observer) = &admission.observer {
+    if let Some(observer) = &observer {
         for (name, value) in observer.response_headers() {
             headers.insert(name.to_ascii_lowercase(), value);
         }
@@ -225,7 +241,7 @@ pub(crate) async fn http_exchange_middleware(
         policy.write_response_headers(&id, response.headers_mut());
         response.extensions_mut().insert(HostExchangeId(id));
     }
-    match admission.observer {
+    match observer {
         Some(observer) => {
             observer.response_status(response.status().as_u16());
             let (parts, body) = response.into_parts();

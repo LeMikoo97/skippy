@@ -1,4 +1,5 @@
 #include "llama/model_inventory.h"
+#include "skippy/narrow.h"
 
 #include "ggml.h"
 
@@ -23,9 +24,9 @@ std::optional<std::uint64_t> row_size_bytes(std::uint32_t type,
     if (block <= 0 || element == 0U || dimensions[0] < 0 || dimensions[0] % block != 0) {
         return std::nullopt;
     }
-    const auto rows = static_cast<std::uint64_t>(dimensions[0] / block);
-    if (rows > std::numeric_limits<std::uint64_t>::max() / element) return std::nullopt;
-    return checked_tensor_bytes(rows * element, dimensions, rank);
+    const auto rows = skippy::narrow<std::uint64_t>(dimensions[0] / block);
+    if (!rows || *rows > std::numeric_limits<std::uint64_t>::max() / element) return std::nullopt;
+    return checked_tensor_bytes(*rows * element, dimensions, rank);
 }
 
 } // namespace skippy::probe

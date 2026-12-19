@@ -1,4 +1,4 @@
-From 9d379e3310eb5b99e99d21fcecf65304547b2c9d Mon Sep 17 00:00:00 2001
+From 21d3a812e040fa370a934b33570953a89027771b Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 14 Dec 2026 18:12:04 +1100
 Subject: [PATCH] skippy: share target forwards across speculative lanes
@@ -835,10 +835,10 @@ index 91bc3181c64df58dc385578b30571850f2a83bef..7fe335395f900641200661a0756d381f
      ok(skippy_model_free(model, &error), error);
  
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 9a404e742e89ecfb4e688b934f14bc51c9eb458b..a2bcad0fd2d9e69bd42a3508548c479e2d34be51 100644
+index fb4efdee80e00ecb4d43e63bbfe3f6163e8b4185..ad00390634420a0322f493c8423200e52df28e38 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -1456,6 +1456,111 @@ void dense_resident_configuration(const char * path, skippy_runtime_config confi
+@@ -1457,6 +1457,111 @@ void dense_resident_configuration(const char * path, skippy_runtime_config confi
      }
  }
  
@@ -949,8 +949,8 @@ index 9a404e742e89ecfb4e688b934f14bc51c9eb458b..a2bcad0fd2d9e69bd42a3508548c479e
 +
  } // namespace
  
- int main(int argc, char ** argv) {
-@@ -1581,5 +1686,9 @@ int main(int argc, char ** argv) {
+ // Serving asks for full-model state in model-file layers: the GGUF block count
+@@ -1671,5 +1776,9 @@ int main(int argc, char ** argv) {
      if (resident && !require_recurrent) {
          dense_resident_configuration(argv[1], config);
      }

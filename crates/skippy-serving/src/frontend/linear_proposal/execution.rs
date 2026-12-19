@@ -63,6 +63,64 @@ struct LinearProposalRepairParams<'a> {
     prompt_token_count: usize,
 }
 
+fn verification_end_position(base_position: u64, rows: usize) -> InferenceResult<u64> {
+    let rows = u64::try_from(rows)
+        .map_err(|_| InferenceError::backend("verification row count exceeds u64"))?;
+    base_position
+        .checked_add(rows)
+        .ok_or_else(|| InferenceError::backend("linear proposal position overflow"))
+}
+
+fn fold_verified_proposal(
+    runtime: &mut crate::runtime_state::RuntimeState,
+    params: LinearProposalRepairParams<'_>,
+) -> InferenceResult<()> {
+    let LinearProposalRepairParams {
+        session_id,
+        checkpoint_start,
+        checkpoint_count,
+        canonical_position,
+        position_after_verification,
+        sampler_history_position,
+        sampling,
+        chat_sampling_metadata,
+        prompt_token_count,
+    } = params;
+    if canonical_position >= position_after_verification {
+        return runtime
+            .retire_verify_checkpoint(session_id, checkpoint_start, checkpoint_count as u64)
+            .map_err(openai_backend_error);
+    }
+    if let Err(error) = runtime.trim_session(session_id, canonical_position) {
+        let _ = runtime.drop_session_timed(session_id);
+        return Err(InferenceError::backend(format!(
+            "linear proposal repair failed and the session was retired: {error:#}"
+        )));
+    }
+    if let Some(metadata) = chat_sampling_metadata
+        .filter(|_| trim_resets_sampler(canonical_position, sampler_history_position))
+    {
+        runtime
+            .configure_chat_sampling(
+                session_id,
+                metadata,
+                u64::try_from(prompt_token_count).unwrap_or(u64::MAX),
+                sampling.enabled.then_some(sampling),
+            )
+            .map_err(openai_backend_error)?;
+    }
+    let repaired_position = runtime
+        .session_token_count(session_id)
+        .ok_or_else(|| InferenceError::backend("repaired linear proposal session disappeared"))?;
+    if repaired_position != canonical_position {
+        let _ = runtime.drop_session_timed(session_id);
+        return Err(InferenceError::backend(format!(
+            "linear proposal repair position mismatch: observed {repaired_position}, expected {canonical_position}"
+        )));
+    }
+    Ok(())
+}
+
 impl StageOpenAiBackend {
     pub(crate) fn execute_local_linear_proposal(
         &self,
@@ -193,11 +251,7 @@ impl StageOpenAiBackend {
                 .session_token_count(&finish_session_id)
                 .ok_or_else(|| InferenceError::backend("linear proposal session disappeared"))?;
             let expected_position_after_verification =
-                base_position
-                    .checked_add(u64::try_from(verify_inputs_len).map_err(|_| {
-                        InferenceError::backend("verification row count exceeds u64")
-                    })?)
-                    .ok_or_else(|| InferenceError::backend("linear proposal position overflow"))?;
+                verification_end_position(base_position, verify_inputs_len)?;
             let expected_canonical =
                 base_position
                     .checked_add(u64::try_from(decision.commit_count).map_err(|_| {
@@ -214,46 +268,20 @@ impl StageOpenAiBackend {
             let folded_canonical = if can_fold {
                 let sampler_history_position = base_position
                     .saturating_add(u64::try_from(predictions.len()).unwrap_or(u64::MAX));
-                if expected_canonical >= position_after_verification {
-                    runtime
-                        .retire_verify_checkpoint(
-                            &finish_session_id,
-                            base_position,
-                            verify_inputs_len as u64,
-                        )
-                        .map_err(openai_backend_error)?;
-                } else {
-                    if let Err(error) = runtime.trim_session(&finish_session_id, expected_canonical)
-                    {
-                        let _ = runtime.drop_session_timed(&finish_session_id);
-                        return Err(InferenceError::backend(format!(
-                            "linear proposal repair failed and the session was retired: {error:#}"
-                        )));
-                    }
-                    if let Some(metadata) = finish_chat_sampling_metadata.as_deref().filter(|_| {
-                        trim_resets_sampler(expected_canonical, sampler_history_position)
-                    }) {
-                        runtime
-                            .configure_chat_sampling(
-                                &finish_session_id,
-                                metadata,
-                                u64::try_from(prompt_token_count).unwrap_or(u64::MAX),
-                                finish_sampling.enabled.then_some(&finish_sampling),
-                            )
-                            .map_err(openai_backend_error)?;
-                    }
-                    let repaired_position = runtime
-                        .session_token_count(&finish_session_id)
-                        .ok_or_else(|| {
-                            InferenceError::backend("repaired linear proposal session disappeared")
-                        })?;
-                    if repaired_position != expected_canonical {
-                        let _ = runtime.drop_session_timed(&finish_session_id);
-                        return Err(InferenceError::backend(format!(
-                            "linear proposal repair position mismatch: observed {repaired_position}, expected {expected_canonical}"
-                        )));
-                    }
-                }
+                fold_verified_proposal(
+                    runtime,
+                    LinearProposalRepairParams {
+                        session_id: &finish_session_id,
+                        checkpoint_start: base_position,
+                        checkpoint_count: verify_inputs_len,
+                        canonical_position: expected_canonical,
+                        position_after_verification,
+                        sampler_history_position,
+                        sampling: &finish_sampling,
+                        chat_sampling_metadata: finish_chat_sampling_metadata.as_deref(),
+                        prompt_token_count,
+                    },
+                )?;
                 Some(expected_canonical)
             } else {
                 None
@@ -308,13 +336,8 @@ impl StageOpenAiBackend {
         else {
             return Ok(None);
         };
-        let expected_position_after_verification = params
-            .base_position
-            .checked_add(
-                u64::try_from(verify_inputs.len())
-                    .map_err(|_| InferenceError::backend("verification row count exceeds u64"))?,
-            )
-            .ok_or_else(|| InferenceError::backend("linear proposal position overflow"))?;
+        let expected_position_after_verification =
+            verification_end_position(params.base_position, verify_inputs.len())?;
         if position_after_verification != expected_position_after_verification {
             return Err(InferenceError::backend(format!(
                 "linear proposal verification position mismatch: observed {position_after_verification}, expected {expected_position_after_verification}"

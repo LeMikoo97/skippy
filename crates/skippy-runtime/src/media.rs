@@ -107,6 +107,46 @@ impl Drop for SpeechEmbeddingsGuard {
     }
 }
 
+struct SpeechAudioGenerator(*mut skippy_ffi::MtmdHelperGenAudio);
+impl Drop for SpeechAudioGenerator {
+    /// Release the native generator without taking ownership of its contexts.
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { skippy_ffi::mtmd_helper_gen_audio_free(self.0) };
+        }
+    }
+}
+struct SpeechExternalDecodeGuard {
+    session: *mut skippy_ffi::Session,
+    active: bool,
+}
+impl SpeechExternalDecodeGuard {
+    fn finish(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let mut error = ptr::null_mut();
+        let status =
+            unsafe { native_call!(skippy_session_end_external_decode(self.session, &mut error)) };
+        ensure_ok(status, error).context("end speech external-decode scope")?;
+        self.active = false;
+        Ok(())
+    }
+}
+impl Drop for SpeechExternalDecodeGuard {
+    /// End speech's external-decode scope and free any native cleanup error.
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut error = ptr::null_mut();
+        unsafe {
+            let _ = native_call!(skippy_session_end_external_decode(self.session, &mut error));
+        }
+        free_error(error);
+    }
+}
+
 pub(crate) struct MediaProjector {
     pub(crate) raw: *mut skippy_ffi::MtmdContext,
     marker: String,
@@ -134,6 +174,128 @@ pub use rejected::MediaRejected;
 use speech_output::{
     NativeSpeechMetadata, pcm_f32_to_s16le, supports_one_shot_speech, validated_speech_metadata,
 };
+
+struct MediaBitmap {
+    raw: *mut skippy_ffi::MtmdBitmap,
+    video: *mut skippy_ffi::MtmdHelperVideo,
+}
+impl Drop for MediaBitmap {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                skippy_ffi::mtmd_bitmap_free(self.raw);
+            }
+        }
+        if !self.video.is_null() {
+            unsafe {
+                skippy_ffi::mtmd_helper_video_free(self.video);
+            }
+        }
+    }
+}
+struct MediaChunks {
+    raw: *mut skippy_ffi::MtmdInputChunks,
+}
+impl Drop for MediaChunks {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                skippy_ffi::mtmd_input_chunks_free(self.raw);
+            }
+        }
+    }
+}
+
+/// Own the native chunks and the inputs from which they were tokenized.
+/// Fields are dropped in reverse construction order, with bitmap storage
+/// remaining live until the chunks have been released.
+struct TokenizedMedia {
+    _bitmap_ptrs: Vec<*const skippy_ffi::MtmdBitmap>,
+    _prompt: CString,
+    chunks: MediaChunks,
+    _bitmaps: Vec<MediaBitmap>,
+    token_count: usize,
+}
+
+fn tokenize_media(
+    projector: &MediaProjector,
+    prompt: &str,
+    media: &[MediaInput],
+) -> Result<TokenizedMedia> {
+    let mut bitmaps = Vec::with_capacity(media.len());
+    let mut decoded = DecodedMediaBudget::default();
+    for item in media {
+        if item.bytes.is_empty() {
+            return Err(anyhow!("media item must not be empty"));
+        }
+        check_declared_media_size(&item.bytes)?;
+        let wrapper = unsafe {
+            native_call!(mtmd_helper_bitmap_init_from_buf(
+                projector.raw,
+                item.bytes.as_ptr(),
+                item.bytes.len(),
+                false,
+                skippy_ffi::mtmd_helper_init_opt_default(),
+            ))
+        };
+        // Take ownership before the null check: on a partial failure the
+        // wrapper can still carry a video context that has to be freed.
+        let bitmap = MediaBitmap {
+            raw: wrapper.bitmap,
+            video: wrapper.video_ctx,
+        };
+        if bitmap.raw.is_null() {
+            return Err(anyhow!("failed to decode media item for projector"));
+        }
+        decoded.charge(unsafe { skippy_ffi::mtmd_bitmap_get_n_bytes(bitmap.raw) })?;
+        bitmaps.push(bitmap);
+    }
+
+    let chunks = MediaChunks {
+        raw: unsafe { skippy_ffi::mtmd_input_chunks_init() },
+    };
+    if chunks.raw.is_null() {
+        return Err(anyhow!("failed to allocate multimodal input chunks"));
+    }
+    let prompt = CString::new(prompt.as_bytes())
+        .context("multimodal prompt contains an interior NUL byte")?;
+    let input_text = skippy_ffi::MtmdInputText {
+        text: prompt.as_ptr(),
+        text_len: prompt.as_bytes().len(),
+        add_special: true,
+        parse_special: true,
+    };
+    let bitmap_ptrs = bitmaps
+        .iter()
+        .map(|bitmap| bitmap.raw.cast_const())
+        .collect::<Vec<_>>();
+    let tokenize_status = unsafe {
+        native_call!(mtmd_tokenize(
+            projector.raw,
+            chunks.raw,
+            &input_text,
+            bitmap_ptrs.as_ptr(),
+            bitmap_ptrs.len(),
+        ))
+    };
+    if tokenize_status != 0 {
+        return Err(anyhow!(
+            "multimodal tokenization failed with status {tokenize_status}"
+        ));
+    }
+
+    let token_count = unsafe { skippy_ffi::mtmd_helper_get_n_tokens(chunks.raw) };
+    if token_count == 0 {
+        return Err(anyhow!("multimodal prompt produced no tokens"));
+    }
+    Ok(TokenizedMedia {
+        _bitmap_ptrs: bitmap_ptrs,
+        _prompt: prompt,
+        chunks,
+        _bitmaps: bitmaps,
+        token_count,
+    })
+}
 
 // The experimental C ABI owns synchronization internally for model/session use.
 // Rust stage-server access is additionally serialized behind a Mutex.
@@ -294,47 +456,6 @@ impl StageModel {
             return Err(anyhow!("speech session did not expose a llama context"));
         }
 
-        struct AudioGenerator(*mut skippy_ffi::MtmdHelperGenAudio);
-        impl Drop for AudioGenerator {
-            /// Release the native generator without taking ownership of its contexts.
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    unsafe { skippy_ffi::mtmd_helper_gen_audio_free(self.0) };
-                }
-            }
-        }
-        struct ExternalDecodeGuard {
-            session: *mut skippy_ffi::Session,
-            active: bool,
-        }
-        impl ExternalDecodeGuard {
-            fn finish(&mut self) -> Result<()> {
-                if !self.active {
-                    return Ok(());
-                }
-                let mut error = ptr::null_mut();
-                let status = unsafe {
-                    native_call!(skippy_session_end_external_decode(self.session, &mut error))
-                };
-                ensure_ok(status, error).context("end speech external-decode scope")?;
-                self.active = false;
-                Ok(())
-            }
-        }
-        impl Drop for ExternalDecodeGuard {
-            /// End speech's external-decode scope and free any native cleanup error.
-            fn drop(&mut self) {
-                if !self.active {
-                    return;
-                }
-                let mut error = ptr::null_mut();
-                unsafe {
-                    let _ =
-                        native_call!(skippy_session_end_external_decode(self.session, &mut error));
-                }
-                free_error(error);
-            }
-        }
         session.reset()?;
         unsafe { skippy_ffi::llama_set_embeddings(lctx, true) };
         let mut embeddings_mode = SpeechEmbeddingsGuard {
@@ -350,11 +471,11 @@ impl StageModel {
             ))
         };
         ensure_ok(status, guard_error)?;
-        let mut external_decode = ExternalDecodeGuard {
+        let mut external_decode = SpeechExternalDecodeGuard {
             session: session.raw,
             active: true,
         };
-        let generator = AudioGenerator(unsafe {
+        let generator = SpeechAudioGenerator(unsafe {
             native_call!(mtmd_helper_gen_audio_init(lctx, projector.raw))
         });
         if generator.0.is_null() {
@@ -507,103 +628,8 @@ impl StageModel {
             return Err(anyhow!("media prompt must not be empty"));
         }
 
-        struct Bitmap {
-            raw: *mut skippy_ffi::MtmdBitmap,
-            video: *mut skippy_ffi::MtmdHelperVideo,
-        }
-        impl Drop for Bitmap {
-            fn drop(&mut self) {
-                if !self.raw.is_null() {
-                    unsafe {
-                        skippy_ffi::mtmd_bitmap_free(self.raw);
-                    }
-                }
-                if !self.video.is_null() {
-                    unsafe {
-                        skippy_ffi::mtmd_helper_video_free(self.video);
-                    }
-                }
-            }
-        }
-        struct Chunks {
-            raw: *mut skippy_ffi::MtmdInputChunks,
-        }
-        impl Drop for Chunks {
-            fn drop(&mut self) {
-                if !self.raw.is_null() {
-                    unsafe {
-                        skippy_ffi::mtmd_input_chunks_free(self.raw);
-                    }
-                }
-            }
-        }
-
-        let mut bitmaps = Vec::with_capacity(media.len());
-        let mut decoded = DecodedMediaBudget::default();
-        for item in media {
-            if item.bytes.is_empty() {
-                return Err(anyhow!("media item must not be empty"));
-            }
-            check_declared_media_size(&item.bytes)?;
-            let wrapper = unsafe {
-                native_call!(mtmd_helper_bitmap_init_from_buf(
-                    projector.raw,
-                    item.bytes.as_ptr(),
-                    item.bytes.len(),
-                    false,
-                    skippy_ffi::mtmd_helper_init_opt_default(),
-                ))
-            };
-            // Take ownership before the null check: on a partial failure the
-            // wrapper can still carry a video context that has to be freed.
-            let bitmap = Bitmap {
-                raw: wrapper.bitmap,
-                video: wrapper.video_ctx,
-            };
-            if bitmap.raw.is_null() {
-                return Err(anyhow!("failed to decode media item for projector"));
-            }
-            decoded.charge(unsafe { skippy_ffi::mtmd_bitmap_get_n_bytes(bitmap.raw) })?;
-            bitmaps.push(bitmap);
-        }
-
-        let chunks = Chunks {
-            raw: unsafe { skippy_ffi::mtmd_input_chunks_init() },
-        };
-        if chunks.raw.is_null() {
-            return Err(anyhow!("failed to allocate multimodal input chunks"));
-        }
-        let prompt = CString::new(prompt.as_bytes())
-            .context("multimodal prompt contains an interior NUL byte")?;
-        let input_text = skippy_ffi::MtmdInputText {
-            text: prompt.as_ptr(),
-            text_len: prompt.as_bytes().len(),
-            add_special: true,
-            parse_special: true,
-        };
-        let bitmap_ptrs = bitmaps
-            .iter()
-            .map(|bitmap| bitmap.raw.cast_const())
-            .collect::<Vec<_>>();
-        let tokenize_status = unsafe {
-            native_call!(mtmd_tokenize(
-                projector.raw,
-                chunks.raw,
-                &input_text,
-                bitmap_ptrs.as_ptr(),
-                bitmap_ptrs.len(),
-            ))
-        };
-        if tokenize_status != 0 {
-            return Err(anyhow!(
-                "multimodal tokenization failed with status {tokenize_status}"
-            ));
-        }
-
-        let token_count = unsafe { skippy_ffi::mtmd_helper_get_n_tokens(chunks.raw) };
-        if token_count == 0 {
-            return Err(anyhow!("multimodal prompt produced no tokens"));
-        }
+        let media = tokenize_media(projector, prompt, media)?;
+        let token_count = media.token_count;
         let n_past = unsafe { skippy_ffi::skippy_session_position(session.raw) };
         if n_past < 0 {
             return Err(anyhow!("skippy session is not initialized"));
@@ -648,7 +674,7 @@ impl StageModel {
             native_call!(mtmd_helper_eval_chunks(
                 projector.raw,
                 lctx,
-                chunks.raw,
+                media.chunks.raw,
                 n_past,
                 seq_id,
                 n_batch,
@@ -694,36 +720,6 @@ impl StageModel {
             return Err(anyhow!("media prompt must not be empty"));
         }
 
-        struct Bitmap {
-            raw: *mut skippy_ffi::MtmdBitmap,
-            video: *mut skippy_ffi::MtmdHelperVideo,
-        }
-        impl Drop for Bitmap {
-            fn drop(&mut self) {
-                if !self.raw.is_null() {
-                    unsafe {
-                        skippy_ffi::mtmd_bitmap_free(self.raw);
-                    }
-                }
-                if !self.video.is_null() {
-                    unsafe {
-                        skippy_ffi::mtmd_helper_video_free(self.video);
-                    }
-                }
-            }
-        }
-        struct Chunks {
-            raw: *mut skippy_ffi::MtmdInputChunks,
-        }
-        impl Drop for Chunks {
-            fn drop(&mut self) {
-                if !self.raw.is_null() {
-                    unsafe {
-                        skippy_ffi::mtmd_input_chunks_free(self.raw);
-                    }
-                }
-            }
-        }
         struct ExternalDecodeGuard(*mut skippy_ffi::Session);
         impl Drop for ExternalDecodeGuard {
             fn drop(&mut self) {
@@ -735,72 +731,8 @@ impl StageModel {
             }
         }
 
-        let mut bitmaps = Vec::with_capacity(media.len());
-        let mut decoded = DecodedMediaBudget::default();
-        for item in media {
-            if item.bytes.is_empty() {
-                return Err(anyhow!("media item must not be empty"));
-            }
-            check_declared_media_size(&item.bytes)?;
-            let wrapper = unsafe {
-                native_call!(mtmd_helper_bitmap_init_from_buf(
-                    projector.raw,
-                    item.bytes.as_ptr(),
-                    item.bytes.len(),
-                    false,
-                    skippy_ffi::mtmd_helper_init_opt_default(),
-                ))
-            };
-            // Take ownership before the null check: on a partial failure the
-            // wrapper can still carry a video context that has to be freed.
-            let bitmap = Bitmap {
-                raw: wrapper.bitmap,
-                video: wrapper.video_ctx,
-            };
-            if bitmap.raw.is_null() {
-                return Err(anyhow!("failed to decode media item for projector"));
-            }
-            decoded.charge(unsafe { skippy_ffi::mtmd_bitmap_get_n_bytes(bitmap.raw) })?;
-            bitmaps.push(bitmap);
-        }
-
-        let chunks = Chunks {
-            raw: unsafe { skippy_ffi::mtmd_input_chunks_init() },
-        };
-        if chunks.raw.is_null() {
-            return Err(anyhow!("failed to allocate multimodal input chunks"));
-        }
-        let prompt = CString::new(prompt.as_bytes())
-            .context("multimodal prompt contains an interior NUL byte")?;
-        let input_text = skippy_ffi::MtmdInputText {
-            text: prompt.as_ptr(),
-            text_len: prompt.as_bytes().len(),
-            add_special: true,
-            parse_special: true,
-        };
-        let bitmap_ptrs = bitmaps
-            .iter()
-            .map(|bitmap| bitmap.raw.cast_const())
-            .collect::<Vec<_>>();
-        let tokenize_status = unsafe {
-            native_call!(mtmd_tokenize(
-                projector.raw,
-                chunks.raw,
-                &input_text,
-                bitmap_ptrs.as_ptr(),
-                bitmap_ptrs.len(),
-            ))
-        };
-        if tokenize_status != 0 {
-            return Err(anyhow!(
-                "multimodal tokenization failed with status {tokenize_status}"
-            ));
-        }
-
-        let token_count = unsafe { skippy_ffi::mtmd_helper_get_n_tokens(chunks.raw) };
-        if token_count == 0 {
-            return Err(anyhow!("multimodal prompt produced no tokens"));
-        }
+        let media = tokenize_media(projector, prompt, media)?;
+        let token_count = media.token_count;
         let mut n_past = unsafe { skippy_ffi::skippy_session_position(session.raw) };
         if n_past < 0 {
             return Err(anyhow!("skippy session is not initialized"));
@@ -828,13 +760,13 @@ impl StageModel {
         ensure_ok(guard_status, guard_error)?;
         let _external_decode_guard = ExternalDecodeGuard(session.raw);
 
-        let chunk_count = unsafe { skippy_ffi::mtmd_input_chunks_size(chunks.raw) };
+        let chunk_count = unsafe { skippy_ffi::mtmd_input_chunks_size(media.chunks.raw) };
         let use_mrope = unsafe { skippy_ffi::mtmd_decode_use_mrope(projector.raw) };
         let mut token_positions = Vec::<[i32; 4]>::new();
         let mut chunk_frames = Vec::new();
         let mut copied_tokens = 0usize;
         for index in 0..chunk_count {
-            let chunk = unsafe { skippy_ffi::mtmd_input_chunks_get(chunks.raw, index) };
+            let chunk = unsafe { skippy_ffi::mtmd_input_chunks_get(media.chunks.raw, index) };
             if chunk.is_null() {
                 return Err(anyhow!("multimodal chunk {index} is null"));
             }

@@ -1272,8 +1272,8 @@ void stage_chain_body(benchmark::State& state, bool use_ffi) {
     } else {
         skippy::DiscardSink discard;
         for (auto _ : state) {
-            if (auto failure = chain->reset(); failure.has_value()) {
-                state.SkipWithError(failure->message.c_str());
+            if (auto reset = chain->reset(); !reset.has_value()) {
+                state.SkipWithError(reset.error().message.c_str());
                 return;
             }
             if (auto failure = chain->prefill(tokens, discard); !failure.has_value()) {

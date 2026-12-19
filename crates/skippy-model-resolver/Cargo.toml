@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Model reference resolution helpers for Skippy"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [dependencies]
@@ -18,3 +17,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

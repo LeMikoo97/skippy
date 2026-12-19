@@ -14,3 +14,6 @@ protobuf = "=3.7.2"
 
 [build-dependencies]
 protobuf-codegen = "=3.7.2"
+
+[lints]
+workspace = true

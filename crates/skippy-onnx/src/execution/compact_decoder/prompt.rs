@@ -404,18 +404,7 @@ fn join_encoder(
     Ok(())
 }
 
-fn specialize(
-    mut root: GraphProto,
-    prefix: &Prefix<'_>,
-    eligible_scores: Option<&[usize]>,
-) -> Result<GraphProto> {
-    let [1, width, channels] = prefix.hidden_shape else {
-        anyhow::bail!("prefix requires encoder batch one")
-    };
-    ensure!(
-        width > 0 && channels > 0 && !prefix.tokens.is_empty(),
-        "invalid prefix dimensions"
-    );
+fn uncached_branch(root: &mut GraphProto) -> Result<GraphProto> {
     ensure!(
         root.sparse_initializer.is_empty() && root.quantization_annotation.is_empty(),
         "unsupported decoder graph"
@@ -445,8 +434,7 @@ fn specialize(
         "unsupported uncached branch operators"
     );
 
-    let root_outputs: BTreeMap<_, _> = root
-        .output
+    let root_outputs: BTreeMap<_, _> = std::mem::take(&mut root.output)
         .into_iter()
         .map(|port| (port.name.clone(), port))
         .collect();
@@ -471,12 +459,15 @@ fn specialize(
         "incomplete uncached output boundary"
     );
     branch.output = graph_outputs;
-    branch.initializer.extend(root.initializer);
-    let weights: BTreeMap<_, _> = branch
-        .initializer
-        .iter()
-        .map(|w| (w.name.as_str(), w))
-        .collect();
+    branch.initializer.append(&mut root.initializer);
+    Ok(branch)
+}
+
+fn validate_uncached_inputs(
+    branch: &GraphProto,
+    weights: &BTreeMap<&str, &onnx_protobuf::TensorProto>,
+    prefix: &Prefix<'_>,
+) -> Result<()> {
     ensure!(
         weights.len() == branch.initializer.len()
             && weights.values().all(|t| t.data_location.value() == 0
@@ -507,6 +498,28 @@ fn specialize(
             .all(|name| !name.starts_with(PROMPT)),
         "reserved prefix name in source"
     );
+    Ok(())
+}
+
+fn specialize(
+    mut root: GraphProto,
+    prefix: &Prefix<'_>,
+    eligible_scores: Option<&[usize]>,
+) -> Result<GraphProto> {
+    let [1, width, channels] = prefix.hidden_shape else {
+        anyhow::bail!("prefix requires encoder batch one")
+    };
+    ensure!(
+        width > 0 && channels > 0 && !prefix.tokens.is_empty(),
+        "invalid prefix dimensions"
+    );
+    let mut branch = uncached_branch(&mut root)?;
+    let weights: BTreeMap<_, _> = branch
+        .initializer
+        .iter()
+        .map(|w| (w.name.as_str(), w))
+        .collect();
+    validate_uncached_inputs(&branch, &weights, prefix)?;
     let mut inputs: BTreeMap<_, _> = root
         .input
         .into_iter()

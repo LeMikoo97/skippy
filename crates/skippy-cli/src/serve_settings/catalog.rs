@@ -704,8 +704,8 @@ pub const OPTIONS: &[OptionSpec] = &[
         "reasoning-budget",
         "chat",
         "request.reasoning_budget",
-        Kind::Json,
-        "JSON: \"auto\", \"unrestricted\", {\"tokens\":N}, or {\"effort\":\"high\"}",
+        Kind::Integer,
+        "Reasoning tokens allowed per reasoning block; -1 is unrestricted. Default 8192",
     ),
     option(
         "chat-template-kwargs",

@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Wire protocol types for Skippy staged runtime serving"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [features]
 default = ["trace"]
@@ -24,3 +23,6 @@ serde_json.workspace = true
 [build-dependencies]
 prost-build = "0.14"
 protoc-bin-vendored = "3"
+
+[lints]
+workspace = true

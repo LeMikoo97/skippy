@@ -619,10 +619,9 @@ fn prefill_steps(cost: &dyn StepCostModel, aged: bool) -> (Vec<PrefillStep>, u64
 }
 
 #[test]
-fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding() {
+fn qwen38_flash_next_paces_min_chunks_without_mixing() {
     let cost = qwen38_flash_next_cost();
 
-    // Part A: 3 generating lanes + arriving 524-token Prompt #4.
     let (steps, cadence_steps) = prefill_steps(&cost, false);
     assert!(
         steps.iter().all(|step| step.class != StepClass::Mixed),
@@ -653,34 +652,79 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
         cadence_steps >= 2,
         "expected cadence_steps >= 2, got {cadence_steps}"
     );
+}
 
-    // Part B: 4-lane closed-loop 2-wave burst (8 x 524-tok prompts, 128 output tokens).
+#[derive(Clone)]
+enum BurstLane {
+    Prefill {
+        id: usize,
+        order: u64,
+        began: Duration,
+        done: usize,
+        remaining: usize,
+        first_chunk_at: Option<Duration>,
+    },
+    Decoding {
+        produced: u32,
+        last_token: Duration,
+    },
+    Done,
+}
+
+fn advance_burst_decodes(
+    lanes: &mut [BurstLane],
+    gen_lanes: &[usize],
+    waves_left: &mut [usize; 4],
+    next_id: &mut usize,
+    next_order: &mut u64,
+    end: Duration,
+) {
+    for &lane_idx in gen_lanes {
+        if let BurstLane::Decoding {
+            produced,
+            last_token,
+            ..
+        } = &mut lanes[lane_idx]
+        {
+            *produced += 1;
+            *last_token = end;
+            if *produced >= 128 {
+                if waves_left[lane_idx] > 0 {
+                    waves_left[lane_idx] -= 1;
+                    let id = *next_id;
+                    *next_id += 1;
+                    let order = *next_order;
+                    *next_order += 1;
+                    lanes[lane_idx] = BurstLane::Prefill {
+                        id,
+                        order,
+                        began: end,
+                        done: 0,
+                        remaining: 524,
+                        first_chunk_at: None,
+                    };
+                } else {
+                    lanes[lane_idx] = BurstLane::Done;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn qwen38_flash_next_burst_avoids_prefill_starvation_and_d1_stranding() {
+    let cost = qwen38_flash_next_cost();
+    // 4-lane closed-loop 2-wave burst (8 x 524-tok prompts, 128 output tokens).
     let limits_4 = StepLimits {
         lanes: n(4),
         ..limits()
     };
-    #[derive(Clone)]
-    enum LaneState {
-        Prefill {
-            id: usize,
-            order: u64,
-            began: Duration,
-            done: usize,
-            remaining: usize,
-            first_chunk_at: Option<Duration>,
-        },
-        Decoding {
-            produced: u32,
-            last_token: Duration,
-        },
-        Done,
-    }
     let mut sim_policy = SetupAwarePartition::new(PartitionParams::shortest_first());
     let mut waves_left = [1usize; 4];
     let mut next_id = 4usize;
     let mut next_order = 4u64;
-    let mut lanes: Vec<LaneState> = (0..4)
-        .map(|i| LaneState::Prefill {
+    let mut lanes: Vec<BurstLane> = (0..4)
+        .map(|i| BurstLane::Prefill {
             id: i,
             order: i as u64,
             began: Duration::ZERO,
@@ -697,7 +741,7 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
     let mut prompt4_front_wait: Option<Duration> = None;
 
     for _ in 0..2_000 {
-        if lanes.iter().all(|lane| matches!(lane, LaneState::Done)) {
+        if lanes.iter().all(|lane| matches!(lane, BurstLane::Done)) {
             break;
         }
         let mut gens = Vec::new();
@@ -706,7 +750,7 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
         let mut wait_lanes = Vec::new();
         for (lane_idx, lane) in lanes.iter().enumerate() {
             match *lane {
-                LaneState::Decoding {
+                BurstLane::Decoding {
                     produced,
                     last_token,
                     ..
@@ -720,7 +764,7 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
                     });
                     gen_lanes.push(lane_idx);
                 }
-                LaneState::Prefill {
+                BurstLane::Prefill {
                     order,
                     began,
                     done,
@@ -740,13 +784,13 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
                     });
                     wait_lanes.push(lane_idx);
                 }
-                LaneState::Done => {}
+                BurstLane::Done => {}
             }
         }
         if !gens.is_empty()
             && waiting.len() == 1
             && wait_lanes[0] == 3
-            && let LaneState::Prefill { id: 3, done: 0, .. } = lanes[3]
+            && let BurstLane::Prefill { id: 3, done: 0, .. } = lanes[3]
         {
             became_front_at.get_or_insert(sim_now);
         }
@@ -772,41 +816,19 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
         });
         let end = sim_now + took;
         if decode_rows > 0 {
-            for &lane_idx in &gen_lanes {
-                if let LaneState::Decoding {
-                    produced,
-                    last_token,
-                    ..
-                } = &mut lanes[lane_idx]
-                {
-                    *produced += 1;
-                    *last_token = end;
-                    if *produced >= 128 {
-                        if waves_left[lane_idx] > 0 {
-                            waves_left[lane_idx] -= 1;
-                            let id = next_id;
-                            next_id += 1;
-                            let order = next_order;
-                            next_order += 1;
-                            lanes[lane_idx] = LaneState::Prefill {
-                                id,
-                                order,
-                                began: end,
-                                done: 0,
-                                remaining: 524,
-                                first_chunk_at: None,
-                            };
-                        } else {
-                            lanes[lane_idx] = LaneState::Done;
-                        }
-                    }
-                }
-            }
+            advance_burst_decodes(
+                &mut lanes,
+                &gen_lanes,
+                &mut waves_left,
+                &mut next_id,
+                &mut next_order,
+                end,
+            );
         }
         for chunk in decision.plan.chunks() {
             let lane_idx = wait_lanes[chunk.prompt];
             let taken = chunk.tokens.get();
-            if let LaneState::Prefill {
+            if let BurstLane::Prefill {
                 id,
                 done,
                 remaining,
@@ -833,7 +855,7 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
                 if *remaining == 0 {
                     let req_id = *id;
                     first_token_at[req_id] = Some(end);
-                    lanes[lane_idx] = LaneState::Decoding {
+                    lanes[lane_idx] = BurstLane::Decoding {
                         produced: 1,
                         last_token: end,
                     };
@@ -842,6 +864,20 @@ fn qwen38_flash_next_paces_min_chunk_without_starvation_mixing_or_d1_stranding()
         }
         sim_now = end;
     }
+    assert_burst_stays_responsive(
+        first_token_at,
+        mixed_steps,
+        d1_decode_steps,
+        prompt4_front_wait,
+    );
+}
+
+fn assert_burst_stays_responsive(
+    first_token_at: [Option<Duration>; 8],
+    mixed_steps: usize,
+    d1_decode_steps: usize,
+    prompt4_front_wait: Option<Duration>,
+) {
     assert!(
         first_token_at.iter().all(Option::is_some),
         "all 8 requests must finish: {first_token_at:?}"

@@ -19,6 +19,7 @@
 #include "llama/model_inventory.h"
 #include "llama/stage_planner.h"
 #include "probe_arguments.h"
+#include "skippy/narrow.h"
 #include "stage_load.h"
 
 #include "skippy.h"
@@ -28,6 +29,9 @@
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -56,8 +60,10 @@ struct OwnedStrings {
 struct Stage {
     skippy::LayerRange range;
     skippy::llama::StagePlanHandle plan;
+    // NOLINTBEGIN(skippy-no-raw-pointer): owning cells released in ~Stage via skippy_{session,model}_free
     skippy_model* model = nullptr;
     skippy_session* session = nullptr;
+    // NOLINTEND(skippy-no-raw-pointer)
     skippy_activation_desc output_desc{};
     std::vector<std::uint8_t> output;
 
@@ -76,8 +82,10 @@ struct Stage {
     }
 };
 
+// NOLINTNEXTLINE(skippy-no-raw-pointer): takes ownership of ABI error and frees it
 std::string message_of(enum skippy_status status, skippy_error* error) {
-    std::string text = "status " + std::to_string(static_cast<int>(status));
+    const int code = static_cast<int>(status); // bounded by skippy_status (0..7)
+    std::string text = "status " + std::to_string(code);
     if (error != nullptr) {
         if (error->message != nullptr) text += ": " + std::string(error->message);
         skippy_error_free(error);
@@ -152,6 +160,7 @@ bool open_stage(skippy::llama::StagePlanner& planner, const std::string& path,
     config.activation_export_bindings =
         export_bindings.pointers.empty() ? nullptr : export_bindings.pointers.data();
 
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-parameter passed to message_of on failure
     skippy_error* error = nullptr;
     if (skippy_model_open(path.c_str(), &config, &stage.model, &error) != SKIPPY_STATUS_OK) {
         std::cerr << "open [" << range.start << "," << range.end
@@ -169,15 +178,15 @@ bool open_stage(skippy::llama::StagePlanner& planner, const std::string& path,
 /// Prefills one stage, growing the output buffer when the runtime asks.
 std::size_t boundary_bytes(const skippy_activation_boundary_desc& boundary) {
     std::size_t total = 0;
-    for (std::uint32_t index = 0; index < boundary.part_count; ++index) {
-        total = std::max<std::size_t>(total, boundary.parts[index].payload_offset +
-                                                 boundary.parts[index].payload_bytes);
+    for (const auto& part : std::span{boundary.parts, boundary.part_count}) {
+        total = std::max<std::size_t>(total, part.payload_offset + part.payload_bytes);
     }
     return total;
 }
 
 bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
-               const skippy_activation_desc* input_desc, const std::uint8_t* input) {
+               const std::optional<skippy_activation_desc>& input_desc,
+               std::span<const std::uint8_t> input) {
     skippy_activation_boundary_desc boundary{};
     std::size_t needed = 0;
     if (skippy_model_output_activation_boundary(stage.model, &boundary)) {
@@ -185,12 +194,14 @@ bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
     }
     std::cout << "  boundary: parts=" << boundary.part_count << " bytes=" << needed << "\n";
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for ([[maybe_unused]] const int attempt : std::views::iota(0, 3)) {
         stage.output.resize(needed == 0 ? (1U << 20U) : needed);
+        // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-parameter freed on error
         skippy_error* error = nullptr;
         const auto status = skippy_prefill_chunk_frame(
-            stage.session, tokens.data(), tokens.size(), input_desc, input, &stage.output_desc,
-            stage.output.data(), stage.output.size(), &needed, &error);
+            stage.session, tokens.data(), tokens.size(),
+            input_desc.has_value() ? &*input_desc : nullptr, input.empty() ? nullptr : input.data(),
+            &stage.output_desc, stage.output.data(), stage.output.size(), &needed, &error);
         if (status == SKIPPY_STATUS_OK) {
             stage.output.resize(needed);
             return true;
@@ -214,13 +225,14 @@ std::string compare(const std::vector<std::uint8_t>& left, const std::vector<std
         return "size " + std::to_string(left.size()) + " != " + std::to_string(right.size());
     }
     if (left.empty()) return "both payloads are empty";
-    auto* lhs = reinterpret_cast<float*>(const_cast<std::uint8_t*>(left.data()));
-    auto* rhs = reinterpret_cast<float*>(const_cast<std::uint8_t*>(right.data()));
     const std::size_t count = left.size() / sizeof(float);
     double worst = 0.0;
-    for (std::size_t index = 0; index < count; ++index) {
-        worst = std::max(
-            worst, std::abs(static_cast<double>(lhs[index]) - static_cast<double>(rhs[index])));
+    for (const std::size_t index : std::views::iota(std::size_t{0}, count)) {
+        float lhs = 0.0F;
+        float rhs = 0.0F;
+        std::memcpy(&lhs, left.data() + (index * sizeof(float)), sizeof(float));
+        std::memcpy(&rhs, right.data() + (index * sizeof(float)), sizeof(float));
+        worst = std::max(worst, std::abs(static_cast<double>(lhs) - static_cast<double>(rhs)));
     }
     return "max abs difference " + std::to_string(worst) + " over " + std::to_string(count) +
            " floats";
@@ -239,7 +251,7 @@ std::expected<void, std::string> verify_boundary(skippy::llama::StagePlanner& pl
                     reference)) {
         return std::unexpected("could not open the independent boundary prefix");
     }
-    if (!run_stage(reference, context, nullptr, nullptr)) {
+    if (!run_stage(reference, context, std::nullopt, {})) {
         return std::unexpected("could not prefill the independent boundary prefix");
     }
     if (reference.output.empty()) {
@@ -256,18 +268,19 @@ std::expected<void, std::string> verify_boundary(skippy::llama::StagePlanner& pl
 
 } // namespace
 
-std::expected<std::vector<llama_token>, std::string> tokenize(skippy_model* model,
+std::expected<std::vector<llama_token>, std::string> tokenize(skippy_model& model,
                                                               const std::string& text) {
     std::vector<llama_token> tokens(512);
     std::size_t count = 0;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-parameter freed on error
     skippy_error* error = nullptr;
     auto status =
-        skippy_tokenize(model, text.c_str(), true, tokens.data(), tokens.size(), &count, &error);
+        skippy_tokenize(&model, text.c_str(), true, tokens.data(), tokens.size(), &count, &error);
     if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
         if (error != nullptr) skippy_error_free(error);
         error = nullptr;
         tokens.resize(count);
-        status = skippy_tokenize(model, text.c_str(), true, tokens.data(), tokens.size(), &count,
+        status = skippy_tokenize(&model, text.c_str(), true, tokens.data(), tokens.size(), &count,
                                  &error);
     }
     if (status != SKIPPY_STATUS_OK) return std::unexpected(message_of(status, error));
@@ -294,10 +307,9 @@ skippy_sampling_config greedy_sampling() {
 /// A non-first slice needs the upstream activation on every call, prefill or
 /// decode, because the runtime keeps no incoming frame between calls.
 std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages, llama_token next,
-                                                      std::vector<std::uint8_t>* terminal_frame) {
+                                                      std::vector<std::uint8_t>& terminal_frame) {
     const auto sampling = greedy_sampling();
-    const skippy_activation_desc* input_desc = nullptr;
-    const void* input = nullptr;
+    std::optional<skippy_activation_desc> input_desc;
     std::vector<std::uint8_t> carried;
     llama_token predicted = -1;
 
@@ -312,27 +324,31 @@ std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages
         }
         std::vector<std::uint8_t> output(needed == 0 ? (1U << 20U) : needed);
         std::size_t bytes = 0;
+        // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-parameter freed on error
         skippy_error* error = nullptr;
+        const bool has_input = input_desc.has_value();
         const auto status = skippy_decode_step_frame_sampled(
-            stage.session, next, &sampling, input_desc, input, &stage.output_desc, output.data(),
-            output.size(), &bytes, &predicted, &error);
+            stage.session, next, &sampling, has_input ? &*input_desc : nullptr,
+            has_input ? carried.data() : nullptr, &stage.output_desc, output.data(), output.size(),
+            &bytes, &predicted, &error);
         if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL && bytes > 0) {
             if (error != nullptr) skippy_error_free(error);
             output.resize(bytes);
+            // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-parameter freed on error
             skippy_error* retry = nullptr;
             const auto again = skippy_decode_step_frame_sampled(
-                stage.session, next, &sampling, input_desc, input, &stage.output_desc,
-                output.data(), output.size(), &bytes, &predicted, &retry);
+                stage.session, next, &sampling, has_input ? &*input_desc : nullptr,
+                has_input ? carried.data() : nullptr, &stage.output_desc, output.data(),
+                output.size(), &bytes, &predicted, &retry);
             if (again != SKIPPY_STATUS_OK) return std::unexpected(message_of(again, retry));
         } else if (status != SKIPPY_STATUS_OK) {
             return std::unexpected(message_of(status, error));
         }
         output.resize(bytes);
         carried = std::move(output);
-        input_desc = &stage.output_desc;
-        input = carried.data();
+        input_desc = stage.output_desc;
     }
-    if (terminal_frame != nullptr) *terminal_frame = std::move(carried);
+    terminal_frame = std::move(carried);
     return predicted;
 }
 
@@ -341,7 +357,7 @@ std::vector<skippy::LayerRange> partition(std::int32_t layers, int count) {
     const std::int32_t base = layers / count;
     const std::int32_t remainder = layers % count;
     std::int32_t start = 0;
-    for (int index = 0; index < count; ++index) {
+    for (const int index : std::views::iota(0, count)) {
         const std::int32_t width = base + (index < remainder ? 1 : 0);
         ranges.push_back(skippy::LayerRange{.start = start, .end = start + width});
         start += width;
@@ -397,10 +413,15 @@ int main(
     std::vector<skippy::PackageTensor> tensors;
     tensors.reserve(inventory->size());
     for (const auto& info : *inventory) {
+        const auto ggml_type = skippy::narrow<std::int32_t>(info.type);
+        if (!ggml_type) {
+            std::cerr << "tensor ggml_type out of int32 range\n";
+            return 2;
+        }
         skippy::PackageTensor tensor;
         tensor.id = skippy::TensorId{info.name};
         tensor.native_name = info.name;
-        tensor.ggml_type = static_cast<std::int32_t>(info.type);
+        tensor.ggml_type = *ggml_type;
         tensor.dimension_count = info.dimension_count;
         tensor.dimensions = info.dimensions;
         tensor.data_offset = info.offset;
@@ -432,15 +453,21 @@ int main(
     }
 
     const std::vector<skippy::LayerRange> ranges = partition(layers, stage_count);
-    std::vector<Stage> stages(static_cast<std::size_t>(stage_count));
-    for (int index = 0; index < stage_count; ++index) {
-        if (!open_stage(*planner, path, ranges[static_cast<std::size_t>(index)], index,
-                        stages[static_cast<std::size_t>(index)])) {
+    const auto stage_total = skippy::narrow<std::size_t>(stage_count);
+    if (!stage_total) {
+        std::cerr << "invalid stage count\n";
+        return 2;
+    }
+    std::vector<Stage> stages(*stage_total);
+    for (const std::size_t index : std::views::iota(std::size_t{0}, *stage_total)) {
+        const auto stage_idx = skippy::narrow<std::int32_t>(index);
+        if (!stage_idx) return 2;
+        if (!open_stage(*planner, path, ranges[index], *stage_idx, stages[index])) {
             return 1;
         }
     }
 
-    const auto tokens = tokenize(stages.front().model, text);
+    const auto tokens = tokenize(*stages.front().model, text);
     if (!tokens) {
         std::cerr << "tokenize: " << tokens.error() << "\n";
         return 1;
@@ -458,24 +485,22 @@ int main(
     const std::vector<llama_token> context(tokens->begin(), tokens->end() - 1);
     const llama_token next = tokens->back();
 
-    const skippy_activation_desc* input_desc = nullptr;
-    const std::uint8_t* input = nullptr;
+    std::optional<skippy_activation_desc> input_desc;
     std::vector<std::uint8_t> carried;
-    for (int index = 0; index < stage_count; ++index) {
-        Stage& stage = stages[static_cast<std::size_t>(index)];
+    for (const std::size_t index : std::views::iota(std::size_t{0}, *stage_total)) {
+        Stage& stage = stages[index];
         const auto start = Clock::now();
-        if (!run_stage(stage, context, input_desc, input)) return 1;
+        if (!run_stage(stage, context, input_desc, carried)) return 1;
         std::cout << "stage " << index << " [" << stage.range.start << ", " << stage.range.end
                   << "): " << payload_size(stage) << " bytes in " << millis(start) << " ms\n";
-        if (index + 1 < stage_count) {
+        if (index + 1 < *stage_total) {
             if (auto witness = verify_boundary(*planner, path, stage, context); !witness) {
                 std::cerr << "stage " << index << " boundary: " << witness.error() << "\n";
                 return 1;
             }
         }
         carried = stage.output;
-        input_desc = &stage.output_desc;
-        input = carried.data();
+        input_desc = stage.output_desc;
     }
 
     if (stage_count == 1) return 0;
@@ -485,7 +510,7 @@ int main(
     Stage monolithic;
     if (!open_stage(*planner, path, skippy::LayerRange{.start = 0, .end = layers}, 0, monolithic))
         return 1;
-    if (!run_stage(monolithic, context, nullptr, nullptr)) return 1;
+    if (!run_stage(monolithic, context, std::nullopt, {})) return 1;
     std::cout << "single stage: " << payload_size(monolithic) << " bytes\n";
     std::cout << "chain vs single: " << compare(stages.back().output, monolithic.output) << "\n";
     if (stages.back().output != monolithic.output) {
@@ -502,6 +527,7 @@ int main(
     full_config.n_batch = 512;
     full_config.n_ubatch = 512;
     full_config.n_gpu_layers = 999;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-parameter passed to message_of on failure
     skippy_error* error = nullptr;
     if (skippy_model_open(path.c_str(), &full_config, &full.model, &error) != SKIPPY_STATUS_OK) {
         std::cerr << "full open: " << message_of(SKIPPY_STATUS_ERROR, error) << "\n";
@@ -511,7 +537,7 @@ int main(
         std::cerr << "full session: " << message_of(SKIPPY_STATUS_ERROR, error) << "\n";
         return 1;
     }
-    if (!run_stage(full, context, nullptr, nullptr)) return 1;
+    if (!run_stage(full, context, std::nullopt, {})) return 1;
     std::vector<Stage> one;
     one.reserve(1);
     one.emplace_back(std::move(full));
@@ -521,15 +547,15 @@ int main(
     std::vector<llama_token> chain_continuation;
     std::vector<llama_token> full_continuation;
     bool diverged = false;
-    for (int step = 0; step < steps; ++step) {
+    for (const int step : std::views::iota(0, steps)) {
         std::vector<std::uint8_t> chain_frame;
         std::vector<std::uint8_t> full_frame;
-        const auto chain_token = predict_chain(stages, chain_feed, &chain_frame);
+        const auto chain_token = predict_chain(stages, chain_feed, chain_frame);
         if (!chain_token) {
             std::cerr << "chain predict: " << chain_token.error() << "\n";
             return 1;
         }
-        const auto full_token = predict_chain(one, full_feed, &full_frame);
+        const auto full_token = predict_chain(one, full_feed, full_frame);
         if (!full_token) {
             std::cerr << "full predict: " << full_token.error() << "\n";
             return 1;

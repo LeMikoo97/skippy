@@ -6,7 +6,6 @@ license = { workspace = true }
 publish = ["crates-io"]
 description = "Iteration-level scheduler for concurrent staged serving with unified KV"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 categories = ["concurrency", "artificial-intelligence"]
 
 [features]
@@ -38,3 +37,6 @@ required-features = ["scheduler-lab"]
 [[bench]]
 name = "step_planner"
 harness = false
+
+[lints]
+workspace = true

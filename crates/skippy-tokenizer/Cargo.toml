@@ -6,10 +6,12 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Model-bound tokenizer capability contract for Skippy consumers"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [dependencies]
 serde.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints]
+workspace = true

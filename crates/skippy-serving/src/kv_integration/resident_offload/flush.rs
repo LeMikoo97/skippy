@@ -358,17 +358,16 @@ impl ShutdownFlush {
             .shutdown_flush_limits
             .map_or(0, |limits| limits.budget_bytes);
         let active = runtime.active_session_id();
-        let session = match active.clone() {
-            Some(session) => Some(session),
-            None => match runtime.ensure_session_active(IDLE_SESSION) {
-                Ok(()) => Some(IDLE_SESSION.to_owned()),
-                Err(error) => {
+        let borrowed_idle = active.is_none();
+        let Some(session) = active.or_else(|| {
+            runtime
+                .ensure_session_active(IDLE_SESSION)
+                .inspect_err(|error| {
                     tracing::debug!(%error, "shutdown prefix flush could not acquire idle lane");
-                    None
-                }
-            },
-        };
-        let Some(session) = session else {
+                })
+                .ok()
+                .map(|()| IDLE_SESSION.to_owned())
+        }) else {
             self.summary.failed += self.pending.len();
             self.pending.clear();
             return;
@@ -379,50 +378,57 @@ impl ShutdownFlush {
                 self.pending.push_front(candidate);
                 break;
             }
-            let entry = self
-                .kv
-                .radix
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .resident_exact(&candidate.namespace, &candidate.tokens)
-                .map(|entry| entry.value);
-            let Some(entry) = entry else {
-                tracing::debug!(
-                    namespace = %candidate.namespace,
-                    "shutdown flush skipped a resident prefix that is no longer resident"
-                );
+            if let Some(candidate) = self.measure_candidate(runtime, &session, candidate) {
+                measured.push(candidate);
+            } else {
                 self.summary.failed += 1;
-                continue;
-            };
-            match self
-                .kv
-                .shutdown_export_bytes(runtime, &session, entry.seq_id, &candidate)
-            {
-                Ok(Some(export_bytes)) => {
-                    measured.push(candidate.with_export_bytes(export_bytes));
-                }
-                Ok(None) => {
-                    tracing::debug!(
-                        namespace = %candidate.namespace,
-                        "shutdown flush skipped a resident prefix with no exportable state"
-                    );
-                    self.summary.failed += 1;
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "shutdown flush could not measure a resident prefix");
-                    self.summary.failed += 1;
-                }
             }
         }
-        if active.is_none()
-            && let Err(error) = runtime.drop_session_timed(&session)
-        {
-            tracing::debug!(%error, "shutdown prefix flush could not release idle lane");
+        if borrowed_idle {
+            let _ = runtime.drop_session_timed(&session).inspect_err(|error| {
+                tracing::debug!(%error, "shutdown prefix flush could not release idle lane");
+            });
         }
         let unmeasured = std::mem::take(&mut self.pending);
         let (pending, skipped) = charge_budget(measured, unmeasured, budget);
         self.summary.skipped_budget = skipped;
         self.pending = pending;
+    }
+
+    fn measure_candidate(
+        &self,
+        runtime: &mut RuntimeState,
+        session: &str,
+        candidate: FlushCandidate,
+    ) -> Option<FlushCandidate> {
+        let entry = self
+            .kv
+            .radix
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resident_exact(&candidate.namespace, &candidate.tokens)
+            .map(|entry| entry.value);
+        let Some(entry) = entry else {
+            tracing::debug!(
+                namespace = %candidate.namespace,
+                "shutdown flush skipped a resident prefix that is no longer resident"
+            );
+            return None;
+        };
+        let export_bytes = self
+            .kv
+            .shutdown_export_bytes(runtime, session, entry.seq_id, &candidate)
+            .inspect_err(|error| {
+                tracing::debug!(%error, "shutdown flush could not measure a resident prefix");
+            })
+            .ok()?;
+        if export_bytes.is_none() {
+            tracing::debug!(
+                namespace = %candidate.namespace,
+                "shutdown flush skipped a resident prefix with no exportable state"
+            );
+        }
+        export_bytes.map(|bytes| candidate.with_export_bytes(bytes))
     }
 
     /// Whether nothing is left to capture.

@@ -13,58 +13,67 @@ fn standalone_frontends_use_skippy_defaults_for_every_exposed_tuning_control() {
         skippy_config::local_serving::PARALLEL,
         true,
     );
-    let public = args.public;
-    let stage = args.stage;
+    assert_public_frontend_defaults(&args.public, &defaults);
+    assert_stage_frontend_defaults(&args.stage, &defaults);
+}
+
+fn assert_public_frontend_defaults(public: &ServeOpenAiArgs, defaults: &InferenceOptions) {
     assert_eq!(public.default_max_tokens, defaults.default_max_tokens);
-    assert_eq!(stage.openai_default_max_tokens, defaults.default_max_tokens);
     assert_eq!(public.generation_concurrency, None);
-    assert_eq!(stage.openai_generation_concurrency, None);
     assert_eq!(public.generation_queue_capacity, None);
-    assert_eq!(stage.openai_generation_queue_capacity, None);
     assert_eq!(
         public.adaptive_generation_concurrency,
-        defaults.adaptive_generation_min_concurrency.is_some()
-    );
-    assert_eq!(
-        stage.openai_adaptive_generation_concurrency,
         defaults.adaptive_generation_min_concurrency.is_some()
     );
     assert_eq!(
         public.generation_admission_timeout_secs,
         defaults.generation_admission_timeout_secs
     );
+    assert_eq!(public.prefill_chunk_size, defaults.prefill_chunk_size);
+    assert_eq!(public.prefill_chunk_policy, defaults.prefill_chunk_policy);
+    assert_eq!(
+        public.prefill_adaptive_start,
+        defaults.prefill_adaptive_start
+    );
+    assert_eq!(public.prefill_adaptive_step, defaults.prefill_adaptive_step);
+    assert_eq!(public.prefill_adaptive_max, defaults.prefill_adaptive_max);
+    assert_eq!(
+        public.prefill_adaptive_target_ms,
+        defaults.prefill_adaptive_target_ms
+    );
+    assert_eq!(public.openai_guardrails, OpenAiGuardrailsCliMode::Disabled);
+    assert_eq!(public.ctx_size, None);
+    assert_eq!(public.n_gpu_layers, None);
+}
+
+fn assert_stage_frontend_defaults(stage: &ServeBinaryArgs, defaults: &InferenceOptions) {
+    assert_eq!(stage.openai_default_max_tokens, defaults.default_max_tokens);
+    assert_eq!(stage.openai_generation_concurrency, None);
+    assert_eq!(stage.openai_generation_queue_capacity, None);
+    assert_eq!(
+        stage.openai_adaptive_generation_concurrency,
+        defaults.adaptive_generation_min_concurrency.is_some()
+    );
     assert_eq!(
         stage.openai_generation_admission_timeout_secs,
         defaults.generation_admission_timeout_secs
     );
-    assert_eq!(public.prefill_chunk_size, defaults.prefill_chunk_size);
     assert_eq!(stage.openai_prefill_chunk_size, defaults.prefill_chunk_size);
-    assert_eq!(public.prefill_chunk_policy, defaults.prefill_chunk_policy);
     assert_eq!(
         stage.openai_prefill_chunk_policy,
         defaults.prefill_chunk_policy
     );
     assert_eq!(
-        public.prefill_adaptive_start,
-        defaults.prefill_adaptive_start
-    );
-    assert_eq!(
         stage.openai_prefill_adaptive_start,
         defaults.prefill_adaptive_start
     );
-    assert_eq!(public.prefill_adaptive_step, defaults.prefill_adaptive_step);
     assert_eq!(
         stage.openai_prefill_adaptive_step,
         defaults.prefill_adaptive_step
     );
-    assert_eq!(public.prefill_adaptive_max, defaults.prefill_adaptive_max);
     assert_eq!(
         stage.openai_prefill_adaptive_max,
         defaults.prefill_adaptive_max
-    );
-    assert_eq!(
-        public.prefill_adaptive_target_ms,
-        defaults.prefill_adaptive_target_ms
     );
     assert_eq!(
         stage.openai_prefill_adaptive_target_ms,
@@ -74,13 +83,10 @@ fn standalone_frontends_use_skippy_defaults_for_every_exposed_tuning_control() {
         stage.downstream_connect_timeout_secs,
         defaults.downstream_connect_timeout_secs
     );
-    assert_eq!(public.openai_guardrails, OpenAiGuardrailsCliMode::Disabled);
     assert_eq!(
         stage.openai_speculative_window,
         skippy_config::local_serving::DRAFT_MODEL_TOKENS
     );
-    assert_eq!(public.ctx_size, None);
-    assert_eq!(public.n_gpu_layers, None);
 }
 
 #[test]
