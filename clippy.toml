@@ -1,2 +1,5 @@
 cognitive-complexity-threshold = 20
 too-many-lines-threshold = 200
+disallowed-methods = [
+    { path = "skippy_offload::device::__adaptive_pause_seal::mint_for_adaptive_pause", reason = "mint AdaptivePauseToken only via AdaptiveBlockSession::pause_token in skippy-scheduler" },
+]
