@@ -522,7 +522,10 @@ fn encode_s8_rows_bytes_into(
         .checked_add(4)
         .ok_or_else(|| invalid_data("S8 row byte count overflow"))?;
     checked_wire_bytes(rows, row_bytes)?;
-    let row_f32_bytes = shape.columns * std::mem::size_of::<f32>();
+    let row_f32_bytes = shape
+        .columns
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| invalid_data("decoded activation byte count overflow"))?;
 
     for row in f32_bytes.chunks_exact(row_f32_bytes) {
         let max_abs = row.as_chunks::<4>().0.iter().fold(0.0_f32, |acc, chunk| {
@@ -985,6 +988,21 @@ mod tests {
             decode_activation(StageActivationCodec::S8RowF32RneV1, s8_wire_too_large, &[]),
             "activation payload byte count exceeds maximum",
         );
+
+        let zero_rows_wide_columns = ActivationShape::new(0, 0, 1_usize << (usize::BITS - 2));
+        for codec in [
+            StageActivationCodec::S8RowF32RneV1,
+            StageActivationCodec::Fp8E4m3RowF32RneV1,
+            StageActivationCodec::Fp8E5m2RowF32RneV1,
+            StageActivationCodec::Fp8E4m3Block32E8m0RneV1,
+        ] {
+            let mut prefix = vec![0xA5, 0x5A];
+            assert_invalid(
+                encode_activation_f32_bytes_into(codec, zero_rows_wide_columns, &[], &mut prefix),
+                "decoded activation byte count overflow",
+            );
+            assert_eq!(prefix, vec![0xA5, 0x5A]);
+        }
     }
 
     #[test]

@@ -343,7 +343,10 @@ pub(super) fn encode_rows_f32_bytes_into(
     let expected = row_encoded_len(shape)?;
     out.reserve(expected);
     let decoded = format.values();
-    let row_f32_bytes = shape.columns * std::mem::size_of::<f32>();
+    let row_f32_bytes = shape
+        .columns
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| invalid_data("decoded activation byte count overflow"))?;
     for row in bytes.chunks_exact(row_f32_bytes) {
         let max_abs = max_abs_f32_bytes(row);
         let scale = if max_abs == 0.0 {
@@ -401,7 +404,10 @@ pub(super) fn encode_blocks_f32_bytes_into(
     let expected = block_encoded_len(shape)?;
     out.reserve(expected);
     let decoded = format.values();
-    let row_f32_bytes = shape.columns * std::mem::size_of::<f32>();
+    let row_f32_bytes = shape
+        .columns
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| invalid_data("decoded activation byte count overflow"))?;
     let block_f32_bytes = BLOCK_VALUES * std::mem::size_of::<f32>();
     for row in bytes.chunks_exact(row_f32_bytes) {
         let scales_start = out.len();

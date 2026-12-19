@@ -714,16 +714,22 @@ impl StageMessageWriteView<'_> {
     pub fn estimated_wire_bytes(&self) -> usize {
         let sampling_bytes = self.sampling.map_or(0, |sampling| {
             STAGE_SAMPLING_CONFIG_BASE_BYTES
-                + sampling.logit_bias.len().min(MAX_STAGE_LOGIT_BIAS) * STAGE_LOGIT_BIAS_WIRE_BYTES
-                + sampling_string_list_wire_bytes(
+                .saturating_add(
+                    sampling.logit_bias.len().min(MAX_STAGE_LOGIT_BIAS)
+                        * STAGE_LOGIT_BIAS_WIRE_BYTES,
+                )
+                .saturating_add(sampling_string_list_wire_bytes(
                     &sampling.dry_sequence_breakers,
                     MAX_STAGE_DRY_SEQUENCE_BREAKERS,
-                )
-                + sampling_string_list_wire_bytes(&sampling.samplers, MAX_STAGE_SAMPLERS)
+                ))
+                .saturating_add(sampling_string_list_wire_bytes(
+                    &sampling.samplers,
+                    MAX_STAGE_SAMPLERS,
+                ))
         });
-        let chat_metadata_bytes = self
-            .chat_sampling_metadata
-            .map_or(0, |metadata| std::mem::size_of::<u32>() + metadata.len());
+        let chat_metadata_bytes = self.chat_sampling_metadata.map_or(0, |metadata| {
+            std::mem::size_of::<u32>().saturating_add(metadata.len())
+        });
         let trace_context_bytes = self
             .trace_context
             .map_or(0, |_| STAGE_TRACE_CONTEXT_WIRE_BYTES);
@@ -733,7 +739,11 @@ impl StageMessageWriteView<'_> {
             .saturating_add(trace_context_bytes)
             .saturating_add(self.payload_wire_bytes())
             .saturating_add(if self.kind == WireMessageKind::PrefillReadout {
-                4 + 4 * self.readout_tokens.len()
+                std::mem::size_of::<u32>().saturating_add(
+                    self.readout_tokens
+                        .len()
+                        .saturating_mul(std::mem::size_of::<i32>()),
+                )
             } else {
                 0
             })
@@ -892,8 +902,9 @@ fn sampling_string_list_wire_bytes(values: &[String], maximum_count: usize) -> u
     values
         .iter()
         .take(maximum_count)
-        .map(|value| std::mem::size_of::<u32>() + value.len())
-        .sum()
+        .fold(0usize, |acc, value| {
+            acc.saturating_add(std::mem::size_of::<u32>().saturating_add(value.len()))
+        })
 }
 
 #[derive(Debug, Clone, PartialEq)]
