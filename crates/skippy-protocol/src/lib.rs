@@ -24,13 +24,16 @@ pub use admission::{
     StageAdmissionSidecar, StageAdmissionSidecarKind,
 };
 pub use config::{
-    ActivationDType, ActivationDescriptor, ActivationLayout, BatchConfig, BatchMixing,
-    BatchPolicyKind, CachePersistencePolicy, CheckpointAlign, FlashAttentionType, GlmDsaPolicy,
-    HostExpertLayers, HostExpertPolicy, L3RecordFormat, LoadMode, LowWaterPercent, ModelDiskBudget,
-    PeerConfig, PrefillChunk, PrefillPrompts, PrefillWait, SampleThreads, ShutdownFlushPolicy,
-    SplitMode, StageActivationCodec, StageActivationCodecPolicy, StageConfig, StageDevice,
-    StageIdentity, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode, StageKvRetention,
-    StagePrefillAdmission, StageTopology, StageTopologyEntry, TurnPersistenceTrigger, WaitSessions,
+    ActivationDType, ActivationDescriptor, ActivationLayout, AdaptiveBlockMode, BatchConfig,
+    BatchMixing, BatchPolicyKind, CachePersistencePolicy, CheckpointAlign, FlashAttentionType,
+    GlmDsaPolicy, HostExpertLayers, HostExpertPolicy, KvLazyClear, KvPageRelease, KvRowAttention,
+    L3RecordFormat, LoadMode, LowWaterPercent, ModelDiskBudget, PeerConfig, PrefillChunk,
+    PrefillPrompts, PrefillWait, SampleThreads, SchedulerSafeMode, SharedDraftPolicy,
+    SharedVerifyPolicy, ShutdownFlushPolicy, SplitMode, StageActivationCodec,
+    StageActivationCodecPolicy, StageConfig, StageDevice, StageIdentity, StageKvCacheCodec,
+    StageKvCacheConfig, StageKvCacheMode, StageKvRetention, StageLayerRange, StagePrefillAdmission,
+    StageSpeculativePolicy, StageTopology, StageTopologyEntry, TurnPersistenceTrigger,
+    WaitSessions,
 };
 pub use messages::{
     AckMessage, DecodeTokenMessage, ErrorMessage, FinalPrefillChunkMessage, MessageBase,

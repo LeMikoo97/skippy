@@ -8,8 +8,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use skippy_scheduler::step_plan::{
-    CaptureMode, ChunkGrid, ChunkOffer, DecodeRows, GeneratingRequest, MinChunk, StepClass,
-    StepCostModel, StepLimits, StepPolicy, StepShape, StepTokens, StepView, WaitingPrompt,
+    CaptureMode, ChunkGrid, ChunkOffer, DecodeRows, GeneratingRequest, GenerationMode, MinChunk,
+    StepClass, StepCostModel, StepLimits, StepPolicy, StepShape, StepTokens, StepView,
+    WaitingPrompt,
 };
 
 /// One request a lane sends.
@@ -162,6 +163,7 @@ pub fn simulate_steps(
         min_chunk: MinChunk::new(NonZeroUsize::new(config.min_chunk).ok_or("min chunk")?),
         pool_room_tokens: None,
         max_prompts: None,
+        verify_batch: None,
     };
     let mut report = StepSimReport::default();
     let mut now = Duration::ZERO;
@@ -192,6 +194,8 @@ pub fn simulate_steps(
         let deepest = view.deepest_context();
         let shape = StepShape {
             decode_rows,
+            verify_requests: 0,
+            verify_rows: 0,
             prompt_tokens: plan.prompt_tokens(),
             prompts: plan.chunks().len(),
             deepest_context: deepest,
@@ -316,6 +320,7 @@ impl Rows {
                         context_tokens: active.request.restored
                             + active.request.prompt_tokens
                             + produced as usize,
+                        mode: GenerationMode::Serial,
                     });
                     rows.generating_at.push(index);
                 }

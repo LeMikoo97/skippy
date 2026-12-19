@@ -52,37 +52,29 @@ enqueue-time score and is emitted as stale-fallback telemetry. New arrivals may
 re-rank the remaining queue. This request radix is scheduling-only and never
 changes unified-cache recency.
 
-## ANE work-unit planning (`ane_plan`)
+## Speculative scheduling and adaptive block sizing
 
-`skippy_scheduler::ane_plan` provides a runtime-independent (std-only) seam for
-scheduling heterogeneous Apple Neural Engine dispatches across models and worker
-pools:
+- **`step_plan` verify windows:** `GeneratingRequest` carries a typed
+  `GenerationMode` (`SingleToken` or `VerifyWindow`), `StepLimits` carries
+  `VerifyBatchCapability`, `StepShape` tracks `verify_requests` and
+  `verify_rows`, and `StepCostTerms::per_verify_row` prices verification rows
+  without altering single-token plans when `verify_rows == 0`.
+- **Typed speculative policies (`speculative`):** `SpeculativeBlockPolicy`
+  holds instance-owned cost regression, per-position conditional acceptance,
+  and 8-window-per-lane cohort width alignment (no process-global `OnceLock`
+  registries). `AdaptiveBlockSession` tracks per-request load epochs and
+  probes (`limit == 0` is a strict no-op; load transitions preserve acceptance
+  while skipping cross-load timings). `DraftPlan::new` plans ragged multi-lane
+  draft batches, `VerifyBatchSelection::select_with_singleton_skip` selects
+  equal-width verify batches with starvation-free singleton-head skipping and
+  per-session FIFO ordering, and `speculative_gather_window` caps speculative
+  coalescing waits at 300 microseconds.
 
-- `AneView` / `AnePlan`: checked constructors that enforce slot capacity,
-  per-model exclusivity, per-model concurrency caps, and CPU fallback
-  eligibility by construction.
-- `AneCostModel`: `FixedAneCost` and `OnlineAneCost` (recursive least squares
-  with directional forgetting and per-direction covariance bounds), plus
-  lock-free `SharedAneCostTerms` and `AneHostMetrics`.
-- `AnePolicy`: `LatencyBoundedAnePolicy` (priority, warm affinity, shortest
-  predicted runtime, starvation aging, contention capping, and CPU fallback
-  shedding) and `WorkBalancedAnePolicy` (longest-processing-time-first placement
-  and `assign_workers` for independent parallel batches).
+## ANE work-unit planning and coordinator (`ane_plan`, `ane_scheduler`)
 
-Consumers that need only `ane_plan` can depend on `skippy-scheduler` with
-`default-features = false`, avoiding the native runtime dependency.
-
-## Runtime ANE coordinator (`ane_scheduler`)
-
-`skippy_scheduler::ane_scheduler` provides the shared [`AneScheduler`] runtime
-coordinator built on `ane_plan`:
-
-- Coordinates ANE slots across independent callers and models via RAII
-  `AneGrant` leases (`Drop` observes elapsed wall time into `AneCostModel` and
-  `AnePolicy` and wakes waiting callers, even on cancellation or unwind).
-- Supports synchronous non-blocking ticks (`try_schedule_sync`), synchronous
-  blocking waits (`schedule_blocking`), async waits (`schedule_async` under the
-  `ane-async` feature), and multi-worker batch partitioning (`plan_batches`).
+Re-exported from `skippy-ane-scheduler` (built on the generic `skippy-offload`
+crate) so callers depending on `skippy-scheduler::ane_plan` or
+`skippy-scheduler::ane_scheduler` share the single offload implementation.
 
 ## License
 

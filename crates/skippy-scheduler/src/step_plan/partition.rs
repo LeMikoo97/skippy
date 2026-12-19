@@ -230,12 +230,7 @@ fn effective_stall_cap_for(
                 return cfg.min_step_cap;
             }
             let decode_ms = cost
-                .predict(&StepShape {
-                    decode_rows: g,
-                    prompt_tokens: 0,
-                    prompts: 0,
-                    deepest_context,
-                })
+                .predict(&StepShape::decode_only(g, deepest_context))
                 .as_secs_f64()
                 * 1_000.0;
             let min_ms = cfg.min_step_cap.as_secs_f64() * 1_000.0;
@@ -304,7 +299,9 @@ fn plan_capture_from_view(
         return Ok(None);
     }
     let no_prompt_offers = view.waiting().iter().all(|prompt| prompt.offer.is_none());
-    let generating_active = !view.generating().is_empty();
+    let direct_generating = !view.generating().is_empty();
+    let off_primary_cycling = view.engine().off_primary_cycling;
+    let generating_active = direct_generating || off_primary_cycling;
     if (!no_prompt_offers || (generating_active && last_step_stalled_decode))
         && !captures
             .iter()
@@ -320,7 +317,17 @@ fn plan_capture_from_view(
         let predicted = cost.predict_capture(&CacheCaptureShape {
             bytes: offer.bytes.get(),
         });
-        let admit = is_shutdown || !generating_active || predicted <= effective_stall_cap;
+        let admit = if is_shutdown {
+            true
+        } else if direct_generating {
+            predicted <= effective_stall_cap
+        } else if off_primary_cycling {
+            view.engine()
+                .next_verify_wave_eta
+                .is_some_and(|eta| predicted <= eta)
+        } else {
+            true
+        };
         admit.then_some(predicted)
     };
     let Some((selected_idx, predicted)) = captures
@@ -401,7 +408,8 @@ impl CacheCapturePolicy {
         else {
             return Ok(None);
         };
-        self.last_step_stalled_decode = !view.generating().is_empty();
+        self.last_step_stalled_decode =
+            !view.generating().is_empty() || view.engine().off_primary_cycling;
         Ok(Some(decision))
     }
 
@@ -504,7 +512,8 @@ impl SetupAwarePartition {
             return Ok(None);
         };
         self.last_effective_stall_cap = cap;
-        self.last_step_stalled_decode = !view.generating().is_empty();
+        self.last_step_stalled_decode =
+            !view.generating().is_empty() || view.engine().off_primary_cycling;
         if let Some(max_hold) = self.params.max_hold {
             self.holds.update(view, &decision.plan, max_hold);
         }
@@ -790,8 +799,32 @@ impl<'v, 'c> Planner<'v, 'c> {
         order
     }
 
+    fn generation_shape(&self, rows: usize) -> StepShape {
+        if rows == 0 {
+            return StepShape::decode_only(0, self.deepest);
+        }
+        if rows == self.view.generating().len() {
+            StepShape::decode_only(self.view.serial_decode_rows(), self.deepest)
+                .with_verify(self.view.verify_requests(), self.view.verify_rows())
+        } else {
+            StepShape::decode_only(rows, self.deepest)
+        }
+    }
+
     fn price(&self, rows: usize, tokens: usize, prompts: usize) -> MixOrSplit {
-        MixOrSplit::price(self.cost, rows, tokens, prompts, self.deepest)
+        if rows > 0 && rows == self.view.generating().len() {
+            MixOrSplit::price_with_verify(
+                self.cost,
+                self.view.serial_decode_rows(),
+                self.view.verify_requests(),
+                self.view.verify_rows(),
+                tokens,
+                prompts,
+                self.deepest,
+            )
+        } else {
+            MixOrSplit::price(self.cost, rows, tokens, prompts, self.deepest)
+        }
     }
 
     fn mixing_pays(&self, price: &MixOrSplit) -> bool {
@@ -834,10 +867,7 @@ impl<'v, 'c> Planner<'v, 'c> {
         if rows == 0 {
             return 0.0;
         }
-        Self::millis(
-            self.cost
-                .predict(&StepShape::decode_only(rows, self.deepest)),
-        )
+        Self::millis(self.cost.predict(&self.generation_shape(rows)))
     }
 
     fn step_cap_for(&self, g: usize) -> Duration {
@@ -945,10 +975,15 @@ impl<'v, 'c> Planner<'v, 'c> {
     /// Prompt tokens the step's rows and tokens leave for chunks.
     fn room(&self, decode_rows: usize) -> (usize, usize) {
         let limits = self.view.limits();
-        let tokens = limits.step_tokens.get().saturating_sub(decode_rows);
-        let tokens = limits
-            .pool_room_tokens
-            .map_or(tokens, |room| tokens.min(room.saturating_sub(decode_rows)));
+        let decode_tokens = if decode_rows > 0 && decode_rows == self.view.generating().len() {
+            self.view.generation_rows()
+        } else {
+            decode_rows
+        };
+        let tokens = limits.step_tokens.get().saturating_sub(decode_tokens);
+        let tokens = limits.pool_room_tokens.map_or(tokens, |room| {
+            tokens.min(room.saturating_sub(decode_tokens))
+        });
         let rows = limits.lanes.get().saturating_sub(decode_rows);
         let rows = limits
             .max_prompts
@@ -1716,7 +1751,7 @@ impl<'v, 'c> Planner<'v, 'c> {
         if g == 0 {
             return false;
         }
-        let decode = self.cost.predict(&StepShape::decode_only(g, self.deepest));
+        let decode = self.cost.predict(&self.generation_shape(g));
         self.view
             .generating()
             .iter()
@@ -1761,7 +1796,7 @@ impl<'v, 'c> Planner<'v, 'c> {
         Ok(StepDecision {
             class: StepClass::DecodeOnly,
             plan,
-            predicted: self.cost.predict(&StepShape::decode_only(g, self.deepest)),
+            predicted: self.cost.predict(&self.generation_shape(g)),
             predicted_stall: Duration::ZERO,
             shrunk,
         })

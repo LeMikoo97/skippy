@@ -658,6 +658,266 @@ impl From<SampleThreads> for Option<u32> {
     }
 }
 
+/// Whether KV cells are zeroed lazily as the pool's high-water mark advances.
+/// Legacy `null` and `true` both map to [`Self::Auto`]; `false` maps to [`Self::Disabled`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "Option<bool>", into = "Option<bool>")]
+pub enum KvLazyClear {
+    #[default]
+    Auto,
+    Disabled,
+}
+
+impl KvLazyClear {
+    pub const fn as_bool_override(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::Disabled => Some(false),
+        }
+    }
+}
+
+impl From<Option<bool>> for KvLazyClear {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(false) => Self::Disabled,
+            None | Some(true) => Self::Auto,
+        }
+    }
+}
+
+impl From<KvLazyClear> for Option<bool> {
+    fn from(value: KvLazyClear) -> Self {
+        value.as_bool_override()
+    }
+}
+
+/// Whether freed KV cell pages are returned to the OS where host-visible.
+/// Legacy `null` and `true` both map to [`Self::Auto`]; `false` maps to [`Self::Disabled`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "Option<bool>", into = "Option<bool>")]
+pub enum KvPageRelease {
+    #[default]
+    Auto,
+    Disabled,
+}
+
+impl KvPageRelease {
+    pub const fn as_bool_override(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::Disabled => Some(false),
+        }
+    }
+}
+
+impl From<Option<bool>> for KvPageRelease {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(false) => Self::Disabled,
+            None | Some(true) => Self::Auto,
+        }
+    }
+}
+
+impl From<KvPageRelease> for Option<bool> {
+    fn from(value: KvPageRelease) -> Self {
+        value.as_bool_override()
+    }
+}
+
+/// Whether a unified KV pool is read through per-owner row lists where supported.
+/// Legacy `null` and `true` both map to [`Self::Auto`]; `false` maps to [`Self::Disabled`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "Option<bool>", into = "Option<bool>")]
+pub enum KvRowAttention {
+    #[default]
+    Auto,
+    Disabled,
+}
+
+impl KvRowAttention {
+    pub const fn as_bool_override(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::Disabled => Some(false),
+        }
+    }
+}
+
+impl From<Option<bool>> for KvRowAttention {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(false) => Self::Disabled,
+            None | Some(true) => Self::Auto,
+        }
+    }
+}
+
+impl From<KvRowAttention> for Option<bool> {
+    fn from(value: KvRowAttention) -> Self {
+        value.as_bool_override()
+    }
+}
+
+/// Validated half-open layer range `[start, end)` or full-model sentinel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageLayerRange {
+    Full,
+    Slice { start: u32, end: NonZeroU32 },
+}
+
+impl StageLayerRange {
+    pub const fn from_bounds(layer_start: u32, layer_end: u32) -> Option<Self> {
+        if layer_start == 0 && layer_end == 0 {
+            return Some(Self::Full);
+        }
+        match NonZeroU32::new(layer_end) {
+            Some(end) if layer_start < end.get() => Some(Self::Slice {
+                start: layer_start,
+                end,
+            }),
+            _ => None,
+        }
+    }
+
+    pub const fn start(self) -> u32 {
+        match self {
+            Self::Full => 0,
+            Self::Slice { start, .. } => start,
+        }
+    }
+
+    pub const fn end(self) -> Option<NonZeroU32> {
+        match self {
+            Self::Full => None,
+            Self::Slice { end, .. } => Some(end),
+        }
+    }
+}
+
+/// Whether compatible causal speculative verification windows coalesce across sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SharedVerifyPolicy {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
+impl SharedVerifyPolicy {
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        if value == Some("0") {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+/// Whether ready in-band draft lanes coalesce into shared draft forwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SharedDraftPolicy {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
+impl SharedDraftPolicy {
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        if value == Some("0") {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+/// Whether DFlash draft block lengths adapt from measured throughput or stay pinned at max.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdaptiveBlockMode {
+    #[default]
+    Adaptive,
+    FixedMax,
+}
+
+impl AdaptiveBlockMode {
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        if value == Some("0") {
+            Self::FixedMax
+        } else {
+            Self::Adaptive
+        }
+    }
+
+    pub const fn is_adaptive(self) -> bool {
+        matches!(self, Self::Adaptive)
+    }
+}
+
+/// Whether the iteration scheduler runs in single-lane safe mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchedulerSafeMode {
+    #[default]
+    Normal,
+    Safe,
+}
+
+impl SchedulerSafeMode {
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("1") => Self::Safe,
+            Some(v)
+                if v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+                    || v.eq_ignore_ascii_case("on") =>
+            {
+                Self::Safe
+            }
+            _ => Self::Normal,
+        }
+    }
+
+    pub const fn is_safe(self) -> bool {
+        matches!(self, Self::Safe)
+    }
+}
+
+/// Optional per-stage overrides for speculative wave scheduling and safe mode.
+/// Unset fields resolve once at scheduler startup from process environment defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageSpeculativePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_verify: Option<SharedVerifyPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_draft: Option<SharedDraftPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_block_mode: Option<AdaptiveBlockMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_mode: Option<SchedulerSafeMode>,
+}
+
+impl StageSpeculativePolicy {
+    pub const fn is_default(&self) -> bool {
+        self.shared_verify.is_none()
+            && self.shared_draft.is_none()
+            && self.adaptive_block_mode.is_none()
+            && self.safe_mode.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageConfig {
@@ -763,18 +1023,17 @@ pub struct StageConfig {
     #[serde(default)]
     pub kv_pool_tokens: Option<NonZeroU32>,
     /// Zero KV cells as the pool's high-water mark advances rather than all at
-    /// load. None and true are lazy wherever the cache supports it.
+    /// load. Legacy `null` and `true` both normalize to [`KvLazyClear::Auto`].
     #[serde(default)]
-    pub kv_lazy_clear: Option<bool>,
-    /// Hand the pages of free KV cells back to the system. None and true
-    /// release wherever the pool's memory is host-visible.
+    pub kv_lazy_clear: KvLazyClear,
+    /// Hand the pages of free KV cells back to the system. Legacy `null` and
+    /// `true` both normalize to [`KvPageRelease::Auto`].
     #[serde(default)]
-    pub kv_release_pages: Option<bool>,
-    /// Read a unified pool through per-owner row lists. None and true use
-    /// them wherever the backend supports it; false keeps ordinary attention
-    /// over the whole pool.
+    pub kv_release_pages: KvPageRelease,
+    /// Read a unified pool through per-owner row lists. Legacy `null` and
+    /// `true` both normalize to [`KvRowAttention::Auto`].
     #[serde(default)]
-    pub kv_row_attention: Option<bool>,
+    pub kv_row_attention: KvRowAttention,
     /// Threads that sample the requests of one decode wave.
     #[serde(default)]
     pub sample_threads: SampleThreads,
@@ -827,9 +1086,15 @@ pub struct StageConfig {
     /// `local`: the stage trusts the tier its coordinator stamps.
     #[serde(default)]
     pub max_request_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "StageSpeculativePolicy::is_default")]
+    pub speculative_policy: StageSpeculativePolicy,
 }
 
 impl StageConfig {
+    pub const fn layer_range(&self) -> Option<StageLayerRange> {
+        StageLayerRange::from_bounds(self.layer_start, self.layer_end)
+    }
+
     /// Whether this stage's plan makes it emit an activation frame for a
     /// downstream stage.
     ///
@@ -1192,6 +1457,28 @@ mod sample_threads_tests {
             serde_json::to_value(capped).unwrap()["sample_threads"],
             serde_json::json!(6)
         );
+    }
+
+    #[test]
+    fn kv_policy_flags_keep_legacy_wire_format_and_normalize_true_to_auto() {
+        let mut stage = serde_json::to_value(StageConfig::default()).unwrap();
+        assert!(stage["kv_lazy_clear"].is_null());
+        assert!(stage["kv_release_pages"].is_null());
+        assert!(stage["kv_row_attention"].is_null());
+        assert!(stage.get("speculative_policy").is_none());
+
+        stage["kv_lazy_clear"] = true.into();
+        stage["kv_release_pages"] = false.into();
+        stage["kv_row_attention"] = true.into();
+        let parsed: StageConfig = serde_json::from_value(stage).unwrap();
+        assert_eq!(parsed.kv_lazy_clear, super::KvLazyClear::Auto);
+        assert_eq!(parsed.kv_release_pages, super::KvPageRelease::Disabled);
+        assert_eq!(parsed.kv_row_attention, super::KvRowAttention::Auto);
+
+        let reserialized = serde_json::to_value(parsed).unwrap();
+        assert!(reserialized["kv_lazy_clear"].is_null());
+        assert_eq!(reserialized["kv_release_pages"], serde_json::json!(false));
+        assert!(reserialized["kv_row_attention"].is_null());
     }
 }
 

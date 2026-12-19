@@ -662,9 +662,9 @@ mod identity_completeness_tests {
             kv_unified: None,
             swa_full: None,
             kv_pool_tokens: None,
-            kv_lazy_clear: None,
-            kv_release_pages: None,
-            kv_row_attention: None,
+            kv_lazy_clear: skippy_protocol::KvLazyClear::Auto,
+            kv_release_pages: skippy_protocol::KvPageRelease::Auto,
+            kv_row_attention: skippy_protocol::KvRowAttention::Auto,
             sample_threads: SampleThreads::Auto,
             prefill_coalesce_max_ms: None,
             batch: Default::default(),
@@ -678,6 +678,7 @@ mod identity_completeness_tests {
             upstream: None,
             downstream: None,
             max_request_tier: None,
+            speculative_policy: Default::default(),
         }
     }
 
@@ -1033,9 +1034,9 @@ mod identity_stability_tests {
             kv_unified: None,
             swa_full: None,
             kv_pool_tokens: None,
-            kv_lazy_clear: None,
-            kv_release_pages: None,
-            kv_row_attention: None,
+            kv_lazy_clear: skippy_protocol::KvLazyClear::Auto,
+            kv_release_pages: skippy_protocol::KvPageRelease::Auto,
+            kv_row_attention: skippy_protocol::KvRowAttention::Auto,
             sample_threads: SampleThreads::Auto,
             prefill_coalesce_max_ms: None,
             batch: Default::default(),
@@ -1049,6 +1050,7 @@ mod identity_stability_tests {
             upstream: None,
             downstream: None,
             max_request_tier: None,
+            speculative_policy: Default::default(),
         }
     }
 

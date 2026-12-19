@@ -14,6 +14,7 @@ fn limits() -> StepLimits {
         min_chunk: MinChunk::DEFAULT,
         pool_room_tokens: None,
         max_prompts: None,
+        verify_batch: None,
     }
 }
 
@@ -24,6 +25,7 @@ fn generating(count: usize, context: usize) -> Vec<GeneratingRequest> {
             since_last_token: Duration::from_millis(1),
             output_bound: NonZeroU32::new(128),
             context_tokens: context,
+            mode: GenerationMode::Serial,
         })
         .collect()
 }
@@ -304,6 +306,7 @@ fn the_online_estimator_learns_a_backend_it_was_not_seeded_with() {
         depth_per_decode_row: 1.0,
         depth_per_prompt_token: 0.01,
         per_ubatch: 13.5,
+        per_verify_row: 0.0,
     };
     let truth_cost = FixedStepCost::linear(truth, Ubatch::DEFAULT);
     let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
@@ -312,6 +315,8 @@ fn the_online_estimator_learns_a_backend_it_was_not_seeded_with() {
         let prompts = cases.below(4);
         StepShape {
             decode_rows: cases.below(17),
+            verify_requests: 0,
+            verify_rows: 0,
             prompt_tokens: if prompts == 0 {
                 0
             } else {
@@ -451,12 +456,16 @@ fn a_two_microbatch_mixed_outlier_neither_locks_mixing_out_nor_leaves_the_fit_pr
     let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
     let cliff = StepShape {
         decode_rows: 4,
+        verify_requests: 0,
+        verify_rows: 0,
         prompt_tokens: 512,
         prompts: 1,
         deepest_context: 4_620,
     };
     let single = StepShape {
         decode_rows: 4,
+        verify_requests: 0,
+        verify_rows: 0,
         prompt_tokens: 448,
         prompts: 1,
         deepest_context: 4_620,
@@ -504,6 +513,7 @@ fn qwen38_flash_next_cost() -> FixedStepCost {
             depth_per_decode_row: 0.0,
             depth_per_prompt_token: 0.0,
             per_ubatch: 0.0,
+            per_verify_row: 0.0,
         },
         Ubatch::DEFAULT,
     )
@@ -535,6 +545,7 @@ fn prefill_steps(cost: &dyn StepCostModel, aged: bool) -> (Vec<PrefillStep>, u64
                 since_last_token: now.saturating_sub(last_token),
                 output_bound: NonZeroU32::new(128),
                 context_tokens: 600,
+                mode: GenerationMode::Serial,
             })
             .collect();
         let waiting = [WaitingPrompt {
@@ -560,6 +571,8 @@ fn prefill_steps(cost: &dyn StepCostModel, aged: bool) -> (Vec<PrefillStep>, u64
         };
         let took = cost.predict(&StepShape {
             decode_rows,
+            verify_requests: 0,
+            verify_rows: 0,
             prompt_tokens: decision.plan.prompt_tokens(),
             prompts: decision.plan.chunks().len(),
             deepest_context: view.deepest_context(),
@@ -727,6 +740,7 @@ fn qwen38_flash_next_burst_avoids_prefill_starvation_and_d1_stranding() {
                         since_last_token: sim_now.saturating_sub(last_token),
                         output_bound: NonZeroU32::new(128),
                         context_tokens: 524 + produced as usize,
+                        mode: GenerationMode::Serial,
                     });
                     gen_lanes.push(lane_idx);
                 }
@@ -774,6 +788,8 @@ fn qwen38_flash_next_burst_avoids_prefill_starvation_and_d1_stranding() {
         }
         let took = cost.predict(&StepShape {
             decode_rows,
+            verify_requests: 0,
+            verify_rows: 0,
             prompt_tokens: decision.plan.prompt_tokens(),
             prompts: decision.plan.chunks().len(),
             deepest_context: view.deepest_context(),
@@ -1084,6 +1100,7 @@ fn a_separate_progress_step_takes_a_whole_microbatch_only_when_it_is_cheaper_per
             depth_per_decode_row: 0.0,
             depth_per_prompt_token: 0.0,
             per_ubatch: 0.0,
+            per_verify_row: 0.0,
         },
         Ubatch::DEFAULT,
     );
@@ -1176,6 +1193,8 @@ fn a_learning_model_runs_four_mixed_steps_before_its_mixing_price_is_believed() 
     assert_eq!(class(&mut policy, &mut online), StepClass::Mixed);
     let mixed = StepShape {
         decode_rows: 4,
+        verify_requests: 0,
+        verify_rows: 0,
         prompt_tokens: 524,
         prompts: 1,
         deepest_context: 524,
@@ -1199,6 +1218,8 @@ fn large_chunk_mixing_overhead_attributes_to_tokens_without_locking_out_small_su
             &mut q38_online,
             StepShape {
                 decode_rows: 3,
+                verify_requests: 0,
+                verify_rows: 0,
                 prompt_tokens: 256,
                 prompts: 1,
                 deepest_context: 512,
@@ -1234,6 +1255,8 @@ fn large_chunk_mixing_overhead_attributes_to_tokens_without_locking_out_small_su
         (
             StepShape {
                 decode_rows: 16,
+                verify_requests: 0,
+                verify_rows: 0,
                 prompt_tokens: 256,
                 prompts: 1,
                 deepest_context: 512,
@@ -1257,6 +1280,110 @@ fn large_chunk_mixing_overhead_attributes_to_tokens_without_locking_out_small_su
         .unwrap();
     assert_eq!(suffix_decision.class, StepClass::Mixed);
     assert_eq!(suffix_decision.plan.prompt_tokens(), 7);
+}
+
+#[test]
+fn verify_window_scales_auto_stall_cap_and_reserves_step_tokens() {
+    let serial_gens: Vec<_> = (0..2)
+        .map(|_| GeneratingRequest {
+            produced: 16,
+            since_last_token: Duration::from_millis(1),
+            output_bound: NonZeroU32::new(128),
+            context_tokens: 4_096,
+            mode: GenerationMode::Serial,
+        })
+        .collect();
+    let verify_gens: Vec<_> = (0..2)
+        .map(|_| GeneratingRequest {
+            produced: 16,
+            since_last_token: Duration::from_millis(1),
+            output_bound: NonZeroU32::new(128),
+            context_tokens: 4_096,
+            mode: GenerationMode::VerifyWindow(
+                VerifyWindow::new(16, CohortAlignGroup::new(1)).unwrap(),
+            ),
+        })
+        .collect();
+    let tight_limits = StepLimits {
+        step_tokens: StepTokens::new(n(40)),
+        verify_batch: Some(VerifyBatchCapability {
+            max_lanes: n(4),
+            max_tokens: n(64),
+        }),
+        ..limits()
+    };
+    // Two verify windows consume 32 tokens; a 16-token prompt chunk exceeds 40.
+    let waiting = [prompt(0, 16, 16)];
+    let verify_view = StepView::new(&verify_gens, &waiting, tight_limits).unwrap();
+    assert_eq!(verify_view.verify_requests(), 2);
+    assert_eq!(verify_view.verify_rows(), 32);
+    assert_eq!(
+        StepPlan::new(
+            &verify_view,
+            DecodeRows::All,
+            vec![PlannedChunk {
+                prompt: 0,
+                tokens: n(16),
+            }],
+            Vec::new(),
+        ),
+        Err(PlanError::OverStepTokens)
+    );
+
+    // StallCap::Auto scales from the higher verify-window decode cost.
+    let cost = FixedStepCost::GB10_QWEN35_4B;
+    let serial_view = StepView::new(&serial_gens, &waiting, limits()).unwrap();
+    let verify_wide_view = StepView::new(&verify_gens, &waiting, limits()).unwrap();
+    let mut serial_policy = SetupAwarePartition::new(PartitionParams::shortest_first());
+    let mut verify_policy = SetupAwarePartition::new(PartitionParams::shortest_first());
+    let serial_decision = serial_policy.plan(&serial_view, &cost).unwrap();
+    let verify_decision = verify_policy.plan(&verify_wide_view, &cost).unwrap();
+    assert!(verify_decision.predicted > serial_decision.predicted);
+}
+
+#[test]
+fn verify_window_rejects_under_two_tokens_and_overflow() {
+    let group = CohortAlignGroup::new(7);
+    assert!(VerifyWindow::new(0, group).is_none());
+    assert!(VerifyWindow::new(1, group).is_none());
+    let min_window = VerifyWindow::new(2, group).expect("2-token window is valid");
+    assert_eq!(min_window.window_tokens().get(), 2);
+    assert_eq!(min_window.draft_tokens().get(), 1);
+    assert_eq!(min_window.align_group(), group);
+
+    let from_drafts = VerifyWindow::from_draft_tokens(n(4), group).expect("4 drafts + 1 anchor");
+    assert_eq!(from_drafts.window_tokens().get(), 5);
+    assert_eq!(from_drafts.draft_tokens().get(), 4);
+    assert!(VerifyWindow::from_draft_tokens(NonZeroUsize::MAX, group).is_none());
+}
+
+#[test]
+fn online_step_cost_converges_on_verify_window_rows() {
+    let truth = StepCostTerms {
+        per_verify_row: 1.75,
+        ..StepCostTerms::GB10_QWEN35_4B
+    };
+    let truth_model = FixedStepCost::linear(truth, Ubatch::DEFAULT);
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+
+    for step in 0..80usize {
+        let shape = if step % 3 == 0 {
+            StepShape::decode_only(2, 2_048)
+        } else {
+            let width = if step % 2 == 0 { 8 } else { 16 };
+            StepShape::decode_only(0, 2_048).with_verify(2, 2 * width)
+        };
+        let actual = truth_model.predict(&shape);
+        online.observe(&shape, actual);
+    }
+
+    let probe = StepShape::decode_only(0, 2_048).with_verify(2, 24);
+    let expected_ms = truth_model.predict(&probe).as_secs_f64() * 1_000.0;
+    let predicted_ms = online.predict(&probe).as_secs_f64() * 1_000.0;
+    assert!(
+        (predicted_ms - expected_ms).abs() < 1.5,
+        "expected OnlineStepCost verify prediction {predicted_ms:.2}ms near {expected_ms:.2}ms"
+    );
 }
 
 fn capture_offer(
@@ -1646,6 +1773,67 @@ fn online_step_cost_learns_cache_io_and_compares_restore_against_prefill() {
     assert!(fixed.restore_beats_prefill(&fast_restore, 512, 512));
     assert!(!fixed.restore_beats_prefill(&slow_restore, 512, 512));
     assert!(!fixed.restore_beats_prefill(&fast_restore, 0, 0));
+}
+
+#[test]
+fn off_primary_cycling_gates_non_shutdown_cache_captures_by_wave_eta() {
+    let cost = FixedStepCost::GB10_QWEN35_4B;
+    let background = [capture_offer(
+        1,
+        16,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let shutdown = [capture_offer(
+        1,
+        16,
+        CacheCaptureUrgency::Shutdown,
+        CacheCaptureKind::Full,
+    )];
+
+    let mut policy = SetupAwarePartition::new(PartitionParams::shortest_first());
+
+    // Without an ETA budget, active off-primary waves hold background captures.
+    let no_eta_view = StepView::new_with_captures(&[], &[], &background, limits())
+        .unwrap()
+        .with_engine(EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling: true,
+            next_verify_wave_eta: None,
+        });
+    assert!(policy.plan(&no_eta_view, &cost).is_err());
+
+    // Tight ETA holds a capture that exceeds the remaining overlap gap.
+    let tight_eta_view = StepView::new_with_captures(&[], &[], &background, limits())
+        .unwrap()
+        .with_engine(EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling: true,
+            next_verify_wave_eta: Some(Duration::from_micros(100)),
+        });
+    assert!(policy.plan(&tight_eta_view, &cost).is_err());
+
+    // Generous ETA admits a capture that fits cleanly inside the gap.
+    let fit_eta_view = StepView::new_with_captures(&[], &[], &background, limits())
+        .unwrap()
+        .with_engine(EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling: true,
+            next_verify_wave_eta: Some(Duration::from_secs(1)),
+        });
+    let admitted = policy.plan(&fit_eta_view, &cost).unwrap();
+    assert_eq!(admitted.class, StepClass::CacheCapture);
+
+    // Shutdown captures are always admitted even while off-primary waves cycle.
+    let shutdown_view = StepView::new_with_captures(&[], &[], &shutdown, limits())
+        .unwrap()
+        .with_engine(EngineFacts {
+            prefix_hit_ratio: None,
+            off_primary_cycling: true,
+            next_verify_wave_eta: None,
+        });
+    let shutdown_decision = policy.plan(&shutdown_view, &cost).unwrap();
+    assert_eq!(shutdown_decision.class, StepClass::CacheCapture);
 }
 
 #[test]

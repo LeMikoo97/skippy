@@ -111,7 +111,86 @@ impl ChunkOffer {
     }
 }
 
-/// A request generating tokens, with a decode row queued for this step.
+/// Cohort alignment group identifier shared by lanes verifying together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CohortAlignGroup(u64);
+
+impl CohortAlignGroup {
+    pub const DEFAULT: Self = Self(0);
+
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Speculative verification window queued for a generating request.
+///
+/// Always carries at least two tokens (one anchor plus at least one draft).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyWindow {
+    window_tokens: NonZeroUsize,
+    align_group: CohortAlignGroup,
+}
+
+impl VerifyWindow {
+    /// Builds a verify window from total anchor + draft tokens, rejecting `< 2`.
+    pub const fn new(window_tokens: usize, align_group: CohortAlignGroup) -> Option<Self> {
+        if window_tokens < 2 {
+            return None;
+        }
+        match NonZeroUsize::new(window_tokens) {
+            Some(window_tokens) => Some(Self {
+                window_tokens,
+                align_group,
+            }),
+            None => None,
+        }
+    }
+
+    /// Builds a verify window from `draft_tokens`, adding the anchor token.
+    pub const fn from_draft_tokens(
+        draft_tokens: NonZeroUsize,
+        align_group: CohortAlignGroup,
+    ) -> Option<Self> {
+        match draft_tokens.checked_add(1) {
+            Some(window_tokens) => Some(Self {
+                window_tokens,
+                align_group,
+            }),
+            None => None,
+        }
+    }
+
+    pub const fn window_tokens(self) -> NonZeroUsize {
+        self.window_tokens
+    }
+
+    pub const fn draft_tokens(self) -> NonZeroUsize {
+        match NonZeroUsize::new(self.window_tokens.get() - 1) {
+            Some(drafts) => drafts,
+            None => unreachable!(),
+        }
+    }
+
+    pub const fn align_group(self) -> CohortAlignGroup {
+        self.align_group
+    }
+}
+
+/// Whether a generating request queues a single serial token or a speculative
+/// verification window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GenerationMode {
+    #[default]
+    Serial,
+    VerifyWindow(VerifyWindow),
+}
+
+/// A request generating tokens, with a decode row or verify window queued for this step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeneratingRequest {
     /// Tokens it has produced so far.
@@ -123,6 +202,8 @@ pub struct GeneratingRequest {
     pub output_bound: Option<NonZeroU32>,
     /// Tokens in its context.
     pub context_tokens: usize,
+    /// Serial single-token decode or speculative verify window.
+    pub mode: GenerationMode,
 }
 
 impl GeneratingRequest {
@@ -130,6 +211,19 @@ impl GeneratingRequest {
     pub fn remaining(&self) -> Option<u32> {
         self.output_bound
             .map(|bound| bound.get().saturating_sub(self.produced))
+    }
+
+    /// Number of target rows/tokens this request consumes in one step.
+    pub const fn step_rows(&self) -> usize {
+        match self.mode {
+            GenerationMode::Serial => 1,
+            GenerationMode::VerifyWindow(window) => window.window_tokens().get(),
+        }
+    }
+
+    /// Whether this request is currently running a speculative verify window.
+    pub const fn is_verify_window(&self) -> bool {
+        matches!(self.mode, GenerationMode::VerifyWindow(_))
     }
 }
 
@@ -190,6 +284,12 @@ impl Share {
 pub struct EngineFacts {
     /// Rolling share of prompt tokens restored from the prefix cache.
     pub prefix_hit_ratio: Option<Share>,
+    /// Sessions currently cycling off-primary speculative drafting whose next
+    /// verify wave will arrive on the primary device even while
+    /// `view.generating()` is transiently empty.
+    pub off_primary_cycling: bool,
+    /// Predicted time until the next off-primary verify wave arrives, when known.
+    pub next_verify_wave_eta: Option<Duration>,
 }
 
 impl WaitingPrompt {
@@ -207,6 +307,62 @@ pub enum StepMixing {
     Separate,
 }
 
+/// Compatible-width verification lane capacity for one primary forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VerifyWidthCapacity {
+    /// Head verification width exceeds `max_tokens`; run alone as a single lane.
+    SingleOversized,
+    /// Up to `n` equal-width lanes fit within both lane and token budgets.
+    UpToLanes(NonZeroUsize),
+}
+
+impl VerifyWidthCapacity {
+    pub const fn from_lane_count(lanes: usize) -> Self {
+        match NonZeroUsize::new(lanes) {
+            Some(n) => Self::UpToLanes(n),
+            None => Self::SingleOversized,
+        }
+    }
+
+    pub const fn max_lanes(self) -> NonZeroUsize {
+        match self {
+            Self::SingleOversized => NonZeroUsize::MIN,
+            Self::UpToLanes(n) => n,
+        }
+    }
+}
+
+/// Native batch capacity for shared speculative verification windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyBatchCapability {
+    pub max_lanes: NonZeroUsize,
+    pub max_tokens: NonZeroUsize,
+}
+
+impl VerifyBatchCapability {
+    /// Maximum lanes of equal `width` that fit in one shared verify forward.
+    pub const fn max_lanes_for_width(self, width: NonZeroUsize) -> VerifyWidthCapacity {
+        let by_tokens = self.max_tokens.get() / width.get();
+        let capped = if by_tokens < self.max_lanes.get() {
+            by_tokens
+        } else {
+            self.max_lanes.get()
+        };
+        VerifyWidthCapacity::from_lane_count(capped)
+    }
+
+    /// Whether `lanes` windows of equal `width` fit within this capability.
+    pub const fn fits(self, lanes: usize, width: NonZeroUsize) -> bool {
+        if lanes == 0 || lanes > self.max_lanes.get() {
+            return false;
+        }
+        match lanes.checked_mul(width.get()) {
+            Some(total) => total <= self.max_tokens.get(),
+            None => false,
+        }
+    }
+}
+
 /// What one step may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepLimits {
@@ -219,6 +375,8 @@ pub struct StepLimits {
     pub pool_room_tokens: Option<usize>,
     /// The most prompt chunks one step takes, when bounded.
     pub max_prompts: Option<NonZeroUsize>,
+    /// Shared speculative verify batch capability, when supported.
+    pub verify_batch: Option<VerifyBatchCapability>,
 }
 
 /// How urgent a prefix-cache capture is relative to prompt and decode work.
@@ -345,6 +503,40 @@ impl<'a> StepView<'a> {
 
     pub fn generating(&self) -> &'a [GeneratingRequest] {
         self.generating
+    }
+
+    /// Total target rows across all generating requests (1 per serial lane,
+    /// `window_tokens` per active speculative verify window).
+    pub fn generation_rows(&self) -> usize {
+        self.generating
+            .iter()
+            .map(GeneratingRequest::step_rows)
+            .sum()
+    }
+
+    /// Number of serial (non-speculative) generating requests.
+    pub fn serial_decode_rows(&self) -> usize {
+        self.generating
+            .iter()
+            .filter(|request| !request.is_verify_window())
+            .count()
+    }
+
+    /// Number of generating requests queued with a speculative verify window.
+    pub fn verify_requests(&self) -> usize {
+        self.generating
+            .iter()
+            .filter(|request| request.is_verify_window())
+            .count()
+    }
+
+    /// Total target rows across all queued speculative verify windows.
+    pub fn verify_rows(&self) -> usize {
+        self.generating
+            .iter()
+            .filter(|request| request.is_verify_window())
+            .map(GeneratingRequest::step_rows)
+            .sum()
     }
 
     pub fn waiting(&self) -> &'a [WaitingPrompt] {

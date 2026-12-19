@@ -10,6 +10,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepShape {
     pub decode_rows: usize,
+    pub verify_requests: usize,
+    pub verify_rows: usize,
     pub prompt_tokens: usize,
     pub prompts: usize,
     /// The deepest context any row of the step attends over.
@@ -20,6 +22,8 @@ impl StepShape {
     pub const fn decode_only(rows: usize, deepest_context: usize) -> Self {
         Self {
             decode_rows: rows,
+            verify_requests: 0,
+            verify_rows: 0,
             prompt_tokens: 0,
             prompts: 0,
             deepest_context,
@@ -29,14 +33,26 @@ impl StepShape {
     pub const fn prompt_only(prompt_tokens: usize, prompts: usize, deepest_context: usize) -> Self {
         Self {
             decode_rows: 0,
+            verify_requests: 0,
+            verify_rows: 0,
             prompt_tokens,
             prompts,
             deepest_context,
         }
     }
 
+    pub const fn with_verify(mut self, verify_requests: usize, verify_rows: usize) -> Self {
+        self.verify_requests = verify_requests;
+        self.verify_rows = verify_rows;
+        self
+    }
+
+    pub const fn total_generation_rows(self) -> usize {
+        self.decode_rows + self.verify_rows
+    }
+
     pub const fn is_mixed(self) -> bool {
-        self.decode_rows > 0 && self.prompts > 0
+        self.total_generation_rows() > 0 && self.prompts > 0
     }
 
     /// The context depth in units of the 4,096-token prefix the fit was
@@ -226,15 +242,32 @@ impl MixOrSplit {
         prompts: usize,
         deepest: usize,
     ) -> Self {
+        Self::price_with_verify(cost, rows, 0, 0, prompt_tokens, prompts, deepest)
+    }
+
+    pub fn price_with_verify(
+        cost: &dyn StepCostModel,
+        decode_rows: usize,
+        verify_requests: usize,
+        verify_rows: usize,
+        prompt_tokens: usize,
+        prompts: usize,
+        deepest: usize,
+    ) -> Self {
         Self {
             mixed: cost.predict(&StepShape {
-                decode_rows: rows,
+                decode_rows,
+                verify_requests,
+                verify_rows,
                 prompt_tokens,
                 prompts,
                 deepest_context: deepest,
             }),
             prompt_step: cost.predict(&StepShape::prompt_only(prompt_tokens, prompts, deepest)),
-            decode_step: cost.predict(&StepShape::decode_only(rows, deepest)),
+            decode_step: cost.predict(
+                &StepShape::decode_only(decode_rows, deepest)
+                    .with_verify(verify_requests, verify_rows),
+            ),
         }
     }
 
@@ -273,6 +306,8 @@ pub struct StepCostTerms {
     pub depth_per_prompt_token: f64,
     /// Per microbatch of prompt tokens beyond what `fixed` covers.
     pub per_ubatch: f64,
+    /// Residual per-row cost delta for speculative verify rows relative to `per_decode_row`.
+    pub per_verify_row: f64,
 }
 
 impl StepCostTerms {
@@ -288,12 +323,14 @@ impl StepCostTerms {
         depth_per_decode_row: 0.438,
         depth_per_prompt_token: 0.0037,
         per_ubatch: 0.0,
+        per_verify_row: 0.0,
     };
 
-    const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
 
     fn features(shape: &StepShape, ubatch: Ubatch) -> [f64; Self::COUNT] {
-        let rows = shape.decode_rows as f64;
+        let gen_rows = shape.total_generation_rows();
+        let rows = gen_rows as f64;
         let tokens = shape.prompt_tokens as f64;
         let mixed = f64::from(u8::from(shape.is_mixed()));
         let depth = shape.depth();
@@ -307,12 +344,13 @@ impl StepCostTerms {
             mixed * tokens,
             depth * rows,
             depth * tokens,
-            // A step with prompt tokens packs its decode rows into the same microbatches.
+            // A step with prompt tokens packs its decode/verify rows into the same microbatches.
             if shape.prompt_tokens > 0 {
-                ubatch.count(shape.prompt_tokens + shape.decode_rows) as f64
+                ubatch.count(shape.prompt_tokens + gen_rows) as f64
             } else {
                 0.0
             },
+            shape.verify_rows as f64,
         ]
     }
 
@@ -329,6 +367,7 @@ impl StepCostTerms {
             "depth_per_decode_row",
             "depth_per_prompt_token",
             "per_ubatch",
+            "per_verify_row",
         ];
         let values = self.as_array();
         std::array::from_fn(|i| (NAMES[i], values[i]))
@@ -346,6 +385,7 @@ impl StepCostTerms {
             self.depth_per_decode_row,
             self.depth_per_prompt_token,
             self.per_ubatch,
+            self.per_verify_row,
         ]
     }
 
@@ -361,6 +401,7 @@ impl StepCostTerms {
             depth_per_decode_row,
             depth_per_prompt_token,
             per_ubatch,
+            per_verify_row,
         ] = terms;
         Self {
             fixed,
@@ -373,6 +414,7 @@ impl StepCostTerms {
             depth_per_decode_row,
             depth_per_prompt_token,
             per_ubatch,
+            per_verify_row,
         }
     }
 
@@ -479,7 +521,8 @@ impl FixedStepCost {
     fn millis(&self, shape: &StepShape) -> f64 {
         match self.mix_gains {
             Some(table) if shape.is_mixed() => {
-                let decode = StepShape::decode_only(shape.decode_rows, shape.deepest_context);
+                let decode = StepShape::decode_only(shape.decode_rows, shape.deepest_context)
+                    .with_verify(shape.verify_requests, shape.verify_rows);
                 let prompt = StepShape::prompt_only(
                     shape.prompt_tokens,
                     shape.prompts,
@@ -487,13 +530,13 @@ impl FixedStepCost {
                 );
                 self.millis(&decode) + self.millis(&prompt)
                     - table.gain(
-                        shape.decode_rows,
+                        shape.total_generation_rows(),
                         shape.prompt_tokens,
                         shape.deepest_context,
                     )
             }
             _ => {
-                let alone = shape.decode_rows == 1 && shape.prompts == 0;
+                let alone = shape.total_generation_rows() == 1 && shape.prompts == 0;
                 self.terms.millis(shape, self.ubatch) + if alone { self.one_row } else { 0.0 }
             }
         }
@@ -551,7 +594,7 @@ pub struct OnlineStepCost {
 impl OnlineStepCost {
     /// Feature scales, so every scaled feature is of order one.
     const SCALE: [f64; StepCostTerms::COUNT] = [
-        1.0, 16.0, 2_048.0, 16.0, 1.0, 16.0, 512.0, 16.0, 2_048.0, 4.0,
+        1.0, 16.0, 2_048.0, 16.0, 1.0, 16.0, 512.0, 16.0, 2_048.0, 4.0, 16.0,
     ];
     const SEED_VARIANCE: f64 = 100.0;
     /// Keep intercepts tight and throughput slopes wide so early PromptOnly/DecodeOnly
@@ -576,6 +619,7 @@ impl OnlineStepCost {
         Self::SEED_VARIANCE,
         Self::SEED_VARIANCE,
         Self::PER_UBATCH_SEED_VARIANCE,
+        Self::SLOPE_SEED_VARIANCE,
     ];
     /// Mixed warmup steps clamp innovation symmetrically across all terms so an
     /// early mixed outlier neither locks mixing out nor dumps residual into `fixed`.
@@ -771,7 +815,7 @@ impl StepCostModel for OnlineStepCost {
         });
         self.observed += 1;
         self.mixed_observed += u64::from(shape.is_mixed());
-        self.decode_observed += u64::from(shape.decode_rows > 0 && shape.prompts == 0);
+        self.decode_observed += u64::from(shape.total_generation_rows() > 0 && shape.prompts == 0);
     }
 
     fn terms(&self) -> Option<StepCostTerms> {

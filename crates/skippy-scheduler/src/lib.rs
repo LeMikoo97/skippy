@@ -4,8 +4,7 @@
 //! the same [`IterationPlan`], while `skippy-serving` translates work items into
 //! native ABI requests.
 
-pub mod ane_plan;
-pub mod ane_scheduler;
+pub use skippy_ane_scheduler::{ane_plan, ane_scheduler};
 mod cache_policy;
 mod capacity;
 mod config;
@@ -14,6 +13,7 @@ mod engine;
 pub mod resource_plan;
 #[cfg(feature = "runtime")]
 mod sequence;
+pub mod speculative;
 pub mod step_plan;
 mod telemetry;
 
@@ -33,6 +33,21 @@ pub use engine::{AdmissionError, Scheduler, SchedulerSnapshot};
 pub use sequence::{
     IterationPhase, IterationPlan, IterationPrediction, IterationWork, PrefixRestore,
     PrefixRestoreKind, Sequence, SequenceStatus,
+};
+pub use speculative::{
+    ADAPTIVE_PROBE_DRAFTS, ADAPTIVE_PROBE_INTERVAL, Acceptance, AdaptiveBlockSession,
+    AdaptivePauseToken, BatchDraftCostMicros, BlockChoice, BlockCost, CohortWavePartition,
+    DEFAULT_OFF_PRIMARY_GATHER_CAP, DraftCandidate, DraftExecutionMode, DraftOutcome, DraftPlan,
+    InvalidDraftOutcome, MIN_SERIAL_SAMPLES, OFF_PRIMARY_ETA_JITTER_MARGIN, OffPrimaryCycleContext,
+    OffPrimaryDraftSnapshot, OffPrimaryQueueEta, OffPrimaryWaveTiming, PerLaneCostMicros,
+    PrimaryDeviceActivity, PrimaryVerifyCostProfile, SPECULATIVE_COALESCE_WINDOW_CAP,
+    SingletonPolicy, SpeculativeBlockPolicy, SpeculativeBucketKey, SpeculativeCostDomain,
+    SpeculativeCycleCosts, SpeculativeLoad, SpeculativeModelKey, SpeculativeWaveConfig,
+    SpeculativeWavePlan, VerifyBatchSelection, VerifyCandidate, VerifyCohortSnapshot,
+    VerifyObservation, VerifyObservationError, VerifyRowCostModel, VerifyWidthCapacity,
+    WavePartitionMode, WindowAlignment, choose_block, choose_block_for_domain_with_context,
+    choose_block_with_context, choose_block_with_mode, plan_verify_gather,
+    should_yield_draft_coalesce, speculative_gather_window,
 };
 pub use telemetry::{IterationTelemetry, SchedulerMetrics};
 

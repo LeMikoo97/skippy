@@ -108,20 +108,20 @@ impl StepPlan {
         held: Vec<Held>,
     ) -> Result<Self, PlanError> {
         let limits = view.limits();
-        let decode_rows = match decode {
-            DecodeRows::All => view.generating().len(),
-            DecodeRows::None => 0,
+        let (decode_lanes, decode_tokens) = match decode {
+            DecodeRows::All => (view.generating().len(), view.generation_rows()),
+            DecodeRows::None => (0, 0),
         };
-        if decode_rows == 0 && chunks.is_empty() {
+        if decode_lanes == 0 && chunks.is_empty() {
             return Err(PlanError::Empty);
         }
-        if view.mixing() == StepMixing::Separate && decode_rows > 0 && !chunks.is_empty() {
+        if view.mixing() == StepMixing::Separate && decode_lanes > 0 && !chunks.is_empty() {
             return Err(PlanError::MixedWhenSeparate);
         }
         let mut step_tokens_left = limits
             .step_tokens
             .get()
-            .checked_sub(decode_rows)
+            .checked_sub(decode_tokens)
             .ok_or(PlanError::OverStepTokens)?;
         let mut seen = vec![false; view.waiting().len()];
         for chunk in &chunks {
@@ -161,7 +161,7 @@ impl StepPlan {
         }
         if chunks
             .len()
-            .checked_add(decode_rows)
+            .checked_add(decode_lanes)
             .is_none_or(|total| total > limits.lanes.get())
         {
             return Err(PlanError::OverLanes);
