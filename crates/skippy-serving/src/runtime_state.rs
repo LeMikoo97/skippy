@@ -390,6 +390,14 @@ impl RuntimeState {
         self.lane_count
     }
 
+    pub(crate) fn token_is_eog(&self, token_id: i32) -> Result<bool> {
+        #[cfg(test)]
+        if self.modelless_for_test {
+            return Ok(false);
+        }
+        self.model.token_is_eog(token_id)
+    }
+
     /// Compute-busy accounting for this stage runtime.
     pub fn compute_meter(&self) -> Arc<crate::compute_meter::StageComputeMeter> {
         self.compute_meter.clone()

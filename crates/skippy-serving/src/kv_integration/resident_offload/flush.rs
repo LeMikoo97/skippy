@@ -332,7 +332,7 @@ impl ShutdownFlush {
             .radix
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resident_eviction_candidates()
+            .unreferenced_resident_snapshot()
             .iter()
             .map(FlushCandidate::new)
             .collect();
