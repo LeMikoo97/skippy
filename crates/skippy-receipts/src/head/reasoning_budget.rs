@@ -412,8 +412,14 @@ impl Machine {
         if self.state != State::Forcing {
             return None;
         }
-        let forced = self.forced.get(self.force_position).copied()?;
-        self.forcing_started = true;
+        if !self.forcing_started {
+            self.forcing_started = true;
+            self.end.reset();
+        }
+        let Some(&forced) = self.forced.get(self.force_position) else {
+            self.state = State::Done;
+            return None;
+        };
         Some(forced)
     }
 
@@ -450,7 +456,6 @@ impl Machine {
                 if self.state == State::WaitingForCharacter {
                     if whole(token)? {
                         self.begin_forcing();
-                        self.end.reset();
                     }
                     return Ok(());
                 }
@@ -461,7 +466,6 @@ impl Machine {
                     } else {
                         self.state = State::WaitingForCharacter;
                     }
-                    self.end.reset();
                 }
             }
             State::Forcing => {

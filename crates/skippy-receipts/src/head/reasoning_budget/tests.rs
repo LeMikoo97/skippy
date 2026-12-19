@@ -281,6 +281,42 @@ fn prompt_tokens_do_not_consume_the_forced_end_sequence() {
             sampled: &[OTHER_END, 3],
             expected: &[Some(OTHER_END), None],
         },
+        Case {
+            label: "multi-token end tag spanning budget exhaustion in prompt closes block",
+            budget: 1,
+            ends: &[&END],
+            forced: &END,
+            prefill: &[START, END[0], END[1]],
+            sampled: &[2, 3],
+            expected: &[None, None],
+        },
+        Case {
+            label: "multi-token end tag spanning character wait in prompt closes block",
+            budget: 1,
+            ends: &[&END],
+            forced: &END,
+            prefill: &[START, HALF, END[0], END[1]],
+            sampled: &[2],
+            expected: &[None],
+        },
+        Case {
+            label: "over-budget closed prompt block re-arms on later prompt start tag",
+            budget: 1,
+            ends: &[&END],
+            forced: &END,
+            prefill: &[START, 1, 2, 3, END[0], END[1], 4, START, 5],
+            sampled: &[END[0], END[1], 6],
+            expected: &[Some(END[0]), Some(END[1]), None],
+        },
+        Case {
+            label: "partial end tag at prompt end still forces full end sequence",
+            budget: 1,
+            ends: &[&END],
+            forced: &END,
+            prefill: &[START, END[0]],
+            sampled: &[END[0], END[1], 2],
+            expected: &[Some(END[0]), Some(END[1]), None],
+        },
     ];
     for case in cases {
         assert_eq!(
@@ -304,6 +340,17 @@ fn prompt_tokens_do_not_consume_the_forced_end_sequence() {
         (4..6).map(|p| forcing.forced_at(p)).collect::<Vec<_>>(),
         [Some(OTHER_END), None]
     );
+
+    let mut empty_forced = Machine::new(vec![vec![START]], vec![END.to_vec()], Vec::new(), 1);
+    let mut whole = |token: i32| Ok(ends_a_character(&Toy.piece(token)?));
+    for token in [START, 1, 2] {
+        empty_forced.accept(token, &mut whole).unwrap();
+    }
+    assert_eq!(empty_forced.state, State::Forcing);
+    assert_eq!(empty_forced.forcing(), None);
+    assert_eq!(empty_forced.state, State::Done);
+    empty_forced.accept(START, &mut whole).unwrap();
+    assert_eq!(empty_forced.state, State::Counting);
 }
 
 fn statement(budget: i64, reasoning: serde_json::Value) -> String {

@@ -1,4 +1,4 @@
-From 62df298ca530d31b8772ace3f538ec549317d451 Mon Sep 17 00:00:00 2001
+From 71620f1e5511731fc0b380c82f63cb3dee44b77f Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:43 +1100
 Subject: [PATCH] test(skippy): cover live graph and state contracts
@@ -31,7 +31,7 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  tests/test-graph-contract-fixture.h           |  155 ++
  tests/test-jinja.cpp                          |    5 +
  tests/test-llama-archs.cpp                    |  361 +++-
- tests/test-reasoning-budget.cpp               |   24 +
+ tests/test-reasoning-budget.cpp               |  127 ++
  tests/test-skippy-activation-validation.cpp   |   18 +
  tests/test-skippy-cachegen-import.cpp         |  347 ++++
  tests/test-skippy-cachegen-metal.cpp          |  399 ++++
@@ -42,7 +42,7 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  tests/test-skippy-rerank-template.cpp         |   34 +
  tests/test-skippy-sampling-suppress.cpp       |   90 +
  ...st-skippy-verify-checkpoint-retirement.cpp |   26 +
- 38 files changed, 10270 insertions(+), 30 deletions(-)
+ 38 files changed, 10373 insertions(+), 30 deletions(-)
  create mode 100644 src/skippy/tests/cast_destination_regression.h
  create mode 100644 src/skippy/tests/embedding_input_regression.h
  create mode 100644 src/skippy/tests/graph_build_inputs.cpp
@@ -9043,7 +9043,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
          if (kv_shift) {
              return test_kv_shift(arch_filter, seed, stdev, verbosity);
 diff --git a/tests/test-reasoning-budget.cpp b/tests/test-reasoning-budget.cpp
-index a50a10824db72654ee93c61cec753551e290cf72..e87e0b064b88b88e5e29f93b8c26ba6f1c508648 100644
+index a50a10824db72654ee93c61cec753551e290cf72..e5cd2d9f92563c140675b444a9d963191142cbcf 100644
 --- a/tests/test-reasoning-budget.cpp
 +++ b/tests/test-reasoning-budget.cpp
 @@ -1,5 +1,6 @@
@@ -9067,7 +9067,7 @@ index a50a10824db72654ee93c61cec753551e290cf72..e87e0b064b88b88e5e29f93b8c26ba6f
  
          const llama_tokens * matched = common_reasoning_budget_get_end_match(sampler);
          GGML_ASSERT(matched != nullptr);
-@@ -333,11 +337,78 @@ static void test_reasoning_budget_end_match() {
+@@ -333,11 +337,134 @@ static void test_reasoning_budget_end_match() {
          llama_sampler_free(sampler);
      }
  
@@ -9134,6 +9134,62 @@ index a50a10824db72654ee93c61cec753551e290cf72..e87e0b064b88b88e5e29f93b8c26ba6f
 +        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
 +        const auto * matched = common_reasoning_budget_get_end_match(sampler);
 +        GGML_ASSERT(matched != nullptr && *matched == llama_tokens({101}));
++        llama_sampler_free(sampler);
++    }
++
++    // A multi-token prompt end tag spanning budget exhaustion still closes the reasoning block.
++    {
++        auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102, 103, 104}, 1, REASONING_BUDGET_IDLE);
++        llama_sampler_accept(sampler, 100);
++        llama_sampler_accept(sampler, 103);
++        llama_sampler_accept(sampler, 104);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
++        const auto * matched = common_reasoning_budget_get_end_match(sampler);
++        GGML_ASSERT(matched != nullptr && *matched == llama_tokens({103, 104}));
++        llama_sampler_free(sampler);
++    }
++
++    // A partial end tag at the end of the prompt does not leak into generated end matching.
++    {
++        auto * sampler = common_reasoning_budget_init(nullptr, start, end, {104}, 1, REASONING_BUDGET_IDLE);
++        llama_sampler_accept(sampler, 100);
++        llama_sampler_accept(sampler, 103);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
++        GGML_ASSERT(get_forced_token(sampler, 104) == 104);
++        llama_sampler_accept(sampler, 104);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
++        GGML_ASSERT(common_reasoning_budget_get_end_match(sampler) == nullptr);
++        llama_sampler_free(sampler);
++    }
++
++    // Empty forced_tokens transitions cleanly to DONE when generation starts and re-arms on a new start tag.
++    {
++        auto * sampler = common_reasoning_budget_init(nullptr, start, end, {}, 1, REASONING_BUDGET_IDLE);
++        llama_sampler_accept(sampler, 100);
++        llama_sampler_accept(sampler, 50);
++        llama_sampler_accept(sampler, 51);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
++        llama_token_data candidates[] = {{50, 0.0f, 0.0f}, {100, 1.0f, 0.0f}};
++        llama_token_data_array view = {candidates, 2, -1, false};
++        llama_sampler_apply(sampler, &view);
++        GGML_ASSERT(std::isfinite(candidates[0].logit) && std::isfinite(candidates[1].logit));
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
++        llama_sampler_accept(sampler, 100);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
++        llama_sampler_free(sampler);
++    }
++
++    // Replayed generated history advances forced_tokens without calling apply on candidate arrays.
++    {
++        auto * sampler = common_reasoning_budget_init(nullptr, start, end, {103, 104}, 0, REASONING_BUDGET_IDLE);
++        llama_sampler_accept(sampler, 100);
++        llama_sampler_accept(sampler, 50);
++        common_reasoning_budget_begin_generated(sampler);
++        llama_sampler_accept(sampler, 103);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
++        GGML_ASSERT(get_forced_token(sampler, 104) == 104);
++        llama_sampler_accept(sampler, 104);
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
 +        llama_sampler_free(sampler);
 +    }
 +

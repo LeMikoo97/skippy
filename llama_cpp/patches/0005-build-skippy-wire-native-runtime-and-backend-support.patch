@@ -1,4 +1,4 @@
-From ece37662ff992bdbb02f6796399445ec875619db Mon Sep 17 00:00:00 2001
+From 0a03ca99c3fdf8274c1f9c16f1172627d2a56811 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] build(skippy): wire native runtime and backend support
@@ -15,8 +15,9 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  common/ngram-cache.cpp                     | 158 ++++-
  common/peg-parser.cpp                      | 395 ++++++++++++
  common/peg-parser.h                        |   8 +
- common/reasoning-budget.cpp                | 142 +++--
- common/reasoning-budget.h                  |  16 +-
+ common/reasoning-budget.cpp                | 170 ++++--
+ common/reasoning-budget.h                  |  20 +-
+ common/sampling.cpp                        |   4 +
  common/stage-chat.cpp                      | 363 +++++++++++
  ggml/cmake/common.cmake                    |   9 +-
  ggml/include/ggml-backend.h                |  27 +
@@ -35,7 +36,7 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  tools/mtmd/mtmd-helper.cpp                 |  47 +-
  tools/mtmd/mtmd-helper.h                   |  29 +
  tools/mtmd/mtmd-subcontext.cpp             |   4 +
- 31 files changed, 3205 insertions(+), 156 deletions(-)
+ 32 files changed, 3237 insertions(+), 160 deletions(-)
  create mode 100644 common/stage-chat.cpp
  create mode 100644 ggml/src/ggml-cuda/cachegen.cu
  create mode 100644 ggml/src/ggml-cuda/cachegen.cuh
@@ -1106,7 +1107,7 @@ index b7e97083b386d9880b253e66125c961ac477f085..fbf4b6f7b91a0a30a9efc0cbe434b30b
  
    private:
 diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
-index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c81f21406f 100644
+index ac2cd261db08b0726a8c57385986483b0f2cd83e..fa2e895e2b1f530f128384e12f817127029d72c6 100644
 --- a/common/reasoning-budget.cpp
 +++ b/common/reasoning-budget.cpp
 @@ -1,9 +1,4 @@
@@ -1252,7 +1253,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
                  }
              }
              break;
-@@ -101,22 +128,21 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+@@ -101,22 +128,20 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
              if (match >= 0) {
                  ctx->state = REASONING_BUDGET_DONE;
                  ctx->end_match = match;
@@ -1273,26 +1274,26 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
                      ctx->state = REASONING_BUDGET_FORCING;
                      ctx->force_pos = 0;
 +                    ctx->forcing_started = false;
-                     ctx->end_matcher.reset();
+-                    ctx->end_matcher.reset();
 -                    COM_TRC("%s", "UTF-8 complete, now forcing end sequence\n");
                  }
              } else if (ctx->state == REASONING_BUDGET_COUNTING) {
                  ctx->remaining--;
-@@ -124,12 +150,11 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+@@ -124,12 +149,9 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                      if (utf8_complete) {
                          ctx->state = REASONING_BUDGET_FORCING;
                          ctx->force_pos = 0;
 +                        ctx->forcing_started = false;
-                         ctx->end_matcher.reset();
+-                        ctx->end_matcher.reset();
 -                        COM_TRC("%s", "budget exhausted, forcing end sequence\n");
                      } else {
                          ctx->state = REASONING_BUDGET_WAITING_UTF8;
-                         ctx->end_matcher.reset();
+-                        ctx->end_matcher.reset();
 -                        COM_TRC("%s", "budget exhausted, waiting for UTF-8 completion\n");
                      }
                  }
              }
-@@ -140,11 +165,17 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+@@ -140,11 +162,17 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
              // track the end sequence within forced_tokens so it is also reported on DONE
              const int32_t match = ctx->end_matcher.advance(token);
 -            ctx->force_pos++;
@@ -1315,7 +1316,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
              }
              break;
          }
-@@ -156,12 +187,10 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+@@ -156,12 +184,10 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                  ctx->remaining = ctx->budget;
                  ctx->end_matcher.reset();
                  ctx->end_match = -1;
@@ -1329,15 +1330,20 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
                  }
              }
              break;
-@@ -180,6 +209,7 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
+@@ -176,10 +202,11 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
          return;
      }
  
-+    ctx->forcing_started = true;
+-    if (ctx->force_pos >= ctx->forced_tokens.size()) {
++    common_reasoning_budget_begin_generated(smpl);
++    if (ctx->state != REASONING_BUDGET_FORCING) {
+         return;
+     }
+ 
      const llama_token forced = ctx->forced_tokens[ctx->force_pos];
  
      // set all logits to -inf except the forced token
-@@ -197,12 +227,13 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
+@@ -197,12 +224,13 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
      ctx->start_matcher.reset();
      ctx->end_matcher.reset();
      ctx->force_pos = 0;
@@ -1353,7 +1359,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
          int32_t budget, common_reasoning_budget_state initial_state);
  
  static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
-@@ -237,9 +268,9 @@ static struct llama_sampler * common_reasoning_budget_clone(const struct llama_s
+@@ -237,9 +265,9 @@ static struct llama_sampler * common_reasoning_budget_clone(const struct llama_s
  
  static struct llama_sampler * common_reasoning_budget_init_state(
          const struct llama_vocab        * vocab,
@@ -1366,7 +1372,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
          int32_t                           budget,
          common_reasoning_budget_state     initial_state) {
      // promote COUNTING with budget <= 0 to FORCING
-@@ -258,6 +289,7 @@ static struct llama_sampler * common_reasoning_budget_init_state(
+@@ -258,6 +286,7 @@ static struct llama_sampler * common_reasoning_budget_init_state(
              /* .remaining     = */ budget,
              /* .state         = */ initial_state,
              /* .force_pos     = */ 0,
@@ -1374,7 +1380,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
              /* .end_match     = */ -1,
          }
      );
-@@ -265,9 +297,9 @@ static struct llama_sampler * common_reasoning_budget_init_state(
+@@ -265,9 +294,9 @@ static struct llama_sampler * common_reasoning_budget_init_state(
  
  struct llama_sampler * common_reasoning_budget_init(
          const struct llama_vocab        * vocab,
@@ -1387,7 +1393,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
          int32_t                           budget,
          common_reasoning_budget_state     initial_state) {
      return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
-@@ -280,13 +312,13 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
+@@ -280,13 +309,13 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
      return ((const common_reasoning_budget_ctx *)smpl->ctx)->state;
  }
  
@@ -1403,7 +1409,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
          return nullptr;
      }
  
-@@ -308,8 +340,7 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
+@@ -308,8 +337,25 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
  
      ctx->state = REASONING_BUDGET_FORCING;
      ctx->force_pos = 0;
@@ -1413,8 +1419,26 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
 -
      return true;
  }
++
++void common_reasoning_budget_begin_generated(struct llama_sampler * smpl) {
++    if (!smpl) {
++        return;
++    }
++
++    auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
++    if (ctx->state != REASONING_BUDGET_FORCING) {
++        return;
++    }
++    if (!ctx->forcing_started) {
++        ctx->forcing_started = true;
++        ctx->end_matcher.reset();
++    }
++    if (ctx->force_pos >= ctx->forced_tokens.size()) {
++        ctx->state = REASONING_BUDGET_DONE;
++    }
++}
 diff --git a/common/reasoning-budget.h b/common/reasoning-budget.h
-index 1b89a04c42e8056d6450d3266e4f0c1e2a561d2e..85d5c35dc42e95dbed1a489216f28708230fd54d 100644
+index 1b89a04c42e8056d6450d3266e4f0c1e2a561d2e..d967116eb81a3cba90c9f51a941e73cabc212456 100644
 --- a/common/reasoning-budget.h
 +++ b/common/reasoning-budget.h
 @@ -2,8 +2,6 @@
@@ -1426,7 +1450,7 @@ index 1b89a04c42e8056d6450d3266e4f0c1e2a561d2e..85d5c35dc42e95dbed1a489216f28708
  #include <cstdint>
  #include <vector>
  
-@@ -33,20 +31,20 @@ enum common_reasoning_budget_state {
+@@ -33,20 +31,24 @@ enum common_reasoning_budget_state {
  //   budget         - max tokens allowed in the reasoning block
  //   initial_state  - initial state
  //
@@ -1454,6 +1478,25 @@ index 1b89a04c42e8056d6450d3266e4f0c1e2a561d2e..85d5c35dc42e95dbed1a489216f28708
  // Returns true if the transition occurred.
 -bool common_reasoning_budget_force(struct llama_sampler * smpl);
 +LLAMA_API bool common_reasoning_budget_force(struct llama_sampler * smpl);
++
++// Marks that the next accepted token on a reasoning budget sampler was produced
++// by generation (live or replayed history) rather than prompt prefill.
++LLAMA_API void common_reasoning_budget_begin_generated(struct llama_sampler * smpl);
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 8ac63d67264137d2cf0eaf5c344cc123d49ae3ed..1783581f1338b73ce0e06690d465c799ffd368a8 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -500,6 +500,10 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
+     const auto tm = gsmpl->tm();
+ 
++    if (gsmpl->rbudget && is_generated) {
++        common_reasoning_budget_begin_generated(gsmpl->rbudget);
++    }
++
+     // grammar_should_apply() checks the reasoning budget state, so calculate this before we accept
+     const auto accept_grammar = is_generated && grammar_should_apply(gsmpl);
+ 
+     if (gsmpl->rbudget && is_generated) {
 diff --git a/common/stage-chat.cpp b/common/stage-chat.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..c3362e2a7f9a1d233ae734dc0329bd79c560da6b
