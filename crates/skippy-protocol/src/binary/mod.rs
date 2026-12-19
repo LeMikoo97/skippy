@@ -23,7 +23,7 @@ pub use codec::{
     send_reply_message, send_reply_predicted, send_reply_predicted_tokens_with_stats,
     send_reply_predicted_tokens_with_window_and_stats, send_reply_predicted_with_stats,
     send_reply_predicted_with_tokens_and_stats, send_reply_predicted_with_tokens_window_and_stats,
-    write_stage_message,
+    write_stage_message, write_stage_message_view,
 };
 pub use receipts::{
     MAX_STAGE_RECEIPTS_REFUSAL_BYTES, MAX_STAGE_RECEIPTS_REPLY_BYTES,
@@ -41,9 +41,9 @@ pub use types::{
     STAGE_REPLY_STATS_WIRE_BYTES, STAGE_SAMPLING_CONFIG_BASE_BYTES, STAGE_STATE_HEADER_BYTES,
     STAGE_STATE_VERSION, STAGE_TRACE_CONTEXT_WIRE_BYTES, STAGE_WIRE_FIXED_HEADER_BYTES,
     StageActivationDesc, StageActivationFrame, StageActivationPartDesc, StageLogitBias,
-    StageNativeMtpDraft, StageReply, StageReplyStats, StageReplyWindow, StageRequestEpoch,
-    StageSamplingConfig, StageStateHeader, StageTraceContext, StageWireMessage, WireMessageKind,
-    WireReplyKind, WireStagePhase, state_flags,
+    StageMessageWriteView, StageNativeMtpDraft, StageReply, StageReplyStats, StageReplyWindow,
+    StageRequestEpoch, StageSamplingConfig, StageStateHeader, StageTraceContext, StageWireMessage,
+    WireMessageKind, WireReplyKind, WireStagePhase, state_flags,
 };
 
 pub(crate) fn invalid_data(message: &'static str) -> std::io::Error {
@@ -1875,5 +1875,104 @@ mod tests {
             let round_tripped = read_stage_message_for_codec(Cursor::new(wire), 2, codec).unwrap();
             assert_eq!(round_tripped.activation_frame().unwrap(), Some(decoded));
         }
+    }
+
+    #[test]
+    fn vectored_stage_write_handles_partial_writes_and_interrupts() {
+        struct PartialVectoredWriter {
+            bytes: Vec<u8>,
+            max_chunk: usize,
+            vectored_calls: usize,
+            interrupt_every: usize,
+            attempts: usize,
+        }
+
+        impl Write for PartialVectoredWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let take = buf.len().min(self.max_chunk);
+                self.bytes.extend_from_slice(&buf[..take]);
+                Ok(take)
+            }
+
+            fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+                self.attempts += 1;
+                if self.interrupt_every > 0 && self.attempts.is_multiple_of(self.interrupt_every) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated interrupt",
+                    ));
+                }
+                self.vectored_calls += 1;
+                let mut remaining = self.max_chunk;
+                let mut total = 0;
+                for slice in bufs {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(remaining);
+                    self.bytes.extend_from_slice(&slice[..take]);
+                    remaining -= take;
+                    total += take;
+                }
+                Ok(total)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let frame = multipart_activation_frame(2);
+        let mut message = activation_message(&frame, crate::StageActivationCodec::Bf16RneV1);
+        message.sampling = Some(StageSamplingConfig::default());
+        message.chat_sampling_metadata = Some("{\"grammar\":\"root\"}".to_string());
+        message.trace_context = Some(StageTraceContext::new([0x12; 16], [0x34; 8], 1).unwrap());
+        message.positions = vec![10, 11];
+
+        let mut expected = Vec::new();
+        write_stage_message(&mut expected, &message).unwrap();
+
+        for max_chunk in [1, 7, 63, expected.len()] {
+            let mut writer = PartialVectoredWriter {
+                bytes: Vec::new(),
+                max_chunk,
+                vectored_calls: 0,
+                interrupt_every: 3,
+                attempts: 0,
+            };
+            write_stage_message_view(&mut writer, &message.as_write_view()).unwrap();
+            assert_eq!(writer.bytes, expected, "max_chunk={max_chunk}");
+            if max_chunk == expected.len() {
+                assert_eq!(writer.vectored_calls, 1);
+            }
+            let decoded = read_stage_message_for_codec(
+                Cursor::new(&writer.bytes),
+                2,
+                crate::StageActivationCodec::Bf16RneV1,
+            )
+            .unwrap();
+            assert_eq!(decoded.tokens, message.tokens);
+            assert_eq!(decoded.positions, message.positions);
+            assert_eq!(
+                decoded.chat_sampling_metadata,
+                message.chat_sampling_metadata
+            );
+            assert_eq!(decoded.trace_context, message.trace_context);
+        }
+
+        struct ZeroWriter;
+        impl Write for ZeroWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn write_vectored(&mut self, _bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let err = write_stage_message_view(ZeroWriter, &message.as_write_view()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
     }
 }

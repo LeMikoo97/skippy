@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 
 use crate::{StageActivationCodec, StageActivationCodecPolicy};
 
@@ -8,9 +8,9 @@ use super::{
     MAX_STAGE_SAMPLERS, MAX_STAGE_SAMPLING_STRING_BYTES, MAX_STAGE_SIDEBAND_VALUES,
     MAX_STAGE_STATE_IMPORT_BYTES, READY_MAGIC, STAGE_LOGIT_BIAS_WIRE_BYTES,
     STAGE_REPLY_STATS_FIELD_COUNT, STAGE_REPLY_STATS_WIRE_BYTES, STAGE_SAMPLING_CONFIG_BASE_BYTES,
-    STAGE_STATE_VERSION, STAGE_WIRE_FIXED_HEADER_BYTES, StageLogitBias, StageNativeMtpDraft,
-    StageReply, StageReplyStats, StageReplyWindow, StageSamplingConfig, StageStateHeader,
-    StageWireMessage, WireMessageKind, WireReplyKind,
+    STAGE_STATE_VERSION, STAGE_WIRE_FIXED_HEADER_BYTES, StageLogitBias, StageMessageWriteView,
+    StageNativeMtpDraft, StageReply, StageReplyStats, StageReplyWindow, StageSamplingConfig,
+    StageStateHeader, StageWireMessage, WireMessageKind, WireReplyKind,
     activation::{
         decode_activation_frame, encode_raw_activation_frame,
         validate_encoded_activation_frame_header,
@@ -346,10 +346,35 @@ fn read_native_mtp_draft(mut reader: impl Read) -> io::Result<(Option<StageNativ
 }
 
 /// Serialize a validated current-generation stage message and its sidebands.
-pub fn write_stage_message(mut writer: impl Write, message: &StageWireMessage) -> io::Result<()> {
-    if message.estimated_wire_bytes() > crate::MAX_STAGE_FRAME_BYTES {
+pub fn write_stage_message(writer: impl Write, message: &StageWireMessage) -> io::Result<()> {
+    write_stage_message_view(writer, &message.as_write_view())
+}
+
+/// Serialize a borrowed current-generation stage message using vectored writes
+/// so the activation or raw-byte payload is written without an intermediate copy.
+pub fn write_stage_message_view(
+    mut writer: impl Write,
+    message: &StageMessageWriteView<'_>,
+) -> io::Result<()> {
+    let total_wire_bytes = message.estimated_wire_bytes();
+    if total_wire_bytes > crate::MAX_STAGE_FRAME_BYTES {
         return Err(invalid_input("stage message exceeds frame budget"));
     }
+    let (state, activation_wire_byte_count, body) = validate_stage_message_view(message)?;
+    let prefix_capacity = total_wire_bytes.saturating_sub(body.len());
+    let mut prefix = Vec::with_capacity(prefix_capacity);
+    encode_stage_message_prefix(&mut prefix, message, state, activation_wire_byte_count)?;
+    if body.is_empty() {
+        writer.write_all(&prefix)
+    } else {
+        let mut slices = [IoSlice::new(&prefix), IoSlice::new(body)];
+        write_all_vectored(&mut writer, &mut slices)
+    }
+}
+
+fn validate_stage_message_view<'a>(
+    message: &StageMessageWriteView<'a>,
+) -> io::Result<(StageStateHeader, i32, &'a [u8])> {
     if message.kind == WireMessageKind::PrefillReadout {
         if message.sampling.is_some()
             || message.chat_sampling_metadata.is_some()
@@ -362,31 +387,17 @@ pub fn write_stage_message(mut writer: impl Write, message: &StageWireMessage) -
     } else if !message.readout_tokens.is_empty() {
         return Err(invalid_input("selected tokens require a readout message"));
     }
-    // Wire v4 fixed prefix, little-endian:
-    // kind, pos_start, token_count, token_sideband_count, position_sideband_count (5 x i32);
-    // StageStateHeader (10 x i32); activation wire byte count (1 x i32);
-    // request_id, session_id (2 x u64);
-    // optional StageSamplingConfig follows when state_flags::SAMPLING is set.
-    // Token sideband, raw StateImport bytes, or activation bytes follow this
-    // prefix, so prefill overhead stays independent of ID string length.
-    write_i32(&mut writer, message.kind as i32)?;
-    write_i32(&mut writer, message.pos_start)?;
-    write_i32(&mut writer, message.token_count)?;
     if message.tokens.len() > MAX_STAGE_SIDEBAND_VALUES {
         return Err(invalid_input("too many tokens"));
     }
-    write_i32(
-        &mut writer,
-        i32::try_from(message.tokens.len()).map_err(|_| invalid_input("too many tokens"))?,
-    )?;
     if message.positions.len() > MAX_STAGE_SIDEBAND_VALUES {
         return Err(invalid_input("too many position sideband values"));
     }
-    write_i32(
-        &mut writer,
-        i32::try_from(message.positions.len())
-            .map_err(|_| invalid_input("too many position sideband values"))?,
-    )?;
+    if let Some(metadata) = message.chat_sampling_metadata
+        && metadata.len() > MAX_STAGE_CHAT_SAMPLING_METADATA_BYTES
+    {
+        return Err(invalid_input("chat sampling metadata is too large"));
+    }
 
     let mut state = message.state;
     if message.sampling.is_some() {
@@ -423,42 +434,15 @@ pub fn write_stage_message(mut writer: impl Write, message: &StageWireMessage) -
         }
         validate_encoded_activation_frame_header(
             state.activation_codec,
-            &message.activation,
+            message.activation,
             message.token_count,
             state.source_stage_index,
         )?;
         i32::try_from(message.activation.len())
             .map_err(|_| invalid_input("activation payload byte count exceeds maximum"))?
     };
-    write_state_header(&mut writer, state)?;
-    write_i32(&mut writer, activation_wire_byte_count)?;
-    write_u64(&mut writer, message.request_id)?;
-    write_u64(&mut writer, message.session_id)?;
-    if let Some(sampling) = message.sampling.as_ref() {
-        write_sampling_config(&mut writer, sampling)?;
-    }
-    if let Some(metadata) = message.chat_sampling_metadata.as_ref() {
-        let bytes = metadata.as_bytes();
-        if bytes.len() > MAX_STAGE_CHAT_SAMPLING_METADATA_BYTES {
-            return Err(invalid_input("chat sampling metadata is too large"));
-        }
-        write_u32(
-            &mut writer,
-            u32::try_from(bytes.len())
-                .map_err(|_| invalid_input("chat sampling metadata is too large"))?,
-        )?;
-        writer.write_all(bytes)?;
-    }
-    if let Some(trace_context) = message.trace_context.as_ref() {
-        writer.write_all(trace_context.trace_id_bytes())?;
-        writer.write_all(trace_context.parent_span_id_bytes())?;
-        writer.write_all(&[trace_context.trace_flags_raw()])?;
-    }
 
-    if message.kind == WireMessageKind::PrefillReadout {
-        super::readout::write_tokens(&mut writer, &message.readout_tokens)?;
-    }
-    if message.kind.carries_raw_bytes() {
+    let body = if message.kind.carries_raw_bytes() {
         let limits = RawBytes::of(message.kind);
         let raw_byte_count =
             usize::try_from(message.token_count).map_err(|_| invalid_input(limits.mismatch))?;
@@ -468,12 +452,85 @@ pub fn write_stage_message(mut writer: impl Write, message: &StageWireMessage) -
         if raw_byte_count > limits.max {
             return Err(invalid_input(limits.too_large));
         }
-        writer.write_all(&message.raw_bytes)?;
-        return Ok(());
+        message.raw_bytes
+    } else {
+        message.activation
+    };
+
+    Ok((state, activation_wire_byte_count, body))
+}
+
+fn encode_stage_message_prefix(
+    prefix: &mut Vec<u8>,
+    message: &StageMessageWriteView<'_>,
+    state: StageStateHeader,
+    activation_wire_byte_count: i32,
+) -> io::Result<()> {
+    // Wire v4 fixed prefix, little-endian:
+    // kind, pos_start, token_count, token_sideband_count, position_sideband_count (5 x i32);
+    // StageStateHeader (10 x i32); activation wire byte count (1 x i32);
+    // request_id, session_id (2 x u64);
+    // optional StageSamplingConfig follows when state_flags::SAMPLING is set.
+    // Token sideband, raw StateImport bytes, or activation bytes follow this
+    // prefix, so prefill overhead stays independent of ID string length.
+    write_i32(&mut *prefix, message.kind as i32)?;
+    write_i32(&mut *prefix, message.pos_start)?;
+    write_i32(&mut *prefix, message.token_count)?;
+    write_i32(
+        &mut *prefix,
+        i32::try_from(message.tokens.len()).map_err(|_| invalid_input("too many tokens"))?,
+    )?;
+    write_i32(
+        &mut *prefix,
+        i32::try_from(message.positions.len())
+            .map_err(|_| invalid_input("too many position sideband values"))?,
+    )?;
+    write_state_header(&mut *prefix, state)?;
+    write_i32(&mut *prefix, activation_wire_byte_count)?;
+    write_u64(&mut *prefix, message.request_id)?;
+    write_u64(&mut *prefix, message.session_id)?;
+    if let Some(sampling) = message.sampling {
+        write_sampling_config(&mut *prefix, sampling)?;
     }
-    write_i32_slice(&mut writer, &message.tokens)?;
-    write_i32_slice(&mut writer, &message.positions)?;
-    writer.write_all(&message.activation)?;
+    if let Some(metadata) = message.chat_sampling_metadata {
+        let bytes = metadata.as_bytes();
+        write_u32(
+            &mut *prefix,
+            u32::try_from(bytes.len())
+                .map_err(|_| invalid_input("chat sampling metadata is too large"))?,
+        )?;
+        prefix.extend_from_slice(bytes);
+    }
+    if let Some(trace_context) = message.trace_context.as_ref() {
+        prefix.extend_from_slice(trace_context.trace_id_bytes());
+        prefix.extend_from_slice(trace_context.parent_span_id_bytes());
+        prefix.push(trace_context.trace_flags_raw());
+    }
+    if message.kind == WireMessageKind::PrefillReadout {
+        super::readout::write_tokens(&mut *prefix, message.readout_tokens)?;
+    }
+    if !message.kind.carries_raw_bytes() {
+        write_i32_slice(&mut *prefix, message.tokens)?;
+        write_i32_slice(&mut *prefix, message.positions)?;
+    }
+    Ok(())
+}
+
+fn write_all_vectored(writer: &mut impl Write, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        match writer.write_vectored(bufs) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(written) => IoSlice::advance_slices(&mut bufs, written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
     Ok(())
 }
 

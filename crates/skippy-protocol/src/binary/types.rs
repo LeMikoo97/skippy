@@ -688,7 +688,93 @@ pub struct StageWireMessage {
     pub readout_tokens: Vec<i32>,
 }
 
+/// Borrowed wire-serialization view of a [`StageWireMessage`], allowing
+/// forwarding paths to frame and write stage messages without cloning sideband
+/// slices or metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct StageMessageWriteView<'a> {
+    pub kind: WireMessageKind,
+    pub pos_start: i32,
+    pub token_count: i32,
+    pub state: StageStateHeader,
+    pub request_id: u64,
+    pub session_id: u64,
+    pub sampling: Option<&'a StageSamplingConfig>,
+    pub chat_sampling_metadata: Option<&'a str>,
+    pub trace_context: Option<StageTraceContext>,
+    pub tokens: &'a [i32],
+    pub positions: &'a [i32],
+    pub activation: &'a [u8],
+    pub raw_bytes: &'a [u8],
+    pub readout_tokens: &'a [i32],
+}
+
+impl StageMessageWriteView<'_> {
+    /// Estimate the serialized message size including all sideband payloads.
+    pub fn estimated_wire_bytes(&self) -> usize {
+        let sampling_bytes = self.sampling.map_or(0, |sampling| {
+            STAGE_SAMPLING_CONFIG_BASE_BYTES
+                + sampling.logit_bias.len().min(MAX_STAGE_LOGIT_BIAS) * STAGE_LOGIT_BIAS_WIRE_BYTES
+                + sampling_string_list_wire_bytes(
+                    &sampling.dry_sequence_breakers,
+                    MAX_STAGE_DRY_SEQUENCE_BREAKERS,
+                )
+                + sampling_string_list_wire_bytes(&sampling.samplers, MAX_STAGE_SAMPLERS)
+        });
+        let chat_metadata_bytes = self
+            .chat_sampling_metadata
+            .map_or(0, |metadata| std::mem::size_of::<u32>() + metadata.len());
+        let trace_context_bytes = self
+            .trace_context
+            .map_or(0, |_| STAGE_TRACE_CONTEXT_WIRE_BYTES);
+        STAGE_WIRE_FIXED_HEADER_BYTES
+            .saturating_add(sampling_bytes)
+            .saturating_add(chat_metadata_bytes)
+            .saturating_add(trace_context_bytes)
+            .saturating_add(self.payload_wire_bytes())
+            .saturating_add(if self.kind == WireMessageKind::PrefillReadout {
+                4 + 4 * self.readout_tokens.len()
+            } else {
+                0
+            })
+    }
+
+    fn payload_wire_bytes(&self) -> usize {
+        if self.kind.carries_raw_bytes() {
+            return self.raw_bytes.len();
+        }
+        self.tokens
+            .len()
+            .saturating_mul(std::mem::size_of::<i32>())
+            .saturating_add(
+                self.positions
+                    .len()
+                    .saturating_mul(std::mem::size_of::<i32>()),
+            )
+            .saturating_add(self.activation.len())
+    }
+}
+
 impl StageWireMessage {
+    pub fn as_write_view(&self) -> StageMessageWriteView<'_> {
+        StageMessageWriteView {
+            kind: self.kind,
+            pos_start: self.pos_start,
+            token_count: self.token_count,
+            state: self.state,
+            request_id: self.request_id,
+            session_id: self.session_id,
+            sampling: self.sampling.as_ref(),
+            chat_sampling_metadata: self.chat_sampling_metadata.as_deref(),
+            trace_context: self.trace_context,
+            tokens: &self.tokens,
+            positions: &self.positions,
+            activation: &self.activation,
+            raw_bytes: &self.raw_bytes,
+            readout_tokens: &self.readout_tokens,
+        }
+    }
+
     /// The committed session position that must exist before this message runs.
     ///
     /// Stage-state v11 makes this absolute position authoritative: a worker whose
@@ -721,48 +807,7 @@ impl StageWireMessage {
 
     /// Estimate the serialized message size including all sideband payloads.
     pub fn estimated_wire_bytes(&self) -> usize {
-        let sampling_bytes = self.sampling.as_ref().map_or(0, |sampling| {
-            STAGE_SAMPLING_CONFIG_BASE_BYTES
-                + sampling.logit_bias.len().min(MAX_STAGE_LOGIT_BIAS) * STAGE_LOGIT_BIAS_WIRE_BYTES
-                + sampling_string_list_wire_bytes(
-                    &sampling.dry_sequence_breakers,
-                    MAX_STAGE_DRY_SEQUENCE_BREAKERS,
-                )
-                + sampling_string_list_wire_bytes(&sampling.samplers, MAX_STAGE_SAMPLERS)
-        });
-        let chat_metadata_bytes = self
-            .chat_sampling_metadata
-            .as_ref()
-            .map_or(0, |metadata| std::mem::size_of::<u32>() + metadata.len());
-        let trace_context_bytes = self
-            .trace_context
-            .as_ref()
-            .map_or(0, |_| STAGE_TRACE_CONTEXT_WIRE_BYTES);
-        STAGE_WIRE_FIXED_HEADER_BYTES
-            .saturating_add(sampling_bytes)
-            .saturating_add(chat_metadata_bytes)
-            .saturating_add(trace_context_bytes)
-            .saturating_add(self.payload_wire_bytes())
-            .saturating_add(if self.kind == WireMessageKind::PrefillReadout {
-                4 + 4 * self.readout_tokens.len()
-            } else {
-                0
-            })
-    }
-
-    fn payload_wire_bytes(&self) -> usize {
-        if self.kind.carries_raw_bytes() {
-            return self.raw_bytes.len();
-        }
-        self.tokens
-            .len()
-            .saturating_mul(std::mem::size_of::<i32>())
-            .saturating_add(
-                self.positions
-                    .len()
-                    .saturating_mul(std::mem::size_of::<i32>()),
-            )
-            .saturating_add(self.activation.len())
+        self.as_write_view().estimated_wire_bytes()
     }
 
     pub fn request_epoch(&self) -> StageRequestEpoch {
