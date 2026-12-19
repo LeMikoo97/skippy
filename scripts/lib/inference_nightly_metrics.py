@@ -26,6 +26,35 @@ HARNESS = (
 )
 
 
+def _clean_host(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def job_host(job, formation=None):
+    """Extract optional executing host identity from JY job/formation snapshots."""
+    if isinstance(formation, dict):
+        by_role = {}
+        for member in formation.get("members") or []:
+            if not isinstance(member, dict):
+                continue
+            role = member.get("role")
+            name = _clean_host(member.get("node")) or _clean_host(member.get("agent_name"))
+            if role in ("leader", "worker") and name:
+                by_role[role] = name
+        if "leader" in by_role and "worker" in by_role:
+            return f'{by_role["leader"]}+{by_role["worker"]}'
+        if by_role:
+            return by_role.get("leader") or by_role.get("worker")
+    if isinstance(job, dict):
+        direct = _clean_host(job.get("node")) or _clean_host(job.get("agent_name"))
+        if direct:
+            return direct
+        runs = job.get("runs") or []
+        if runs and isinstance(runs[-1], dict):
+            return _clean_host(runs[-1].get("node")) or _clean_host(runs[-1].get("agent_name"))
+    return None
+
+
 def metric_value(value, *, positive=False):
     if type(value) not in (float, int) or not isfinite(value) or value < 0 or (positive and not value):
         raise ValueError("invalid inference measurement")
@@ -116,8 +145,12 @@ def collect_nightly(pilot, job, row, sha, output, key, profile):
         if qualification.get("split_admissions_sha256") != admission_hash:
             raise ValueError("nightly split admission evidence mismatch")
         write_json(output / "split-admissions.json", admissions)
-    write_json(output / "measurements.json", {
+    payload = {
         "schema_version": 1, "source_sha": sha, "configuration": row["id"], "profile": profile,
         "job_id": job["id"], "run_id": run_id, "split_admissions_sha256": admission_hash,
         "contract_sha256": contract(profile, row, key), "metrics": measurements,
-    })
+    }
+    host = job_host(job)
+    if host is not None:
+        payload["host"] = host
+    write_json(output / "measurements.json", payload)

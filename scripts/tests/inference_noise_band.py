@@ -248,6 +248,32 @@ class NoiseBandTests(unittest.TestCase):
         self.assertNotIn("noise_band", row(result))
         self.assertEqual(result["outcome"], "failed")
 
+    def test_host_provenance_persists_and_annotates_cross_host_comparisons(self):
+        run_a = night(1, 100)
+        run_a["configurations"][0]["host"] = "spark-001"
+        run_a["configurations"][0]["metrics"][0]["host"] = "spark-001"
+        seeded, saved = apply_baselines(run_a, [])
+        self.assertEqual(saved[0]["host"], "spark-001")
+        self.assertEqual(saved[0]["latest_passing"]["host"], "spark-001")
+        self.assertNotIn("note", row(seeded))
+
+        same_host = night(2, 99)
+        same_host["configurations"][0]["host"] = "spark-001"
+        same_host["configurations"][0]["metrics"][0]["host"] = "spark-001"
+        res_same, saved_same = apply_baselines(same_host, saved)
+        self.assertNotIn("note", row(res_same))
+        self.assertEqual(saved_same[0]["latest_passing"]["host"], "spark-001")
+
+        other_host = night(3, 98)
+        other_host["configurations"][0]["host"] = "spark-002"
+        other_host["configurations"][0]["metrics"][0]["host"] = "spark-002"
+        res_other, saved_other = apply_baselines(other_host, saved_same)
+        self.assertEqual(row(res_other)["note"], "cross-host: spark-002 vs spark-001")
+        self.assertEqual(saved_other[0]["host"], "spark-001")
+        self.assertEqual(saved_other[0]["latest_passing"]["host"], "spark-002")
+        summary = run_summary({"schema_version": 1, "runs": [res_other]}, res_other["id"])
+        self.assertIn("cross-host: spark-002 vs spark-001", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

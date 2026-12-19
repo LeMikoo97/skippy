@@ -238,6 +238,50 @@ class PerformancePublishTests(unittest.TestCase):
             self.assertIn("README.md", committed)
             self.assertIn("baselines.json", committed)
 
+    def test_pool_failover_machine_a_b_a_scopes_baselines_by_actual_host_without_clobbering(self):
+        pool_lane = {
+            "id": "metal-mini", "backend": "metal", "node": None,
+            "nodes": ["macmini-a", "macmini-b"], "hardware": "Apple M5 Pro",
+            "model": "qwen35-4b", "rounds": 3, "servers": ["lanes1"], "trace": False,
+        }
+
+        def publish_night(root, run_id, started_at, actual_node, tok_s, baselines, history):
+            lane_stub = {**pool_lane, "node": actual_node}
+            lane_dir = write_lane_evidence(root, lane_stub, tok_s=tok_s, base_tok_s=tok_s, run_id=run_id)
+            result = night(CANDIDATE, BASELINE, "commits",
+                           [lane_report(pool_lane, lane_dir, CANDIDATE, BASELINE, "commits")])
+            self.assertEqual(result["lanes"][0]["ran_on"], actual_node)
+            (root / "nightly").mkdir(exist_ok=True)
+            write_json(root / "nightly/nightly.json", result)
+            run = nightly_performance_run(root, CANDIDATE, run_id, "1", started_at, True)
+            return apply_baselines(run, baselines, history)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Night 1 on Machine A (100 tok/s) -> seeds Machine A baseline
+            r1, b1 = publish_night(root, "101", "2026-12-07T11:07:00Z", "macmini-a", 100.0, [], [])
+            self.assertEqual(r1["configurations"][0]["workload"], "Controlled metal · macmini-a · lanes1")
+            self.assertEqual(len(b1), 3)
+
+            # Night 2 fails over to Machine B (140 tok/s) -> seeds Machine B independently, Machine A untouched
+            r2, b2 = publish_night(root, "102", "2026-12-08T11:07:00Z", "macmini-b", 140.0, b1, [r1])
+            self.assertEqual(r2["configurations"][0]["workload"], "Controlled metal · macmini-b · lanes1")
+            self.assertEqual(len(b2), 6)
+            by_workload = {(item["workload"], item["metric"]): item for item in b2}
+            self.assertAlmostEqual(by_workload[("Controlled metal · macmini-a · lanes1", "output_tok_s")]["value"], 100.2)
+            self.assertAlmostEqual(by_workload[("Controlled metal · macmini-b · lanes1", "output_tok_s")]["value"], 140.2)
+            self.assertNotEqual(
+                by_workload[("Controlled metal · macmini-a · lanes1", "output_tok_s")]["contract_sha256"],
+                by_workload[("Controlled metal · macmini-b · lanes1", "output_tok_s")]["contract_sha256"],
+            )
+
+            # Night 3 returns to Machine A (101 tok/s) -> compares directly against Machine A's untouched Night 1 baseline
+            r3, b3 = publish_night(root, "103", "2026-12-09T11:07:00Z", "macmini-a", 101.0, b2, [r2, r1])
+            tok_row = next(m for m in r3["configurations"][0]["metrics"] if m["metric"] == "output_tok_s")
+            self.assertAlmostEqual(tok_row["reference"]["value"], 100.2)
+            self.assertEqual(tok_row["verdict"], "passed")
+            self.assertEqual(len(b3), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

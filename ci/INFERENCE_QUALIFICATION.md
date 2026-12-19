@@ -73,6 +73,13 @@ Do not gate latency on an arbitrary threshold before measuring baseline noise.
 Bind evidence to the source SHA, native pin and patch digest, ABI, model shard
 hashes, tokenizer and chat template revisions, quantization, split boundaries,
 backend/toolkit, actual JY machine identities and harness/settings digest.
+Nightly receipts record optional executing host identity (`measurements.json`
+`host`, derived from the JY job or `leader+worker` split formation snapshot) and
+persist it on active baselines and `latest_passing` entries without altering the
+public Parquet schema. When a nightly Spark pool run executes on a different
+physical host than the saved baseline's recorded host, comparison markdown annotates
+the row (`cross-host: <current> vs <saved>`) so host swaps are visible alongside
+any delta.
 Compare each model to its own trusted baseline. Check standalone against an
 independent reference and split against standalone. A shared implementation
 cannot establish independent numerical correctness by comparing with itself.

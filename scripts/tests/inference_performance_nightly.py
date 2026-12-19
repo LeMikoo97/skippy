@@ -135,8 +135,10 @@ class LaneTests(unittest.TestCase):
         rows = matrix(lanes())["include"]
         self.assertEqual([row["id"] for row in rows], [lane["id"] for lane in shipped_lanes])
         for row, lane in zip(rows, shipped_lanes):
-            self.assertEqual(set(row), {"id", "backend", "node", "model", "servers", "trace", "rounds"})
-            self.assertEqual((row["servers"], row["trace"]), (",".join(lane.get("servers") or []), False))
+            self.assertEqual(set(row), {"id", "backend", "node", "nodes", "node_pool", "hardware",
+                                        "model", "servers", "trace", "rounds"})
+            self.assertEqual((row["nodes"], row["node_pool"], row["servers"], row["trace"]),
+                             (lane["node"], False, ",".join(lane.get("servers") or []), False))
         json.dumps(rows)
 
 
@@ -923,6 +925,169 @@ class VerdictTests(unittest.TestCase):
                 with patch.dict("os.environ", change):
                     with self.assertRaises(SystemExit):
                         settle()
+
+
+class MultiHostPoolTests(unittest.TestCase):
+    def test_pool_and_hardware_guarded_lanes_validate_and_normalize(self):
+        config = {
+            "schema_version": 1,
+            "rounds": 3,
+            "lanes": [
+                {"id": "metal-pool", "backend": "metal", "nodes": ["macmini-a", "macmini-b"],
+                 "hardware": "Apple M5 Pro", "model": "qwen35-9b", "servers": ["lanes1"]},
+                {"id": "cuda-any", "backend": "cuda", "node": None,
+                 "hardware": "NVIDIA GB10", "model": "qwen35-9b", "servers": ["lanes1"]},
+                {"id": "cuda-pin", "backend": "cuda-x86", "node": "lab-a33338", "model": "qwen35-4b"},
+            ],
+        }
+        with patch.object(performance_nightly, "read_json", return_value=config):
+            parsed = lanes()
+        self.assertEqual(parsed[0]["node"], None)
+        self.assertEqual(parsed[0]["nodes"], ["macmini-a", "macmini-b"])
+        self.assertEqual(parsed[0]["hardware"], "Apple M5 Pro")
+        self.assertEqual((parsed[1]["node"], parsed[1]["nodes"], parsed[1]["hardware"]),
+                         (None, [], "NVIDIA GB10"))
+        self.assertEqual((parsed[2]["node"], parsed[2]["nodes"]), ("lab-a33338", ["lab-a33338"]))
+
+        rows = matrix(parsed)["include"]
+        self.assertEqual((rows[0]["nodes"], rows[0]["node_pool"]), ("macmini-a,macmini-b", True))
+        self.assertEqual((rows[1]["nodes"], rows[1]["node_pool"]), ("", False))
+        self.assertEqual((rows[2]["nodes"], rows[2]["node_pool"]), ("lab-a33338", False))
+
+        arm_list = performance_plan.arms(CANDIDATE, BASELINE, PIN)
+        spec = performance_plan.job_spec("d" * 40, arm_list, ["qwen35-9b"], 3, parsed[0]["nodes"], "pool",
+                                         backend="metal", servers=["lanes1"])
+        self.assertEqual(spec["target"]["num_nodes"], 1)
+        self.assertEqual(spec["target"]["nodes"], ["macmini-a", "macmini-b"])
+
+        bad_configs = [
+            # overlapping host across two pools
+            {**config, "lanes": [
+                {"id": "a", "backend": "metal", "nodes": ["m1", "m2"], "model": "qwen35-9b"},
+                {"id": "b", "backend": "metal", "node": "m2", "model": "qwen35-9b"},
+            ]},
+            # both node and nodes
+            {**config, "lanes": [
+                {"id": "a", "backend": "metal", "node": "m1", "nodes": ["m1", "m2"], "model": "qwen35-9b"},
+            ]},
+            # duplicate inside pool
+            {**config, "lanes": [
+                {"id": "a", "backend": "metal", "nodes": ["m1", "m1"], "model": "qwen35-9b"},
+            ]},
+            # empty pool
+            {**config, "lanes": [
+                {"id": "a", "backend": "metal", "nodes": [], "model": "qwen35-9b"},
+            ]},
+            # unpinned without hardware
+            {**config, "lanes": [
+                {"id": "a", "backend": "metal", "node": None, "model": "qwen35-9b"},
+            ]},
+            # unpinned on pin_required backend
+            {**config, "lanes": [
+                {"id": "a", "backend": "cuda-x86", "node": None, "hardware": "NVIDIA GeForce RTX 5080",
+                 "model": "qwen35-4b"},
+            ]},
+        ]
+        for bad in bad_configs:
+            with patch.object(performance_nightly, "read_json", return_value=bad):
+                with self.assertRaises(ValueError):
+                    lanes()
+
+    def test_audit_accepts_any_pool_member_and_enforces_hardware_guard(self):
+        plan = admitted(servers=["lanes1"])
+        record = measured(plan)
+        record["host"] = {"node": "macmini-b", "chip": "Apple M5 Pro", "backend": "metal"}
+        self.assertEqual(audit(plan, record, ["macmini-a", "macmini-b"], hardware="Apple M5 Pro"), [])
+        self.assertEqual(audit(plan, record, None, hardware="Apple M5 Pro"), [])
+
+        wrong_node = audit(plan, record, ["macmini-a", "macmini-c"], hardware="Apple M5 Pro")
+        self.assertEqual(wrong_node, ["it ran on macmini-b, not in the allowed pool (macmini-a, macmini-c)"])
+
+        wrong_hw = audit(plan, record, ["macmini-a", "macmini-b"], hardware="Apple M3 Ultra")
+        self.assertEqual(wrong_hw, ["it ran on Apple M5 Pro, not the required Apple M3 Ultra"])
+
+        record["host"] = {"node": "macmini-b", "backend": "metal"}
+        missing_hw = audit(plan, record, ["macmini-a", "macmini-b"], hardware="Apple M5 Pro")
+        self.assertEqual(missing_hw, ["it ran on unknown hardware, not the required Apple M5 Pro"])
+
+    def test_unseen_hostname_resolves_hardware_tier_noise_floor(self):
+        cfg = load_noise_config()
+        tol, source = effective_tolerance(cfg, "spark-999999", "cuda", "qwen35-9b", "single-short",
+                                          "output_tok_s", hardware="NVIDIA GB10")
+        self.assertAlmostEqual(float(tol * 100), 5.59, places=2)
+        self.assertEqual(source, "hardware:NVIDIA GB10:output_tok_s")
+
+    def test_machine_a_b_a_isolates_series_changes_while_confirming_ab_regressions_across_hosts(self):
+        cfg = load_noise_config()
+        pool_lane = {"id": "metal-pool", "backend": "metal", "node": None,
+                     "nodes": ["macmini-a", "macmini-b"], "hardware": "Apple M5 Pro",
+                     "model": "qwen35-9b", "servers": ["lanes1"], "trace": False, "rounds": 3}
+
+        # Night 1 on Machine A: Skippy drops 20% (> 10.8% Apple M5 Pro floor), unconfirmed on first night
+        with TemporaryDirectory() as tmp:
+            plan = {"arms": performance_plan.arms(CANDIDATE, BASELINE, PIN), "models": ["qwen35-9b"],
+                    "rounds": 3, "trace": False, "servers": ["lanes1"], "jobs": [{"label": "pool"}]}
+
+            def run_night(node, cand_rate, base_rate, prior_reports):
+                rec = measured(plan, rate={"candidate": cand_rate, "baseline": base_rate, "reference": 100.0})
+                rec["host"] = {"node": node, "chip": "Apple M5 Pro", "backend": "metal"}
+                d = Path(tmp) / f"{node}-{cand_rate}-{len(prior_reports)}"
+                d.mkdir()
+                (d / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+                (d / "jobs.json").write_text(json.dumps([{"id": f"job_{node}"}]), encoding="utf-8")
+                (d / "pool-performance.json").write_text(json.dumps(rec), encoding="utf-8")
+                sc, pr = extract_nightly_history(prior_reports)
+                lr = lane_report(pool_lane, d, CANDIDATE, BASELINE, "commits",
+                                 noise_config=cfg, series_changes=sc, previous_regressions=pr)
+                return night(CANDIDATE, BASELINE, "commits", [lr])
+
+            n1 = run_night("macmini-a", 80.0, 100.0, [])
+            cell1 = next(c for c in n1["lanes"][0]["cells"] if c["metric"] == "output_tok_s")
+            self.assertEqual((cell1["state"], cell1["confirmed"]), ("unconfirmed", False))
+
+            # Night 2 on Machine B (different absolute speed 160 vs 200, still -20% A/B): confirms regression!
+            n2 = run_night("macmini-b", 160.0, 200.0, [n1])
+            cell2 = next(c for c in n2["lanes"][0]["cells"] if c["metric"] == "output_tok_s")
+            self.assertEqual((cell2["state"], cell2["confirmed"]), ("regressed", True))
+            self.assertEqual(n2["totals"]["regressions"], 1)
+
+            # Night 3 back on Machine A (100 vs 100): series_changes must NOT mix Machine A (80) and Machine B (160)
+            sc3, _ = extract_nightly_history([n2, n1])
+            key_a = ("metal-pool", "macmini-a", "qwen35-9b", "lanes1", "single-short", "output_tok_s")
+            key_b = ("metal-pool", "macmini-b", "qwen35-9b", "lanes1", "single-short", "output_tok_s")
+            self.assertNotIn(key_a, sc3)
+            self.assertNotIn(key_b, sc3)
+            n3 = run_night("macmini-a", 84.0, 84.0, [n2, n1])
+            sc4, _ = extract_nightly_history([n3, n2, n1])
+            # Only Machine A's own consecutive runs (80 -> 84 => +5%) appear in Machine A's series_changes
+            self.assertEqual(len(sc4[key_a]), 1)
+            self.assertAlmostEqual(float(sc4[key_a][0]), (85.0 - 81.0) / 81.0, places=4)
+            self.assertNotIn(key_b, sc4)
+
+    def test_parity_ratio_for_throughput_and_latency_renders_in_markdown(self):
+        samples = (
+            rounds("baseline", (100, 100, 100), "output_tok_s")
+            + rounds("candidate", (120, 120, 120), "output_tok_s")
+            + rounds("reference", (100, 100, 100), "output_tok_s")
+            + rounds("baseline", (50, 50, 50), "ttft_ms_p50")
+            + rounds("candidate", (40, 40, 40), "ttft_ms_p50")
+            + rounds("reference", (50, 50, 50), "ttft_ms_p50")
+            + rounds("baseline", (10, 10, 10), "itl_ms_p50")
+            + rounds("candidate", (20, 20, 20), "itl_ms_p50")
+            + rounds("reference", (10, 10, 10), "itl_ms_p50")
+        )
+        found = {c["metric"]: c for c in cells({"samples": samples}, "commits")}
+        self.assertAlmostEqual(found["output_tok_s"]["parity_pct"], 120.0)
+        self.assertAlmostEqual(found["ttft_ms_p50"]["parity_pct"], 125.0)
+        self.assertAlmostEqual(found["itl_ms_p50"]["parity_pct"], 50.0)
+
+        report = night(CANDIDATE, BASELINE, "commits", [
+            {**LANE, "ran_on": "n1", "host": "Apple M3 Ultra", "job": "job_1",
+             "checks": [], "cells": list(found.values())},
+        ])
+        rendered = markdown(report)
+        self.assertIn("## Skippy vs llama.cpp parity", rendered)
+        self.assertIn("| metal-studio | n1 | qwen35-4b | 120.0% | 125.0% | 50.0% |", rendered)
 
 
 if __name__ == "__main__":

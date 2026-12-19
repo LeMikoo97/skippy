@@ -23,7 +23,8 @@ NOISE = ROOT / "ci/inference-performance-noise.json"
 WORKFLOW = "inference-performance-nightly.yml"
 # A lane's id names its evidence artifact, so it is lower-case words joined by dashes.
 LANE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-LANE_FIELDS = {"id", "backend", "node", "model"}
+LANE_FIELDS = {"id", "backend", "model"}
+LANE_OPTIONAL = {"node", "nodes", "hardware", "servers", "trace"}
 NOISE_FIELDS = {"schema_version", "unit", "source", "notes", "exact", "nodes", "hardware", "backends"}
 EXACT_FIELDS = {"node", "model", "point", "metric", "tolerance_pct"}
 # What a night compares. `commits`: main against the last successful nightly's commit. `noise`: main
@@ -253,9 +254,8 @@ def extract_nightly_history(prior_reports):
 
 
 def lanes():
-    """The checked lanes: each is one model on one pinned node, and no node is in two lanes. Two jobs
-    on one node would queue behind each other inside a single controller's deadline, and a job of
-    several models is recorded without its place in the results' history."""
+    """The checked lanes: each is one model on a pinned node, a disjoint host pool, or an
+    unpinned hardware-guarded backend target. No node appears in more than one lane's pool."""
     value = read_json(NIGHTLY)
     if (type(value) is not dict or set(value) != {"schema_version", "rounds", "lanes"}
             or value["schema_version"] != 1 or type(value["lanes"]) is not list or not value["lanes"]):
@@ -265,17 +265,39 @@ def lanes():
         raise ValueError(f"at most {MAX_ROUNDS} rounds fit the job's time budget")
     ids, pinned, result = set(), set(), []
     for lane in value["lanes"]:
-        if type(lane) is not dict or not LANE_FIELDS <= set(lane) <= LANE_FIELDS | {"servers", "trace"}:
-            raise ValueError("a nightly lane names its id, backend, node and model")
-        name, backend, node, model = (lane[field] for field in ("id", "backend", "node", "model"))
+        if type(lane) is not dict or not LANE_FIELDS <= set(lane) <= LANE_FIELDS | LANE_OPTIONAL:
+            raise ValueError("a nightly lane names its id, backend, model, and node/nodes or hardware")
+        name, backend, model = (lane[field] for field in ("id", "backend", "model"))
         if type(name) is not str or not LANE.fullmatch(name) or name in ids:
             raise ValueError(f"nightly lane ids are distinct lower-case words joined by dashes: {name!r}")
         if type(backend) is not str or backend not in BACKENDS:
             raise ValueError(f"{name}: unknown backend {backend!r}; the table holds {', '.join(sorted(BACKENDS))}")
-        if type(node) is not str or not NODE.fullmatch(node) or node in pinned:
-            raise ValueError(f"{name}: a lane pins one JY node that no other lane uses")
         if type(model) is not str:
             raise ValueError(f"{name}: a lane measures one pinned model")
+        raw_node, raw_nodes, hardware = lane.get("node"), lane.get("nodes"), lane.get("hardware")
+        if hardware is not None:
+            _validate_non_empty_text(hardware, f"{name}.hardware")
+        if raw_node is not None and raw_nodes is not None:
+            raise ValueError(f"{name}: specify either node or nodes, not both")
+        if raw_nodes is not None:
+            if (type(raw_nodes) is not list or not raw_nodes
+                    or not all(type(item) is str and NODE.fullmatch(item) for item in raw_nodes)
+                    or len(set(raw_nodes)) != len(raw_nodes)):
+                raise ValueError(f"{name}: nodes must be a non-empty list of distinct valid JY node names")
+            pool = list(raw_nodes)
+        elif raw_node is not None:
+            if type(raw_node) is not str or not NODE.fullmatch(raw_node):
+                raise ValueError(f"{name}: a lane pins one JY node that no other lane uses")
+            pool = [raw_node]
+        else:
+            if hardware is None:
+                raise ValueError(f"{name}: an unpinned lane must declare hardware")
+            if BACKENDS[backend]["pin_required"]:
+                raise ValueError(f"{name}: backend {backend!r} requires a pinned node or node pool")
+            pool = []
+        for item in pool:
+            if item in pinned:
+                raise ValueError(f"{name}: a lane pins JY node(s) that no other lane uses ({item!r})")
         servers, trace = lane.get("servers"), lane.get("trace", False)
         if servers is not None:
             if type(servers) is not list or not all(type(server) is str for server in servers):
@@ -284,8 +306,9 @@ def lanes():
         if type(trace) is not bool:
             raise ValueError(f"{name}: trace must be true or false")
         ids.add(name)
-        pinned.add(node)
-        result.append({"id": name, "backend": backend, "node": node, "model": models([model])[0],
+        pinned.update(pool)
+        result.append({"id": name, "backend": backend, "node": pool[0] if len(pool) == 1 else None,
+                       "nodes": pool, "hardware": hardware, "model": models([model])[0],
                        "servers": servers, "trace": trace, "rounds": rounds})
     return result
 
@@ -293,7 +316,16 @@ def lanes():
 def matrix(lane_list):
     """The lanes as the strategy matrix of the workflow's measuring job, one call of the
     performance workflow each."""
-    return {"include": [{**lane, "servers": ",".join(lane["servers"] or [])} for lane in lane_list]}
+    rows = []
+    for lane in lane_list:
+        pool = list(lane.get("nodes") or ([lane["node"]] if lane.get("node") else []))
+        rows.append({
+            **lane,
+            "nodes": ",".join(pool),
+            "node_pool": len(pool) > 1,
+            "servers": ",".join(lane["servers"] or []),
+        })
+    return {"include": rows}
 
 
 def previous(runs, current):
@@ -332,6 +364,14 @@ def evidence(root, lane_list, run):
 def worse(metric, percent):
     """A change as percent worse: throughput that fell and latency that rose both come out positive."""
     return -percent if HEADLINE[metric] == "higher" else percent
+
+
+def _parity_pct(metric, arms):
+    cand = (arms.get("candidate") or {}).get("median")
+    ref = (arms.get("reference") or {}).get("median")
+    if not (_finite_number(cand) and _finite_number(ref) and cand > 0 and ref > 0):
+        return None
+    return 100.0 * cand / ref if HEADLINE[metric] == "higher" else 100.0 * ref / cand
 
 
 def cells(record, mode, *, noise_config=None, series_changes=None, previous_regressions=None,
@@ -395,7 +435,8 @@ def cells(record, mode, *, noise_config=None, series_changes=None, previous_regr
                 confirmed = True
         result.append({"model": row["model"], "server": row["server"], "point": row["point"], "metric": metric,
                        "state": state, "owner": owner, "confirmed": confirmed,
-                       "percent": delta["percent"], "tolerance_pct": float(cell_tolerance * 100),
+                       "percent": delta["percent"], "parity_pct": _parity_pct(metric, arms),
+                       "tolerance_pct": float(cell_tolerance * 100),
                        "noise_source": noise_source, "ranges_overlap": delta["ranges_overlap"],
                        "llama_percent": None if llama is None else llama["percent"],
                        "arms": arms, "rejected": row["rejected"],
@@ -500,6 +541,8 @@ def lane_report(lane, directory, candidate, baseline, mode, *, noise_config=None
                 series_changes=None, previous_regressions=None):
     """One lane's job: what its evidence checks found, and how tonight's commit compares in
     each cell. A lane without a finished job has a check that says so and no cells."""
+    allowed_nodes = lane.get("nodes") or ([lane["node"]] if lane.get("node") else None)
+    expected_hardware = lane.get("hardware")
     report = {**{field: lane[field] for field in ("id", "backend", "node", "model")},
               "ran_on": None, "job": None, "host": None, "cells": [],
               "memory_observation": [], "receipt_audit": None}
@@ -513,12 +556,12 @@ def lane_report(lane, directory, candidate, baseline, mode, *, noise_config=None
         return {**report, "checks": ["its job did not finish, so there is nothing to compare"]}
     record = read_json(measured)
     commits = {arm["label"]: arm["sha"] for arm in plan["arms"]}
-    checks = audit(plan, record, lane["node"])
+    checks = audit(plan, record, allowed_nodes, hardware=expected_hardware)
     if (commits.get("candidate"), commits.get("baseline"), plan["models"]) != (candidate, baseline, [lane["model"]]):
         checks.insert(0, "its plan is not tonight's commits and this lane's model")
     host = record.get("host") or {}
-    ran_on = host.get("node") or lane["node"]
-    resolved_hardware = host.get("gpu") or host.get("chip") or lane.get("hardware")
+    ran_on = host.get("node") or lane.get("node")
+    resolved_hardware = host.get("gpu") or host.get("chip") or expected_hardware
     return {**report, "ran_on": ran_on, "host": resolved_hardware, "checks": checks,
             "cells": cells(record, mode, noise_config=noise_config, series_changes=series_changes,
                            previous_regressions=previous_regressions, lane_id=lane["id"],
@@ -566,6 +609,40 @@ def _mib(value):
 
 def _delta_pct(value):
     return f"{value:+.1f}%" if value is not None else "—"
+
+
+def _parity_cell(values):
+    if not values:
+        return "—"
+    med = statistics.median(values)
+    if len(values) == 1:
+        return f"{med:.1f}%"
+    return f"{med:.1f}% ({min(values):.1f}–{max(values):.1f}%, n={len(values)})"
+
+
+def _parity_section(report):
+    rows = []
+    for lane in report["lanes"]:
+        by_metric = {metric: [] for metric in HEADLINE}
+        for found in lane.get("cells") or []:
+            metric = found.get("metric")
+            parity = found.get("parity_pct")
+            if metric in by_metric and _finite_number(parity):
+                by_metric[metric].append(float(parity))
+        if any(by_metric.values()):
+            rows.append([
+                plain(lane["id"]),
+                plain(lane.get("ran_on") or lane.get("node") or "any"),
+                plain(lane["model"]),
+                *(_parity_cell(by_metric[metric]) for metric in HEADLINE),
+            ])
+    if not rows:
+        return []
+    return [
+        "## Skippy vs llama.cpp parity", "",
+        "Machine-invariant ratio against `llama-server` (`>= 100%` means Skippy is at least as fast).", "",
+        *table(["Lane", "Node", "Model", *(TITLES[metric][0] for metric in HEADLINE)], rows), "",
+    ]
 
 
 def _observation_sections(report):
@@ -638,6 +715,7 @@ def markdown(report):
         spread = changed(report, "noise", ["Threshold", "Difference"],
                          [_threshold_cell, lambda found: f'{found["percent"]:+.2f}%'])
         lines += ["## Spread of two equal builds", "", *(spread or ["No cell was measured by both arms."]), ""]
+    lines += _parity_section(report)
     lines += ["## Evidence", "", "A lane's cells are like for like only when its checks held.", "",
               *table(["Lane", "Node", "Model", "Job", "Checks"],
                      [[plain(lane["id"]), plain(lane.get("ran_on") or lane["node"] or "any"),

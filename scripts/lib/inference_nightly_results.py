@@ -9,7 +9,7 @@ from .inference_ladder import matrix
 from .inference_admission import split_admissions_digest
 from .inference_baselines import TOLERANCE
 from .inference_noise_band import describe
-from .inference_nightly_metrics import METRIC_NAMES, WORKLOADS, contract, metric_value
+from .inference_nightly_metrics import METRIC_NAMES, WORKLOADS, contract, job_host, metric_value
 from .inference_throughput import successful_run
 
 
@@ -25,6 +25,7 @@ def measurements(directory, entry, sha):
             or any(receipt.get(field) != value for field, value in expected.items())
             or not re.fullmatch(r"job_[A-Za-z0-9_]+", job["id"])):
         raise ValueError("inference measurement receipt identity mismatch")
+    formation = None
     if entry["mode"] == "split":
         formation = read_json(directory / f'{entry["configuration"]}-formation.json')
         members = formation["members"]
@@ -47,9 +48,12 @@ def measurements(directory, entry, sha):
         raise ValueError("incomplete inference metric roster")
     if ("request_error_pct" in values and metric_value(values["request_error_pct"]) != 0):
         raise ValueError("AgentX request errors invalidate the performance measurements")
+    host = receipt.get("host") if isinstance(receipt.get("host"), str) and receipt["host"].strip() else None
+    host = job_host(job, formation) if entry["mode"] == "split" and job_host(job, formation) else (host or job_host(job, formation))
+    extra = {"host": host} if host else {}
     return workload, [
         {"workload": workload, "metric": key, "contract_sha256": fingerprint,
-         "measured": metric_value(values[key], positive=key != "request_error_pct")}
+         "measured": metric_value(values[key], positive=key != "request_error_pct"), **extra}
         for key in expected_metrics
     ]
 
@@ -71,7 +75,11 @@ def read_configuration(root, entry, sha, run_id, attempt):
     directory = root / f'inference-{entry["id"]}-{run_id}-{attempt}'
     try:
         workload, rows = measurements(directory, entry, sha)
-        return {"id": entry["configuration"], "workload": workload, "outcome": "passed", "metrics": rows}
+        config = {"id": entry["configuration"], "workload": workload, "outcome": "passed", "metrics": rows}
+        host = next((row["host"] for row in rows if row.get("host")), None)
+        if host:
+            config["host"] = host
+        return config
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         print(f'{entry["id"]}: unverified nightly measurements ({type(error).__name__})', file=sys.stderr)
         workload = WORKLOADS[entry["profile"]]

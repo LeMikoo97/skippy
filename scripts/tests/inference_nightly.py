@@ -242,6 +242,70 @@ class NightlyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must match"):
             admit({**environment, "SOURCE_SHA": "b" * 40})
 
+    def test_host_provenance_and_cross_host_note_preserve_parquet_schema(self):
+        from lib import inference_parquet
+        from lib.ci_artifacts import read_json
+
+        key = "qwen38-27b"
+        configuration = f"{key}-split"
+        entry = next(row for row in matrix("nightly", SOURCE) if row["id"] == configuration)
+        job = {"id": "job_leader", "repo_rev": SOURCE, "status": "succeeded", "formation_id": "frm_fixture",
+               "runs": [{"id": "run_fixture", "status": "succeeded", "agent_name": "spark-100"}]}
+        qualification = {"source_sha": SOURCE, "model": key, "mode": "split", "profile": "nightly",
+                         "status": "passed", "artifact_manifest_sha256": input_hashes()["model_manifest_sha256"],
+                         "gpu": "NVIDIA GB10", "split_admissions_sha256": split_admissions_digest(admissions_fixture())}
+        formation = {"id": "frm_fixture", "status": "succeeded",
+                     "members": [
+                         {"role": "leader", "job_id": "job_leader", "status": "succeeded", "node": "spark-100"},
+                         {"role": "worker", "job_id": "job_worker", "status": "succeeded", "node": "spark-200"},
+                     ]}
+        pilot = Mock()
+        pilot.api.side_effect = [qualification, trial(20, 1200, 70), trial(22, 1000, 60), admissions_fixture()]
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / f"inference-{configuration}-23-1"
+            directory.mkdir()
+            collect_nightly(pilot, job, entry, SOURCE, directory, key, "nightly")
+            self.assertEqual(read_json(directory / "measurements.json")["host"], "spark-100")
+            write_json(directory / f"{configuration}-job.json", job)
+            write_json(directory / f"{configuration}-formation.json", formation)
+            config_a = read_configuration(root, entry, SOURCE, "23", "1")
+            self.assertEqual(config_a["host"], "spark-100+spark-200")
+
+            run1 = {"id": "23-1", "profile": "nightly", "source_sha": SOURCE,
+                    "started_at": "2026-12-07T14:00:00Z", "outcome": "passed", "published": True,
+                    "configurations": [config_a]}
+            seeded, saved = apply_baselines(run1, [])
+            self.assertEqual(saved[0]["host"], "spark-100+spark-200")
+
+            # Second run executes on a different Spark pair
+            formation_b = {
+                "id": "frm_fixture", "status": "succeeded",
+                "members": [
+                    {"role": "leader", "job_id": "job_leader", "status": "succeeded", "node": "spark-300"},
+                    {"role": "worker", "job_id": "job_worker", "status": "succeeded", "node": "spark-400"},
+                ],
+            }
+            write_json(directory / f"{configuration}-formation.json", formation_b)
+            config_b = read_configuration(root, entry, SOURCE, "23", "1")
+            self.assertEqual(config_b["host"], "spark-300+spark-400")
+            run2 = {**run1, "id": "24-1", "started_at": "2026-12-08T14:00:00Z", "configurations": [config_b]}
+            compared, _ = apply_baselines(run2, saved)
+            self.assertEqual(compared["configurations"][0]["metrics"][0]["note"],
+                             "cross-host: spark-300+spark-400 vs spark-100+spark-200")
+
+            # Verify Parquet schema compatibility when pyarrow is available
+            try:
+                import pyarrow  # noqa: F401
+            except ImportError:
+                pass
+            else:
+                pq_path = root / "run.parquet"
+                inference_parquet.write_run(pq_path, compared)
+                roundtrip = inference_parquet.read_run(pq_path)
+                self.assertEqual(roundtrip["id"], "24-1")
+                self.assertEqual(len(roundtrip["configurations"][0]["metrics"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -473,6 +473,88 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("poll lost on frm_1", summary)
         self.assertIn("frm-2: failed", summary)
 
+    def test_admit_node_pool_emits_single_job_targeting_pool_vs_fanout(self):
+        admit = self.functions["admit"]
+        sha_a, sha_b, sha_h = "a" * 40, "b" * 40, "c" * 40
+        base_env = {
+            "CANDIDATE": sha_a, "BASELINE": sha_b, "REFERENCE": "false",
+            "BACKEND": "metal", "MODELS": "qwen35-4b", "NODES": "macmini-a,macmini-b",
+            "SERVERS": "lanes1", "ROUNDS": "3", "TRACE": "false", "SPLIT": "false",
+        }
+        with (patch.dict(admit.__globals__, capture=lambda _: sha_h,
+                         resolve=lambda ref: (ref, None, None), committed_at=lambda _: {sha_a: "t1", sha_b: "t2"}),
+              patch.dict("os.environ", {**base_env, "NODE_POOL": "true"})):
+            pool_dir = self.root / "pool"
+            admit(pool_dir)
+            pool_plan = read_json(pool_dir / "plan.json")
+        self.assertTrue(pool_plan["node_pool"])
+        self.assertEqual(len(pool_plan["jobs"]), 1)
+        self.assertEqual(pool_plan["jobs"][0]["label"], "pool")
+        self.assertEqual(pool_plan["jobs"][0]["spec"]["target"]["num_nodes"], 1)
+        self.assertEqual(pool_plan["jobs"][0]["spec"]["target"]["nodes"], ["macmini-a", "macmini-b"])
+
+        with (patch.dict(admit.__globals__, capture=lambda _: sha_h,
+                         resolve=lambda ref: (ref, None, None), committed_at=lambda _: {sha_a: "t1", sha_b: "t2"}),
+              patch.dict("os.environ", {**base_env, "NODE_POOL": "false"})):
+            fan_dir = self.root / "fanout"
+            admit(fan_dir)
+            fan_plan = read_json(fan_dir / "plan.json")
+        self.assertEqual([job["label"] for job in fan_plan["jobs"]], ["macmini-a", "macmini-b"])
+
+    def test_book_first_available_fails_over_on_409_and_release_booking_ignores_404(self):
+        from lib.jy_qualification import book_first_available, release_booking
+
+        pilot = Mock()
+        pilot.api.side_effect = [
+            PilotHTTPError("/v1/bookings", 409, '{"error":"node_booked"}'),
+            {"id": "bkg_123", "node": "macmini-b"},
+            {},
+            PilotHTTPError("/v1/bookings/bkg_123", 404, '{"error":"not_found"}'),
+        ]
+        node, booking_id = book_first_available(pilot, ["macmini-a", "macmini-b"], 3600, note="nightly")
+        self.assertEqual((node, booking_id), ("macmini-b", "bkg_123"))
+        self.assertEqual(pilot.api.call_args_list[0].args,
+                         ("POST", "/v1/bookings", {"node": "macmini-a", "duration_s": 3600, "note": "nightly"}))
+        self.assertEqual(pilot.api.call_args_list[1].args,
+                         ("POST", "/v1/bookings", {"node": "macmini-b", "duration_s": 3600, "note": "nightly"}))
+        self.assertTrue(release_booking(pilot, "bkg_123"))
+        self.assertFalse(release_booking(pilot, "bkg_123"))
+
+        busy = Mock()
+        busy.api.side_effect = PilotHTTPError("/v1/bookings", 409, "conflict")
+        with self.assertRaisesRegex(RuntimeError, "no node available"):
+            book_first_available(busy, ["macmini-a", "macmini-b"], 3600)
+
+    def test_dispatch_with_opt_in_booking_pins_booked_node_and_releases_on_completion(self):
+        dispatch = self.functions["dispatch"]
+        write_json(self.root / "plan.json", {
+            "pull_requests": {},
+            "jobs": [{
+                "label": "pool",
+                "spec": {
+                    "target": {"executor": "lab", "num_nodes": 1, "nodes": ["macmini-a", "macmini-b"]},
+                    "budget": {"max_duration_s": 18000, "grace_s": 300},
+                },
+            }],
+        })
+        pilot = Mock()
+        pilot.api.side_effect = [
+            PilotHTTPError("/v1/bookings", 409, "booked"),
+            {"id": "bkg_77", "node": "macmini-b"},
+            {"id": "job_77", "status": "queued"},
+            {},
+        ]
+        with (patch.dict(dispatch.__globals__, Pilot=lambda: pilot,
+                         wait=Mock(return_value={"id": "job_77", "status": "succeeded"}),
+                         collect=Mock(return_value="ok")),
+              patch.dict("os.environ", {"BOOK": "true"})):
+            dispatch(self.root)
+        submitted_spec = pilot.api.call_args_list[2].args[2]["spec"]
+        self.assertEqual(submitted_spec["target"]["nodes"], ["macmini-b"])
+        self.assertEqual(pilot.api.call_args_list[3].args, ("DELETE", "/v1/bookings/bkg_77"))
+        ledger = read_json(self.root / "jobs.json")
+        self.assertEqual(ledger[0]["booking_id"], "bkg_77")
+
 
 if __name__ == "__main__":
     unittest.main()

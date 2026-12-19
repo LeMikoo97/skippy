@@ -23,7 +23,8 @@ gh workflow run inference-performance.yml -f candidate=main \
 | `reference` | add llama.cpp's `llama-server` at the candidate's `llama_cpp/upstream.txt` pin; default on |
 | `backend` | the backend every job runs on, one of the table's below; default `metal` |
 | `models` | `ci/inference-ladder.json` ids; shards are the hash-pinned files in `ci/inference-artifacts.json` |
-| `nodes` | nodes of that backend, one job each; empty runs one job on any Metal Mac or Spark with room for the largest model plus 16 GiB, and is refused for a backend that must be pinned |
+| `nodes` | nodes of that backend, one job each (or one pool job when `node_pool` is true); empty runs one job on any Metal Mac or Spark with room for the largest model plus 16 GiB, and is refused for a backend that must be pinned |
+| `node_pool` | when true, dispatch one JY job with `target.nodes` set to the comma-separated `nodes` list (`num_nodes: 1`) so JY's scheduler picks one free, unbooked host from the pool instead of fanning out N jobs; default off |
 | `servers` | `ci/inference-performance.json` server ids; empty runs the scenario's default servers |
 | `rounds` | rounds per arm, at most 9; default 3 |
 | `trace` | after the rounds, one diagnostic pass of the candidate with debug telemetry; default off |
@@ -55,9 +56,12 @@ dispatch. It measures the commit main is at when the run starts against the comm
 successful nightly measured, with `llama-server` at each one's pin, by calling
 `inference-performance.yml` once for each lane in `ci/inference-performance-nightly.json`.
 
-A lane is one model on one pinned node, and a node is in one lane: two jobs on a node would
-queue behind each other inside one controller's deadline, and a job of several models is
-recorded without its place in the results' history. A lane can name its `servers` and add a
+A lane is one model on either a single pinned `"node"`, an ordered `"nodes"` pool of
+interchangeable hosts (dispatched as one `node_pool: true` JY job with `num_nodes: 1`), or an
+unpinned `"node": null` target guarded by `"hardware"` (such as `"Apple M5 Pro"` or
+`"NVIDIA GB10"`). Any lane may also declare `"hardware"` as an explicit audit guard, and no
+hostname may appear in more than one lane's pinned `node`/`nodes` so two lanes never contend for
+the same host inside a single controller's deadline. A lane can name its `servers` and add a
 `trace` pass; `rounds` is shared by all of them.
 
 | night | baseline | measured |
@@ -72,21 +76,37 @@ spread of two equal builds, and once it passes that commit is the next night's b
 
 After the lanes, the `report` job checks each job's evidence against its plan and compares the
 two commits cell by cell: each model, point and headline metric. The checks are what makes a
-finished job a measurement: it ran on the pinned node, every arm measured every point each
+finished job a measurement: it ran on the pinned node (or a member of the lane's allowed pool),
+its host GPU/chip matched any declared `hardware` guard, every arm measured every point each
 round, no arm ran without a setting, every request wrote the output length asked for, no
 metric is missing, and only `llama-server` rejected requests, only where its pool could not
 hold them.
 
 A cell is regressed when tonight's median is worse than the baseline's by more than its
 effective threshold — the maximum of the 1% global floor, the empirical 2-sigma floor in
-`ci/inference-performance-noise.json` (`exact -> nodes -> hardware -> backends`), and the
-dynamic same-host noise band from up to 14 prior `nightly.json` artifacts — and none of its
-rounds reaches the baseline's; improved is the same the other way. Past the threshold with
+`ci/inference-performance-noise.json` (`exact -> nodes -> hardware -> backends`, so an unseen
+hostname in a pool still resolves its calibrated hardware-tier floor), and the dynamic same-host
+noise band from up to 14 prior `nightly.json` artifacts — and none of its rounds reaches the
+baseline's; improved is the same the other way. Dynamic `series_changes` are keyed by
+`(lane_id, ran_on, model, server, point, metric)` so absolute levels from different physical
+machines never mix into one noise band, whereas `previous_regressions` consecutive-night
+confirmation keys by `(lane_id, model, server, point, metric)` because within-run interleaved A/B
+deltas are machine-invariant across interchangeable pool hosts. Past the threshold with
 overlapping rounds counts as neither. First-night Skippy exceedances are reported as
 `unconfirmed` (non-gating) until the immediately preceding nightly also exceeded the threshold
 for that cell. A regression is llama.cpp's when the pin moved and `llama-server` lost as much
 at that cell, to within the effective threshold; otherwise it is Skippy's. A cell an arm did
-not measure is never a regression.
+not measure is never a regression. When both `candidate` and `reference` (`llama-server`) arms
+measured a cell, the report also records the machine-invariant parity ratio (`parity_pct`, where
+`>= 100%` means Skippy is at least as fast as `llama-server` for both throughput and latency) and
+renders a per-lane parity summary in `nightly.md`.
+
+Opt-in JY machine bookings (`POST /v1/bookings`, `DELETE /v1/bookings/:id`, PR `#733`) are
+supported via `BOOK=true` (default `false`) in `scripts/inference-performance.py`, which tries
+`book_first_available` across a job's node pool with HTTP `409` failover and releases bookings on
+completion or cancellation. Before enabling `BOOK=true` in CI, verify that
+`JIANYANG_INFERENCE_SSH_KEY` maps to a JY person/`user_id` so a 30-minute session renewal never
+locks a job out of its own booking.
 
 The night's log is the run summary and the `nightly-inference-performance-RUN-ATTEMPT`
 artifact, kept 90 days: `nightly.md`, and `nightly.json` with every lane's checks and cells.
@@ -125,8 +145,12 @@ dataset card (`meshllm/skippy-inference-qualification`) from the same verified n
 It holds `HF_TOKEN` (no other job in this workflow does), installs the reporting dependencies in
 `ci/inference-publish-requirements.txt`, writes `runs/<run_id>/<attempt>.parquet` under profile
 `nightly-performance` alongside updated `baselines.json`, PNG health charts, and `README.md`, and
-uploads `publication-report.json`. History and baselines share the existing Parquet schema so the
-dataset transitions cleanly from single-commit nightly AgentX runs to controlled nightly runs.
+uploads `publication-report.json`. Published workloads and `contract_sha256` fingerprints are
+scoped to the actual executing host (`record.host.node` / `lane.ran_on`), so a pool lane failing
+over to another machine starts an independent host-scoped longitudinal series in `baselines.json`
+instead of clobbering the primary host's saved baseline. History and baselines share the existing
+Parquet schema so the dataset transitions cleanly from single-commit nightly AgentX runs to
+controlled nightly runs.
 
 The `verdict` job then fails the run when a lane did not finish, a lane's checks did not hold,
 Skippy regressed in any cell, or the night was not recorded or published. An accepted regression

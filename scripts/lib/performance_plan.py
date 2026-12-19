@@ -435,7 +435,15 @@ def job_spec(harness, arm_list, keys, rounds, node, label, *, trace=False, backe
     of the measurements: tracing costs time, so a traced arm is not a comparable one."""
     shape, compared = _validate_campaign(arm_list, keys, rounds, trace, backend, servers)
     entry = BACKENDS[backend]
-    if entry["pin_required"] and node is None:
+    if isinstance(node, (list, tuple)):
+        pins = nodes(list(node))
+        if not pins:
+            raise ValueError("node pool must name at least one JY node")
+    elif node is not None:
+        pins = nodes([node])
+    else:
+        pins = None
+    if entry["pin_required"] and not pins:
         raise ValueError(f"a {backend} plan must name exactly one node: its GPUs differ between hosts")
     largest = max(sum(file["size"] for file in fixture(key)["files"]) for key in keys)
     if entry["selector"]:
@@ -451,8 +459,8 @@ def job_spec(harness, arm_list, keys, rounds, node, label, *, trace=False, backe
         # An entry with no selector targets its pinned node bare: the selector's
         # os and accelerator facts are exactly what some lab agents never report.
         target = {"executor": "lab", "num_nodes": 1}
-    if node is not None:
-        target["nodes"] = [node]
+    if pins is not None:
+        target["nodes"] = list(pins)
     runtime, harness_spec = _campaign_runtime_and_harness(
         harness, arm_list, keys, rounds, shape, trace, backend, servers, split=False)
     return {

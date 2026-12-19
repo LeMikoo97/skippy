@@ -224,3 +224,53 @@ def placement(inventory, runner, attempt, source):
     if result is None:
         raise ValueError("fewer than two idle Sparks on one network available")
     return result
+
+
+BOOKING_NODE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+BOOKING_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def book_machine(pilot, node, duration_s, note=None):
+    """Reserve one JY node via POST /v1/bookings and return the booking record."""
+    if not isinstance(node, str) or not BOOKING_NODE.fullmatch(node):
+        raise ValueError(f"invalid JY node for booking: {node!r}")
+    if type(duration_s) is not int or duration_s <= 0:
+        raise ValueError("booking duration_s must be a positive integer")
+    body = {"node": node, "duration_s": duration_s}
+    if note is not None:
+        if not isinstance(note, str) or not note.strip():
+            raise ValueError("booking note must be a non-empty string")
+        body["note"] = note
+    return pilot.api("POST", "/v1/bookings", body)
+
+
+def book_first_available(pilot, nodes, duration_s, note=None):
+    """Try booking nodes in order, failing over on HTTP 409 conflict, returning (node, booking_id)."""
+    candidates = list(nodes)
+    if not candidates:
+        raise ValueError("at least one node is required to acquire a booking")
+    for node in candidates:
+        try:
+            created = book_machine(pilot, node, duration_s, note=note)
+        except PilotHTTPError as error:
+            if error.status == 409:
+                continue
+            raise
+        booking_id = created.get("id") if isinstance(created, dict) else None
+        if not isinstance(booking_id, str) or not BOOKING_ID.fullmatch(booking_id):
+            raise ValueError(f"JY booking response missing valid id for {node!r}")
+        return node, booking_id
+    raise RuntimeError(f"no node available to book from: {', '.join(candidates)}")
+
+
+def release_booking(pilot, booking_id):
+    """Release a JY machine booking via DELETE /v1/bookings/{id}, ignoring already-released 404s."""
+    if not isinstance(booking_id, str) or not BOOKING_ID.fullmatch(booking_id):
+        raise ValueError(f"invalid JY booking id: {booking_id!r}")
+    try:
+        pilot.api("DELETE", f"/v1/bookings/{booking_id}", replayable=True)
+    except PilotHTTPError as error:
+        if error.status == 404 or (error.status == 409 and "already" in str(error).lower()):
+            return False
+        raise
+    return True

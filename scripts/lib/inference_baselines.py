@@ -78,12 +78,20 @@ def apply_baselines(run, baselines, history=None):
                 raise ValueError("invalid inference workload fingerprint")
             key = metric_key(config["id"], row)
             saved = active.get(key)
+            host = row.get("host") or config.get("host")
+            host = host.strip() if isinstance(host, str) and host.strip() else None
             latest = {"value": current, "source_sha": result["source_sha"], "run_id": result["id"]}
+            if host is not None:
+                latest["host"] = host
             baseline_value = current
             if saved is None or saved["contract_sha256"] != contract:
                 row["baseline_update"] = "seeded"
             else:
                 row["reference"] = {"value": saved["value"], "source_sha": saved["source_sha"]}
+                saved_host = saved.get("host")
+                if host is not None and isinstance(saved_host, str) and saved_host.strip() and host != saved_host:
+                    cross = f"cross-host: {host} vs {saved_host}"
+                    row["note"] = f'{row["note"]} · {cross}' if row.get("note") else cross
                 band = TOLERANCE
                 if changes is not None:
                     row["noise_band"] = noise.noise_band(changes.get(key, []), TOLERANCE)
@@ -114,12 +122,15 @@ def apply_baselines(run, baselines, history=None):
                     saved["latest_passing"] = latest
                     continue
                 row["baseline_update"] = "promoted"
-            active[key] = {
+            entry = {
                 "configuration": config["id"], "workload": row["workload"], "metric": metric,
                 "contract_sha256": contract, "value": baseline_value,
                 "source_sha": result["source_sha"], "run_id": result["id"],
                 "latest_passing": latest,
             }
+            if host is not None:
+                entry["host"] = host
+            active[key] = entry
     if regression:
         result["outcome"] = "failed"
     return result, [active[key] for key in sorted(active)]

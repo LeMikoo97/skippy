@@ -59,7 +59,8 @@ jobs:
       reference: true
       backend: ${{ matrix.backend }}
       models: ${{ matrix.model }}
-      nodes: ${{ matrix.node }}
+      nodes: ${{ matrix.nodes }}
+      node_pool: ${{ matrix.node_pool }}
       servers: ${{ matrix.servers }}
       rounds: ${{ matrix.rounds }}
       trace: ${{ matrix.trace }}

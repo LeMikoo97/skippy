@@ -24,9 +24,13 @@ on:
         type: string
         default: qwen35-4b
       nodes:
-        description: Comma-separated nodes of that backend, one job each. Empty runs one job on any host that fits, where the backend allows it.
+        description: Comma-separated nodes of that backend, one job each (or one pool job when node_pool is true). Empty runs one job on any host that fits, where the backend allows it.
         type: string
         default: ''
+      node_pool:
+        description: When true, dispatch one JY job targeting the comma-separated nodes list as a scheduler pool instead of one job per node.
+        type: boolean
+        default: false
       servers:
         description: Comma-separated ci/inference-performance.json server ids. Empty runs the scenario's default servers.
         type: string
@@ -63,6 +67,9 @@ on:
       nodes:
         type: string
         default: ''
+      node_pool:
+        type: boolean
+        default: false
       servers:
         type: string
         default: ''
@@ -112,6 +119,7 @@ jobs:
           BACKEND: ${{ inputs.backend }}
           MODELS: ${{ inputs.models }}
           NODES: ${{ inputs.nodes }}
+          NODE_POOL: ${{ inputs.node_pool }}
           SERVERS: ${{ inputs.servers }}
           ROUNDS: ${{ inputs.rounds }}
           TRACE: ${{ inputs.trace }}

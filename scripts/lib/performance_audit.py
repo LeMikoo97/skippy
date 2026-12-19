@@ -4,7 +4,7 @@ from .performance_arms import may_reject
 from .performance_plan import scenario
 
 
-def audit(plan, record, node):
+def audit(plan, record, node, *, hardware=None):
     """What keeps `record` from being the measurement `plan` admitted, one sentence each; none
     when it held. A job that succeeded can still have run an arm without a setting, cut its
     output short or lost a metric, and its cells are then not like for like."""
@@ -15,12 +15,25 @@ def audit(plan, record, node):
     samples = record["samples"]
     cells = len(points) * len(plan["models"])
     expected = cells * len(plan["arms"]) * plan["rounds"]
-    ran_on = (record.get("host") or {}).get("node")
+    host = record.get("host") or {}
+    ran_on = host.get("node")
     # a dict keeps each sentence once, in the order found: the rounds repeat the same fault
     found = {}
-    if node is not None and ran_on != node:
-        found[f"it ran on {ran_on}, not the pinned {node}"] = None
-    if plan.get("split") and not (record.get("host") or {}).get("split"):
+    if isinstance(node, str):
+        if ran_on != node:
+            found[f"it ran on {ran_on}, not the pinned {node}"] = None
+    elif node is not None:
+        allowed = list(node)
+        if len(allowed) == 1:
+            if ran_on != allowed[0]:
+                found[f"it ran on {ran_on}, not the pinned {allowed[0]}"] = None
+        elif allowed and ran_on not in allowed:
+            found[f"it ran on {ran_on}, not in the allowed pool ({', '.join(allowed)})"] = None
+    if hardware is not None:
+        actual_hw = host.get("gpu") or host.get("chip")
+        if actual_hw != hardware:
+            found[f"it ran on {actual_hw or 'unknown hardware'}, not the required {hardware}"] = None
+    if plan.get("split") and not host.get("split"):
         found["split plan evidence is missing split host metadata"] = None
     if len(samples) != expected:
         found[f"{len(samples)} measured samples, not the {expected} its arms, points and rounds make"] = None

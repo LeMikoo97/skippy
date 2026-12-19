@@ -13,13 +13,19 @@ from .performance_report import HEADLINE
 PROFILE = "nightly-performance"
 
 
-def contract_sha256(lane, record, server, point, applied, context):
+def _actual_node(lane, record=None):
+    host_node = ((record or {}).get("host") or {}).get("node")
+    return host_node or lane.get("ran_on") or lane.get("node") or "unknown"
+
+
+def contract_sha256(lane, record, server, point, applied, context, *, node=None):
     """Stable workload fingerprint for one controlled nightly cell."""
     model_info = (record.get("models") or {}).get(lane["model"]) or {}
+    actual_node = node if node is not None else _actual_node(lane, record)
     payload = {
         "schema_version": 1,
         "backend": lane["backend"],
-        "node": lane["node"],
+        "node": actual_node,
         "model": lane["model"],
         "model_revision": model_info.get("revision"),
         "trained_context": model_info.get("trained_context"),
@@ -63,7 +69,7 @@ def _lane_record(directory):
 
 
 def _failed_configuration(lane):
-    workload = f'Controlled {lane["backend"]} · {lane["node"]}'
+    workload = f'Controlled {lane["backend"]} · {_actual_node(lane)}'
     return {
         "id": lane["id"],
         "workload": workload,
@@ -100,8 +106,9 @@ def _lane_configurations(lane, directory):
         trained = ((record.get("models") or {}).get(model) or {}).get("trained_context")
         context = model_context(shape, server, trained) if trained is not None else server.get("context_per_lane", shape["context_per_lane"])
         applied = _candidate_applied(record, model, server_id, point_id)
-        fingerprint = contract_sha256(lane, record, server, point, applied, context)
-        workload = f'Controlled {lane["backend"]} · {lane["node"]} · {server_id}'
+        actual_node = _actual_node(lane, record)
+        fingerprint = contract_sha256(lane, record, server, point, applied, context, node=actual_node)
+        workload = f'Controlled {lane["backend"]} · {actual_node} · {server_id}'
         metrics = [
             {
                 "workload": workload,
