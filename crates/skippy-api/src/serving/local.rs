@@ -231,19 +231,15 @@ impl LocalOpenAiOptions {
             self.bind_addr,
             ModelLoadRequest {
                 runtime: EmbeddedRuntimeOptions {
-                    config,
                     topology: self.topology.clone(),
                     n_threads: self.tuning.n_threads,
                     n_threads_batch: self.tuning.n_threads_batch,
                     mtp_source,
-                    recurrent_rollback_tokens: 0,
                     metrics_otlp_grpc: self.metrics_otlp_grpc.clone(),
                     trace: self.trace.clone(),
                     telemetry_queue_capacity: self.telemetry_queue_capacity,
                     telemetry_level: self.telemetry_level,
-                    session_lifecycle_observer: None,
-                    receipts: None,
-                    local_stream_mode: skippy_inference_api::LocalStreamMode::Legacy,
+                    ..EmbeddedRuntimeOptions::new(config)
                 },
                 openai,
                 open_events,

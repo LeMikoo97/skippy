@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, ensure};
 use skippy_inference_api::{InferenceExecutionScope, InferenceRequestContext};
 use skippy_protocol::{StageConfig, StageTopology};
-use skippy_runtime::{ModelWorkload, MtpSource};
+use skippy_runtime::ModelWorkload;
 use skippy_serving::{
     EmbeddedRuntimeOptions, binary_transport::WireCondition, compute_meter::StageComputeMeter,
     runtime_state::panic_recovery::lock_runtime,
@@ -194,19 +194,9 @@ pub(super) fn model_request(
         .map_err(|cause| ExecutionError::new(ExecutionErrorKind::InvalidOptions, cause))?;
     Ok(ModelLoadRequest {
         runtime: EmbeddedRuntimeOptions {
-            config,
             topology,
-            n_threads: None,
-            n_threads_batch: None,
-            mtp_source: MtpSource::Disabled,
-            recurrent_rollback_tokens: 0,
-            metrics_otlp_grpc: None,
-            trace: Default::default(),
-            telemetry_queue_capacity: 0,
             telemetry_level: telemetry.level,
-            session_lifecycle_observer: None,
-            receipts: None,
-            local_stream_mode: skippy_inference_api::LocalStreamMode::Legacy,
+            ..EmbeddedRuntimeOptions::new(config)
         },
         openai,
         open_events: ModelOpenEvents::Disabled,

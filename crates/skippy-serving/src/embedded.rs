@@ -91,8 +91,8 @@ pub struct EmbeddedServerStatus {
     pub receipts_backend: Option<String>,
 }
 
-/// Embedded runtime configuration. Set `local_stream_mode` to
-/// `Default::default()` to leave experimental pressure reporting disabled.
+/// Embedded runtime configuration. Construct with [`EmbeddedRuntimeOptions::new`]
+/// and override any fields that differ from the defaults.
 #[derive(Clone)]
 pub struct EmbeddedRuntimeOptions {
     pub config: StageConfig,
@@ -115,6 +115,34 @@ pub struct EmbeddedRuntimeOptions {
     /// Enable pressure reporting independently of the chat transport.
     #[doc(hidden)]
     pub local_stream_mode: LocalStreamMode,
+}
+
+impl EmbeddedRuntimeOptions {
+    #[must_use]
+    pub fn new(config: StageConfig) -> Self {
+        Self {
+            config,
+            topology: None,
+            n_threads: None,
+            n_threads_batch: None,
+            mtp_source: MtpSource::Disabled,
+            recurrent_rollback_tokens: 0,
+            metrics_otlp_grpc: None,
+            trace: crate::telemetry::TraceOptions::default(),
+            telemetry_queue_capacity: 0,
+            telemetry_level: TelemetryLevel::Off,
+            session_lifecycle_observer: None,
+            receipts: None,
+            local_stream_mode: LocalStreamMode::Legacy,
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_local_stream_mode(mut self, mode: LocalStreamMode) -> Self {
+        self.local_stream_mode = mode;
+        self
+    }
 }
 
 pub struct SkippyRuntimeHandle {

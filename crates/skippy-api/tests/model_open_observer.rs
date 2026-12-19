@@ -45,21 +45,7 @@ fn observed_request(config: StageConfig) -> (ModelLoadRequest, Receiver<ModelOpe
             1,
             false,
         ),
-        runtime: EmbeddedRuntimeOptions {
-            config,
-            topology: None,
-            n_threads: None,
-            n_threads_batch: None,
-            mtp_source: Default::default(),
-            recurrent_rollback_tokens: 0,
-            metrics_otlp_grpc: None,
-            trace: Default::default(),
-            telemetry_queue_capacity: 0,
-            telemetry_level: skippy_serving::telemetry::TelemetryLevel::Off,
-            session_lifecycle_observer: None,
-            receipts: None,
-            local_stream_mode: skippy_inference_api::LocalStreamMode::Legacy,
-        },
+        runtime: EmbeddedRuntimeOptions::new(config),
         open_events: ModelOpenEvents::observe(move |observation| {
             let _ = tx.send(observation);
         }),
