@@ -10,8 +10,8 @@ repository = "https://github.com/Mesh-LLM/skippy"
 
 [dependencies]
 thiserror = "2"
-skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.0" }
-skippy-scheduler = { path = "../skippy-scheduler", version = "0.80.0" }
+skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.18" }
+skippy-scheduler = { path = "../skippy-scheduler", version = "0.80.18" }
 
 [lints]
 workspace = true

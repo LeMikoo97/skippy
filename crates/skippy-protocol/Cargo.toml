@@ -14,8 +14,8 @@ trace = ["dep:skippy-trace"]
 [dependencies]
 prost = "0.14"
 serde.workspace = true
-skippy-tokenizer = { path = "../skippy-tokenizer", version = "0.80.0" }
-skippy-trace = { path = "../skippy-trace", version = "0.80.0", default-features = false, optional = true }
+skippy-tokenizer = { path = "../skippy-tokenizer", version = "0.80.18" }
+skippy-trace = { path = "../skippy-trace", version = "0.80.18", default-features = false, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
