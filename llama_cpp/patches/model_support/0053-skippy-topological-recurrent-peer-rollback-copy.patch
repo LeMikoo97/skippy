@@ -1,0 +1,502 @@
+From 88589def2ac3a0721c0ec5db59bf253463874310 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 14 Dec 2026 18:07:22 +1100
+Subject: [PATCH] skippy: topological recurrent peer rollback copy
+
+---
+ src/CMakeLists.txt                  |   7 +
+ src/llama-memory-recurrent-copy.cpp | 261 ++++++++++++++++++++++++++++
+ src/llama-memory-recurrent-copy.h   |  27 +++
+ src/llama-memory-recurrent.cpp      |  15 +-
+ src/llama-memory-recurrent.h        |   6 +-
+ src/skippy/tests/recurrent_copy.cpp |  75 ++++++++
+ 6 files changed, 384 insertions(+), 7 deletions(-)
+ create mode 100644 src/llama-memory-recurrent-copy.cpp
+ create mode 100644 src/llama-memory-recurrent-copy.h
+ create mode 100644 src/skippy/tests/recurrent_copy.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 36222d856..7fd2a645e 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -34,6 +34,7 @@ set(LLAMA_CORE_SOURCES
+     llama-memory-hybrid-iswa.cpp
+     llama-memory-hybrid-idx.cpp
+     llama-memory-recurrent.cpp
++    llama-memory-recurrent-copy.cpp
+     llama-mmap.cpp
+     llama-model-loader.cpp
+     llama-model-saver.cpp
+@@ -549,6 +550,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     set_tests_properties(skippy_generate_gemma_fixture PROPERTIES
+         FIXTURES_SETUP skippy-model-loader-fixtures)
+ 
++    add_executable(skippy-recurrent-copy skippy/tests/recurrent_copy.cpp)
++    target_include_directories(skippy-recurrent-copy PRIVATE .)
++    target_compile_features(skippy-recurrent-copy PRIVATE cxx_std_17)
++    target_link_libraries(skippy-recurrent-copy PRIVATE llama)
++    add_test(NAME skippy_recurrent_copy COMMAND skippy-recurrent-copy)
++
+     add_executable(skippy-verify-rollback skippy/tests/verify_rollback.cpp)
+     target_include_directories(skippy-verify-rollback PRIVATE .)
+     target_compile_features(skippy-verify-rollback PRIVATE cxx_std_17)
+diff --git a/src/llama-memory-recurrent-copy.cpp b/src/llama-memory-recurrent-copy.cpp
+new file mode 100644
+index 000000000..b0a691513
+--- /dev/null
++++ b/src/llama-memory-recurrent-copy.cpp
+@@ -0,0 +1,261 @@
++#include "llama-memory-recurrent-copy.h"
++#include "llama-memory-recurrent.h"
++#include "ggml-backend.h"
++#include "skippy/trace_scope.h"
++
++#include <algorithm>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++namespace {
++
++enum class copy_op_kind : uint8_t {
++    direct_copy,
++    zero,
++    stage_read,
++    stage_write,
++};
++
++struct copy_op {
++    copy_op_kind kind;
++    uint32_t source = 0;
++    uint32_t destination = 0;
++};
++
++// A row view lets shared-memory and device backends copy in their own memory
++// domain. The caller has already synchronized recurrent state before relocation.
++ggml_tensor recurrent_row_view(ggml_tensor * tensor, uint32_t row, size_t bytes) {
++    ggml_tensor view = *tensor;
++    view.data = static_cast<uint8_t *>(tensor->data) + row * tensor->nb[1];
++    view.view_src = nullptr;
++    view.view_offs = 0;
++    for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
++        view.ne[dim] = 1;
++        view.nb[dim] = bytes;
++    }
++    return view;
++}
++
++std::vector<copy_op> compile_group_schedule(
++        const std::vector<llama_recurrent_copy_row> & group,
++        size_t & skipped_rows) {
++    std::vector<llama_recurrent_copy_row> moves;
++    moves.reserve(group.size());
++    for (const auto & row : group) {
++        if (!row.zero && row.source == row.destination) {
++            ++skipped_rows;
++            continue;
++        }
++        moves.push_back(row);
++    }
++    if (moves.empty()) {
++        return {};
++    }
++
++    // Index destinations for O(log N) lookup and uniqueness assertion without tree-node churn.
++    std::vector<std::pair<uint32_t, size_t>> dst_index;
++    dst_index.reserve(moves.size());
++    for (size_t i = 0; i < moves.size(); ++i) {
++        dst_index.emplace_back(moves[i].destination, i);
++    }
++    std::sort(dst_index.begin(), dst_index.end(),
++            [](const auto & a, const auto & b) { return a.first < b.first; });
++    for (size_t i = 1; i < dst_index.size(); ++i) {
++        GGML_ASSERT(dst_index[i].first != dst_index[i - 1].first);
++    }
++
++    const auto find_dst_move = [&](uint32_t row) -> int32_t {
++        const auto it = std::lower_bound(dst_index.begin(), dst_index.end(), row,
++                [](const auto & entry, uint32_t key) { return entry.first < key; });
++        if (it != dst_index.end() && it->first == row) {
++            return static_cast<int32_t>(it->second);
++        }
++        return -1;
++    };
++
++    const size_t n = moves.size();
++    std::vector<int32_t> next(n, -1);
++    std::vector<uint32_t> in_degree(n, 0);
++    for (size_t u = 0; u < n; ++u) {
++        if (moves[u].zero) {
++            continue;
++        }
++        const int32_t v = find_dst_move(moves[u].source);
++        if (v >= 0) {
++            next[u] = v;
++            ++in_degree[static_cast<size_t>(v)];
++        }
++    }
++
++    std::vector<copy_op> ops;
++    ops.reserve(n + 2);
++    std::vector<uint8_t> visited(n, 0);
++    std::vector<size_t> queue;
++    queue.reserve(n);
++    for (size_t i = 0; i < n; ++i) {
++        if (in_degree[i] == 0) {
++            queue.push_back(i);
++        }
++    }
++
++    for (size_t head = 0; head < queue.size(); ++head) {
++        const size_t u = queue[head];
++        visited[u] = 1;
++        if (moves[u].zero) {
++            ops.push_back({copy_op_kind::zero, 0, moves[u].destination});
++        } else {
++            ops.push_back({copy_op_kind::direct_copy, moves[u].source, moves[u].destination});
++        }
++        const int32_t v = next[u];
++        if (v >= 0) {
++            const size_t vu = static_cast<size_t>(v);
++            GGML_ASSERT(in_degree[vu] > 0);
++            if (--in_degree[vu] == 0) {
++                queue.push_back(vu);
++            }
++        }
++    }
++
++    // Remaining unvisited nodes form disjoint directed cycles (in_degree == 1, out_degree == 1).
++    // Break each cycle by staging one row (moves[c0].destination) across the cycle walk.
++    for (size_t c0 = 0; c0 < n; ++c0) {
++        if (visited[c0]) {
++            continue;
++        }
++        ops.push_back({copy_op_kind::stage_read, moves[c0].destination, 0});
++        size_t cur = c0;
++        while (true) {
++            visited[cur] = 1;
++            const int32_t nxt = next[cur];
++            GGML_ASSERT(nxt >= 0);
++            const size_t nxt_u = static_cast<size_t>(nxt);
++            if (nxt_u == c0) {
++                ops.push_back({copy_op_kind::stage_write, 0, moves[cur].destination});
++                break;
++            }
++            ops.push_back({copy_op_kind::direct_copy, moves[cur].source, moves[cur].destination});
++            cur = nxt_u;
++        }
++    }
++
++    return ops;
++}
++
++} // namespace
++
++llama_recurrent_copy_stats llama_recurrent_copy_rows(
++        const std::vector<ggml_tensor *> & tensors,
++        const std::vector<std::vector<llama_recurrent_copy_row>> & groups,
++        std::vector<uint8_t> & scratch) {
++    skippy_trace::scope trace("native.recurrent_rollback_copy");
++    llama_recurrent_copy_stats stats;
++    for (const auto & group : groups) {
++        const std::vector<copy_op> ops = compile_group_schedule(group, stats.skipped_rows);
++        if (ops.empty()) {
++            continue;
++        }
++        for (auto * tensor : tensors) {
++            if (!tensor || !tensor->buffer) {
++                continue;
++            }
++            const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
++            for (const auto & op : ops) {
++                switch (op.kind) {
++                    case copy_op_kind::direct_copy: {
++                        GGML_ASSERT(op.source < tensor->ne[1]);
++                        GGML_ASSERT(op.destination < tensor->ne[1]);
++                        auto src_view = recurrent_row_view(tensor, op.source, row_bytes);
++                        auto dst_view = recurrent_row_view(tensor, op.destination, row_bytes);
++                        ggml_backend_tensor_copy(&src_view, &dst_view);
++                        stats.direct_bytes += row_bytes;
++                        break;
++                    }
++                    case copy_op_kind::zero: {
++                        GGML_ASSERT(op.destination < tensor->ne[1]);
++                        auto dst_view = recurrent_row_view(tensor, op.destination, row_bytes);
++                        ggml_backend_tensor_memset(&dst_view, 0, 0, row_bytes);
++                        stats.direct_bytes += row_bytes;
++                        break;
++                    }
++                    case copy_op_kind::stage_read: {
++                        GGML_ASSERT(op.source < tensor->ne[1]);
++                        if (scratch.size() < row_bytes) {
++                            scratch.resize(row_bytes);
++                        }
++                        ggml_backend_tensor_get(tensor, scratch.data(), op.source * tensor->nb[1], row_bytes);
++                        stats.staged_bytes += row_bytes;
++                        break;
++                    }
++                    case copy_op_kind::stage_write: {
++                        GGML_ASSERT(op.destination < tensor->ne[1]);
++                        GGML_ASSERT(scratch.size() >= row_bytes);
++                        ggml_backend_tensor_set(tensor, scratch.data(), op.destination * tensor->nb[1], row_bytes);
++                        stats.staged_bytes += row_bytes;
++                        break;
++                    }
++                }
++            }
++        }
++    }
++    trace.set_value("host_staging_bytes", stats.staged_bytes);
++    return stats;
++}
++
++void llama_memory_recurrent::preserve_peer_rollback(uint32_t first, uint32_t last, uint32_t n_seqs) {
++    std::vector<uint32_t> pending(last - first + 1, 0);
++    bool preserve = false;
++    for (uint32_t i = first; i <= last; ++i) {
++        auto & cell = cells[i];
++        if (cell.seq_id.empty()) {
++            cell.rs_max = 0;
++        } else {
++            const auto seq = *cell.seq_id.begin();
++            if (seq >= 0 && static_cast<size_t>(seq) < rs_idx.size()) {
++                pending[i - first] = rs_idx[seq];
++            }
++        }
++        if (i < first + n_seqs) {
++            continue; // the new forward replaces active lanes' snapshot history
++        }
++        const uint32_t consumed = pending[i - first];
++        GGML_ASSERT(consumed <= cell.rs_max);
++        cell.rs_max -= consumed;
++        preserve |= cell.rs_max > 0 && (cell.src0 != static_cast<int32_t>(i) || consumed > 0);
++    }
++    if (!preserve) {
++        return;
++    }
++
++    // Moving an inactive lane's current state alone loses its live snapshots.
++    // Materialize the whole working range first, including pending rollbacks,
++    // so a snapshot write cannot clobber an active lane's source state.
++    std::vector<std::vector<llama_recurrent_copy_row>> groups(n_rs_seq + 1);
++    for (uint32_t i = first; i <= last; ++i) {
++        const auto & cell = cells[i];
++        const uint32_t consumed = pending[i - first];
++        groups[0].push_back({static_cast<uint32_t>(cell.src0) + consumed * size, i, cell.src0 == rs_z});
++        if (i < first + n_seqs || (cell.src0 == static_cast<int32_t>(i) && consumed == 0)) {
++            continue;
++        }
++        for (uint32_t plane = 1; plane <= cell.rs_max; ++plane) {
++            groups[plane].push_back({static_cast<uint32_t>(cell.src0) + (consumed + plane) * size, i + plane * size});
++        }
++    }
++    // Pending rollback only shifts snapshots towards earlier planes, so ascending groups are safe.
++    llama_recurrent_copy_rows(r_l, groups, rollback_copy_scratch);
++    llama_recurrent_copy_rows(s_l, groups, rollback_copy_scratch);
++    llama_recurrent_copy_rows(p_l, groups, rollback_copy_scratch);
++    for (uint32_t i = first; i <= last; ++i) {
++        auto & cell = cells[i];
++        cell.src0 = i;
++        for (const auto seq : cell.seq_id) {
++            if (seq >= 0 && static_cast<size_t>(seq) < rs_idx.size()) {
++                rs_idx[seq] = 0;
++            }
++        }
++    }
++    // New/empty rows were zero-filled above. The old zero source may now be
++    // a materialized destination and must not be cleared by the graph.
++    rs_z = -1;
++}
+diff --git a/src/llama-memory-recurrent-copy.h b/src/llama-memory-recurrent-copy.h
+new file mode 100644
+index 000000000..4716c06e0
+--- /dev/null
++++ b/src/llama-memory-recurrent-copy.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++struct ggml_tensor;
++
++struct llama_recurrent_copy_row {
++    uint32_t source = 0;
++    uint32_t destination = 0;
++    bool zero = false;
++};
++
++struct llama_recurrent_copy_stats {
++    size_t staged_bytes = 0;
++    size_t direct_bytes = 0;
++    size_t skipped_rows = 0;
++};
++
++// Groups must be ordered by destination snapshot plane. Sources are from the
++// same or a later plane; DAG moves run directly in topological order, and only
++// true cycles stage a single row in host scratch.
++llama_recurrent_copy_stats llama_recurrent_copy_rows(
++        const std::vector<ggml_tensor *> & tensors,
++        const std::vector<std::vector<llama_recurrent_copy_row>> & groups,
++        std::vector<uint8_t> & scratch);
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 09a2e4583..abcf590bd 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-memory-recurrent.h"
++#include "llama-memory-recurrent-copy.h"
+ #include "skippy/trace_scope.h"
+ 
+ #include "ggml-backend.h"
+@@ -609,7 +610,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
+     bool success = true;
+ 
+     for (const auto & ubatch : ubatches) {
+-        if (!find_slot(ubatch)) {
++        if (!find_slot(ubatch, true)) {
+             success = false;
+             break;
+         }
+@@ -624,7 +625,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
+     return success;
+ }
+ 
+-bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
++bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool planning) {
+     const uint32_t n_seqs = ubatch.n_seqs;
+ 
+     // if we have enough unused cells before the current head ->
+@@ -760,10 +761,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+             std::swap(dst_cell.rs_max, src_cell.rs_max);
+             std::swap(dst_cell.rs_pend, src_cell.rs_pend);
+             std::swap(dst_cell.seq_id, src_cell.seq_id);
+-            // the cell moved out only gets its final state copied, its rollback snapshots stay behind
+-            if (!rs_replay) {
+-                src_cell.rs_max = 0;
+-            }
++            // Snapshot mode relocates the moved-out cell's rollback planes below.
++            // Replay mode retains the upstream pending-input state handling.
+ 
+             // swap tails
+             for (int32_t & tail : tails) {
+@@ -837,6 +836,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+         }
+     }
+ 
++    if (!planning && !rs_replay && n_rs_seq > 0) {
++        preserve_peer_rollback(min, max, n_seqs);
++    }
++
+     // allow getting the range of used cells, from head to head + n
+     head = min;
+     n    = max - min + 1;
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index 7660107e9..8a165829e 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -59,7 +59,7 @@ public:
+     bool prepare(const std::vector<llama_ubatch> & ubatches);
+ 
+     // find a contiguous slot of memory cells and emplace the ubatch there
+-    bool find_slot(const llama_ubatch & ubatch);
++    bool find_slot(const llama_ubatch & ubatch, bool planning = false);
+ 
+     // keep the state seq_src has after the token at pos under seq_dst, copied out of the pass that
+     // reaches pos. The pass serves it if pos falls in a long enough ubatch and a free cell exists,
+@@ -169,6 +169,10 @@ public:
+     std::vector<ggml_tensor *> graph_spgb_l;
+ 
+ private:
++    // Reused only when a peer update relocates live snapshot rollback history with cycles.
++    std::vector<uint8_t> rollback_copy_scratch;
++    void preserve_peer_rollback(uint32_t first, uint32_t last, uint32_t n_seqs);
++
+     //const llama_model & model;
+     const llama_hparams & hparams;
+ 
+diff --git a/src/skippy/tests/recurrent_copy.cpp b/src/skippy/tests/recurrent_copy.cpp
+new file mode 100644
+index 000000000..2aaf109e1
+--- /dev/null
++++ b/src/skippy/tests/recurrent_copy.cpp
+@@ -0,0 +1,75 @@
++#include "llama-memory-recurrent-copy.h"
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "CHECK failed: %s:%d %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
++
++enum class copy_expectation {
++    dag_direct,
++    cycle_single_row,
++};
++
++static void check(
++        ggml_backend_buffer_type_t buft,
++        const std::vector<std::vector<llama_recurrent_copy_row>> & groups,
++        copy_expectation expectation,
++        size_t expected_staged_rows) {
++    auto * ctx = ggml_init({1024 * 1024, nullptr, true});
++    auto * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 8);
++    auto buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++    CHECK(buffer);
++    const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
++    std::vector<float> expected(8192), actual(8192);
++    for (size_t i = 0; i < expected.size(); ++i) {
++        expected[i] = float(i + 1);
++    }
++    ggml_backend_tensor_set(tensor, expected.data(), 0, ggml_nbytes(tensor));
++    for (const auto & rows : groups) {
++        const auto before = expected;
++        for (const auto & row : rows) {
++            for (size_t i = 0; i < 1024; ++i) {
++                expected[row.destination * 1024 + i] = row.zero ? 0.0f : before[row.source * 1024 + i];
++            }
++        }
++    }
++    std::vector<uint8_t> scratch;
++    const auto stats = llama_recurrent_copy_rows({tensor}, groups, scratch);
++    ggml_backend_tensor_get(tensor, actual.data(), 0, ggml_nbytes(tensor));
++    CHECK(actual == expected);
++    if (expectation == copy_expectation::dag_direct) {
++        CHECK(scratch.empty() && stats.staged_bytes == 0);
++    } else {
++        CHECK(scratch.size() == row_bytes);
++        CHECK(stats.staged_bytes == expected_staged_rows * row_bytes);
++    }
++    std::printf("staged=%zu direct=%zu skipped=%zu scratch=%zu\n",
++            stats.staged_bytes, stats.direct_bytes, stats.skipped_rows, scratch.size());
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++}
++
++int main(int argc, char ** argv) {
++    ggml_backend_load_all();
++    auto * device = ggml_backend_dev_by_name(argc > 1 ? argv[1] : "CPU");
++    CHECK(device);
++    auto buft = ggml_backend_dev_buffer_type(device);
++    // DAG fan-out + zeroing + identities: zero staging.
++    check(buft, {{{0, 0}, {1, 1}, {2, 5}, {2, 6}, {0, 7, true}}}, copy_expectation::dag_direct, 0);
++    // Chain + zero-after-read: DAG topological order zeroes last, zero staging.
++    check(buft, {{{0, 1}, {0, 0, true}}}, copy_expectation::dag_direct, 0);
++    // 2-cycle swap + identity: stages 1 row (read + write = 2 * row_bytes).
++    check(buft, {{{0, 1}, {1, 0}, {2, 2}}}, copy_expectation::cycle_single_row, 2);
++    // 3-cycle + fan-out: fan-out peels first, cycle stages 1 row (read + write = 2 * row_bytes).
++    check(buft, {{{0, 1}, {1, 2}, {2, 0}, {0, 3}}}, copy_expectation::cycle_single_row, 2);
++    // Two disjoint 2-cycles: reuses single-row scratch (scratch.size() == row_bytes, staged = 4 * row_bytes).
++    check(buft, {{{0, 1}, {1, 0}, {2, 3}, {3, 2}}}, copy_expectation::cycle_single_row, 4);
++    // Ascending snapshot planes and identity-only: zero staging.
++    check(buft, {{{4, 0}, {5, 1}}, {{6, 4}, {7, 5}}}, copy_expectation::dag_direct, 0);
++    check(buft, {{{0, 0}, {1, 1}}}, copy_expectation::dag_direct, 0);
++    return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+

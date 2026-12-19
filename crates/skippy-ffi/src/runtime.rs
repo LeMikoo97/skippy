@@ -14,6 +14,7 @@ use crate::{
     LlamaPerfContextData, LlamaPerfContextFn, SkippyDecodeStepSampledMtpFn,
     SkippyModelAttachMtpDraftModelFn, SkippySessionExportResidentFullStateFn,
     SkippySetGpuCommandTimingCallbackFn, SkippySetNativeSpanCallbackFn, SkippySetTraceTagFn,
+    SkippyVerifyBatchSampledFn,
 };
 
 #[cfg(not(feature = "dynamic-runtime"))]
@@ -400,6 +401,11 @@ pub fn skippy_decode_step_sampled_mtp_fn() -> Option<SkippyDecodeStepSampledMtpF
 pub fn skippy_session_export_resident_full_state_fn()
 -> Option<SkippySessionExportResidentFullStateFn> {
     Some(static_bindings::skippy_session_export_resident_full_state)
+}
+
+#[cfg(not(feature = "dynamic-runtime"))]
+pub fn skippy_verify_batch_sampled_fn() -> Option<SkippyVerifyBatchSampledFn> {
+    Some(static_bindings::skippy_verify_batch_sampled)
 }
 
 pub(crate) type SkippyModelOpenWithEventsFn = unsafe extern "C" fn(

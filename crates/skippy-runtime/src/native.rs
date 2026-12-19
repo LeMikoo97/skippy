@@ -1,5 +1,6 @@
 use crate::native_timing::native_call;
 use std::ffi::CString;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
@@ -19,6 +20,21 @@ use crate::path_cstring::path_to_cstring;
 use crate::runtime_events;
 use crate::session::StageSession;
 use crate::vocabulary::{ensure_in_vocabulary, vocabulary_size};
+
+/// Routed-expert geometry of a loaded MoE model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeExpertLayout {
+    pub expert_count: NonZeroU32,
+    pub active_experts: NonZeroU32,
+}
+
+impl MoeExpertLayout {
+    /// Characteristic row count `tau = ceil(expert_count / active_experts)` for
+    /// concave expert-activation saturation `1 - exp(-rows / tau)`.
+    pub const fn saturation_rows(self) -> u32 {
+        self.expert_count.get().div_ceil(self.active_experts.get())
+    }
+}
 mod receipt_attention;
 mod receipt_glue;
 mod receipts;
@@ -114,7 +130,7 @@ impl TryFrom<skippy_ffi::WorkloadInfoV1> for WorkloadInfo {
 }
 
 pub struct StageModel {
-    inner: Arc<StageModelInner>,
+    pub(crate) inner: Arc<StageModelInner>,
     pub(crate) media: Option<MediaProjector>,
 }
 
@@ -135,6 +151,7 @@ pub(crate) struct StageModelInner {
     raw: *mut RawModel,
     source_gguf: Option<PathBuf>,
     terminal_stage: bool,
+    complete_terminal_stage: bool,
     capability: Option<LoadedModelCapability>,
     /// Optional pointer-head artifact embedded in this model's GGUF.
     bighead: Option<BigHeadModel>,
@@ -142,7 +159,7 @@ pub(crate) struct StageModelInner {
     bighead_lora: Option<LlamaLoraAdapter>,
     /// External DFlash draft that borrows this model's context. Freed before
     /// the native model.
-    dflash: Option<SharedDFlashDraft>,
+    dflash: Option<crate::dflash::DFlashAttachment>,
     /// Target-layer capture for a split DFlash draft on a later stage.
     dflash_capture: Option<SharedDFlashCapture>,
     receipt_recorder: receipts::InstalledRecorder,
@@ -274,6 +291,7 @@ impl StageModel {
                 raw: std::ptr::null_mut(),
                 source_gguf: None,
                 terminal_stage: true,
+                complete_terminal_stage: false,
                 capability: None,
                 bighead: None,
                 bighead_lora: None,
@@ -441,6 +459,38 @@ impl StageModel {
             .ok()
     }
 
+    /// Routed-expert geometry (`<arch>.expert_count`, `<arch>.expert_used_count`)
+    /// for MoE models; `None` for dense models or unloaded handles.
+    pub fn moe_expert_layout(&self) -> Option<MoeExpertLayout> {
+        if self.inner.raw.is_null() {
+            return None;
+        }
+        let model: *const skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
+        if model.is_null() {
+            return None;
+        }
+        let architecture =
+            unsafe { skippy_ffi::llama_model_meta_val_str(model, "general.architecture") }?;
+        let count_key = format!("{architecture}.expert_count");
+        let expert_count = unsafe { skippy_ffi::llama_model_meta_val_str(model, &count_key) }?
+            .parse::<u32>()
+            .ok()
+            .and_then(NonZeroU32::new)?;
+        if expert_count.get() <= 1 {
+            return None;
+        }
+        let used_key = format!("{architecture}.expert_used_count");
+        let active_experts = unsafe { skippy_ffi::llama_model_meta_val_str(model, &used_key) }
+            .and_then(|value| value.parse::<u32>().ok())
+            .and_then(NonZeroU32::new)
+            .unwrap_or(NonZeroU32::MIN);
+        Some(MoeExpertLayout {
+            expert_count,
+            active_experts,
+        })
+    }
+
     /// Executed layer visits for a looped model (e.g. `inkling2_loop`), or
     /// `None` when the model does not loop its core layers.
     pub fn executed_layer_visits(&self) -> Option<u32> {
@@ -479,6 +529,15 @@ impl StageModel {
         unsafe { skippy_ffi::skippy_model_supports_causal_readout(self.inner.raw) }
     }
 
+    /// Independent speculative windows can share a complete causal target.
+    /// Checked before the native probe: a dummy has no model to probe, and
+    /// a dynamic runtime may not be loaded yet.
+    pub fn supports_shared_verification(&self) -> bool {
+        !self.inner.raw.is_null()
+            && self.inner.complete_terminal_stage
+            && self.supports_causal_readout()
+    }
+
     fn from_opened_raw(
         raw: *mut RawModel,
         source_gguf: Option<PathBuf>,
@@ -496,6 +555,7 @@ impl StageModel {
                 raw,
                 source_gguf,
                 terminal_stage: config.is_terminal_stage(),
+                complete_terminal_stage: config.layer_start == 0 && config.is_terminal_stage(),
                 capability,
                 bighead: None,
                 bighead_lora: None,
@@ -896,6 +956,7 @@ impl StageModel {
             _model_owner: Some(Arc::clone(&self.inner)),
         };
         self.link_session_dflash(&mut session)?;
+        session.dflash_on_prefix_restore(token_ids.len());
         Ok(session)
     }
 
@@ -904,7 +965,12 @@ impl StageModel {
             session.dflash_split = Some(Box::new(DFlashSplitSession::capturing(capture)));
         }
         match &self.inner.dflash {
-            Some(draft) => session.link_dflash(draft),
+            Some(attachment) => {
+                if !self.inner.complete_terminal_stage && session.dflash_split.is_none() {
+                    session.dflash_split = Some(Box::new(DFlashSplitSession::default()));
+                }
+                session.link_dflash(&attachment.draft)
+            }
             None => Ok(()),
         }
     }
@@ -959,11 +1025,18 @@ impl StageModel {
             .map_err(|error| anyhow!("clear BigHead LoRA adapter: {error}"))
     }
 
-    pub(crate) fn dflash_draft(&self) -> Option<&SharedDFlashDraft> {
+    pub(crate) fn dflash_attachment(&self) -> Option<&crate::dflash::DFlashAttachment> {
         self.inner.dflash.as_ref()
     }
 
-    pub(crate) fn install_dflash_draft(&mut self, draft: SharedDFlashDraft) -> Result<()> {
+    pub(crate) fn dflash_draft(&self) -> Option<&SharedDFlashDraft> {
+        self.inner.dflash.as_ref().map(|d| &d.draft)
+    }
+
+    pub(crate) fn install_dflash_draft(
+        &mut self,
+        draft: crate::dflash::DFlashAttachment,
+    ) -> Result<()> {
         let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
             anyhow!("cannot attach a DFlash draft while model readers are active")
         })?;
@@ -1539,7 +1612,8 @@ fn apply_chat_template_json(
 
 impl Drop for StageModelInner {
     fn drop(&mut self) {
-        // The draft context borrows tensors from this model's context.
+        // The draft context borrows tensors from this model's context/model.
+        // Free it strictly before `skippy_model_free`.
         self.dflash.take();
         self.dflash_capture.take();
         // llama.cpp adapters are associated with their base model and must be

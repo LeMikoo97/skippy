@@ -46,4 +46,30 @@ native exact-cache movement.
 - compose materialized package stages for tools that need a concrete GGUF path
 - open selected package parts directly through the ABI for server runtime loads
 
+## Shared speculative verification and draft API
+
+- **Shared target verification:** `StageModel::supports_shared_verification`
+  reports whether a complete Dense causal target supports batched speculative
+  verification. `StageSession::verify_batch_sampled` validates equal-width
+  windows (`VerifyWidth`, `VerifyBatchPlan`) and verifies multiple independent
+  lanes in one native forward while keeping per-lane sampler, checkpoint, and
+  rollback ownership separate.
+- **Strategy-agnostic draft API:** `draft` (re-exported at the crate root)
+  defines `DraftKind` (`DFlash`, `Standalone`, `External`), `DraftProposal`
+  (zero-cost conversion to/from `DFlashProposal`), `DraftBatchRequest`,
+  `DraftBatchOutput`, the `DraftProposer` trait, `AttachedDFlashProposer`, and
+  `StageSession::propose_draft_batch`.
+- **DFlash execution policy & batched ingest:** `DFlashExecutionPolicy` parses
+  `FeatureCaptureMode::Auto` and `ReadoutMode::Auto` once at draft attachment
+  (both enabled by default when supported; opt out with
+  `SKIPPY_DFLASH_DEVICE_FEATURES=0` or `SKIPPY_DFLASH_GPU_READOUT=0`). Verified
+  feature rows are ingested for accepted tokens only (`DeviceFeatures::ingest_batch`
+  or coalesced host `DraftBatch`), stale draft rows collapse to one
+  `llama_memory_seq_rm` via `dirty_from`, and head-layout planning shares
+  equal-width blocks for selector/convolution heads, ragged blocks for
+  independent-row heads, and independent forwards for Markov heads.
+- **Off-GPU-mutex ANE drafting:** `StageSession::{dflash_uses_ane, dflash_prepare_ane_propose, dflash_finish_ane_propose}`
+  splits Core ML ANE execution into a self-contained `AneProposalJob` /
+  `AneProposalOutcome` so ANE inference runs outside the target GPU runtime lock.
+
 Keep service lifecycle, transport, and telemetry in higher-level crates.

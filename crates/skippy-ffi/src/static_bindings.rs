@@ -16,7 +16,9 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use crate::bindings::{llama, mtmd};
-use crate::llama_draft::{LlamaBatch, LlamaContextParams, LlamaModelParams};
+use crate::llama_draft::{
+    LlamaBatch, LlamaContextParams, LlamaModelParams, LlamaSamplerChainParams,
+};
 use crate::{
     LlamaLogCallback, MtmdContext, MtmdContextParams, MtmdDecoderPos, MtmdHelperDecodeBudget,
     MtmdHelperGenAudio, MtmdInputChunkType, MtmdInputChunks, Opaque,
@@ -386,6 +388,48 @@ pub unsafe extern "C" fn llama_set_causal_attn(ctx: *mut Opaque, causal_attn: bo
 /// `name` must be a valid NUL-terminated backend device name.
 pub unsafe extern "C" fn ggml_backend_dev_by_name(name: *const c_char) -> *mut Opaque {
     unsafe { llama::ggml_backend_dev_by_name(name).cast() }
+}
+
+/// # Safety
+/// `params` is passed by value to the upstream sampler chain constructor.
+pub unsafe extern "C" fn llama_draft_sampler_chain_init(
+    params: LlamaSamplerChainParams,
+) -> *mut Opaque {
+    unsafe { llama::llama_sampler_chain_init(params).cast() }
+}
+
+/// # Safety
+/// `chain` and `sampler` must be live upstream sampler handles.
+pub unsafe extern "C" fn llama_draft_sampler_chain_add(chain: *mut Opaque, sampler: *mut Opaque) {
+    unsafe { llama::llama_sampler_chain_add(chain.cast(), sampler.cast()) }
+}
+
+/// # Safety
+/// Creates an upstream greedy sampler owned by the caller.
+pub unsafe extern "C" fn llama_draft_sampler_init_greedy() -> *mut Opaque {
+    unsafe { llama::llama_sampler_init_greedy().cast() }
+}
+
+/// # Safety
+/// `sampler` must be a live upstream sampler handle freed at most once.
+pub unsafe extern "C" fn llama_draft_sampler_free(sampler: *mut Opaque) {
+    unsafe { llama::llama_sampler_free(sampler.cast()) }
+}
+
+/// # Safety
+/// `ctx` must be a live upstream llama context and `sampler` either null or a live sampler.
+pub unsafe extern "C" fn llama_draft_set_sampler(
+    ctx: *mut Opaque,
+    seq_id: i32,
+    sampler: *mut Opaque,
+) -> bool {
+    unsafe { llama::llama_set_sampler(ctx.cast(), seq_id, sampler.cast()) }
+}
+
+/// # Safety
+/// `ctx` must be a live upstream llama context with a sampled token at row `index`.
+pub unsafe extern "C" fn llama_draft_get_sampled_token(ctx: *mut Opaque, index: i32) -> i32 {
+    unsafe { llama::llama_get_sampled_token_ith(ctx.cast(), index) }
 }
 
 // `include/llama.h` binds inside `extern "C"`, so these upstream entry points

@@ -5,7 +5,7 @@ mod dynamic_library;
 // without compiling the crate to determine native-runtime compatibility.
 pub const ABI_VERSION_MAJOR: u32 = 0;
 pub const ABI_VERSION_MINOR: u32 = 2;
-pub const ABI_VERSION_PATCH: u32 = 1;
+pub const ABI_VERSION_PATCH: u32 = 2;
 
 // The facade constants are parsed without compiling; tie them to the generated
 // bindings' view of the native ABI version at compile time so a common.h bump
@@ -72,9 +72,9 @@ pub use abi::{
     SkippyRuntimeEventKind, SkippyRuntimeEventProgressUnit, SkippyRuntimeEventReporterV1,
     SkippyRuntimeEventV1, SkippySessionExportResidentFullStateFn,
     SkippySetGpuCommandTimingCallbackFn, SkippySetNativeSpanCallbackFn, SkippySetTraceTagFn,
-    Status, SystemOneSlot, TRISTATE_AUTO, TRISTATE_FALSE, TRISTATE_TRUE, TensorRole,
-    TokenScoreRequest, WORKLOAD_INFO_V1_ABI_VERSION, WorkloadInfoV1, WorkloadKind, WorkloadPooling,
-    runtime_abi_supported, status_from_raw,
+    SkippyVerifyBatchSampledFn, Status, SystemOneSlot, TRISTATE_AUTO, TRISTATE_FALSE,
+    TRISTATE_TRUE, TensorRole, TokenScoreRequest, VerifyRequest, WORKLOAD_INFO_V1_ABI_VERSION,
+    WorkloadInfoV1, WorkloadKind, WorkloadPooling, runtime_abi_supported, status_from_raw,
 };
 pub use abi::{
     RUNTIME_EVENT_CATEGORY_BACKEND, RUNTIME_EVENT_CATEGORY_DEVICE,
@@ -162,7 +162,7 @@ pub use runtime::{
     skippy_model_open_from_parts_with_events_fn, skippy_model_open_with_events_fn,
     skippy_session_export_resident_full_state_fn, skippy_set_gpu_command_timing_callback_fn,
     skippy_set_native_span_callback_fn, skippy_set_runtime_event_reporter_fn,
-    skippy_set_trace_tag_fn,
+    skippy_set_trace_tag_fn, skippy_verify_batch_sampled_fn,
 };
 
 #[cfg(feature = "dynamic-runtime")]
@@ -248,16 +248,17 @@ pub use dynamic::{
     skippy_stage_plan_validate_chain_v1, skippy_stage_plan_value_at_v1,
     skippy_stage_planner_create_v1, skippy_stage_planner_free, skippy_stage_planner_realize_v1,
     skippy_system_one_canvas_length, skippy_system_one_read, skippy_token_is_eog, skippy_tokenize,
-    skippy_trim_session, skippy_verify_tokens, skippy_verify_tokens_frame_sampled,
-    skippy_write_gguf_from_parts, skippy_write_gguf_from_parts_consuming,
-    skippy_write_gguf_metadata_from_parts,
+    skippy_trim_session, skippy_verify_batch_sampled, skippy_verify_tokens,
+    skippy_verify_tokens_frame_sampled, skippy_write_gguf_from_parts,
+    skippy_write_gguf_from_parts_consuming, skippy_write_gguf_metadata_from_parts,
 };
 
 #[cfg(feature = "dynamic-runtime")]
 pub use dynamic::{
     skippy_clear_runtime_event_reporter_fn, skippy_session_export_resident_full_state_fn,
     skippy_set_gpu_command_timing_callback_fn, skippy_set_native_span_callback_fn,
-    skippy_set_runtime_event_reporter_fn, skippy_set_trace_tag_fn, symbol_present,
+    skippy_set_runtime_event_reporter_fn, skippy_set_trace_tag_fn, skippy_verify_batch_sampled_fn,
+    symbol_present,
 };
 
 #[cfg(not(feature = "dynamic-runtime"))]
@@ -333,7 +334,7 @@ pub use static_bindings::{
     skippy_stage_plan_validate_chain_v1, skippy_stage_plan_value_at_v1,
     skippy_stage_planner_create_v1, skippy_stage_planner_free, skippy_stage_planner_realize_v1,
     skippy_system_one_canvas_length, skippy_system_one_read, skippy_token_is_eog, skippy_tokenize,
-    skippy_trim_session, skippy_verify_tokens, skippy_verify_tokens_frame_sampled,
-    skippy_write_gguf_from_parts, skippy_write_gguf_from_parts_consuming,
-    skippy_write_gguf_metadata_from_parts,
+    skippy_trim_session, skippy_verify_batch_sampled, skippy_verify_tokens,
+    skippy_verify_tokens_frame_sampled, skippy_write_gguf_from_parts,
+    skippy_write_gguf_from_parts_consuming, skippy_write_gguf_metadata_from_parts,
 };

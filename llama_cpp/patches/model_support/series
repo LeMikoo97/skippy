@@ -48,3 +48,7 @@
 0048-skippy-generalize-receipt-support.patch
 0049-skippy-support-dsa-sparse-indexer-receipts.patch
 0050-skippy-read-native-shared-kv-pool-occupancy.patch
+0051-skippy-declare-auxiliary-device-capture-outputs.patch
+0052-skippy-reorder-sampling-outputs-by-buffer-lifetime.patch
+0053-skippy-topological-recurrent-peer-rollback-copy.patch
+0054-skippy-share-target-forwards-across-speculative-lanes.patch

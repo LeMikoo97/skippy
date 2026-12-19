@@ -10,7 +10,8 @@ pub mod clef;
 mod config;
 pub mod decision;
 mod devices;
-mod dflash;
+pub mod dflash;
+pub mod draft;
 mod error;
 mod gguf_writer;
 mod kv_pages;
@@ -35,6 +36,7 @@ mod stage_planning;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod types;
+pub mod verification_batch;
 mod vocabulary;
 
 pub use activation::{
@@ -46,9 +48,9 @@ pub use checkpoint_shape::CheckpointShape;
 pub use clef::{ClefModel, ClefModelInfo};
 pub use config::{
     FlashAttentionType, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_Q4_0,
-    GGML_TYPE_Q8_0, GlmDsaPolicy, HostExpertLayers, LLAMA_SERVER_DEFAULT_N_BATCH,
-    LLAMA_SERVER_DEFAULT_N_UBATCH, MtpSource, RuntimeConfig, SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH,
-    SplitMode, parse_cache_type,
+    GGML_TYPE_Q8_0, GlmDsaPolicy, HostExpertLayers, KvLazyClear, KvPageRelease, KvRowAttention,
+    LLAMA_SERVER_DEFAULT_N_BATCH, LLAMA_SERVER_DEFAULT_N_UBATCH, MtpSource, RuntimeConfig,
+    SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH, SplitMode, StageLayerRange, parse_cache_type,
 };
 pub use decision::{
     DecisionCancellation, DecisionError, DecisionModel, DecisionOutput, DecisionQuestion,
@@ -56,10 +58,19 @@ pub use decision::{
 };
 pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_devices_untraced};
 pub use dflash::{
-    DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
-    DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal, DFlashVariant,
-    dflash_feature_identity, dflash_feature_layer, dflash_feature_payload_bytes,
-    frame_has_dflash_features,
+    AdaptivePauseToken, BackendLaneGeneration, DFLASH_BORROWED_TARGET_TENSOR, DFlashCaptureMode,
+    DFlashCaptureState, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
+    DFlashExecutionPolicy, DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal,
+    DFlashVariant, DraftExecutionMode, DraftHiddenBatch, FeatureCaptureMode, HiddenMatrixView,
+    NextOffPrimaryPrepare, OffPrimaryDraftJob, OffPrimaryDraftOutput, OffPrimaryQueueEta,
+    OffPrimaryTelemetry, PiggybackedOffPrimaryDraft, ReadoutMode, SessionLinkGeneration,
+    TargetOutputHeadProjector, TokenId, UncommittedOffPrimaryDraft, dflash_feature_identity,
+    dflash_feature_layer, dflash_feature_payload_bytes, frame_has_dflash_features,
+    is_dflash_draft_path,
+};
+pub use draft::{
+    AttachedDFlashProposer, DraftBatchOutput, DraftBatchRequest, DraftKind, DraftProposal,
+    DraftProposer,
 };
 pub use error::NativeError;
 pub(crate) use error::ensure_ok;
@@ -78,13 +89,13 @@ pub use logging::{
 };
 pub use media::{MediaRejected, SpeechAudio, SpeechOutputFormat, SpeechSynthesisConfig};
 pub use native::{
-    ModelWorkload, PoolingType, ReceiptAnchorRef, ReceiptAttention, ReceiptAttentionOp,
-    ReceiptAttentionWindow, ReceiptFlusher, ReceiptGlueInput, ReceiptGlueRequestRef,
-    ReceiptGlueResult, ReceiptGlueTensor, ReceiptGlueValues, ReceiptMemoryEvent,
-    ReceiptRecorderSink, ReceiptReplayScope, ReceiptReplayStepRef, ReceiptReplayer,
-    ReceiptStoredRows, ReceiptTensorView, ReceiptUbatchView, RecordedUbatch, SharedKvUsage,
-    StageIdle, StageModel, StageModelReader, StoredRowError, SystemOneReadSlot, WorkloadInfo,
-    receipt_runtime_source, receipt_stored_row_error,
+    ModelWorkload, MoeExpertLayout, PoolingType, ReceiptAnchorRef, ReceiptAttention,
+    ReceiptAttentionOp, ReceiptAttentionWindow, ReceiptFlusher, ReceiptGlueInput,
+    ReceiptGlueRequestRef, ReceiptGlueResult, ReceiptGlueTensor, ReceiptGlueValues,
+    ReceiptMemoryEvent, ReceiptRecorderSink, ReceiptReplayScope, ReceiptReplayStepRef,
+    ReceiptReplayer, ReceiptStoredRows, ReceiptTensorView, ReceiptUbatchView, RecordedUbatch,
+    SharedKvUsage, StageIdle, StageModel, StageModelReader, StoredRowError, SystemOneReadSlot,
+    WorkloadInfo, receipt_runtime_source, receipt_stored_row_error,
 };
 pub use native_mtp::NativeMtpDraft;
 pub use native_test_evidence::write_evidence_marker;

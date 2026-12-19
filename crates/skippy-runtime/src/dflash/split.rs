@@ -545,6 +545,7 @@ impl DFlashSplitSession {
         self.captured = None;
         self.received_input = None;
         self.remote = None;
+        self.unattended = false;
     }
 }
 
@@ -558,12 +559,10 @@ impl StageSession {
     /// skips ingesting them and starts its context after them. The mark
     /// lasts for one message; a no-op on a session outside split DFlash.
     pub fn dflash_mark_unattended(&mut self, unattended: bool) {
-        if self.dflash.is_none() && self.dflash_split.is_none() {
+        let Some(split) = self.dflash_split.as_mut() else {
             return;
-        }
-        self.dflash_split
-            .get_or_insert_with(Default::default)
-            .unattended = unattended;
+        };
+        split.unattended = unattended;
     }
 
     /// Whether this session's next message is marked as outside the draft
@@ -979,6 +978,7 @@ mod tests {
     #[test]
     fn a_drafting_stage_reads_no_rows_for_an_unattended_message() {
         let mut session = StageSession::detached_dflash_for_test();
+        session.dflash_split = Some(Box::new(DFlashSplitSession::default()));
         let mut rows = DFlashFeatureRows::new(1, 2);
         rows.insert(2, vec![1.0, 2.0]).unwrap();
         let mut input = frame(2);
@@ -1034,6 +1034,22 @@ mod tests {
         };
         session.dflash_mark_unattended(true);
         assert!(session.dflash_split.is_none());
+    }
+
+    #[test]
+    fn non_split_dflash_session_ignores_mark_unattended() {
+        let mut session = StageSession::detached_dflash_for_test();
+        assert!(session.dflash.is_some());
+        assert!(session.dflash_split.is_none());
+
+        session.dflash_mark_unattended(true);
+
+        assert!(session.dflash_split.is_none());
+        assert!(!session.dflash_unattended());
+        assert_eq!(
+            session.dflash_capture_mode(),
+            Some(crate::DFlashCaptureState::Active)
+        );
     }
 
     #[test]

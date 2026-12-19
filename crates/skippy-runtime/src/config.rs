@@ -7,6 +7,7 @@ use skippy_ffi::{
     LoadMode, MtpSource as RawMtpSource, RuntimeConfig as RawRuntimeConfig, TRISTATE_AUTO,
     TRISTATE_FALSE, TRISTATE_TRUE,
 };
+pub use skippy_protocol::{KvLazyClear, KvPageRelease, KvRowAttention, StageLayerRange};
 
 mod host_expert_layers;
 pub use host_expert_layers::HostExpertLayers;
@@ -130,16 +131,12 @@ pub struct RuntimeConfig {
     /// `ctx_size`. `None` reserves `ctx_size` for every lane.
     pub kv_pool_tokens: Option<NonZeroU32>,
     /// Zero KV cells as the pool's high-water mark advances rather than all
-    /// at load. `None` and `Some(true)` are lazy wherever the cache supports
-    /// it; `Some(false)` zeroes the whole pool at load and keeps every page.
-    pub kv_lazy_clear: Option<bool>,
-    /// Hand the pages of free KV cells back to the system. `None` and
-    /// `Some(true)` release wherever the pool's memory is host-visible.
-    pub kv_release_pages: Option<bool>,
-    /// Read a unified pool through per-owner row lists. `None` and
-    /// `Some(true)` use them wherever the backend supports it; `Some(false)`
-    /// keeps ordinary attention over the whole pool.
-    pub kv_row_attention: Option<bool>,
+    /// at load.
+    pub kv_lazy_clear: KvLazyClear,
+    /// Hand the pages of free KV cells back to the system.
+    pub kv_release_pages: KvPageRelease,
+    /// Read a unified pool through per-owner row lists.
+    pub kv_row_attention: KvRowAttention,
     /// Threads that sample the requests of one decode wave. `None` uses the
     /// calling thread plus as many pooled helpers as the wave and the
     /// hardware allow; one samples on the calling thread alone; any other
@@ -408,9 +405,9 @@ impl RuntimeConfig {
                 kv_unified: tristate(self.kv_unified),
                 swa_full: tristate(self.swa_full),
                 kv_pool_tokens: self.kv_pool_tokens.map_or(0, NonZeroU32::get),
-                kv_lazy_clear: tristate(self.kv_lazy_clear),
-                kv_release_pages: tristate(self.kv_release_pages),
-                kv_row_attention: tristate(self.kv_row_attention),
+                kv_lazy_clear: tristate(self.kv_lazy_clear.as_bool_override()),
+                kv_release_pages: tristate(self.kv_release_pages.as_bool_override()),
+                kv_row_attention: tristate(self.kv_row_attention.as_bool_override()),
                 sample_threads: self.sample_threads.map_or(0, NonZeroU32::get),
                 op_offload: tristate(self.op_offload),
                 no_host_buffer: self.no_host_buffer,
@@ -573,9 +570,9 @@ impl Default for RuntimeConfig {
             kv_unified: None,
             swa_full: None,
             kv_pool_tokens: None,
-            kv_lazy_clear: None,
-            kv_release_pages: None,
-            kv_row_attention: None,
+            kv_lazy_clear: KvLazyClear::Auto,
+            kv_release_pages: KvPageRelease::Auto,
+            kv_row_attention: KvRowAttention::Auto,
             sample_threads: None,
             op_offload: None,
             no_host_buffer: false,
@@ -1179,9 +1176,9 @@ mod tests {
     fn runtime_config_raw_carries_kv_memory_settings() -> anyhow::Result<()> {
         let raw = RuntimeConfig {
             kv_pool_tokens: NonZeroU32::new(32_768),
-            kv_lazy_clear: Some(false),
-            kv_release_pages: Some(false),
-            kv_row_attention: Some(true),
+            kv_lazy_clear: KvLazyClear::Disabled,
+            kv_release_pages: KvPageRelease::Disabled,
+            kv_row_attention: KvRowAttention::Auto,
             sample_threads: NonZeroU32::new(6),
             ..RuntimeConfig::default()
         }
@@ -1191,7 +1188,7 @@ mod tests {
         assert_eq!(raw.kv_pool_tokens, 32_768);
         assert_eq!(raw.kv_lazy_clear, skippy_ffi::TRISTATE_FALSE);
         assert_eq!(raw.kv_release_pages, skippy_ffi::TRISTATE_FALSE);
-        assert_eq!(raw.kv_row_attention, skippy_ffi::TRISTATE_TRUE);
+        assert_eq!(raw.kv_row_attention, skippy_ffi::TRISTATE_AUTO);
         assert_eq!(raw.sample_threads, 6);
         Ok(())
     }

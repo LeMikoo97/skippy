@@ -1,0 +1,157 @@
+From ccb4ae71c3b7d5d7298ca46195c575ad0e0cff03 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 14 Dec 2026 18:05:53 +1100
+Subject: [PATCH] skippy: declare auxiliary device capture outputs
+
+---
+ src/llama-graph.cpp                  |  9 ++++++++-
+ src/skippy/stage_plan.cpp            | 18 +++++++++++++++---
+ src/skippy/state_effects.cpp         |  1 +
+ src/skippy/state_effects.h           |  4 ++++
+ src/skippy/state_memory.cpp          |  1 +
+ tests/test-skippy-kv-page-export.cpp | 18 ++++++++++++++++--
+ 6 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 94a92a45e..edafc8a83 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5709,6 +5709,11 @@ void llm_graph_context::build_layer_inp_dev() const {
+ 
+     // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
+     int64_t col = 0;
++    // These rows are auxiliary outputs for a separate speculative context,
++    // not inputs or authoritative recurrent state of this target context.
++    // Declare their storage and exact writes rather than hiding them from
++    // graph admission by tensor name or weakening unknown-state validation.
++    state_read(skippy_state_kind::auxiliary_output, layer_inp_dev, n_layer);
+     for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+         if (!cparams.embeddings_layer_inp[il]) {
+             continue;
+@@ -5719,7 +5724,9 @@ void llm_graph_context::build_layer_inp_dev() const {
+         GGML_ASSERT(src->ne[0] == n_embd);
+ 
+         ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1], layer_inp_dev->nb[1], col*n_embd*ggml_element_size(layer_inp_dev));
+-        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), inp->idxs));
++        ggml_tensor * write = ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), inp->idxs);
++        state_write(skippy_state_kind::auxiliary_output, layer_inp_dev, write, n_layer);
++        ggml_build_forward_expand(gf, write);
+         col++;
+     }
+     GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
+diff --git a/src/skippy/stage_plan.cpp b/src/skippy/stage_plan.cpp
+index 22bb67c61..3b1d2cf51 100644
+--- a/src/skippy/stage_plan.cpp
++++ b/src/skippy/stage_plan.cpp
+@@ -220,10 +220,22 @@ bool build_execution_contract(skippy_stage_plan & plan, const skippy_stage_plann
+     return true;
+ }
+ 
+-// The public descriptor names no cell tier of its own: one reads as the derived state it was
+-// split from, which a stage that holds it still snapshots whole.
++// The public descriptor names no cell or auxiliary tier of its own: one reads
++// as the derived state it was split from, which a stage that holds it still
++// snapshots whole (or ignores as non-authoritative scratch).
+ int32_t descriptor_state_kind(skippy_state_kind kind) {
+-    return kind == skippy_state_kind::cell_auxiliary ? SKIPPY_STAGE_PLAN_STATE_DERIVED_PERSISTENT : static_cast<int32_t>(kind);
++    switch (kind) {
++        case skippy_state_kind::kv_key:
++        case skippy_state_kind::kv_value:
++        case skippy_state_kind::recurrent_conv:
++        case skippy_state_kind::recurrent_ssm:
++        case skippy_state_kind::derived_persistent:
++            return static_cast<int32_t>(kind);
++        case skippy_state_kind::cell_auxiliary:
++        case skippy_state_kind::auxiliary_output:
++            return SKIPPY_STAGE_PLAN_STATE_DERIVED_PERSISTENT;
++    }
++    return static_cast<int32_t>(kind);
+ }
+ 
+ bool build_descriptors(skippy_stage_plan & plan, std::string & error) {
+diff --git a/src/skippy/state_effects.cpp b/src/skippy/state_effects.cpp
+index 7874464d6..273e110b4 100644
+--- a/src/skippy/state_effects.cpp
++++ b/src/skippy/state_effects.cpp
+@@ -45,6 +45,7 @@ static bool state_kind_known(skippy_state_kind kind) {
+         case skippy_state_kind::recurrent_ssm:
+         case skippy_state_kind::derived_persistent:
+         case skippy_state_kind::cell_auxiliary:
++        case skippy_state_kind::auxiliary_output:
+             return true;
+     }
+     return false;
+diff --git a/src/skippy/state_effects.h b/src/skippy/state_effects.h
+index 322d8a95a..e3c4337e9 100644
+--- a/src/skippy/state_effects.h
++++ b/src/skippy/state_effects.h
+@@ -26,6 +26,10 @@ enum class skippy_state_kind : int32_t {
+     derived_persistent = 4,
+     // one row per attention cell of a side cache the attention memory owns, such as an indexer key cache
+     cell_auxiliary = 5,
++    // Caller-visible output scratch, never an input to a later forward of
++    // this context. It is not authoritative model/cache state. Writes still
++    // require exact-graph destination and ordering validation.
++    auxiliary_output = 6,
+ };
+ 
+ enum class skippy_state_access : int32_t {
+diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
+index 3cc2dcf1a..9ab8f65ed 100644
+--- a/src/skippy/state_memory.cpp
++++ b/src/skippy/state_memory.cpp
+@@ -154,6 +154,7 @@ uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result) {
+             case skippy_state_kind::kv_key:
+             case skippy_state_kind::kv_value:
+             case skippy_state_kind::cell_auxiliary:
++            case skippy_state_kind::auxiliary_output:
+                 break;
+             case skippy_state_kind::recurrent_conv:
+             case skippy_state_kind::recurrent_ssm:
+diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
+index d2370cdd1..4cf8f860a 100644
+--- a/tests/test-skippy-kv-page-export.cpp
++++ b/tests/test-skippy-kv-page-export.cpp
+@@ -35,13 +35,18 @@ static bool graph_cache_capabilities_cover_complete_state() {
+     auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+     auto * state = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+     ggml_set_input(input);
+-    auto * output = ggml_cpy(ctx.get(), input, state);
++    auto * block_output = ggml_scale(ctx.get(), input, 2.0f);
++    auto * output = ggml_cpy(ctx.get(), block_output, state);
+     auto * graph = ggml_new_graph_custom(ctx.get(), 32, false);
+     ggml_build_forward_expand(graph, output);
++    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
++            ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()),
++            ggml_backend_buffer_free);
++    if (!buffer) { return false; }
+     llm_graph_result result(32);
+     result.block_boundaries = {
+         {skippy_block_boundary_kind::entry, 0, input},
+-        {skippy_block_boundary_kind::exit, 0, output},
++        {skippy_block_boundary_kind::exit, 0, block_output},
+     };
+     const auto capabilities = [&](skippy_state_kind kind) {
+         result.replace_with_stage_graph(graph, {}, {}, {
+@@ -60,9 +65,18 @@ static bool graph_cache_capabilities_cover_complete_state() {
+             capabilities(skippy_state_kind::recurrent_conv) != admitted ||
+             capabilities(skippy_state_kind::recurrent_ssm) != admitted ||
+             capabilities(skippy_state_kind::cell_auxiliary) != admitted ||
++            capabilities(skippy_state_kind::auxiliary_output) != admitted ||
+             capabilities(skippy_state_kind::derived_persistent) != SKIPPY_MEMORY_CACHE_FULL_STATE) {
+         return false;
+     }
++    // Declared auxiliary outputs still validate their exact write target.
++    capabilities(skippy_state_kind::auxiliary_output);
++    result.state_effects.back().storage = input;
++    if (skippy_graph_cache_capabilities(result) != 0) { return false; }
++    // An unregistered external write cannot become cache-safe merely because
++    // it looks like output scratch.
++    result.replace_with_stage_graph(graph, {}, {}, {});
++    if (skippy_graph_cache_capabilities(result) != 0) { return false; }
+     capabilities(skippy_state_kind::kv_key);
+     // Malformed ownership and missing graph admission must never advertise a
+     // partial exporter, even when the underlying memory supports KV pages.
+-- 
+2.54.0 (Apple Git-157)
+

@@ -52,6 +52,30 @@ impl DraftBatch {
         self.push_row(position, seq_id, false);
     }
 
+    /// Appends one target-feature row directly from captured target layer
+    /// slices without staging an intermediate `Vec<f32>`.
+    pub(crate) fn push_feature_row_from_layers(
+        &mut self,
+        layers: &[&[f32]],
+        n_embd: usize,
+        row: usize,
+        position: LlamaPos,
+        seq_id: LlamaSeqId,
+    ) {
+        self.embeddings.reserve(layers.len() * n_embd);
+        self.embeddings
+            .extend(target_feature_row(layers, n_embd, row));
+        self.push_row(position, seq_id, false);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.row_positions.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.row_positions.is_empty()
+    }
+
     fn push_row(&mut self, position: LlamaPos, seq_id: LlamaSeqId, output: bool) {
         self.row_positions.push(position);
         self.seq_ids.push(seq_id);
