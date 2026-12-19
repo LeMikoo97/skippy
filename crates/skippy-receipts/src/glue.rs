@@ -75,6 +75,8 @@ pub struct GlueInput {
 pub struct GlueRequest {
     pub layer: u32,
     pub positions: Vec<i32>,
+    /// Optional per-column token ids for layers that read token inputs.
+    pub tokens: Option<Vec<i32>>,
     /// Residual stream entering the layer, column after column.
     pub residual: Vec<f32>,
     pub inputs: Vec<GlueInput>,
@@ -218,6 +220,11 @@ pub(crate) fn selection_error(ids: &[i32], scores: &[f32]) -> f64 {
     if ids.is_empty() && n > 0 {
         return f64::INFINITY;
     }
+    // NaN or +inf scores are invalid; -inf marks masked-out entries (e.g.
+    // pruned expert groups in grouped MoE routing).
+    if scores.iter().any(|&v| v.is_nan() || v == f32::INFINITY) {
+        return f64::INFINITY;
+    }
     let mut seen = BTreeSet::new();
     let mut picked = Vec::with_capacity(ids.len());
     for &id in ids {
@@ -226,13 +233,24 @@ pub(crate) fn selection_error(ids: &[i32], scores: &[f32]) -> f64 {
             _ => return f64::INFINITY,
         }
     }
-    let scale = worst_of(scores.iter().map(|&v| f64::from(v).abs()));
-    if scale == 0.0 || !scale.is_finite() {
-        return if scale == 0.0 { 0.0 } else { f64::INFINITY };
-    }
+    let scale = worst_of(
+        scores
+            .iter()
+            .filter(|&&v| v.is_finite())
+            .map(|&v| f64::from(v).abs()),
+    );
     let violation = if picked.len() == n {
-        let descending = picked.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
-        let ascending = picked.windows(2).map(|w| w[0] - w[1]).fold(0.0, f64::max);
+        let diff = |a: f64, b: f64| {
+            if a == b { 0.0 } else { a - b }
+        };
+        let descending = picked
+            .windows(2)
+            .map(|w| diff(w[1], w[0]))
+            .fold(0.0, f64::max);
+        let ascending = picked
+            .windows(2)
+            .map(|w| diff(w[0], w[1]))
+            .fold(0.0, f64::max);
         descending.min(ascending)
     } else {
         let lowest_picked = picked.iter().copied().fold(f64::INFINITY, f64::min);
@@ -240,9 +258,35 @@ pub(crate) fn selection_error(ids: &[i32], scores: &[f32]) -> f64 {
             .filter(|i| !seen.contains(i))
             .map(|i| f64::from(scores[i]))
             .fold(f64::NEG_INFINITY, f64::max);
-        (highest_left - lowest_picked).max(0.0)
+        if highest_left == lowest_picked {
+            0.0
+        } else {
+            (highest_left - lowest_picked).max(0.0)
+        }
     };
+    if violation == 0.0 {
+        return 0.0;
+    }
+    if scale == 0.0 || !scale.is_finite() {
+        return f64::INFINITY;
+    }
     violation / scale
+}
+
+pub(crate) fn grouped_selection_error(ids: &[i32], scores: &[f32], groups: usize) -> f64 {
+    if groups <= 1 {
+        return selection_error(ids, scores);
+    }
+    if !ids.len().is_multiple_of(groups) || !scores.len().is_multiple_of(groups) {
+        return f64::INFINITY;
+    }
+    let id_step = ids.len() / groups;
+    let score_step = scores.len() / groups;
+    worst_of(
+        ids.chunks_exact(id_step)
+            .zip(scores.chunks_exact(score_step))
+            .map(|(g_ids, g_scores)| selection_error(g_ids, g_scores)),
+    )
 }
 
 /// The stored-row rule: the opened row may be no further from the
@@ -269,6 +313,17 @@ pub(crate) fn stored_excess(error: &StoredRowError) -> f64 {
 /// row for at some position is zero there; nothing is compared at it.
 ///
 /// An error is the node's fault: the request is made of the opening alone.
+/// Builds a glue request for `opening`, optionally attaching the per-column
+/// token ids for architectures whose layers read token inputs.
+pub fn glue_request_with_tokens(
+    opening: &LayerOpening,
+    tokens: Option<Vec<i32>>,
+) -> Result<GlueRequest> {
+    let mut req = glue_request(opening)?;
+    req.tokens = tokens;
+    Ok(req)
+}
+
 pub fn glue_request(opening: &LayerOpening) -> Result<GlueRequest> {
     opened_request(opening).or_node_fault()
 }
@@ -301,6 +356,7 @@ fn opened_request(opening: &LayerOpening) -> Result<GlueRequest> {
     Ok(GlueRequest {
         layer: opening.layer,
         positions,
+        tokens: None,
         residual,
         inputs,
     })
@@ -321,6 +377,10 @@ fn opened_inputs(leaf: &LeafOpening) -> Result<OpenedInputs> {
     for s in &leaf.selections {
         let values = GlueValues::I32(s.ids.clone());
         out.push(((TensorKind::Selection, s.index), Some(values)));
+    }
+    for skip in &leaf.skip_residuals {
+        let values = GlueValues::F32(skip.f32_values()?);
+        out.push(((TensorKind::CrossResidual, skip.source_layer), Some(values)));
     }
     Ok(out)
 }
@@ -476,16 +536,18 @@ pub(crate) fn blame_refused_values(error: anyhow::Error, what: &str) -> anyhow::
     error.context(format!("the auditor cannot compute the {what}"))
 }
 
-/// The request with the values the node committed to alone: the residual
-/// and the token-mixing outputs. Matmul outputs and selections are in no
-/// leaf, so the node chooses them after it sees the challenge; the
-/// evaluator computes them as zeros here.
+/// The request with the values the node committed to alone: the residual,
+/// cross-layer residuals and the token-mixing outputs. Matmul outputs and
+/// selections are in no leaf, so the node chooses them after it sees the
+/// challenge; the evaluator computes them as zeros here.
 fn committed_request(request: &GlueRequest) -> GlueRequest {
     GlueRequest {
         inputs: request
             .inputs
             .iter()
-            .filter(|input| input.kind == TensorKind::MixingOutput)
+            .filter(|input| {
+                input.kind == TensorKind::MixingOutput || input.kind == TensorKind::CrossResidual
+            })
             .cloned()
             .collect(),
         ..request.clone()
@@ -507,11 +569,21 @@ fn committed_request(request: &GlueRequest) -> GlueRequest {
 /// defect of the opening. Any other error is the auditor's: it could not
 /// compute the layer.
 pub fn check_glue(evaluator: &dyn GlueEvaluator, opening: &LayerOpening) -> Result<GlueReport> {
+    check_glue_with_tokens(evaluator, opening, None)
+}
+
+/// Evaluates the challenged layer on the opening with optional per-column
+/// token ids (for layers that read token inputs, such as per-layer embeddings).
+pub fn check_glue_with_tokens(
+    evaluator: &dyn GlueEvaluator,
+    opening: &LayerOpening,
+    tokens: Option<Vec<i32>>,
+) -> Result<GlueReport> {
     ensure_node!(
         !opening.leaves.is_empty(),
         "the opening has no positions to check"
     );
-    let request = glue_request(opening)?;
+    let request = glue_request_with_tokens(opening, tokens)?;
     let planned = evaluator
         .evaluate(&committed_request(&request))
         .map_err(|error| blame_refused_values(error, "challenged layer"))?;
@@ -631,10 +703,14 @@ fn compare_position(
         }
     }
     for s in &leaf.selections {
-        let scores = computed
+        let error = computed
             .get(TensorKind::SelectionScores, s.index)
-            .and_then(|t| t.f32_column(col));
-        let error = scores.map_or(f64::INFINITY, |scores| selection_error(&s.ids, scores));
+            .and_then(|t| {
+                let groups = usize::try_from(t.flags).unwrap_or(1).max(1);
+                t.f32_column(col)
+                    .map(|scores| grouped_selection_error(&s.ids, scores, groups))
+            })
+            .unwrap_or(f64::INFINITY);
         verdicts.add("selections", &at(&format!("selection {}", s.index)), error);
     }
     if leaf.residual_out.is_some() {

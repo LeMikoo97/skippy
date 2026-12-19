@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commitment::{Hash, MixingDigest, ValueDigest};
 use crate::layer_tensors::TensorKind;
-use crate::wire::{MixingKind, TensorOpening, decode_f32, encode_f32};
+use crate::wire::{MixingKind, TensorOpening, decode_bytes, decode_f32, encode_bytes, encode_f32};
 
 /// A head of one challenged position and layer whose attention the client
 /// checks. Part of the challenge, so the node opens the head's partials
@@ -24,6 +24,74 @@ pub struct AttentionPick {
     pub head_draw: u32,
 }
 
+/// Opens the committed mixing-rest tensors of an earlier `indexer_layer` at
+/// `position` for an IndexShare layer whose own `LeafOpening` does not hold
+/// `indexer_q` or `indexer_weights`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SharedIndexerOpening {
+    /// All non-stored mixing tensors of `indexer_layer` at `position`, in
+    /// committed slot order.
+    pub mixing: Vec<TensorOpening>,
+    /// Hex BLAKE3 digest of `indexer_layer`'s stored-row leaf at `position`.
+    pub stored: String,
+    /// Merkle path from `(indexer_layer, position)`'s mixing leaf to the
+    /// stage's turn root.
+    pub path: Vec<String>,
+}
+
+/// Sparse top-K Lightning Indexer selection committed alongside an
+/// [`AttentionPartials`] entry.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SparseSelection {
+    /// Score threshold separating selected (`>= threshold`) from unselected
+    /// (`<= threshold`) context positions, or `None` when every causal
+    /// position fits within `top_k`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f32>,
+    /// Base64 little-endian u64: one 64-position selection bitmask per block.
+    pub masks: String,
+    /// Present only when `indexer_layer != layer` (IndexShare).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_indexer: Option<SharedIndexerOpening>,
+}
+
+impl SparseSelection {
+    pub fn new(
+        threshold: Option<f32>,
+        masks: &[u64],
+        shared_indexer: Option<SharedIndexerOpening>,
+    ) -> Self {
+        Self {
+            threshold,
+            masks: encode_u64(masks),
+            shared_indexer,
+        }
+    }
+
+    pub fn block_masks(&self) -> Result<Vec<u64>> {
+        decode_u64(&self.masks).context("decode sparse attention selection masks")
+    }
+}
+
+pub fn encode_u64(values: &[u64]) -> String {
+    let mut bytes = Vec::with_capacity(values.len() * 8);
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    encode_bytes(&bytes)
+}
+
+pub fn decode_u64(encoded: &str) -> Result<Vec<u64>> {
+    let bytes = decode_bytes(encoded)?;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    ensure!(
+        remainder.is_empty(),
+        "sparse mask byte length {} is not a multiple of 8",
+        bytes.len()
+    );
+    Ok(chunks.iter().copied().map(u64::from_le_bytes).collect())
+}
+
 /// One head's partials at a picked position, block after block over the
 /// positions it attends to: per block, the largest logit, the sum of the
 /// exponentials below it and the values they weight
@@ -35,6 +103,9 @@ pub struct AttentionPartials {
     pub head: u32,
     /// Base64 little-endian f32.
     pub partials: String,
+    /// Present for sparse top-K indexer attention; omitted for dense attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse: Option<SparseSelection>,
 }
 
 impl AttentionPartials {
@@ -44,6 +115,22 @@ impl AttentionPartials {
             layer: pick.layer,
             head,
             partials: encode_f32(partials),
+            sparse: None,
+        }
+    }
+
+    pub fn new_sparse(
+        pick: &AttentionPick,
+        head: u32,
+        partials: &[f32],
+        sparse: SparseSelection,
+    ) -> Self {
+        Self {
+            position: pick.position,
+            layer: pick.layer,
+            head,
+            partials: encode_f32(partials),
+            sparse: Some(sparse),
         }
     }
 

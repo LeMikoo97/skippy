@@ -82,7 +82,12 @@ fn check_stage(
     layers: &KnownLayers<'_>,
 ) -> Option<RecurrentOutput> {
     let held = stage.layer_start..stage.layer_end;
-    let pick = region_pick(opening.challenge(), &held, layers.state);
+    let pick = region_pick(
+        opening.challenge(),
+        &held,
+        layers.state,
+        opening.receipt().position_start,
+    );
     let region = opening.region(stage);
     let (Some(pick), Some(region)) = (pick, region) else {
         return unpaired(pick, region, layers);

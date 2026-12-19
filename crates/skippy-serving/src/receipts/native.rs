@@ -9,7 +9,8 @@ use super::StageReplayer;
 
 use anyhow::{Result, bail};
 use skippy_receipts::attention::{
-    AttentionDescriptor, AttentionLayout, AttentionOp, OutputRotation, Window, q_rounding,
+    AttentionDescriptor, AttentionLayout, AttentionOp, OutputRotation, SparseIndexer, Window,
+    q_rounding,
 };
 use skippy_receipts::commitment::ValueDigest;
 use skippy_receipts::layer_tensors::{TensorColumn, TensorKind, UbatchColumns};
@@ -67,6 +68,16 @@ impl<'a> ViewColumns<'a> {
 impl UbatchColumns for ViewColumns<'_> {
     fn count(&self, layer: u32, kind: TensorKind) -> u32 {
         self.counts.get(&(layer, kind)).copied().unwrap_or(0)
+    }
+
+    fn indices(&self, layer: u32, kind: TensorKind) -> Vec<u32> {
+        let mut indices: Vec<u32> = self
+            .tensors
+            .keys()
+            .filter_map(|&(l, k, idx)| (l == layer && k == kind).then_some(idx))
+            .collect();
+        indices.sort_unstable();
+        indices
     }
 
     fn column(
@@ -500,6 +511,7 @@ fn anchor_ref(anchor: &ReplayAnchor) -> ReceiptAnchorRef<'_> {
     let (kind, index) = match anchor.value {
         AnchorValue::Residual => (TensorKind::Residual, 0),
         AnchorValue::MixingOutput(index) => (TensorKind::MixingOutput, index),
+        AnchorValue::CrossResidual(source_layer) => (TensorKind::CrossResidual, source_layer),
     };
     ReceiptAnchorRef {
         step: anchor.step,
@@ -529,6 +541,7 @@ fn attention_descriptor(op: &ReceiptAttentionOp) -> AttentionDescriptor {
     let a = op.op.as_ref().map_err(Clone::clone)?;
     Ok(AttentionLayout {
         layer: op.layer,
+        kv_layer: a.kv_layer,
         op: AttentionOp {
             n_head: a.n_head,
             n_head_kv: a.n_head_kv,
@@ -551,12 +564,23 @@ fn attention_descriptor(op: &ReceiptAttentionOp) -> AttentionDescriptor {
                 ReceiptAttentionWindow::Sliding(n) => Window::Sliding(n),
                 ReceiptAttentionWindow::Chunked(n) => Window::Chunked(n),
             },
+            max_bias: f64::from(a.max_bias),
         },
         q_input: a.q_input,
         k_store: a.k_store,
         v_store: a.v_store,
         output: a.output,
         output_gate: a.output_gate,
+        bias_table: a.bias_table,
+        sparse: a.sparse.map(|s| SparseIndexer {
+            indexer_layer: s.indexer_layer,
+            top_k: s.top_k,
+            n_head: s.n_head,
+            head_dim: s.head_dim,
+            q_input: s.q_input,
+            w_input: s.w_input,
+            k_store: s.k_store,
+        }),
     })
 }
 

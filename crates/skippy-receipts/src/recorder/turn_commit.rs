@@ -97,7 +97,7 @@ impl Recorder {
         // a client may challenge a position of the prefix as soon as it
         // holds the receipt
         let taken = taken.and_then(|mut turn| {
-            state.cells.check_lineage(&turn.prefix)?;
+            state.cells.check_lineage(&turn.prefix, recurrent)?;
             turn.lineage_runs = state.cells.lineage_runs(&turn.prefix);
             Ok(turn)
         });
@@ -257,12 +257,6 @@ fn take_turn(
         }
         (true, None) => bail!("the stage reported no recurrent state for the turn's start"),
     };
-    if recurrent && !prefix.is_empty() {
-        // a client may challenge a prefix position, which the stage opens by
-        // replaying the ubatch that wrote it; the recurrent state that
-        // ubatch started from is gone
-        bail!("a stage with recurrent state cannot open the cached prefix of a turn");
-    }
     let mut leaves = Vec::with_capacity(positions.len() * usize::try_from(slots)?);
     let mut cells = Vec::with_capacity(positions.len());
     for position in positions.clone() {

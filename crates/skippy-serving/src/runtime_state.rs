@@ -48,6 +48,11 @@ pub struct RuntimeLaunchOverrides {
     /// snapshots for a known non-drafting runtime. An MTP source without an
     /// explicit depth retains a two-input compatibility default.
     pub recurrent_rollback_tokens: u32,
+    /// When true, verifiable inference receipts are active on this stage;
+    /// forces `recurrent_rollback_tokens = 0` so serving contexts do not
+    /// enable `rs_replay` pending-input buffers that diverge from receipt
+    /// replay (`n_rs_seq = 0`).
+    pub receipts_enabled: bool,
 }
 
 pub struct RuntimeState {
@@ -704,7 +709,9 @@ pub(crate) fn runtime_config_from_stage_config(
             skippy_protocol::GlmDsaPolicy::V1 => RuntimeGlmDsaPolicy::V1,
         },
         mtp_source: overrides.mtp_source,
-        recurrent_rollback_tokens: if overrides.mtp_source != MtpSource::Disabled
+        recurrent_rollback_tokens: if overrides.receipts_enabled {
+            0
+        } else if overrides.mtp_source != MtpSource::Disabled
             && overrides.recurrent_rollback_tokens == 0
         {
             2
@@ -1020,6 +1027,7 @@ mod tests {
             n_threads_batch: Some(4),
             mtp_source: MtpSource::External,
             recurrent_rollback_tokens: 16,
+            receipts_enabled: false,
         };
 
         let runtime_config = runtime_config_from_stage_config(&config, &overrides).unwrap();

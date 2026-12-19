@@ -193,6 +193,7 @@ fn honest_leaf(position: u32, r: [f32; 2]) -> LeafOpening {
             index: 0,
             ids: vec![1, 2],
         }],
+        skip_residuals: Vec::new(),
     }
 }
 
@@ -590,4 +591,64 @@ fn anchors_must_be_the_input_their_tokens_make() {
     assert!(!verdict.pass);
     assert_eq!(verdict.failing_tokens, 1);
     assert!(!check_anchors(&ToyLayer, &[]).unwrap().pass);
+}
+
+#[test]
+fn committed_request_keeps_cross_residuals_and_drops_matmuls() {
+    use crate::wire::SkipResidualOpening;
+    let mut opening = honest();
+    for leaf in &mut opening.leaves {
+        leaf.skip_residuals.push(SkipResidualOpening {
+            source_layer: 0,
+            values: encode_f32(&[0.25, -0.5]),
+            path: Vec::new(),
+        });
+    }
+    let full = glue_request(&opening).unwrap();
+    assert!(
+        full.inputs
+            .iter()
+            .any(|i| i.kind == TensorKind::CrossResidual && i.index == 0)
+    );
+    assert!(
+        full.inputs
+            .iter()
+            .any(|i| i.kind == TensorKind::MatmulOutput)
+    );
+    let committed = committed_request(&full);
+    assert!(
+        committed
+            .inputs
+            .iter()
+            .any(|i| i.kind == TensorKind::CrossResidual && i.index == 0)
+    );
+    assert!(
+        committed
+            .inputs
+            .iter()
+            .any(|i| i.kind == TensorKind::MixingOutput)
+    );
+    assert!(
+        committed
+            .inputs
+            .iter()
+            .all(|i| i.kind == TensorKind::MixingOutput || i.kind == TensorKind::CrossResidual)
+    );
+}
+
+#[test]
+fn selection_error_allows_masked_neg_inf_and_rejects_picking_masked() {
+    let scores = [0.8_f32, f32::NEG_INFINITY, 0.3, f32::NEG_INFINITY];
+    assert_eq!(selection_error(&[0, 2], &scores), 0.0);
+    assert!(selection_error(&[0, 1], &scores).is_infinite());
+    assert!(selection_error(&[0], &[0.5, f32::NAN]).is_infinite());
+    assert!(selection_error(&[0], &[0.5, f32::INFINITY]).is_infinite());
+}
+
+#[test]
+fn grouped_selection_error_checks_each_group_independently() {
+    let scores = [0.2_f32, 0.9, 0.5, 0.7, 0.1, 0.8];
+    assert_eq!(grouped_selection_error(&[1, 2, 2, 0], &scores, 2), 0.0);
+    // Picking the lowest element in group 1 fails.
+    assert!(grouped_selection_error(&[1, 2, 1, 2], &scores, 2) > 0.0);
 }

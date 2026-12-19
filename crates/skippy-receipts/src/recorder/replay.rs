@@ -40,6 +40,8 @@ pub struct ReplayedLayer {
     pub mixing: Vec<ReplayedMixing>,
     pub matmuls: Vec<ReplayedMatmul>,
     pub selections: Vec<SelectionOpening>,
+    /// Earlier layers' residuals read by this layer's glue: `(source_layer, f32_bytes)`.
+    pub cross_residuals: Vec<(u32, Vec<u8>)>,
     /// The layer's attention ops, as the replay's graph describes them.
     pub attention: Vec<AttentionDescriptor>,
 }
@@ -74,6 +76,7 @@ impl ReplayedLayer {
             mixing: mixing_columns(layer, columns, col),
             matmuls: Vec::new(),
             selections: Vec::new(),
+            cross_residuals: Vec::new(),
             attention: Vec::new(),
         }
     }
@@ -136,6 +139,12 @@ impl ReplayedLayer {
                 )
             })
             .collect::<Result<_>>()?;
+        let mut cross_residuals = Vec::new();
+        for source_layer in columns.indices(layer, TensorKind::CrossResidual) {
+            if let Some(bytes) = f32_column(layer, TensorKind::CrossResidual, source_layer)? {
+                cross_residuals.push((source_layer, bytes));
+            }
+        }
         Ok(Self {
             residual_in,
             residual_out,
@@ -143,6 +152,7 @@ impl ReplayedLayer {
             mixing,
             matmuls,
             selections,
+            cross_residuals,
             attention: Vec::new(),
         })
     }
@@ -255,6 +265,8 @@ pub enum AnchorValue {
     Residual,
     /// A token-mixing output, by index.
     MixingOutput(u32),
+    /// An earlier layer's residual read by this layer's glue, by source layer.
+    CrossResidual(u32),
 }
 
 /// Replays a sequence's recorded ubatches; implemented over the native runtime.

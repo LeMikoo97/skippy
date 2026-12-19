@@ -34,6 +34,9 @@ pub struct ReceiptGlueInput<'a> {
 pub struct ReceiptGlueRequestRef<'a> {
     pub layer: u32,
     pub positions: &'a [i32],
+    /// Optional per-column token ids for architectures whose layers read
+    /// token inputs (such as per-layer embeddings).
+    pub tokens: Option<&'a [i32]>,
     /// Residual stream entering the layer, column after column.
     pub residual: &'a [f32],
     pub inputs: &'a [ReceiptGlueInput<'a>],
@@ -221,6 +224,14 @@ impl StageModel {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if let Some(tokens) = request.tokens
+            && tokens.len() != n_cols
+        {
+            return Err(anyhow!(
+                "a {} evaluation needs one token per position",
+                eval.name()
+            ));
+        }
         let raw = ReceiptGlueRequest {
             layer: i32::try_from(request.layer)?,
             n_cols: i32::try_from(n_cols)?,
@@ -229,6 +240,7 @@ impl StageModel {
             residual_len: i64::try_from(request.residual.len() / n_cols)?,
             n_values: values.len(),
             values: values.as_ptr(),
+            tokens: request.tokens.map_or(ptr::null(), <[i32]>::as_ptr),
         };
         let mut state = GlueState { result: None };
         let mut error = ptr::null_mut();

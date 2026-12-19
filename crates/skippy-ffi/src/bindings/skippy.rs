@@ -2063,6 +2063,8 @@ pub enum skippy_receipt_tensor_kind {
     MixingState = 10,
     #[doc = " Region evaluation: the state the op writes back after the tokens,\n F32, with the index of the MIXING_STATE it replaces."]
     MixingStateOut = 11,
+    #[doc = " Replay and glue evaluation: a residual from an earlier layer (`index`\n is that earlier layer's index) read by this layer's glue, F32."]
+    CrossResidual = 12,
 }
 #[repr(u32)]
 #[doc = " @brief Flags of a reported tensor."]
@@ -2140,6 +2142,24 @@ pub struct skippy_receipt_attention {
     pub output_rotation: *const f32,
     #[doc = " A ggml type the kernel rounds each head of q to before its dot with K,\n or -1: GGML_TYPE_Q8_0 (8-bit blocks of 32 values) for a quantized K\n cache, as the CPU and CUDA kernels do."]
     pub q_rounding: i32,
+    #[doc = " Index among the MIXING_INPUT values of a per-token relative-position\n bias table `[bias_extent + 1, n_head]` added to each attention logit at\n bucket `min(pos_q - pos_k, bias_extent)`, or -1 for none."]
+    pub bias_table: i32,
+    pub bias_extent: i32,
+    #[doc = " Nonzero: ALiBi max bias slope parameter (adds `-m_h * (pos_q - pos_k)`)."]
+    pub max_bias: f32,
+    #[doc = " Layer whose stored K/V rows this attention op reads (same as `layer` unless KV-shared)."]
+    pub kv_layer: i32,
+    #[doc = " Nonzero: sparse top-K Lightning Indexer selects at most this many positions per query."]
+    pub sparse_top_k: i32,
+    #[doc = " Layer whose Lightning Indexer owns q, weights, and stored keys (same as `layer` unless IndexShare), or -1."]
+    pub sparse_indexer_layer: i32,
+    #[doc = " Number of Lightning Indexer query heads and key/query head dimension, or 0 for dense attention."]
+    pub sparse_n_head: i32,
+    pub sparse_head_dim: i32,
+    #[doc = " Indices of indexer q and pre-scaled weights among `sparse_indexer_layer`'s MIXING_INPUT values, and indexer K among its MIXING_STORED rows; or -1."]
+    pub sparse_q_input: i32,
+    pub sparse_w_input: i32,
+    pub sparse_k_store: i32,
 }
 #[doc = " @brief One computed ubatch.\n\n The tensor values and stage input rows of a ubatch reported by the\n recorder stay valid until the callback for the next ubatch returns, or the\n recorder is removed or replaced, so a caller can hash them while the next\n ubatch computes. Every other pointer is valid only during the callback."]
 #[repr(C)]
@@ -2435,6 +2455,19 @@ pub struct skippy_receipt_glue_request {
     #[doc = " One value for every weight matmul output, token-mixing output and selection of the layer."]
     pub n_values: usize,
     pub values: *const skippy_receipt_glue_value,
+    #[doc = " Optional per-column token ids (NULL when the layer does not read token inputs)."]
+    pub tokens: *const i32,
+}
+unsafe extern "C" {
+    #[doc = " @brief Opens a model for receipt auditing (glue, entry, and region\n evaluations only), loading only the named resident tensors.\n\n Non-resident tensors keep their metadata with zero allocated weight bytes\n and are not read from disk. Glue, entry, and region evaluations prune the\n built graph to the requested layer's targets so non-resident tensors are\n never read."]
+    pub fn skippy_model_open_for_receipt_audit(
+        path: *const ::std::os::raw::c_char,
+        config: *const skippy_runtime_config,
+        resident_tensor_names: *const *const ::std::os::raw::c_char,
+        resident_tensor_name_count: usize,
+        out_model: *mut *mut skippy_model,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
 }
 unsafe extern "C" {
     #[doc = " @brief Evaluates the glue of one layer on opened values.\n\n The model must hold `layer`; an auditor loads a stage of that layer alone.\n Each column is computed as its own sequence at its position, starting\n from the opened residual. Every weight matmul, token-mixing output and\n selection takes the given value instead of being computed, so the\n layer's large weights are never read. `on_result` is called once with the\n computed values: weight matmul inputs and experts, token-mixing inputs,\n KV rows before storage, selection scores, the residual leaving the layer,\n and the weights read inside token-mixing regions.\n\n The opened values come from the node being audited, so none is trusted.\n The call fails with SKIPPY_STATUS_INVALID_ARGUMENT when the request has\n more columns than a context has sequences, a negative position, a\n residual of another width than the layer reads, or a value of a kind,\n type or length the evaluation does not take. A value that does not fit\n the node it replaces, or a SELECTION id that is no row of what the\n selection chooses from, is reported through `on_result` as an error."]

@@ -262,6 +262,7 @@ dynamic_symbols! {
     skippy_model_set_receipt_recorder(model: *mut Model, on_ubatch: ReceiptUbatchFn, on_memory: ReceiptMemoryFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
     skippy_model_release_receipt_scratch(model: *mut Model, out_error: *mut *mut Error) -> Status;
     skippy_model_flush_receipt_recorder(model: *mut Model, out_error: *mut *mut Error) -> Status;
+    skippy_model_open_for_receipt_audit(path: *const c_char, config: *const RuntimeConfig, resident_tensor_names: *const *const c_char, resident_tensor_name_count: usize, out_model: *mut *mut Model, out_error: *mut *mut Error) -> Status;
     skippy_model_eval_receipt_glue(model: *mut Model, request: *const ReceiptGlueRequest, on_result: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
     skippy_model_eval_receipt_region(model: *mut Model, request: *const ReceiptGlueRequest, on_result: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
     skippy_model_eval_receipt_entry(model: *mut Model, tokens: *const i32, pos: *const i32, n_cols: i32, on_result: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
