@@ -491,6 +491,64 @@ def memory_observation(record):
     ]
 
 
+def resource_observation(record):
+    """Aggregate median/max host CPU%, GPU%, and memory used/available per (model, server, point).
+
+    Diagnostic samples are excluded. Observation-only: never gates nightly pass/fail verdicts."""
+    grouped = {}
+    for sample in record.get("samples", []):
+        if sample.get("diagnostic"):
+            continue
+        res = sample.get("host_resources")
+        if not isinstance(res, dict):
+            continue
+        key = (sample["model"], sample["server"], sample["point"])
+        bucket = grouped.setdefault(key, {
+            "samples": 0, "cpu_mean": [], "cpu_max": [], "gpu_mean": [], "gpu_max": [],
+            "mem_used": [], "mem_avail": [], "gpu_mem_used": [], "foreign_gpu_pids": [],
+        })
+        seen = False
+        for field, target in (
+            ("cpu_util_pct_mean", "cpu_mean"),
+            ("cpu_util_pct_max", "cpu_max"),
+            ("gpu_util_pct_mean", "gpu_mean"),
+            ("gpu_util_pct_max", "gpu_max"),
+            ("memory_used_bytes_max", "mem_used"),
+            ("memory_available_bytes_min", "mem_avail"),
+            ("gpu_memory_used_bytes_max", "gpu_mem_used"),
+        ):
+            val = res.get(field)
+            if _finite_number(val) and val >= 0:
+                bucket[target].append(float(val))
+                seen = True
+        foreign = res.get("foreign_gpu_pids_max")
+        if type(foreign) is int and foreign >= 0:
+            bucket["foreign_gpu_pids"].append(foreign)
+            seen = True
+        if seen:
+            bucket["samples"] += 1
+    rows = []
+    for (model, server, point), bucket in sorted(grouped.items()):
+        if bucket["samples"] == 0:
+            continue
+        rows.append({
+            "model": model,
+            "server": server,
+            "point": point,
+            "samples": bucket["samples"],
+            "cpu_util_pct_median": round(float(statistics.median(bucket["cpu_mean"])), 1) if bucket["cpu_mean"] else None,
+            "cpu_util_pct_max": round(float(max(bucket["cpu_max"])), 1) if bucket["cpu_max"] else None,
+            "gpu_util_pct_median": round(float(statistics.median(bucket["gpu_mean"])), 1) if bucket["gpu_mean"] else None,
+            "gpu_util_pct_max": round(float(max(bucket["gpu_max"])), 1) if bucket["gpu_max"] else None,
+            "memory_used_bytes_median": int(round(statistics.median(bucket["mem_used"]))) if bucket["mem_used"] else None,
+            "memory_used_bytes_max": int(round(max(bucket["mem_used"]))) if bucket["mem_used"] else None,
+            "memory_available_bytes_min": int(round(min(bucket["mem_avail"]))) if bucket["mem_avail"] else None,
+            "gpu_memory_used_bytes_max": int(round(max(bucket["gpu_mem_used"]))) if bucket["gpu_mem_used"] else None,
+            "foreign_gpu_pids_max": max(bucket["foreign_gpu_pids"]) if bucket["foreign_gpu_pids"] else None,
+        })
+    return rows
+
+
 def receipt_audit_summary(record):
     """Aggregate optional C4 verifiable receipt outcomes across non-diagnostic samples and record."""
     counts = {"audit_pass": 0, "audit_fail": 0, "no_audit": 0, "no_answer": 0}
@@ -545,7 +603,7 @@ def lane_report(lane, directory, candidate, baseline, mode, *, noise_config=None
     expected_hardware = lane.get("hardware")
     report = {**{field: lane[field] for field in ("id", "backend", "node", "model")},
               "ran_on": None, "job": None, "host": None, "cells": [],
-              "memory_observation": [], "receipt_audit": None}
+              "memory_observation": [], "resource_observation": [], "receipt_audit": None}
     if directory is None or not (directory / "plan.json").is_file():
         return {**report, "checks": ["its job was not planned, or its evidence was not uploaded"]}
     plan = read_json(directory / "plan.json")
@@ -567,6 +625,7 @@ def lane_report(lane, directory, candidate, baseline, mode, *, noise_config=None
                            previous_regressions=previous_regressions, lane_id=lane["id"],
                            node=ran_on, hardware=resolved_hardware, backend=lane["backend"]),
             "memory_observation": memory_observation(record),
+            "resource_observation": resource_observation(record),
             "receipt_audit": receipt_audit_summary(record)}
 
 
@@ -605,6 +664,24 @@ def _threshold_cell(found):
 
 def _mib(value):
     return f"{value / (1024 ** 2):.1f} MiB" if value is not None else "—"
+
+
+def _gib(value):
+    return f"{value / (1024 ** 3):.1f} GiB" if value is not None else "—"
+
+
+def _pct_pair(med, peak):
+    if med is None and peak is None:
+        return "—"
+    left = f"{med:.1f}%" if med is not None else "—"
+    right = f"{peak:.1f}%" if peak is not None else "—"
+    return f"{left} / {right}"
+
+
+def _gib_pair(med, peak):
+    if med is None and peak is None:
+        return "—"
+    return f"{_gib(med)} / {_gib(peak)}"
 
 
 def _delta_pct(value):
@@ -675,6 +752,24 @@ def _observation_sections(report):
             "Outcome distribution and serving overhead for `skippy audit-receipt`.", "",
             *table(["Lane", "Node", "Model", "AUDIT PASS", "AUDIT FAIL", "NO AUDIT", "NO ANSWER", "Overhead"],
                    receipt_rows),
+        ]
+    resource_rows = [
+        [plain(lane["id"]), plain(lane.get("ran_on") or lane["node"] or "unknown"),
+         plain(entry["model"]), plain(entry["point"]),
+         _pct_pair(entry.get("cpu_util_pct_median"), entry.get("cpu_util_pct_max")),
+         _pct_pair(entry.get("gpu_util_pct_median"), entry.get("gpu_util_pct_max")),
+         _gib_pair(entry.get("memory_used_bytes_median"), entry.get("memory_used_bytes_max")),
+         _gib(entry.get("memory_available_bytes_min")),
+         str(entry["foreign_gpu_pids_max"]) if entry.get("foreign_gpu_pids_max") is not None else "—"]
+        for lane in report["lanes"] for entry in lane.get("resource_observation") or []
+    ]
+    if resource_rows:
+        lines += [
+            "", "## Host resource utilisation (Observation only — non-gating)", "",
+            "Median / peak host CPU, GPU, and memory utilisation sampled during measured rounds.", "",
+            *table(["Lane", "Node", "Model", "Point", "CPU util (med / max)", "GPU util (med / max)",
+                    "Host mem used (med / max)", "Host mem avail (min)", "Foreign GPU PIDs (max)"],
+                   resource_rows),
         ]
     return lines
 

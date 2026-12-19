@@ -397,6 +397,16 @@ samples live and peak OS memory on the serving process (Linux `/proc/<pid>/statu
 which includes unified Metal buffers), exported to flat rows and rendered under
 `## Process memory (peak)` when present.
 
+Each job also logs best-effort host CPU, GPU, and memory utilisation (`scripts/lib/host_resources.py`):
+a `host_resources_start` snapshot on `record["host"]` at measurement start, plus a per-point
+`HostResourceMonitor` summary (`host_resources`) on every measured sample (and one-line stderr summaries
+in the job log). On Linux it reads `/proc/stat`, `/proc/meminfo`, and `nvidia-smi` (or `rocm-smi`),
+treating unified-memory `[N/A]` VRAM fields as null and counting foreign compute PIDs; on macOS it
+reads `sysctl hw.memsize`, `vm_stat`, `ps`, and non-root `ioreg -r -d 1 -c IOAccelerator`
+`PerformanceStatistics`. Nightly reports aggregate these into an observation-only, non-gating
+`## Host resource utilisation (Observation only — non-gating)` table without altering verdicts,
+`contract_sha256`, or the published Parquet schema.
+
 ## Traces
 
 With `trace` on, each job runs the candidate once more per model and server after

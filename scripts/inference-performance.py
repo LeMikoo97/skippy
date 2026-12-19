@@ -23,6 +23,7 @@ from lib.ci_artifacts import digest, read_json, write_json
 from lib.ci_process import cancel_on_signal, capture, command, start, stop
 from lib.ci_smoke import curl
 from lib.gguf_header import trained_context
+from lib.host_resources import HostResourceMonitor, format_resource_line, sample_host_resources
 from lib.inference_checks import ENDPOINT, memory_figures, offload
 from lib.inference_inputs import admit as admit_model
 from lib.inference_inputs import fixture
@@ -612,7 +613,11 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
                         offload(log, prefixes)
                         memory = memory_figures(log, prefixes)
                     warmup = point.get("warmup_requests", shape["warmup_requests"])
-                    with MemoryMonitor(getattr(process, "pid", None)) as monitor:
+                    server_pid = getattr(process, "pid", None)
+                    with (
+                        MemoryMonitor(server_pid) as monitor,
+                        HostResourceMonitor(own_pids=[os.getpid(), server_pid]) as res_monitor,
+                    ):
                         metrics, rejected = run_point(ENDPOINT, point, coordinate, inputs["tokenizer_path"],
                                                       warmup, WORK / "aiperf" / name / point["id"],
                                                       may_reject=may_reject(built, server, point), server_log=log,
@@ -622,11 +627,18 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
                         raise RuntimeError("server exited while it was rejecting requests; inspect its log")
                     process_memory = monitor.summary()
                     sample_memory = {**memory, "process": process_memory} if process_memory is not None else dict(memory)
-                    samples.append({"model": key, "round": None if index is None else index + 1,
-                                    "arm": built["label"],
-                                    "server": server["id"], "point": point["id"], "applied": applied,
-                                    "unsupported": missing, "metrics": metrics, "rejected": rejected,
-                                    "restart": restart, "memory": sample_memory})
+                    host_res = res_monitor.summary()
+                    if host_res is not None:
+                        print(format_resource_line(f'{name}/{point["id"]}', host_res),
+                              file=sys.stderr, flush=True)
+                    sample = {"model": key, "round": None if index is None else index + 1,
+                              "arm": built["label"],
+                              "server": server["id"], "point": point["id"], "applied": applied,
+                              "unsupported": missing, "metrics": metrics, "rejected": rejected,
+                              "restart": restart, "memory": sample_memory}
+                    if host_res is not None:
+                        sample["host_resources"] = host_res
+                    samples.append(sample)
             finally:
                 stop(process)
     finally:
@@ -671,7 +683,10 @@ def start_measurement():
         for server in shape["servers"]:
             server_flags(arm, helps[arm["label"]], server)
     write_json(HELPS, helps)
-    host = {"node": os.environ.get("JIANYANG_NODE"), "backend": plan["backend"], **entry["facts"]()}
+    start_res = sample_host_resources()
+    print(format_resource_line("start", start_res), file=sys.stderr, flush=True)
+    host = {"node": os.environ.get("JIANYANG_NODE"), "backend": plan["backend"],
+            **entry["facts"](), "host_resources_start": start_res}
     if split:
         host["split"] = True
         host["worker_node"] = worker_node

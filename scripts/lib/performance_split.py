@@ -5,11 +5,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 from .ci_artifacts import read_json
 from .ci_process import command, start, stop
+from .host_resources import HostResourceMonitor, format_resource_line
 from .inference_admission import split_admissions_digest
 from .inference_checks import ENDPOINT, memory_figures, offload
 from .inference_peer import PeerControl, port_available
@@ -135,7 +137,11 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
                         memory = memory_figures(log, prefixes)
                         for point_index, point in enumerate(segment):
                             warmup = point.get("warmup_requests", shape["warmup_requests"])
-                            with MemoryMonitor(getattr(process, "pid", None)) as monitor:
+                            server_pid = getattr(process, "pid", None)
+                            with (
+                                MemoryMonitor(server_pid) as monitor,
+                                HostResourceMonitor(own_pids=[os.getpid(), server_pid]) as res_monitor,
+                            ):
                                 metrics, rejected = run_point(
                                     ENDPOINT, point, coordinate, inputs["tokenizer_path"], warmup,
                                     work / "aiperf" / name / point["id"],
@@ -146,14 +152,21 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
                             process_memory = monitor.summary()
                             sample_memory = ({**memory, "process": process_memory}
                                              if process_memory is not None else dict(memory))
-                            samples.append({
+                            host_res = res_monitor.summary()
+                            if host_res is not None:
+                                print(format_resource_line(f'{name}/{point["id"]}', host_res),
+                                      file=sys.stderr, flush=True)
+                            sample = {
                                 "model": key, "round": None if index is None else index + 1,
                                 "arm": built["label"], "server": server["id"], "point": point["id"],
                                 "applied": applied, "unsupported": missing, "metrics": metrics,
                                 "rejected": rejected, "memory": sample_memory,
                                 "restart": restart if point_index == 0 else None,
                                 "split_admissions_sha256": admissions_sha256,
-                            })
+                            }
+                            if host_res is not None:
+                                sample["host_resources"] = host_res
+                            samples.append(sample)
                     except Exception as error:
                         segment_error = error
                     finally:

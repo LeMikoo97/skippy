@@ -17,6 +17,7 @@ from contextlib import nullcontext
 from lib.ci_artifacts import read_json, write_json
 from lib.ci_process import cancel_on_signal, capture, command, start, stop
 from lib.ci_smoke import curl
+from lib.host_resources import HostResourceMonitor, format_resource_line, sample_host_resources
 from lib.inference_checks import ENDPOINT, numerical, offload, performance, responses, score, streaming
 from lib.inference_inputs import BIN_DIR, admit, fixture, input_hashes, record
 from lib.inference_ladder import plan
@@ -143,6 +144,9 @@ def execute(profile, key, mode):
     # fragmentation slow a large model by up to 12% on an identical Spark.
     reset_memory()
     wait_until_ready(sum(file["size"] for file in inputs["files"]) + 16 * 1024**3)
+    start_resources = sample_host_resources()
+    print(format_resource_line("before", start_resources), file=sys.stderr, flush=True)
+    measurement_resources = None
     peer_context = PeerControl.from_environment(sha, key, profile) if mode == "split" else nullcontext()
     with (
         peer_context as peer,
@@ -195,11 +199,17 @@ def execute(profile, key, mode):
                 responses(coordinate, output)
                 if profile == "pr":
                     streaming(coordinate, output)
-                    measure(coordinate, output)
+                    with HostResourceMonitor(own_pids=[os.getpid(), getattr(server, "pid", None)]) as res_monitor:
+                        measure(coordinate, output)
+                    measurement_resources = res_monitor.summary()
+                    print(format_resource_line("pr-measure", measurement_resources), file=sys.stderr, flush=True)
                     scope = ("GPU startup, deterministic endpoint repeats, bounded streaming smoke, "
                              "strict-schema Responses and continuation")
                 else:
-                    performance(profile, coordinate, context, output, inputs)
+                    with HostResourceMonitor(own_pids=[os.getpid(), getattr(server, "pid", None)]) as res_monitor:
+                        performance(profile, coordinate, context, output, inputs)
+                    measurement_resources = res_monitor.summary()
+                    print(format_resource_line(f"{profile}-measure", measurement_resources), file=sys.stderr, flush=True)
                     scope = ("native chain parity, state handoff, deterministic endpoint repeat, "
                              "strict-schema Responses and continuation; "
                              "not an independent implementation reference")
@@ -218,6 +228,8 @@ def execute(profile, key, mode):
             if pr_trace_ran:
                 _run_pr_trace_server(model, coordinate, inputs, output, sha, f"{key}-{mode}", profile)
             if not worker:
+                end_resources = sample_host_resources()
+                print(format_resource_line("after", end_resources), file=sys.stderr, flush=True)
                 write_json(output / "qualification.json", {
                     "source_sha": sha, "model": key, "mode": mode, "profile": profile, "status": "passed",
                     "performance_claim": result["performance_claim"], "gpu": gpu, "layers": inputs["layers"],
@@ -227,6 +239,11 @@ def execute(profile, key, mode):
                     "split_peer": peer.proof() if peer is not None else None,
                     "split_admissions_sha256": (split_admissions_digest(read_json(output / "split-admissions.json"))
                                                  if mode == "split" else None),
+                    "host_resources": {
+                        "before": start_resources,
+                        "measurement": measurement_resources,
+                        "after": end_resources,
+                    },
                 })
 
 
