@@ -2,9 +2,76 @@
   "schema_version": 1,
   "rounds": 3,
   "lanes": [
-    {"id": "metal-mini", "backend": "metal", "node": "macmini-g2hg9f", "model": "qwen35-9b"},
-    {"id": "metal-studio", "backend": "metal", "node": "macstudio-2l0352", "model": "qwen36-35b-a3b"},
-    {"id": "cuda-spark", "backend": "cuda", "node": "spark-001272", "model": "qwen35-9b"},
-    {"id": "cuda-x86", "backend": "cuda-x86", "node": "lab-a33338", "model": "qwen35-4b"}
+    {
+      "id": "metal-mini",
+      "backend": "metal",
+      "node": "macmini-g2hg9f",
+      "model": "qwen35-9b",
+      "servers": [
+        "lanes1",
+        "lanes4",
+        "lanes16-pool32k",
+        "lanes4-pool16k",
+        "lanes4-pool32k",
+        "lanes4-sharegpt"
+      ]
+    },
+    {
+      "id": "metal-m5-agentx",
+      "backend": "metal",
+      "node": "macmini-hk732f",
+      "model": "qwen35-9b",
+      "servers": [
+        "lanes1-agentx-ctx64k"
+      ]
+    },
+    {
+      "id": "metal-m3-studio",
+      "backend": "metal",
+      "node": "macstudio-4f19n3",
+      "model": "qwen36-35b-a3b",
+      "servers": [
+        "lanes1",
+        "lanes4",
+        "lanes16-pool32k",
+        "lanes4-pool16k",
+        "lanes4-pool32k",
+        "lanes4-sharegpt"
+      ]
+    },
+    {
+      "id": "metal-studio",
+      "backend": "metal",
+      "node": "macstudio-2l0352",
+      "model": "qwen36-35b-a3b"
+    },
+    {
+      "id": "cuda-spark",
+      "backend": "cuda",
+      "node": "spark-001272",
+      "model": "qwen35-9b",
+      "servers": [
+        "lanes1",
+        "lanes4",
+        "lanes16-pool32k",
+        "lanes4-pool16k",
+        "lanes4-pool32k",
+        "lanes4-sharegpt"
+      ]
+    },
+    {
+      "id": "cuda-x86",
+      "backend": "cuda-x86",
+      "node": "lab-a33338",
+      "model": "qwen35-4b",
+      "servers": [
+        "lanes1",
+        "lanes4",
+        "lanes16-pool32k",
+        "lanes4-pool16k",
+        "lanes4-pool32k",
+        "lanes4-sharegpt"
+      ]
+    }
   ]
 }

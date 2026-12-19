@@ -1,26 +1,255 @@
 """Plan the nightly comparison of main with the commit the last successful nightly measured, and
 say where Skippy regressed between them."""
 
+from decimal import Decimal
+import json
+import math
+from pathlib import Path
 import re
+import statistics
 
+from . import inference_noise_band
 from .ci_artifacts import read_json
 from .inference_markdown import plain, sha, table
 from .performance_audit import audit
 from .performance_backends import BACKENDS
-from .performance_plan import MAX_ROUNDS, NODE, ROOT, SHA, count, models, scenario
+from .performance_plan import COMPONENT, MAX_ROUNDS, NODE, ROOT, SHA, count, models, scenario
 from .performance_report import HEADLINE, TITLES, TOLERANCE, classify, llama_change, summarize
 from .performance_report import cell as rounds_text
 from .performance_report import verdict as described
 
 NIGHTLY = ROOT / "ci/inference-performance-nightly.json"
+NOISE = ROOT / "ci/inference-performance-noise.json"
 WORKFLOW = "inference-performance-nightly.yml"
 # A lane's id names its evidence artifact, so it is lower-case words joined by dashes.
 LANE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 LANE_FIELDS = {"id", "backend", "node", "model"}
+NOISE_FIELDS = {"schema_version", "unit", "source", "notes", "exact", "nodes", "hardware", "backends"}
+EXACT_FIELDS = {"node", "model", "point", "metric", "tolerance_pct"}
 # What a night compares. `commits`: main against the last successful nightly's commit. `noise`: main
 # against itself, the first night or when asked, which measures the spread of two equal builds.
 # `unchanged`: main has not moved since the last successful nightly, so nothing is measured.
 MODES = ("commits", "noise", "unchanged")
+RECEIPT_OUTCOMES = {
+    "audit_pass": "audit_pass",
+    "pass": "audit_pass",
+    "audit pass": "audit_pass",
+    "audit_fail": "audit_fail",
+    "fail": "audit_fail",
+    "audit fail": "audit_fail",
+    "no_audit": "no_audit",
+    "no audit": "no_audit",
+    "no_answer": "no_answer",
+    "unanswered": "no_answer",
+    "no answer": "no_answer",
+}
+
+
+def _reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key in noise config: {key!r}")
+        result[key] = value
+    return result
+
+
+def _validate_non_empty_text(value, where):
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"{where} must be a non-empty string")
+    return value
+
+
+def _validate_pct(value, where):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{where} must be a finite non-negative percentage")
+    return Decimal(str(value)) / Decimal(100)
+
+
+def _validate_metrics(metrics, where):
+    if type(metrics) is not dict or not metrics:
+        raise ValueError(f"{where} must map at least one headline metric")
+    parsed = {}
+    for metric, value in metrics.items():
+        if metric not in HEADLINE:
+            raise ValueError(f"{where}: unknown headline metric {metric!r}")
+        parsed[metric] = _validate_pct(value, f"{where}.{metric}")
+    return parsed
+
+
+def _validate_provenance(entry, where, optional_fields=()):
+    for field in ("source", "notes", *optional_fields):
+        if field in entry:
+            _validate_non_empty_text(entry[field], f"{where}.{field}")
+
+
+def parse_noise_config(value):
+    """Validate and normalize empirical noise floors into exact, node, hardware, and backend lookup maps."""
+    if (type(value) is not dict or set(value) != NOISE_FIELDS or value["schema_version"] != 1
+            or value["unit"] != "percent"):
+        raise ValueError("invalid nightly noise floor config")
+    _validate_non_empty_text(value["source"], "source")
+    _validate_non_empty_text(value["notes"], "notes")
+    if (type(value["exact"]) is not list or type(value["nodes"]) is not dict
+            or type(value["hardware"]) is not dict or type(value["backends"]) is not dict):
+        raise ValueError("noise floor config requires list exact and object nodes/hardware/backends")
+
+    exact = {}
+    for index, entry in enumerate(value["exact"]):
+        where = f"exact[{index}]"
+        if type(entry) is not dict or not EXACT_FIELDS <= set(entry) <= EXACT_FIELDS | {"source", "notes"}:
+            raise ValueError(f"{where} must define node, model, point, metric, and tolerance_pct")
+        _validate_provenance(entry, where)
+        node, model, point, metric = (entry[field] for field in ("node", "model", "point", "metric"))
+        if type(node) is not str or not NODE.fullmatch(node):
+            raise ValueError(f"{where}.node must be a valid node name: {node!r}")
+        if type(model) is not str or not COMPONENT.fullmatch(model):
+            raise ValueError(f"{where}.model must be a valid model id: {model!r}")
+        if type(point) is not str or not COMPONENT.fullmatch(point):
+            raise ValueError(f"{where}.point must be a valid point id: {point!r}")
+        if metric not in HEADLINE:
+            raise ValueError(f"{where}.metric unknown: {metric!r}")
+        key = (node, model, point, metric)
+        if key in exact:
+            raise ValueError(f"duplicate exact noise floor key: {key!r}")
+        exact[key] = _validate_pct(entry["tolerance_pct"], f"{where}.tolerance_pct")
+
+    nodes = {}
+    for node, entry in value["nodes"].items():
+        where = f"nodes[{node!r}]"
+        if type(node) is not str or not NODE.fullmatch(node):
+            raise ValueError(f"invalid node key in noise floor config: {node!r}")
+        if (type(entry) is not dict or "metrics" not in entry
+                or not set(entry) <= {"backend", "hardware", "source", "notes", "metrics"}):
+            raise ValueError(f"{where} has invalid fields")
+        if "backend" in entry and entry["backend"] not in BACKENDS:
+            raise ValueError(f"{where}.backend unknown: {entry['backend']!r}")
+        _validate_provenance(entry, where, optional_fields=("hardware",))
+        nodes[node] = _validate_metrics(entry["metrics"], f"{where}.metrics")
+
+    hardware = {}
+    for hw, entry in value["hardware"].items():
+        where = f"hardware[{hw!r}]"
+        _validate_non_empty_text(hw, where)
+        if (type(entry) is not dict or "metrics" not in entry
+                or not set(entry) <= {"backend", "source", "notes", "metrics"}):
+            raise ValueError(f"{where} has invalid fields")
+        if "backend" in entry and entry["backend"] not in BACKENDS:
+            raise ValueError(f"{where}.backend unknown: {entry['backend']!r}")
+        _validate_provenance(entry, where)
+        hardware[hw] = _validate_metrics(entry["metrics"], f"{where}.metrics")
+
+    backends = {}
+    for backend, entry in value["backends"].items():
+        where = f"backends[{backend!r}]"
+        if backend not in BACKENDS:
+            raise ValueError(f"unknown backend in noise floor config: {backend!r}")
+        if (type(entry) is not dict or "metrics" not in entry
+                or not set(entry) <= {"source", "notes", "metrics"}):
+            raise ValueError(f"{where} has invalid fields")
+        _validate_provenance(entry, where)
+        backends[backend] = _validate_metrics(entry["metrics"], f"{where}.metrics")
+
+    return {"exact": exact, "nodes": nodes, "hardware": hardware, "backends": backends}
+
+
+def load_noise_config(path=NOISE):
+    """Load and strictly validate the noise floor configuration, failing closed on duplicate keys."""
+    text = Path(path).read_text(encoding="utf-8")
+    raw = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    return parse_noise_config(raw)
+
+
+def _resolved_noise_config(noise_config):
+    if noise_config is None:
+        return load_noise_config()
+    if "schema_version" in noise_config:
+        return parse_noise_config(noise_config)
+    return noise_config
+
+
+def effective_tolerance(noise_config, node, backend, model, point, metric, series_changes=None, *, hardware=None):
+    """Resolve effective tolerance: max(TOLERANCE, calibrated_floor, dynamic_band) and its source.
+
+    Calibrated floor lookup order: exact -> nodes -> hardware -> backends -> TOLERANCE.
+    """
+    config = _resolved_noise_config(noise_config)
+    hw_map = config.get("hardware", {})
+    if node is not None and (node, model, point, metric) in config["exact"]:
+        calibrated = config["exact"][(node, model, point, metric)]
+        source = f"exact:{node}:{model}:{point}:{metric}"
+    elif node is not None and node in config["nodes"] and metric in config["nodes"][node]:
+        calibrated = config["nodes"][node][metric]
+        source = f"node:{node}:{metric}"
+    elif hardware is not None and hardware in hw_map and metric in hw_map[hardware]:
+        calibrated = hw_map[hardware][metric]
+        source = f"hardware:{hardware}:{metric}"
+    elif backend is not None and backend in config["backends"] and metric in config["backends"][backend]:
+        calibrated = config["backends"][backend][metric]
+        source = f"backend:{backend}:{metric}"
+    else:
+        calibrated = TOLERANCE
+        source = "global:TOLERANCE"
+
+    if calibrated < TOLERANCE:
+        floor = TOLERANCE
+        source = "global:TOLERANCE" if source == "global:TOLERANCE" else f"global:TOLERANCE (floor over {source})"
+    else:
+        floor = calibrated
+
+    if series_changes:
+        changes = [Decimal(str(item)) for item in series_changes]
+        band = inference_noise_band.noise_band(changes, floor)
+        if band["band"] is not None:
+            dynamic = Decimal(str(band["band"]))
+            if dynamic > floor:
+                return dynamic, f"noise_band:{band['changes']}changes (floor {source})"
+    return floor, source
+
+
+def extract_nightly_history(prior_reports):
+    """Derive same-host series changes and machine-invariant prior Skippy regressions.
+
+    `prior_reports` is newest-first prior `nightly.json` records.
+    - `series_changes` keys consecutive relative changes by `(lane_id, ran_on, model, server, point, metric)`
+      so absolute levels from two different physical hosts are never mixed into one noise band.
+    - `previous_regressions` keys Skippy `regressed`/`unconfirmed` cells from the immediately preceding
+      nightly by `(lane_id, model, server, point, metric)` because within-run interleaved A/B is
+      machine-invariant.
+    """
+    series_changes, previous_value = {}, {}
+    for report in reversed(prior_reports[:inference_noise_band.NOISE_RUNS]):
+        for lane in report.get("lanes") or []:
+            if lane.get("checks"):
+                continue
+            ran_on = lane.get("ran_on") or lane.get("node")
+            if not ran_on:
+                continue
+            for cell in lane.get("cells") or []:
+                metric = cell.get("metric")
+                if metric not in HEADLINE:
+                    continue
+                cand = ((cell.get("arms") or {}).get("candidate") or {}).get("median")
+                if not _finite_number(cand) or cand <= 0:
+                    continue
+                key = (lane["id"], ran_on, cell["model"], cell["server"], cell["point"], metric)
+                value = Decimal(str(cand))
+                prior = previous_value.get(key)
+                if prior:
+                    series_changes.setdefault(key, []).append((value - prior) / prior)
+                previous_value[key] = value
+
+    previous_regressions = set()
+    if prior_reports:
+        for lane in prior_reports[0].get("lanes") or []:
+            if lane.get("checks"):
+                continue
+            for cell in lane.get("cells") or []:
+                if cell.get("state") in ("regressed", "unconfirmed") and cell.get("owner") == "skippy":
+                    previous_regressions.add(
+                        (lane["id"], cell["model"], cell["server"], cell["point"], cell["metric"])
+                    )
+    return series_changes, previous_regressions
 
 
 def lanes():
@@ -105,52 +334,175 @@ def worse(metric, percent):
     return -percent if HEADLINE[metric] == "higher" else percent
 
 
-def cells(record, mode):
+def cells(record, mode, *, noise_config=None, series_changes=None, previous_regressions=None,
+          lane_id=None, node=None, hardware=None, backend=None):
     """Every headline cell that tonight's commit and the baseline both measured, with its state.
 
-    `regressed`: the candidate is worse by more than the shared tolerance and none of its rounds
-    reaches the baseline's. `improved` is the same the other way. `uncertain`: past the tolerance
-    with overlapping rounds, which counts as neither. `within`: inside the tolerance. On a noise
-    night both arms are one commit, so every cell is `noise`, whatever it measured.
+    `regressed`: the candidate is worse by more than the cell's calibrated noise floor (or dynamic
+    noise band) and none of its rounds reaches the baseline's. When `previous_regressions` is
+    supplied and consecutive-night confirmation is enabled, first-night regressions become
+    `unconfirmed` (`confirmed: False`). `improved` is the same the other way. `uncertain`: past the
+    threshold with overlapping rounds, which counts as neither. `within`: inside the threshold. On a
+    noise night both arms are one commit, so every cell is `noise`, whatever it measured.
 
     A regression is llama.cpp's when the pin moved and `llama-server` lost as much at that cell,
-    to within the tolerance; otherwise it is Skippy's. A cell an arm did not measure is left
-    out: an unmeasured cell is never reported as a regression."""
+    to within the cell's effective tolerance; otherwise it is Skippy's. A cell an arm did not
+    measure is left out: an unmeasured cell is never reported as a regression."""
+    config = _resolved_noise_config(noise_config)
+    host = record.get("host") or {}
+    resolved_node = node if node is not None else host.get("node")
+    resolved_hardware = hardware if hardware is not None else (host.get("gpu") or host.get("chip"))
+    resolved_backend = backend if backend is not None else host.get("backend")
     result = []
     for row in summarize(record["samples"]):
         delta = row["candidate_vs_baseline"]
         if row["metric"] not in HEADLINE or delta is None:
             continue
         metric, arms = row["metric"], row["arms"]
-        moved = classify(metric, arms["candidate"]["median"], arms["baseline"]["median"])
+        changes = None
+        if series_changes is not None:
+            if lane_id is not None and resolved_node is not None:
+                changes = series_changes.get((lane_id, resolved_node, row["model"], row["server"], row["point"], metric))
+            if changes is None and lane_id is not None:
+                changes = series_changes.get((lane_id, row["model"], row["server"], row["point"], metric))
+            if changes is None:
+                changes = series_changes.get((row["model"], row["server"], row["point"], metric))
+        cell_tolerance, noise_source = effective_tolerance(
+            config, resolved_node, resolved_backend, row["model"], row["point"], metric, changes,
+            hardware=resolved_hardware)
+        moved = classify(metric, arms["candidate"]["median"], arms["baseline"]["median"],
+                         tolerance=cell_tolerance)
         if mode == "noise":
             state = "noise"
         elif moved == "passed":
             state = "within"
         else:
             state = "uncertain" if delta["ranges_overlap"] else moved
-        llama, owner = row["reference_vs_baseline_reference"], None
+        llama, owner, confirmed = row["reference_vs_baseline_reference"], None, False
         if state == "regressed":
             inherited = (llama is not None and not llama["ranges_overlap"]
                          and classify(metric, arms["reference"]["median"],
-                                      arms["baseline-reference"]["median"]) == "regressed"
+                                      arms["baseline-reference"]["median"],
+                                      tolerance=cell_tolerance) == "regressed"
                          and worse(metric, delta["percent"]) - worse(metric, llama["percent"])
-                         <= float(TOLERANCE) * 100)
+                         <= float(cell_tolerance) * 100)
             owner = "llama.cpp" if inherited else "skippy"
+            if previous_regressions is not None and inference_noise_band.CONFIRM:
+                confirmed = (lane_id, row["model"], row["server"], row["point"], metric) in previous_regressions
+                if not confirmed:
+                    state = "unconfirmed"
+            else:
+                confirmed = True
         result.append({"model": row["model"], "server": row["server"], "point": row["point"], "metric": metric,
-                       "state": state, "owner": owner, "percent": delta["percent"],
-                       "ranges_overlap": delta["ranges_overlap"],
+                       "state": state, "owner": owner, "confirmed": confirmed,
+                       "percent": delta["percent"], "tolerance_pct": float(cell_tolerance * 100),
+                       "noise_source": noise_source, "ranges_overlap": delta["ranges_overlap"],
                        "llama_percent": None if llama is None else llama["percent"],
                        "arms": arms, "rejected": row["rejected"],
-                       "change": described(row), "llama_change": llama_change(row)})
+                       "change": described(row, tolerance=cell_tolerance),
+                       "llama_change": llama_change(row, tolerance=cell_tolerance)})
     return result
 
 
-def lane_report(lane, directory, candidate, baseline, mode):
+def _finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _arm_pair_summary(by_arm):
+    cand_vals, base_vals = by_arm.get("candidate"), by_arm.get("baseline")
+    cand = float(statistics.median(cand_vals)) if cand_vals else None
+    base = float(statistics.median(base_vals)) if base_vals else None
+    delta = 100.0 * (cand - base) / base if cand is not None and base is not None and base > 0 else None
+    return {"candidate": cand, "baseline": base, "delta_pct": delta}
+
+
+def memory_observation(record):
+    """Aggregate median compute_bytes and peak process memory per (model, server, point) across rounds.
+
+    Diagnostic samples are excluded. Observation-only: never gates nightly pass/fail verdicts."""
+    grouped = {}
+    for sample in record.get("samples", []):
+        if sample.get("diagnostic"):
+            continue
+        arm = sample.get("arm")
+        if arm not in ("candidate", "baseline"):
+            continue
+        mem = sample.get("memory") or {}
+        compute = mem.get("compute_bytes")
+        proc = mem.get("process") or {}
+        peak = proc.get("peak_footprint_bytes")
+        if peak is None:
+            peak = proc.get("peak_rss_bytes")
+        key = (sample["model"], sample["server"], sample["point"])
+        if _finite_number(compute) and compute >= 0:
+            grouped.setdefault(key, {"compute": {}, "peak": {}})["compute"].setdefault(arm, []).append(compute)
+        if _finite_number(peak) and peak >= 0:
+            grouped.setdefault(key, {"compute": {}, "peak": {}})["peak"].setdefault(arm, []).append(peak)
+    return [
+        {
+            "model": model,
+            "server": server,
+            "point": point,
+            "compute_bytes": _arm_pair_summary(bucket["compute"]),
+            "peak_process_bytes": _arm_pair_summary(bucket["peak"]),
+        }
+        for (model, server, point), bucket in sorted(grouped.items())
+    ]
+
+
+def receipt_audit_summary(record):
+    """Aggregate optional C4 verifiable receipt outcomes across non-diagnostic samples and record."""
+    counts = {"audit_pass": 0, "audit_fail": 0, "no_audit": 0, "no_answer": 0}
+    overheads = []
+    seen = False
+
+    def ingest(entry):
+        nonlocal seen
+        if entry is None:
+            return
+        if isinstance(entry, str):
+            mapped = RECEIPT_OUTCOMES.get(entry.strip().lower())
+            if mapped is not None:
+                counts[mapped] += 1
+                seen = True
+        elif isinstance(entry, list):
+            for item in entry:
+                ingest(item)
+        elif isinstance(entry, dict):
+            seen = True
+            for raw_key, target in (("audit_pass", "audit_pass"), ("pass", "audit_pass"),
+                                    ("audit_fail", "audit_fail"), ("fail", "audit_fail"),
+                                    ("no_audit", "no_audit"), ("no_answer", "no_answer"),
+                                    ("unanswered", "no_answer")):
+                value = entry.get(raw_key)
+                if type(value) is int and value >= 0:
+                    counts[target] += value
+            if "outcome" in entry:
+                ingest(entry["outcome"])
+            if "outcomes" in entry:
+                ingest(entry["outcomes"])
+            overhead = entry.get("overhead_pct")
+            if _finite_number(overhead):
+                overheads.append(float(overhead))
+
+    ingest(record.get("receipt_audit"))
+    for sample in record.get("samples", []):
+        if sample.get("diagnostic"):
+            continue
+        if "receipt_audit" in sample:
+            ingest(sample["receipt_audit"])
+    if not seen:
+        return None
+    return {**counts, "overhead_pct": float(statistics.median(overheads)) if overheads else None}
+
+
+def lane_report(lane, directory, candidate, baseline, mode, *, noise_config=None,
+                series_changes=None, previous_regressions=None):
     """One lane's job: what its evidence checks found, and how tonight's commit compares in
     each cell. A lane without a finished job has a check that says so and no cells."""
     report = {**{field: lane[field] for field in ("id", "backend", "node", "model")},
-              "job": None, "host": None, "cells": []}
+              "ran_on": None, "job": None, "host": None, "cells": [],
+              "memory_observation": [], "receipt_audit": None}
     if directory is None or not (directory / "plan.json").is_file():
         return {**report, "checks": ["its job was not planned, or its evidence was not uploaded"]}
     plan = read_json(directory / "plan.json")
@@ -165,7 +517,14 @@ def lane_report(lane, directory, candidate, baseline, mode):
     if (commits.get("candidate"), commits.get("baseline"), plan["models"]) != (candidate, baseline, [lane["model"]]):
         checks.insert(0, "its plan is not tonight's commits and this lane's model")
     host = record.get("host") or {}
-    return {**report, "host": host.get("gpu") or host.get("chip"), "checks": checks, "cells": cells(record, mode)}
+    ran_on = host.get("node") or lane["node"]
+    resolved_hardware = host.get("gpu") or host.get("chip") or lane.get("hardware")
+    return {**report, "ran_on": ran_on, "host": resolved_hardware, "checks": checks,
+            "cells": cells(record, mode, noise_config=noise_config, series_changes=series_changes,
+                           previous_regressions=previous_regressions, lane_id=lane["id"],
+                           node=ran_on, hardware=resolved_hardware, backend=lane["backend"]),
+            "memory_observation": memory_observation(record),
+            "receipt_audit": receipt_audit_summary(record)}
 
 
 def night(candidate, baseline, mode, lane_reports):
@@ -197,6 +556,52 @@ def changed(report, state, headers, columns):
                    *(column(found) for column in columns)] for lane, found in pairs])
 
 
+def _threshold_cell(found):
+    return f'±{found["tolerance_pct"]:.2f}% ({plain(found["noise_source"])})'
+
+
+def _mib(value):
+    return f"{value / (1024 ** 2):.1f} MiB" if value is not None else "—"
+
+
+def _delta_pct(value):
+    return f"{value:+.1f}%" if value is not None else "—"
+
+
+def _observation_sections(report):
+    lines = []
+    mem_rows = [
+        [plain(lane["id"]), plain(entry["model"]), plain(entry["server"]), plain(entry["point"]),
+         _mib(entry["compute_bytes"]["baseline"]), _mib(entry["compute_bytes"]["candidate"]),
+         _delta_pct(entry["compute_bytes"]["delta_pct"]),
+         _mib(entry["peak_process_bytes"]["baseline"]), _mib(entry["peak_process_bytes"]["candidate"]),
+         _delta_pct(entry["peak_process_bytes"]["delta_pct"])]
+        for lane in report["lanes"] for entry in lane.get("memory_observation") or []
+    ]
+    if mem_rows:
+        lines += [
+            "", "## Memory footprint (Observation only — non-gating)", "",
+            "Median `compute_bytes` and peak process memory (`ri_phys_footprint` on macOS, `VmHWM` on Linux).", "",
+            *table(["Lane", "Model", "Server", "Point", "Compute (Previous)", "Compute (Tonight)",
+                    "Compute delta", "Peak memory (Previous)", "Peak memory (Tonight)", "Peak delta"], mem_rows),
+        ]
+    receipt_rows = [
+        [plain(lane["id"]), plain(lane.get("ran_on") or lane["node"] or "unknown"), plain(lane["model"]),
+         str(audit_summary["audit_pass"]), str(audit_summary["audit_fail"]),
+         str(audit_summary["no_audit"]), str(audit_summary["no_answer"]),
+         f'{audit_summary["overhead_pct"]:.2f}%' if audit_summary["overhead_pct"] is not None else "—"]
+        for lane in report["lanes"] if (audit_summary := lane.get("receipt_audit")) is not None
+    ]
+    if receipt_rows:
+        lines += [
+            "", "## C4 verifiable receipts (Observation only — non-gating)", "",
+            "Outcome distribution and serving overhead for `skippy audit-receipt`.", "",
+            *table(["Lane", "Node", "Model", "AUDIT PASS", "AUDIT FAIL", "NO AUDIT", "NO ANSWER", "Overhead"],
+                   receipt_rows),
+        ]
+    return lines
+
+
 def markdown(report):
     """The night's log: what was compared, where Skippy regressed and improved, and whether each
     lane's evidence held. It names no service outside this repository, since it is public."""
@@ -209,27 +614,37 @@ def markdown(report):
         lines += [f'{candidate} against {sha(report["baseline"])}, the commit the last successful nightly '
                   "measured, each beside `llama-server` at its own llama.cpp pin.", "",
                   f'**{totals["regressions"]} regressions in Skippy**, {totals["llama_regressions"]} in llama.cpp, '
-                  f'{totals["improvements"]} improvements, and {totals["uncertain"]} past the tolerance with '
+                  f'{totals["improvements"]} improvements, and {totals["uncertain"]} past the threshold with '
                   f'overlapping rounds, across {totals["cells"]} cells on {totals["lanes"]} lanes.', "",
-                  f"A cell is regressed or improved when its medians differ by more than {float(TOLERANCE):.0%} and "
-                  "no round of one arm reaches the other's. A regression is llama.cpp's when the pin moved and "
-                  "`llama-server` lost as much at that cell.", ""]
-    regressions = changed(report, "regressed", ["Change", "llama.cpp change", "Whose"],
-                          [lambda found: found["change"], lambda found: found["llama_change"],
+                  f"A cell is regressed or improved when its medians differ by more than its calibrated noise floor "
+                  f"(global floor {float(TOLERANCE):.0%}) and no round of one arm reaches the other's. A regression is "
+                  "llama.cpp's when the pin moved and `llama-server` lost as much at that cell.", ""]
+    regressions = changed(report, "regressed", ["Threshold", "Change", "llama.cpp change", "Whose"],
+                          [_threshold_cell, lambda found: found["change"], lambda found: found["llama_change"],
                            lambda found: "llama.cpp" if found["owner"] == "llama.cpp" else "Skippy"])
     if regressions:
         lines += ["## Regressions", "", "Median (min–max, n) over the rounds.", "", *regressions, ""]
-    improvements = changed(report, "improved", ["Change"], [lambda found: found["change"]])
+    unconfirmed = changed(report, "unconfirmed", ["Threshold", "Change", "llama.cpp change", "Whose"],
+                          [_threshold_cell, lambda found: found["change"], lambda found: found["llama_change"],
+                           lambda found: "llama.cpp" if found["owner"] == "llama.cpp" else "Skippy"])
+    if unconfirmed:
+        lines += ["## Unconfirmed regressions", "",
+                  "First-night exceedances awaiting consecutive-night confirmation (non-gating).", "", *unconfirmed, ""]
+    improvements = changed(report, "improved", ["Threshold", "Change"],
+                           [_threshold_cell, lambda found: found["change"]])
     if improvements:
         lines += ["## Improvements", "", *improvements, ""]
     if report["mode"] == "noise":
-        spread = changed(report, "noise", ["Difference"], [lambda found: f'{found["percent"]:+.2f}%'])
+        spread = changed(report, "noise", ["Threshold", "Difference"],
+                         [_threshold_cell, lambda found: f'{found["percent"]:+.2f}%'])
         lines += ["## Spread of two equal builds", "", *(spread or ["No cell was measured by both arms."]), ""]
     lines += ["## Evidence", "", "A lane's cells are like for like only when its checks held.", "",
               *table(["Lane", "Node", "Model", "Job", "Checks"],
-                     [[plain(lane["id"]), plain(lane["node"]), plain(lane["model"]), plain(lane["job"] or "none"),
+                     [[plain(lane["id"]), plain(lane.get("ran_on") or lane["node"] or "any"),
+                       plain(lane["model"]), plain(lane["job"] or "none"),
                        plain("; ".join(lane["checks"])) if lane["checks"] else "held"]
                       for lane in report["lanes"]])]
+    lines += _observation_sections(report)
     return "\n".join(lines) + "\n"
 
 

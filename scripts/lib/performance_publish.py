@@ -147,7 +147,9 @@ def nightly_performance_run(root: Path, source, run_id, attempt, started_at, rep
     note = (
         f"Controlled nightly performance ({mode}, same-host baseline {baseline}). "
         "Values are candidate medians over interleaved rounds; latency uses round p50. "
-        "The performance tolerance and improvement threshold are 1%."
+        "Nightly gating uses calibrated per-node/hardware/backend noise floors and dynamic "
+        "same-host noise bands with consecutive-night confirmation; public card comparisons "
+        "use the profile's noise band."
     )
     return {
         "id": f"{run_id}-{attempt}",

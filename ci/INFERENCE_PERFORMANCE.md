@@ -77,11 +77,16 @@ round, no arm ran without a setting, every request wrote the output length asked
 metric is missing, and only `llama-server` rejected requests, only where its pool could not
 hold them.
 
-A cell is regressed when tonight's median is worse than the baseline's by more than the shared
-1% tolerance and none of its rounds reaches the baseline's; improved is the same the other
-way. Past the tolerance with overlapping rounds counts as neither. A regression is llama.cpp's
-when the pin moved and `llama-server` lost as much at that cell, to within the tolerance;
-otherwise it is Skippy's. A cell an arm did not measure is never a regression.
+A cell is regressed when tonight's median is worse than the baseline's by more than its
+effective threshold — the maximum of the 1% global floor, the empirical 2-sigma floor in
+`ci/inference-performance-noise.json` (`exact -> nodes -> hardware -> backends`), and the
+dynamic same-host noise band from up to 14 prior `nightly.json` artifacts — and none of its
+rounds reaches the baseline's; improved is the same the other way. Past the threshold with
+overlapping rounds counts as neither. First-night Skippy exceedances are reported as
+`unconfirmed` (non-gating) until the immediately preceding nightly also exceeded the threshold
+for that cell. A regression is llama.cpp's when the pin moved and `llama-server` lost as much
+at that cell, to within the effective threshold; otherwise it is Skippy's. A cell an arm did
+not measure is never a regression.
 
 The night's log is the run summary and the `nightly-inference-performance-RUN-ATTEMPT`
 artifact, kept 90 days: `nightly.md`, and `nightly.json` with every lane's checks and cells.
@@ -395,8 +400,9 @@ The controller checks that evidence against the admitted plan and writes a table
 of medians, round ranges and the candidate's change against the baseline to the
 run summary. It uses the same measured-health layout as nightly Actions and the
 Hugging Face card: verdict counts, regressions first, comparison charts and current
-numbers. All model/server/point configurations appear. The tolerance is ±1%:
-higher throughput and lower latency are favorable. Overlapping round ranges are
+numbers. All model/server/point configurations appear. Ad-hoc controlled comparisons
+use the ±1% global tolerance (nightly gating applies calibrated noise floors and dynamic
+noise bands): higher throughput and lower latency are favorable. Overlapping round ranges are
 reported separately as uncertainty and do not override the tolerance verdict.
 Controlled latency is the median of round p50 values, distinct from nightly's
 mean of two trial p95 values. Baseline, candidate and optional llama.cpp reference

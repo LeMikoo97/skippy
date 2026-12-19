@@ -98,6 +98,7 @@ jobs:
       - id: report
         name: Check each lane's evidence and find where Skippy regressed
         env:
+          GH_TOKEN: ${{ github.token }}
           CANDIDATE: ${{ needs.plan.outputs.candidate }}
           BASELINE: ${{ needs.plan.outputs.baseline }}
           MODE: ${{ needs.plan.outputs.mode }}

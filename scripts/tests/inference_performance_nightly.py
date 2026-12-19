@@ -10,11 +10,12 @@ from runpy import run_path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from lib import performance_nightly, performance_plan, performance_report
+from lib import inference_noise_band, performance_nightly, performance_plan, performance_report
 from lib.performance_arms import may_reject
 from lib.performance_audit import audit
-from lib.performance_nightly import (cells, compared, evidence, lane_report, lanes, markdown, matrix, night,
-                                     previous, verdict)
+from lib.performance_nightly import (cells, compared, effective_tolerance, evidence, extract_nightly_history,
+                                     lane_report, lanes, load_noise_config, markdown, matrix, memory_observation,
+                                     night, parse_noise_config, previous, receipt_audit_summary, verdict)
 from lib.performance_record import NOTE_LIMIT, Run, night_note, record_job, record_night, sha256
 
 SCRIPT = str(Path(__file__).resolve().parents[1] / "inference-performance-nightly.py")
@@ -74,12 +75,34 @@ class LaneTests(unittest.TestCase):
                 lanes()
 
     def test_every_shipped_lane_plans_a_job_on_its_pinned_node(self):
-        arm_list = performance_plan.arms(CANDIDATE, BASELINE, PIN)
-        for lane in lanes():
-            spec = performance_plan.job_spec("d" * 40, arm_list, [lane["model"]], lane["rounds"], lane["node"],
-                                             lane["id"], trace=lane["trace"], backend=lane["backend"],
-                                             servers=lane["servers"])
-            self.assertEqual(spec["target"]["nodes"], [lane["node"]])
+        noise_config = load_noise_config()
+        shipped_lanes = lanes()
+        self.assertEqual([lane["id"] for lane in shipped_lanes],
+                         ["metal-mini", "metal-m5-agentx", "metal-m3-studio", "metal-studio", "cuda-spark", "cuda-x86"])
+        for baseline_ref in (None, "e" * 40):
+            arm_list = performance_plan.arms(CANDIDATE, BASELINE, PIN, baseline_ref)
+            for lane in shipped_lanes:
+                spec = performance_plan.job_spec("d" * 40, arm_list, [lane["model"]], lane["rounds"], lane["node"],
+                                                 lane["id"], trace=lane["trace"], backend=lane["backend"],
+                                                 servers=lane["servers"])
+                self.assertEqual(spec["target"]["nodes"], [lane["node"]])
+                self.assertIn(lane["node"], noise_config["nodes"])
+                shape = performance_plan.scenario(lane["servers"])
+                steps = performance_plan.job_steps(arm_list, [lane["model"]], lane["rounds"], shape["servers"],
+                                                   lane["trace"], lane["backend"])
+                self.assertLessEqual(sum(minutes * 60 for _, _, minutes in steps), performance_plan.JOB_SECONDS,
+                                     lane["id"])
+        for hw in ("Apple M1 Ultra", "Apple M3 Ultra", "Apple M5 Pro", "NVIDIA GB10", "NVIDIA GeForce RTX 5080"):
+            self.assertIn(hw, noise_config["hardware"])
+        workflow_text = (performance_plan.ROOT / ".github/workflows/inference-performance.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "group: inference-performance-${{ inputs.backend }}-${{ inputs.candidate }}-${{ inputs.baseline }}-${{ inputs.nodes }}",
+            workflow_text,
+        )
+        nightly_wf = (performance_plan.ROOT / ".github/workflows/inference-performance-nightly.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("GH_TOKEN: ${{ github.token }}", nightly_wf)
 
     def test_a_lane_is_one_pinned_model_on_a_node_of_its_own(self):
         def second(field, value):
@@ -108,11 +131,12 @@ class LaneTests(unittest.TestCase):
         self.assertEqual((row["servers"], row["trace"], row["rounds"]), ("lanes4,lanes4-pool32k", True, value["rounds"]))
 
     def test_the_matrix_gives_the_workflow_one_call_per_lane(self):
+        shipped_lanes = shipped()["lanes"]
         rows = matrix(lanes())["include"]
-        self.assertEqual([row["id"] for row in rows], [lane["id"] for lane in shipped()["lanes"]])
-        for row in rows:
+        self.assertEqual([row["id"] for row in rows], [lane["id"] for lane in shipped_lanes])
+        for row, lane in zip(rows, shipped_lanes):
             self.assertEqual(set(row), {"id", "backend", "node", "model", "servers", "trace", "rounds"})
-            self.assertEqual((row["servers"], row["trace"]), ("", False))
+            self.assertEqual((row["servers"], row["trace"]), (",".join(lane.get("servers") or []), False))
         json.dumps(rows)
 
 
@@ -288,11 +312,12 @@ class NightTests(unittest.TestCase):
             unfinished = lane_report({**LANE, "id": "cuda-spark"}, root / "unfinished", CANDIDATE, BASELINE, "commits")
             self.assertEqual((unfinished["job"], unfinished["cells"]), ("job_1", []))
             self.assertIn("did not finish", unfinished["checks"][0])
-            self.write(root / "held", plan, measured(plan, rate={"candidate": 80.0}))
+            self.write(root / "held", plan, measured(plan, rate={"candidate": 70.0}))
             held = lane_report(LANE, root / "held", CANDIDATE, BASELINE, "commits")
             other = lane_report(LANE, root / "held", "e" * 40, BASELINE, "commits")
             quiet = lane_report(LANE, root / "held", CANDIDATE, BASELINE, "noise")
-        self.assertEqual((held["checks"], held["host"], held["job"]), ([], "Apple M3 Ultra", "job_1"))
+        self.assertEqual((held["checks"], held["host"], held["ran_on"], held["job"]),
+                         ([], "Apple M3 Ultra", "n1", "job_1"))
         # seven points, each with throughput, time to first token and time between tokens
         self.assertEqual(len(held["cells"]), 21)
         self.assertEqual({found["state"] for found in held["cells"] if found["metric"] == "output_tok_s"},
@@ -316,7 +341,7 @@ class NightTests(unittest.TestCase):
         noise = night(CANDIDATE, CANDIDATE, "noise", [quiet])
         self.assertEqual((noise["totals"]["regressions"], noise["totals"]["cells"]), (0, 21))
         text = markdown(noise)
-        for expected in ("an A/A run", "## Spread of two equal builds", "-19.80%"):
+        for expected in ("an A/A run", "## Spread of two equal builds", "-29.70%"):
             self.assertIn(expected, text)
         self.assertNotIn("## Regressions", text)
 
@@ -326,9 +351,9 @@ class NightTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root, output = Path(directory) / "evidence", Path(directory) / "output"
             self.write(root / "inference-performance-metal-studio-11-1", plan,
-                       measured(plan, rate={"candidate": 80.0}))
+                       measured(plan, rate={"candidate": 70.0}))
             environment = {"CANDIDATE": CANDIDATE, "BASELINE": BASELINE, "MODE": "commits", "GITHUB_RUN_ID": "11",
-                           "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": ""}
+                           "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": "", "GH_TOKEN": ""}
             with patch.dict(report.__globals__, lanes=lambda: [LANE]), patch.dict("os.environ", environment):
                 report(root)
                 with patch.dict("os.environ", MODE="unchanged"):
@@ -341,6 +366,209 @@ class NightTests(unittest.TestCase):
         self.assertEqual(written["totals"]["regressions"], 7)
         self.assertIn("## Regressions", log)
         self.assertEqual(counts, ["regressions=7", "unverified=0"])
+
+    def test_report_wires_prior_history_for_confirmation_and_graceful_fallback(self):
+        import io
+        import zipfile
+        mod = run_path(SCRIPT)
+        report_fn = mod["report"]
+        plan = admitted(servers=["lanes1"])
+
+        def make_zip(payload):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("nightly.json", json.dumps(payload))
+            return buf.getvalue()
+
+        with TemporaryDirectory() as directory:
+            root, output = Path(directory) / "evidence", Path(directory) / "output"
+            self.write(root / "inference-performance-metal-studio-11-1", plan,
+                       measured(plan, rate={"candidate": 70.0}))
+            env = {"CANDIDATE": CANDIDATE, "BASELINE": BASELINE, "MODE": "commits", "GITHUB_RUN_ID": "11",
+                   "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": "", "GH_TOKEN": "tok"}
+            # First night with empty prior artifact list -> unconfirmed (0 gating regressions).
+            with patch.dict(report_fn.__globals__, lanes=lambda: [LANE],
+                            github=lambda path: {"artifacts": []}), patch.dict("os.environ", env):
+                report_fn(root)
+            first = json.loads((root / "nightly/nightly.json").read_text(encoding="utf-8"))
+            self.assertEqual(first["totals"]["regressions"], 0)
+            self.assertIn("## Unconfirmed regressions", (root / "nightly/nightly.md").read_text(encoding="utf-8"))
+
+            # Second night with first night's artifact -> confirmed regression.
+            artifacts = {"artifacts": [
+                {"id": 100, "name": "nightly-inference-performance-11-1", "expired": False},
+                {"id": 99, "name": "nightly-inference-performance-10-2", "expired": False},
+                {"id": 98, "name": "nightly-inference-performance-10-1", "expired": False},
+            ]}
+            downloaded = []
+
+            def fake_bytes(path):
+                downloaded.append(path)
+                return make_zip(first)
+
+            with patch.dict(report_fn.__globals__, lanes=lambda: [LANE],
+                            github=lambda path: artifacts, github_bytes=fake_bytes), patch.dict("os.environ", env):
+                report_fn(root)
+            self.assertEqual(downloaded, ["repos/Mesh-LLM/skippy/actions/artifacts/99/zip"])
+            second = json.loads((root / "nightly/nightly.json").read_text(encoding="utf-8"))
+            self.assertEqual(second["totals"]["regressions"], 1)
+
+
+class NoiseFloorTests(unittest.TestCase):
+    def sample_noise_config(self, **overrides):
+        base = {
+            "schema_version": 1,
+            "unit": "percent",
+            "source": "test-source",
+            "notes": "test-notes",
+            "exact": [{"node": "macmini-g2hg9f", "model": "qwen35-9b", "point": "single-short",
+                       "metric": "output_tok_s", "tolerance_pct": 14.5}],
+            "nodes": {"macmini-g2hg9f": {"backend": "metal", "hardware": "Apple M5 Pro",
+                                         "metrics": {"output_tok_s": 10.8, "ttft_ms_p50": 31.26}}},
+            "hardware": {"Apple M5 Pro": {"backend": "metal", "metrics": {"output_tok_s": 10.8, "ttft_ms_p50": 31.26}},
+                         "Apple M3 Ultra": {"backend": "metal", "metrics": {"output_tok_s": 21.09}}},
+            "backends": {"metal": {"metrics": {"output_tok_s": 8.0, "itl_ms_p50": 0.5}}},
+        }
+        base.update(overrides)
+        return parse_noise_config(base)
+
+    def test_precedence_exact_node_hardware_backend_global_and_dynamic_band(self):
+        cfg = self.sample_noise_config()
+        tol, src = effective_tolerance(cfg, "macmini-g2hg9f", "metal", "qwen35-9b", "single-short",
+                                       "output_tok_s", hardware="Apple M5 Pro")
+        self.assertEqual(float(tol * 100), 14.5)
+        self.assertTrue(src.startswith("exact:"))
+
+        tol, src = effective_tolerance(cfg, "macmini-g2hg9f", "metal", "qwen35-9b", "c4-short",
+                                       "output_tok_s", hardware="Apple M5 Pro")
+        self.assertEqual(float(tol * 100), 10.8)
+        self.assertTrue(src.startswith("node:"))
+
+        # Unseen hostname of a known hardware class inherits hardware tier floor.
+        tol, src = effective_tolerance(cfg, "macstudio-new999", "metal", "qwen36-35b-a3b", "c4-short",
+                                       "output_tok_s", hardware="Apple M3 Ultra")
+        self.assertEqual(float(tol * 100), 21.09)
+        self.assertEqual(src, "hardware:Apple M3 Ultra:output_tok_s")
+
+        # Unknown node and unknown hardware fall back to backend, then global TOLERANCE.
+        tol, src = effective_tolerance(cfg, "unknown-mac", "metal", "qwen35-9b", "c4-short",
+                                       "output_tok_s", hardware="Apple M9")
+        self.assertEqual(float(tol * 100), 8.0)
+        self.assertEqual(src, "backend:metal:output_tok_s")
+
+        tol, src = effective_tolerance(cfg, "unknown-mac", "metal", "qwen35-9b", "c4-short",
+                                       "itl_ms_p50", hardware="Apple M9")
+        self.assertEqual(tol, performance_report.TOLERANCE)
+        self.assertIn("global:TOLERANCE", src)
+
+        # Dynamic noise band widens when spread exceeds calibrated floor.
+        tol, src = effective_tolerance(cfg, "macmini-g2hg9f", "metal", "qwen35-9b", "c4-short",
+                                       "output_tok_s", series_changes=[0.08, -0.09, 0.08, -0.09],
+                                       hardware="Apple M5 Pro")
+        self.assertGreater(float(tol * 100), 30.0)
+        self.assertTrue(src.startswith("noise_band:"))
+
+    def test_extract_nightly_history_isolates_same_host_changes_and_confirms_cross_host(self):
+        def make_night(ran_on, cand_val, state="within", owner=None):
+            return {
+                "schema_version": 1,
+                "lanes": [{
+                    "id": "metal-mini", "node": "macmini-g2hg9f", "ran_on": ran_on, "checks": [],
+                    "cells": [{
+                        "model": "qwen35-9b", "server": "lanes4", "point": "c4-short",
+                        "metric": "output_tok_s", "state": state, "owner": owner,
+                        "arms": {"candidate": {"median": cand_val}},
+                    }],
+                }],
+            }
+
+        # Chronological: Host A (100), Host B (200), Host A (102), Host B (204) -> newest first:
+        prior = [
+            make_night("macmini-hk732f", 204.0, state="unconfirmed", owner="skippy"),
+            make_night("macmini-g2hg9f", 102.0),
+            make_night("macmini-hk732f", 200.0),
+            make_night("macmini-g2hg9f", 100.0),
+        ]
+        series_changes, prev_regs = extract_nightly_history(prior)
+        key_a = ("metal-mini", "macmini-g2hg9f", "qwen35-9b", "lanes4", "c4-short", "output_tok_s")
+        key_b = ("metal-mini", "macmini-hk732f", "qwen35-9b", "lanes4", "c4-short", "output_tok_s")
+        # Each host only sees its own +2% change, NEVER the 100 -> 200 cross-host jump!
+        self.assertEqual(series_changes[key_a], [performance_nightly.Decimal("0.02")])
+        self.assertEqual(series_changes[key_b], [performance_nightly.Decimal("0.02")])
+        # Previous regression key is machine-invariant so Host A tonight confirms Host B last night.
+        self.assertEqual(prev_regs, {("metal-mini", "qwen35-9b", "lanes4", "c4-short", "output_tok_s")})
+
+    def test_calibrated_blame_and_consecutive_night_confirmation(self):
+        cfg = self.sample_noise_config()
+        skippy_samples = [
+            {"model": "qwen35-9b", "server": "lanes4", "point": "c4-short", "arm": arm,
+             "metrics": {"output_tok_s": val}, "rejected": None}
+            for arm, val in (("baseline", 100.0), ("candidate", 75.0))
+        ]
+        unconf, = cells({"host": {"node": "macmini-g2hg9f", "backend": "metal", "chip": "Apple M5 Pro"},
+                         "samples": skippy_samples}, "commits", noise_config=cfg, previous_regressions=set(),
+                        lane_id="metal-mini", node="macmini-g2hg9f", hardware="Apple M5 Pro", backend="metal")
+        self.assertEqual((unconf["state"], unconf["owner"], unconf["confirmed"]), ("unconfirmed", "skippy", False))
+
+        conf, = cells({"host": {"node": "macmini-hk732f", "backend": "metal", "chip": "Apple M5 Pro"},
+                       "samples": skippy_samples}, "commits", noise_config=cfg,
+                      previous_regressions={("metal-mini", "qwen35-9b", "lanes4", "c4-short", "output_tok_s")},
+                      lane_id="metal-mini", node="macmini-hk732f", hardware="Apple M5 Pro", backend="metal")
+        self.assertEqual((conf["state"], conf["owner"], conf["confirmed"]), ("regressed", "skippy", True))
+
+        within_samples = [
+            {"model": "qwen35-9b", "server": "lanes4", "point": "c4-short", "arm": arm,
+             "metrics": {"output_tok_s": val}, "rejected": None}
+            for arm, val in (("baseline", 100.0), ("candidate", 92.0))
+        ]
+        absorbed, = cells({"host": {"node": "macmini-g2hg9f", "backend": "metal", "chip": "Apple M5 Pro"},
+                           "samples": within_samples}, "commits", noise_config=cfg,
+                          node="macmini-g2hg9f", hardware="Apple M5 Pro", backend="metal")
+        self.assertEqual(absorbed["state"], "within")
+
+
+class ObservationTests(unittest.TestCase):
+    def test_memory_observation_and_receipt_audit_are_non_gating(self):
+        mib = 1024 ** 2
+        plan = admitted(servers=["lanes1"])
+        record = measured(plan, rate={"candidate": 100.0, "baseline": 100.0})
+        for sample in record["samples"]:
+            if sample["arm"] == "candidate":
+                sample["memory"] = {"compute_bytes": 600 * mib, "process": {"peak_footprint_bytes": 4500 * mib}}
+                sample["receipt_audit"] = {"outcome": "AUDIT FAIL", "overhead_pct": 4.2}
+            elif sample["arm"] == "baseline":
+                sample["memory"] = {"compute_bytes": 400 * mib, "process": {"peak_rss_bytes": 3000 * mib}}
+                sample["receipt_audit"] = {"outcome": "AUDIT PASS", "overhead_pct": 2.0}
+        record["samples"].append({
+            "model": "qwen35-4b", "server": "lanes1", "point": "single-short", "arm": "candidate",
+            "diagnostic": True, "metrics": {"output_tok_s": 50.0}, "rejected": None,
+            "memory": {"compute_bytes": 9999 * mib, "process": {"peak_footprint_bytes": 9999 * mib}},
+            "receipt_audit": {"outcome": "NO ANSWER", "overhead_pct": 99.0},
+        })
+        record["receipt_audit"] = {"no_audit": 2, "no_answer": 1, "overhead_pct": 3.1}
+
+        mem = memory_observation(record)
+        self.assertEqual(len(mem), 1)
+        self.assertEqual(mem[0]["compute_bytes"],
+                         {"candidate": float(600 * mib), "baseline": float(400 * mib), "delta_pct": 50.0})
+        self.assertEqual(receipt_audit_summary(record),
+                         {"audit_pass": 3, "audit_fail": 3, "no_audit": 2, "no_answer": 1, "overhead_pct": 3.1})
+
+        clean_record = {**record, "samples": [s for s in record["samples"] if not s.get("diagnostic")]}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            (root / "jobs.json").write_text(json.dumps(["job_1"]), encoding="utf-8")
+            (root / "n1-performance.json").write_text(json.dumps(clean_record), encoding="utf-8")
+            lane = lane_report(LANE, root, CANDIDATE, BASELINE, "commits")
+        report = night(CANDIDATE, BASELINE, "commits", [lane])
+        self.assertEqual((report["totals"]["regressions"], report["totals"]["unverified"]), (0, 0))
+        passed, _ = verdict("commits", {"plan": "success", "measure": "success", "report": "success",
+                                          "record": "success", "publish": "success"}, report["totals"])
+        self.assertTrue(passed)
+        text = markdown(report)
+        self.assertIn("## Memory footprint (Observation only — non-gating)", text)
+        self.assertIn("## C4 verifiable receipts (Observation only — non-gating)", text)
 
 
 class Memory:
@@ -547,9 +775,9 @@ class RecordTests(unittest.TestCase):
                 record_job(tracking, Path(directory), "n1", "job_1", "verified")
 
     def night_of(self, mode, baseline):
-        result = measured(admitted(), rate=self.rate)
+        result = measured(admitted(), rate={**self.rate, "candidate": 70.0})
         lane = {**{field: LANE[field] for field in ("id", "backend", "node", "model")}, "job": "job_1",
-                "host": "Apple M3 Ultra", "checks": [], "cells": cells(result, mode)}
+                "ran_on": LANE["node"], "host": "Apple M3 Ultra", "checks": [], "cells": cells(result, mode)}
         return night(CANDIDATE, baseline, mode, [lane])
 
     def test_the_night_is_a_run_with_its_counts_cells_log_and_record(self):
@@ -571,7 +799,7 @@ class RecordTests(unittest.TestCase):
                                                           "nightly.candidate", "nightly.baseline", "ci.run")],
                          ["nightly", "regressed", "verified", CANDIDATE, BASELINE, run["url"]])
         self.assertEqual((held["metrics"]["regressions"], held["metrics"]["cells"]), (7.0, 21.0))
-        self.assertAlmostEqual(held["metrics"]["vs_previous/metal-studio/output_tok_s/c4-short"], 81 / 101)
+        self.assertAlmostEqual(held["metrics"]["vs_previous/metal-studio/output_tok_s/c4-short"], 71 / 101)
         self.assertEqual(held["metrics"]["vs_previous/metal-studio/ttft_ms_p50/c4-short"], 1.0)
         for expected in ("## Regressions", "## Recorded jobs", "- metal-studio: link:run9"):
             self.assertIn(expected, held["tags"]["mlflow.note.content"])
