@@ -368,13 +368,13 @@ pub(super) struct PrefillFramesSent {
 /// `write` writes one frame.
 pub(super) fn send_prefill_frames(
     downstream: &mut TcpStream,
-    frames: &[skippy_protocol::binary::StageWireMessage],
+    frames: &[crate::binary_transport::ForwardedStageMessageView<'_>],
     credit_limit: usize,
     credits: &mut PrefillReplyCredits,
     chain_stats: &mut StageReplyStats,
     mut write: impl FnMut(
         &mut TcpStream,
-        &skippy_protocol::binary::StageWireMessage,
+        &crate::binary_transport::ForwardedStageMessageView<'_>,
     ) -> InferenceResult<()>,
 ) -> InferenceResult<PrefillFramesSent> {
     let mut sent = PrefillFramesSent::default();

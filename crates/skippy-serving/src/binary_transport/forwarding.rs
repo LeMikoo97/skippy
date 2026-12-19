@@ -1,14 +1,22 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use skippy_protocol::{
     StageActivationCodec, StageActivationCodecPolicy, StageConfig,
-    binary::{StageWireMessage, encode_activation_frame, select_lossless_activation_codec},
+    binary::{
+        StageMessageWriteView, StageSamplingConfig, StageStateHeader, StageTraceContext,
+        StageWireMessage, WireMessageKind, encode_activation_frame,
+        select_lossless_activation_codec,
+    },
 };
 use skippy_runtime::ActivationFrame;
 
-use super::prefill_execution::stage_activation_desc;
+use super::{
+    binary_messaging::async_forwarder::SharedStageMessage, prefill_execution::stage_activation_desc,
+};
 
+#[cfg(test)]
 pub(crate) fn forwarded_stage_message(
     config: &StageConfig,
     incoming: &StageWireMessage,
@@ -18,11 +26,141 @@ pub(crate) fn forwarded_stage_message(
     Ok(forwarded_stage_message_timed(config, incoming, output, activation_width)?.message)
 }
 
+#[cfg(test)]
 pub(crate) struct ForwardedStageMessage {
     pub message: StageWireMessage,
+    pub dflash_feature_bytes: usize,
+}
+
+/// Borrowed forwarded stage frame that owns only the newly encoded activation
+/// bytes and references sideband slices/metadata from the incoming message.
+pub(crate) struct ForwardedStageMessageView<'a> {
+    pub kind: WireMessageKind,
+    pub pos_start: i32,
+    pub token_count: i32,
+    pub state: StageStateHeader,
+    pub request_id: u64,
+    pub session_id: u64,
+    pub sampling: Option<&'a StageSamplingConfig>,
+    pub chat_sampling_metadata: Option<&'a str>,
+    pub trace_context: Option<StageTraceContext>,
+    pub tokens: &'a [i32],
+    pub positions: &'a [i32],
+    pub activation: Vec<u8>,
+    pub readout_tokens: &'a [i32],
     pub activation_encode_ms: f64,
     /// Bytes of the message's activation that are DFlash feature rows.
     pub dflash_feature_bytes: usize,
+}
+
+/// Newly encoded activation bytes and updated header metadata for a forwarded
+/// stage frame, detached from any borrow on the incoming message so the caller
+/// can either borrow or move sideband payloads out of `incoming`.
+pub(crate) struct EncodedForwardFrame {
+    pub state: StageStateHeader,
+    pub trace_context: Option<StageTraceContext>,
+    pub activation: Vec<u8>,
+}
+
+impl EncodedForwardFrame {
+    pub(crate) fn into_owned_taking(self, incoming: &mut StageWireMessage) -> StageWireMessage {
+        StageWireMessage {
+            kind: incoming.kind,
+            pos_start: incoming.pos_start,
+            token_count: incoming.token_count,
+            state: self.state,
+            request_id: incoming.request_id,
+            session_id: incoming.session_id,
+            sampling: incoming.sampling.take(),
+            chat_sampling_metadata: incoming.chat_sampling_metadata.take(),
+            trace_context: self.trace_context,
+            tokens: std::mem::take(&mut incoming.tokens),
+            positions: std::mem::take(&mut incoming.positions),
+            activation: self.activation,
+            readout_tokens: std::mem::take(&mut incoming.readout_tokens),
+            raw_bytes: Vec::new(),
+        }
+    }
+}
+
+impl<'a> ForwardedStageMessageView<'a> {
+    pub(crate) fn as_write_view(&self) -> StageMessageWriteView<'_> {
+        StageMessageWriteView {
+            kind: self.kind,
+            pos_start: self.pos_start,
+            token_count: self.token_count,
+            state: self.state,
+            request_id: self.request_id,
+            session_id: self.session_id,
+            sampling: self.sampling,
+            chat_sampling_metadata: self.chat_sampling_metadata,
+            trace_context: self.trace_context,
+            tokens: self.tokens,
+            positions: self.positions,
+            activation: &self.activation,
+            raw_bytes: &[],
+            readout_tokens: self.readout_tokens,
+        }
+    }
+
+    pub(crate) fn estimated_wire_bytes(&self) -> usize {
+        self.as_write_view().estimated_wire_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_owned(self) -> ForwardedStageMessage {
+        ForwardedStageMessage {
+            message: StageWireMessage {
+                kind: self.kind,
+                pos_start: self.pos_start,
+                token_count: self.token_count,
+                state: self.state,
+                request_id: self.request_id,
+                session_id: self.session_id,
+                sampling: self.sampling.cloned(),
+                chat_sampling_metadata: self.chat_sampling_metadata.map(str::to_owned),
+                trace_context: self.trace_context,
+                tokens: self.tokens.to_vec(),
+                positions: self.positions.to_vec(),
+                activation: self.activation,
+                readout_tokens: self.readout_tokens.to_vec(),
+                raw_bytes: Vec::new(),
+            },
+            dflash_feature_bytes: self.dflash_feature_bytes,
+        }
+    }
+
+    /// Drop borrows on the incoming message, keeping only the newly computed
+    /// header fields and encoded activation buffer.
+    pub(crate) fn into_encoded(self) -> EncodedForwardFrame {
+        EncodedForwardFrame {
+            state: self.state,
+            trace_context: self.trace_context,
+            activation: self.activation,
+        }
+    }
+
+    /// Convert into an `Arc`-backed shared payload without re-copying the
+    /// encoded activation buffer when handing off to `AsyncForwarder`.
+    #[allow(dead_code)]
+    pub(crate) fn into_shared(self) -> SharedStageMessage {
+        SharedStageMessage {
+            kind: self.kind,
+            pos_start: self.pos_start,
+            token_count: self.token_count,
+            state: self.state,
+            request_id: self.request_id,
+            session_id: self.session_id,
+            sampling: self.sampling.cloned().map(Arc::new),
+            chat_sampling_metadata: self.chat_sampling_metadata.map(Arc::<str>::from),
+            trace_context: self.trace_context,
+            tokens: Arc::from(self.tokens),
+            positions: Arc::from(self.positions),
+            activation: Arc::from(self.activation),
+            raw_bytes: Arc::from(&[][..]),
+            readout_tokens: Arc::from(self.readout_tokens),
+        }
+    }
 }
 
 /// Forwards one computed prefill chunk as one or more stage messages, each
@@ -35,14 +173,33 @@ pub(crate) struct ForwardedStageMessage {
 /// prefill messages that downstream stages run in order, as they would
 /// smaller chunks. Every part of the frame is cut by token, so feature rows
 /// stay with their tokens.
-pub(crate) fn forwarded_prefill_frames(
+pub(crate) fn forwarded_prefill_frames<'a>(
     config: &StageConfig,
-    incoming: &StageWireMessage,
+    incoming: &'a StageWireMessage,
     output: &ActivationFrame,
     activation_width: i32,
     frame_budget: usize,
     downstream_bytes_per_token: usize,
-) -> Result<Vec<ForwardedStageMessage>> {
+) -> Result<Vec<ForwardedStageMessageView<'a>>> {
+    let view = incoming.as_write_view();
+    forwarded_prefill_frames_from_view(
+        config,
+        &view,
+        output,
+        activation_width,
+        frame_budget,
+        downstream_bytes_per_token,
+    )
+}
+
+fn forwarded_prefill_frames_from_view<'a>(
+    config: &StageConfig,
+    incoming: &StageMessageWriteView<'a>,
+    output: &ActivationFrame,
+    activation_width: i32,
+    frame_budget: usize,
+    downstream_bytes_per_token: usize,
+) -> Result<Vec<ForwardedStageMessageView<'a>>> {
     let tokens = usize::try_from(output.desc.token_count).context("output token count")?;
     let downstream_bytes = tokens.saturating_mul(downstream_bytes_per_token);
     let sliceable_positions = incoming.positions.is_empty() || incoming.positions.len() == tokens;
@@ -51,23 +208,24 @@ pub(crate) fn forwarded_prefill_frames(
     // the budget is split into as many pieces as its size needs. A piece
     // that still overflows (an exact lossless codec's size depends on the
     // values) is split again.
-    let downstream_frame_bytes = |message: &StageWireMessage| {
+    let downstream_frame_bytes = |message: &ForwardedStageMessageView<'_>| {
         let wire = message.estimated_wire_bytes();
         let raw = wire
             .saturating_sub(message.activation.len())
             .saturating_add(output.payload.len());
         wire.max(raw).saturating_add(downstream_bytes)
     };
-    let pieces = match forwarded_stage_message_timed(config, incoming, output, activation_width) {
-        Ok(whole) if downstream_frame_bytes(&whole.message) <= frame_budget => {
+    let pieces = match forwarded_stage_message_from_view(config, incoming, output, activation_width)
+    {
+        Ok(whole) if downstream_frame_bytes(&whole) <= frame_budget => {
             return Ok(vec![whole]);
         }
         Ok(whole) if !splittable => bail!(
             "a {tokens}-token prefill frame of {} bytes ({} with its raw activation and what later stages add) exceeds the {frame_budget}-byte stage frame budget",
-            whole.message.estimated_wire_bytes(),
-            downstream_frame_bytes(&whole.message)
+            whole.estimated_wire_bytes(),
+            downstream_frame_bytes(&whole)
         ),
-        Ok(whole) => downstream_frame_bytes(&whole.message)
+        Ok(whole) => downstream_frame_bytes(&whole)
             .div_ceil(frame_budget.max(1))
             .clamp(2, tokens),
         Err(error) if !splittable => return Err(error),
@@ -78,20 +236,36 @@ pub(crate) fn forwarded_prefill_frames(
     for start in (0..tokens).step_by(piece_tokens) {
         let count = piece_tokens.min(tokens - start);
         let piece_output = crate::runtime_state::slice_activation_frame(output, start, count)?;
-        let mut piece = incoming.clone();
-        piece.pos_start = incoming
-            .pos_start
-            .checked_add(i32::try_from(start).context("prefill slice start")?)
-            .context("prefill slice position")?;
-        piece.token_count = i32::try_from(count).context("prefill slice tokens")?;
-        piece.tokens = incoming.tokens[start..start + count].to_vec();
-        if !incoming.positions.is_empty() {
-            piece.positions = incoming.positions[start..start + count].to_vec();
+        let token_slice = &incoming.tokens[start..start + count];
+        let position_slice = if incoming.positions.is_empty() {
+            &[]
+        } else {
+            &incoming.positions[start..start + count]
+        };
+        let mut piece_state = incoming.state;
+        if let Some(&last) = token_slice.last() {
+            piece_state.current_token = last;
         }
-        if let Some(&last) = piece.tokens.last() {
-            piece.state.current_token = last;
-        }
-        frames.extend(forwarded_prefill_frames(
+        let piece = StageMessageWriteView {
+            kind: incoming.kind,
+            pos_start: incoming
+                .pos_start
+                .checked_add(i32::try_from(start).context("prefill slice start")?)
+                .context("prefill slice position")?,
+            token_count: i32::try_from(count).context("prefill slice tokens")?,
+            state: piece_state,
+            request_id: incoming.request_id,
+            session_id: incoming.session_id,
+            sampling: incoming.sampling,
+            chat_sampling_metadata: incoming.chat_sampling_metadata,
+            trace_context: incoming.trace_context,
+            tokens: token_slice,
+            positions: position_slice,
+            activation: &[],
+            raw_bytes: &[],
+            readout_tokens: incoming.readout_tokens,
+        };
+        frames.extend(forwarded_prefill_frames_from_view(
             config,
             &piece,
             &piece_output,
@@ -109,13 +283,23 @@ pub(crate) fn forwarded_prefill_frames(
 /// what stage 0 cannot count.
 pub(crate) const PREFILL_FRAME_BUDGET: usize = skippy_protocol::MAX_STAGE_FRAME_BYTES / 4 * 3;
 
-/// Forward stage execution metadata while substituting the produced activation frame.
-pub(crate) fn forwarded_stage_message_timed(
+/// Forward stage execution metadata while substituting the produced activation
+/// frame, borrowing sideband slices and metadata from `incoming` without cloning.
+pub(crate) fn forwarded_stage_message_view_timed<'a>(
     config: &StageConfig,
-    incoming: &StageWireMessage,
+    incoming: &'a StageWireMessage,
+    output: &ActivationFrame,
+    activation_width: i32,
+) -> Result<ForwardedStageMessageView<'a>> {
+    forwarded_stage_message_from_view(config, &incoming.as_write_view(), output, activation_width)
+}
+
+fn forwarded_stage_message_from_view<'a>(
+    config: &StageConfig,
+    incoming: &StageMessageWriteView<'a>,
     output: &ActivationFrame,
     _activation_width: i32,
-) -> Result<ForwardedStageMessage> {
+) -> Result<ForwardedStageMessageView<'a>> {
     // A stage with a downstream consumer must compute the *full* incoming token
     // range unless it owns layer 0. Suffix-only execution after a partial cache
     // hit is also safe on a final stage with no downstream consumer (see
@@ -164,33 +348,44 @@ pub(crate) fn forwarded_stage_message_timed(
                 output.desc.payload_bytes,
             )
         })?;
-    Ok(ForwardedStageMessage {
-        message: StageWireMessage {
-            kind: incoming.kind,
-            pos_start: incoming.pos_start,
-            token_count: incoming.token_count,
-            state,
-            request_id: incoming.request_id,
-            session_id: incoming.session_id,
-            sampling: incoming.sampling.clone(),
-            // Fused restore/decode samples before the later ConfigureGeneration
-            // message; every hop must carry its grammar and reasoning metadata.
-            chat_sampling_metadata: incoming.chat_sampling_metadata.clone(),
-            tokens: incoming.tokens.clone(),
-            positions: incoming.positions.clone(),
-            activation,
-            readout_tokens: incoming.readout_tokens.clone(),
-            raw_bytes: Vec::new(),
-            #[cfg(feature = "trace")]
-            trace_context: crate::telemetry::trace_context::current_frame()
-                .map(|frame| skippy_protocol::binary::StageTraceContext::from(frame.context()))
-                .or(incoming.trace_context),
-            #[cfg(not(feature = "trace"))]
-            trace_context: incoming.trace_context,
-        },
+    Ok(ForwardedStageMessageView {
+        kind: incoming.kind,
+        pos_start: incoming.pos_start,
+        token_count: incoming.token_count,
+        state,
+        request_id: incoming.request_id,
+        session_id: incoming.session_id,
+        sampling: incoming.sampling,
+        // Fused restore/decode samples before the later ConfigureGeneration
+        // message; every hop must carry its grammar and reasoning metadata.
+        chat_sampling_metadata: incoming.chat_sampling_metadata,
+        tokens: incoming.tokens,
+        positions: incoming.positions,
+        activation,
+        readout_tokens: incoming.readout_tokens,
+        #[cfg(feature = "trace")]
+        trace_context: crate::telemetry::trace_context::current_frame()
+            .map(|frame| skippy_protocol::binary::StageTraceContext::from(frame.context()))
+            .or(incoming.trace_context),
+        #[cfg(not(feature = "trace"))]
+        trace_context: incoming.trace_context,
         activation_encode_ms: encode_started.elapsed().as_secs_f64() * 1000.0,
         dflash_feature_bytes: skippy_runtime::dflash_feature_payload_bytes(output),
     })
+}
+
+/// Forward stage execution metadata while substituting the produced activation frame.
+#[cfg(test)]
+pub(crate) fn forwarded_stage_message_timed(
+    config: &StageConfig,
+    incoming: &StageWireMessage,
+    output: &ActivationFrame,
+    activation_width: i32,
+) -> Result<ForwardedStageMessage> {
+    Ok(
+        forwarded_stage_message_view_timed(config, incoming, output, activation_width)?
+            .into_owned(),
+    )
 }
 
 fn select_output_activation_codec(
@@ -343,34 +538,13 @@ mod tests {
         )
     }
 
-    /// Each part's bytes of the activation frame `message` decodes to.
-    fn decoded_parts(message: &StageWireMessage, config: &StageConfig) -> Vec<Vec<u8>> {
-        let mut wire = Vec::new();
-        skippy_protocol::binary::write_stage_message(&mut wire, message).unwrap();
-        let decoded = skippy_protocol::binary::read_stage_message_for_codec(
-            std::io::Cursor::new(wire),
-            2,
-            config.activation_codec,
-        )
-        .unwrap();
-        let frame = decoded.activation_frame().unwrap().unwrap();
-        frame
-            .desc
-            .parts
-            .iter()
-            .map(|part| {
-                frame.payload[part.payload_offset as usize..][..part.payload_bytes as usize]
-                    .to_vec()
-            })
-            .collect()
-    }
-
     #[test]
     fn a_prefill_chunk_within_the_budget_leaves_as_one_frame() {
         let config = stage_config();
+        let incoming = prefill_message(&[1, 2, 3, 4, 5, 6], 10);
         let frames = forwarded_prefill_frames(
             &config,
-            &prefill_message(&[1, 2, 3, 4, 5, 6], 10),
+            &incoming,
             &wide_prefill_frame(6),
             2,
             skippy_protocol::MAX_STAGE_FRAME_BYTES,
@@ -378,7 +552,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].message.token_count, 6);
+        assert_eq!(frames[0].token_count, 6);
     }
 
     #[test]
@@ -397,15 +571,22 @@ mod tests {
         let mut tokens = Vec::new();
         let mut primary = Vec::new();
         let mut optional = Vec::new();
+        let incoming_tokens_range = incoming.tokens.as_ptr_range();
         for forwarded in &frames {
-            let message = &forwarded.message;
-            assert!(message.estimated_wire_bytes() <= budget);
-            assert_eq!(message.pos_start, next_position);
-            assert_eq!(message.token_count as usize, message.tokens.len());
-            assert_eq!(message.state.current_token, *message.tokens.last().unwrap());
-            next_position += message.token_count;
-            tokens.extend_from_slice(&message.tokens);
-            let parts = decoded_parts(message, &config);
+            assert!(forwarded.estimated_wire_bytes() <= budget);
+            assert_eq!(forwarded.pos_start, next_position);
+            assert_eq!(forwarded.token_count as usize, forwarded.tokens.len());
+            assert_eq!(
+                forwarded.state.current_token,
+                *forwarded.tokens.last().unwrap()
+            );
+            assert!(
+                incoming_tokens_range.contains(&forwarded.tokens.as_ptr()),
+                "split prefill frame must borrow token slice from incoming without cloning"
+            );
+            next_position += forwarded.token_count;
+            tokens.extend_from_slice(forwarded.tokens);
+            let parts = decoded_parts_from_bytes(&forwarded.activation, &config);
             primary.extend_from_slice(&parts[0]);
             optional.extend_from_slice(&parts[1]);
         }
@@ -419,6 +600,65 @@ mod tests {
             optional,
             source.payload[source_parts[1].payload_offset as usize..]
         );
+    }
+
+    fn decoded_parts_from_bytes(encoded: &[u8], config: &StageConfig) -> Vec<Vec<u8>> {
+        let decoded =
+            skippy_protocol::binary::decode_activation_frame(config.activation_codec, encoded)
+                .unwrap();
+        decoded
+            .desc
+            .parts
+            .iter()
+            .map(|part| {
+                let start = part.payload_offset as usize;
+                let end = start + part.payload_bytes as usize;
+                decoded.payload[start..end].to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn forwarded_stage_message_view_borrows_incoming_metadata_and_sidebands() {
+        let config = stage_config();
+        let mut incoming = prefill_message(&[11, 22, 33], 4);
+        incoming.positions = vec![4, 5, 6];
+        incoming.sampling = Some(skippy_protocol::binary::StageSamplingConfig::default());
+        incoming.chat_sampling_metadata = Some("{\"grammar\":\"root\"}".to_string());
+        let source = wide_prefill_frame(3);
+
+        let view = forwarded_stage_message_view_timed(&config, &incoming, &source, 2).unwrap();
+        assert!(std::ptr::eq(view.tokens.as_ptr(), incoming.tokens.as_ptr()));
+        assert!(std::ptr::eq(
+            view.positions.as_ptr(),
+            incoming.positions.as_ptr()
+        ));
+        assert!(std::ptr::eq(
+            view.sampling.unwrap(),
+            incoming.sampling.as_ref().unwrap()
+        ));
+        assert!(std::ptr::eq(
+            view.chat_sampling_metadata.unwrap().as_ptr(),
+            incoming.chat_sampling_metadata.as_ref().unwrap().as_ptr()
+        ));
+
+        let mut view_wire = Vec::new();
+        skippy_protocol::binary::write_stage_message_view(&mut view_wire, &view.as_write_view())
+            .unwrap();
+        let owned = forwarded_stage_message(&config, &incoming, &source, 2).unwrap();
+        let mut owned_wire = Vec::new();
+        skippy_protocol::binary::write_stage_message(&mut owned_wire, &owned).unwrap();
+        assert_eq!(view_wire, owned_wire);
+
+        let token_ptr = incoming.tokens.as_ptr();
+        let activation_ptr = view.activation.as_ptr();
+        let encoded = view.into_encoded();
+        let mut moved_incoming = incoming;
+        let moved = encoded.into_owned_taking(&mut moved_incoming);
+        assert!(std::ptr::eq(moved.tokens.as_ptr(), token_ptr));
+        assert!(std::ptr::eq(moved.activation.as_ptr(), activation_ptr));
+        assert_eq!(moved_incoming.token_count, 3);
+        assert_eq!(moved_incoming.pos_start, 4);
     }
 
     #[test]
@@ -454,7 +694,7 @@ mod tests {
         assert!(frames.len() > 1);
         let tokens: Vec<_> = frames
             .iter()
-            .flat_map(|forwarded| forwarded.message.tokens.clone())
+            .flat_map(|forwarded| forwarded.tokens.iter().copied())
             .collect();
         assert_eq!(tokens, incoming.tokens);
     }
@@ -477,11 +717,10 @@ mod tests {
         assert!(frames.len() > 1);
         let mut tokens = Vec::new();
         for forwarded in &frames {
-            let message = &forwarded.message;
             let grown =
-                message.estimated_wire_bytes() + message.token_count as usize * added_per_token;
+                forwarded.estimated_wire_bytes() + forwarded.token_count as usize * added_per_token;
             assert!(grown <= budget);
-            tokens.extend_from_slice(&message.tokens);
+            tokens.extend_from_slice(forwarded.tokens);
         }
         assert_eq!(tokens, incoming.tokens);
     }

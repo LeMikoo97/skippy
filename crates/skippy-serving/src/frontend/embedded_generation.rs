@@ -17,8 +17,9 @@ fn exact_checkpoint_writes_through_l3(
         .is_some_and(|(selected, shared)| selected == shared)
 }
 use crate::binary_transport::{
-    AsyncForwarder, BinaryStageExecutionOptions, forwarded_stage_message_timed,
+    AsyncForwarder, BinaryStageExecutionOptions, forwarded_stage_message_view_timed,
     run_binary_stage_message, write_stage_message_conditioned,
+    write_stage_message_view_conditioned,
 };
 use crate::frontend::embedded_execution::{StaleWindowDiscard, VerifyRetirement};
 use crate::frontend::inference_receipts::SampledTokens;

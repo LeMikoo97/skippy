@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use skippy_protocol::binary::{StageWireMessage, write_stage_message};
+use skippy_protocol::binary::{StageMessageWriteView, StageWireMessage, write_stage_message_view};
 
 const WIRE_SAMPLE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -136,9 +136,9 @@ impl WireCondition {
         Duration::from_secs_f64(delay_ms.min(MAX_SIMULATED_DELAY_MS) / 1000.0)
     }
 
-    fn sleep_for(&self, message: &StageWireMessage) {
+    fn sleep_for_view(&self, message: &StageMessageWriteView<'_>) {
         thread::sleep(self.propagation_delay());
-        self.sleep_for_bandwidth(message);
+        self.sleep_for_bandwidth_view(message);
     }
 
     /// Serialization delay for `bytes` on this link. A near-zero `mbps` makes
@@ -164,7 +164,7 @@ impl WireCondition {
         Duration::from_secs_f64(millis.min(MAX_SIMULATED_DELAY_MS) / 1000.0)
     }
 
-    fn sleep_for_bandwidth(&self, message: &StageWireMessage) {
+    fn sleep_for_bandwidth_view(&self, message: &StageMessageWriteView<'_>) {
         self.wait_for_bandwidth(message.estimated_wire_bytes());
     }
 
@@ -246,17 +246,34 @@ pub(crate) fn write_stage_message_conditioned(
     message: &StageWireMessage,
     condition: WireCondition,
 ) -> io::Result<()> {
-    condition.sleep_for(message);
-    write_stage_message(writer, message)
+    write_stage_message_view_conditioned(writer, &message.as_write_view(), condition)
 }
 
+pub(crate) fn write_stage_message_view_conditioned(
+    writer: impl io::Write,
+    message: &StageMessageWriteView<'_>,
+    condition: WireCondition,
+) -> io::Result<()> {
+    condition.sleep_for_view(message);
+    write_stage_message_view(writer, message)
+}
+
+#[cfg(test)]
 pub(crate) fn write_stage_message_after_propagation(
     writer: impl io::Write,
     message: &StageWireMessage,
     condition: WireCondition,
 ) -> io::Result<()> {
-    condition.sleep_for_bandwidth(message);
-    write_stage_message(writer, message)
+    write_stage_message_view_after_propagation(writer, &message.as_write_view(), condition)
+}
+
+pub(crate) fn write_stage_message_view_after_propagation(
+    writer: impl io::Write,
+    message: &StageMessageWriteView<'_>,
+    condition: WireCondition,
+) -> io::Result<()> {
+    condition.sleep_for_bandwidth_view(message);
+    write_stage_message_view(writer, message)
 }
 
 #[cfg(test)]

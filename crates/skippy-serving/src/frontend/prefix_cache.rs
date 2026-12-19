@@ -1,8 +1,9 @@
 use crate::binary_transport::BinaryStageExecutionOptions;
-use crate::binary_transport::forwarded_stage_message_timed;
+use crate::binary_transport::forwarded_stage_message_view_timed;
 use crate::binary_transport::run_binary_stage_message;
 use crate::binary_transport::stage_output_activation_capacity;
 use crate::binary_transport::write_stage_message_conditioned;
+use crate::binary_transport::write_stage_message_view_conditioned;
 use crate::frontend::NativeMtpDraft;
 use crate::frontend::generation::ChainPrefixRestore;
 use crate::frontend::generation::EmbeddedExecutionStats;
@@ -1123,7 +1124,7 @@ impl StageOpenAiBackend {
                 native_mtp_draft_tokens: request.native_mtp_draft_tokens(),
                 request_class: request.ids.request_class(),
             })?;
-        let forwarded = forwarded_stage_message_timed(
+        let forwarded = forwarded_stage_message_view_timed(
             request.config,
             &fused_message,
             &output,
@@ -1132,9 +1133,9 @@ impl StageOpenAiBackend {
         .map_err(openai_backend_error)?;
         request.record_forwarded_features(false, forwarded.dflash_feature_bytes);
         let write_timer = PhaseTimer::start();
-        write_stage_message_conditioned(
+        write_stage_message_view_conditioned(
             &mut *downstream,
-            &forwarded.message,
+            &forwarded.as_write_view(),
             request.downstream_wire_condition,
         )
         .map_err(openai_io_error)?;
@@ -1205,7 +1206,7 @@ impl StageOpenAiBackend {
                 runtime_lock_hold_ms: token_runtime_lock_hold_ms,
                 activation_encode_ms: forwarded.activation_encode_ms,
                 output_activation_bytes: output.payload.len(),
-                forward_activation_bytes: forwarded.message.activation.len(),
+                forward_activation_bytes: forwarded.activation.len(),
                 forward_write_ms,
                 downstream_wait_ms,
             },

@@ -1,7 +1,9 @@
 //! One admitted decision sequence and its downstream connection lease.
 
 use super::*;
-use crate::binary_transport::{forwarded_stage_message, write_stage_message_conditioned};
+use crate::binary_transport::{
+    forwarded_stage_message_view_timed, write_stage_message_view_conditioned,
+};
 use crate::frontend::generation::{
     InferenceBackendMode, PersistentStageLane, PersistentStageLanePool,
 };
@@ -214,14 +216,19 @@ impl<'a> DecisionSequence<'a> {
             self.ids.request_class(),
         );
         message.readout_tokens = selected.to_vec();
-        let forwarded = forwarded_stage_message(config, &message, activation, *activation_width)
-            .map_err(openai_backend_error)?;
+        let forwarded =
+            forwarded_stage_message_view_timed(config, &message, activation, *activation_width)
+                .map_err(openai_backend_error)?;
         let (_, lane) = self
             .lane
             .as_mut()
             .ok_or_else(|| InferenceError::backend("missing decision stage lane"))?;
-        write_stage_message_conditioned(&mut lane.stream, &forwarded, *downstream_wire_condition)
-            .map_err(openai_io_error)?;
+        write_stage_message_view_conditioned(
+            &mut lane.stream,
+            &forwarded.as_write_view(),
+            *downstream_wire_condition,
+        )
+        .map_err(openai_io_error)?;
         let reply = recv_reply(&mut lane.stream).map_err(openai_io_error)?;
         if reply.kind != WireReplyKind::TokenScores {
             return Err(InferenceError::backend(

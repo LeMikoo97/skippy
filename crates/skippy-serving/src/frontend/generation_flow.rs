@@ -3,8 +3,9 @@ mod multimodal_local;
 mod multimodal_split;
 mod text_generation;
 
-use crate::binary_transport::forwarded_stage_message_timed;
+use crate::binary_transport::forwarded_stage_message_view_timed;
 use crate::binary_transport::write_stage_message_conditioned;
+use crate::binary_transport::write_stage_message_view_conditioned;
 use crate::frontend::GenerationStart;
 use crate::frontend::generation::GeneratedText;
 use crate::frontend::generation::GenerationCacheStats;

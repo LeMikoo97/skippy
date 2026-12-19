@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::binary_transport::stage_execution::input_activation_frame;
 use crate::binary_transport::work_admission::FrameAdmission;
 use crate::binary_transport::{
-    WireCondition, forwarded_stage_message, write_stage_message_conditioned,
+    WireCondition, forwarded_stage_message_view_timed, write_stage_message_view_conditioned,
 };
 use crate::frontend::iteration_scheduler::IterationScheduler;
 use crate::frontend::iteration_scheduler::iteration_work::PromptStart;
@@ -78,13 +78,17 @@ impl ReadoutStage<'_> {
         let record = self.record_prefix(message, session)?;
         add_binary_record_stats(&mut stats, self.config, &record);
         if let Some(downstream) = self.downstream.as_mut() {
-            let forwarded = forwarded_stage_message(
+            let forwarded = forwarded_stage_message_view_timed(
                 self.config,
                 message,
                 &outcome.output,
                 self.activation_width,
             )?;
-            write_stage_message_conditioned(&mut **downstream, &forwarded, self.wire_condition)?;
+            write_stage_message_view_conditioned(
+                &mut **downstream,
+                &forwarded.as_write_view(),
+                self.wire_condition,
+            )?;
             let mut reply = recv_reply(&mut **downstream)?;
             validate_readout_reply(&reply, message.readout_tokens.len())?;
             stats.merge(reply.stats);

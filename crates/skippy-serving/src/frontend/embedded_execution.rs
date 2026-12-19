@@ -2,10 +2,11 @@ use crate::binary_transport::AsyncForwardReceipt;
 use crate::binary_transport::AsyncForwarder;
 use crate::binary_transport::BinaryStageExecutionOptions;
 use crate::binary_transport::PredictionReturnReceiver;
-use crate::binary_transport::forwarded_stage_message_timed;
+use crate::binary_transport::forwarded_stage_message_view_timed;
 use crate::binary_transport::run_binary_stage_message;
 use crate::binary_transport::stage_output_activation_capacity;
 use crate::binary_transport::write_stage_message_conditioned;
+use crate::binary_transport::write_stage_message_view_conditioned;
 use crate::frontend::generation::EmbeddedExecutionStats;
 use crate::frontend::generation::EmbeddedLocalOutput;
 use crate::frontend::generation::EmbeddedStageExecution;
@@ -228,11 +229,11 @@ impl StageOpenAiBackend {
                         .compute_meter()
                         .record_verify_tokens(scheduler_token_ids.len() as u64);
                 }
-                Ok((align, output))
+                Ok((align, output, scheduler_message))
             },
         )?;
         step.complete();
-        let (align, stage_output) = scheduler_outcome.value;
+        let (align, stage_output, mut scheduler_message) = scheduler_outcome.value;
         if let Some(align) = align {
             let mut attrs = self.openai_attrs(request.ids);
             attrs.insert(
@@ -272,21 +273,25 @@ impl StageOpenAiBackend {
                 now_unix_nanos() as u64,
             );
         }
-        let forwarded = forwarded_stage_message_timed(
+        let forwarded = forwarded_stage_message_view_timed(
             request.config,
             message,
             &output.output,
             request.activation_width,
         )
         .map_err(openai_backend_error)?;
-        let forward_activation_bytes = forwarded.message.activation.len();
+        let activation_encode_ms = forwarded.activation_encode_ms;
+        let forward_activation_bytes = forwarded.activation.len();
         request.record_forwarded_features(false, forwarded.dflash_feature_bytes);
         let write_timer = PhaseTimer::start();
         let forward_receipt = if let Some(forwarder) = async_forwarder {
+            let owned = forwarded
+                .into_encoded()
+                .into_owned_taking(&mut scheduler_message);
             Some(
                 forwarder
                     .send_tracked(
-                        forwarded.message,
+                        owned,
                         request.downstream_wire_condition,
                         self.openai_attrs(request.ids),
                     )
@@ -299,9 +304,9 @@ impl StageOpenAiBackend {
                 request.ids,
                 write_timer.start_unix_nanos,
                 || {
-                    write_stage_message_conditioned(
+                    write_stage_message_view_conditioned(
                         &mut *downstream,
-                        &forwarded.message,
+                        &forwarded.as_write_view(),
                         request.downstream_wire_condition,
                     )
                 },
@@ -317,7 +322,7 @@ impl StageOpenAiBackend {
                 stage0_compute_ms,
                 runtime_lock_wait_ms: output.runtime_lock_wait_ms,
                 runtime_lock_hold_ms: output.runtime_lock_hold_ms,
-                activation_encode_ms: forwarded.activation_encode_ms,
+                activation_encode_ms,
                 output_activation_bytes: output.output.payload.len(),
                 forward_activation_bytes,
                 forward_write_ms,

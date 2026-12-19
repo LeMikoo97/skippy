@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     BinaryStageExecutionOptions, WireCondition, direct_return, forwarding,
-    forwarding::forwarded_stage_message_timed, wire::write_stage_message_conditioned,
+    forwarding::forwarded_stage_message_view_timed, wire::write_stage_message_view_conditioned,
 };
 use super::{
     binary_kv::{
@@ -212,11 +212,12 @@ pub(super) fn handle_binary_restore_prefill_decode_control(
 
     if route == RestorePrefillDecodeRoute::ForwardHit {
         let downstream = downstream.expect("forward route requires downstream stage");
-        let forwarded = forwarded_stage_message_timed(config, &message, &output, activation_width)
-            .context("forward restore-decode activation")?;
-        write_stage_message_conditioned(
+        let forwarded =
+            forwarded_stage_message_view_timed(config, &message, &output, activation_width)
+                .context("forward restore-decode activation")?;
+        write_stage_message_view_conditioned(
             &mut *downstream,
-            &forwarded.message,
+            &forwarded.as_write_view(),
             downstream_wire_condition,
         )
         .context("forward restore-decode downstream")?;
@@ -318,7 +319,7 @@ struct RestoreDecodeTiming<'a> {
     runtime_lock_wait_ms: f64,
     runtime_lock_hold_ms: f64,
     proactive_eviction: &'a BinaryProactiveEviction,
-    forwarded: Option<&'a forwarding::ForwardedStageMessage>,
+    forwarded: Option<&'a forwarding::ForwardedStageMessageView<'a>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,7 +355,7 @@ fn emit_restore_decode_control(
         if let Some(forwarded) = timing.forwarded {
             attrs.insert(
                 "llama_stage.forward_activation_bytes".to_string(),
-                json!(forwarded.message.activation.len()),
+                json!(forwarded.activation.len()),
             );
             attrs.insert(
                 "llama_stage.activation_encode_ms".to_string(),

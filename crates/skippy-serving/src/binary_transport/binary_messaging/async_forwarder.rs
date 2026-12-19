@@ -2,7 +2,7 @@ use super::STAGE_BINARY_DOWNSTREAM_FORWARD_ERROR;
 use super::downstream_forward_error_attrs;
 use crate::binary_transport::WireCondition;
 use crate::binary_transport::stage_execution::elapsed_ms;
-use crate::binary_transport::write_stage_message_after_propagation;
+use crate::binary_transport::write_stage_message_view_after_propagation;
 use crate::telemetry::Telemetry;
 use crate::telemetry::now_unix_nanos;
 use anyhow::Context;
@@ -11,10 +11,14 @@ use anyhow::anyhow;
 use serde_json::Value;
 use serde_json::json;
 use skippy_protocol::PeerConfig;
-use skippy_protocol::binary::StageWireMessage;
+use skippy_protocol::binary::{
+    StageMessageWriteView, StageSamplingConfig, StageStateHeader, StageTraceContext,
+    StageWireMessage, WireMessageKind,
+};
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::TryRecvError;
@@ -49,8 +53,73 @@ pub(crate) struct AsyncForwardReceipt {
     receiver: mpsc::Receiver<Result<f64, String>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct SharedStageMessage {
+    pub kind: WireMessageKind,
+    pub pos_start: i32,
+    pub token_count: i32,
+    pub state: StageStateHeader,
+    pub request_id: u64,
+    pub session_id: u64,
+    pub sampling: Option<Arc<StageSamplingConfig>>,
+    pub chat_sampling_metadata: Option<Arc<str>>,
+    pub trace_context: Option<StageTraceContext>,
+    pub tokens: Arc<[i32]>,
+    pub positions: Arc<[i32]>,
+    pub activation: Arc<[u8]>,
+    pub raw_bytes: Arc<[u8]>,
+    pub readout_tokens: Arc<[i32]>,
+}
+
+impl SharedStageMessage {
+    pub(crate) fn as_write_view(&self) -> StageMessageWriteView<'_> {
+        StageMessageWriteView {
+            kind: self.kind,
+            pos_start: self.pos_start,
+            token_count: self.token_count,
+            state: self.state,
+            request_id: self.request_id,
+            session_id: self.session_id,
+            sampling: self.sampling.as_deref(),
+            chat_sampling_metadata: self.chat_sampling_metadata.as_deref(),
+            trace_context: self.trace_context,
+            tokens: &self.tokens,
+            positions: &self.positions,
+            activation: &self.activation,
+            raw_bytes: &self.raw_bytes,
+            readout_tokens: &self.readout_tokens,
+        }
+    }
+}
+
+pub(crate) enum AsyncForwardMessage {
+    Owned(Box<StageWireMessage>),
+    Shared(SharedStageMessage),
+}
+
+impl AsyncForwardMessage {
+    fn as_write_view(&self) -> StageMessageWriteView<'_> {
+        match self {
+            Self::Owned(message) => message.as_write_view(),
+            Self::Shared(message) => message.as_write_view(),
+        }
+    }
+}
+
+impl From<StageWireMessage> for AsyncForwardMessage {
+    fn from(message: StageWireMessage) -> Self {
+        Self::Owned(Box::new(message))
+    }
+}
+
+impl From<SharedStageMessage> for AsyncForwardMessage {
+    fn from(message: SharedStageMessage) -> Self {
+        Self::Shared(message)
+    }
+}
+
 struct AsyncForwardJob {
-    message: StageWireMessage,
+    message: AsyncForwardMessage,
     condition: WireCondition,
     attrs: BTreeMap<String, Value>,
     done: mpsc::Sender<Result<f64, String>>,
@@ -84,7 +153,7 @@ impl AsyncForwarder {
 
     pub(crate) fn send(
         &mut self,
-        message: StageWireMessage,
+        message: impl Into<AsyncForwardMessage>,
         condition: WireCondition,
         attrs: BTreeMap<String, Value>,
     ) -> Result<()> {
@@ -95,7 +164,7 @@ impl AsyncForwarder {
 
     pub(crate) fn send_tracked(
         &mut self,
-        message: StageWireMessage,
+        message: impl Into<AsyncForwardMessage>,
         condition: WireCondition,
         attrs: BTreeMap<String, Value>,
     ) -> Result<AsyncForwardReceipt> {
@@ -105,7 +174,7 @@ impl AsyncForwarder {
             .as_ref()
             .ok_or_else(|| anyhow!("async activation forwarder stopped"))?
             .send(AsyncForwardJob {
-                message,
+                message: message.into(),
                 condition,
                 attrs,
                 done,
@@ -168,10 +237,14 @@ fn forward_job(
     job: AsyncForwardJob,
     downstream: Option<&PeerConfig>,
 ) {
-    let result = write_stage_message_after_propagation(writer, &job.message, job.condition)
-        .context("async forward activation frame downstream")
-        .map(|()| elapsed_ms(job.enqueued_at))
-        .map_err(|error| format!("{error:#}"));
+    let result = write_stage_message_view_after_propagation(
+        writer,
+        &job.message.as_write_view(),
+        job.condition,
+    )
+    .context("async forward activation frame downstream")
+    .map(|()| elapsed_ms(job.enqueued_at))
+    .map_err(|error| format!("{error:#}"));
     let write_end_unix_nanos = now_unix_nanos() as u64;
     // The write span keeps its original name and timing on both outcomes;
     // the failure event is additive and fires at normal telemetry level
@@ -240,6 +313,7 @@ mod tests {
     use crate::binary_transport::stage_execution::{
         binary_message_attrs, binary_message_session_id,
     };
+    use crate::binary_transport::write_stage_message_after_propagation;
     use crate::telemetry::TelemetryLevel;
 
     /// Construct a forwarding fixture carrying explicit stage and session identity.
@@ -478,7 +552,7 @@ mod tests {
         );
         let (done, receiver) = mpsc::channel();
         let job = AsyncForwardJob {
-            message: frame,
+            message: AsyncForwardMessage::Owned(Box::new(frame)),
             condition: WireCondition::new(0.0, None).unwrap(),
             attrs,
             done,
@@ -564,5 +638,58 @@ mod tests {
             vec!["stage.binary_downstream_forward_error"],
             "only the normal-level failure event fires at Summary"
         );
+    }
+
+    #[test]
+    fn shared_stage_message_forwards_via_vectored_write_without_cloning_buffers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let telemetry = Telemetry::new(None, 1, prefix_cache_test_config(), TelemetryLevel::Off);
+        let mut forwarder = AsyncForwarder::new(&client, None, telemetry, 4).unwrap();
+
+        let tokens: Arc<[i32]> = Arc::from([101, 102, 103]);
+        let positions: Arc<[i32]> = Arc::from([10, 11, 12]);
+        let shared = SharedStageMessage {
+            kind: WireMessageKind::PrefillEmbd,
+            pos_start: 10,
+            token_count: 3,
+            state: StageStateHeader::new(WireMessageKind::PrefillEmbd),
+            request_id: 7,
+            session_id: 11,
+            sampling: None,
+            chat_sampling_metadata: Some(Arc::from("{\"grammar\":\"root\"}")),
+            trace_context: None,
+            tokens: Arc::clone(&tokens),
+            positions: Arc::clone(&positions),
+            activation: Arc::from(&[][..]),
+            raw_bytes: Arc::from(&[][..]),
+            readout_tokens: Arc::from(&[][..]),
+        };
+        assert_eq!(Arc::strong_count(&tokens), 2);
+        assert_eq!(Arc::strong_count(&positions), 2);
+        assert!(std::ptr::eq(shared.tokens.as_ptr(), tokens.as_ptr()));
+        assert!(std::ptr::eq(shared.positions.as_ptr(), positions.as_ptr()));
+
+        let receipt = forwarder
+            .send_tracked(
+                shared,
+                WireCondition::new(0.0, None).unwrap(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        receipt.finish().unwrap();
+        drop(forwarder);
+
+        let received = read_stage_message(&mut server, 4).unwrap();
+        assert_eq!(received.tokens, vec![101, 102, 103]);
+        assert_eq!(received.positions, vec![10, 11, 12]);
+        assert_eq!(
+            received.chat_sampling_metadata.as_deref(),
+            Some("{\"grammar\":\"root\"}")
+        );
+        assert_eq!(Arc::strong_count(&tokens), 1);
+        assert_eq!(Arc::strong_count(&positions), 1);
     }
 }

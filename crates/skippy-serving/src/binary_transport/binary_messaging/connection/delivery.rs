@@ -10,7 +10,7 @@ use super::super::telemetry::{
 use super::compute::{BinaryFrameComputeStats, ExecutedBinaryFrame, execute_binary_data_frame};
 use super::{BinaryMessageContext, BinaryMessageIo, FrameContext, FrameMeasure};
 use crate::binary_transport::direct_return;
-use crate::binary_transport::forwarded_stage_message_timed;
+use crate::binary_transport::forwarded_stage_message_view_timed;
 use crate::binary_transport::native_mtp_reply::split_native_mtp_reply;
 use crate::binary_transport::stage_execution::binary_message_attrs;
 use crate::binary_transport::stage_execution::elapsed_ms;
@@ -82,7 +82,7 @@ pub(super) fn handle_binary_data_frame(
     }
 
     let ExecutedBinaryFrame {
-        message,
+        mut message,
         predicted_token,
         predicted_tokens,
         output,
@@ -92,7 +92,7 @@ pub(super) fn handle_binary_data_frame(
     } = execute_binary_data_frame(context, io.downstream.is_some(), message, &frame)?;
     timing.pending_prefill_replies_before = *io.pending_prefill_replies;
     if io.downstream.is_some() {
-        forward_binary_data(context, io, &frame, &message, &output, &mut timing)?;
+        forward_binary_data(context, io, &frame, &mut message, &output, &mut timing)?;
         settle_binary_downstream_replies(
             context,
             io,
@@ -138,7 +138,7 @@ fn forward_binary_data(
     context: &BinaryMessageContext<'_>,
     io: &mut BinaryMessageIo<'_>,
     frame: &FrameContext<'_>,
-    message: &StageWireMessage,
+    message: &mut StageWireMessage,
     output: &ActivationFrame,
     timing: &mut BinaryFrameReplyMetrics,
 ) -> Result<()> {
@@ -162,9 +162,9 @@ fn forward_binary_data(
     // `handle_binary_connection` then unconditionally drains the
     // tracker and drops this already-advanced native session.
     let forwarded =
-        forwarded_stage_message_timed(config, message, output, output_activation_width)?;
+        forwarded_stage_message_view_timed(config, message, output, output_activation_width)?;
     timing.forward_activation_encode_ms += forwarded.activation_encode_ms;
-    timing.forward_activation_bytes = forwarded.message.activation.len();
+    timing.forward_activation_bytes = forwarded.activation.len();
     // Identity attrs are built unconditionally: the async writer's
     // failure event (`stage.binary_downstream_forward_error`) fires at
     // normal telemetry level and must carry request/session identity
@@ -203,12 +203,9 @@ fn forward_binary_data(
             .async_forwarder
             .as_mut()
             .context("missing async activation forwarder")?;
+        let owned = forwarded.into_encoded().into_owned_taking(message);
         forwarder
-            .send(
-                forwarded.message,
-                downstream_wire_condition,
-                downstream_write_attrs,
-            )
+            .send(owned, downstream_wire_condition, downstream_write_attrs)
             .context("queue async activation frame downstream")?;
     } else {
         timing.forward_mode = "sync_write";
@@ -222,11 +219,11 @@ fn forward_binary_data(
         let downstream_write_start_unix_nanos = now_unix_nanos() as u64;
         let downstream_write_started = Instant::now();
         // Failure event + error propagation live in the shared
-        // boundary (write_forwarded_stage_or_emit_forward_error); the
+        // boundary (write_forwarded_stage_view_or_emit_forward_error); the
         // success-path write span below is unchanged.
-        super::super::write_forwarded_stage_or_emit_forward_error(
+        super::super::write_forwarded_stage_view_or_emit_forward_error(
             downstream,
-            &forwarded.message,
+            &forwarded.as_write_view(),
             downstream_wire_condition,
             binary_message_attrs(config, session_id, message),
             config.downstream.as_ref(),

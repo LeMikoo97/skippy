@@ -278,7 +278,7 @@ impl StageOpenAiBackend {
                 final_chunk: is_final_chunk,
                 request_class: request.ids.request_class(),
             })?;
-            let forwarded = forwarded_stage_message_timed(
+            let forwarded = forwarded_stage_message_view_timed(
                 &request.config,
                 &message,
                 &chunk.output,
@@ -286,9 +286,9 @@ impl StageOpenAiBackend {
             )
             .map_err(openai_backend_error)?;
             let write_timer = PhaseTimer::start();
-            write_stage_message_conditioned(
+            write_stage_message_view_conditioned(
                 &mut *stream,
-                &forwarded.message,
+                &forwarded.as_write_view(),
                 request.downstream_wire_condition,
             )
             .map_err(openai_io_error)?;
@@ -307,7 +307,7 @@ impl StageOpenAiBackend {
                     reply.kind
                 )));
             }
-            forward_activation_bytes += forwarded.message.activation.len();
+            forward_activation_bytes += forwarded.activation.len();
             activation_encode_ms += forwarded.activation_encode_ms;
             if is_final_chunk {
                 final_reply = Some(reply);
@@ -515,7 +515,7 @@ impl StageOpenAiBackend {
         let output = batch_outcome.output;
         let stage0_compute_ms = stage0_timer.elapsed_ms();
         metrics.decode_stage0_compute_ms += stage0_compute_ms;
-        let forwarded = forwarded_stage_message_timed(
+        let forwarded = forwarded_stage_message_view_timed(
             &request.config,
             message,
             &output,
@@ -527,11 +527,11 @@ impl StageOpenAiBackend {
             .saturating_add(output.payload.len());
         metrics.decode_forward_activation_bytes = metrics
             .decode_forward_activation_bytes
-            .saturating_add(forwarded.message.activation.len());
+            .saturating_add(forwarded.activation.len());
         let write_timer = PhaseTimer::start();
-        write_stage_message_conditioned(
+        write_stage_message_view_conditioned(
             &mut *stream,
-            &forwarded.message,
+            &forwarded.as_write_view(),
             request.downstream_wire_condition,
         )
         .map_err(openai_io_error)?;

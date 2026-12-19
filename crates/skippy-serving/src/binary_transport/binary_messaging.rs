@@ -21,7 +21,6 @@ use super::stage_execution::{
     binary_message_attrs, binary_message_session_id, consume_optional_client_ready_hello,
     prepare_binary_stage_connection, take_ready_downstream, warm_downstream_preconnect_enabled,
 };
-use super::wire::write_stage_message_conditioned;
 use super::{
     WireCondition,
     direct_return::{PredictionReturnHub, PredictionReturnSinks},
@@ -195,16 +194,18 @@ pub(crate) fn acquire_downstream_or_emit_connect_error(
 /// identity of the frame in flight, timed to the write window, before
 /// propagating the error. Success emits nothing here — the caller owns the
 /// success-path write span.
-pub(crate) fn write_forwarded_stage_or_emit_forward_error(
+pub(crate) fn write_forwarded_stage_view_or_emit_forward_error(
     downstream: &mut TcpStream,
-    message: &StageWireMessage,
+    message: &skippy_protocol::binary::StageMessageWriteView<'_>,
     condition: WireCondition,
     identity: BTreeMap<String, serde_json::Value>,
     downstream_config: Option<&PeerConfig>,
     telemetry: &Telemetry,
     write_start_unix_nanos: u64,
 ) -> Result<()> {
-    if let Err(error) = write_stage_message_conditioned(downstream, message, condition) {
+    if let Err(error) = crate::binary_transport::write_stage_message_view_conditioned(
+        downstream, message, condition,
+    ) {
         telemetry.emit_span(
             STAGE_BINARY_DOWNSTREAM_FORWARD_ERROR,
             downstream_forward_error_attrs(identity, downstream_config, &format!("{error:#}")),
@@ -214,6 +215,27 @@ pub(crate) fn write_forwarded_stage_or_emit_forward_error(
         return Err(anyhow::Error::new(error).context("forward activation frame downstream"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_forwarded_stage_or_emit_forward_error(
+    downstream: &mut TcpStream,
+    message: &StageWireMessage,
+    condition: WireCondition,
+    identity: BTreeMap<String, serde_json::Value>,
+    downstream_config: Option<&PeerConfig>,
+    telemetry: &Telemetry,
+    write_start_unix_nanos: u64,
+) -> Result<()> {
+    write_forwarded_stage_view_or_emit_forward_error(
+        downstream,
+        &message.as_write_view(),
+        condition,
+        identity,
+        downstream_config,
+        telemetry,
+        write_start_unix_nanos,
+    )
 }
 
 pub(crate) fn insert_downstream_identity(

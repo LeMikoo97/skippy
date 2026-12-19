@@ -982,10 +982,39 @@ pub(crate) fn slice_activation_frame(
     {
         bail!("activation token slice is outside the frame");
     }
-    let mut payload = Vec::new();
+    let source_parts = input.desc.parts()?;
+    let mut total_payload_bytes = 0usize;
+    for source in source_parts {
+        let rank = usize::try_from(source.rank).context("activation part rank exceeds usize")?;
+        let token_axis =
+            usize::try_from(source.token_axis).context("activation part token axis is negative")?;
+        if rank == 0 || rank > source.dimensions.len() || token_axis >= rank {
+            bail!("activation part has an invalid token axis");
+        }
+        let inner_bytes = usize::try_from(source.byte_strides[token_axis])
+            .context("activation part token stride exceeds usize")?;
+        let plane_bytes = inner_bytes
+            .checked_mul(source_tokens)
+            .context("activation part plane size overflow")?;
+        let source_bytes = usize::try_from(source.payload_bytes)
+            .context("activation part payload size exceeds usize")?;
+        if plane_bytes == 0 || !source_bytes.is_multiple_of(plane_bytes) {
+            bail!("activation part is not aligned to its token axis");
+        }
+        let slice_bytes = token_count
+            .checked_mul(inner_bytes)
+            .context("activation part slice size overflow")?;
+        let part_bytes = (source_bytes / plane_bytes)
+            .checked_mul(slice_bytes)
+            .context("activation part output size overflow")?;
+        total_payload_bytes = total_payload_bytes
+            .checked_add(part_bytes)
+            .context("activation payload size overflow")?;
+    }
+    let mut payload = Vec::with_capacity(total_payload_bytes);
     let mut parts =
         [skippy_runtime::ActivationPartDesc::default(); skippy_runtime::ACTIVATION_MAX_PARTS];
-    for (part_index, source) in input.desc.parts()?.iter().enumerate() {
+    for (part_index, source) in source_parts.iter().enumerate() {
         let rank = usize::try_from(source.rank).context("activation part rank exceeds usize")?;
         let token_axis =
             usize::try_from(source.token_axis).context("activation part token axis is negative")?;

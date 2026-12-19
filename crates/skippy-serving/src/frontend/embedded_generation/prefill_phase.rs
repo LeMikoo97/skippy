@@ -452,13 +452,9 @@ impl EmbeddedPrefill<'_, '_> {
         request
             .record_forwarded_features(true, skippy_runtime::dflash_feature_payload_bytes(output));
         let pending_prefill_replies_before = metrics.reply_credits.pending;
-        let forwarded_messages: Vec<_> = forwarded_frames
-            .into_iter()
-            .map(|forwarded| forwarded.message)
-            .collect();
         let sent = send_prefill_frames(
             downstream,
-            &forwarded_messages,
+            &forwarded_frames,
             request.prefill_reply_credit_limit,
             &mut metrics.reply_credits,
             &mut metrics.chain_cache_stats,
@@ -470,9 +466,9 @@ impl EmbeddedPrefill<'_, '_> {
                     request.ids,
                     write_started,
                     || {
-                        write_stage_message_conditioned(
+                        crate::binary_transport::write_stage_message_view_conditioned(
                             &mut *downstream,
-                            frame,
+                            &frame.as_write_view(),
                             request.downstream_wire_condition,
                         )
                     },
@@ -522,7 +518,7 @@ impl EmbeddedPrefill<'_, '_> {
         );
         chunk_attrs.insert(
             "llama_stage.forward_frame_count".to_string(),
-            json!(forwarded_messages.len()),
+            json!(forwarded_frames.len()),
         );
         chunk_attrs.insert(
             "skippy.prefill_credit_limit".to_string(),
