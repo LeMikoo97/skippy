@@ -55,10 +55,19 @@ impl DFlashProfile {
 
     #[cfg(feature = "conversion")]
     pub fn from_gguf(draft: &GgufFile, target: &GgufFile) -> Result<Self> {
+        Self::from_gguf_for_context(draft, target, None)
+    }
+
+    #[cfg(feature = "conversion")]
+    pub fn from_gguf_for_context(
+        draft: &GgufFile,
+        target: &GgufFile,
+        context: Option<usize>,
+    ) -> Result<Self> {
         if draft.meta_str("general.architecture") != Some("dflash") {
             bail!("draft GGUF must have the dflash architecture");
         }
-        validate_supported_metadata(draft)?;
+        validate_supported_metadata(draft, context)?;
         let layers = positive(draft, "dflash.block_count")?;
         let width = positive(draft, "dflash.embedding_length")?;
         let query_heads = per_layer(draft, "dflash.attention.head_count", layers)?;
@@ -182,18 +191,58 @@ impl DFlashProfile {
 }
 
 #[cfg(feature = "conversion")]
-fn validate_supported_metadata(draft: &GgufFile) -> Result<()> {
+fn validate_supported_metadata(draft: &GgufFile, context: Option<usize>) -> Result<()> {
     for key in draft.metadata.keys() {
         let unsupported_rope = key.starts_with("dflash.rope.")
             && key != "dflash.rope.freq_base"
             && key != "dflash.rope.dimension_count";
-        let unsupported_attention = key.starts_with("dflash.attention.sliding_window");
+        let unsupported_attention = key.starts_with("dflash.attention.sliding_window")
+            && key != "dflash.attention.sliding_window"
+            && key != "dflash.attention.sliding_window_pattern";
         let unsupported_output = matches!(
             key.as_str(),
             "dflash.logit_scale" | "dflash.final_logit_softcapping"
         );
         if unsupported_rope || unsupported_attention || unsupported_output {
             bail!("ANE DFlash graph does not implement GGUF metadata {key}");
+        }
+    }
+    if draft
+        .metadata
+        .contains_key("dflash.attention.sliding_window")
+        || draft
+            .metadata
+            .contains_key("dflash.attention.sliding_window_pattern")
+    {
+        let window = positive(draft, "dflash.attention.sliding_window")?;
+        let uses_sliding = if let Some(pattern) = draft
+            .metadata
+            .get("dflash.attention.sliding_window_pattern")
+        {
+            let layers = positive(draft, "dflash.block_count")?;
+            let MetaValue::Arr(values) = pattern else {
+                bail!("dflash.attention.sliding_window_pattern must be a boolean array");
+            };
+            if values.len() != layers {
+                bail!(
+                    "dflash.attention.sliding_window_pattern length does not match DFlash layer count"
+                );
+            }
+            let mut any_sliding = false;
+            for entry in values {
+                match entry {
+                    MetaValue::Bool(sliding) => any_sliding |= *sliding,
+                    _ => bail!("dflash.attention.sliding_window_pattern must contain booleans"),
+                }
+            }
+            any_sliding
+        } else {
+            true
+        };
+        if uses_sliding && !context.is_some_and(|ctx| ctx <= window) {
+            bail!(
+                "ANE DFlash context exceeds sliding window ({window}); per-layer sliding window masking is not implemented"
+            );
         }
     }
     Ok(())
@@ -318,10 +367,14 @@ mod tests {
                 8
             }
             MetaValue::Arr(entries) => {
-                bytes.extend_from_slice(&4u32.to_le_bytes());
+                let elem_type = match entries.first() {
+                    Some(MetaValue::Bool(_)) => 7u32,
+                    _ => 4u32,
+                };
+                bytes.extend_from_slice(&elem_type.to_le_bytes());
                 bytes.extend_from_slice(&(entries.len() as u64).to_le_bytes());
                 for entry in entries {
-                    assert_eq!(value(bytes, entry), 4);
+                    assert_eq!(value(bytes, entry), elem_type);
                 }
                 9
             }
@@ -420,5 +473,42 @@ mod tests {
         let target = GgufFile::open(&target).unwrap();
         let error = DFlashProfile::from_gguf(&draft, &target).unwrap_err();
         assert!(error.to_string().contains("dflash.rope.scaling.factor"));
+    }
+
+    #[test]
+    fn permits_sliding_window_only_when_context_fits_within_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let draft = temp.path().join("draft.gguf");
+        let target = temp.path().join("target.gguf");
+        let mut pattern = vec![MetaValue::Bool(true); 5];
+        pattern.push(MetaValue::Bool(false));
+        gguf(
+            &draft,
+            &[
+                ("general.architecture", MetaValue::Str("dflash".into())),
+                ("dflash.block_count", MetaValue::U32(6)),
+                ("dflash.embedding_length", MetaValue::U32(64)),
+                ("dflash.attention.head_count", MetaValue::U32(2)),
+                ("dflash.attention.head_count_kv", MetaValue::U32(1)),
+                ("dflash.feed_forward_length", MetaValue::U32(128)),
+                (
+                    "dflash.target_layers",
+                    MetaValue::Arr(vec![MetaValue::U32(2), MetaValue::U32(4)]),
+                ),
+                ("tokenizer.ggml.mask_token_id", MetaValue::U32(7)),
+                ("dflash.attention.sliding_window", MetaValue::U32(4096)),
+                (
+                    "dflash.attention.sliding_window_pattern",
+                    MetaValue::Arr(pattern),
+                ),
+            ],
+            None,
+        );
+        gguf(&target, &[], Some((64, 100)));
+        let draft = GgufFile::open(&draft).unwrap();
+        let target = GgufFile::open(&target).unwrap();
+        assert!(DFlashProfile::from_gguf_for_context(&draft, &target, Some(512)).is_ok());
+        assert!(DFlashProfile::from_gguf_for_context(&draft, &target, Some(8192)).is_err());
+        assert!(DFlashProfile::from_gguf(&draft, &target).is_err());
     }
 }
