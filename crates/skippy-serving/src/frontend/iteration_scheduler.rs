@@ -1735,7 +1735,7 @@ impl SchedulerWorker {
             // plan at all the step runs unpriced, as a stage without a step
             // policy runs it, so the stop stays bounded either way.
             let limits = self.batch_limits();
-            let engine = self.capture_engine_facts();
+            let engine = self.capture_engine_facts(&runtime);
             let ran = step_prefix_capture(
                 self.step_planner.as_mut(),
                 &mut runtime,

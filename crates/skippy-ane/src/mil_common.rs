@@ -356,20 +356,36 @@ pub(crate) fn rms_norm(
 ) -> String {
     let mut reduced = shape.to_vec();
     reduced[axis as usize] = 1;
-    // Prescale by an exact power-of-two (`2^-5 = 1/32`) in FP16 before squaring:
-    // keeps `rms_norm` single-pass and 100% native FP16 on ANE (Core ML falls back
-    // to CPU on FP32 casts) while raising the `x^2` overflow ceiling from 256 to 8190.
-    const PRESCALE: f32 = 1.0 / 32.0;
-    let prescale = b.konst_f16(&format!("{name}_prescale"), PRESCALE);
-    let x_scaled = b.mul(x, &prescale, shape, &format!("{name}_x_scaled"));
+    // Dynamic per-vector FP16 max-abs scaling keeps `x_s` in `[-1, 1]` and
+    // `eps_s >= 2^-12` (normal FP16) so zero-padded rows stay finite under FTZ
+    // while avoiding both small-activation underflow and large-activation overflow.
+    let floor_s = f16::from_f32((epsilon_value * 4096.0).sqrt().max(2.0f32.powi(-6))).to_f32();
+    let eps_base = epsilon_value / (floor_s * floor_s);
+    let abs_x = b.abs(x, shape, &format!("{name}_abs"));
+    let max_abs = b.reduce_max(&abs_x, &[axis], true, &reduced, &format!("{name}_max_abs"));
+    let floor_const = b.konst_f16(&format!("{name}_floor_s"), floor_s);
+    let scale = b.maximum(&max_abs, &floor_const, &reduced, &format!("{name}_scale"));
+    let one = b.konst_f16(&format!("{name}_one"), 1.0);
+    let inv_s = b.real_div(&one, &scale, &reduced, &format!("{name}_inv_s"));
+    let x_scaled = b.mul(x, &inv_s, shape, &format!("{name}_x_scaled"));
     let square = b.square(&x_scaled, shape, &format!("{name}_square"));
     let mean = b.reduce_mean(&square, &[axis], true, &reduced, &format!("{name}_mean"));
-    let epsilon = b.konst_f16(
-        &format!("{name}_epsilon"),
-        epsilon_value * PRESCALE * PRESCALE,
+    let floor_ratio = b.mul(
+        &floor_const,
+        &inv_s,
+        &reduced,
+        &format!("{name}_floor_ratio"),
     );
-    let denominator = b.add(&mean, &epsilon, &reduced, &format!("{name}_denominator"));
-    let reciprocal = b.rsqrt(&denominator, 1e-7, &reduced, &format!("{name}_reciprocal"));
+    let floor_ratio_sq = b.square(&floor_ratio, &reduced, &format!("{name}_floor_ratio_sq"));
+    let eps_base_const = b.konst_f16(&format!("{name}_eps_base"), eps_base);
+    let eps_s = b.mul(
+        &eps_base_const,
+        &floor_ratio_sq,
+        &reduced,
+        &format!("{name}_eps_s"),
+    );
+    let denominator = b.add(&mean, &eps_s, &reduced, &format!("{name}_denominator"));
+    let reciprocal = b.rsqrt(&denominator, 0.0, &reduced, &format!("{name}_reciprocal"));
     match weight {
         Some(w) => {
             let normalized = b.mul(&x_scaled, &reciprocal, shape, &format!("{name}_normalized"));
@@ -1044,29 +1060,41 @@ fn encode_q4_lut_tensor(
             }
             maximum = maximum.max(value.abs());
         }
-        let scale = if maximum == 0.0 { 1.0 } else { maximum };
-        s_max = s_max.max(scale);
-        row_scales.push(scale);
-        let inv = 1.0 / scale;
-        normalized.extend(row.iter().map(|&value| (value * inv).clamp(-1.0, 1.0)));
+        if maximum == 0.0 {
+            row_scales.push(0.0);
+            normalized.resize(normalized.len() + input, 0.0);
+        } else {
+            s_max = s_max.max(maximum);
+            row_scales.push(maximum);
+            let inv = 1.0 / maximum;
+            normalized.extend(row.iter().map(|&value| (value * inv).clamp(-1.0, 1.0)));
+        }
     }
 
     // Scale the 16 global LUT entries by the matrix's typical row scale so
     // `conv1x1` runs near true weight magnitude instead of inflating sums by
     // `1 / row_scale` (10-50x) into FP16 overflow before `output_scale`.
-    let lut_scale = if row_scales.is_empty() || s_max == 0.0 {
-        1.0f32
-    } else {
-        let mut sorted = row_scales.clone();
-        sorted.sort_unstable_by(f32::total_cmp);
-        let median = sorted[sorted.len() / 2];
-        let floor_for_fp16_output_scale = s_max / 16_384.0;
-        f16::from_f32(median.max(floor_for_fp16_output_scale).clamp(1e-3, 1.0)).to_f32()
+    let lut_scale = {
+        let mut sorted: Vec<f32> = row_scales.iter().copied().filter(|&s| s > 0.0).collect();
+        if sorted.is_empty() || s_max == 0.0 {
+            1.0f32
+        } else {
+            sorted.sort_unstable_by(f32::total_cmp);
+            let median = sorted[sorted.len() / 2];
+            let floor_for_fp16_output_scale = s_max / 16_384.0;
+            f16::from_f32(median.clamp(1e-3, 1.0).max(floor_for_fp16_output_scale)).to_f32()
+        }
     };
+    if !lut_scale.is_finite() || lut_scale == 0.0 {
+        bail!("fit q4 LUT for {name}: nonfinite or zero LUT scale ({lut_scale})");
+    }
 
     let mut scale_bytes = Vec::with_capacity(output * 2);
     for &row_scale in &row_scales {
         let out_scale = f16::from_f32(row_scale / lut_scale);
+        if !out_scale.is_finite() {
+            bail!("fit q4 LUT for {name}: nonfinite output scale ({row_scale} / {lut_scale})");
+        }
         scale_bytes.extend_from_slice(&out_scale.to_bits().to_le_bytes());
     }
 
@@ -1471,7 +1499,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let pkg = temp.path().join("rms_norm_large.mlpackage");
         let channels = 64usize;
-        let rows = 2usize;
+        let eps = 1e-6f32;
+        let magnitudes = [0.0f32, 5e-3, 1e-2, 1000.0, 4096.0];
+        let rows = magnitudes.len();
 
         let mut b = Block::new();
         let y = super::rms_norm(
@@ -1481,7 +1511,7 @@ mod tests {
             &[1, channels as i64, 1, rows as i64],
             1,
             "normed",
-            1e-6,
+            eps,
         );
         b.outputs = vec![y];
 
@@ -1500,8 +1530,9 @@ mod tests {
         let mut x_arr = vec![0.0f32; channels * rows];
         for c in 0..channels {
             let sign = if c.is_multiple_of(2) { 1.0 } else { -1.0 };
-            x_arr[c * rows] = sign * 1000.0;
-            x_arr[c * rows + 1] = sign * 4096.0;
+            for (r, &mag) in magnitudes.iter().enumerate() {
+                x_arr[c * rows + r] = sign * mag;
+            }
         }
         autoreleasepool(|_| {
             let model = load_ane_model(&compiled, "rms-norm-large").unwrap();
@@ -1524,20 +1555,28 @@ mod tests {
                 "rms-norm-large",
             )
             .unwrap();
-            for (idx, &val) in got.iter().enumerate() {
-                assert!(
-                    val.is_finite(),
-                    "non-finite rms_norm output at {idx}: {val}"
-                );
-                let expected = if (idx / rows).is_multiple_of(2) {
-                    1.0
-                } else {
-                    -1.0
-                };
-                assert!(
-                    (val - expected).abs() < 0.02,
-                    "rms_norm mismatch at {idx}: got {val}, expected {expected}"
-                );
+            for c in 0..channels {
+                let sign = if c.is_multiple_of(2) { 1.0 } else { -1.0 };
+                for (r, &mag) in magnitudes.iter().enumerate() {
+                    let idx = c * rows + r;
+                    let val = got[idx];
+                    assert!(
+                        val.is_finite(),
+                        "non-finite rms_norm output at (c={c}, r={r}, mag={mag}): {val}"
+                    );
+                    if mag == 0.0 {
+                        assert_eq!(
+                            val, 0.0,
+                            "zero-padded rms_norm row must output exact 0.0 at c={c}: got {val}"
+                        );
+                    } else {
+                        let expected = sign * mag / (mag * mag + eps).sqrt();
+                        assert!(
+                            (val - expected).abs() < 0.02,
+                            "rms_norm mismatch at (c={c}, r={r}, mag={mag}): got {val}, expected {expected}"
+                        );
+                    }
+                }
             }
         });
     }
@@ -1705,5 +1744,31 @@ mod tests {
                 "1-pass rms_norm FP16 err too high: {max_err}"
             );
         });
+    }
+
+    #[test]
+    fn encode_q4_lut_tensor_handles_zero_rows_and_large_row_scales() {
+        let input = 8usize;
+        let mut values = vec![0.0f32; 4 * input];
+        // Rows 0 and 1 are all-zero; row 2 is small; row 3 exceeds f16 max.
+        for x in &mut values[2 * input..3 * input] {
+            *x = 0.05;
+        }
+        values[3 * input] = 100_000.0;
+        values[3 * input + 1] = -50_000.0;
+
+        let (_, _, scale_bytes) = super::encode_q4_lut_tensor("w", 4, input, &values).unwrap();
+        let scales: Vec<f32> = scale_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| half::f16::from_le_bytes(c).to_f32())
+            .collect();
+        assert_eq!(scales[0], 0.0, "all-zero row must keep zero output scale");
+        assert_eq!(scales[1], 0.0, "all-zero row must keep zero output scale");
+        assert!(
+            scales.iter().all(|s| s.is_finite()),
+            "all output scales must remain finite f16: {scales:?}"
+        );
     }
 }

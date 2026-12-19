@@ -330,6 +330,7 @@ struct AneLane {
     pending: PendingFeatureQueue,
     slots: Vec<Option<i32>>,
     coreml_state: CoreMlLaneState,
+    state_dirty: bool,
 }
 
 struct LaneSlot {
@@ -780,7 +781,10 @@ impl PendingAneProposal {
 fn clear_lane(lane: &mut AneLane, coreml: &CoreMlModels) {
     lane.pending.clear();
     lane.slots.fill(None);
-    lane.coreml_state = coreml.new_lane_state();
+    if lane.state_dirty {
+        lane.coreml_state = coreml.new_lane_state();
+        lane.state_dirty = false;
+    }
 }
 
 fn truncate_lane(lane: &mut AneLane, truncate_pos: i32) {
@@ -1597,6 +1601,7 @@ impl AneDraft {
                     pending: PendingFeatureQueue::new(),
                     slots: vec![None; context.get()],
                     coreml_state,
+                    state_dirty: false,
                 })
             })
             .collect();
@@ -2434,7 +2439,10 @@ impl AneDraft {
         let batched_result = crate::trace_span("ane.dflash.coreml_predict_batched", || {
             let mut state_refs: Vec<&mut CoreMlLaneState> = active
                 .iter_mut()
-                .map(|(_, lane)| &mut lane.coreml_state)
+                .map(|(_, lane)| {
+                    lane.state_dirty = true;
+                    &mut lane.coreml_state
+                })
                 .collect();
             let batched_buf = &scratch.host.batched_propose[batched_idx.as_usize()];
             let written_refs: Vec<&[usize]> = batched_buf
@@ -2774,6 +2782,7 @@ impl AneDraft {
                 .ingest
                 .as_ref()
                 .context("ANE DFlash ingest scratch missing")?;
+            lane.state_dirty = true;
             self.coreml.predict_ingest(
                 &mut scratch.coreml,
                 &mut lane.coreml_state,
@@ -2877,6 +2886,7 @@ impl AneDraft {
         lane.pending.consume_front(take);
         let predict_res = crate::trace_span("ane.dflash.coreml_predict", || {
             let propose = &scratch.host.propose[bucket_index.as_usize()];
+            lane.state_dirty = true;
             self.coreml.predict(
                 &mut scratch.coreml,
                 &mut lane.coreml_state,
@@ -3081,6 +3091,7 @@ fn build_mock_draft_full(
                 pending: PendingFeatureQueue::new(),
                 slots: vec![None; context.get()],
                 coreml_state,
+                state_dirty: false,
             })
         })
         .collect();
@@ -4196,6 +4207,7 @@ mod runtime_tests {
                     pending: PendingFeatureQueue::new(),
                     slots: vec![None; 8],
                     coreml_state,
+                    state_dirty: false,
                 })
             })
             .collect();
@@ -4231,7 +4243,8 @@ mod runtime_tests {
         // Hold lane checkout while issuing a waiter and a pending clear, then unwind the holder.
         let draft_holder = Arc::clone(&draft);
         let holder = std::thread::spawn(move || {
-            let _checked_out = draft_holder.lanes[0].checkout_blocking(&draft_holder.coreml);
+            let mut checked_out = draft_holder.lanes[0].checkout_blocking(&draft_holder.coreml);
+            checked_out.state_dirty = true;
             draft_holder.clear(0);
             panic!("holder unwinding with pending clear");
         });
@@ -4251,7 +4264,8 @@ mod runtime_tests {
         let panic_off = Arc::clone(&panic_on_new_state);
         let (tx, rx) = std::sync::mpsc::channel();
         let dropper = std::thread::spawn(move || {
-            let checked_out = waiter_draft.lanes[0].checkout_blocking(&waiter_draft.coreml);
+            let mut checked_out = waiter_draft.lanes[0].checkout_blocking(&waiter_draft.coreml);
+            checked_out.state_dirty = true;
             tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(20));
             waiter_draft.clear(0);
@@ -4268,6 +4282,12 @@ mod runtime_tests {
         assert!(dropper.join().is_err());
         panic_off.store(false, Ordering::SeqCst);
         waiter.join().expect("waiter must not deadlock");
+
+        // Once cleaned successfully, subsequent clears must skip new_lane_state().
+        draft.clear(0);
+        panic_on_new_state.store(true, Ordering::SeqCst);
+        draft.clear(0);
+        draft.clear(0);
         Ok(())
     }
 
@@ -4368,6 +4388,7 @@ mod runtime_tests {
                     pending: PendingFeatureQueue::new(),
                     slots: vec![None; context.get()],
                     coreml_state,
+                    state_dirty: false,
                 })
             })
             .collect();

@@ -32,12 +32,20 @@ pub(super) fn step_prefix_capture(
 }
 
 impl SchedulerWorker {
-    pub(super) fn capture_engine_facts(&self) -> skippy_scheduler::step_plan::EngineFacts {
+    pub(super) fn capture_engine_facts(
+        &self,
+        runtime: &RuntimeState,
+    ) -> skippy_scheduler::step_plan::EngineFacts {
         let has_waiting_verify = !self.verifications.is_empty();
         let off_primary_cycling =
             has_waiting_verify || self.direct_sessions.off_primary_speculating() > 0;
         let next_verify_wave_eta = if has_waiting_verify {
             Some(Duration::ZERO)
+        } else if off_primary_cycling {
+            self.direct_sessions
+                .off_primary_queue_eta()
+                .or_else(|| runtime.dflash_off_primary_queue_eta())
+                .and_then(|eta| eta.earliest_remaining.or(eta.ewma_service_time))
         } else {
             None
         };
@@ -87,7 +95,7 @@ impl SchedulerWorker {
                         return true;
                     }
                     let limits = self.batch_limits();
-                    let engine = self.capture_engine_facts();
+                    let engine = self.capture_engine_facts(&runtime);
                     let _ = step_prefix_capture(
                         self.step_planner.as_mut(),
                         &mut runtime,
@@ -104,7 +112,7 @@ impl SchedulerWorker {
     fn advance_prefix_capture(&mut self) -> Option<u64> {
         let mut runtime = try_lock_runtime(&self.runtime)?;
         let limits = self.batch_limits();
-        let engine = self.capture_engine_facts();
+        let engine = self.capture_engine_facts(&runtime);
         step_prefix_capture(
             self.step_planner.as_mut(),
             &mut runtime,

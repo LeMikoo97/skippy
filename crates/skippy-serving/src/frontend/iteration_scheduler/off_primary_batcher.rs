@@ -243,7 +243,15 @@ impl OffPrimaryWaveBatcher {
                 .expect("accepting cohort id present");
             let had_cancel_before = cohort.has_cancel_token();
             let follower_has_cancel = cancel.is_some();
-            cohort.target_b = cohort.target_b.min(target_b).max(2);
+            let next_len = cohort.entries.len() + 1;
+            let min_aligned = job
+                .supported_batch_lanes()
+                .iter()
+                .copied()
+                .filter(|&b| b >= next_len)
+                .min()
+                .unwrap_or(cohort.target_b);
+            cohort.target_b = cohort.target_b.min(target_b.max(min_aligned)).max(2);
             cohort.entries.push(CohortEntry {
                 job,
                 cancel,
@@ -278,12 +286,14 @@ impl OffPrimaryWaveBatcher {
 
         loop {
             let (pruned, ready, has_cancel) = {
+                let closed = state.accepting.get(&group_id) != Some(&cohort_id);
                 let cohort = state
                     .cohorts
                     .get_mut(&cohort_id)
                     .expect("leader owns open cohort");
                 let pruned = cohort.drain_cancelled_followers();
-                let ready = cohort.entries.len() >= cohort.target_b || cohort.leader_cancelled();
+                let ready =
+                    closed || cohort.entries.len() >= cohort.target_b || cohort.leader_cancelled();
                 let has_cancel = cohort.has_cancel_token();
                 (pruned, ready, has_cancel)
             };
@@ -918,5 +928,50 @@ mod tests {
         assert!(!d_leader.is_err() && d_leader.draft_row_count() == 4);
         assert!(!d_healthy.is_err() && d_healthy.draft_row_count() == 4);
         assert_eq!(stats.batch_sizes.lock().unwrap().as_slice(), &[2]);
+    }
+
+    #[test]
+    fn third_follower_with_lower_active_count_keeps_aligned_target_b() {
+        let batcher = Arc::new(OffPrimaryWaveBatcher::with_window(Duration::from_millis(
+            250,
+        )));
+        let stats = Arc::new(MockStats::new());
+
+        let spawn_lane = |seq_id: i32, active_count: usize| {
+            let b = Arc::clone(&batcher);
+            let s = Arc::clone(&stats);
+            thread::spawn(move || {
+                b.execute_with_active_count(
+                    MockDraft {
+                        seq_id,
+                        anchor_position: (seq_id as u64) * 10,
+                        max_drafts: 4,
+                        supported_lanes: vec![2, 4],
+                        group_id: Some(92),
+                        stats: s,
+                        panic_in_batch: false,
+                    }
+                    .into_job(),
+                    None,
+                    active_count,
+                )
+                .unwrap()
+            })
+        };
+
+        let h1 = spawn_lane(1, 4);
+        thread::sleep(Duration::from_millis(10));
+        let h2 = spawn_lane(2, 4);
+        thread::sleep(Duration::from_millis(10));
+        // Cohort size drops 4 -> 3 when 3rd lane joins: must not shrink target_b to 2 and fire a 3-lane batch.
+        let h3 = spawn_lane(3, 3);
+        thread::sleep(Duration::from_millis(10));
+        let h4 = spawn_lane(4, 4);
+
+        for h in [h1, h2, h3, h4] {
+            let d = h.join().unwrap();
+            assert!(!d.is_err() && d.draft_row_count() == 4);
+        }
+        assert_eq!(stats.batch_sizes.lock().unwrap().as_slice(), &[4]);
     }
 }

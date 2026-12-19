@@ -697,6 +697,11 @@ impl SchedulerWorker {
                     return false;
                 }
                 Ok(SchedulerCommand::Verify(operation)) => {
+                    if !self.deferred_commands.is_empty() {
+                        self.deferred_commands
+                            .push_back(SchedulerCommand::Verify(operation));
+                        break;
+                    }
                     self.verifications.push_back(operation);
                     self.prune_cancelled_verifications();
                     (plan, compatible_queued) = self.verify_gather_plan_with_ready();

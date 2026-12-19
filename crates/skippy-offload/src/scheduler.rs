@@ -270,7 +270,7 @@ impl<D: OffloadDevice> OffloadGrant<D> {
     /// Start timing execution once the worker and its profile are ready.
     pub fn start_observation(&mut self) {
         self.shape.program_residency = ProgramResidency::Warm;
-        self.observing_since.get_or_insert_with(Instant::now);
+        self.observing_since = Some(Instant::now());
     }
 
     /// Executes `f` while holding this grant, releasing the slot when `f` returns or unwinds.
@@ -3025,6 +3025,28 @@ mod tests {
         drop(started);
         assert_ne!(scheduler.snapshot().terms, Some(terms_before));
         assert!(scheduler.queue_eta_snapshot().ewma_service_time.is_some());
+
+        let Some(OffloadAssignment::Device(mut direct_started)) = scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(OffloadModelKey::from_name("m3"), MockWorkload::Graph)
+                    .with_program_residency(ProgramResidency::Cold),
+            )
+            .unwrap()
+        else {
+            panic!("expected device grant");
+        };
+        let initial_since = direct_started.observing_since.unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        direct_started.start_observation();
+        assert_eq!(
+            direct_started.shape().program_residency,
+            ProgramResidency::Warm
+        );
+        assert!(
+            direct_started.observing_since.unwrap() > initial_since,
+            "start_observation must reset observing_since even without prior defer_observation"
+        );
+        drop(direct_started);
     }
 
     #[test]

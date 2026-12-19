@@ -331,12 +331,14 @@ fn lut4_graph_emits_per_tensor_lut_and_folds_rms_norms() {
     assert!(lut_op_count > 0, "expected constexpr_lut_to_dense ops");
     assert!(op_types.contains("square"));
     assert!(op_types.contains("rsqrt"));
-    for forbidden in ["abs", "reduce_max", "inverse"] {
-        assert!(
-            !op_types.contains(forbidden),
-            "single-pass rms_norm must not emit {forbidden}"
-        );
-    }
+    assert!(op_types.contains("abs"));
+    assert!(op_types.contains("reduce_max"));
+    assert!(op_types.contains("maximum"));
+    assert!(op_types.contains("real_div"));
+    assert!(
+        !op_types.contains("inverse"),
+        "rms_norm must not emit inverse"
+    );
     for folded_absent in [
         "aux_norm_normalized",
         "ingest_0_attn_norm_normalized",

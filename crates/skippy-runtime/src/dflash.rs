@@ -1330,7 +1330,8 @@ impl DFlashSessionLink {
         // Device rows borrow the current capture buffer. Consume them now;
         // deferred host rows instead own a copy that survives another decode.
         let device_rows = self.uses_device_features;
-        if defer && !device_rows && phase == TargetPhase::Decode && span_count <= MAX_BLOCK_SIZE {
+        if defer && !device_rows && phase == TargetPhase::Decode && span_count <= MAX_BLOCK_SIZE + 1
+        {
             let gathered =
                 self.with_draft(|draft, _| draft.gather_features(first_row, positions, remote));
             match gathered {
@@ -1754,6 +1755,7 @@ impl StageSession {
         };
         link.pending = None;
         link.defer_next_ingest = false;
+        link.capture_paused = false;
         link.with_draft(|draft, seq_id| draft.clear(seq_id));
         link.refresh_ane_generation();
         link.context.cleared(anchor_position);
@@ -1960,18 +1962,40 @@ impl StageSession {
             return;
         }
         let position = self.native_position().ok();
+        self.dflash_after_rewind_to(position);
+    }
+
+    fn dflash_after_rewind_to(&mut self, position: Option<u64>) {
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
         if let Some(pos) = position
-            && link.pending.as_ref().is_some_and(|p| p.end <= pos)
+            && link.pending.is_some()
         {
             if link.reconcile_ane_generation(pos) {
                 return;
             }
-            if link.pending.as_ref().is_some_and(|p| p.end <= pos) {
-                link.bump_generation();
-                return;
+            if let Some(pending) = link.pending.as_mut() {
+                if pending.end <= pos {
+                    link.bump_generation();
+                    return;
+                }
+                let count = pending.positions.len();
+                let start = pending.end.saturating_sub(count as u64);
+                if pos > start && count > 0 && pending.features.len().is_multiple_of(count) {
+                    let keep = usize::try_from(pos - start).unwrap_or(0).min(count);
+                    let stride = pending.features.len() / count;
+                    pending.positions = Arc::from(&pending.positions[..keep]);
+                    pending.features = Arc::from(&pending.features[..keep * stride]);
+                    pending.end = pos;
+                    link.bump_generation();
+                    return;
+                }
+                let truncate_from = pending.truncate_from;
+                link.pending = None;
+                if let Some(from) = truncate_from {
+                    link.context.mark_dirty_from(from);
+                }
             }
         }
         link.flush_pending(position);
@@ -2060,7 +2084,7 @@ impl StageSession {
             #[cfg(not(target_os = "macos"))]
             let is_ane_lane = false;
             let defer_ane =
-                is_ane_lane && entry.accepted_rows > 0 && entry.accepted_rows <= MAX_BLOCK_SIZE;
+                is_ane_lane && entry.accepted_rows > 0 && entry.accepted_rows <= MAX_BLOCK_SIZE + 1;
             let clear_from = if defer_ane {
                 None
             } else {
@@ -2254,6 +2278,7 @@ impl StageSession {
         // The cache is cleared below; held-back rows are moot.
         link.pending = None;
         link.defer_next_ingest = false;
+        link.capture_paused = false;
         link.with_draft(|draft, seq_id| draft.clear(seq_id));
         link.refresh_ane_generation();
         match position {
@@ -2286,6 +2311,7 @@ impl StageSession {
         if let Some(link) = self.dflash.as_mut() {
             link.context.reset_health();
             link.stats = DFlashDraftStats::default();
+            link.capture_paused = false;
         }
         if let Some(split) = self.dflash_split.as_mut() {
             split.rows_dropped = 0;
@@ -3348,6 +3374,85 @@ mod tests {
                 .unwrap();
             assert_eq!(warm_job.draft_row_count(), 2);
             drop(warm_job);
+        }
+
+        #[test]
+        fn capture_paused_resets_on_lane_reuse_and_reset_paths() {
+            let (_dir, _ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+
+            session.dflash_set_capture_paused(true);
+            assert!(session.dflash.as_ref().unwrap().capture_paused);
+            session.dflash_after_replace();
+            assert!(!session.dflash.as_ref().unwrap().capture_paused);
+
+            session.dflash_set_capture_paused(true);
+            session.dflash_reset_health();
+            assert!(!session.dflash.as_ref().unwrap().capture_paused);
+
+            session.dflash_set_capture_paused(true);
+            session.dflash_reset_off_primary_state(0);
+            assert!(!session.dflash.as_ref().unwrap().capture_paused);
+        }
+
+        #[test]
+        fn dflash_after_rewind_trims_deferred_pending_in_host_memory_without_ingesting() {
+            let (_dir, ane, _model, mut sessions) = mock_ane_model_and_sessions(1);
+            let session = &mut sessions[0];
+            seed_fed_context(session, 10);
+
+            {
+                let link = session.dflash.as_mut().unwrap();
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+                    positions: Arc::from([10, 11, 12, 13]),
+                    end: 14,
+                    truncate_from: None,
+                });
+            }
+            let ane_gen_before = ane.lane_generation(0).unwrap();
+            let gen_before = session.dflash.as_ref().unwrap().current_generation();
+
+            // Partial rewind within deferred rows trims host buffer with zero Core ML ingests.
+            session.dflash_after_rewind_to(Some(12));
+            {
+                let link = session.dflash.as_ref().unwrap();
+                assert_eq!(link.stats.ingests, 0);
+                assert_eq!(ane.lane_generation(0).unwrap(), ane_gen_before);
+                assert!(link.current_generation() > gen_before);
+                let pending = link.pending.as_ref().expect("trimmed pending remains");
+                assert_eq!(pending.positions.as_ref(), &[10, 11]);
+                assert_eq!(pending.features.as_ref(), &[1.0, 2.0, 3.0, 4.0]);
+                assert_eq!(pending.end, 12);
+            }
+
+            // Rewind to `start` drops pending completely with zero Core ML ingests or truncates.
+            session.dflash_after_rewind_to(Some(10));
+            {
+                let link = session.dflash.as_ref().unwrap();
+                assert_eq!(link.stats.ingests, 0);
+                assert_eq!(ane.lane_generation(0).unwrap(), ane_gen_before);
+                assert!(link.pending.is_none());
+            }
+
+            // Rewind past `start` with pending `truncate_from` folds dirty mark and truncates backend
+            // without flushing the dropped pending rows.
+            {
+                let link = session.dflash.as_mut().unwrap();
+                link.pending = Some(PendingIngest {
+                    features: Arc::from([9.0, 10.0]),
+                    positions: Arc::from([10]),
+                    end: 11,
+                    truncate_from: Some(8),
+                });
+            }
+            session.dflash_after_rewind_to(Some(10));
+            {
+                let link = session.dflash.as_ref().unwrap();
+                assert_eq!(link.stats.ingests, 0);
+                assert!(link.pending.is_none());
+                assert!(ane.lane_generation(0).unwrap() > ane_gen_before);
+            }
         }
     }
 }

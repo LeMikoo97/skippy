@@ -566,9 +566,7 @@ fn off_primary_peer_exited_wakes_parked_gather_before_timeout() {
 }
 
 #[test]
-fn deferred_execute_runtime_does_not_flush_half_gathered_cohort() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
+fn deferred_execute_runtime_runs_after_prior_verify_and_before_later_verify() {
     let mut worker = worker();
     let (send, receive) = std_mpsc::channel();
     worker.commands = receive;
@@ -591,10 +589,10 @@ fn deferred_execute_runtime_does_not_flush_half_gathered_cohort() {
     ));
     worker.verifications.push_back(operation("lane-1", 4));
 
-    let mutation_ran = Arc::new(AtomicBool::new(false));
-    let lane_ran = Arc::new(AtomicBool::new(false));
-    let m_flag = Arc::clone(&mutation_ran);
-    let l_flag = Arc::clone(&lane_ran);
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let order_m = Arc::clone(&order);
+    let order_l = Arc::clone(&order);
+    let order_v2 = Arc::clone(&order);
 
     send.send(SchedulerCommand::ExecuteRuntime(RuntimeOperation {
         kind: RuntimeOperationKind::Mutation,
@@ -602,7 +600,7 @@ fn deferred_execute_runtime_does_not_flush_half_gathered_cohort() {
         control: None,
         fail: None,
         run: Box::new(move |_| {
-            m_flag.store(true, Ordering::Release);
+            order_m.lock().unwrap().push("mutation");
             RuntimeOperationMetrics::from_compute(Duration::ZERO)
         }),
     }))
@@ -615,27 +613,39 @@ fn deferred_execute_runtime_does_not_flush_half_gathered_cohort() {
             control: None,
             fail: None,
             run: Box::new(move |_| {
-                l_flag.store(true, Ordering::Release);
+                order_l.lock().unwrap().push("lane-mutation");
                 RuntimeOperationMetrics::from_compute(Duration::ZERO)
             }),
         },
     ))
     .unwrap();
-    send.send(SchedulerCommand::Verify(operation("lane-2", 4)))
-        .unwrap();
+    let mut v2 = operation("lane-2", 4);
+    v2.complete = Box::new(move |_, _, _, _| {
+        Box::new(move || {
+            order_v2.lock().unwrap().push("verify-2");
+        })
+    });
+    send.send(SchedulerCommand::Verify(v2)).unwrap();
 
     assert!(worker.coalesce_verifications());
-    assert_eq!(worker.verifications.len(), 2);
-    assert_eq!(worker.deferred_commands.len(), 2);
-    assert!(!mutation_ran.load(Ordering::Acquire));
-    assert!(!lane_ran.load(Ordering::Acquire));
+    assert_eq!(worker.verifications.len(), 1);
+    assert_eq!(worker.deferred_commands.len(), 3);
+    assert!(order.lock().unwrap().is_empty());
 
     worker.run_verification_batch();
     assert!(worker.verifications.is_empty());
     worker.drain_deferred_commands();
     assert!(worker.deferred_commands.is_empty());
-    assert!(mutation_ran.load(Ordering::Acquire));
-    assert!(lane_ran.load(Ordering::Acquire));
+    assert_eq!(
+        order.lock().unwrap().as_slice(),
+        &["mutation", "lane-mutation"]
+    );
+    assert_eq!(worker.verifications.len(), 1);
+    worker.run_verification_batch();
+    assert_eq!(
+        order.lock().unwrap().as_slice(),
+        &["mutation", "lane-mutation", "verify-2"]
+    );
 }
 
 #[test]
@@ -726,6 +736,38 @@ fn coalesce_verifications_does_not_reorder_commands_past_deferred_mutations_and_
         .expect("deferred lane mutation must receive error");
     assert!(err2.is_err());
     assert!(err2.unwrap_err().to_string().contains("worker failed"));
+}
+
+#[test]
+fn capture_engine_facts_populates_off_primary_eta_when_idle_between_waves() {
+    let mut worker = worker();
+    let runtime = worker.runtime.lock().unwrap();
+    worker.direct_sessions.set_off_primary_telemetry(Some(
+        skippy_runtime::OffPrimaryTelemetry::new(Arc::new(|| {
+            Some(skippy_scheduler::OffPrimaryQueueEta {
+                earliest_remaining: Some(Duration::from_millis(7)),
+                ewma_service_time: Some(Duration::from_millis(5)),
+                ..Default::default()
+            })
+        })),
+    ));
+
+    let idle_facts = worker.capture_engine_facts(&runtime);
+    assert!(!idle_facts.off_primary_cycling);
+    assert_eq!(idle_facts.next_verify_wave_eta, None);
+
+    let _cycling = DirectSession::enter(&worker.direct_sessions, DirectRole::OffPrimarySpeculating);
+    let cycling_facts = worker.capture_engine_facts(&runtime);
+    assert!(cycling_facts.off_primary_cycling);
+    assert_eq!(
+        cycling_facts.next_verify_wave_eta,
+        Some(Duration::from_millis(7))
+    );
+
+    worker.verifications.push_back(operation("lane-1", 4));
+    let waiting_facts = worker.capture_engine_facts(&runtime);
+    assert!(waiting_facts.off_primary_cycling);
+    assert_eq!(waiting_facts.next_verify_wave_eta, Some(Duration::ZERO));
 }
 
 #[test]

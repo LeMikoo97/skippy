@@ -54,12 +54,10 @@ impl RuntimeState {
         let layer_end = i32::try_from(self.model_layer_end())?;
         let session = self.session(session_id)?;
         let result = session.import_state(layer_start, layer_end, bytes);
-        if result.is_ok() {
-            let restored_tokens = session
-                .native_position()
-                .ok()
-                .and_then(|pos| usize::try_from(pos).ok())
-                .unwrap_or(0);
+        if result.is_ok()
+            && let Ok(pos) = session.native_position()
+            && let Ok(restored_tokens) = usize::try_from(pos)
+        {
             session.dflash_on_prefix_restore(restored_tokens);
         }
         self.notify_import_outcome(&result);
@@ -201,12 +199,10 @@ impl RuntimeState {
         let layer_end = i32::try_from(self.model_layer_end())?;
         let session = self.session(session_id)?;
         let result = session.import_full_state(layer_start, layer_end, bytes);
-        if result.is_ok() {
-            let restored_tokens = session
-                .native_position()
-                .ok()
-                .and_then(|pos| usize::try_from(pos).ok())
-                .unwrap_or(0);
+        if result.is_ok()
+            && let Ok(pos) = session.native_position()
+            && let Ok(restored_tokens) = usize::try_from(pos)
+        {
             session.dflash_on_prefix_restore(restored_tokens);
         }
         self.notify_import_outcome(&result);

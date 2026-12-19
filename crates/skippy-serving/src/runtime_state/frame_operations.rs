@@ -623,6 +623,13 @@ impl RuntimeState {
         self.model.dflash_off_primary_telemetry()
     }
 
+    pub(crate) fn dflash_off_primary_queue_eta(
+        &self,
+    ) -> Option<skippy_runtime::OffPrimaryQueueEta> {
+        self.dflash_off_primary_telemetry()
+            .and_then(|telemetry| telemetry.queue_eta())
+    }
+
     /// Whether this stage drafts DFlash blocks for a split target.
     pub(crate) fn dflash_drafts(&self) -> bool {
         #[cfg(test)]

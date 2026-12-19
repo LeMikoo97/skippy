@@ -244,16 +244,19 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
     /// ```
     pub fn run_with<T>(
         &self,
-        grant: OffloadGrant<D>,
+        mut grant: OffloadGrant<D>,
         f: impl FnOnce(&mut R, &OffloadGrant<D>) -> T,
     ) -> Result<T, OffloadPoolError> {
         if !Arc::ptr_eq(&self.inner, grant.scheduler_inner()) {
+            grant.defer_observation();
             return Err(OffloadPoolError::WrongScheduler);
         }
         if grant.shape().model != Some(self.model_key) {
+            grant.defer_observation();
             return Err(OffloadPoolError::WrongModel);
         }
         let Some(checkout) = self.checkout_slot() else {
+            grant.defer_observation();
             return Err(OffloadPoolError::Exhausted);
         };
         // Move `checkout` into `grant.run` so the resource returns on return or
@@ -286,7 +289,7 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
                     match word.compare_exchange_weak(
                         mask,
                         mask & !bit,
-                        Ordering::Acquire,
+                        Ordering::AcqRel,
                         Ordering::Relaxed,
                     ) {
                         Ok(_) => {
@@ -317,7 +320,8 @@ impl<D: OffloadDevice, R: Send> OffloadPool<D, R> {
                 }
             }
 
-            let epoch_after = self.return_epoch.load(Ordering::Acquire);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let epoch_after = self.return_epoch.load(Ordering::Relaxed);
             if !contended && epoch_after == epoch_before {
                 return None;
             }
@@ -726,5 +730,46 @@ mod tests {
             THREADS * ITERS_PER_THREAD
         );
         assert_eq!(scheduler.snapshot().active, 0);
+    }
+
+    #[test]
+    fn run_with_early_errors_defer_grant_observation() {
+        let scheduler = test_scheduler(2);
+        let other_scheduler = test_scheduler(2);
+        let pool = scheduler
+            .pool(OffloadModelKey::from_name("m1"), vec![1usize])
+            .unwrap();
+        let terms_before = scheduler.snapshot().terms.unwrap();
+        let other_terms_before = other_scheduler.snapshot().terms.unwrap();
+
+        let wrong_sched_grant = next_grant(&other_scheduler, "m1", ModelConcurrency::Shared);
+        assert_eq!(
+            pool.run_with(wrong_sched_grant, |_, _| ()).err(),
+            Some(OffloadPoolError::WrongScheduler)
+        );
+        assert_eq!(other_scheduler.snapshot().terms, Some(other_terms_before));
+        assert!(
+            other_scheduler
+                .queue_eta_snapshot()
+                .ewma_service_time
+                .is_none()
+        );
+
+        let wrong_model_grant = next_grant(&scheduler, "m2", ModelConcurrency::Shared);
+        assert_eq!(
+            pool.run_with(wrong_model_grant, |_, _| ()).err(),
+            Some(OffloadPoolError::WrongModel)
+        );
+
+        let held = pool.checkout_slot().unwrap();
+        let exhausted_grant = next_grant(&scheduler, "m1", ModelConcurrency::Shared);
+        assert_eq!(
+            pool.run_with(exhausted_grant, |_, _| ()).err(),
+            Some(OffloadPoolError::Exhausted)
+        );
+        drop(held);
+
+        assert_eq!(scheduler.snapshot().terms, Some(terms_before));
+        assert!(scheduler.queue_eta_snapshot().ewma_service_time.is_none());
     }
 }
