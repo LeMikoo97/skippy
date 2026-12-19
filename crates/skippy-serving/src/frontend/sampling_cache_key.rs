@@ -303,7 +303,7 @@ mod tests {
             .samplers
             .swap(0, 1));
         mutation!("reasoning_budget", |sampling: &mut SamplingConfig| {
-            sampling.reasoning_budget = skippy_runtime::ReasoningBudget::Resolved(1024)
+            sampling.reasoning_budget = skippy_runtime::ReasoningBudget::Explicit(1024)
         });
         mutation!("top_logprobs", |sampling: &mut SamplingConfig| {
             sampling.top_logprobs = Some(2)

@@ -534,6 +534,9 @@ pub enum GenerationReasoningBudget {
     Level(GenerationReasoningBudgetLevel),
 }
 
+/// A published reasoning level. A level selects the chat template's own effort
+/// setting; it never chooses a token cap. The serving node applies its
+/// configured reasoning budget to the turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationReasoningBudgetLevel {

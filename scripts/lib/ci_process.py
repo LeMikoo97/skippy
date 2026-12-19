@@ -126,6 +126,7 @@ def stop(child):
     while time.monotonic() < deadline:
         child.poll()
         if not group_alive(child):
+            child.wait(timeout=10)
             return
         time.sleep(0.05)
     force_stop(child)
