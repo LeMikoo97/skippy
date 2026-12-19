@@ -371,7 +371,8 @@ def _parity_pct(metric, arms):
     ref = (arms.get("reference") or {}).get("median")
     if not (_finite_number(cand) and _finite_number(ref) and cand > 0 and ref > 0):
         return None
-    return 100.0 * cand / ref if HEADLINE[metric] == "higher" else 100.0 * ref / cand
+    ratio = 100.0 * cand / ref if HEADLINE[metric] == "higher" else 100.0 * ref / cand
+    return ratio if math.isfinite(ratio) else None
 
 
 def cells(record, mode, *, noise_config=None, series_changes=None, previous_regressions=None,
@@ -454,6 +455,8 @@ def _arm_pair_summary(by_arm):
     cand = float(statistics.median(cand_vals)) if cand_vals else None
     base = float(statistics.median(base_vals)) if base_vals else None
     delta = 100.0 * (cand - base) / base if cand is not None and base is not None and base > 0 else None
+    if delta is not None and not math.isfinite(delta):
+        delta = None
     return {"candidate": cand, "baseline": base, "delta_pct": delta}
 
 

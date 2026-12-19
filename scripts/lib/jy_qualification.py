@@ -228,6 +228,8 @@ def placement(inventory, runner, attempt, source):
 
 BOOKING_NODE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 BOOKING_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+MAX_BOOKING_NODES = 32
+MAX_BOOKING_NOTE_LEN = 500
 
 
 def book_machine(pilot, node, duration_s, note=None, *, require_available=False):
@@ -242,8 +244,8 @@ def book_machine(pilot, node, duration_s, note=None, *, require_available=False)
     if require_available:
         body["require_available"] = True
     if note is not None:
-        if not isinstance(note, str) or not note.strip():
-            raise ValueError("booking note must be a non-empty string")
+        if not isinstance(note, str) or not note.strip() or len(note) > MAX_BOOKING_NOTE_LEN:
+            raise ValueError("booking note must be a non-empty string of at most 500 characters")
         body["note"] = note
     return pilot.api("POST", "/v1/bookings", body)
 
@@ -266,17 +268,17 @@ def book_first_available(pilot, nodes=None, duration_s=None, note=None, *,
             if node not in seen:
                 seen.add(node)
                 candidates.append(node)
+    if len(candidates) > MAX_BOOKING_NODES:
+        raise ValueError(f"booking nodes pool supports at most {MAX_BOOKING_NODES} nodes")
     if selector is not None and not isinstance(selector, dict):
         raise ValueError("booking selector must be a JSON object")
     if not candidates and not selector:
         raise ValueError("at least one node or a non-empty selector is required to acquire a booking")
     if prefer_node is not None and (not isinstance(prefer_node, str) or not BOOKING_NODE.fullmatch(prefer_node)):
         raise ValueError(f"invalid JY prefer_node for booking: {prefer_node!r}")
-    if note is not None and (not isinstance(note, str) or not note.strip()):
-        raise ValueError("booking note must be a non-empty string")
-    body = {"duration_s": duration_s}
-    if require_available:
-        body["require_available"] = True
+    if note is not None and (not isinstance(note, str) or not note.strip() or len(note) > MAX_BOOKING_NOTE_LEN):
+        raise ValueError("booking note must be a non-empty string of at most 500 characters")
+    body = {"duration_s": duration_s, "require_available": require_available}
     if note is not None:
         body["note"] = note
     if candidates:

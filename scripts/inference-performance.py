@@ -372,7 +372,8 @@ def dispatch(evidence):
                 pool = target.get("nodes") or []
                 selector = target.get("selector") or None
                 budget = spec.get("budget") or {}
-                duration_s = int(budget.get("max_duration_s", 18000)) + int(budget.get("grace_s", 300))
+                raw_duration_s = int(budget.get("max_duration_s", 18000)) + int(budget.get("grace_s", 300))
+                duration_s = max(300, min(86400, raw_duration_s))
                 note = f'skippy-inference-performance-{run}-{job["label"]}'
                 if len(pool) == 1 and book_fallback_similar and selector:
                     booked_node, booking_id = book_first_available(
@@ -380,7 +381,7 @@ def dispatch(evidence):
                         selector=selector, prefer_node=prefer_node or pool[0], require_available=True)
                 elif pool:
                     booked_node, booking_id = book_first_available(
-                        pilot, nodes=pool, duration_s=duration_s, note=note,
+                        pilot, nodes=pool, selector=selector, duration_s=duration_s, note=note,
                         prefer_node=prefer_node, require_available=True)
                 elif selector:
                     booked_node, booking_id = book_first_available(
@@ -435,11 +436,16 @@ def dispatch(evidence):
                         entry["id"] = recovered_by_key[entry["idempotency_key"]]
         polling_error = error
     finally:
+        deferred_interrupt = None
         for booking_id in bookings:
             try:
                 release_booking(pilot, booking_id)
             except CONTROLLER_ERRORS as cleanup:
                 print(f"Could not release booking {booking_id}: {cleanup}", file=sys.stderr)
+            except KeyboardInterrupt as interrupt:
+                deferred_interrupt = interrupt
+        if deferred_interrupt is not None and polling_error is None:
+            raise deferred_interrupt
     reports, failures = [], []
     for entry, spec in zip(submissions, plan["jobs"]):
         identifier = entry.get("id")

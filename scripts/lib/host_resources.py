@@ -325,8 +325,36 @@ def _extract_darwin_perf_stats(stats: dict) -> dict | None:
     return result
 
 
+def _iter_ioreg_perf_blocks(text: str):
+    for match in re.finditer(r'"PerformanceStatistics"\s*=\s*\{', text):
+        start = match.end()
+        depth = 1
+        in_quote = False
+        escaped = False
+        for idx in range(start, len(text)):
+            ch = text[idx]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if ch == '"':
+                in_quote = not in_quote
+                continue
+            if in_quote:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    yield text[start:idx]
+                    break
+
+
 def parse_darwin_ioreg_gpu(text: str) -> dict | None:
-    """Parse `ioreg -r -d 1 -c IOAccelerator` (text or XML plist) `PerformanceStatistics`."""
+    """Parse `ioreg [-a] -r -d 1 -c IOAccelerator` (text or XML plist) `PerformanceStatistics`."""
     stripped = text.lstrip()
     if stripped.startswith("<?xml"):
         try:
@@ -341,8 +369,7 @@ def parse_darwin_ioreg_gpu(text: str) -> dict | None:
                     return parsed
         return None
 
-    for match in re.finditer(r'"PerformanceStatistics"\s*=\s*\{([^}]*)\}', text):
-        block = match.group(1)
+    for block in _iter_ioreg_perf_blocks(text):
         stats: dict[str, float | int] = {}
         for key, raw_val in re.findall(r'"([^"]+)"\s*=\s*(-?[0-9]+(?:\.[0-9]+)?)', block):
             try:
@@ -405,7 +432,7 @@ def parse_rocm_smi(use_text: str | None, mem_text: str | None = None) -> dict | 
 
 def _sample_gpu() -> dict | None:
     if sys.platform == "darwin":
-        ioreg_out = _run(["ioreg", "-r", "-d", "1", "-c", "IOAccelerator"])
+        ioreg_out = _run(["ioreg", "-a", "-r", "-d", "1", "-c", "IOAccelerator"])
         return parse_darwin_ioreg_gpu(ioreg_out) if ioreg_out else None
 
     if shutil.which("nvidia-smi"):
@@ -511,6 +538,7 @@ class HostResourceMonitor:
         self._prev_proc_stat: tuple[int, int] | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._stopped = False
         self._thread: threading.Thread | None = None
 
         self._count = 0
@@ -542,7 +570,13 @@ class HostResourceMonitor:
             if self._custom_sampler is not None:
                 snap = self._custom_sampler()
                 return snap if isinstance(snap, dict) else None
-            snap, self._prev_proc_stat = _sample_host_resources_with_stat(self._prev_proc_stat)
+            with self._lock:
+                prev_stat = self._prev_proc_stat
+            snap, curr_stat = _sample_host_resources_with_stat(prev_stat)
+            if curr_stat is not None:
+                with self._lock:
+                    if self._prev_proc_stat is None or curr_stat[1] >= self._prev_proc_stat[1]:
+                        self._prev_proc_stat = curr_stat
             return snap
         except Exception:
             return None
@@ -613,11 +647,23 @@ class HostResourceMonitor:
         return self
 
     def stop(self):
+        with self._lock:
+            if self._stopped:
+                already_stopped = True
+            else:
+                self._stopped = True
+                already_stopped = False
+        if already_stopped:
+            return self.summary()
         self._stop.set()
+        thread_still_alive = False
         if self._thread is not None:
             self._thread.join(timeout=min(3.0, max(1.0, self._interval * 2)))
-            self._thread = None
-        self._record("after")
+            thread_still_alive = self._thread.is_alive()
+            if not thread_still_alive:
+                self._thread = None
+        if not thread_still_alive:
+            self._record("after")
         return self.summary()
 
     def __enter__(self):

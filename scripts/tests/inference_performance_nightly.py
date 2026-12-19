@@ -415,6 +415,17 @@ class NightTests(unittest.TestCase):
             second = json.loads((root / "nightly/nightly.json").read_text(encoding="utf-8"))
             self.assertEqual(second["totals"]["regressions"], 1)
 
+            # Oversized uncompressed nightly.json entry inside a tiny zip is rejected cleanly.
+            oversized_buf = io.BytesIO()
+            with zipfile.ZipFile(oversized_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("nightly.json", b" " * (mod["MAX_NIGHTLY_JSON_BYTES"] + 64))
+            with patch.dict(report_fn.__globals__, lanes=lambda: [LANE],
+                            github=lambda path: artifacts,
+                            github_bytes=lambda path: oversized_buf.getvalue()), patch.dict("os.environ", env):
+                report_fn(root)
+            skipped = json.loads((root / "nightly/nightly.json").read_text(encoding="utf-8"))
+            self.assertEqual(skipped["totals"]["regressions"], 0)
+
 
 class NoiseFloorTests(unittest.TestCase):
     def sample_noise_config(self, **overrides):

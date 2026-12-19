@@ -176,6 +176,39 @@ class NoiseBandTests(unittest.TestCase):
         )
         self.assertEqual(row(unbridged)["verdict"], "unconfirmed")
 
+        # A failed parent lane (or empty-metrics failure) also blocks bridging across runs.
+        cell_id = "metal-mini/qwen35-4b/lanes1/single-short"
+        cell_hist = [
+            {**night(n, 100, profile="nightly-performance"),
+             "configurations": [{"id": cell_id, "workload": WORKLOAD, "outcome": "passed",
+                                 "metrics": [{"workload": WORKLOAD, "metric": "prefill_tok_s",
+                                              "contract_sha256": CONTRACT, "measured": 100}]}]}
+            for n in range(1, 6)
+        ][::-1]
+        cell_base = [{"configuration": cell_id, "workload": WORKLOAD, "metric": "prefill_tok_s",
+                      "contract_sha256": CONTRACT, "value": 100, "source_sha": "a" * 40}]
+        cell_first, cell_saved = apply_baselines(
+            {**night(6, 80, profile="nightly-performance"),
+             "configurations": [{"id": cell_id, "workload": WORKLOAD, "outcome": "passed",
+                                 "metrics": [{"workload": WORKLOAD, "metric": "prefill_tok_s",
+                                              "contract_sha256": CONTRACT, "measured": 80}]}]},
+            cell_base, cell_hist,
+        )
+        self.assertEqual(row(cell_first)["verdict"], "unconfirmed")
+        lane_failed = {
+            **night(7, None, outcome="failed", profile="nightly-performance"),
+            "configurations": [{"id": "metal-mini", "workload": "Controlled metal · macmini-1",
+                                "outcome": "failed", "metrics": []}],
+        }
+        cell_after_fail, _ = apply_baselines(
+            {**night(8, 80, profile="nightly-performance"),
+             "configurations": [{"id": cell_id, "workload": WORKLOAD, "outcome": "passed",
+                                 "metrics": [{"workload": WORKLOAD, "metric": "prefill_tok_s",
+                                              "contract_sha256": CONTRACT, "measured": 80}]}]},
+            cell_saved, [lane_failed, cell_first, *cell_hist],
+        )
+        self.assertEqual(row(cell_after_fail)["verdict"], "unconfirmed")
+
     def test_improvements_require_two_nights_and_promote_conservatively(self):
         published = history(100, 101, 100, 101, 100)
         first, saved = apply_baselines(night(6, 120), baseline(100), published)

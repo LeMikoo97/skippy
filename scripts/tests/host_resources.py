@@ -107,6 +107,16 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(gpu_text["memory_alloc_bytes"], 20 * GIB)
         self.assertIsNone(gpu_text["memory_total_bytes"])
 
+        nested_ioreg = (
+            '+-o AGXAccelerator <class AGXAccelerator>\n'
+            '  {\n'
+            '    "PerformanceStatistics" = {"Nested"={"Inner"=1},"Device Utilization %"=61,'
+            '"In use system memory"=4294967296}\n'
+            '  }\n'
+        )
+        self.assertEqual(hr.parse_darwin_ioreg_gpu(nested_ioreg)["util_pct"], 61.0)
+        self.assertEqual(hr.parse_darwin_ioreg_gpu(nested_ioreg)["memory_used_bytes"], 4 * GIB)
+
         gpu_plist = hr.parse_darwin_ioreg_gpu(DARWIN_IOREG_PLIST)
         self.assertEqual(gpu_plist["util_pct"], 55.0)
         self.assertEqual(gpu_plist["memory_used_bytes"], 8 * GIB)
@@ -189,6 +199,14 @@ class FallbackAndMonitorTests(unittest.TestCase):
             pass
         self.assertIsNone(m.summary())
         self.assertEqual(hr.format_resource_line("empty", None), "resources [empty]: unavailable")
+
+        calls = []
+        with hr.HostResourceMonitor(
+            interval=10.0,
+            sampler=lambda: (calls.append(1) or {"captured_at": "t", "cpu": {}, "memory": {}, "gpu": None}),
+        ) as m2:
+            m2.stop()
+        self.assertEqual(len(calls), 2)
 
 
 class NightlyIntegrationTests(unittest.TestCase):

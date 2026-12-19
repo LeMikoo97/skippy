@@ -294,7 +294,7 @@ def dataset_charts(report):
     if not runs:
         return []
     timeline = [(utc(run["started_at"]), run) for run in reversed(runs)]
-    return history_charts(timeline, METRICS) or run_charts(runs[0], METRICS)
+    return history_charts(timeline, METRICS, report.get("active_baselines") or ()) or run_charts(runs[0], METRICS)
 
 
 def dataset_card(report, charts=None):

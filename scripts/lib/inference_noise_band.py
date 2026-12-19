@@ -67,24 +67,35 @@ def nightly_changes(history, metrics):
 def latest_measurements(history, metrics):
     """Return the newest prior observation per series as (contract_sha256, measured, source_sha).
 
-    Scans newest-first per key; a failed configuration or missing measurement
-    records (None, None, None) so failures cannot bridge confirmation.
+    Scans newest-first per key; a failed configuration (including a failed parent
+    lane configuration) or missing measurement records (None, None, None) so
+    failures cannot bridge confirmation across runs.
     """
     latest = {}
+    failed_ids = set()
+    failed_prefixes = ()
     for run in history:
         source_sha = run.get("source_sha")
+        run_failed_ids = set()
         for config in run["configurations"]:
+            cid = config["id"]
             passed = config["outcome"] == "passed"
+            blocked = not passed or cid in failed_ids or cid.startswith(failed_prefixes)
+            if not passed:
+                run_failed_ids.add(cid)
             for row in config["metrics"]:
                 if row["metric"] not in metrics:
                     continue
-                key = (config["id"], row["workload"], row["metric"])
+                key = (cid, row["workload"], row["metric"])
                 if key in latest:
                     continue
-                if not passed or row["measured"] is None:
+                if blocked or row["measured"] is None:
                     latest[key] = (None, None, None)
                 else:
                     latest[key] = (row.get("contract_sha256"), row["measured"], source_sha)
+        if run_failed_ids:
+            failed_ids.update(run_failed_ids)
+            failed_prefixes = tuple(f"{cid}/" for cid in failed_ids)
     return latest
 
 

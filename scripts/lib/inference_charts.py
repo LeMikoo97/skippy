@@ -143,15 +143,24 @@ def run_charts(run, metrics):
     return charts
 
 
-def baseline_after(row):
-    if row.get("baseline_update") in ("seeded", "promoted"):
-        return row.get("promoted_value", row["measured"])
+def baseline_after(row, next_reference=None, active_baseline=None):
+    update = row.get("baseline_update")
+    if update == "seeded":
+        return row["measured"]
+    if update == "promoted":
+        if "promoted_value" in row:
+            return row["promoted_value"]
+        if next_reference is not None:
+            return next_reference
+        if active_baseline is not None:
+            return active_baseline
+        return row["measured"]
     if row.get("reference"):
         return row["reference"]["value"]
     return None
 
 
-def history_charts(timeline, metrics):
+def history_charts(timeline, metrics, active_baselines=()):
     """Build one timeline per headline metric from recent published runs."""
     cutoff = timeline[-1][0] - timedelta(days=HISTORY_DAYS)
     window = [(date, run) for date, run in timeline if date >= cutoff]
@@ -160,6 +169,10 @@ def history_charts(timeline, metrics):
         for key, row in observations(run):
             series.setdefault(key, {})[index] = row
     series = {key: matching_history(points) for key, points in series.items()}
+    saved = {
+        (item["workload"], item["configuration"], item["metric"]): item
+        for item in (active_baselines or ())
+    }
 
     charts = []
     for metric in CHART_METRICS:
@@ -170,9 +183,10 @@ def history_charts(timeline, metrics):
         selected = max(matches, key=lambda item: (item[0], item[1]), default=None)
         if selected is None or selected[0] < 2:
             continue
-        _, (workload, config, _), points = selected
+        _, key, points = selected
+        workload, config, _ = key
         title, unit = metrics[metric]
-        dates, values, baseline, verdicts = history_values(window, points)
+        dates, values, baseline, verdicts = history_values(window, points, saved.get(key))
         charts.append(HistoryChart(
             title, unit, dates, values, baseline, verdicts,
             f"{configuration_label(config)} · {workload_label(workload)}",
@@ -191,13 +205,28 @@ def matching_history(points):
     return {index: row for index, row in points.items() if index > boundary}
 
 
-def history_values(window, points):
+def history_values(window, points, saved_entry=None):
     dates, values, baseline, verdicts = [], [], [], []
+    ordered_indices = sorted(points)
     active = None
     for index, (date, _) in enumerate(window):
         row = points.get(index)
         measured = None if row is None else row["measured"]
-        updated = None if row is None else baseline_after(row)
+        updated = None
+        if row is not None:
+            next_ref = next(
+                (points[later]["reference"]["value"]
+                 for later in ordered_indices
+                 if later > index and points[later].get("reference")),
+                None,
+            )
+            saved_val = (
+                saved_entry["value"]
+                if (saved_entry is not None
+                    and saved_entry.get("contract_sha256") == row.get("contract_sha256"))
+                else None
+            )
+            updated = baseline_after(row, next_reference=next_ref, active_baseline=saved_val)
         if updated is not None:
             active = updated
         dates.append(date)

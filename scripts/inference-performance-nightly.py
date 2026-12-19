@@ -19,6 +19,8 @@ from lib.performance_nightly import (WORKFLOW, compared, evidence, extract_night
 
 REPO = "Mesh-LLM/skippy"
 ARTIFACT_PREFIX = "nightly-inference-performance-"
+MAX_ARTIFACT_ZIP_BYTES = 16 * 1024 * 1024
+MAX_NIGHTLY_JSON_BYTES = 16 * 1024 * 1024
 HOW = {"commits": "the commit the last successful nightly measured",
        "noise": "the same commit: an A/A run that measures the spread of two equal builds",
        "unchanged": "the same commit: main has not moved since the last successful nightly"}
@@ -30,9 +32,20 @@ def github(path):
 
 
 def github_bytes(path):
-    env = {**os.environ, "GH_TOKEN": os.environ["GH_TOKEN"]}
-    result = subprocess.run(["gh", "api", path], env=env, capture_output=True, check=True)
-    return result.stdout
+    return command(["gh", "api", path], timeout=60, overrides={"GH_TOKEN": os.environ["GH_TOKEN"]},
+                   capture_stdout=True, limit=MAX_ARTIFACT_ZIP_BYTES, raw=True)
+
+
+def _read_nightly_json_from_zip(archive):
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        info = zf.getinfo("nightly.json")
+        if info.file_size > MAX_NIGHTLY_JSON_BYTES:
+            raise ValueError(f"nightly.json exceeds {MAX_NIGHTLY_JSON_BYTES} bytes ({info.file_size})")
+        with zf.open(info) as stream:
+            raw = stream.read(MAX_NIGHTLY_JSON_BYTES + 1)
+    if len(raw) > MAX_NIGHTLY_JSON_BYTES:
+        raise ValueError(f"nightly.json uncompressed payload exceeds {MAX_NIGHTLY_JSON_BYTES} bytes")
+    return json.loads(raw.decode("utf-8"))
 
 
 def fetch_prior_reports(current_run_id):
@@ -76,9 +89,11 @@ def fetch_prior_reports(current_run_id):
     reports = []
     for artifact in selected:
         try:
+            size = artifact.get("size_in_bytes")
+            if isinstance(size, int) and size > MAX_ARTIFACT_ZIP_BYTES:
+                raise ValueError(f"artifact zip exceeds {MAX_ARTIFACT_ZIP_BYTES} bytes ({size})")
             archive = github_bytes(f'repos/{REPO}/actions/artifacts/{artifact["id"]}/zip')
-            with zipfile.ZipFile(io.BytesIO(archive)) as zf:
-                payload = json.loads(zf.read("nightly.json").decode("utf-8"))
+            payload = _read_nightly_json_from_zip(archive)
             if payload.get("schema_version") == 1 and isinstance(payload.get("lanes"), list):
                 reports.append(payload)
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as error:

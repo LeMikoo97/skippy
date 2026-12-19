@@ -548,6 +548,15 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(release_booking(pilot, "bkg_123"))
         self.assertFalse(release_booking(pilot, "bkg_123"))
 
+        opt_out = Mock()
+        opt_out.api.return_value = {"id": "bkg_opt", "node": "macmini-a"}
+        book_first_available(opt_out, ["macmini-a"], 3600, require_available=False)
+        self.assertEqual(opt_out.api.call_args.args[2]["require_available"], False)
+        with self.assertRaises(ValueError):
+            book_first_available(opt_out, [f"node-{i}" for i in range(33)], 3600)
+        with self.assertRaises(ValueError):
+            book_first_available(opt_out, ["macmini-a"], 3600, note="x" * 501)
+
         busy = Mock()
         busy.api.side_effect = PilotHTTPError(
             "/v1/bookings", 409,
@@ -668,6 +677,42 @@ class ControllerTests(unittest.TestCase):
         }))
         self.assertEqual(fb_pilot.api.call_args_list[1].args[2]["spec"]["target"]["nodes"], ["macmini-d"])
         self.assertEqual(fb_pilot.api.call_args_list[2].args, ("DELETE", "/v1/bookings/bkg_fb"))
+
+        # Pool + selector forwards both `nodes` and `selector` so bookings never claim a host `POST /v1/jobs` rejects.
+        pool_sel_dir = self.root / "pool-with-selector"
+        pool_sel_dir.mkdir()
+        sized_selector = {**selector, "memory": {"system_gib": {"min": 96}}}
+        write_json(pool_sel_dir / "plan.json", {
+            "pull_requests": {},
+            "jobs": [{
+                "label": "pool",
+                "spec": {
+                    "target": {"executor": "lab", "num_nodes": 1,
+                               "nodes": ["macmini-64", "macmini-128"], "selector": sized_selector},
+                    "budget": {"max_duration_s": 18000, "grace_s": 300},
+                },
+            }],
+        })
+        ps_pilot = Mock()
+        ps_pilot.api.side_effect = [
+            {"id": "bkg_ps", "node": "macmini-128"},
+            {"id": "job_ps", "status": "queued"},
+            {},
+        ]
+        with (patch.dict(dispatch.__globals__, Pilot=lambda: ps_pilot,
+                         wait=Mock(return_value={"id": "job_ps", "status": "succeeded"}),
+                         collect=Mock(return_value="ok")),
+              patch.dict("os.environ", {"BOOK": "true"})):
+            dispatch(pool_sel_dir)
+        self.assertEqual(ps_pilot.api.call_args_list[0].args, ("POST", "/v1/bookings", {
+            "duration_s": 18300,
+            "require_available": True,
+            "note": "skippy-inference-performance-local-1-pool",
+            "nodes": ["macmini-64", "macmini-128"],
+            "selector": sized_selector,
+        }))
+        self.assertEqual(ps_pilot.api.call_args_list[1].args[2]["spec"]["target"]["nodes"], ["macmini-128"])
+        self.assertEqual(ps_pilot.api.call_args_list[2].args, ("DELETE", "/v1/bookings/bkg_ps"))
 
         root = Path(__file__).resolve().parents[2]
         perf_wf = (root / ".github/workflows/inference-performance.yml").read_text(encoding="utf-8")
