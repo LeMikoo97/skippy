@@ -21,6 +21,7 @@ use objc2_foundation::{NSArray, NSNumber, NSString};
 
 use super::super::profile::DFlashProfile;
 use super::super::{BucketRows, ContextSize};
+use crate::AneRunnerPoolCapacity;
 use crate::coreml_common::{
     ReusableArray, build_input_provider, build_output_options, load_ane_function, provider_ref,
     validate_input_shapes,
@@ -336,7 +337,7 @@ impl CoreMlModels {
     pub(super) fn open(
         path: &Path,
         lanes: usize,
-        runner_pool_capacity: usize,
+        runner_pool_capacity: AneRunnerPoolCapacity,
         context: ContextSize,
         bucket_specs: &[ProposeBucketSpec],
         ingest_rows: Option<usize>,
@@ -345,7 +346,8 @@ impl CoreMlModels {
         profile: &DFlashProfile,
     ) -> Result<(Self, Vec<CoreMlExecScratch>, Vec<CoreMlLaneState>)> {
         let context = context.get();
-        if lanes == 0 || runner_pool_capacity == 0 || bucket_specs.is_empty() {
+        let runner_pool_capacity = runner_pool_capacity.get();
+        if lanes == 0 || bucket_specs.is_empty() {
             bail!("invalid ANE draft model dimensions");
         }
         let _ = profile
@@ -558,11 +560,11 @@ impl CoreMlModels {
     pub(super) fn from_mock(
         mock: MockCoreMlModels,
         lanes: usize,
-        runner_pool_capacity: usize,
+        runner_pool_capacity: AneRunnerPoolCapacity,
     ) -> (Self, Vec<CoreMlExecScratch>, Vec<CoreMlLaneState>) {
         let models = Self::Mock(mock);
         let states = (0..lanes).map(|_| models.new_lane_state()).collect();
-        let scratches = (0..runner_pool_capacity.max(1))
+        let scratches = (0..runner_pool_capacity.get())
             .map(|_| CoreMlExecScratch {
                 propose: Vec::new(),
                 batched_propose: Vec::new(),
@@ -1992,6 +1994,57 @@ mod tests {
         residency.invalidate();
         residency.dirty_slots_for(&cleared_b, &mut dirty);
         assert_eq!(dirty, (0..context).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn batched_slot_residency_tracks_runner0_to_runner1_to_runner0_and_clear_invalidation() {
+        let context = 8;
+        let new_state = || CoreMlLaneState {
+            id: NEXT_LANE_STATE_ID.fetch_add(1, Ordering::Relaxed),
+            next_version: 1,
+            slot_versions: vec![0; context],
+            state: None,
+        };
+        let sync_in = |res: &mut BatchedSlotResidency, lane: &CoreMlLaneState| {
+            res.lane_state_id = Some(lane.id);
+            res.synced_versions.copy_from_slice(&lane.slot_versions);
+        };
+        let batched_write =
+            |res: &mut BatchedSlotResidency, lane: &mut CoreMlLaneState, slots: &[usize]| {
+                let ver = lane.mark_written(slots);
+                for &slot in slots {
+                    res.synced_versions[slot] = ver;
+                }
+            };
+
+        let mut runner0 = BatchedSlotResidency::new(context);
+        let mut runner1 = BatchedSlotResidency::new(context);
+        let mut lane = new_state();
+        let mut dirty = Vec::new();
+
+        // Step 1 on Runner 0: writes slots [0, 1].
+        runner0.dirty_slots_for(&lane, &mut dirty);
+        assert!(dirty.is_empty());
+        sync_in(&mut runner0, &lane);
+        batched_write(&mut runner0, &mut lane, &[0, 1]);
+
+        // Step 2 migrates to Runner 1: must sync [0, 1] in, then overwrites slot 1 (post-truncate) and writes slot 2.
+        runner1.dirty_slots_for(&lane, &mut dirty);
+        assert_eq!(dirty, vec![0, 1]);
+        sync_in(&mut runner1, &lane);
+        batched_write(&mut runner1, &mut lane, &[1, 2]);
+
+        // Step 3 returns to Runner 0: slot 0 is still current, slots [1, 2] must sync in (no stale KV).
+        runner0.dirty_slots_for(&lane, &mut dirty);
+        assert_eq!(dirty, vec![1, 2]);
+        sync_in(&mut runner0, &lane);
+
+        // Clearing the lane allocates a fresh state ID with zeroed versions; returning to Runner 0
+        // must resync every previously populated slot [0, 1, 2].
+        let cleared_lane = new_state();
+        assert_ne!(cleared_lane.id, lane.id);
+        runner0.dirty_slots_for(&cleared_lane, &mut dirty);
+        assert_eq!(dirty, vec![0, 1, 2]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ mod types;
 #[cfg(target_os = "macos")]
 mod runtime;
 
-pub use crate::AnePoolConfig;
+pub use crate::{AnePoolConfig, AnePoolPolicy, AneRunnerPoolCapacity, AppleSiliconChipClass};
 pub use gguf_rows::{GgufOutputHeadProjector, OutputHeadProjector};
 #[cfg(all(target_os = "macos", feature = "conversion"))]
 pub use runtime::PairedGguf;

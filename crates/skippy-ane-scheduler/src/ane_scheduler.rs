@@ -9,12 +9,12 @@ use std::{
     time::Duration,
 };
 
-pub use skippy_offload::OffloadQueueEta;
 use skippy_offload::{
     OffloadAssignment, OffloadCostModel, OffloadDecision, OffloadGrant, OffloadHintGuard,
     OffloadPolicy, OffloadPool, OffloadPoolError, OffloadPoolOutcome, OffloadPoolRunError,
     OffloadRequest, OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig, OffloadView,
 };
+pub use skippy_offload::{OffloadQueueEta, RunnerAffinity};
 
 pub use crate::ane_plan::{
     ActiveDispatch, AneCostModel, AneCostSource, AneCostTerms, AneCostUnits, AneHint, AneHintEta,
@@ -225,8 +225,19 @@ impl<R: Send> AnePool<R> {
         grant: AneGrant,
         f: impl FnOnce(&mut R, &AneGrant) -> T,
     ) -> Result<T, AnePoolError> {
-        self.0
-            .run_with(grant.0, |r, g| f(r, AneGrant::from_offload_ref(g)))
+        self.run_with_affinity(grant, None, f)
+    }
+
+    /// Like [`Self::run_with`], preferring the slot selected by `affinity` when free.
+    pub fn run_with_affinity<T>(
+        &self,
+        grant: AneGrant,
+        affinity: Option<RunnerAffinity>,
+        f: impl FnOnce(&mut R, &AneGrant) -> T,
+    ) -> Result<T, AnePoolError> {
+        self.0.run_with_affinity(grant.0, affinity, |r, g| {
+            f(r, AneGrant::from_offload_ref(g))
+        })
     }
 
     /// Blocks until [`AneScheduler`] admits `request` (or sheds to CPU fallback)

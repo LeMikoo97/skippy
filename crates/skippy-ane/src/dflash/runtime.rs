@@ -2,11 +2,17 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
+#[cfg(not(feature = "ane-scheduler"))]
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+#[cfg(not(feature = "ane-scheduler"))]
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(not(feature = "ane-scheduler"))]
+use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(any(test, not(feature = "ane-scheduler")))]
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,13 +22,15 @@ use serde::Deserialize;
 #[cfg(feature = "ane-scheduler")]
 use skippy_ane_scheduler::ane_scheduler::{
     AneAssignment, AneCostUnits, AneGrant, AneModelKey, AnePool, AnePriority, AneRequest,
-    AneScheduleError, AneScheduler, AneWorkload,
+    AneScheduleError, AneScheduler, AneWorkload, RunnerAffinity,
 };
 
 use super::gguf_rows::{GgufOutputHeadProjector, GgufRowMatrix, OutputHeadProjector};
 use super::profile::DFlashProfile;
-use super::types::{AtomicLaneGeneration, BucketRows, ContextSize, LaneGeneration};
+use super::types::{BucketRows, ContextSize, LaneGeneration};
 use crate::AnePoolConfig;
+#[cfg(test)]
+use crate::AneRunnerPoolCapacity;
 
 #[path = "coreml.rs"]
 mod coreml;
@@ -333,241 +341,476 @@ struct AneLane {
     state_dirty: bool,
 }
 
-struct LaneSlot {
-    ptr: AtomicPtr<AneLane>,
-    generation: AtomicLaneGeneration,
-    pending_clear: AtomicBool,
-    pending_truncate: AtomicI32,
-    waiters: AtomicUsize,
-    wait_lock: Mutex<()>,
-    wait_cv: Condvar,
-}
+mod lane_slots {
+    use std::ops::{Deref, DerefMut};
+    use std::ptr::{self, NonNull};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
 
-// SAFETY: `ptr` uniquely owns one heap-allocated `AneLane` when non-null and grants
-// `&mut AneLane` to at most one caller at a time.
-unsafe impl Send for LaneSlot {}
+    #[cfg(feature = "ane-scheduler")]
+    use skippy_ane_scheduler::ane_scheduler::RunnerAffinity;
 
-// SAFETY: Concurrent callers claim `ptr` atomically, coordinate wait/wake with
-// `waiters`/`wait_lock`/`wait_cv`, and coalesce non-blocking clears/truncates via
-// atomic pending flags drained on checkout/drop.
-unsafe impl Sync for LaneSlot {}
+    use super::super::types::{AtomicLaneGeneration, LaneGeneration};
+    use super::coreml::{CoreMlLaneState, CoreMlModels};
+    use super::{AneLane, PendingFeatureQueue, WaiterGuard, clear_lane, truncate_lane};
 
-struct CheckedOutLane<'a> {
-    slot: &'a LaneSlot,
-    coreml: &'a CoreMlModels,
-    ptr: NonNull<AneLane>,
-}
-
-impl Deref for CheckedOutLane<'_> {
-    type Target = AneLane;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: `ptr` was atomically taken from `slot.ptr`, giving exclusive access.
-        unsafe { self.ptr.as_ref() }
+    struct LaneSlot {
+        ptr: AtomicPtr<AneLane>,
+        generation: AtomicLaneGeneration,
+        pending_clear: AtomicBool,
+        pending_truncate: AtomicI32,
+        waiters: AtomicUsize,
+        wait_lock: Mutex<()>,
+        wait_cv: Condvar,
     }
-}
 
-impl DerefMut for CheckedOutLane<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: `ptr` was atomically taken from `slot.ptr` and `&mut self` is unique.
-        unsafe { self.ptr.as_mut() }
+    // SAFETY: `ptr` uniquely owns one heap-allocated `AneLane` when non-null and grants
+    // `&mut AneLane` to at most one caller at a time.
+    unsafe impl Send for LaneSlot {}
+
+    // SAFETY: Concurrent callers claim `ptr` atomically, coordinate wait/wake with
+    // `waiters`/`wait_lock`/`wait_cv`, and coalesce non-blocking clears/truncates via
+    // atomic pending flags drained on checkout/drop.
+    unsafe impl Sync for LaneSlot {}
+
+    pub(super) struct CheckedOutLane<'a> {
+        slot: &'a LaneSlot,
+        coreml: &'a CoreMlModels,
+        ptr: NonNull<AneLane>,
     }
-}
 
-impl Drop for CheckedOutLane<'_> {
-    fn drop(&mut self) {
-        struct NotifyWaiters<'a>(&'a LaneSlot);
+    impl Deref for CheckedOutLane<'_> {
+        type Target = AneLane;
 
-        impl Drop for NotifyWaiters<'_> {
-            fn drop(&mut self) {
-                if self.0.waiters.load(Ordering::SeqCst) > 0 {
-                    let _guard = self
-                        .0
-                        .wait_lock
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    self.0.wait_cv.notify_all();
+        fn deref(&self) -> &Self::Target {
+            // SAFETY: `ptr` was atomically taken from `slot.ptr`, giving exclusive access.
+            unsafe { self.ptr.as_ref() }
+        }
+    }
+
+    impl DerefMut for CheckedOutLane<'_> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            // SAFETY: `ptr` was atomically taken from `slot.ptr` and `&mut self` is unique.
+            unsafe { self.ptr.as_mut() }
+        }
+    }
+
+    impl Drop for CheckedOutLane<'_> {
+        fn drop(&mut self) {
+            struct NotifyWaiters<'a>(&'a LaneSlot);
+
+            impl Drop for NotifyWaiters<'_> {
+                fn drop(&mut self) {
+                    if self.0.waiters.load(Ordering::SeqCst) > 0 {
+                        let _guard = self
+                            .0
+                            .wait_lock
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        self.0.wait_cv.notify_all();
+                    }
                 }
             }
-        }
 
-        let _notify = NotifyWaiters(self.slot);
-        // Preserve Dekker ordering: store `ptr` with `SeqCst` before draining or
-        // reading `waiters` in `NotifyWaiters`.
-        self.slot.ptr.store(self.ptr.as_ptr(), Ordering::SeqCst);
-        if std::thread::panicking() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _notify = NotifyWaiters(self.slot);
+            // Preserve Dekker ordering: store `ptr` with `SeqCst` before draining or
+            // reading `waiters` in `NotifyWaiters`.
+            self.slot.ptr.store(self.ptr.as_ptr(), Ordering::SeqCst);
+            if std::thread::panicking() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.slot.drain_pending(self.coreml);
+                }));
+            } else {
                 self.slot.drain_pending(self.coreml);
-            }));
-        } else {
-            self.slot.drain_pending(self.coreml);
-        }
-    }
-}
-
-impl LaneSlot {
-    fn new(lane: AneLane) -> Self {
-        Self {
-            ptr: AtomicPtr::new(Box::into_raw(Box::new(lane))),
-            generation: AtomicLaneGeneration::new(LaneGeneration::ZERO),
-            pending_clear: AtomicBool::new(false),
-            pending_truncate: AtomicI32::new(i32::MAX),
-            waiters: AtomicUsize::new(0),
-            wait_lock: Mutex::new(()),
-            wait_cv: Condvar::new(),
-        }
-    }
-
-    fn generation(&self) -> LaneGeneration {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    fn has_pending(&self) -> bool {
-        self.pending_clear.load(Ordering::SeqCst)
-            || self.pending_truncate.load(Ordering::SeqCst) < i32::MAX
-    }
-
-    fn apply_pending(&self, lane: &mut AneLane, coreml: &CoreMlModels) {
-        if !self.has_pending() {
-            return;
-        }
-        let (clear, truncate_pos) = {
-            let _guard = self
-                .wait_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let clear = self.pending_clear.swap(false, Ordering::AcqRel);
-            let truncate_pos = self.pending_truncate.swap(i32::MAX, Ordering::AcqRel);
-            (clear, truncate_pos)
-        };
-        if clear {
-            clear_lane(lane, coreml);
-        } else if truncate_pos < i32::MAX {
-            truncate_lane(lane, truncate_pos);
-        }
-    }
-
-    fn try_checkout<'a>(&'a self, coreml: &'a CoreMlModels) -> Option<CheckedOutLane<'a>> {
-        let ptr = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::AcqRel))?;
-        let mut checked_out = CheckedOutLane {
-            slot: self,
-            coreml,
-            ptr,
-        };
-        self.apply_pending(&mut checked_out, coreml);
-        Some(checked_out)
-    }
-
-    fn checkout_blocking<'a>(&'a self, coreml: &'a CoreMlModels) -> CheckedOutLane<'a> {
-        if let Some(checked_out) = self.try_checkout(coreml) {
-            return checked_out;
-        }
-        let _waiter = WaiterGuard::enter(&self.waiters);
-        let mut guard = self
-            .wait_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let ptr = loop {
-            if let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::SeqCst)) {
-                break ptr;
             }
-            guard = self
-                .wait_cv
-                .wait(guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        };
-        drop(guard);
-        let mut checked_out = CheckedOutLane {
-            slot: self,
-            coreml,
-            ptr,
-        };
-        self.apply_pending(&mut checked_out, coreml);
-        checked_out
+        }
     }
 
-    fn drain_pending(&self, coreml: &CoreMlModels) {
-        struct PtrGuard<'a> {
-            slot: &'a LaneSlot,
-            ptr: NonNull<AneLane>,
-        }
-
-        impl Drop for PtrGuard<'_> {
-            fn drop(&mut self) {
-                self.slot.ptr.store(self.ptr.as_ptr(), Ordering::SeqCst);
+    impl LaneSlot {
+        fn new(lane: AneLane) -> Self {
+            Self {
+                ptr: AtomicPtr::new(Box::into_raw(Box::new(lane))),
+                generation: AtomicLaneGeneration::new(LaneGeneration::ZERO),
+                pending_clear: AtomicBool::new(false),
+                pending_truncate: AtomicI32::new(i32::MAX),
+                waiters: AtomicUsize::new(0),
+                wait_lock: Mutex::new(()),
+                wait_cv: Condvar::new(),
             }
         }
 
-        while self.has_pending() {
-            let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::AcqRel)) else {
+        fn generation(&self) -> LaneGeneration {
+            self.generation.load(Ordering::Acquire)
+        }
+
+        fn bump_generation(&self) {
+            self.generation.fetch_next(Ordering::AcqRel);
+        }
+
+        fn has_pending(&self) -> bool {
+            self.pending_clear.load(Ordering::SeqCst)
+                || self.pending_truncate.load(Ordering::SeqCst) < i32::MAX
+        }
+
+        fn apply_pending(&self, lane: &mut AneLane, coreml: &CoreMlModels) {
+            if !self.has_pending() {
                 return;
+            }
+            let (clear, truncate_pos) = {
+                let _guard = self
+                    .wait_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let clear = self.pending_clear.swap(false, Ordering::AcqRel);
+                let truncate_pos = self.pending_truncate.swap(i32::MAX, Ordering::AcqRel);
+                (clear, truncate_pos)
             };
-            let mut guard = PtrGuard { slot: self, ptr };
-            // SAFETY: `ptr` was atomically taken from `self.ptr`, giving exclusive access.
-            unsafe { self.apply_pending(guard.ptr.as_mut(), coreml) };
-            drop(guard);
-        }
-    }
-
-    fn truncate(&self, position: i32, coreml: &CoreMlModels) {
-        {
-            let _guard = self
-                .wait_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.pending_truncate.fetch_min(position, Ordering::SeqCst);
-            self.generation.fetch_next(Ordering::SeqCst);
-        }
-        drop(self.try_checkout(coreml));
-    }
-
-    fn clear(&self, coreml: &CoreMlModels) {
-        {
-            let _guard = self
-                .wait_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.pending_clear.store(true, Ordering::SeqCst);
-            self.generation.fetch_next(Ordering::SeqCst);
-        }
-        drop(self.try_checkout(coreml));
-    }
-
-    fn clear_if_generation(&self, expected: LaneGeneration, coreml: &CoreMlModels) {
-        if self.generation() != expected {
-            return;
-        }
-        let mut lane = self.checkout_blocking(coreml);
-        {
-            let _guard = self
-                .wait_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self
-                .generation
-                .compare_exchange(
-                    expected,
-                    expected.next(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                return;
+            if clear {
+                clear_lane(lane, coreml);
+            } else if truncate_pos < i32::MAX {
+                truncate_lane(lane, truncate_pos);
             }
         }
-        clear_lane(&mut lane, coreml);
+
+        fn try_checkout<'a>(&'a self, coreml: &'a CoreMlModels) -> Option<CheckedOutLane<'a>> {
+            let ptr = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::AcqRel))?;
+            let mut checked_out = CheckedOutLane {
+                slot: self,
+                coreml,
+                ptr,
+            };
+            self.apply_pending(&mut checked_out, coreml);
+            Some(checked_out)
+        }
+
+        fn checkout_blocking<'a>(&'a self, coreml: &'a CoreMlModels) -> CheckedOutLane<'a> {
+            if let Some(checked_out) = self.try_checkout(coreml) {
+                return checked_out;
+            }
+            let _waiter = WaiterGuard::enter(&self.waiters);
+            let mut guard = self
+                .wait_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ptr = loop {
+                if let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::SeqCst)) {
+                    break ptr;
+                }
+                guard = self
+                    .wait_cv
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            };
+            drop(guard);
+            let mut checked_out = CheckedOutLane {
+                slot: self,
+                coreml,
+                ptr,
+            };
+            self.apply_pending(&mut checked_out, coreml);
+            checked_out
+        }
+
+        fn drain_pending(&self, coreml: &CoreMlModels) {
+            struct PtrGuard<'a> {
+                slot: &'a LaneSlot,
+                ptr: NonNull<AneLane>,
+            }
+
+            impl Drop for PtrGuard<'_> {
+                fn drop(&mut self) {
+                    self.slot.ptr.store(self.ptr.as_ptr(), Ordering::SeqCst);
+                }
+            }
+
+            while self.has_pending() {
+                let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::AcqRel))
+                else {
+                    return;
+                };
+                let mut guard = PtrGuard { slot: self, ptr };
+                // SAFETY: `ptr` was atomically taken from `self.ptr`, giving exclusive access.
+                unsafe { self.apply_pending(guard.ptr.as_mut(), coreml) };
+                drop(guard);
+            }
+        }
+
+        fn truncate(&self, position: i32, coreml: &CoreMlModels) {
+            {
+                let _guard = self
+                    .wait_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.pending_truncate.fetch_min(position, Ordering::SeqCst);
+                self.generation.fetch_next(Ordering::SeqCst);
+            }
+            drop(self.try_checkout(coreml));
+        }
+
+        fn clear(&self, coreml: &CoreMlModels) {
+            {
+                let _guard = self
+                    .wait_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.pending_clear.store(true, Ordering::SeqCst);
+                self.generation.fetch_next(Ordering::SeqCst);
+            }
+            drop(self.try_checkout(coreml));
+        }
+
+        fn clear_if_generation(&self, expected: LaneGeneration, coreml: &CoreMlModels) {
+            if self.generation() != expected {
+                return;
+            }
+            let mut lane = self.checkout_blocking(coreml);
+            {
+                let _guard = self
+                    .wait_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self
+                    .generation
+                    .compare_exchange(
+                        expected,
+                        expected.next(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            clear_lane(&mut lane, coreml);
+        }
+
+        fn reclaim(&mut self) {
+            let ptr = std::mem::replace(self.ptr.get_mut(), ptr::null_mut());
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was allocated with `Box::into_raw` in `LaneSlot::new` and is
+                // non-null once no `CheckedOutLane` borrows `self`.
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
+        }
     }
 
-    fn reclaim(&mut self) {
-        let ptr = std::mem::replace(self.ptr.get_mut(), ptr::null_mut());
-        if !ptr.is_null() {
-            // SAFETY: `ptr` was allocated with `Box::into_raw` in `LaneSlot::new` and is
-            // non-null once no `CheckedOutLane` borrows `self`.
-            unsafe { drop(Box::from_raw(ptr)) };
+    /// Validated zero-based index into a [`LaneSlots`] table.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub(super) struct LaneIndex(usize);
+
+    impl LaneIndex {
+        pub(super) const fn get(self) -> usize {
+            self.0
+        }
+    }
+
+    /// Strictly ascending, deduplicated batch of lane-bound items ready for
+    /// deadlock-free multi-lane checkout and deterministic runner affinity.
+    pub(super) struct OrderedLaneBatch<T> {
+        items: Vec<(LaneIndex, T)>,
+        #[cfg(feature = "ane-scheduler")]
+        affinity: RunnerAffinity,
+    }
+
+    impl<T> OrderedLaneBatch<T> {
+        /// Sorts `items` by ascending lane index and splits duplicate lanes into
+        /// overflow before any [`LaneSlot`] is acquired.
+        pub(super) fn partition(
+            items: Vec<T>,
+            lane_of: impl Fn(&T) -> LaneIndex,
+        ) -> (Self, Vec<T>) {
+            let mut keyed: Vec<(LaneIndex, T)> = items
+                .into_iter()
+                .map(|item| (lane_of(&item), item))
+                .collect();
+            keyed.sort_by_key(|(lane_idx, _)| *lane_idx);
+
+            let mut unique: Vec<(LaneIndex, T)> = Vec::with_capacity(keyed.len());
+            let mut overflow: Vec<T> = Vec::new();
+            for (lane_idx, item) in keyed {
+                if unique.last().is_some_and(|(prev, _)| *prev == lane_idx) {
+                    overflow.push(item);
+                } else {
+                    unique.push((lane_idx, item));
+                }
+            }
+
+            #[cfg(feature = "ane-scheduler")]
+            let affinity = {
+                let mut stack = [0usize; 16];
+                if unique.len() <= stack.len() {
+                    for (dst, (lane_idx, _)) in stack.iter_mut().zip(&unique) {
+                        *dst = lane_idx.get();
+                    }
+                    RunnerAffinity::from_lanes(&stack[..unique.len()])
+                } else {
+                    let lanes: Vec<usize> =
+                        unique.iter().map(|(lane_idx, _)| lane_idx.get()).collect();
+                    RunnerAffinity::from_lanes(&lanes)
+                }
+            };
+
+            (
+                Self {
+                    items: unique,
+                    #[cfg(feature = "ane-scheduler")]
+                    affinity,
+                },
+                overflow,
+            )
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.items.len()
+        }
+
+        #[cfg(feature = "ane-scheduler")]
+        pub(super) fn affinity(&self) -> RunnerAffinity {
+            self.affinity
+        }
+
+        #[cfg(feature = "ane-scheduler")]
+        pub(super) fn items(&self) -> impl Iterator<Item = &T> {
+            self.items.iter().map(|(_, item)| item)
+        }
+
+        #[cfg(feature = "ane-scheduler")]
+        pub(super) fn into_items(self) -> Vec<T> {
+            self.items.into_iter().map(|(_, item)| item).collect()
+        }
+    }
+
+    /// Multi-lane checkout acquired in strictly ascending `lane_idx` order.
+    pub(super) struct OrderedLaneCheckout<'a, T> {
+        entries: Vec<(T, CheckedOutLane<'a>)>,
+        #[cfg(feature = "ane-scheduler")]
+        affinity: RunnerAffinity,
+    }
+
+    impl<'a, T> OrderedLaneCheckout<'a, T> {
+        #[cfg(feature = "ane-scheduler")]
+        pub(super) fn affinity(&self) -> RunnerAffinity {
+            self.affinity
+        }
+
+        pub(super) fn into_entries(self) -> Vec<(T, CheckedOutLane<'a>)> {
+            self.entries
+        }
+    }
+
+    /// Owning lane table that enforces strictly ascending multi-lane checkout.
+    pub(super) struct LaneSlots {
+        slots: Box<[LaneSlot]>,
+    }
+
+    impl LaneSlots {
+        pub(super) fn from_states(states: Vec<CoreMlLaneState>, context_len: usize) -> Self {
+            let slots = states
+                .into_iter()
+                .map(|coreml_state| {
+                    LaneSlot::new(AneLane {
+                        pending: PendingFeatureQueue::new(),
+                        slots: vec![None; context_len],
+                        coreml_state,
+                        state_dirty: false,
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            Self { slots }
+        }
+
+        pub(super) fn resolve(&self, seq_id: i32) -> Option<LaneIndex> {
+            usize::try_from(seq_id)
+                .ok()
+                .filter(|&index| index < self.slots.len())
+                .map(LaneIndex)
+        }
+
+        pub(super) fn generation(&self, lane_idx: LaneIndex) -> LaneGeneration {
+            self.slots[lane_idx.get()].generation()
+        }
+
+        pub(super) fn bump_generation(&self, lane_idx: LaneIndex) {
+            self.slots[lane_idx.get()].bump_generation();
+        }
+
+        pub(super) fn checkout_single<'a>(
+            &'a self,
+            lane_idx: LaneIndex,
+            coreml: &'a CoreMlModels,
+        ) -> CheckedOutLane<'a> {
+            self.slots[lane_idx.get()].checkout_blocking(coreml)
+        }
+
+        /// Acquires all lanes in a pre-partitioned [`OrderedLaneBatch`] in strictly
+        /// ascending `lane_idx` order.
+        pub(super) fn checkout_ordered_batch<'a, T>(
+            &'a self,
+            batch: OrderedLaneBatch<T>,
+            coreml: &'a CoreMlModels,
+        ) -> OrderedLaneCheckout<'a, T> {
+            let mut entries = Vec::with_capacity(batch.items.len());
+            for (lane_idx, item) in batch.items {
+                let lane = self.slots[lane_idx.get()].checkout_blocking(coreml);
+                entries.push((item, lane));
+            }
+            OrderedLaneCheckout {
+                entries,
+                #[cfg(feature = "ane-scheduler")]
+                affinity: batch.affinity,
+            }
+        }
+
+        /// Sorts `items` strictly by ascending lane index, splits duplicate lanes into
+        /// overflow before acquiring any slot, and checks out the unique lanes in
+        /// ascending order.
+        #[cfg(test)]
+        pub(super) fn checkout_batch_ordered<'a, T>(
+            &'a self,
+            items: Vec<T>,
+            lane_of: impl Fn(&T) -> LaneIndex,
+            coreml: &'a CoreMlModels,
+        ) -> (OrderedLaneCheckout<'a, T>, Vec<T>) {
+            let (batch, overflow) = OrderedLaneBatch::partition(items, lane_of);
+            (self.checkout_ordered_batch(batch, coreml), overflow)
+        }
+
+        pub(super) fn truncate(&self, lane_idx: LaneIndex, position: i32, coreml: &CoreMlModels) {
+            self.slots[lane_idx.get()].truncate(position, coreml);
+        }
+
+        pub(super) fn clear(&self, lane_idx: LaneIndex, coreml: &CoreMlModels) {
+            self.slots[lane_idx.get()].clear(coreml);
+        }
+
+        pub(super) fn clear_if_generation(
+            &self,
+            lane_idx: LaneIndex,
+            expected: LaneGeneration,
+            coreml: &CoreMlModels,
+        ) {
+            self.slots[lane_idx.get()].clear_if_generation(expected, coreml);
+        }
+
+        pub(super) fn clear_all(&self, coreml: &CoreMlModels) {
+            for slot in &self.slots {
+                slot.clear(coreml);
+            }
+        }
+    }
+
+    impl Drop for LaneSlots {
+        fn drop(&mut self) {
+            for slot in &mut self.slots {
+                slot.reclaim();
+            }
         }
     }
 }
+
+use lane_slots::{CheckedOutLane, LaneIndex, LaneSlots, OrderedLaneBatch};
 
 /// Draft tokens returned by ANE DFlash and any lazy pre-propose ingest duration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -792,6 +1035,20 @@ fn truncate_lane(lane: &mut AneLane, truncate_pos: i32) {
     for slot in &mut lane.slots {
         if slot.is_some_and(|value| value >= truncate_pos) {
             *slot = None;
+        }
+    }
+}
+
+type BatchSlotOutcome = (usize, Result<Option<AneBodyProposal>>);
+
+struct GroupBatchOutcome {
+    outcomes: Vec<BatchSlotOutcome>,
+}
+
+impl GroupBatchOutcome {
+    fn scatter_into(self, results: &mut [Option<Result<Option<AneBodyProposal>>>]) {
+        for (caller_idx, outcome) in self.outcomes {
+            results[caller_idx] = Some(outcome);
         }
     }
 }
@@ -1113,15 +1370,7 @@ pub struct AneDraft {
     features_layout: FeaturesLayout,
     profile: DFlashProfile,
     max_proposals: usize,
-    lanes: Vec<LaneSlot>,
-}
-
-impl Drop for AneDraft {
-    fn drop(&mut self) {
-        for lane in &mut self.lanes {
-            lane.reclaim();
-        }
-    }
+    lanes: LaneSlots,
 }
 
 // Compile-time guard verifying `AneDraft` stays `Send + Sync` without unsafe overrides.
@@ -1153,6 +1402,28 @@ impl AneDraft {
             n_vocab,
             mask_token,
             pair,
+            AnePoolConfig::auto_for_host(),
+            #[cfg(feature = "ane-scheduler")]
+            AneScheduler::shared_default(),
+        )
+    }
+
+    /// Converts one paired GGUF into a private package and loads it on ANE with
+    /// an explicit [`AnePoolConfig`].
+    #[cfg(feature = "conversion")]
+    pub fn from_pair_with_pool_config(
+        lanes: usize,
+        n_vocab: usize,
+        mask_token: Option<i32>,
+        pair: PairedGguf<'_>,
+        pool_config: AnePoolConfig,
+    ) -> Result<Self> {
+        Self::from_pair_inner(
+            lanes,
+            n_vocab,
+            mask_token,
+            pair,
+            pool_config,
             #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         )
@@ -1168,7 +1439,14 @@ impl AneDraft {
         pair: PairedGguf<'_>,
         scheduler: Arc<AneScheduler>,
     ) -> Result<Self> {
-        Self::from_pair_inner(lanes, n_vocab, mask_token, pair, scheduler)
+        Self::from_pair_inner(
+            lanes,
+            n_vocab,
+            mask_token,
+            pair,
+            AnePoolConfig::auto_for_host(),
+            scheduler,
+        )
     }
 
     #[cfg(feature = "conversion")]
@@ -1177,6 +1455,7 @@ impl AneDraft {
         n_vocab: usize,
         mask_token: Option<i32>,
         pair: PairedGguf<'_>,
+        pool_config: AnePoolConfig,
         #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
     ) -> Result<Self> {
         let package_dir = tempfile::tempdir().context("create ANE draft package directory")?;
@@ -1202,7 +1481,7 @@ impl AneDraft {
             mask_token,
             Some(pair.draft),
             pair.target,
-            AnePoolConfig::default(),
+            pool_config,
             #[cfg(feature = "ane-scheduler")]
             scheduler,
         )?;
@@ -1223,6 +1502,28 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
+            AnePoolConfig::auto_for_host(),
+            #[cfg(feature = "ane-scheduler")]
+            AneScheduler::shared_default(),
+        )
+    }
+
+    /// Loads `SKIPPY_DFLASH_ANE_MODEL` with an explicit [`AnePoolConfig`].
+    pub fn from_env_with_pool_config(
+        lanes: usize,
+        n_vocab: usize,
+        mask_token: Option<i32>,
+        draft_path: Option<&Path>,
+        target_path: &Path,
+        pool_config: AnePoolConfig,
+    ) -> Result<Option<Self>> {
+        Self::from_env_inner(
+            lanes,
+            n_vocab,
+            mask_token,
+            draft_path,
+            target_path,
+            pool_config,
             #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         )
@@ -1243,6 +1544,7 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
+            AnePoolConfig::auto_for_host(),
             scheduler,
         )
     }
@@ -1253,6 +1555,7 @@ impl AneDraft {
         mask_token: Option<i32>,
         draft_path: Option<&Path>,
         target_path: &Path,
+        pool_config: AnePoolConfig,
         #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
     ) -> Result<Option<Self>> {
         let Some(model) = std::env::var_os("SKIPPY_DFLASH_ANE_MODEL") else {
@@ -1267,7 +1570,7 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
-            AnePoolConfig::default(),
+            pool_config,
             #[cfg(feature = "ane-scheduler")]
             scheduler,
         )
@@ -1293,7 +1596,7 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
-            AnePoolConfig::default(),
+            AnePoolConfig::auto_for_host(),
             #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         )
@@ -1353,7 +1656,7 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
-            AnePoolConfig::default(),
+            AnePoolConfig::auto_for_host(),
             scheduler,
         )
     }
@@ -1553,7 +1856,7 @@ impl AneDraft {
         let (coreml, coreml_scratches, coreml_states) = CoreMlModels::open(
             model,
             lanes,
-            pool_config.runner_pool_capacity.get(),
+            pool_config.runner_pool_capacity(),
             context,
             &bucket_specs,
             ingest_rows,
@@ -1594,17 +1897,7 @@ impl AneDraft {
             .context("register ANE DFlash execution pool")?;
         #[cfg(not(feature = "ane-scheduler"))]
         let exec_slot = DirectExecPool::new(exec_scratches);
-        let lanes = coreml_states
-            .into_iter()
-            .map(|coreml_state| {
-                LaneSlot::new(AneLane {
-                    pending: PendingFeatureQueue::new(),
-                    slots: vec![None; context.get()],
-                    coreml_state,
-                    state_dirty: false,
-                })
-            })
-            .collect();
+        let lanes = LaneSlots::from_states(coreml_states, context.get());
         Ok(Self {
             coreml,
             embeddings,
@@ -1707,13 +2000,12 @@ impl AneDraft {
 
     pub fn lane_generation(&self, seq_id: i32) -> Result<LaneGeneration> {
         let lane = self.lane_index(seq_id)?;
-        Ok(self.lanes[lane].generation())
+        Ok(self.lanes.generation(lane))
     }
 
-    fn lane_index(&self, seq_id: i32) -> Result<usize> {
-        usize::try_from(seq_id)
-            .ok()
-            .filter(|&index| index < self.lanes.len())
+    fn lane_index(&self, seq_id: i32) -> Result<LaneIndex> {
+        self.lanes
+            .resolve(seq_id)
             .ok_or_else(|| anyhow!("ANE DFlash lane {seq_id} is invalid"))
     }
 
@@ -1727,7 +2019,7 @@ impl AneDraft {
             .context("invalid DFlash feature width")?;
         validate_pending_rows(width, features, positions)?;
         let lane_idx = self.lane_index(seq_id)?;
-        let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
+        let mut lane = self.lanes.checkout_single(lane_idx, &self.coreml);
         buffer_pending_rows(
             &mut lane.pending,
             self.context.get(),
@@ -1735,7 +2027,7 @@ impl AneDraft {
             features,
             positions,
         )?;
-        self.lanes[lane_idx].generation.fetch_next(Ordering::AcqRel);
+        self.lanes.bump_generation(lane_idx);
         Ok(())
     }
 
@@ -1755,7 +2047,7 @@ impl AneDraft {
         let Ok(lane_idx) = self.lane_index(seq_id) else {
             return Ok(None);
         };
-        if self.lanes[lane_idx].generation() != expected_generation {
+        if self.lanes.generation(lane_idx) != expected_generation {
             return Ok(None);
         }
         let width = self
@@ -1763,8 +2055,8 @@ impl AneDraft {
             .feature_width()
             .context("invalid DFlash feature width")?;
         validate_pending_rows(width, features, positions)?;
-        let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
-        if self.lanes[lane_idx].generation() != expected_generation {
+        let mut lane = self.lanes.checkout_single(lane_idx, &self.coreml);
+        if self.lanes.generation(lane_idx) != expected_generation {
             return Ok(None);
         }
         let compute_started = Instant::now();
@@ -1903,17 +2195,22 @@ impl AneDraft {
         max_tokens: usize,
     ) -> Result<Option<PendingAneProposal>> {
         self.validate_propose_inputs(seq_id, anchor_position, max_tokens)?;
+        let lane_idx = self.lane_index(seq_id)?;
         self.exec_pool
-            .run_with(grant, |scratch, _grant| {
-                self.propose_ane_inner(
-                    scratch,
-                    expected_generation,
-                    seq_id,
-                    anchor_position,
-                    anchor,
-                    max_tokens,
-                )
-            })
+            .run_with_affinity(
+                grant,
+                Some(RunnerAffinity::from_lanes(&[lane_idx.get()])),
+                |scratch, _grant| {
+                    self.propose_ane_inner(
+                        scratch,
+                        expected_generation,
+                        seq_id,
+                        anchor_position,
+                        anchor,
+                        max_tokens,
+                    )
+                },
+            )
             .context("check out ANE DFlash execution scratch")?
     }
 
@@ -1941,7 +2238,7 @@ impl AneDraft {
         let Ok(lane_idx) = self.lane_index(seq_id) else {
             return Ok(None);
         };
-        if self.lanes[lane_idx].generation() != expected_generation {
+        if self.lanes.generation(lane_idx) != expected_generation {
             return Ok(None);
         }
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -1965,20 +2262,24 @@ impl AneDraft {
         {
             let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), cancel)?;
             self.exec_pool
-                .run_with(grant, |scratch, _grant| {
-                    self.ingest_and_propose_body_inner(
-                        scratch,
-                        lane_idx,
-                        expected_generation,
-                        clear_before_ingest,
-                        ingest_rows,
-                        clear_before_propose,
-                        anchor,
-                        anchor_position,
-                        max_drafts,
-                        cancel,
-                    )
-                })
+                .run_with_affinity(
+                    grant,
+                    Some(RunnerAffinity::from_lanes(&[lane_idx.get()])),
+                    |scratch, _grant| {
+                        self.ingest_and_propose_body_inner(
+                            scratch,
+                            lane_idx,
+                            expected_generation,
+                            clear_before_ingest,
+                            ingest_rows,
+                            clear_before_propose,
+                            anchor,
+                            anchor_position,
+                            max_drafts,
+                            cancel,
+                        )
+                    },
+                )
                 .context("check out ANE DFlash execution scratch")?
         }
         #[cfg(not(feature = "ane-scheduler"))]
@@ -2006,7 +2307,7 @@ impl AneDraft {
     fn ingest_and_propose_body_inner(
         &self,
         scratch: &mut DraftExecScratch,
-        lane_idx: usize,
+        lane_idx: LaneIndex,
         expected_generation: LaneGeneration,
         clear_before_ingest: Option<u64>,
         pending_ingest: Option<(usize, &[i32], &[f32])>,
@@ -2016,8 +2317,8 @@ impl AneDraft {
         max_drafts: usize,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<AneBodyOutcome>> {
-        let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
-        if self.lanes[lane_idx].generation() != expected_generation {
+        let mut lane = self.lanes.checkout_single(lane_idx, &self.coreml);
+        if self.lanes.generation(lane_idx) != expected_generation {
             return Ok(None);
         }
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -2066,6 +2367,9 @@ impl AneDraft {
         let mut results: Vec<Option<Result<Option<AneBodyProposal>>>> =
             (0..total).map(|_| None).collect();
         let (mut primary, overflow) = self.preflight_batch_requests(requests, &mut results);
+        // Sort by ascending lane index before draining `B`-lane cohorts so group
+        // membership, `RunnerAffinity`, and `BatchedSlotResidency` are permutation-invariant.
+        primary.sort_by_key(|item| item.lane_idx);
 
         let mut supported = self.coreml.supported_batch_lanes();
         supported.sort_unstable_by(|a, b| b.cmp(a));
@@ -2078,9 +2382,8 @@ impl AneDraft {
             };
             match batch_b {
                 Some(b) => {
-                    let mut group: Vec<ValidBatchRequest> = primary.drain(..b).collect();
-                    group.sort_unstable_by_key(|r| r.lane_idx);
-                    self.execute_batched_group(group, &mut results);
+                    let group: Vec<ValidBatchRequest> = primary.drain(..b).collect();
+                    self.execute_batched_group(group).scatter_into(&mut results);
                 }
                 None => {
                     let item = primary.remove(0);
@@ -2115,7 +2418,7 @@ impl AneDraft {
                 results[idx] = Some(Ok(None));
                 continue;
             };
-            if self.lanes[lane_idx].generation() != req.expected_generation {
+            if self.lanes.generation(lane_idx) != req.expected_generation {
                 results[idx] = Some(Ok(None));
                 continue;
             }
@@ -2139,6 +2442,16 @@ impl AneDraft {
                     continue;
                 }
             };
+            if usize::try_from(req.anchor)
+                .ok()
+                .is_none_or(|token| token >= self.profile.vocabulary)
+            {
+                results[idx] = Some(Err(anyhow!(
+                    "ANE DFlash anchor token {} is invalid",
+                    req.anchor
+                )));
+                continue;
+            }
             let ingest_width = match req.pending_ingest.as_ref() {
                 Some((_, positions, features)) if !positions.is_empty() => {
                     match self
@@ -2175,54 +2488,70 @@ impl AneDraft {
         (primary, overflow)
     }
 
-    fn execute_batched_group(
-        &self,
-        group: Vec<ValidBatchRequest>,
-        results: &mut [Option<Result<Option<AneBodyProposal>>>],
-    ) {
-        #[cfg(feature = "ane-scheduler")]
-        {
-            let grant = match schedule_ane_grant(&self.scheduler, self.ane_request(), None) {
-                Ok(grant) => grant,
-                Err(err) => {
-                    for item in group {
-                        results[item.idx] = Some(Err(anyhow!("{err}")));
-                    }
-                    return;
-                }
+    fn execute_batched_group(&self, group: Vec<ValidBatchRequest>) -> GroupBatchOutcome {
+        if group.is_empty() {
+            return GroupBatchOutcome {
+                outcomes: Vec::new(),
             };
-            if let Err(err) = self.exec_pool.run_with(grant, |scratch, _grant| {
-                self.execute_batched_checked_out(scratch, group, results);
-            }) {
-                // Only hit if the pool itself is unavailable; `results` already populated otherwise.
-                for slot in results.iter_mut() {
-                    if slot.is_none() {
-                        *slot = Some(Err(anyhow!(
-                            "check out ANE DFlash execution scratch: {err}"
-                        )));
-                    }
-                }
+        }
+        let (ordered_batch, dup_overflow) =
+            OrderedLaneBatch::partition(group, |item| item.lane_idx);
+        #[cfg(feature = "ane-scheduler")]
+        let mut outcomes = {
+            let affinity = ordered_batch.affinity();
+            let group_indices: Vec<usize> = ordered_batch.items().map(|item| item.idx).collect();
+            match schedule_ane_grant(&self.scheduler, self.ane_request(), None) {
+                Ok(grant) => match self.exec_pool.run_with_affinity(
+                    grant,
+                    Some(affinity),
+                    |scratch, _grant| self.execute_batched_checked_out(scratch, ordered_batch),
+                ) {
+                    Ok(group_outcomes) => group_outcomes,
+                    Err(err) => group_indices
+                        .into_iter()
+                        .map(|caller_idx| {
+                            (
+                                caller_idx,
+                                Err(anyhow!("check out ANE DFlash execution scratch: {err}")),
+                            )
+                        })
+                        .collect(),
+                },
+                Err(err) => ordered_batch
+                    .into_items()
+                    .into_iter()
+                    .map(|item| (item.idx, Err(anyhow!("{err}"))))
+                    .collect(),
             }
-        }
+        };
         #[cfg(not(feature = "ane-scheduler"))]
-        {
+        let mut outcomes = {
             let mut scratch = self.exec_slot.checkout();
-            self.execute_batched_checked_out(&mut scratch, group, results);
+            self.execute_batched_checked_out(&mut scratch, ordered_batch)
+        };
+        for item in dup_overflow {
+            let idx = item.idx;
+            outcomes.push((idx, self.run_solo_request(item)));
         }
+        GroupBatchOutcome { outcomes }
     }
 
     fn execute_batched_checked_out(
         &self,
         scratch: &mut DraftExecScratch,
-        group: Vec<ValidBatchRequest>,
-        results: &mut [Option<Result<Option<AneBodyProposal>>>],
-    ) {
-        let batch_b = group.len();
+        batch: OrderedLaneBatch<ValidBatchRequest>,
+    ) -> Vec<BatchSlotOutcome> {
+        let batch_b = batch.len();
+        #[cfg(feature = "ane-scheduler")]
+        let expected_affinity = batch.affinity();
+        let checkout = self.lanes.checkout_ordered_batch(batch, &self.coreml);
+        #[cfg(feature = "ane-scheduler")]
+        debug_assert_eq!(checkout.affinity(), expected_affinity);
+        let mut outcomes: Vec<BatchSlotOutcome> = Vec::with_capacity(batch_b);
         let mut active: Vec<(ValidBatchRequest, CheckedOutLane<'_>)> = Vec::with_capacity(batch_b);
-        for item in group {
-            let lane = self.lanes[item.lane_idx].checkout_blocking(&self.coreml);
-            if self.lanes[item.lane_idx].generation() != item.req.expected_generation {
-                results[item.idx] = Some(Ok(None));
+        for (item, lane) in checkout.into_entries() {
+            if self.lanes.generation(item.lane_idx) != item.req.expected_generation {
+                outcomes.push((item.idx, Ok(None)));
                 continue;
             }
             if item
@@ -2231,22 +2560,52 @@ impl AneDraft {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
             {
-                results[item.idx] = Some(Err(AneCancelledBeforeMutation.into()));
+                outcomes.push((item.idx, Err(AneCancelledBeforeMutation.into())));
                 continue;
             }
             active.push((item, lane));
         }
 
-        if active.len() < batch_b {
+        if active.len() < batch_b || active.len() < 2 {
             for (item, mut lane) in active {
                 let idx = item.idx;
-                results[idx] = Some(self.run_checked_out_solo(scratch, item, &mut lane));
+                outcomes.push((idx, self.run_checked_out_solo(scratch, item, &mut lane)));
             }
-            return;
+            return outcomes;
         }
 
+        let max_needed = active
+            .iter()
+            .map(|(item, lane)| {
+                let pending_len = projected_pending_len(lane, item, self.context.get());
+                item.req
+                    .max_drafts
+                    .max(pending_len.saturating_sub(1))
+                    .min(self.max_proposals)
+            })
+            .max()
+            .unwrap_or(0);
+        let Some(batched_idx) = self.coreml.batched_bucket_index_for(batch_b, max_needed) else {
+            for (item, mut lane) in active {
+                let idx = item.idx;
+                outcomes.push((idx, self.run_checked_out_solo(scratch, item, &mut lane)));
+            }
+            return outcomes;
+        };
+        let bucket_rows = scratch.host.batched_propose[batched_idx.as_usize()].rows;
+        if bucket_rows.max_proposals() < max_needed {
+            for (item, mut lane) in active {
+                let idx = item.idx;
+                outcomes.push((idx, self.run_checked_out_solo(scratch, item, &mut lane)));
+            }
+            return outcomes;
+        }
+        let bucket_rows = bucket_rows.get();
+
         let compute_started = Instant::now();
-        for (item, lane) in &mut active {
+        let mut slot_errors: Vec<Option<anyhow::Error>> = (0..batch_b).map(|_| None).collect();
+        for (slot_idx, (item, lane)) in active.iter_mut().enumerate() {
+            let expected_pending_len = projected_pending_len(lane, item, self.context.get());
             if let Some(from) = item.req.clear_before_ingest {
                 truncate_lane(lane, i32::try_from(from).unwrap_or(i32::MAX));
             }
@@ -2260,59 +2619,38 @@ impl AneDraft {
                     positions,
                 )
             {
-                let idx = item.idx;
-                results[idx] = Some(Err(err));
+                slot_errors[slot_idx] = Some(err);
+                continue;
             }
             if let Some(from) = item.req.clear_before_propose {
                 truncate_lane(lane, i32::try_from(from).unwrap_or(i32::MAX));
             }
+            debug_assert_eq!(lane.pending.len(), expected_pending_len);
         }
 
-        // If any lane errored during buffering, drop it and run the rest solo.
-        if active.iter().any(|(item, _)| results[item.idx].is_some()) {
-            for (item, mut lane) in active {
+        if slot_errors.iter().any(Option::is_some) {
+            for ((item, mut lane), err) in active.into_iter().zip(slot_errors) {
                 let idx = item.idx;
-                if results[idx].is_none() {
-                    results[idx] =
-                        Some(self.run_checked_out_solo_buffered(scratch, item, &mut lane));
-                }
+                let res = match err {
+                    Some(err) => {
+                        clear_lane(&mut lane, &self.coreml);
+                        Err(err)
+                    }
+                    None => {
+                        self.run_checked_out_solo_buffered(scratch, item, &mut lane, Duration::ZERO)
+                    }
+                };
+                outcomes.push((idx, res));
             }
-            return;
+            return outcomes;
         }
-
-        let max_needed = active
-            .iter()
-            .map(|(item, lane)| {
-                item.req
-                    .max_drafts
-                    .max(lane.pending.len().saturating_sub(1))
-                    .min(self.max_proposals)
-            })
-            .max()
-            .unwrap_or(0);
-        let Some(batched_idx) = self.coreml.batched_bucket_index_for(batch_b, max_needed) else {
-            for (item, mut lane) in active {
-                let idx = item.idx;
-                results[idx] = Some(self.run_checked_out_solo_buffered(scratch, item, &mut lane));
-            }
-            return;
-        };
-        let bucket_rows = scratch.host.batched_propose[batched_idx.as_usize()].rows;
-        if bucket_rows.max_proposals() < max_needed {
-            for (item, mut lane) in active {
-                let idx = item.idx;
-                results[idx] = Some(self.run_checked_out_solo_buffered(scratch, item, &mut lane));
-            }
-            return;
-        }
-        let bucket_rows = bucket_rows.get();
 
         let mut ingest_elapsed_per_lane = vec![Duration::ZERO; batch_b];
         for (slot, (item, lane)) in active.iter_mut().enumerate() {
             if lane.pending.len() > bucket_rows {
                 let ing_started = Instant::now();
                 if let Err(err) = self.drain_excess_pending_for_batch(scratch, lane, bucket_rows) {
-                    results[item.idx] = Some(Err(err));
+                    slot_errors[slot] = Some(err);
                     break;
                 }
                 ingest_elapsed_per_lane[slot] = ing_started.elapsed();
@@ -2323,19 +2661,32 @@ impl AneDraft {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
             {
-                results[item.idx] = Some(Err(anyhow!("ANE DFlash body proposal cancelled")));
+                slot_errors[slot] = Some(anyhow!("ANE DFlash body proposal cancelled"));
                 break;
             }
         }
-        if active.iter().any(|(item, _)| results[item.idx].is_some()) {
-            for (item, mut lane) in active {
+        if slot_errors.iter().any(Option::is_some) {
+            for (((item, mut lane), err), prior_ingest_elapsed) in active
+                .into_iter()
+                .zip(slot_errors)
+                .zip(ingest_elapsed_per_lane)
+            {
                 let idx = item.idx;
-                if results[idx].is_none() {
-                    results[idx] =
-                        Some(self.run_checked_out_solo_buffered(scratch, item, &mut lane));
-                }
+                let res = match err {
+                    Some(err) => {
+                        clear_lane(&mut lane, &self.coreml);
+                        Err(err)
+                    }
+                    None => self.run_checked_out_solo_buffered(
+                        scratch,
+                        item,
+                        &mut lane,
+                        prior_ingest_elapsed,
+                    ),
+                };
+                outcomes.push((idx, res));
             }
-            return;
+            return outcomes;
         }
 
         let feature_width = match self
@@ -2346,10 +2697,11 @@ impl AneDraft {
             Ok(w) => w,
             Err(err) => {
                 let msg = format!("{err}");
-                for (item, _) in active {
-                    results[item.idx] = Some(Err(anyhow!("{msg}")));
+                for (item, mut lane) in active {
+                    clear_lane(&mut lane, &self.coreml);
+                    outcomes.push((item.idx, Err(anyhow!("{msg}"))));
                 }
-                return;
+                return outcomes;
             }
         };
         let width = self.profile.width;
@@ -2365,14 +2717,14 @@ impl AneDraft {
                 item.anchor_position,
                 lane.pending.iter_prefix(lane.pending.len()),
             ) {
-                results[item.idx] = Some(Err(err));
+                slot_errors[slot_idx] = Some(err);
                 break;
             }
             if let Err(err) = self
                 .embeddings
                 .read_into(item.req.anchor, &mut scratch.host.anchor)
             {
-                results[item.idx] = Some(Err(err));
+                slot_errors[slot_idx] = Some(err);
                 break;
             }
 
@@ -2425,15 +2777,28 @@ impl AneDraft {
                 batched_buf.anchor[c * batch_b + slot_idx] = scratch.host.anchor[c];
             }
         }
-        if active.iter().any(|(item, _)| results[item.idx].is_some()) {
-            for (item, mut lane) in active {
+        if slot_errors.iter().any(Option::is_some) {
+            for (((item, mut lane), err), prior_ingest_elapsed) in active
+                .into_iter()
+                .zip(slot_errors)
+                .zip(ingest_elapsed_per_lane)
+            {
                 let idx = item.idx;
-                if results[idx].is_none() {
-                    results[idx] =
-                        Some(self.run_checked_out_solo_buffered(scratch, item, &mut lane));
-                }
+                let res = match err {
+                    Some(err) => {
+                        clear_lane(&mut lane, &self.coreml);
+                        Err(err)
+                    }
+                    None => self.run_checked_out_solo_buffered(
+                        scratch,
+                        item,
+                        &mut lane,
+                        prior_ingest_elapsed,
+                    ),
+                };
+                outcomes.push((idx, res));
             }
-            return;
+            return outcomes;
         }
 
         let batched_result = crate::trace_span("ane.dflash.coreml_predict_batched", || {
@@ -2489,22 +2854,26 @@ impl AneDraft {
                         vocabulary: self.profile.vocabulary,
                         ingest_elapsed,
                     };
-                    results[item.idx] = Some(pending.into_output().map(|output| {
-                        Some(AneBodyOutcome {
-                            output,
-                            compute_elapsed,
-                        })
-                    }));
+                    outcomes.push((
+                        item.idx,
+                        pending.into_output().map(|output| {
+                            Some(AneBodyOutcome {
+                                output,
+                                compute_elapsed,
+                            })
+                        }),
+                    ));
                 }
             }
             Err(err) => {
                 let msg = format!("{err}");
                 for (item, mut lane) in active {
                     clear_lane(&mut lane, &self.coreml);
-                    results[item.idx] = Some(Err(anyhow!("{msg}")));
+                    outcomes.push((item.idx, Err(anyhow!("{msg}"))));
                 }
             }
         }
+        outcomes
     }
 
     fn drain_excess_pending_for_batch(
@@ -2564,7 +2933,7 @@ impl AneDraft {
         item: ValidBatchRequest,
         lane: &mut AneLane,
     ) -> Result<Option<AneBodyProposal>> {
-        if self.lanes[item.lane_idx].generation() != item.req.expected_generation {
+        if self.lanes.generation(item.lane_idx) != item.req.expected_generation {
             return Ok(None);
         }
         if item
@@ -2612,8 +2981,9 @@ impl AneDraft {
         scratch: &mut DraftExecScratch,
         item: ValidBatchRequest,
         lane: &mut AneLane,
+        prior_ingest_elapsed: Duration,
     ) -> Result<Option<AneBodyProposal>> {
-        if self.lanes[item.lane_idx].generation() != item.req.expected_generation {
+        if self.lanes.generation(item.lane_idx) != item.req.expected_generation {
             return Ok(None);
         }
         if item
@@ -2622,20 +2992,36 @@ impl AneDraft {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
         {
+            clear_lane(lane, &self.coreml);
             bail!("ANE DFlash body proposal cancelled");
         }
         let compute_started = Instant::now();
-        let pending = self.propose_checked_out_lane(
+        let mut pending = match self.propose_checked_out_lane(
             scratch,
             lane,
             item.anchor_position,
             item.req.anchor,
             item.req.max_drafts,
-        )?;
-        let output = pending.into_output()?;
+        ) {
+            Ok(pending) => pending,
+            Err(err) => {
+                clear_lane(lane, &self.coreml);
+                return Err(err);
+            }
+        };
+        pending.ingest_elapsed = pending.ingest_elapsed.saturating_add(prior_ingest_elapsed);
+        let output = match pending.into_output() {
+            Ok(output) => output,
+            Err(err) => {
+                clear_lane(lane, &self.coreml);
+                return Err(err);
+            }
+        };
         Ok(Some(AneBodyOutcome {
             output,
-            compute_elapsed: compute_started.elapsed(),
+            compute_elapsed: compute_started
+                .elapsed()
+                .saturating_add(prior_ingest_elapsed),
         }))
     }
 
@@ -2649,9 +3035,8 @@ impl AneDraft {
         max_tokens: usize,
     ) -> Result<Option<PendingAneProposal>> {
         let lane_idx = self.lane_index(seq_id)?;
-        let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
-        if expected_generation.is_some_and(|expected| self.lanes[lane_idx].generation() != expected)
-        {
+        let mut lane = self.lanes.checkout_single(lane_idx, &self.coreml);
+        if expected_generation.is_some_and(|expected| self.lanes.generation(lane_idx) != expected) {
             return Ok(None);
         }
         self.propose_checked_out_lane(scratch, &mut lane, anchor_position, anchor, max_tokens)
@@ -2919,13 +3304,13 @@ impl AneDraft {
 
     pub fn truncate(&self, seq_id: i32, position: i32) {
         if let Ok(lane) = self.lane_index(seq_id) {
-            self.lanes[lane].truncate(position, &self.coreml);
+            self.lanes.truncate(lane, position, &self.coreml);
         }
     }
 
     pub fn clear(&self, seq_id: i32) {
         if let Ok(lane) = self.lane_index(seq_id) {
-            self.lanes[lane].clear(&self.coreml);
+            self.lanes.clear(lane, &self.coreml);
         }
     }
 
@@ -2933,14 +3318,12 @@ impl AneDraft {
     /// matches `expected`, incrementing its generation on clear.
     pub fn clear_if_generation(&self, seq_id: i32, expected: LaneGeneration) {
         if let Ok(lane) = self.lane_index(seq_id) {
-            self.lanes[lane].clear_if_generation(expected, &self.coreml);
+            self.lanes.clear_if_generation(lane, expected, &self.coreml);
         }
     }
 
     pub fn clear_all(&self) {
-        for lane in &self.lanes {
-            lane.clear(&self.coreml);
-        }
+        self.lanes.clear_all(&self.coreml);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2962,7 +3345,7 @@ impl AneDraft {
     #[cfg(any(test, feature = "test-support"))]
     pub fn lock_lane_for_test(&self, seq_id: i32) -> Result<impl Drop + '_> {
         let lane_idx = self.lane_index(seq_id)?;
-        Ok(self.lanes[lane_idx].checkout_blocking(&self.coreml))
+        Ok(self.lanes.checkout_single(lane_idx, &self.coreml))
     }
 }
 
@@ -3017,10 +3400,48 @@ fn test_scheduler_for_mock() -> Arc<AneScheduler> {
 
 struct ValidBatchRequest {
     idx: usize,
-    lane_idx: usize,
+    lane_idx: LaneIndex,
     anchor_position: i32,
     ingest_width: Option<usize>,
     req: BatchedBodyRequest,
+}
+
+fn projected_pending_len(lane: &AneLane, item: &ValidBatchRequest, context: usize) -> usize {
+    if context == 0 {
+        return 0;
+    }
+    let ingest_cutoff = item
+        .req
+        .clear_before_ingest
+        .map(|from| i32::try_from(from).unwrap_or(i32::MAX));
+    let propose_cutoff = item
+        .req
+        .clear_before_propose
+        .map(|from| i32::try_from(from).unwrap_or(i32::MAX));
+    let incoming: &[i32] = match (item.ingest_width, item.req.pending_ingest.as_ref()) {
+        (Some(_), Some((_, positions, _))) => {
+            let keep_from = positions.len().saturating_sub(context);
+            &positions[keep_from..]
+        }
+        _ => &[],
+    };
+    let existing_after_ingest = lane
+        .pending
+        .rows
+        .iter()
+        .filter(|row| ingest_cutoff.is_none_or(|cutoff| row.position < cutoff));
+    let existing_count = existing_after_ingest.clone().count();
+    let keep_existing_tail = context.saturating_sub(incoming.len());
+    let drop_existing = existing_count.saturating_sub(keep_existing_tail);
+    let surviving_existing = existing_after_ingest
+        .skip(drop_existing)
+        .filter(|row| propose_cutoff.is_none_or(|cutoff| row.position < cutoff))
+        .count();
+    let surviving_incoming = incoming
+        .iter()
+        .filter(|&&pos| propose_cutoff.is_none_or(|cutoff| pos < cutoff))
+        .count();
+    surviving_existing + surviving_incoming
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -3063,7 +3484,7 @@ fn build_mock_draft_full(
             on_new_state: None,
         },
         lanes,
-        pool_config.runner_pool_capacity.get(),
+        pool_config.runner_pool_capacity(),
     );
     let exec_scratches = coreml_scratches
         .into_iter()
@@ -3084,17 +3505,7 @@ fn build_mock_draft_full(
         .context("register mock ANE DFlash execution pool")?;
     #[cfg(not(feature = "ane-scheduler"))]
     let exec_slot = DirectExecPool::new(exec_scratches);
-    let lanes = coreml_states
-        .into_iter()
-        .map(|coreml_state| {
-            LaneSlot::new(AneLane {
-                pending: PendingFeatureQueue::new(),
-                slots: vec![None; context.get()],
-                coreml_state,
-                state_dirty: false,
-            })
-        })
-        .collect();
+    let lanes = LaneSlots::from_states(coreml_states, context.get());
     Ok((
         dir,
         AneDraft {
@@ -3820,8 +4231,9 @@ mod runtime_tests {
             .expect("proposal should finish");
         let _ = pending.finish()?;
 
+        let lane0 = draft.lane_index(0)?;
         {
-            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            let lane = draft.lanes.checkout_single(lane0, &draft.coreml);
             assert!(lane.pending.is_empty());
             assert_eq!(
                 lane.slots,
@@ -3865,7 +4277,7 @@ mod runtime_tests {
             .finish()?;
         ingest_handle.join().expect("ingest waiter panicked")?;
 
-        let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+        let lane = draft.lanes.checkout_single(lane0, &draft.coreml);
         assert_eq!(lane.slots, vec![None; 8]);
         assert_eq!(lane.pending.len(), 1);
         assert_eq!(lane.pending[0].position, 6);
@@ -3889,7 +4301,7 @@ mod runtime_tests {
 
         let (_dir, draft) = build_mock_draft(None, Some(Arc::new(SimpleProjector)))?;
         let pending = draft
-            .propose_ane_direct(Some(0), 0, 0, 0, 2)?
+            .propose_ane_direct(Some(LaneGeneration::ZERO), 0, 0, 0, 2)?
             .expect("direct proposal");
         assert_eq!(pending.finish()?.tokens, vec![2, 2]);
         Ok(())
@@ -3955,8 +4367,9 @@ mod runtime_tests {
         draft.clear_if_generation(0, LaneGeneration::ZERO);
         draft.clear_if_generation(99, LaneGeneration::new(1));
         assert_eq!(draft.lane_generation(0)?, LaneGeneration::new(1));
+        let lane0 = draft.lane_index(0)?;
         {
-            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            let lane = draft.lanes.checkout_single(lane0, &draft.coreml);
             assert_eq!(lane.pending.len(), 2);
         }
 
@@ -3964,7 +4377,7 @@ mod runtime_tests {
         draft.clear_if_generation(0, LaneGeneration::new(1));
         assert_eq!(draft.lane_generation(0)?, LaneGeneration::new(2));
         {
-            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            let lane = draft.lanes.checkout_single(lane0, &draft.coreml);
             assert!(lane.pending.is_empty());
             assert!(lane.slots.iter().all(Option::is_none));
         }
@@ -3974,7 +4387,7 @@ mod runtime_tests {
         draft.clear_if_generation(0, LaneGeneration::new(1));
         assert_eq!(draft.lane_generation(0)?, LaneGeneration::new(3));
         {
-            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            let lane = draft.lanes.checkout_single(lane0, &draft.coreml);
             assert_eq!(lane.pending.len(), 1);
         }
         Ok(())
@@ -4025,7 +4438,9 @@ mod runtime_tests {
                 .is_none()
         );
         {
-            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            let lane = draft
+                .lanes
+                .checkout_single(draft.lane_index(0)?, &draft.coreml);
             assert_eq!(
                 lane.pending
                     .iter()
@@ -4059,7 +4474,9 @@ mod runtime_tests {
         ));
         assert_eq!(draft.lane_generation(0)?, gen0);
         {
-            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            let lane = draft
+                .lanes
+                .checkout_single(draft.lane_index(0)?, &draft.coreml);
             assert!(lane.pending.is_empty());
             assert_eq!(
                 lane.slots,
@@ -4096,7 +4513,9 @@ mod runtime_tests {
         );
         assert_eq!(draft.lane_generation(0)?, gen0);
         {
-            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            let lane = draft
+                .lanes
+                .checkout_single(draft.lane_index(0)?, &draft.coreml);
             assert_eq!(
                 lane.pending
                     .iter()
@@ -4187,7 +4606,7 @@ mod runtime_tests {
                 })),
             },
             1,
-            1,
+            AneRunnerPoolCapacity::SINGLE,
         );
         let host_scratch = ScratchBuffers::new(ContextSize::new(8)?, &[3], &[], None, &profile)?;
         let exec_scratch = DraftExecScratch {
@@ -4200,17 +4619,7 @@ mod runtime_tests {
         let model_key = AneModelKey::from_name("mock-panic-restore");
         #[cfg(feature = "ane-scheduler")]
         let exec_pool = scheduler.pool(model_key, vec![exec_scratch])?;
-        let lanes = coreml_states
-            .into_iter()
-            .map(|coreml_state| {
-                LaneSlot::new(AneLane {
-                    pending: PendingFeatureQueue::new(),
-                    slots: vec![None; 8],
-                    coreml_state,
-                    state_dirty: false,
-                })
-            })
-            .collect();
+        let lanes = LaneSlots::from_states(coreml_states, 8);
         let draft = Arc::new(AneDraft {
             coreml,
             embeddings,
@@ -4241,9 +4650,12 @@ mod runtime_tests {
         panic_on_new_state.store(true, Ordering::SeqCst);
 
         // Hold lane checkout while issuing a waiter and a pending clear, then unwind the holder.
+        let lane0 = draft.lane_index(0)?;
         let draft_holder = Arc::clone(&draft);
         let holder = std::thread::spawn(move || {
-            let mut checked_out = draft_holder.lanes[0].checkout_blocking(&draft_holder.coreml);
+            let mut checked_out = draft_holder
+                .lanes
+                .checkout_single(lane0, &draft_holder.coreml);
             checked_out.state_dirty = true;
             draft_holder.clear(0);
             panic!("holder unwinding with pending clear");
@@ -4252,7 +4664,7 @@ mod runtime_tests {
 
         // Disable panic hook and verify lane ptr is restored, pending was cleared, and waiters do not deadlock.
         panic_on_new_state.store(false, Ordering::SeqCst);
-        let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+        let lane = draft.lanes.checkout_single(lane0, &draft.coreml);
         assert!(lane.pending.is_empty());
         assert!(lane.slots.iter().all(Option::is_none));
         drop(lane);
@@ -4264,7 +4676,9 @@ mod runtime_tests {
         let panic_off = Arc::clone(&panic_on_new_state);
         let (tx, rx) = std::sync::mpsc::channel();
         let dropper = std::thread::spawn(move || {
-            let mut checked_out = waiter_draft.lanes[0].checkout_blocking(&waiter_draft.coreml);
+            let mut checked_out = waiter_draft
+                .lanes
+                .checkout_single(lane0, &waiter_draft.coreml);
             checked_out.state_dirty = true;
             tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(20));
@@ -4275,7 +4689,9 @@ mod runtime_tests {
         let waiter = std::thread::spawn({
             let waiter_draft = Arc::clone(&draft);
             move || {
-                let lane = waiter_draft.lanes[0].checkout_blocking(&waiter_draft.coreml);
+                let lane = waiter_draft
+                    .lanes
+                    .checkout_single(lane0, &waiter_draft.coreml);
                 assert!(lane.pending.is_empty());
             }
         });
@@ -4367,7 +4783,7 @@ mod runtime_tests {
                 on_new_state: None,
             },
             1,
-            1,
+            AneRunnerPoolCapacity::SINGLE,
         );
         let context = ContextSize::new(context)?;
         let host_scratch = ScratchBuffers::new(context, &bucket_rows, &[], ingest_rows, &profile)?;
@@ -4381,17 +4797,7 @@ mod runtime_tests {
         let model_key = AneModelKey::from_name("mock-multi-bucket");
         #[cfg(feature = "ane-scheduler")]
         let exec_pool = scheduler.pool(model_key, vec![exec_scratch])?;
-        let lanes = coreml_states
-            .into_iter()
-            .map(|coreml_state| {
-                LaneSlot::new(AneLane {
-                    pending: PendingFeatureQueue::new(),
-                    slots: vec![None; context.get()],
-                    coreml_state,
-                    state_dirty: false,
-                })
-            })
-            .collect();
+        let lanes = LaneSlots::from_states(coreml_states, context.get());
         let draft = AneDraft {
             coreml,
             embeddings,
@@ -4495,7 +4901,7 @@ mod runtime_tests {
         assert_eq!(req1.model_concurrency, ModelConcurrency::Exclusive);
         assert_eq!(draft1.exec_pool.capacity(), 1);
 
-        let dual = AnePoolConfig::new(std::num::NonZeroUsize::new(2).unwrap());
+        let dual = AnePoolConfig::for_capacity(AneRunnerPoolCapacity::ULTRA_DUAL);
         let (_dir2, draft2) = build_mock_draft_full(
             2,
             dual,
@@ -4510,6 +4916,100 @@ mod runtime_tests {
         assert_eq!(req2.workload, AneWorkload::SpeculativeDraft);
         assert_eq!(req2.model_concurrency, ModelConcurrency::Shared);
         assert_eq!(draft2.exec_pool.capacity(), 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    #[test]
+    fn execute_batched_group_pool_checkout_error_scopes_to_group_only() -> Result<()> {
+        let (_dir, mut draft) = build_mock_draft_full(
+            4,
+            AnePoolConfig::default(),
+            vec![(2, 3)],
+            None,
+            None,
+            None,
+            None,
+            test_scheduler(),
+        )?;
+        // Trigger OffloadPoolError::WrongModel on pool checkout.
+        draft.model_key = AneModelKey::from_name("mismatched-pool-key");
+
+        let make_valid = |idx: usize, seq_id: i32| ValidBatchRequest {
+            idx,
+            lane_idx: draft.lanes.resolve(seq_id).unwrap(),
+            anchor_position: 0,
+            ingest_width: None,
+            req: BatchedBodyRequest {
+                seq_id,
+                anchor: 1,
+                anchor_position: 0,
+                max_drafts: 2,
+                expected_generation: LaneGeneration::default(),
+                clear_before_ingest: None,
+                clear_before_propose: None,
+                pending_ingest: None,
+                cancel: None,
+            },
+        };
+
+        let group_outcome = draft.execute_batched_group(vec![make_valid(0, 0), make_valid(2, 1)]);
+        let returned_indices: Vec<usize> =
+            group_outcome.outcomes.iter().map(|(idx, _)| *idx).collect();
+        assert_eq!(returned_indices, vec![0, 2]);
+        let mut results: Vec<Option<Result<Option<AneBodyProposal>>>> =
+            (0..4).map(|_| None).collect();
+        group_outcome.scatter_into(&mut results);
+
+        assert!(
+            results[0].as_ref().is_some_and(Result::is_err),
+            "group-0 member at idx 0 must receive pool checkout error"
+        );
+        assert!(
+            results[2].as_ref().is_some_and(Result::is_err),
+            "group-0 member at idx 2 must receive pool checkout error"
+        );
+        assert!(
+            results[1].is_none(),
+            "unrelated group-1 slot at idx 1 must remain untouched"
+        );
+        assert!(
+            results[3].is_none(),
+            "unrelated overflow slot at idx 3 must remain untouched"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_lane_checkout_sorts_splits_duplicates_and_computes_ascending_affinity() -> Result<()>
+    {
+        let (_dir, draft) = build_mock_draft_full(
+            4,
+            AnePoolConfig::for_capacity(AneRunnerPoolCapacity::ULTRA_DUAL),
+            vec![(2, 3)],
+            None,
+            None,
+            None,
+            None,
+            #[cfg(feature = "ane-scheduler")]
+            test_scheduler(),
+        )?;
+
+        let input = vec![(10usize, 2i32), (11, 0), (12, 2), (13, 1), (14, 0)];
+        let (checkout, overflow) = draft.lanes.checkout_batch_ordered(
+            input,
+            |&(_, seq_id)| draft.lanes.resolve(seq_id).unwrap(),
+            &draft.coreml,
+        );
+        #[cfg(feature = "ane-scheduler")]
+        assert_eq!(checkout.affinity(), RunnerAffinity::from_lanes(&[0, 1, 2]));
+        let checked_out_keys: Vec<(usize, i32)> = checkout
+            .into_entries()
+            .into_iter()
+            .map(|(item, _guard)| item)
+            .collect();
+        assert_eq!(checked_out_keys, vec![(11, 0), (13, 1), (10, 2)]);
+        assert_eq!(overflow, vec![(14, 0), (12, 2)]);
         Ok(())
     }
 
@@ -4755,24 +5255,312 @@ mod runtime_tests {
         assert_eq!(batched_calls.load(Ordering::SeqCst), 0);
 
         // Verify lane 2 slots were not corrupted by the aborted batch attempt.
-        let lane2_guard = draft.lanes[2].checkout_blocking(&draft.coreml);
+        let lane2_guard = draft
+            .lanes
+            .checkout_single(draft.lane_index(2)?, &draft.coreml);
         assert!(lane2_guard.pending.is_empty());
         assert!(lane2_guard.slots.iter().all(Option::is_none));
         Ok(())
     }
 
-    #[cfg(feature = "conversion")]
     #[test]
-    #[ignore = "requires macOS ANE/Core ML runtime outside sandbox"]
-    fn coreml_batched_b2_matches_b1_with_zero_kv_drift_across_ingest_transitions() -> Result<()> {
-        use runtimed_gguf::MetaValue;
-
-        struct NoopProjector;
-        impl OutputHeadProjector for NoopProjector {
+    fn intra_group_fallback_preserves_drain_ingest_clears_failed_lane_and_orders_groups()
+    -> Result<()> {
+        struct IdentityProjector;
+        impl OutputHeadProjector for IdentityProjector {
             fn project_argmax(&self, _h: &[f32], rows: usize, _w: usize) -> Result<Vec<i32>> {
                 Ok(vec![0; rows])
             }
         }
+
+        // Part 1: Slot 0 drains excess pending rows (> bucket_rows=3) and Slot 1 cancels mid-group.
+        // Slot 0 must fall back to solo preserving drain ingest_elapsed + compute_elapsed with intact
+        // KV slots, while Slot 1 returns Err and has clear_lane invoked (no stale buffered rows).
+        let cancel_lane1 = CancellationToken::new();
+        let cancel_on_drain = cancel_lane1.clone();
+        let solo_calls = Arc::new(AtomicUsize::new(0));
+        let solo_hook_calls = Arc::clone(&solo_calls);
+        let batched_calls = Arc::new(AtomicUsize::new(0));
+        let batch_hook = Arc::clone(&batched_calls);
+        let (_dir, draft) = build_mock_draft_full(
+            3,
+            AnePoolConfig::default(),
+            vec![(2, 3)],
+            Some(Arc::new(move || {
+                if solo_hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    cancel_on_drain.cancel();
+                }
+            })),
+            Some(Arc::new(move |_, _| {
+                batch_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            Some(Arc::new(|b, r| {
+                (0..b)
+                    .map(|slot| PredictOutput::HiddenStates {
+                        rows: r - 1,
+                        width: 2,
+                        data: vec![(slot + 1) as f32; (r - 1) * 2],
+                    })
+                    .collect()
+            })),
+            Some(Arc::new(IdentityProjector)),
+            #[cfg(feature = "ane-scheduler")]
+            test_scheduler(),
+        )?;
+
+        let outcomes = draft.ingest_and_propose_body_batch(vec![
+            BatchedBodyRequest {
+                seq_id: 0,
+                expected_generation: LaneGeneration::ZERO,
+                clear_before_ingest: None,
+                pending_ingest: Some((
+                    4,
+                    vec![0, 1, 2, 3],
+                    vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+                )),
+                clear_before_propose: None,
+                anchor: 0,
+                anchor_position: 4,
+                max_drafts: 2,
+                cancel: None,
+            },
+            BatchedBodyRequest {
+                seq_id: 1,
+                expected_generation: LaneGeneration::ZERO,
+                clear_before_ingest: None,
+                pending_ingest: Some((2, vec![0, 1], vec![0.9, 1.0, 1.1, 1.2])),
+                clear_before_propose: None,
+                anchor: 0,
+                anchor_position: 2,
+                max_drafts: 2,
+                cancel: Some(cancel_lane1),
+            },
+        ]);
+
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(batched_calls.load(Ordering::SeqCst), 0);
+        let lane0_out = outcomes[0]
+            .as_ref()
+            .expect("slot 0 must succeed via solo fallback")
+            .as_ref()
+            .expect("slot 0 generation is current");
+        let PendingAneOutput::HiddenStates { ingest_elapsed, .. } = &lane0_out.output else {
+            panic!("expected HiddenStates output");
+        };
+        assert!(
+            *ingest_elapsed >= Duration::from_millis(20),
+            "prior drain ingest_elapsed={ingest_elapsed:?} must be preserved on solo fallback"
+        );
+        assert!(
+            lane0_out.compute_elapsed >= Duration::from_millis(20),
+            "compute_elapsed={:?} must include prior drain ingest time",
+            lane0_out.compute_elapsed
+        );
+        assert!(
+            outcomes[1].is_err(),
+            "mid-group cancelled slot 1 must return Err"
+        );
+        {
+            let lane0 = draft
+                .lanes
+                .checkout_single(draft.lane_index(0)?, &draft.coreml);
+            assert!(lane0.pending.is_empty());
+            assert_eq!(
+                lane0.slots,
+                vec![Some(0), Some(1), Some(2), Some(3), None, None, None, None]
+            );
+            let lane1 = draft
+                .lanes
+                .checkout_single(draft.lane_index(1)?, &draft.coreml);
+            assert!(lane1.pending.is_empty());
+            assert!(lane1.slots.iter().all(Option::is_none));
+        }
+
+        // Part 2: Invalid anchor fails in preflight without mutating lane or failing peer.
+        let invalid_anchor_out = draft.ingest_and_propose_body_batch(vec![
+            BatchedBodyRequest {
+                seq_id: 1,
+                expected_generation: draft.lane_generation(1)?,
+                clear_before_ingest: None,
+                pending_ingest: Some((1, vec![0], vec![0.2, 0.3])),
+                clear_before_propose: None,
+                anchor: 99,
+                anchor_position: 1,
+                max_drafts: 1,
+                cancel: None,
+            },
+            BatchedBodyRequest {
+                seq_id: 2,
+                expected_generation: LaneGeneration::ZERO,
+                clear_before_ingest: None,
+                pending_ingest: Some((1, vec![0], vec![0.4, 0.5])),
+                clear_before_propose: None,
+                anchor: 0,
+                anchor_position: 1,
+                max_drafts: 1,
+                cancel: None,
+            },
+        ]);
+        assert!(invalid_anchor_out[0].is_err());
+        assert!(invalid_anchor_out[1].as_ref().unwrap().is_some());
+        {
+            let lane1 = draft
+                .lanes
+                .checkout_single(draft.lane_index(1)?, &draft.coreml);
+            assert!(lane1.pending.is_empty());
+            assert!(lane1.slots.iter().all(Option::is_none));
+        }
+
+        // Part 3: Permutation-invariant B=2 group slicing when primary.len() == 3 > B=2.
+        // Regardless of caller order ([2, 1, 0] vs [0, 1, 2]), lanes 0 & 1 form the B=2
+        // group (receiving slot outputs 1.0 and 2.0) and lane 2 runs solo (0.25).
+        let gen0 = draft.lane_generation(0)?;
+        let gen1 = draft.lane_generation(1)?;
+        let gen2 = draft.lane_generation(2)?;
+        let make_perm_req =
+            |seq_id: i32, expected_generation: LaneGeneration, pos: u64| BatchedBodyRequest {
+                seq_id,
+                expected_generation,
+                clear_before_ingest: None,
+                pending_ingest: Some((pos, vec![pos as i32 - 1], vec![0.1, 0.2])),
+                clear_before_propose: None,
+                anchor: 0,
+                anchor_position: pos,
+                max_drafts: 2,
+                cancel: None,
+            };
+        let rev = draft.ingest_and_propose_body_batch(vec![
+            make_perm_req(2, gen2, 2),
+            make_perm_req(1, gen1, 1),
+            make_perm_req(0, gen0, 5),
+        ]);
+        let fwd = draft.ingest_and_propose_body_batch(vec![
+            make_perm_req(0, gen0, 6),
+            make_perm_req(1, gen1, 2),
+            make_perm_req(2, gen2, 3),
+        ]);
+        let first_val = |entry: &Result<Option<AneBodyProposal>>| -> f32 {
+            let PendingAneOutput::HiddenStates { data, .. } =
+                &entry.as_ref().unwrap().as_ref().unwrap().output
+            else {
+                panic!("expected HiddenStates");
+            };
+            data[0]
+        };
+        // In `rev`: index 0 is lane 2 (solo -> 0.25), index 1 is lane 1 (slot 1 -> 2.0), index 2 is lane 0 (slot 0 -> 1.0).
+        assert_eq!(first_val(&rev[0]), 0.25);
+        assert_eq!(first_val(&rev[1]), 2.0);
+        assert_eq!(first_val(&rev[2]), 1.0);
+        // In `fwd`: index 0 is lane 0 (slot 0 -> 1.0), index 1 is lane 1 (slot 1 -> 2.0), index 2 is lane 2 (solo -> 0.25).
+        assert_eq!(first_val(&fwd[0]), 1.0);
+        assert_eq!(first_val(&fwd[1]), 2.0);
+        assert_eq!(first_val(&fwd[2]), 0.25);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_p2_reversed_batches_never_deadlock_and_report_effective_slots() -> Result<()> {
+        struct IdentityProjector;
+        impl OutputHeadProjector for IdentityProjector {
+            fn project_argmax(&self, _h: &[f32], rows: usize, _w: usize) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        let p2_cfg = AnePoolConfig::for_capacity(AneRunnerPoolCapacity::ULTRA_DUAL);
+
+        #[cfg(feature = "ane-scheduler")]
+        {
+            use skippy_ane_scheduler::ane_scheduler::{AneScheduler, AneSchedulerConfig};
+            let p1_cfg = AnePoolConfig::for_capacity(AneRunnerPoolCapacity::SINGLE);
+            let sched_p1 = AneScheduler::new(AneSchedulerConfig::default());
+            let (_dir1, draft_p1) = build_mock_draft_full(
+                2,
+                p1_cfg,
+                vec![(2, 3)],
+                None,
+                None,
+                None,
+                Some(Arc::new(IdentityProjector)),
+                sched_p1,
+            )?;
+            assert_eq!(
+                draft_p1.queue_eta_snapshot().unwrap().effective_model_slots,
+                std::num::NonZeroUsize::new(1)
+            );
+        }
+
+        let (_dir2, draft) = build_mock_draft_full(
+            4,
+            p2_cfg,
+            vec![(2, 3)],
+            None,
+            None,
+            None,
+            Some(Arc::new(IdentityProjector)),
+            #[cfg(feature = "ane-scheduler")]
+            skippy_ane_scheduler::ane_scheduler::AneScheduler::new(
+                skippy_ane_scheduler::ane_scheduler::AneSchedulerConfig::default(),
+            ),
+        )?;
+        #[cfg(feature = "ane-scheduler")]
+        assert_eq!(
+            draft.queue_eta_snapshot().unwrap().effective_model_slots,
+            std::num::NonZeroUsize::new(2)
+        );
+
+        let draft = Arc::new(draft);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for order in [[0i32, 1i32], [1i32, 0i32]] {
+            let draft = Arc::clone(&draft);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                for step in 0..150u64 {
+                    barrier.wait();
+                    let batch = order
+                        .iter()
+                        .map(|&seq_id| BatchedBodyRequest {
+                            seq_id,
+                            expected_generation: LaneGeneration::ZERO,
+                            clear_before_ingest: None,
+                            pending_ingest: None,
+                            clear_before_propose: None,
+                            anchor: seq_id,
+                            anchor_position: step + 1,
+                            max_drafts: 1,
+                            cancel: None,
+                        })
+                        .collect();
+                    let outcomes = draft.ingest_and_propose_body_batch(batch);
+                    assert_eq!(outcomes.len(), 2);
+                    assert!(outcomes[0].as_ref().unwrap().is_some());
+                    assert!(outcomes[1].as_ref().unwrap().is_some());
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "conversion")]
+    struct SyntheticDFlashFixture {
+        _dir: tempfile::TempDir,
+        draft_gguf: std::path::PathBuf,
+        target_gguf: std::path::PathBuf,
+        model_out: std::path::PathBuf,
+        width: usize,
+        vocab: usize,
+        rows: usize,
+    }
+
+    #[cfg(feature = "conversion")]
+    fn build_synthetic_dflash_fixture() -> Result<SyntheticDFlashFixture> {
+        use runtimed_gguf::MetaValue;
 
         fn push_str(bytes: &mut Vec<u8>, value: &str) {
             bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
@@ -4915,15 +5703,40 @@ mod runtime_tests {
             keep_package: false,
         })?;
 
-        let pool_cfg = AnePoolConfig::new(std::num::NonZeroUsize::new(1).unwrap());
+        Ok(SyntheticDFlashFixture {
+            _dir: dir,
+            draft_gguf,
+            target_gguf,
+            model_out,
+            width,
+            vocab,
+            rows,
+        })
+    }
+
+    #[cfg(feature = "conversion")]
+    #[test]
+    #[ignore = "requires macOS ANE/Core ML runtime outside sandbox"]
+    fn coreml_batched_b2_matches_b1_with_zero_kv_drift_across_ingest_transitions() -> Result<()> {
+        struct NoopProjector;
+        impl OutputHeadProjector for NoopProjector {
+            fn project_argmax(&self, _h: &[f32], rows: usize, _w: usize) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        let fixture = build_synthetic_dflash_fixture()?;
+        let (width, vocab, rows) = (fixture.width, fixture.vocab, fixture.rows);
+
+        let pool_cfg = AnePoolConfig::for_capacity(AneRunnerPoolCapacity::SINGLE);
         let mut draft = AneDraft::from_compiled_with_pool_config(
-            &model_out,
+            &fixture.model_out,
             None,
             4,
             vocab,
             Some(3),
-            Some(&draft_gguf),
-            &target_gguf,
+            Some(&fixture.draft_gguf),
+            &fixture.target_gguf,
             pool_cfg,
         )?;
         draft.set_output_projector(Arc::new(NoopProjector));
@@ -5230,6 +6043,185 @@ mod runtime_tests {
         assert!(
             max_diff(extract_hidden(&solo_b_3), extract_hidden(bat_b_3)) < 5e-3,
             "post-clear B=2 lane B KV drift"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "conversion")]
+    #[test]
+    #[ignore = "requires macOS ANE/Core ML runtime outside sandbox"]
+    fn coreml_dual_runner_p2_concurrent_matches_serial_with_zero_kv_drift() -> Result<()> {
+        struct NoopProjector;
+        impl OutputHeadProjector for NoopProjector {
+            fn project_argmax(&self, _h: &[f32], rows: usize, _w: usize) -> Result<Vec<i32>> {
+                Ok(vec![0; rows])
+            }
+        }
+
+        let fixture = build_synthetic_dflash_fixture()?;
+        let pool_cfg = AnePoolConfig::for_capacity(AneRunnerPoolCapacity::ULTRA_DUAL);
+        #[cfg(feature = "ane-scheduler")]
+        let mut draft = AneDraft::from_compiled_with_scheduler_and_pool(
+            &fixture.model_out,
+            None,
+            4,
+            fixture.vocab,
+            Some(3),
+            Some(&fixture.draft_gguf),
+            &fixture.target_gguf,
+            pool_cfg,
+            skippy_ane_scheduler::ane_scheduler::AneScheduler::new(
+                skippy_ane_scheduler::ane_scheduler::AneSchedulerConfig::default(),
+            ),
+        )?;
+        #[cfg(not(feature = "ane-scheduler"))]
+        let mut draft = AneDraft::from_compiled_with_pool_config(
+            &fixture.model_out,
+            None,
+            4,
+            fixture.vocab,
+            Some(3),
+            Some(&fixture.draft_gguf),
+            &fixture.target_gguf,
+            pool_cfg,
+        )?;
+        draft.set_output_projector(Arc::new(NoopProjector));
+        #[cfg(feature = "ane-scheduler")]
+        assert_eq!(
+            draft.queue_eta_snapshot().unwrap().effective_model_slots,
+            std::num::NonZeroUsize::new(2)
+        );
+        let draft = Arc::new(draft);
+
+        let feat_w = fixture.width * 2;
+        let make_feats = |seed: usize, count: usize| -> Vec<f32> {
+            (0..count * feat_w)
+                .map(|i| (((i * 5 + seed * 13) % 29) as f32 - 14.0) * 0.03)
+                .collect()
+        };
+        let extract_hidden = |out: &AneBodyOutcome| -> Vec<f32> {
+            match &out.output {
+                PendingAneOutput::HiddenStates { data, .. } => data.clone(),
+                PendingAneOutput::Tokens(_) => panic!("expected hidden states"),
+            }
+        };
+
+        const STEPS: usize = 10;
+        const WARMUP: usize = 2;
+        let step_feats_a: Vec<Vec<f32>> = (0..STEPS).map(|s| make_feats(s * 2 + 1, 2)).collect();
+        let step_feats_b: Vec<Vec<f32>> = (0..STEPS).map(|s| make_feats(s * 2 + 101, 2)).collect();
+
+        // Serial execution on lanes 0 and 1 (sharing 1 MLModel + 2 MLStates).
+        let mut serial_a = Vec::with_capacity(STEPS);
+        let mut serial_b = Vec::with_capacity(STEPS);
+        let mut serial_wall = Duration::ZERO;
+        for step in 0..STEPS {
+            let p0 = (step * 2) as i32;
+            let pos = [p0, p0 + 1];
+            let anchor_pos = (step * 2 + 2) as u64;
+            let t0 = Instant::now();
+            let out_a = draft
+                .ingest_and_propose_body(
+                    0,
+                    draft.lane_generation(0)?,
+                    None,
+                    Some((anchor_pos, &pos, &step_feats_a[step])),
+                    None,
+                    (step as i32) + 4,
+                    anchor_pos,
+                    3,
+                    None,
+                )?
+                .unwrap();
+            let out_b = draft
+                .ingest_and_propose_body(
+                    1,
+                    draft.lane_generation(1)?,
+                    None,
+                    Some((anchor_pos, &pos, &step_feats_b[step])),
+                    None,
+                    (step as i32) + 12,
+                    anchor_pos,
+                    3,
+                    None,
+                )?
+                .unwrap();
+            if step >= WARMUP {
+                serial_wall += t0.elapsed();
+            }
+            serial_a.push(extract_hidden(&out_a));
+            serial_b.push(extract_hidden(&out_b));
+        }
+
+        // Concurrent P=2 execution on lanes 2 and 3 (1 shared MLModel + 2 independent MLStates).
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let concurrent_wall = Arc::new(Mutex::new(Duration::ZERO));
+        let run_lane = |lane_id: i32,
+                        anchor_base: i32,
+                        feats: Vec<Vec<f32>>,
+                        measure_lane: bool|
+         -> std::thread::JoinHandle<Result<Vec<Vec<f32>>>> {
+            let draft = Arc::clone(&draft);
+            let barrier = Arc::clone(&barrier);
+            let concurrent_wall = Arc::clone(&concurrent_wall);
+            std::thread::spawn(move || {
+                let mut outs = Vec::with_capacity(STEPS);
+                for (step, feat) in feats.iter().enumerate() {
+                    let p0 = (step * 2) as i32;
+                    let pos = [p0, p0 + 1];
+                    let anchor_pos = (step * 2 + 2) as u64;
+                    barrier.wait();
+                    let t0 = Instant::now();
+                    let out = draft
+                        .ingest_and_propose_body(
+                            lane_id,
+                            draft.lane_generation(lane_id)?,
+                            None,
+                            Some((anchor_pos, &pos, feat)),
+                            None,
+                            (step as i32) + anchor_base,
+                            anchor_pos,
+                            3,
+                            None,
+                        )?
+                        .unwrap();
+                    barrier.wait();
+                    if measure_lane && step >= WARMUP {
+                        *concurrent_wall.lock().unwrap() += t0.elapsed();
+                    }
+                    outs.push(extract_hidden(&out));
+                }
+                Ok(outs)
+            })
+        };
+
+        let h_a = run_lane(2, 4, step_feats_a, true);
+        let h_b = run_lane(3, 12, step_feats_b, false);
+        let conc_a = h_a.join().unwrap()?;
+        let conc_b = h_b.join().unwrap()?;
+        let conc_wall = *concurrent_wall.lock().unwrap();
+
+        let max_diff = |lhs: &[f32], rhs: &[f32]| -> f32 {
+            lhs.iter()
+                .zip(rhs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+        };
+        for step in 0..STEPS {
+            let diff_a = max_diff(&serial_a[step], &conc_a[step]);
+            let diff_b = max_diff(&serial_b[step], &conc_b[step]);
+            assert!(diff_a < 1e-4, "step {step} lane A drift={diff_a}");
+            assert!(diff_b < 1e-4, "step {step} lane B drift={diff_b}");
+        }
+
+        let measured = STEPS - WARMUP;
+        eprintln!(
+            "live ANE P=2 ({measured} measured steps x 2 lanes): serial={:.2}ms ({:.2}ms/pair) concurrent={:.2}ms ({:.2}ms/pair) ratio={:.2}x",
+            serial_wall.as_secs_f64() * 1e3,
+            serial_wall.as_secs_f64() * 1e3 / measured as f64,
+            conc_wall.as_secs_f64() * 1e3,
+            conc_wall.as_secs_f64() * 1e3 / measured as f64,
+            serial_wall.as_secs_f64() / conc_wall.as_secs_f64().max(1e-9),
         );
         Ok(())
     }

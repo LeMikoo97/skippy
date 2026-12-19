@@ -123,46 +123,73 @@ fn trace_span_with<T>(
     work()
 }
 
-/// Configuration for ANE execution runner pools bound to one compiled model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnePoolConfig {
-    /// Number of independent Core ML / scratch runners registered in `AnePool`.
-    /// When `1`, scheduler requests advertise `exclusive_model = true`.
-    /// When `> 1`, scheduler requests advertise `exclusive_model = false`.
-    pub runner_pool_capacity: NonZeroUsize,
+/// Host Apple Silicon die class relevant to ANE runner pool sizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppleSiliconChipClass {
+    SingleDie,
+    AppleUltra,
 }
 
-impl Default for AnePoolConfig {
-    fn default() -> Self {
-        Self {
-            runner_pool_capacity: NonZeroUsize::new(1).expect("1 is non-zero"),
+impl AppleSiliconChipClass {
+    /// Classifies a CPU brand string; only genuine Apple Ultra parts qualify as dual-die.
+    pub fn from_brand(brand: &str) -> Self {
+        if brand.starts_with("Apple ") && brand.contains("Ultra") {
+            Self::AppleUltra
+        } else {
+            Self::SingleDie
+        }
+    }
+
+    /// Detects the current host's Apple Silicon chip class via `sysctlbyname`.
+    pub fn detect_host() -> Self {
+        Self::from_brand(&host_cpu_brand())
+    }
+
+    /// Returns the default ANE runner pool capacity for this chip class.
+    pub const fn default_pool_capacity(self) -> AneRunnerPoolCapacity {
+        match self {
+            Self::SingleDie => AneRunnerPoolCapacity::SINGLE,
+            Self::AppleUltra => AneRunnerPoolCapacity::ULTRA_DUAL,
         }
     }
 }
 
-impl AnePoolConfig {
-    /// Creates an [`AnePoolConfig`] with the given runner pool capacity.
-    pub const fn new(runner_pool_capacity: NonZeroUsize) -> Self {
-        Self {
-            runner_pool_capacity,
+/// Bounded ANE runner pool capacity in `1..=4`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AneRunnerPoolCapacity(NonZeroUsize);
+
+impl AneRunnerPoolCapacity {
+    pub const MAX: usize = 4;
+    pub const SINGLE: Self = Self(NonZeroUsize::new(1).expect("1 is non-zero"));
+    pub const ULTRA_DUAL: Self = Self(NonZeroUsize::new(2).expect("2 is non-zero"));
+
+    /// Constructs a bounded runner pool capacity in `1..=MAX`.
+    pub const fn try_new(n: usize) -> Option<Self> {
+        if n == 0 || n > Self::MAX {
+            return None;
+        }
+        match NonZeroUsize::new(n) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
         }
     }
 
-    /// Detects host ANE capacity: `2` runners on Apple Silicon Ultra, `1` otherwise.
-    pub fn auto_for_host() -> Self {
-        Self {
-            runner_pool_capacity: capacity_for_brand(&host_cpu_brand()),
-        }
+    pub const fn get(self) -> usize {
+        self.0.get()
     }
 
-    /// Returns `true` when requests must exclude concurrent dispatches of this model.
-    pub const fn is_exclusive_model(self) -> bool {
-        self.runner_pool_capacity.get() == 1
+    pub const fn as_non_zero(self) -> NonZeroUsize {
+        self.0
+    }
+
+    pub const fn is_exclusive(self) -> bool {
+        self.0.get() == 1
     }
 
     #[cfg(feature = "ane-scheduler")]
-    pub const fn model_concurrency(self) -> ModelConcurrency {
-        if self.is_exclusive_model() {
+    pub const fn default_concurrency(self) -> ModelConcurrency {
+        if self.is_exclusive() {
             ModelConcurrency::Exclusive
         } else {
             ModelConcurrency::Shared
@@ -170,9 +197,149 @@ impl AnePoolConfig {
     }
 }
 
-fn capacity_for_brand(brand: &str) -> NonZeroUsize {
-    let cap = if brand.contains("Ultra") { 2 } else { 1 };
-    NonZeroUsize::new(cap).expect("pool capacity is non-zero")
+impl Default for AneRunnerPoolCapacity {
+    fn default() -> Self {
+        Self::SINGLE
+    }
+}
+
+impl Serialize for AneRunnerPoolCapacity {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AneRunnerPoolCapacity {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = usize::deserialize(deserializer)?;
+        Self::try_new(raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "ANE runner pool capacity {raw} out of range 1..={}",
+                Self::MAX
+            ))
+        })
+    }
+}
+
+/// Optional startup-only env override for ANE runner pool capacity (`1..=4`).
+pub const ANE_RUNNER_POOL_CAPACITY_ENV: &str = "SKIPPY_ANE_RUNNER_POOL_CAPACITY";
+
+/// Startup policy for resolving [`AnePoolConfig`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnePoolPolicy {
+    #[default]
+    AutoHost,
+    Fixed(AneRunnerPoolCapacity),
+}
+
+impl AnePoolPolicy {
+    /// Strictly parses `SKIPPY_ANE_RUNNER_POOL_CAPACITY` (`1..=MAX`), returning
+    /// [`Self::AutoHost`] when unset or empty and `Err` on invalid values such as `"0"`.
+    pub fn try_from_env() -> std::result::Result<Self, String> {
+        let env_override = std::env::var(ANE_RUNNER_POOL_CAPACITY_ENV).ok();
+        Self::try_from_override(env_override.as_deref())
+    }
+
+    /// Parses `SKIPPY_ANE_RUNNER_POOL_CAPACITY` once at startup, falling back to `AutoHost`
+    /// when absent or invalid (never silently clamping out-of-range values like `"0"`).
+    pub fn from_env_or_auto() -> Self {
+        let env_override = std::env::var(ANE_RUNNER_POOL_CAPACITY_ENV).ok();
+        Self::from_override(env_override.as_deref())
+    }
+
+    /// Strictly parses an optional capacity override string (`1..=MAX`).
+    /// Returns [`Self::AutoHost`] when absent or blank, and `Err` for non-numeric or
+    /// out-of-range values (consistent with [`AneRunnerPoolCapacity`]'s `Deserialize`).
+    pub fn try_from_override(raw: Option<&str>) -> std::result::Result<Self, String> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::AutoHost);
+        };
+        let parsed = trimmed.parse::<usize>().map_err(|_| {
+            format!(
+                "invalid {ANE_RUNNER_POOL_CAPACITY_ENV}='{trimmed}': expected integer in 1..={}",
+                AneRunnerPoolCapacity::MAX
+            )
+        })?;
+        let capacity = AneRunnerPoolCapacity::try_new(parsed).ok_or_else(|| {
+            format!(
+                "invalid {ANE_RUNNER_POOL_CAPACITY_ENV}='{trimmed}': capacity {parsed} out of range 1..={}",
+                AneRunnerPoolCapacity::MAX
+            )
+        })?;
+        Ok(Self::Fixed(capacity))
+    }
+
+    /// Parses an optional capacity override string (`1..=MAX`), falling back to
+    /// [`Self::AutoHost`] when absent, unparseable, or out of range.
+    pub fn from_override(raw: Option<&str>) -> Self {
+        Self::try_from_override(raw).unwrap_or(Self::AutoHost)
+    }
+
+    pub const fn resolve_for_chip(self, chip: AppleSiliconChipClass) -> AneRunnerPoolCapacity {
+        match self {
+            Self::AutoHost => chip.default_pool_capacity(),
+            Self::Fixed(capacity) => capacity,
+        }
+    }
+
+    pub fn resolve_for_host(self) -> AneRunnerPoolCapacity {
+        match self {
+            Self::AutoHost => AppleSiliconChipClass::detect_host().default_pool_capacity(),
+            Self::Fixed(capacity) => capacity,
+        }
+    }
+}
+
+/// Configuration for ANE execution runner pools bound to one compiled model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnePoolConfig {
+    /// Bounded number of independent Core ML / scratch runners registered in `AnePool`.
+    runner_pool_capacity: AneRunnerPoolCapacity,
+}
+
+impl AnePoolConfig {
+    /// Creates an [`AnePoolConfig`] with the given bounded runner pool capacity.
+    pub const fn for_capacity(runner_pool_capacity: AneRunnerPoolCapacity) -> Self {
+        Self {
+            runner_pool_capacity,
+        }
+    }
+
+    /// Resolves an [`AnePoolConfig`] from an explicit [`AnePoolPolicy`] against the current host.
+    pub fn resolve(policy: AnePoolPolicy) -> Self {
+        Self::for_capacity(policy.resolve_for_host())
+    }
+
+    /// Resolves an [`AnePoolConfig`] from an [`AnePoolPolicy`] and explicit chip class.
+    pub const fn resolve_for_chip(policy: AnePoolPolicy, chip: AppleSiliconChipClass) -> Self {
+        Self::for_capacity(policy.resolve_for_chip(chip))
+    }
+
+    /// Detects host ANE capacity: `2` runners on Apple Silicon Ultra, `1` otherwise,
+    /// with an optional startup-only `SKIPPY_ANE_RUNNER_POOL_CAPACITY` override in `1..=4`.
+    pub fn auto_for_host() -> Self {
+        Self::resolve(AnePoolPolicy::from_env_or_auto())
+    }
+
+    pub const fn runner_pool_capacity(self) -> AneRunnerPoolCapacity {
+        self.runner_pool_capacity
+    }
+
+    /// Returns `true` when requests must exclude concurrent dispatches of this model.
+    pub const fn is_exclusive_model(self) -> bool {
+        self.runner_pool_capacity.is_exclusive()
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    pub const fn model_concurrency(self) -> ModelConcurrency {
+        self.runner_pool_capacity.default_concurrency()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -416,16 +583,110 @@ mod span_tests {
 
     #[test]
     fn ane_pool_config_derives_exclusivity_and_ultra_capacity() {
+        assert_eq!(AneRunnerPoolCapacity::try_new(0), None);
+        assert_eq!(AneRunnerPoolCapacity::try_new(5), None);
+        assert_eq!(
+            AneRunnerPoolCapacity::try_new(1),
+            Some(AneRunnerPoolCapacity::SINGLE)
+        );
+        assert_eq!(
+            AneRunnerPoolCapacity::try_new(2),
+            Some(AneRunnerPoolCapacity::ULTRA_DUAL)
+        );
+        assert_eq!(AneRunnerPoolCapacity::try_new(4).map(|c| c.get()), Some(4));
+        assert_eq!(
+            AneRunnerPoolCapacity::ULTRA_DUAL.as_non_zero(),
+            NonZeroUsize::new(2).unwrap()
+        );
+        assert!(serde_json::from_str::<AneRunnerPoolCapacity>("0").is_err());
+        assert!(serde_json::from_str::<AneRunnerPoolCapacity>("5").is_err());
+        assert_eq!(
+            serde_json::from_str::<AneRunnerPoolCapacity>("2").unwrap(),
+            AneRunnerPoolCapacity::ULTRA_DUAL
+        );
+
+        for (brand, expected_class, expected_cap) in [
+            ("Apple M2 Ultra", AppleSiliconChipClass::AppleUltra, 2),
+            ("Apple M3 Ultra", AppleSiliconChipClass::AppleUltra, 2),
+            ("Apple M4 Max", AppleSiliconChipClass::SingleDie, 1),
+            (
+                "Intel(R) Core(TM) Ultra 9",
+                AppleSiliconChipClass::SingleDie,
+                1,
+            ),
+            ("", AppleSiliconChipClass::SingleDie, 1),
+        ] {
+            let class = AppleSiliconChipClass::from_brand(brand);
+            assert_eq!(class, expected_class, "brand={brand}");
+            assert_eq!(
+                class.default_pool_capacity().get(),
+                expected_cap,
+                "brand={brand}"
+            );
+        }
+
+        assert!(AnePoolPolicy::try_from_override(Some("0")).is_err());
+        assert!(AnePoolPolicy::try_from_override(Some("5")).is_err());
+        assert!(AnePoolPolicy::try_from_override(Some(" 9 ")).is_err());
+        assert!(AnePoolPolicy::try_from_override(Some("invalid")).is_err());
+        assert_eq!(
+            AnePoolPolicy::try_from_override(None).unwrap(),
+            AnePoolPolicy::AutoHost
+        );
+        assert_eq!(
+            AnePoolPolicy::try_from_override(Some("  ")).unwrap(),
+            AnePoolPolicy::AutoHost
+        );
+        assert_eq!(
+            AnePoolPolicy::try_from_override(Some(" 4 ")).unwrap(),
+            AnePoolPolicy::Fixed(AneRunnerPoolCapacity::try_new(4).unwrap())
+        );
+
+        for (brand, env_override, expected_cap) in [
+            ("Apple M3 Ultra", None, 2),
+            ("Apple M3 Ultra", Some(""), 2),
+            ("Apple M3 Ultra", Some("invalid"), 2),
+            ("Apple M3 Ultra", Some("0"), 2),
+            ("Apple M3 Ultra", Some("1"), 1),
+            ("Apple M4 Max", Some("2"), 2),
+            ("Apple M4 Max", Some(" 4 "), 4),
+            ("Apple M4 Max", Some(" 9 "), 1),
+        ] {
+            let policy = AnePoolPolicy::from_override(env_override);
+            let cfg =
+                AnePoolConfig::resolve_for_chip(policy, AppleSiliconChipClass::from_brand(brand));
+            assert_eq!(
+                cfg.runner_pool_capacity().get(),
+                expected_cap,
+                "brand={brand}, override={env_override:?}"
+            );
+        }
+
         let default_cfg = AnePoolConfig::default();
-        assert_eq!(default_cfg.runner_pool_capacity.get(), 1);
+        assert_eq!(
+            default_cfg.runner_pool_capacity(),
+            AneRunnerPoolCapacity::SINGLE
+        );
         assert!(default_cfg.is_exclusive_model());
 
-        let dual_cfg = AnePoolConfig::new(NonZeroUsize::new(2).unwrap());
+        let dual_cfg = AnePoolConfig::for_capacity(AneRunnerPoolCapacity::ULTRA_DUAL);
         assert!(!dual_cfg.is_exclusive_model());
 
-        assert_eq!(capacity_for_brand("Apple M2 Ultra").get(), 2);
-        assert_eq!(capacity_for_brand("Apple M4 Max").get(), 1);
-        assert_eq!(capacity_for_brand("").get(), 1);
-        assert!(AnePoolConfig::auto_for_host().runner_pool_capacity.get() >= 1);
+        #[cfg(feature = "ane-scheduler")]
+        {
+            assert_eq!(
+                AneRunnerPoolCapacity::SINGLE.default_concurrency(),
+                ModelConcurrency::Exclusive
+            );
+            assert_eq!(
+                AneRunnerPoolCapacity::ULTRA_DUAL.default_concurrency(),
+                ModelConcurrency::Shared
+            );
+            assert_eq!(default_cfg.model_concurrency(), ModelConcurrency::Exclusive);
+            assert_eq!(dual_cfg.model_concurrency(), ModelConcurrency::Shared);
+        }
+
+        let host_cfg = AnePoolConfig::auto_for_host();
+        assert!((1..=AneRunnerPoolCapacity::MAX).contains(&host_cfg.runner_pool_capacity().get()));
     }
 }
