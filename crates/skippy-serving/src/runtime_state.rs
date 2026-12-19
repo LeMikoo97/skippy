@@ -108,8 +108,7 @@ pub struct RuntimeState {
     receipt_turns: receipt_turns::ReceiptTurns,
     /// Verifiable inference receipts, when the operator turned them on.
     receipts: Option<Arc<crate::receipts::StageReceipts>>,
-    prefix_capture: Option<resident_prefix::PrefixCaptureJob>,
-    next_prefix_capture: Option<resident_prefix::PrefixCaptureJob>,
+    prefix_captures: VecDeque<resident_prefix::PrefixCaptureJob>,
     /// The next capture's place in the order captures were offered.
     prefix_capture_order: u64,
     /// Restores finished since the step planner last read their timings.
@@ -348,8 +347,7 @@ impl RuntimeState {
             completing_parked_session_ends: false,
             receipt_turns: receipt_turns::ReceiptTurns::default(),
             receipts: None,
-            prefix_capture: None,
-            next_prefix_capture: None,
+            prefix_captures: VecDeque::new(),
             prefix_capture_order: 0,
             restore_samples: VecDeque::new(),
             session_resident_prefixes: BTreeMap::new(),
@@ -519,8 +517,7 @@ fn runtime_from_loaded_model(
         completing_parked_session_ends: false,
         receipt_turns: receipt_turns::ReceiptTurns::default(),
         receipts: None,
-        prefix_capture: None,
-        next_prefix_capture: None,
+        prefix_captures: VecDeque::new(),
         prefix_capture_order: 0,
         restore_samples: VecDeque::new(),
         session_resident_prefixes: BTreeMap::new(),

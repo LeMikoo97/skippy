@@ -217,6 +217,7 @@ pub struct KvStageIntegration {
     /// integration, and for a stage without a step policy.
     pub(crate) step_cost:
         std::sync::OnceLock<Arc<std::sync::RwLock<skippy_scheduler::step_plan::OnlineStepCost>>>,
+    restore_probe: exact_state::RestoreProbe,
     pub(crate) resident_capacity_reservations: resident_prefix::ResidentCapacityReservations,
     pub(crate) resident_sequences: Arc<Mutex<ResidentSequencePool>>,
     pub(crate) activations: Arc<Mutex<ResidentActivationCache<ActivationFrame>>>,

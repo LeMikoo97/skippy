@@ -7,11 +7,11 @@ use super::iteration_work::IterationWork;
 use crate::runtime_state::RuntimeState;
 use skippy_protocol::{BatchMixing, BatchPolicyKind, PrefillPrompts};
 use skippy_scheduler::step_plan::{
-    CacheCaptureOffer, CacheCaptureShape, CaptureMode, ChunkGrid, ChunkOffer, DecodeRows,
-    GeneratingRequest, HoldReason, MinChunk, OnlineStepCost, OutputBoundHint, PartitionParams,
-    PrefixKey, PrefixReuse, SetupAwarePartition, StallCap, StepClass, StepCostModel, StepCostTerms,
-    StepDecision, StepLimits, StepMixing, StepPolicy, StepShape, StepTokens, StepView, Ubatch,
-    WaitingPrompt,
+    CacheCaptureOffer, CacheCapturePolicy, CacheCaptureShape, CaptureMode, ChunkGrid, ChunkOffer,
+    DecodeRows, GeneratingRequest, HoldReason, MinChunk, OnlineStepCost, OutputBoundHint,
+    PartitionParams, PrefixKey, PrefixReuse, SetupAwarePartition, StallCap, StepClass,
+    StepCostModel, StepCostTerms, StepLimits, StepMixing, StepPolicy, StepShape, StepTokens,
+    StepView, Ubatch, WaitingPrompt,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -71,45 +71,91 @@ impl QueuedView {
     }
 }
 
+enum StepPolicyKind {
+    Full(SetupAwarePartition),
+    CaptureOnly(CacheCapturePolicy),
+}
+
+impl StepPolicyKind {
+    fn last_step_stalled_decode(&self) -> bool {
+        match self {
+            Self::Full(policy) => policy.last_step_stalled_decode(),
+            Self::CaptureOnly(gate) => gate.last_step_stalled_decode(),
+        }
+    }
+
+    fn note_unshaped_capture_step(&mut self) {
+        match self {
+            Self::Full(policy) => policy.note_unshaped_capture_step(),
+            Self::CaptureOnly(gate) => gate.note_unshaped_capture_step(),
+        }
+    }
+}
+
 pub(super) struct StepPlannerState {
-    policy: SetupAwarePartition,
+    policy: StepPolicyKind,
     cost: OnlineStepCost,
     /// A copy of `cost` for a reader off this thread, rewritten after every
     /// observation. The stage's KV integration reads it to price a restore
     /// against the prefill it saves.
     published: Option<Arc<RwLock<OnlineStepCost>>>,
+    capture_offers: Vec<CacheCaptureOffer>,
     last_token_at: BTreeMap<String, Instant>,
     /// Active shared-prefix checkpoint leaders across steps: `key -> (session_id, boundary, updated_at)`.
     in_flight_prefixes: BTreeMap<PrefixKey, (String, usize, Instant)>,
 }
 
 impl StepPlannerState {
-    pub(super) fn for_policy(
+    pub(super) fn for_scheduler(
         kind: BatchPolicyKind,
         n_ubatch: Option<u32>,
         stall_cap_ms: Option<NonZeroU32>,
-    ) -> Option<Self> {
-        let mut params = match kind {
-            BatchPolicyKind::ShortestFirst => PartitionParams::shortest_first(),
-            BatchPolicyKind::CoFinish => PartitionParams::co_finish(),
-            BatchPolicyKind::ArrivalOrder | BatchPolicyKind::PromptOrder => return None,
+    ) -> Self {
+        let stall_cap = stall_cap_ms.map_or(StallCap::DEFAULT, StallCap::from_millis);
+        let policy = match kind {
+            BatchPolicyKind::ShortestFirst => {
+                let mut params = PartitionParams::shortest_first();
+                params.stall_cap = stall_cap;
+                params.output_bound = OutputBoundHint::MaxTokens;
+                StepPolicyKind::Full(SetupAwarePartition::new(params))
+            }
+            BatchPolicyKind::CoFinish => {
+                let mut params = PartitionParams::co_finish();
+                params.stall_cap = stall_cap;
+                params.output_bound = OutputBoundHint::MaxTokens;
+                StepPolicyKind::Full(SetupAwarePartition::new(params))
+            }
+            BatchPolicyKind::ArrivalOrder | BatchPolicyKind::PromptOrder => {
+                StepPolicyKind::CaptureOnly(CacheCapturePolicy::new(stall_cap))
+            }
         };
-        if let Some(millis) = stall_cap_ms {
-            params.stall_cap = StallCap::from_millis(millis);
-        }
-        params.output_bound = OutputBoundHint::MaxTokens;
         let ubatch = n_ubatch
             .and_then(|value| usize::try_from(value).ok())
             .and_then(NonZeroUsize::new)
             .map(Ubatch::new)
             .unwrap_or(Ubatch::DEFAULT);
-        Some(Self {
-            policy: SetupAwarePartition::new(params),
+        Self {
+            policy,
             cost: OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, ubatch),
             published: None,
+            capture_offers: Vec::new(),
             last_token_at: BTreeMap::new(),
             in_flight_prefixes: BTreeMap::new(),
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_policy(
+        kind: BatchPolicyKind,
+        n_ubatch: Option<u32>,
+        stall_cap_ms: Option<NonZeroU32>,
+    ) -> Option<Self> {
+        let planner = Self::for_scheduler(kind, n_ubatch, stall_cap_ms);
+        planner.plans_batches().then_some(planner)
+    }
+
+    pub(super) fn plans_batches(&self) -> bool {
+        matches!(self.policy, StepPolicyKind::Full(_))
     }
 
     /// Start publishing the cost model to a cell its readers may share,
@@ -122,7 +168,9 @@ impl StepPlannerState {
     }
 
     fn publish(&self) {
-        if let Some(cell) = &self.published {
+        if let Some(cell) = &self.published
+            && Arc::strong_count(cell) > 1
+        {
             *cell
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = self.cost.clone();
@@ -137,9 +185,11 @@ impl StepPlannerState {
         limits: BatchLimits,
     ) -> Option<QueuedView> {
         let now = Instant::now();
-        self.in_flight_prefixes.retain(|_, (_, _, updated)| {
-            now.saturating_duration_since(*updated) <= PartitionParams::AGE
-        });
+        if self.plans_batches() {
+            self.in_flight_prefixes.retain(|_, (_, _, updated)| {
+                now.saturating_duration_since(*updated) <= PartitionParams::AGE
+            });
+        }
         let max_lanes = limits.lanes.max(1);
         let max_tokens = limits.token_budget.max(1);
 
@@ -254,21 +304,6 @@ impl StepPlannerState {
         })
     }
 
-    /// Whether the policy runs the pending prefix capture's next step now,
-    /// given the queued iterations it would displace.
-    fn plan_capture_step(
-        &mut self,
-        queue: &VecDeque<DirectIteration>,
-        limits: BatchLimits,
-        offer: CacheCaptureOffer,
-    ) -> Option<StepDecision> {
-        let queued = self.queued_view(queue, limits)?;
-        let captures = [offer];
-        let view = queued.view(&captures)?;
-        let decision = self.policy.plan(&view, &self.cost).ok()?;
-        (decision.class == StepClass::CacheCapture).then_some(decision)
-    }
-
     /// Drain the runtime's bounded restore samples into the cost model and
     /// publish the refreshed restore rate. Called on every idle pass, not
     /// only when a capture may run: under sustained prompt work no capture
@@ -284,11 +319,25 @@ impl StepPlannerState {
     /// Run the pending capture's next step when the policy admits it, and let
     /// the cost model learn from the restores finished since the last step
     /// and from the step itself. Returns the bytes the step copied; `None`
-    /// when nothing ran: queued prompt work comes before a background
+    /// when nothing ran: queued prompt work comes before a non-shutdown
     /// capture, and the policy may hold the step to keep a generating
     /// request's gap under the stall cap. A step that ran without copying is
     /// bookkeeping — an ancestor probe pending on its thread — and its zero
     /// tells the idle loop to wait instead of spinning.
+    fn timed_capture_step(&mut self, run: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        let started = Instant::now();
+        let copied = run();
+        let took = started.elapsed();
+        if let Some(copied) = copied
+            && copied > 0
+        {
+            self.cost
+                .observe_capture(&CacheCaptureShape { bytes: copied }, took);
+            self.publish();
+        }
+        copied
+    }
+
     pub(super) fn run_capture_step(
         &mut self,
         runtime: &mut RuntimeState,
@@ -296,19 +345,41 @@ impl StepPlannerState {
         limits: BatchLimits,
     ) -> Option<u64> {
         self.observe_restores(runtime);
-        let Some(offer) = runtime.prefix_capture_offer() else {
-            return runtime.run_prefix_capture_step();
-        };
-        self.plan_capture_step(queue, limits, offer)?;
-        let started = Instant::now();
-        let copied = runtime.run_prefix_capture_step();
-        let took = started.elapsed();
-        if let Some(copied) = copied {
-            self.cost
-                .observe_capture(&CacheCaptureShape { bytes: copied }, took);
-            self.publish();
+        if runtime.has_unshaped_shutdown_capture() {
+            return self.timed_capture_step(|| runtime.run_unshaped_prefix_capture_step());
         }
-        copied
+        runtime.prefix_capture_offers_into(&mut self.capture_offers);
+        if !self.capture_offers.is_empty()
+            && let Some(queued) = self.queued_view(queue, limits)
+            && let Some(view) = queued.view(&self.capture_offers)
+        {
+            let decision = match &mut self.policy {
+                StepPolicyKind::Full(policy) => policy.plan_capture(&view, &self.cost),
+                StepPolicyKind::CaptureOnly(gate) => gate.plan(&view, &self.cost),
+            };
+            if let Ok(Some(decision)) = decision
+                && decision.class == StepClass::CacheCapture
+                && let Some(selected_idx) = decision.plan.captures().first().map(|c| c.capture)
+                && let Some(order) = self.capture_offers.get(selected_idx).map(|o| o.order)
+            {
+                return self
+                    .timed_capture_step(|| runtime.run_prefix_capture_step_for_order(order));
+            }
+        }
+        let has_waiting_prompt = queue
+            .iter()
+            .any(|request| matches!(request.work, IterationWork::Prompt(_)));
+        let has_generating = queue
+            .iter()
+            .any(|request| matches!(request.work, IterationWork::Generation));
+        if has_waiting_prompt || (has_generating && self.policy.last_step_stalled_decode()) {
+            return None;
+        }
+        let copied = self.timed_capture_step(|| runtime.run_unshaped_prefix_capture_step())?;
+        if has_generating {
+            self.policy.note_unshaped_capture_step();
+        }
+        Some(copied)
     }
 
     /// Choose and remove the next direct batch from `queue` using the active
@@ -319,12 +390,16 @@ impl StepPlannerState {
         queue: &mut VecDeque<DirectIteration>,
         limits: BatchLimits,
     ) -> Option<(Vec<DirectIteration>, StepPlanSummary)> {
-        if queue.is_empty() {
+        if !self.plans_batches() || queue.is_empty() {
             return None;
         }
         let queued = self.queued_view(queue, limits)?;
         let view = queued.view(&[])?;
-        let decision = self.policy.plan(&view, &self.cost).ok()?;
+        let StepPolicyKind::Full(ref mut policy) = self.policy else {
+            return None;
+        };
+        let decision = policy.plan(&view, &self.cost).ok()?;
+        let policy_name = policy.name();
 
         // Map chosen queue indices -> optional truncated token count for prompts.
         let mut chosen: BTreeMap<usize, Option<usize>> = BTreeMap::new();
@@ -355,7 +430,7 @@ impl StepPlannerState {
         }
 
         let summary = StepPlanSummary {
-            policy: self.policy.name(),
+            policy: policy_name,
             class: decision.class,
             predicted_ms: decision.predicted.as_secs_f64() * 1_000.0,
             predicted_stall_ms: decision.predicted_stall.as_secs_f64() * 1_000.0,
@@ -398,13 +473,19 @@ impl StepPlannerState {
                             NonZeroUsize::new(target.saturating_sub(current_done))
                         })
                         .max();
-                    let in_flight_leader = self.in_flight_prefixes.get(&key).and_then(
-                        |(leader_session, boundary, _)| {
-                            (leader_session != current_session)
-                                .then(|| NonZeroUsize::new(boundary.saturating_sub(current_done)))
-                                .flatten()
-                        },
-                    );
+                    let in_flight_leader = if self.plans_batches() {
+                        self.in_flight_prefixes.get(&key).and_then(
+                            |(leader_session, boundary, _)| {
+                                (leader_session != current_session)
+                                    .then(|| {
+                                        NonZeroUsize::new(boundary.saturating_sub(current_done))
+                                    })
+                                    .flatten()
+                            },
+                        )
+                    } else {
+                        None
+                    };
                     queued_leader.max(in_flight_leader)
                 })
             });
@@ -465,8 +546,25 @@ impl StepPlannerState {
     }
 
     pub(super) fn debug_telemetry(&self) -> StepPlannerDebugTelemetry {
+        let policy = match &self.policy {
+            StepPolicyKind::Full(policy) => policy.telemetry(),
+            StepPolicyKind::CaptureOnly(gate) => vec![
+                (
+                    "stall_cap_ms",
+                    gate.stall_cap().get().as_secs_f64() * 1_000.0,
+                ),
+                (
+                    "effective_stall_cap_ms",
+                    gate.effective_stall_cap().as_secs_f64() * 1_000.0,
+                ),
+                (
+                    "stall_cap_auto",
+                    f64::from(u8::from(gate.stall_cap().is_auto())),
+                ),
+            ],
+        };
         StepPlannerDebugTelemetry {
-            policy: self.policy.telemetry(),
+            policy,
             cost_terms: self.cost.terms().named(),
             observed_steps: self.cost.observed(),
         }
@@ -477,6 +575,7 @@ impl StepPlannerState {
         requests: impl IntoIterator<Item = &'a DirectIteration>,
         max_context_tokens: u64,
         took: Duration,
+        had_queued_decode: bool,
     ) {
         let mut decode_rows = 0usize;
         let mut prompt_tokens = 0usize;
@@ -512,7 +611,12 @@ impl StepPlannerState {
         };
         self.cost.observe(&shape, took);
         self.publish();
-        self.policy.observe(&shape, took);
+        match &mut self.policy {
+            StepPolicyKind::Full(policy) => policy.observe(&shape, took),
+            StepPolicyKind::CaptureOnly(gate) => {
+                gate.note_compute_step(decode_rows == 0 && had_queued_decode);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -527,7 +631,7 @@ mod tests {
     use crate::frontend::iteration_scheduler::iteration_work::{PromptStart, StepRequestMeta};
     use crate::runtime_state::{CaptureStep, PrefixCaptureShape};
     use skippy_protocol::{BatchMixing, PrefillPrompts};
-    use skippy_scheduler::step_plan::{CacheIoCostTerms, CacheRestoreShape};
+    use skippy_scheduler::step_plan::{CacheCaptureUrgency, CacheIoCostTerms, CacheRestoreShape};
     use std::num::NonZeroU64;
     use std::sync::mpsc as std_mpsc;
 
@@ -655,7 +759,7 @@ mod tests {
             !prefill.sample_last,
             "truncated chunk must not sample before the final token"
         );
-        planner.observe_step(&batch, 4096, Duration::from_millis(200));
+        planner.observe_step(&batch, 4096, Duration::from_millis(200), true);
         assert_eq!(planner.observed_steps(), 1);
     }
 
@@ -687,8 +791,8 @@ mod tests {
         let sample_prompt = prompt_iter("warmup", 1, 2048, 4620, 0, true, false);
         let sample_decode = decode_iter("dec-warmup", 4620);
         for _ in 0..20 {
-            planner.observe_step([&sample_prompt], 4620, Duration::from_millis(3_900));
-            planner.observe_step([&sample_decode], 4620, Duration::from_millis(70));
+            planner.observe_step([&sample_prompt], 4620, Duration::from_millis(3_900), false);
+            planner.observe_step([&sample_decode], 4620, Duration::from_millis(70), true);
         }
         let mut aged_prompt = prompt_iter("prefill-1", 2, 2048, 4620, 0, true, false);
         aged_prompt.step_meta.prompt_started_at =
@@ -778,8 +882,8 @@ mod tests {
         let sample_prompt = prompt_iter("warmup", 1, 2048, 4620, 0, true, false);
         let sample_decode = decode_iter("dec-warmup", 4620);
         for _ in 0..20 {
-            planner.observe_step([&sample_prompt], 4620, Duration::from_millis(3_900));
-            planner.observe_step([&sample_decode], 4620, Duration::from_millis(70));
+            planner.observe_step([&sample_prompt], 4620, Duration::from_millis(3_900), false);
+            planner.observe_step([&sample_decode], 4620, Duration::from_millis(70), true);
         }
         let mut queue = VecDeque::from([
             decode_iter("dec-1", 4620),
@@ -907,13 +1011,17 @@ mod tests {
             1.875,
             "9 ms less 1 fixed and 1 hop over 4 MiB"
         );
-        assert!(
-            io.capture_per_mib_ms() < CacheIoCostTerms::DEFAULT.capture_per_mib_ms(),
-            "the copy step's wall time replaces the default capture rate"
+        // The fixture's closure reports the copy on its layout step as well as on the priced
+        // step, so both are observed. Its wall time is overhead that a loaded host can stretch
+        // past the default rate, so the observation count is what the wiring must guarantee.
+        assert_eq!(
+            planner.cost.capture_observed(),
+            2,
+            "each copying step's wall time is observed as a capture rate sample"
         );
 
-        // Queued decode rows alternate with capture steps, so decode is never starved.
-        let queued = VecDeque::from([decode_iter("dec-1", 4096)]);
+        // Queued decode rows stay held after a capture until a real decode step runs.
+        let mut queued = VecDeque::from([decode_iter("dec-1", 4096)]);
         assert!(
             planner
                 .run_capture_step(&mut runtime, &queued, limits(4, 2048))
@@ -924,6 +1032,17 @@ mod tests {
                 .run_capture_step(&mut runtime, &queued, limits(4, 2048))
                 .is_none()
         );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_none(),
+            "repeated held probes must not clear the decode-stall gate"
+        );
+        let (decode_batch, _) = planner
+            .plan_batch(&mut queued, limits(4, 2048))
+            .expect("decode step clears the hold");
+        planner.observe_step(&decode_batch, 4096, Duration::from_millis(10), true);
+        let queued = VecDeque::from([decode_iter("dec-2", 4096)]);
         assert!(
             planner
                 .run_capture_step(&mut runtime, &queued, limits(4, 2048))
@@ -1035,5 +1154,324 @@ mod tests {
                 .run_capture_step(&mut runtime, &empty, limits(4, 2048))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn arrival_order_uses_capture_only_policy_and_enforces_stall_cap_and_prompt_hold() {
+        let mut planner = StepPlannerState::for_scheduler(
+            BatchPolicyKind::ArrivalOrder,
+            Some(512),
+            NonZeroU32::new(2),
+        );
+        assert!(!planner.plans_batches());
+        assert!(
+            planner
+                .debug_telemetry()
+                .policy
+                .contains(&("stall_cap_ms", 2.0))
+        );
+        let published = planner.publish_cost();
+
+        // The fixture advertises a 1 MiB offer without training the wall-clock rate.
+        let mut runtime = runtime_with_capture(0);
+        let empty = VecDeque::new();
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_some()
+        );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_some()
+        );
+
+        let mut queued = VecDeque::from([
+            decode_iter("dec-1", 4096),
+            prompt_iter("prefill-1", 1, 256, 256, 0, true, true),
+        ]);
+        assert!(planner.plan_batch(&mut queued, limits(4, 2048)).is_none());
+        assert_eq!(queued.len(), 2);
+
+        // A queued prompt holds shaped captures.
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_none()
+        );
+
+        // Decode-only alternates with a 1 MiB capture and keeps the gate closed on held retries.
+        let decode_only = VecDeque::from([decode_iter("dec-1", 4096)]);
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &decode_only, limits(4, 2048))
+                .is_some()
+        );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &decode_only, limits(4, 2048))
+                .is_none()
+        );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &decode_only, limits(4, 2048))
+                .is_none(),
+            "CaptureOnly must stay held until observe_step records a decode step"
+        );
+        planner.observe_step([&decode_only[0]], 4096, Duration::from_millis(12), true);
+        assert_eq!(published.read().unwrap().observed(), 1);
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &decode_only, limits(4, 2048))
+                .is_some()
+        );
+
+        // A capture exceeding the 2 ms stall cap is held whenever decode is queued.
+        let mut tight_planner = StepPlannerState::for_scheduler(
+            BatchPolicyKind::ArrivalOrder,
+            Some(512),
+            NonZeroU32::new(2),
+        );
+        let mut tight_runtime = RuntimeState::new_modelless_for_test(1);
+        tight_runtime.insert_detached_lane_for_test("active");
+        tight_runtime.offer_prefix_capture("big", CacheCaptureUrgency::TurnEnd, |_, _| {
+            CaptureStep::Continue {
+                copied: 0,
+                next: Some(PrefixCaptureShape {
+                    tokens: NonZeroUsize::new(512).unwrap(),
+                    bytes: NonZeroU64::new(64 << 20).unwrap(),
+                    parent_tokens: None,
+                }),
+            }
+        });
+        assert!(
+            tight_planner
+                .run_capture_step(&mut tight_runtime, &empty, limits(4, 2048))
+                .is_some()
+        );
+        assert!(
+            tight_planner
+                .run_capture_step(&mut tight_runtime, &decode_only, limits(4, 2048))
+                .is_none(),
+            "64 MiB capture must be held under 2 ms stall cap while decode is queued"
+        );
+    }
+
+    #[test]
+    fn multi_offer_capture_executes_by_urgency_then_oldest_order() {
+        let mut planner =
+            StepPlannerState::for_scheduler(BatchPolicyKind::ArrivalOrder, Some(512), None);
+        let mut runtime = RuntimeState::new_modelless_for_test(1);
+        runtime.insert_detached_lane_for_test("active");
+        let executed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        for (idx, urgency) in [
+            (0, CacheCaptureUrgency::Background),
+            (1, CacheCaptureUrgency::TurnEnd),
+            (2, CacheCaptureUrgency::TurnEnd),
+            (3, CacheCaptureUrgency::TurnEnd),
+        ] {
+            let log = std::sync::Arc::clone(&executed);
+            let mut stepped = false;
+            assert!(
+                runtime.offer_prefix_capture(&format!("req-{idx}"), urgency, move |_, _| {
+                    if !std::mem::replace(&mut stepped, true) {
+                        CaptureStep::Continue {
+                            copied: 0,
+                            next: Some(PrefixCaptureShape {
+                                tokens: NonZeroUsize::new(512).unwrap(),
+                                bytes: NonZeroU64::new(1 << 20).unwrap(),
+                                parent_tokens: None,
+                            }),
+                        }
+                    } else {
+                        log.lock().unwrap().push(idx);
+                        CaptureStep::Break { copied: 1 << 20 }
+                    }
+                },)
+            );
+        }
+
+        // Lay out all TurnEnd offers while the lane is active, then finish them FIFO.
+        for _ in 0..3 {
+            assert!(runtime.run_unshaped_prefix_capture_step().is_some());
+        }
+        assert!(runtime.run_unshaped_prefix_capture_step().is_none());
+
+        let empty = VecDeque::new();
+        for _ in 0..3 {
+            assert!(
+                planner
+                    .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                    .is_some()
+            );
+        }
+        assert_eq!(*executed.lock().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn unshaped_capture_setup_is_held_when_prompt_is_queued_unless_shutdown() {
+        for kind in [
+            BatchPolicyKind::ShortestFirst,
+            BatchPolicyKind::ArrivalOrder,
+        ] {
+            let mut planner = StepPlannerState::for_scheduler(kind, Some(512), None);
+            let mut runtime = RuntimeState::new_modelless_for_test(1);
+            runtime.insert_detached_lane_for_test("active");
+            let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran_flag = std::sync::Arc::clone(&ran);
+            runtime.offer_prefix_capture("seed", CacheCaptureUrgency::TurnEnd, move |_, _| {
+                ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                CaptureStep::Break { copied: 0 }
+            });
+
+            let queued = VecDeque::from([prompt_iter("prefill-1", 1, 256, 256, 0, true, true)]);
+            assert!(
+                planner
+                    .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                    .is_none()
+            );
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+            let empty = VecDeque::new();
+            assert!(
+                planner
+                    .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                    .is_some()
+            );
+            assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+
+            // Unshaped shutdown capture runs ahead of a waiting prompt under both policies.
+            let mut shutdown_step = 0usize;
+            runtime.offer_shutdown_prefix_capture(move |_, _| {
+                shutdown_step += 1;
+                if shutdown_step == 1 {
+                    CaptureStep::Continue {
+                        copied: 0,
+                        next: Some(PrefixCaptureShape {
+                            tokens: NonZeroUsize::new(512).unwrap(),
+                            bytes: NonZeroU64::new(1 << 20).unwrap(),
+                            parent_tokens: None,
+                        }),
+                    }
+                } else {
+                    CaptureStep::Break { copied: 1 << 20 }
+                }
+            });
+            assert_eq!(
+                planner.run_capture_step(&mut runtime, &queued, limits(4, 2048)),
+                Some(0)
+            );
+            assert_eq!(
+                planner.run_capture_step(&mut runtime, &queued, limits(4, 2048)),
+                Some(1 << 20)
+            );
+        }
+    }
+
+    #[test]
+    fn unshaped_shutdown_advances_even_with_held_shaped_offer_and_waiting_prompt() {
+        let mut planner =
+            StepPlannerState::for_scheduler(BatchPolicyKind::ShortestFirst, Some(512), None);
+        let mut runtime = RuntimeState::new_modelless_for_test(1);
+        runtime.insert_detached_lane_for_test("active");
+
+        // Pre-seed a shaped TurnEnd offer (which would be held by the waiting prompt).
+        let mut shaped_step = 0;
+        assert!(runtime.offer_prefix_capture(
+            "held-turn",
+            CacheCaptureUrgency::TurnEnd,
+            move |_, _| {
+                shaped_step += 1;
+                if shaped_step == 1 {
+                    CaptureStep::Continue {
+                        copied: 0,
+                        next: Some(PrefixCaptureShape {
+                            tokens: NonZeroUsize::new(512).unwrap(),
+                            bytes: NonZeroU64::new(1 << 20).unwrap(),
+                            parent_tokens: None,
+                        }),
+                    }
+                } else {
+                    CaptureStep::Break { copied: 0 }
+                }
+            },
+        ));
+        assert_eq!(runtime.run_unshaped_prefix_capture_step(), Some(0));
+
+        // Add an unshaped shutdown capture alongside a waiting prompt.
+        let mut shutdown_step = 0;
+        runtime.offer_shutdown_prefix_capture(move |_, _| {
+            shutdown_step += 1;
+            if shutdown_step == 1 {
+                CaptureStep::Continue {
+                    copied: 0,
+                    next: Some(PrefixCaptureShape {
+                        tokens: NonZeroUsize::new(512).unwrap(),
+                        bytes: NonZeroU64::new(1 << 20).unwrap(),
+                        parent_tokens: None,
+                    }),
+                }
+            } else {
+                CaptureStep::Break { copied: 1 << 20 }
+            }
+        });
+        let queued = VecDeque::from([prompt_iter("waiting", 1, 256, 256, 0, true, true)]);
+        assert_eq!(
+            planner.run_capture_step(&mut runtime, &queued, limits(4, 2048)),
+            Some(0)
+        );
+        assert_eq!(
+            planner.run_capture_step(&mut runtime, &queued, limits(4, 2048)),
+            Some(1 << 20)
+        );
+    }
+
+    #[test]
+    fn unshaped_capture_setups_alternate_with_real_decode_steps() {
+        for kind in [
+            BatchPolicyKind::ShortestFirst,
+            BatchPolicyKind::ArrivalOrder,
+        ] {
+            let mut planner = StepPlannerState::for_scheduler(kind, Some(512), None);
+            let mut runtime = RuntimeState::new_modelless_for_test(1);
+            runtime.insert_detached_lane_for_test("active");
+            for idx in 0..2 {
+                assert!(runtime.offer_prefix_capture(
+                    &format!("setup-{idx}"),
+                    CacheCaptureUrgency::TurnEnd,
+                    |_, _| CaptureStep::Break { copied: 0 },
+                ));
+            }
+            let decode_only = VecDeque::from([decode_iter("dec-1", 4096)]);
+            // First unshaped setup runs, then holds until a real decode step is observed.
+            assert_eq!(
+                planner.run_capture_step(&mut runtime, &decode_only, limits(4, 2048)),
+                Some(0)
+            );
+            assert_eq!(
+                planner.run_capture_step(&mut runtime, &decode_only, limits(4, 2048)),
+                None
+            );
+            let mut decode_queue = VecDeque::from([decode_iter("dec-1", 4096)]);
+            let executed = if planner.plans_batches() {
+                planner
+                    .plan_batch(&mut decode_queue, limits(4, 2048))
+                    .expect("decode step is planned")
+                    .0
+            } else {
+                vec![decode_queue.pop_front().unwrap()]
+            };
+            assert_eq!(
+                planner.run_capture_step(&mut runtime, &decode_only, limits(4, 2048)),
+                None,
+                "planning a decode cannot stand in for executing it"
+            );
+            planner.observe_step(&executed, 4096, Duration::from_millis(12), true);
+            assert_eq!(
+                planner.run_capture_step(&mut runtime, &decode_only, limits(4, 2048)),
+                Some(0)
+            );
+        }
     }
 }

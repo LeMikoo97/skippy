@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use skippy_scheduler::{EvictableCacheEntry, rank_eviction_candidates};
 
-use super::work::{PrefixCapture, same_kv_layout};
+use super::work::{PrefixCapture, ShutdownCaptureSizing, same_kv_layout};
 use super::*;
 use crate::kv_integration::config::{kv_page_geometry, kv_range_descriptor};
 
@@ -462,7 +462,10 @@ impl ShutdownFlush {
         let progress = Arc::new(Mutex::new(ShutdownCapture::default()));
         let namespace = candidate.namespace.clone();
         let tokens = candidate.tokens.clone();
-        let deadline = self.deadline;
+        let sizing = ShutdownCaptureSizing {
+            deadline: self.deadline,
+            measured_bytes: std::num::NonZeroU64::new(candidate.export_bytes),
+        };
         let reported = Arc::clone(&progress);
         let mut capture: Option<PrefixCapture> = None;
         runtime.offer_shutdown_prefix_capture(move |runtime, session| {
@@ -472,7 +475,7 @@ impl ShutdownFlush {
                 &namespace,
                 &tokens,
                 &mut capture,
-                Some(deadline),
+                Some(sizing),
             );
             let mut reported = reported
                 .lock()
@@ -485,15 +488,16 @@ impl ShutdownFlush {
                         next: progress.next,
                     }
                 }
-                Ok(std::ops::ControlFlow::Break(true)) => {
-                    reported.outcome = Some(ShutdownCaptureOutcome::Queued);
-                    CaptureStep::Break { copied: 0 }
-                }
-                Ok(std::ops::ControlFlow::Break(false)) => {
-                    // Whether a record covers it is the durable tier's
-                    // answer, not the runtime lock's.
-                    reported.outcome = Some(ShutdownCaptureOutcome::Stopped);
-                    CaptureStep::Break { copied: 0 }
+                Ok(std::ops::ControlFlow::Break(done)) => {
+                    reported.copied = done.copied;
+                    reported.outcome = Some(if done.committed {
+                        ShutdownCaptureOutcome::Queued
+                    } else {
+                        ShutdownCaptureOutcome::Stopped
+                    });
+                    CaptureStep::Break {
+                        copied: done.copied,
+                    }
                 }
                 Err(error) => {
                     tracing::debug!(%error, "shutdown prefix capture abandoned");

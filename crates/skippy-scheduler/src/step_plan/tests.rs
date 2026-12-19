@@ -1539,6 +1539,7 @@ fn setup_aware_partition_cache_capture_precedence_and_stall_cap() {
     assert_eq!(first.class, StepClass::CacheCapture);
     let second = alternating.plan(&under_view, &cost).unwrap();
     assert_eq!(second.class, StepClass::DecodeOnly);
+    alternating.observe(&StepShape::decode_only(1, 4096), Duration::from_millis(12));
     let third = alternating.plan(&under_view, &cost).unwrap();
     assert_eq!(third.class, StepClass::CacheCapture);
 
@@ -1645,4 +1646,183 @@ fn online_step_cost_learns_cache_io_and_compares_restore_against_prefill() {
     assert!(fixed.restore_beats_prefill(&fast_restore, 512, 512));
     assert!(!fixed.restore_beats_prefill(&slow_restore, 512, 512));
     assert!(!fixed.restore_beats_prefill(&fast_restore, 0, 0));
+}
+
+#[test]
+fn plan_capture_when_held_does_not_mutate_partition_state() {
+    let cost = FixedStepCost::GB10_QWEN35_4B
+        .with_cache_io(CacheIoCostTerms::new(5.0, 1.0, 1.0, 0.5).unwrap());
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    online.observe(&StepShape::decode_only(2, 128), Duration::from_millis(80));
+    online.observe_capture(
+        &CacheCaptureShape {
+            bytes: 20 * 1_048_576,
+        },
+        Duration::from_millis(25),
+    );
+
+    let mut policy = SetupAwarePartition::new(PartitionParams::co_finish());
+    let gens = generating(2, 128);
+    let no_offer = [WaitingPrompt {
+        offer: None,
+        ..prompt(0, 512, 512)
+    }];
+    let under_cap = [capture_offer(
+        0,
+        20,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let under_view = StepView::new_with_captures(&gens, &no_offer, &under_cap, limits()).unwrap();
+    let with_offer = [prompt(0, 512, 512)];
+    let blocked_view =
+        StepView::new_with_captures(&gens, &with_offer, &under_cap, limits()).unwrap();
+
+    // Held behind a waiting prompt does not touch effective_stall_cap or CoFinish holds.
+    let initial_telemetry = policy.telemetry();
+    assert!(!policy.last_step_stalled_decode());
+    assert!(
+        policy
+            .plan_capture(&blocked_view, &online)
+            .unwrap()
+            .is_none(),
+        "waiting prompt offer should hold background capture"
+    );
+    assert_eq!(policy.telemetry(), initial_telemetry);
+
+    // Admitted capture sets last_step_stalled_decode; repeated plan_capture calls stay held
+    // and leave telemetry untouched until a real decode step runs.
+    let admitted = policy.plan_capture(&under_view, &cost).unwrap().unwrap();
+    assert_eq!(admitted.class, StepClass::CacheCapture);
+    assert!(policy.last_step_stalled_decode());
+    let after_admit = policy.telemetry();
+    for _ in 0..3 {
+        assert!(policy.plan_capture(&under_view, &cost).unwrap().is_none());
+        assert_eq!(policy.telemetry(), after_admit);
+    }
+
+    let decode_view = StepView::new(&gens, &no_offer, limits()).unwrap();
+    let decode = policy.plan(&decode_view, &cost).unwrap();
+    assert_eq!(decode.class, StepClass::DecodeOnly);
+    assert!(policy.last_step_stalled_decode());
+    assert!(policy.plan_capture(&under_view, &cost).unwrap().is_none());
+    policy.observe(&StepShape::decode_only(1, 4096), Duration::from_millis(12));
+    assert!(!policy.last_step_stalled_decode());
+    policy.note_unshaped_capture_step();
+    assert!(policy.last_step_stalled_decode());
+    assert!(policy.plan_capture(&under_view, &cost).unwrap().is_none());
+    let decode = policy.plan(&decode_view, &cost).unwrap();
+    assert_eq!(decode.class, StepClass::DecodeOnly);
+    assert!(policy.last_step_stalled_decode());
+    policy.observe(&StepShape::decode_only(1, 4096), Duration::from_millis(12));
+    assert!(!policy.last_step_stalled_decode());
+    let after_decode = policy.plan_capture(&under_view, &cost).unwrap().unwrap();
+    assert_eq!(after_decode.class, StepClass::CacheCapture);
+}
+
+#[test]
+fn cache_capture_policy_enforces_precedence_stall_cap_and_alternation() {
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    online.observe_capture(
+        &CacheCaptureShape {
+            bytes: 300 * 1_048_576,
+        },
+        Duration::from_millis(305),
+    );
+    let mut policy = CacheCapturePolicy::new(StallCap::DEFAULT);
+    assert_eq!(policy.stall_cap(), StallCap::DEFAULT);
+
+    // Idle capture is admitted unconditionally with zero decode stall.
+    let small_offer = [capture_offer(
+        0,
+        20,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let idle_view = StepView::new_with_captures(&[], &[], &small_offer, limits()).unwrap();
+    let idle = policy.plan(&idle_view, &online).unwrap().unwrap();
+    assert_eq!(idle.class, StepClass::CacheCapture);
+    assert_eq!(idle.predicted_stall, Duration::ZERO);
+
+    // Waiting prompt holds non-shutdown capture.
+    let gens = generating(2, 128);
+    let with_offer = [prompt(0, 512, 512)];
+    let blocked_view =
+        StepView::new_with_captures(&gens, &with_offer, &small_offer, limits()).unwrap();
+    assert!(policy.plan(&blocked_view, &online).unwrap().is_none());
+
+    // Before decode_observed() > 0, StallCap::Auto clamps at min_step_cap (250 ms), holding 305 ms.
+    let no_offer = [WaitingPrompt {
+        offer: None,
+        ..prompt(0, 512, 512)
+    }];
+    let medium_offer = [capture_offer(
+        1,
+        300,
+        CacheCaptureUrgency::TurnEnd,
+        CacheCaptureKind::Full,
+    )];
+    let medium_view =
+        StepView::new_with_captures(&gens, &no_offer, &medium_offer, limits()).unwrap();
+    assert!(policy.plan(&medium_view, &online).unwrap().is_none());
+
+    // Observing an 80 ms decode raises effective_stall_cap above 305 ms and admits the capture.
+    online.observe(&StepShape::decode_only(2, 128), Duration::from_millis(80));
+    let admitted = policy.plan(&medium_view, &online).unwrap().unwrap();
+    assert_eq!(admitted.class, StepClass::CacheCapture);
+    assert!(policy.last_step_stalled_decode());
+    assert!(policy.effective_stall_cap() > Duration::from_millis(305));
+    assert_ne!(policy.effective_stall_cap(), StallCap::DEFAULT.get());
+
+    // Alternates only after note_compute_step(false), not note_compute_step(true).
+    assert!(policy.plan(&medium_view, &online).unwrap().is_none());
+    policy.note_compute_step(true);
+    assert!(policy.plan(&medium_view, &online).unwrap().is_none());
+    policy.note_compute_step(false);
+    assert!(!policy.last_step_stalled_decode());
+    policy.note_unshaped_capture_step();
+    assert!(policy.last_step_stalled_decode());
+    assert!(policy.plan(&medium_view, &online).unwrap().is_none());
+    policy.note_compute_step(false);
+    assert!(!policy.last_step_stalled_decode());
+    assert!(policy.plan(&medium_view, &online).unwrap().is_some());
+
+    // Shutdown bypasses waiting prompts, stall cap, and alternation.
+    let shutdown_offer = [capture_offer(
+        2,
+        1_024,
+        CacheCaptureUrgency::Shutdown,
+        CacheCaptureKind::Full,
+    )];
+    let shutdown_view =
+        StepView::new_with_captures(&gens, &with_offer, &shutdown_offer, limits()).unwrap();
+    let shutdown = policy.plan(&shutdown_view, &online).unwrap().unwrap();
+    assert_eq!(shutdown.class, StepClass::CacheCapture);
+}
+
+#[test]
+fn auto_stall_cap_without_decode_rows_stays_at_the_minimum_once_decode_is_observed() {
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    // A decode observation anchors the intercept; with no generating rows there is no
+    // decode step to time, so that intercept must not size the cap.
+    online.observe(&StepShape::decode_only(2, 128), Duration::from_millis(80));
+    let mut policy = CacheCapturePolicy::new(StallCap::DEFAULT);
+    let offer = [capture_offer(
+        0,
+        20,
+        CacheCaptureUrgency::Background,
+        CacheCaptureKind::Full,
+    )];
+    let idle_view = StepView::new_with_captures(&[], &[], &offer, limits()).unwrap();
+    assert!(policy.plan(&idle_view, &online).unwrap().is_some());
+    assert_eq!(
+        policy.effective_stall_cap(),
+        DynamicStallConfig::DEFAULT.min_step_cap()
+    );
+
+    // The same model with generating rows sizes the cap from the predicted decode step.
+    let gens = generating(2, 128);
+    let decode_view = StepView::new_with_captures(&gens, &[], &offer, limits()).unwrap();
+    assert!(policy.plan(&decode_view, &online).unwrap().is_some());
+    assert!(policy.effective_stall_cap() > DynamicStallConfig::DEFAULT.min_step_cap());
 }

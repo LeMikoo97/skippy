@@ -478,6 +478,7 @@ impl KvStageIntegration {
                 .and_then(|_| super::resident_offload::FlushLimits::resolve(&cache_config)),
             shutdown_deadline,
             step_cost: std::sync::OnceLock::new(),
+            restore_probe: Default::default(),
             resident_capacity_reservations: Default::default(),
             resident_sequences: Arc::new(Mutex::new(ResidentSequencePool::new(
                 resident_config.reserved_seq_count,

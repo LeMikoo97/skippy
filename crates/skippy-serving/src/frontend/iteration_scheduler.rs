@@ -599,18 +599,14 @@ impl IterationScheduler {
             config.prefill_coalesce_max_ms,
         );
         let batch_policy = batch_policy(config.batch.policy.unwrap_or_default(), batch_tuning);
-        let (step_planner, step_cost) = match StepPlannerState::for_policy(
+        let mut step_planner = StepPlannerState::for_scheduler(
             batch_policy.kind(),
             config.n_ubatch,
             config.batch.stall_cap_ms,
-        ) {
-            Some(mut planner) => {
-                let cell = planner.publish_cost();
-                (Some(planner), Some(cell))
-            }
-            None => (None, None),
-        };
-        let uses_step_planner = step_planner.is_some();
+        );
+        let step_cost = Some(step_planner.publish_cost());
+        let uses_step_planner = step_planner.plans_batches();
+        let step_planner = Some(step_planner);
         let pipeline_decode_groups = resolve_pipeline_decode_groups(
             env::var(PIPELINE_DECODE_GROUPS_ENV).ok().as_deref(),
             planned_pipeline_decode_groups,
