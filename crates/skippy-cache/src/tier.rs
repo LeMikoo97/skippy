@@ -10,18 +10,21 @@
 
 use std::sync::atomic::Ordering;
 
+mod chained;
 mod spill_payload;
 mod spill_segments;
+use chained::ChainedSpill;
+use chained::inherited_parent_segments;
 use spill_payload::SpillPayload;
 
 #[cfg(test)]
 use crate::l3::SegmentCodecIdentity;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::l3::{
-    HandoffManifest, HandoffSegmentRef, HandoffSegmentStore, MANIFEST_VERSION, PayloadCodec,
-    PayloadGeometry, StoreLimits, StoreUsage, segment_digest,
+    HandoffManifest, HandoffSegmentRef, HandoffSegmentStore, MANIFEST_VERSION, ModelCharge,
+    PayloadCodec, PayloadGeometry, StoreLimits, StoreUsage, segment_digest,
 };
 use crate::manager::{
     BenefitRestoreObservation, L3ActivitySnapshot, L3CacheManager, L3EffectiveStatus,
@@ -104,6 +107,9 @@ pub struct L3Location {
     /// Manifest key (payload digest) — the identity of the physical entry;
     /// the correct single-flight claim key.
     pub manifest_key: String,
+    /// Format version of the located manifest: the layout its segments were
+    /// cut with, which a record chained onto it must name.
+    pub manifest_version: u32,
     /// Metadata copied from the located manifest so the runtime can reject an
     /// incompatible native page descriptor before reading segment bytes.
     pub kv_desc_json: Option<String>,
@@ -123,7 +129,75 @@ pub struct L3Fill {
     pub kv_desc_json: Option<String>,
     pub payload_bytes: u64,
     pub cachegen_kv: bool,
+    /// Whether the record was written as a delta of a durable ancestor. Its
+    /// bytes are keyed by a chain digest rather than the BLAKE3 of the
+    /// assembled payload, so no tier that verifies by that hash takes it.
+    pub chained: bool,
+    /// How many records precede this one in its delta chain; zero for a
+    /// complete write. Each one is a segment set the restore reads through.
+    pub chain_depth: u16,
     pub kv_decoded_bytes: u64,
+}
+
+/// The shape of a durable record a restore would read, as its manifest
+/// tells: what a cost model needs to price the restore against the prefill
+/// it saves, without reading a segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L3RestoreShape {
+    /// Bytes the restore brings into memory: the assembled payload, or for
+    /// a CacheGen KV envelope the decoded KV plus the recurrent state.
+    pub bytes: u64,
+    /// How many records precede this one in its delta chain; zero for a
+    /// complete write.
+    pub chain_depth: u16,
+}
+
+impl L3RestoreShape {
+    fn of(manifest: &HandoffManifest) -> Self {
+        let bytes = if manifest.uses_cachegen_kv() {
+            manifest
+                .kv_decoded_bytes
+                .saturating_add(manifest.recurrent_bytes)
+        } else {
+            manifest.total_bytes
+        };
+        Self {
+            bytes,
+            chain_depth: manifest.chain_depth(),
+        }
+    }
+}
+
+/// The durable record a delta extends, as the capture side located it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChainRef {
+    /// Manifest key of the parent record.
+    pub parent_payload_digest: String,
+    /// Tokens the parent record holds.
+    pub parent_token_count: u64,
+    /// Format version of the parent manifest.
+    pub parent_version: u32,
+}
+
+/// A captured delta with the record it extends: what a chained spill needs
+/// beyond the payload itself.
+#[derive(Debug, Clone, Copy)]
+pub struct ChainedDelta<'a> {
+    /// Geometry of the captured bytes: the rows from the capture start to the
+    /// end of the prefix and the whole recurrent tail.
+    pub delta: &'a PayloadGeometry,
+    /// The located ancestor, already verified to hold whole windows.
+    pub parent: &'a ChainRef,
+}
+
+impl ChainRef {
+    pub fn for_ancestor(location: &L3Location) -> Self {
+        Self {
+            parent_payload_digest: location.manifest_key.clone(),
+            parent_token_count: location.token_count,
+            parent_version: location.manifest_version,
+        }
+    }
 }
 
 /// Encoded KV component supplied by the serving worker. The calibration
@@ -140,6 +214,8 @@ struct SpillOptions<'a> {
     geometry: Option<&'a PayloadGeometry>,
     cost: Option<CostSample>,
     cachegen: Option<CacheGenKvPayload>,
+    /// The record a ranged payload extends.
+    chain: Option<&'a ChainRef>,
 }
 
 pub struct L3Tier {
@@ -342,6 +418,39 @@ impl L3Tier {
                 geometry,
                 cost,
                 cachegen: None,
+                chain: None,
+            },
+        );
+        if let Err(error) = &result {
+            self.manager.activity_counters().record_error(error);
+        }
+        result
+    }
+
+    /// Spill a payload captured beyond the record `chain` names: only the
+    /// bytes the parent does not already hold are written, and the committed
+    /// manifest lists the parent's segments ahead of them under a key that
+    /// chains the new ones to the parent's.
+    pub fn spill_chained_with_cost(
+        &self,
+        namespace: &str,
+        token_ids: &[i32],
+        payload: &ExactStatePayload,
+        kv_desc_json: String,
+        chained: ChainedDelta<'_>,
+        cost: Option<CostSample>,
+    ) -> Result<Option<String>> {
+        let _operation = self.manager.operation_guard();
+        let result = self.spill_inner(
+            namespace,
+            token_ids,
+            payload,
+            SpillOptions {
+                kv_desc_json: Some(kv_desc_json),
+                geometry: Some(chained.delta),
+                cost,
+                cachegen: None,
+                chain: Some(chained.parent),
             },
         );
         if let Err(error) = &result {
@@ -371,6 +480,7 @@ impl L3Tier {
                 geometry: None,
                 cost,
                 cachegen: Some(cachegen),
+                chain: None,
             },
         );
         if let Err(error) = &result {
@@ -391,13 +501,20 @@ impl L3Tier {
             geometry,
             cost,
             mut cachegen,
+            chain,
         } = options;
+        // A ranged payload is a delta and is only ever written onto the
+        // ancestor it was captured against; neither is meaningful alone.
+        ensure!(
+            chain.is_some() == payload.capture_from_token().is_some(),
+            "a chained spill takes only a payload captured beyond its parent, and only a chained spill takes one"
+        );
         let token_count = token_ids.len() as u64;
         let wire = SpillPayload::new(payload, cachegen.as_mut(), kv_desc_json.as_deref())?;
         let kv_decoded_bytes = wire.decoded_kv_bytes;
         let kv_bytes = wire.kv_bytes();
         let recurrent_bytes = wire.recurrent_bytes();
-        let payload_digest = wire.digest();
+        let benefit_key = benefit_entry_key(namespace, token_ids);
 
         let mut manifest = HandoffManifest::new_for_model(
             self.model_identity.clone(),
@@ -405,7 +522,7 @@ impl L3Tier {
             payload.kind().as_str().to_string(),
         );
         manifest.total_bytes = wire.len() as u64;
-        manifest.payload_digest = payload_digest.clone();
+        manifest.payload_digest = wire.digest();
         manifest.kv_bytes = kv_bytes;
         manifest.kv_decoded_bytes = kv_decoded_bytes;
         manifest.recurrent_bytes = recurrent_bytes;
@@ -426,29 +543,47 @@ impl L3Tier {
         // geometry that does not describe these exact bytes is ignored rather
         // than trusted: mis-cutting would still reassemble, but silently write
         // the whole payload again every turn.
-        let geometry = (!cachegen_kv)
-            .then_some(geometry)
-            .flatten()
-            .filter(|geometry| {
-                let geometry_kv_bytes = geometry.total_bytes().saturating_sub(geometry.tail_bytes);
-                let matches = geometry.matches(wire.len() as u64)
-                    && (!native_kv_passthrough || geometry_kv_bytes == kv_bytes);
-                if !matches {
-                    self.manager
-                        .activity_counters()
-                        .geometry_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                matches
-            });
-        let cuts = spill_segments::SpillSegmentPlan {
-            segment_bytes: self.segment_bytes as u64,
+        let geometry = self.usable_geometry(
+            geometry,
+            wire.len() as u64,
             kv_bytes,
-            recurrent_bytes,
-            native_kv: native_kv_passthrough,
-            cachegen: cachegen.as_ref(),
-        }
-        .cuts(geometry);
+            native_kv_passthrough,
+            cachegen_kv,
+        );
+        // A chained spill inherits its parent's segments and writes only the
+        // delta's cuts; its key is the chain digest, not the BLAKE3 of bytes
+        // it does not store. The plan holds the parent pinned until this
+        // spill returns.
+        let (cuts, chained) = match chain {
+            Some(chain) => {
+                let from_token = payload
+                    .capture_from_token()
+                    .context("chained spill of a whole payload")?;
+                let delta = geometry.filter(|_| native_kv_passthrough).context(
+                    "chained spill of a payload that is not a window-cut native KV page",
+                )?;
+                let plan = ChainedSpill::plan(
+                    self.store(),
+                    chain,
+                    &manifest,
+                    delta,
+                    from_token,
+                    self.segment_bytes as u64,
+                )?;
+                (plan.new_cuts().to_vec(), Some(plan))
+            }
+            None => (
+                spill_segments::SpillSegmentPlan {
+                    segment_bytes: self.segment_bytes as u64,
+                    kv_bytes,
+                    recurrent_bytes,
+                    native_kv: native_kv_passthrough,
+                    cachegen: cachegen.as_ref(),
+                }
+                .cuts(geometry),
+                None,
+            ),
+        };
         let segment_views = cuts
             .iter()
             .map(|cut| wire.segment(cut.offset, cut.len, self.segment_bytes.max(1)))
@@ -457,42 +592,42 @@ impl L3Tier {
             .iter()
             .map(std::ops::Deref::deref)
             .collect::<Vec<_>>();
-        manifest.segments = cuts
+        let new_digests = segment_slices
             .iter()
-            .zip(&segment_slices)
-            .enumerate()
-            .map(|(index, (cut, bytes))| HandoffSegmentRef {
-                index: index as u32,
-                offset: cut.offset,
-                bytes: cut.len,
-                digest: segment_digest(bytes),
-                codec_identity: Some(cut.representation.identity(cut.len)),
-                meta_json: (!cut.label.is_empty()).then(|| cut.label.clone()),
-            })
-            .collect();
-        let exclusive_bytes = serde_json::to_vec(&manifest)
-            .map(|bytes| bytes.len() as u64)
-            .unwrap_or_default();
-        let benefit_key = benefit_entry_key(namespace, token_ids);
-        let shared = manifest
-            .segments
-            .iter()
-            .map(|segment| (benefit_segment_id(&segment.digest), segment.bytes))
+            .map(|bytes| segment_digest(bytes))
             .collect::<Vec<_>>();
-        if !self
-            .manager
-            .benefit_should_persist(benefit_key, exclusive_bytes, shared, cost)
+        match chained.as_ref() {
+            Some(plan) => {
+                plan.finish(&new_digests, &mut manifest)?;
+            }
+            None => {
+                manifest.segments = cuts
+                    .iter()
+                    .zip(&new_digests)
+                    .enumerate()
+                    .map(|(index, (cut, digest))| HandoffSegmentRef {
+                        index: index as u32,
+                        offset: cut.offset,
+                        bytes: cut.len,
+                        digest: digest.clone(),
+                        codec_identity: Some(cut.representation.identity(cut.len)),
+                        meta_json: (!cut.label.is_empty()).then(|| cut.label.clone()),
+                    })
+                    .collect();
+            }
+        }
+        if !self.admit_benefit(benefit_key, &manifest, cost, wire.len() as u64)? {
+            return Ok(None);
+        }
+        // The charge stays alive until the manifest has committed, like the
+        // holds below, so this model's other writers see the pack against
+        // its cap in the meantime; the commit then settles it as the model's
+        // own bytes, and a commit that does not land releases it.
+        let (stored_segments, mut model_charge) = match self
+            .store()
+            .try_put_segments_for_model(&segment_slices, &self.model_identity)
         {
-            return Ok(None);
-        }
-        if !self.manager.benefit_prepare_write(
-            benefit_key,
-            (wire.len() as u64).saturating_add(exclusive_bytes),
-        )? {
-            return Ok(None);
-        }
-        let stored_segments = match self.store().try_put_segments(&segment_slices) {
-            Ok(Ok(stored)) => stored,
+            Ok(Ok(split)) => split,
             Ok(Err(refusal)) => {
                 self.manager.record_write_refusal(refusal);
                 bail!("cannot store packed segments: {}", refusal.reason());
@@ -513,34 +648,24 @@ impl L3Tier {
             }
             held.push(stored);
         }
-        // Pin before publishing the manifest so another stage cannot evict
-        // it in the gap between commit and prefix-link publication.
-        let _manifest_pin = self.store().pin(&payload_digest);
-        match self.store().try_commit(&manifest) {
-            Ok(Ok(())) => {}
-            Ok(Err(refusal)) => {
-                self.manager.record_write_refusal(refusal);
-                bail!(
-                    "cannot commit manifest {}: {}",
-                    manifest.payload_digest,
-                    refusal.reason()
-                );
-            }
-            Err(error) => {
-                self.manager.record_storage_error();
-                return Err(error);
-            }
-        }
+        // The manifest stays pinned until the prefix link is published: the
+        // link reservation can evict on a near-full store, and an eviction
+        // that removed the just-committed manifest in that gap would leave
+        // the link pointing at nothing.
+        let manifest_pin = self.store().pin(&manifest.payload_digest);
+        self.commit_manifest(&manifest, &mut model_charge)?;
         if let Err(error) = self.store().link_prefix(
             &l3_namespace_key(namespace),
             token_count,
             &l3_prefix_key(namespace, token_ids),
-            &payload_digest,
+            &manifest.payload_digest,
         ) {
             self.manager.record_storage_error();
             return Err(error);
         }
+        drop(manifest_pin);
         drop(held);
+        drop(chained);
         self.manager
             .activity_counters()
             .writes
@@ -551,8 +676,132 @@ impl L3Tier {
             .fetch_add(new_bytes, Ordering::Relaxed);
         self.manager.record_successful_write();
         self.manager
-            .benefit_record_manifest(benefit_key, payload_digest.clone());
-        Ok(Some(payload_digest))
+            .benefit_record_manifest(benefit_key, manifest.payload_digest.clone());
+        Ok(Some(manifest.payload_digest))
+    }
+
+    /// The caller's geometry when it describes exactly the bytes being
+    /// written and, for a native KV page, agrees on where the KV ends. A
+    /// geometry that does not is ignored rather than trusted: mis-cutting
+    /// would still reassemble, but silently write the whole payload again
+    /// every turn.
+    fn usable_geometry<'a>(
+        &self,
+        geometry: Option<&'a PayloadGeometry>,
+        payload_bytes: u64,
+        kv_bytes: u64,
+        native_kv_passthrough: bool,
+        cachegen_kv: bool,
+    ) -> Option<&'a PayloadGeometry> {
+        if cachegen_kv {
+            return None;
+        }
+        geometry.filter(|geometry| {
+            let geometry_kv_bytes = geometry.total_bytes().saturating_sub(geometry.tail_bytes);
+            let matches = geometry.matches(payload_bytes)
+                && (!native_kv_passthrough || geometry_kv_bytes == kv_bytes);
+            if !matches {
+                self.manager
+                    .activity_counters()
+                    .geometry_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            matches
+        })
+    }
+
+    /// Whether benefit admission accepts this spill: a measured cost keeps a
+    /// first-seen entry in RAM probation and declines it; recurrence can
+    /// promote it. Missing measurements preserve the established write-through
+    /// behaviour. `write_bytes` is what the spill stores, which for a chained
+    /// record is the delta alone.
+    fn admit_benefit(
+        &self,
+        benefit_key: EntryKey,
+        manifest: &HandoffManifest,
+        cost: Option<CostSample>,
+        write_bytes: u64,
+    ) -> Result<bool> {
+        let exclusive_bytes = serde_json::to_vec(manifest)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or_default();
+        let shared = manifest
+            .segments
+            .iter()
+            .map(|segment| (benefit_segment_id(&segment.digest), segment.bytes))
+            .collect::<Vec<_>>();
+        if !self
+            .manager
+            .benefit_should_persist(benefit_key, exclusive_bytes, shared, cost)
+        {
+            return Ok(false);
+        }
+        self.manager
+            .benefit_prepare_write(benefit_key, write_bytes.saturating_add(exclusive_bytes))
+    }
+
+    /// Commit the manifest together with the charge for the pack it names,
+    /// and record a refusal or a storage error against the manager's
+    /// effective state. The caller holds the pin that keeps the manifest
+    /// from being evicted while it lands and is linked. The charge is
+    /// released when this returns anything but success; after a successful
+    /// commit the manifest's bytes are on disk whether or not its prefix
+    /// link lands, so they count as the model's.
+    fn commit_manifest(
+        &self,
+        manifest: &HandoffManifest,
+        model_charge: &mut ModelCharge<'_>,
+    ) -> Result<()> {
+        match self
+            .store()
+            .try_commit_with_model_charge(manifest, model_charge)
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(refusal)) => {
+                self.manager.record_write_refusal(refusal);
+                bail!(
+                    "cannot commit manifest {}: {}",
+                    manifest.payload_digest,
+                    refusal.reason()
+                );
+            }
+            Err(error) => {
+                self.manager.record_storage_error();
+                Err(error)
+            }
+        }
+    }
+
+    /// The window height, in tokens, this tier cuts a page to whose widest
+    /// row is `widest_row_bytes`: the window size a delta captured for this
+    /// tier must end on. See [`PayloadGeometry::window_tokens`].
+    pub fn window_tokens(&self, widest_row_bytes: u64) -> u64 {
+        PayloadGeometry::window_tokens(widest_row_bytes, self.segment_bytes as u64)
+    }
+
+    /// Where a delta extending `ancestor` may start exporting: the
+    /// ancestor's token count rounded down to a `window_tokens` boundary, or
+    /// `None` when the ancestor cannot be extended — a CacheGen archive, a
+    /// record with fewer than `runs` runs, one that is not window-cut on
+    /// this window, or one whose segments no longer tile its KV bytes. The
+    /// ancestor is read, not written.
+    pub fn delta_capture_start(
+        &self,
+        ancestor: &L3Location,
+        window_tokens: u64,
+        runs: usize,
+    ) -> Result<Option<u64>> {
+        if !ancestor.native_kv_passthrough || ancestor.cachegen_kv || window_tokens == 0 {
+            return Ok(None);
+        }
+        let parent = self.store().load_manifest(&ancestor.manifest_key)?;
+        let from_token = parent.token_count / window_tokens * window_tokens;
+        if from_token == 0 {
+            return Ok(None);
+        }
+        let extendable = inherited_parent_segments(&parent, window_tokens, Some(runs))
+            .is_ok_and(|runs| !runs.is_empty());
+        Ok(extendable.then_some(from_token))
     }
 
     /// Locate the longest recorded prefix of the query, mirroring the radix
@@ -645,6 +894,7 @@ impl L3Tier {
                 prefix_key,
                 token_count: length,
                 manifest_key: manifest.payload_digest,
+                manifest_version: manifest.version,
                 kv_desc_json: manifest.kv_desc_json.clone(),
                 kv_bytes: manifest.kv_bytes,
                 native_kv_passthrough,
@@ -684,18 +934,33 @@ impl L3Tier {
         result
     }
 
-    fn load_inner(&self, location: &L3Location) -> Result<L3Fill> {
+    /// The shape of the record at `location`, from its manifest alone: no
+    /// segment is read, so a caller can price the restore before paying for
+    /// it. As for [`Self::load`], the manifest must belong to this model and
+    /// state.
+    pub fn restore_shape(&self, location: &L3Location) -> Result<L3RestoreShape> {
         let manifest = self.store().load_manifest(&location.manifest_key)?;
+        self.check_identity(&manifest, &location.manifest_key)?;
+        Ok(L3RestoreShape::of(&manifest))
+    }
+
+    fn check_identity(&self, manifest: &HandoffManifest, manifest_key: &str) -> Result<()> {
         if manifest.model_identity != self.model_identity
             || manifest.state_identity != self.state_identity
         {
             bail!(
                 "L3 manifest {} was spilled under state identity {} but the tier serves {}",
-                location.manifest_key,
+                manifest_key,
                 manifest.state_identity,
                 self.state_identity
             );
         }
+        Ok(())
+    }
+
+    fn load_inner(&self, location: &L3Location) -> Result<L3Fill> {
+        let manifest = self.store().load_manifest(&location.manifest_key)?;
+        self.check_identity(&manifest, &location.manifest_key)?;
         let mut wire = self.store().assemble(&manifest)?;
         let payload_bytes = wire.len() as u64;
         let kv_bytes = usize::try_from(manifest.kv_bytes).context("kv bytes exceed usize")?;
@@ -718,12 +983,16 @@ impl L3Tier {
             other => bail!("L3 manifest holds unknown payload kind {other}"),
         };
         let cachegen_kv = manifest.uses_cachegen_kv();
+        let chained = manifest.chain.is_some();
+        let chain_depth = manifest.chain_depth();
         Ok(L3Fill {
             payload,
             token_count: manifest.token_count,
             kv_desc_json: manifest.kv_desc_json,
             payload_bytes,
             cachegen_kv,
+            chained,
+            chain_depth,
             kv_decoded_bytes: manifest.kv_decoded_bytes,
         })
     }
@@ -767,6 +1036,7 @@ mod tests {
     use crate::cachegen::archive::{ComponentLayout, PageLayout, ValueType, encode_page};
     use crate::l3::{
         CODEC_NATIVE_KV_PAGE, CODEC_NATIVE_KV_PAGE_VERSION, GeometryBlock, GeometryKind,
+        LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION,
     };
 
     #[test]
@@ -850,24 +1120,45 @@ mod tests {
         let mut wire = Vec::new();
         for (kind, stride) in [(0u8, k_stride), (1u8, v_stride)] {
             for layer in 0..layers {
-                for row in 0..rows {
-                    // Stamp kind, layer and row into every row so no two runs
-                    // can hash alike: content addressing would legitimately
-                    // collapse them, and the test would be measuring that
-                    // instead of the windowing.
-                    for byte in 0..stride {
-                        wire.push(match byte {
-                            0 => kind,
-                            1 => layer as u8,
-                            2 => row as u8,
-                            3 => (row >> 8) as u8,
-                            _ => (byte as u8).wrapping_mul(7) ^ (row as u8).wrapping_mul(31),
-                        });
-                    }
-                }
+                push_run_rows(&mut wire, kind, layer, 0, rows, stride);
             }
         }
         ExactStatePayload::kv_recurrent(wire, Vec::new())
+    }
+
+    /// The rows of one run from `from` to `to`, laid out as [`kv_payload`]
+    /// stamps them, captured as a delta of a longer page.
+    fn kv_payload_range(
+        layers: u32,
+        from: u64,
+        to: u64,
+        k_stride: u64,
+        v_stride: u64,
+    ) -> ExactStatePayload {
+        let mut wire = Vec::new();
+        for (kind, stride) in [(0u8, k_stride), (1u8, v_stride)] {
+            for layer in 0..layers {
+                push_run_rows(&mut wire, kind, layer, from, to, stride);
+            }
+        }
+        ExactStatePayload::kv_recurrent_range(from, wire, Vec::new())
+    }
+
+    fn push_run_rows(wire: &mut Vec<u8>, kind: u8, layer: u32, from: u64, to: u64, stride: u64) {
+        // Stamp kind, layer and row into every row so no two runs can hash
+        // alike: content addressing would legitimately collapse them, and the
+        // test would be measuring that instead of the windowing.
+        for row in from..to {
+            for byte in 0..stride {
+                wire.push(match byte {
+                    0 => kind,
+                    1 => layer as u8,
+                    2 => row as u8,
+                    3 => (row >> 8) as u8,
+                    _ => (byte as u8).wrapping_mul(7) ^ (row as u8).wrapping_mul(31),
+                });
+            }
+        }
     }
 
     fn runtime_kv_desc(kv_type: u32, token_count: u64, payload_bytes: u64) -> String {
@@ -1001,6 +1292,33 @@ mod tests {
     }
 
     #[test]
+    fn restore_shape_counts_the_assembled_payload_of_a_plain_record() {
+        let root = temp_root("restore-shape");
+        let tier =
+            L3Tier::open(root.clone(), 0, "blake3:shape".to_string(), 4096).expect("open tier");
+        let payload = ExactStatePayload::kv_recurrent(vec![1u8; 64], vec![2u8; 16]);
+        let bytes = payload.byte_len();
+        let digest = tier
+            .spill("ns", &tokens(4), &payload, None, None)
+            .expect("spill");
+        let location = tier
+            .locate_longest("ns", &tokens(4), 8)
+            .expect("locate")
+            .expect("location");
+        assert_eq!(location.manifest_key, digest);
+        assert_eq!(
+            tier.restore_shape(&location).expect("shape"),
+            L3RestoreShape {
+                bytes,
+                chain_depth: 0
+            }
+        );
+        // A manifest written for another state is refused as a load would be.
+        let other = L3Tier::open(root, 0, "blake3:other".to_string(), 4096).expect("open tier");
+        assert!(other.restore_shape(&location).is_err());
+    }
+
+    #[test]
     fn cachegen_archive_and_exact_recurrent_tail_round_trip_as_typed_envelope() {
         let tier = tier("cachegen-envelope", "blake3:cachegen");
         let rows = 4u64;
@@ -1053,6 +1371,15 @@ mod tests {
             .expect("locate")
             .expect("location");
         assert!(location.cachegen_kv);
+        let shape = tier
+            .restore_shape(&location)
+            .expect("shape from the manifest alone");
+        assert_eq!(
+            shape.bytes,
+            raw.len() as u64 + recurrent.len() as u64,
+            "a CacheGen envelope counts its decoded KV plus the recurrent state"
+        );
+        assert_eq!(shape.chain_depth, 0);
         let fill = tier.load(&location).expect("load");
         assert!(fill.cachegen_kv);
         assert_eq!(fill.kv_decoded_bytes, raw.len() as u64);
@@ -1683,5 +2010,352 @@ mod tests {
             .expect("locate again")
             .expect("shorter entry still serves");
         assert_eq!(again.token_count, 3);
+    }
+
+    #[test]
+    fn window_tokens_is_the_largest_power_of_two_window_that_fits_a_segment() {
+        assert_eq!(PayloadGeometry::MAX_WINDOW_ROWS, 64);
+        assert_eq!(PayloadGeometry::window_tokens(16, 4096), 64);
+        assert_eq!(PayloadGeometry::window_tokens(17, 4096), 64);
+        assert_eq!(PayloadGeometry::window_tokens(1000, 4096), 4);
+        // Three rows of 1000 bytes fit 3000 bytes, but a four-row window needs 4000:
+        // the rows that fit round down to the power of two below, never up past the segment.
+        assert_eq!(PayloadGeometry::window_tokens(1000, 3000), 2);
+        assert_eq!(PayloadGeometry::window_tokens(1000, 2048), 2);
+        assert_eq!(PayloadGeometry::window_tokens(1000, 1023), 1);
+        assert_eq!(PayloadGeometry::window_tokens(1000, 1024), 1);
+        assert_eq!(PayloadGeometry::window_tokens(5000, 4096), 1);
+        assert_eq!(PayloadGeometry::window_tokens(0, 4096), 64);
+        let tier = tier("window-tokens", "state");
+        assert_eq!(tier.window_tokens(16), 64);
+    }
+
+    #[test]
+    fn chained_spill_writes_only_the_delta_and_loads_like_a_full_capture() {
+        let tier = tier("chained-spill", "state");
+        let window = tier.window_tokens(16);
+        let namespace = "blake3:state";
+        let parent_key = tier
+            .spill_with_cost(
+                namespace,
+                &tokens(100),
+                &kv_payload(2, 100, 16, 16),
+                Some(runtime_kv_desc(0, 100, 100 * 64)),
+                Some(&kv_geometry(2, 100, 16, 16, window)),
+                None,
+            )
+            .expect("parent spill")
+            .expect("parent persisted");
+        let parent = tier.store().load_manifest(&parent_key).expect("parent");
+        assert!(parent.chain.is_none());
+        assert_eq!(
+            parent.segments.len(),
+            8,
+            "4 runs of a 64 and a 36 row window"
+        );
+
+        let ancestor = tier
+            .locate_longest(namespace, &tokens(200), 4)
+            .expect("locate")
+            .expect("ancestor located");
+        assert_eq!(ancestor.manifest_key, parent_key);
+        assert_eq!(
+            ancestor.manifest_version, LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION,
+            "a chain-less ancestor carries the version a rollback validates"
+        );
+        let from = tier
+            .delta_capture_start(&ancestor, window, 4)
+            .expect("probe ancestor")
+            .expect("ancestor extends");
+        assert_eq!(from, 64);
+
+        let before = tier.store().segment_footprint_bytes().expect("footprint");
+        let child_key = tier
+            .spill_chained_with_cost(
+                namespace,
+                &tokens(200),
+                &kv_payload_range(2, from, 200, 16, 16),
+                runtime_kv_desc(0, 200, 200 * 64),
+                ChainedDelta {
+                    delta: &kv_geometry(2, 200 - from, 16, 16, window),
+                    parent: &ChainRef::for_ancestor(&ancestor),
+                },
+                None,
+            )
+            .expect("chained spill")
+            .expect("child persisted");
+        let grown = tier.store().segment_footprint_bytes().expect("footprint") - before;
+        let delta_bytes = (200 - from) * 16 * 4;
+        assert!(
+            grown >= delta_bytes && grown < 200 * 16 * 4,
+            "the store grew by {grown} bytes for a {delta_bytes}-byte delta"
+        );
+
+        let child = tier.store().load_manifest(&child_key).expect("child");
+        assert_child_delta_manifest(&parent, &parent_key, &child);
+
+        let location = tier
+            .locate_longest(namespace, &tokens(200), 4)
+            .expect("locate")
+            .expect("child located");
+        assert_eq!(location.manifest_key, child_key);
+        let fill = tier.load(&location).expect("load child");
+        assert!(fill.chained);
+        assert_eq!(fill.token_count, 200);
+        let full = kv_payload(2, 200, 16, 16);
+        let loaded = fill.payload.kv_bytes().unwrap().unwrap().into_owned();
+        let expected = full.kv_bytes().unwrap().unwrap().into_owned();
+        let first = loaded
+            .iter()
+            .zip(&expected)
+            .position(|(left, right)| left != right);
+        assert_eq!(loaded, expected, "first difference at {first:?}");
+
+        assert_grandchild_inherits_windows(&tier, namespace, window, &location);
+    }
+
+    fn assert_child_delta_manifest(
+        parent: &HandoffManifest,
+        parent_key: &str,
+        child: &HandoffManifest,
+    ) {
+        let chain = child.chain.as_ref().expect("chained");
+        assert_eq!(chain.parent_payload_digest, parent_key);
+        assert_eq!(chain.parent_token_count, 100);
+        assert_eq!(
+            chain.parent_version, LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION,
+            "the chain records the version-4 layout its chain-less parent stamps"
+        );
+        assert_eq!(chain.depth, 1);
+        assert_eq!(child.token_count, 200);
+        assert_eq!(child.kv_bytes, 200 * 64);
+        assert_eq!(
+            child.segments.len(),
+            16,
+            "4 runs of 4 windows over 200 rows"
+        );
+        assert_eq!(chain.new_segments.len(), 12);
+        for run in 0..4 {
+            let inherited = &child.segments[run * 4];
+            assert!(inherited.index < 16);
+            assert_eq!(inherited.digest, parent.segments[run * 2].digest);
+            assert_eq!(inherited.bytes, 1024);
+            assert_eq!(
+                inherited.offset,
+                run as u64 * (3 * 1024 + 128),
+                "each run is three whole windows and an 8-row one"
+            );
+            assert!(!chain.new_segments.contains(&inherited.index));
+        }
+        for segment in child
+            .segments
+            .iter()
+            .filter(|segment| chain.new_segments.contains(&segment.index))
+        {
+            assert!(
+                segment
+                    .meta_json
+                    .as_deref()
+                    .is_some_and(|label| !label.ends_with(":0") || segment.offset == 0),
+                "delta window labels are prefix-absolute"
+            );
+        }
+        assert_eq!(child.segments[0].meta_json.as_deref(), Some("k:0:0:0"));
+        assert_eq!(child.segments[1].meta_json.as_deref(), Some("k:0:0:64"));
+        assert_eq!(child.segments[3].meta_json.as_deref(), Some("k:0:0:192"));
+    }
+
+    fn assert_grandchild_inherits_windows(
+        tier: &L3Tier,
+        namespace: &str,
+        window: u64,
+        location: &L3Location,
+    ) {
+        // The child is an ancestor in turn: a grandchild inherits its windows
+        // and chains onto its key.
+        let from = tier
+            .delta_capture_start(location, window, 4)
+            .expect("probe child")
+            .expect("child extends");
+        assert_eq!(from, 192);
+        let grandchild_key = tier
+            .spill_chained_with_cost(
+                namespace,
+                &tokens(300),
+                &kv_payload_range(2, from, 300, 16, 16),
+                runtime_kv_desc(0, 300, 300 * 64),
+                ChainedDelta {
+                    delta: &kv_geometry(2, 300 - from, 16, 16, window),
+                    parent: &ChainRef::for_ancestor(location),
+                },
+                None,
+            )
+            .expect("grandchild spill")
+            .expect("grandchild persisted");
+        let grandchild = tier
+            .store()
+            .load_manifest(&grandchild_key)
+            .expect("grandchild");
+        assert_eq!(grandchild.chain_depth(), 2);
+        assert_eq!(grandchild.chain.as_ref().unwrap().new_segments.len(), 8);
+        let fill = tier
+            .load(
+                &tier
+                    .locate_longest(namespace, &tokens(300), 4)
+                    .expect("locate")
+                    .expect("grandchild"),
+            )
+            .expect("load grandchild");
+        assert_eq!(fill.token_count, 300);
+        assert!(fill.chained);
+    }
+
+    #[test]
+    fn chained_spill_fails_closed_when_the_parent_cannot_be_extended() {
+        let window = 64;
+        let spill_parent = |tier: &L3Tier, namespace: &str, window: Option<u64>| {
+            tier.spill_with_cost(
+                namespace,
+                &tokens(100),
+                &kv_payload(2, 100, 16, 16),
+                Some(runtime_kv_desc(0, 100, 100 * 64)),
+                window
+                    .as_ref()
+                    .map(|window| kv_geometry(2, 100, 16, 16, *window))
+                    .as_ref(),
+                None,
+            )
+            .expect("parent spill")
+            .expect("parent persisted")
+        };
+        let chained = |tier: &L3Tier, namespace: &str, ancestor: &L3Location| {
+            tier.spill_chained_with_cost(
+                namespace,
+                &tokens(200),
+                &kv_payload_range(2, 64, 200, 16, 16),
+                runtime_kv_desc(0, 200, 200 * 64),
+                ChainedDelta {
+                    delta: &kv_geometry(2, 136, 16, 16, window),
+                    parent: &ChainRef::for_ancestor(ancestor),
+                },
+                None,
+            )
+        };
+
+        // A parent cut on another window is not extended, nor is a parent cut
+        // on fixed-size segments that merely happen to tile like windows.
+        for (name, namespace, cut) in [
+            ("chained-other-window", "blake3:other-window", Some(32)),
+            ("chained-fixed-cut", "blake3:fixed-cut", None),
+        ] {
+            let tier = tier(name, "state");
+            spill_parent(&tier, namespace, cut);
+            let ancestor = tier
+                .locate_longest(namespace, &tokens(200), 4)
+                .expect("locate")
+                .expect("ancestor located");
+            assert_eq!(
+                tier.delta_capture_start(&ancestor, window, 4)
+                    .expect("probe"),
+                None,
+                "a {cut:?}-cut parent is not extended"
+            );
+            let error = chained(&tier, namespace, &ancestor).expect_err("chained spill refused");
+            assert!(error.to_string().contains("was cut on"), "{error}");
+            let located = tier
+                .locate_longest(namespace, &tokens(200), 4)
+                .expect("locate")
+                .expect("the parent is still there");
+            assert_eq!(
+                located.token_count, 100,
+                "nothing landed at the refused length"
+            );
+        }
+
+        // A parent evicted before the delta is spilled cannot be extended.
+        let evicted = tier("chained-evicted-parent", "state");
+        let namespace = "blake3:evicted";
+        let key = spill_parent(&evicted, namespace, Some(window));
+        let ancestor = evicted
+            .locate_longest(namespace, &tokens(200), 4)
+            .expect("locate")
+            .expect("ancestor located");
+        evicted
+            .store()
+            .evict_manifest_keys(&[key])
+            .expect("evict parent");
+        let error = chained(&evicted, namespace, &ancestor).expect_err("chained spill refused");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot be written without its parent"),
+            "{error}"
+        );
+
+        // A parent rewritten under another state identity is not extended.
+        let corrupt = tier("chained-corrupt-parent", "state");
+        let namespace = "blake3:corrupt";
+        let key = spill_parent(&corrupt, namespace, Some(window));
+        let ancestor = corrupt
+            .locate_longest(namespace, &tokens(200), 4)
+            .expect("locate")
+            .expect("ancestor located");
+        let path = corrupt
+            .store()
+            .root()
+            .join("manifests")
+            .join(format!("{key}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read parent")).unwrap();
+        value["state_identity"] = serde_json::json!("blake3:other");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let error = chained(&corrupt, namespace, &ancestor).expect_err("chained spill refused");
+        assert!(
+            error
+                .to_string()
+                .contains("must share its model, state identity and payload kind"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_ranged_payload_and_a_chain_are_only_accepted_together() {
+        let tier = tier("chained-pairing", "state");
+        let error = tier
+            .spill_with_cost(
+                "blake3:state",
+                &tokens(200),
+                &kv_payload_range(2, 64, 200, 16, 16),
+                Some(runtime_kv_desc(0, 200, 200 * 64)),
+                Some(&kv_geometry(2, 136, 16, 16, 64)),
+                None,
+            )
+            .expect_err("a delta cannot be spilled whole");
+        assert!(
+            error.to_string().contains("only a chained spill takes one"),
+            "{error}"
+        );
+        let chain = ChainRef {
+            parent_payload_digest: "blake3:missing".to_string(),
+            parent_token_count: 100,
+            parent_version: MANIFEST_VERSION,
+        };
+        let error = tier
+            .spill_chained_with_cost(
+                "blake3:state",
+                &tokens(200),
+                &kv_payload(2, 200, 16, 16),
+                runtime_kv_desc(0, 200, 200 * 64),
+                ChainedDelta {
+                    delta: &kv_geometry(2, 200, 16, 16, 64),
+                    parent: &chain,
+                },
+                None,
+            )
+            .expect_err("a whole payload cannot be spilled chained");
+        assert!(
+            error.to_string().contains("only a chained spill takes one"),
+            "{error}"
+        );
     }
 }

@@ -89,18 +89,7 @@ fn reusable_decode_message_updates_hot_path_fields() {
     .unwrap();
 
     let first = message.update(0, 104).unwrap();
-    assert_eq!(first.kind, WireMessageKind::DecodeEmbd);
-    assert_eq!(first.state.native_mtp_draft_tokens(), Some(3));
-    assert!(first.state.matches_kind(WireMessageKind::DecodeEmbd));
-    assert_eq!(first.request_id, 11);
-    assert_eq!(first.session_id, 13);
-    assert_eq!(first.sampling, Some(sampling.clone()));
-    assert_eq!(first.pos_start, 4);
-    assert_eq!(first.token_count, 1);
-    assert_eq!(first.state.prompt_token_count, 4);
-    assert_eq!(first.state.decode_step, 0);
-    assert_eq!(first.state.current_token, 104);
-    assert_eq!(first.tokens, vec![104]);
+    assert_initial_decode_fields(first, &sampling);
 
     let second = message
         .update_with_tokens(1, 105, &[101, 102, 104, 105])
@@ -117,6 +106,24 @@ fn reusable_decode_message_updates_hot_path_fields() {
     assert!(second.positions.is_empty());
     assert!(second.activation.is_empty());
     assert!(second.raw_bytes.is_empty());
+}
+
+fn assert_initial_decode_fields(
+    first: &skippy_protocol::binary::StageWireMessage,
+    sampling: &WireSamplingConfig,
+) {
+    assert_eq!(first.kind, WireMessageKind::DecodeEmbd);
+    assert_eq!(first.state.native_mtp_draft_tokens(), Some(3));
+    assert!(first.state.matches_kind(WireMessageKind::DecodeEmbd));
+    assert_eq!(first.request_id, 11);
+    assert_eq!(first.session_id, 13);
+    assert_eq!(first.sampling, Some(sampling.clone()));
+    assert_eq!(first.pos_start, 4);
+    assert_eq!(first.token_count, 1);
+    assert_eq!(first.state.prompt_token_count, 4);
+    assert_eq!(first.state.decode_step, 0);
+    assert_eq!(first.state.current_token, 104);
+    assert_eq!(first.tokens, vec![104]);
 }
 
 /// A downstream stage caches prompts from every prefill, restore, decode,

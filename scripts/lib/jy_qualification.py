@@ -4,6 +4,8 @@ import json
 import os
 import random
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import time
@@ -16,6 +18,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .ci_process import capture
 
 ORIGIN = "https://pilot.jianyang.cloud"
+QUEUED_PR_SPLIT_TEMPLATE = "inference-pr-split-queued"
+SPARK_NETWORKS = {"james-lab", "dan-lab"}
 READ_ATTEMPTS = 4
 STATUS_READ_BUDGET = 300
 # Signing in is replayable: every attempt asks for a fresh nonce. A control
@@ -29,8 +33,11 @@ def transient(error):
     if isinstance(error, PilotHTTPError):
         return error.status in TRANSIENT_HTTP_STATUSES
     if isinstance(error, URLError):
-        return isinstance(error.reason, (ConnectionError, TimeoutError))
-    return isinstance(error, (ConnectionError, TimeoutError, IncompleteRead, json.JSONDecodeError))
+        error = error.reason
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+    return isinstance(error, (ConnectionError, TimeoutError, IncompleteRead, ssl.SSLEOFError,
+                              json.JSONDecodeError))
 
 
 def backoff(attempt, error=None):
@@ -45,6 +52,10 @@ class PilotHTTPError(RuntimeError):
         self.path = path
         self.status = status
         self.retry_after = retry_after
+
+
+CONTROL_ERRORS = (ConnectionError, TimeoutError, IncompleteRead, URLError, ssl.SSLEOFError,
+                  socket.gaierror, PilotHTTPError, json.JSONDecodeError)
 
 
 def retry_after(headers):
@@ -99,8 +110,7 @@ class Pilot:
         for attempt in count():
             try:
                 return self.sign_in()
-            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError,
-                    json.JSONDecodeError) as error:
+            except CONTROL_ERRORS as error:
                 delay = backoff(attempt, error)
                 if not transient(error) or time.monotonic() + delay >= until:
                     raise
@@ -149,8 +159,7 @@ class Pilot:
                 raise TimeoutError(f"JY status read deadline expired for {path}")
             try:
                 return self.request(method, path, body, token, timeout=timeout)
-            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError,
-                    json.JSONDecodeError) as error:
+            except CONTROL_ERRORS as error:
                 # An expired session is renewed once; the key never changes.
                 if (isinstance(error, PilotHTTPError) and error.status == 401
                         and not signed_in_again and "JIANYANG_API_KEY" not in os.environ):
@@ -162,12 +171,14 @@ class Pilot:
                 # errors fail immediately.
                 if (method != "GET" and not replayable) or not transient(error):
                     raise
-                delay = max(2 ** min(attempt, 5), getattr(error, "retry_after", None) or 0)
+                advised = getattr(error, "retry_after", None) or 0
+                delay = 2 ** min(attempt, 5)
                 if retry_until is None:
+                    delay = max(delay, advised)
                     if attempt >= READ_ATTEMPTS - 1:
                         raise
                 else:
-                    delay = min(30, delay) + random.uniform(0, 1)
+                    delay = max(min(30, delay), advised) + random.uniform(0, 1)
                     if time.monotonic() + delay >= retry_until:
                         raise
                 status = f"HTTP {error.status}" if isinstance(error, PilotHTTPError) else type(error).__name__
@@ -175,21 +186,28 @@ class Pilot:
                 time.sleep(delay)
 
 
+def spark_candidates(inventory, runner):
+    """Return Spark identities without prefiltering temporary scheduler occupancy."""
+    for entry in inventory["agents"]:
+        identifier, node = entry.get("id"), entry.get("node")
+        if (entry.get("network") in SPARK_NETWORKS
+                and (entry.get("host") or {}).get("gpu") == "NVIDIA GB10"
+                and isinstance(identifier, str) and identifier and identifier not in runner
+                and isinstance(node, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", node)):
+            yield entry
+
+
 def placement(inventory, runner, attempt, source):
     def pair(allow_owned):
         networks = {}
-        for entry in inventory["agents"]:
-            identifier, node = entry.get("id"), entry.get("node")
-            network, runs = entry.get("network"), entry.get("active_runs")
+        for entry in spark_candidates(inventory, runner):
+            runs = entry.get("active_runs")
             if (entry.get("online") is not True or entry.get("enabled") is not True
-                    or entry.get("drain") is not False or network not in {"james-lab", "dan-lab"}
-                    or (entry.get("host") or {}).get("gpu") != "NVIDIA GB10"
-                    or not isinstance(identifier, str) or identifier in runner
-                    or not isinstance(node, str) or not isinstance(runs, list)):
+                    or entry.get("drain") is not False or not isinstance(runs, list)):
                 continue
             if runs and (not allow_owned or not all(owned_run(run) for run in runs)):
                 continue
-            networks.setdefault(network, set()).add(node)
+            networks.setdefault(entry["network"], set()).add(entry["node"])
         groups = [sorted(nodes) for _, nodes in sorted(networks.items()) if len(nodes) >= 2]
         if groups:
             nodes = groups[attempt % len(groups)]

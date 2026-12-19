@@ -12,6 +12,7 @@ use crate::frontend::generation::InferenceGenerationIds;
 use crate::frontend::generation::MAX_EXACT_REPLAY_TOKENS;
 use crate::frontend::generation::PhaseTimer;
 use crate::frontend::generation::StageOpenAiBackend;
+use crate::frontend::local_generation::ExactStateCheckpoint;
 use crate::frontend::sampling_cache_key::{sampling_replay_safe, sampling_semantic_fingerprint};
 use crate::frontend::util::openai_backend_error;
 use crate::frontend::util::openai_io_error;
@@ -581,9 +582,12 @@ impl StageOpenAiBackend {
                 session_id,
                 ids,
                 token_ids.to_vec(),
-                "embedded_full_prefill_state",
-                checkpoint_aligned,
-                kv_export,
+                ExactStateCheckpoint {
+                    decision_prefix: "embedded_full_prefill_state",
+                    write_through_l3: checkpoint_aligned,
+                    kv_export,
+                    turn_end: false,
+                },
             );
         let mut recorded_any = exact_record_queued;
         for record in records.into_iter().flatten() {
@@ -666,9 +670,12 @@ impl StageOpenAiBackend {
                     &scheduler_session_id,
                     &scheduler_ids,
                     &scheduler_checkpoint_tokens,
-                    "embedded_shared_checkpoint",
-                    write_through_l3,
-                    ExactStateKvExport::Now,
+                    ExactStateCheckpoint {
+                        decision_prefix: "embedded_shared_checkpoint",
+                        write_through_l3,
+                        kv_export: ExactStateKvExport::Now,
+                        turn_end: false,
+                    },
                 ))
             },
         )

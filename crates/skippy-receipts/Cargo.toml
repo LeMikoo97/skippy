@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Verifiable inference receipts for Skippy: commitments, openings, and client-side weight-row audits"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [lib]

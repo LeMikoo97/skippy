@@ -153,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_script_streams_package_artifacts_to_hub() {
+    fn embedded_script_stages_package_work_on_local_storage() {
         assert!(EMBEDDED_SCRIPT.contains("SOURCE_QUANT"));
         assert!(EMBEDDED_SCRIPT.contains("SOURCE_TOTAL_BYTES"));
         assert!(EMBEDDED_SCRIPT.contains("Estimated fallback /bucket cache needed"));
@@ -174,6 +174,10 @@ mod tests {
         assert!(
             EMBEDDED_SCRIPT.contains(r#"BUILD_TMP_DIR="${BUILD_TMP_DIR:-${LOCAL_WORK_DIR}/tmp}""#)
         );
+    }
+
+    #[test]
+    fn embedded_script_configures_and_cleans_up_package_job() {
         assert!(EMBEDDED_SCRIPT.contains(r#"TMPDIR="$BUILD_TMP_DIR""#));
         assert!(EMBEDDED_SCRIPT.contains(r#"TMPDIR="$JOB_TMP_DIR""#));
         assert!(EMBEDDED_SCRIPT.contains("export TMPDIR TEMP TMP"));
@@ -194,6 +198,10 @@ mod tests {
         );
         assert!(EMBEDDED_SCRIPT.contains("log_storage_snapshot"));
         assert!(EMBEDDED_SCRIPT.contains("start_heartbeat"));
+    }
+
+    #[test]
+    fn embedded_script_streams_package_artifacts_to_hub() {
         assert!(EMBEDDED_SCRIPT.contains("Starting write-package"));
         assert!(EMBEDDED_SCRIPT.contains(r#""${LAYER_JOB}" upload --confirm"#));
         assert!(EMBEDDED_SCRIPT.contains("SKIPPY_PACKAGE_ARTIFACT_PATH"));
@@ -206,6 +214,10 @@ mod tests {
         assert!(EMBEDDED_SCRIPT.contains("TARGET_UPLOAD_REVISION"));
         assert!(EMBEDDED_SCRIPT.contains("promote-layer-package-snapshot"));
         assert!(EMBEDDED_SCRIPT.contains("Atomically promoted replacement snapshot to main"));
+    }
+
+    #[test]
+    fn embedded_script_builds_from_selected_source_and_metadata() {
         assert!(EMBEDDED_SCRIPT.contains(r#"MOUNTED_SOURCE_PATH="/source/${SOURCE_FILE}""#));
         assert!(EMBEDDED_SCRIPT.contains(r#"WRITE_PACKAGE_INPUT="$MOUNTED_SOURCE_PATH""#));
         assert!(EMBEDDED_SCRIPT.contains(r#"--source-file "$SOURCE_FILE""#));

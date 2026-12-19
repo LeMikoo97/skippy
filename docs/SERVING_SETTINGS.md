@@ -71,8 +71,14 @@ flash_attention = "auto"
 prefix_cache = "auto"
 prefix_cache_budget = "auto"
 prefix_cache_ram = "off"
+prefix_cache_flush_on_shutdown = true
+prefix_cache_flush_budget = "1GiB"
+prefix_cache_flush_timeout = 5000
 kv_cache_disk = "off"
-
+prefix_cache_record_format = "append-only-delta"
+prefix_cache_turn_persistence = "idle-only"
+prefix_cache_disk_budget = "auto"
+prefix_cache_disk_low_water = 75
 [scheduling]
 generation_concurrency = 2
 continuous_batching = true
@@ -85,7 +91,7 @@ stop = ["END"]
 [chat]
 system_prompt = "Answer clearly and concisely."
 reasoning = "auto"
-reasoning_budget = "auto"
+reasoning_budget = 8192
 
 [api]
 bind_addr = "127.0.0.1:9337"
@@ -447,10 +453,27 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--prefix-cache-record-limit` | `prefix_cache_record_limit` | Maximum shared-prefix checkpoints per recording |
 | `--prefix-cache-retention-tokens` | `prefix_cache_retention_tokens` | KV cells finished requests keep resident for reuse: a token count or unbounded |
 | `--prefill-admission` | `prefill_admission` | How a prompt's uncached suffix is prefilled: cooperative or serialized |
+| `--prefix-cache-record-format` | `prefix_cache_record_format` | How a prefix is written to the disk tier: `append-only-delta` (default) chains a capture onto its longest durable ancestor and writes only the tokens beyond it; `full-snapshot` re-exports the whole prefix. |
+| `--prefix-cache-turn-persistence` | `prefix_cache_turn_persistence` | When finished turns' resident prefixes are captured to the disk tier: `idle-only` (default, only while the runtime is idle between requests), `turn-end` (also at once when a turn completes, as work the step policy runs ahead of idle captures and behind waiting prompts), or `off` (no resident captures and no shutdown flush; restore still works, and a nonresident runtime still writes its exact-state checkpoint through to the tier). A finished turn shorter than `--prefix-cache-min-tokens` is not offered. |
+| `--prefix-cache-flush-on-shutdown` | `prefix_cache_flush_on_shutdown` | Flush hot resident prefixes to the disk tier when the model unloads or the server stops (bounded). On by default once `--kv-cache-disk` is on; inert without it. |
+| `--prefix-cache-flush-budget` | `prefix_cache_flush_budget` | Total capture bytes one shutdown flush may offer: a positive IEC size, default 1GiB |
+| `--prefix-cache-flush-timeout` | `prefix_cache_flush_timeout` | Wall-clock limit of the whole stop once the shutdown flush begins, in milliseconds: the flush's capture steps, the durable writer's drain and the wait for the scheduler to exit all end at it; a positive integer, default 5000 |
 | `--prefix-cache-exact-budget` | `prefix_cache_exact_budget` | Exact-state retention ceiling: auto, unbounded, or IEC size; one snapshot may exceed it |
 | `--kv-cache-disk` | `kv_cache_disk` | `off` (default), `auto` (up to 64 GiB), or a fixed IEC size. |
 | `--kv-cache-disk-dir` | `kv_cache_disk_dir` | See `skippy serve --help` for values and defaults. |
 | `--kv-cache-min-free` | `kv_cache_min_free` | See `skippy serve --help` for values and defaults. |
+| `--prefix-cache-disk-budget` | `prefix_cache_disk_budget` | Cap on this model's own records in the disk cache: `auto` (default) or a fixed IEC size. Requires `--kv-cache-disk`; never evicts another model's records. |
+| `--prefix-cache-disk-low-water` | `prefix_cache_disk_low_water` | Percent of the per-model disk budget a model evicts its own records down to, 1-99. Default 75. |
+
+The three flush settings name one stage policy, `kv_cache.persistence.shutdown_flush`:
+`--prefix-cache-flush-on-shutdown=false` is `{ mode = "disabled" }`, and any
+other flush setting is `{ mode = "bounded", budget_bytes, timeout_ms }` with
+the default above for a bound no setting gives. A model whose settings name no
+flush setting flushes within those defaults whenever `--kv-cache-disk` is on:
+a stage config that already bounds its flush keeps its bounds, and one that
+says `{ mode = "disabled" }` is given the defaults too, so the flag is what
+turns the flush off. The policy's own default is `disabled`: outside these
+serving settings, a stage config flushes only when it says so.
 
 ### [scheduling]
 
@@ -530,7 +553,7 @@ overrides this with a fixed positive millisecond ceiling.
 |---|---|---|
 | `--reasoning-format` | `reasoning_format` | Reasoning format: auto, none, deepseek, deepseek-legacy, hidden |
 | `--reasoning` | `reasoning` | Reasoning default: auto, enabled, disabled |
-| `--reasoning-budget` | `reasoning_budget` | JSON: "auto", "unrestricted", {"tokens":N}, or {"effort":"high"} |
+| `--reasoning-budget` | `reasoning_budget` | Reasoning tokens allowed per reasoning block. An integer: 0 disables thinking, -1 is unrestricted. Default 8192 |
 | `--chat-template-kwargs` | `chat_template_kwargs` | JSON template arguments; @file loads JSON |
 | `--prefill-assistant` | `prefill_assistant` | JSON assistant string or message object; @file loads JSON |
 | `--json-schema` | `json_schema` | Default structured-output JSON schema; @file loads JSON |
@@ -546,6 +569,15 @@ observed effort choices in `thinking.efforts`. If the template has a binary
 control and advertises `["none", "high"]`, use `reasoning.effort: "none"`
 for Off and `reasoning.effort: "high"` for On in `POST /v1/responses`.
 Use the model's advertised values when it has additional effort levels.
+
+A reasoning effort level selects the template's own effort value; it does not
+choose a reasoning-token limit. `reasoning_budget` is the only reasoning-token
+control: Skippy caps each reasoning block at that many reasoning tokens, and the
+request's output limit still ends the turn. The built-in default is 8192 tokens.
+A request can set its own budget with `reasoning.max_tokens` (Chat Completions
+and Responses) or the legacy `reasoning_budget_tokens`, `thinking_budget_tokens`,
+`reasoning_budget`, or `thinking_budget` fields; an operator's
+`--reasoning-budget` sets the default for requests that omit one.
 
 ### [speculative]
 

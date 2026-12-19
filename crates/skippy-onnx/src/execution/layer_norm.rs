@@ -1103,32 +1103,40 @@ mod tests {
                     reference_time.as_micros(),
                     candidate_time.as_micros()
                 );
-                assert_eq!(expected.len(), actual.len());
-                for output in &a.output {
-                    let (expected_shape, expected_values) = expected[output.name.as_str()]
-                        .try_extract_tensor::<f32>()
-                        .unwrap();
-                    let (actual_shape, actual_values) = actual[output.name.as_str()]
-                        .try_extract_tensor::<f32>()
-                        .unwrap();
-                    assert_eq!(expected_shape, actual_shape);
-                    assert_eq!(expected_values.len(), actual_values.len());
-                    for (&expected, &actual) in expected_values.iter().zip(actual_values) {
-                        assert!(
-                            expected.is_finite() && actual.is_finite(),
-                            "{} nonfinite output",
-                            output.name
-                        );
-                        assert!(
-                            (expected - actual).abs() <= 0.002 * expected.abs().max(1.0),
-                            "{}: {expected} vs {actual}",
-                            output.name
-                        );
-                    }
-                    if output.name != "scaled" && output.name != "output" {
-                        assert_eq!(expected_values, actual_values);
-                    }
-                }
+                assert_equivalent_outputs(a, &expected, &actual);
+            }
+        }
+    }
+
+    fn assert_equivalent_outputs(
+        graph: &GraphProto,
+        expected: &ort::session::SessionOutputs<'_>,
+        actual: &ort::session::SessionOutputs<'_>,
+    ) {
+        assert_eq!(expected.len(), actual.len());
+        for output in &graph.output {
+            let (expected_shape, expected_values) = expected[output.name.as_str()]
+                .try_extract_tensor::<f32>()
+                .unwrap();
+            let (actual_shape, actual_values) = actual[output.name.as_str()]
+                .try_extract_tensor::<f32>()
+                .unwrap();
+            assert_eq!(expected_shape, actual_shape);
+            assert_eq!(expected_values.len(), actual_values.len());
+            for (&expected, &actual) in expected_values.iter().zip(actual_values) {
+                assert!(
+                    expected.is_finite() && actual.is_finite(),
+                    "{} nonfinite output",
+                    output.name
+                );
+                assert!(
+                    (expected - actual).abs() <= 0.002 * expected.abs().max(1.0),
+                    "{}: {expected} vs {actual}",
+                    output.name
+                );
+            }
+            if output.name != "scaled" && output.name != "output" {
+                assert_eq!(expected_values, actual_values);
             }
         }
     }

@@ -4,15 +4,18 @@
 use super::DirectIteration;
 use super::batch_policy::BatchLimits;
 use super::iteration_work::IterationWork;
+use crate::runtime_state::RuntimeState;
 use skippy_protocol::{BatchMixing, BatchPolicyKind, PrefillPrompts};
 use skippy_scheduler::step_plan::{
-    CaptureMode, ChunkGrid, ChunkOffer, DecodeRows, GeneratingRequest, HoldReason, MinChunk,
-    OnlineStepCost, OutputBoundHint, PartitionParams, PrefixKey, PrefixReuse, SetupAwarePartition,
-    StallCap, StepClass, StepCostModel, StepCostTerms, StepLimits, StepMixing, StepPolicy,
-    StepShape, StepTokens, StepView, Ubatch, WaitingPrompt,
+    CacheCaptureOffer, CacheCaptureShape, CaptureMode, ChunkGrid, ChunkOffer, DecodeRows,
+    GeneratingRequest, HoldReason, MinChunk, OnlineStepCost, OutputBoundHint, PartitionParams,
+    PrefixKey, PrefixReuse, SetupAwarePartition, StallCap, StepClass, StepCostModel, StepCostTerms,
+    StepDecision, StepLimits, StepMixing, StepPolicy, StepShape, StepTokens, StepView, Ubatch,
+    WaitingPrompt,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const LAST_TOKEN_PRUNE_THRESHOLD: usize = 256;
@@ -49,9 +52,32 @@ pub(super) struct StepPlanSummary {
     pub(super) held: StepHeldCounts,
 }
 
+/// The queue as the step policy sees it: its rows, where each sits in the
+/// queue, and what one step may hold.
+struct QueuedView {
+    generating: Vec<GeneratingRequest>,
+    waiting: Vec<WaitingPrompt>,
+    decode_indices: Vec<usize>,
+    prompt_indices: Vec<usize>,
+    limits: StepLimits,
+    mixing: StepMixing,
+}
+
+impl QueuedView {
+    fn view<'a>(&'a self, captures: &'a [CacheCaptureOffer]) -> Option<StepView<'a>> {
+        StepView::new_with_captures(&self.generating, &self.waiting, captures, self.limits)
+            .ok()
+            .map(|view| view.with_mixing(self.mixing))
+    }
+}
+
 pub(super) struct StepPlannerState {
     policy: SetupAwarePartition,
     cost: OnlineStepCost,
+    /// A copy of `cost` for a reader off this thread, rewritten after every
+    /// observation. The stage's KV integration reads it to price a restore
+    /// against the prefill it saves.
+    published: Option<Arc<RwLock<OnlineStepCost>>>,
     last_token_at: BTreeMap<String, Instant>,
     /// Active shared-prefix checkpoint leaders across steps: `key -> (session_id, boundary, updated_at)`.
     in_flight_prefixes: BTreeMap<PrefixKey, (String, usize, Instant)>,
@@ -80,22 +106,36 @@ impl StepPlannerState {
         Some(Self {
             policy: SetupAwarePartition::new(params),
             cost: OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, ubatch),
+            published: None,
             last_token_at: BTreeMap::new(),
             in_flight_prefixes: BTreeMap::new(),
         })
     }
 
-    /// Choose and remove the next direct batch from `queue` using the active
-    /// `StepPolicy`. Returns `None` if no valid `StepView` or plan can be
-    /// formed, allowing the caller to fall back to `take_batch`.
-    pub(super) fn plan_batch(
-        &mut self,
-        queue: &mut VecDeque<DirectIteration>,
-        limits: BatchLimits,
-    ) -> Option<(Vec<DirectIteration>, StepPlanSummary)> {
-        if queue.is_empty() {
-            return None;
+    /// Start publishing the cost model to a cell its readers may share,
+    /// now and after every observation from now on. They see the terms the
+    /// policy plans with.
+    pub(super) fn publish_cost(&mut self) -> Arc<RwLock<OnlineStepCost>> {
+        let cell = Arc::new(RwLock::new(self.cost.clone()));
+        self.published = Some(Arc::clone(&cell));
+        cell
+    }
+
+    fn publish(&self) {
+        if let Some(cell) = &self.published {
+            *cell
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = self.cost.clone();
         }
+    }
+
+    /// The queued iterations as the step policy sees them, with where each of
+    /// its rows sits in `queue`.
+    fn queued_view(
+        &mut self,
+        queue: &VecDeque<DirectIteration>,
+        limits: BatchLimits,
+    ) -> Option<QueuedView> {
         let now = Instant::now();
         self.in_flight_prefixes.retain(|_, (_, _, updated)| {
             now.saturating_duration_since(*updated) <= PartitionParams::AGE
@@ -186,6 +226,152 @@ impl StepPlannerState {
             }
         }
 
+        self.annotate_prefix_reuse(queue, &mut waiting, &prompt_indices, &prompt_prefixes);
+
+        let max_prompts = match limits.prefill_prompts {
+            PrefillPrompts::All => None,
+            PrefillPrompts::AtMost(limit) => {
+                NonZeroUsize::new(usize::try_from(limit.get()).unwrap_or(usize::MAX))
+            }
+        };
+        Some(QueuedView {
+            generating,
+            waiting,
+            decode_indices,
+            prompt_indices,
+            limits: StepLimits {
+                lanes: NonZeroUsize::new(max_lanes)?,
+                step_tokens: StepTokens::new(NonZeroUsize::new(max_tokens)?),
+                grid: ChunkGrid::DEFAULT,
+                min_chunk: MinChunk::DEFAULT,
+                pool_room_tokens: None,
+                max_prompts,
+            },
+            mixing: match limits.mixing {
+                BatchMixing::Mixed => StepMixing::Mixed,
+                BatchMixing::Separate => StepMixing::Separate,
+            },
+        })
+    }
+
+    /// Whether the policy runs the pending prefix capture's next step now,
+    /// given the queued iterations it would displace.
+    fn plan_capture_step(
+        &mut self,
+        queue: &VecDeque<DirectIteration>,
+        limits: BatchLimits,
+        offer: CacheCaptureOffer,
+    ) -> Option<StepDecision> {
+        let queued = self.queued_view(queue, limits)?;
+        let captures = [offer];
+        let view = queued.view(&captures)?;
+        let decision = self.policy.plan(&view, &self.cost).ok()?;
+        (decision.class == StepClass::CacheCapture).then_some(decision)
+    }
+
+    /// Drain the runtime's bounded restore samples into the cost model and
+    /// publish the refreshed restore rate. Called on every idle pass, not
+    /// only when a capture may run: under sustained prompt work no capture
+    /// step would publish, and the restore gate would keep admitting
+    /// restores at a rate the finished observations reject.
+    pub(super) fn observe_restores(&mut self, runtime: &mut RuntimeState) {
+        for sample in runtime.take_restore_samples() {
+            self.cost.observe_restore(&sample.shape, sample.took);
+            self.publish();
+        }
+    }
+
+    /// Run the pending capture's next step when the policy admits it, and let
+    /// the cost model learn from the restores finished since the last step
+    /// and from the step itself. Returns the bytes the step copied; `None`
+    /// when nothing ran: queued prompt work comes before a background
+    /// capture, and the policy may hold the step to keep a generating
+    /// request's gap under the stall cap. A step that ran without copying is
+    /// bookkeeping — an ancestor probe pending on its thread — and its zero
+    /// tells the idle loop to wait instead of spinning.
+    pub(super) fn run_capture_step(
+        &mut self,
+        runtime: &mut RuntimeState,
+        queue: &VecDeque<DirectIteration>,
+        limits: BatchLimits,
+    ) -> Option<u64> {
+        self.observe_restores(runtime);
+        let Some(offer) = runtime.prefix_capture_offer() else {
+            return runtime.run_prefix_capture_step();
+        };
+        self.plan_capture_step(queue, limits, offer)?;
+        let started = Instant::now();
+        let copied = runtime.run_prefix_capture_step();
+        let took = started.elapsed();
+        if let Some(copied) = copied {
+            self.cost
+                .observe_capture(&CacheCaptureShape { bytes: copied }, took);
+            self.publish();
+        }
+        copied
+    }
+
+    /// Choose and remove the next direct batch from `queue` using the active
+    /// `StepPolicy`. Returns `None` if no valid `StepView` or plan can be
+    /// formed, allowing the caller to fall back to `take_batch`.
+    pub(super) fn plan_batch(
+        &mut self,
+        queue: &mut VecDeque<DirectIteration>,
+        limits: BatchLimits,
+    ) -> Option<(Vec<DirectIteration>, StepPlanSummary)> {
+        if queue.is_empty() {
+            return None;
+        }
+        let queued = self.queued_view(queue, limits)?;
+        let view = queued.view(&[])?;
+        let decision = self.policy.plan(&view, &self.cost).ok()?;
+
+        // Map chosen queue indices -> optional truncated token count for prompts.
+        let mut chosen: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+        if decision.plan.decode() == DecodeRows::All {
+            for &index in &queued.decode_indices {
+                chosen.insert(index, None);
+            }
+        }
+        for chunk in decision.plan.chunks() {
+            let queue_index = *queued.prompt_indices.get(chunk.prompt)?;
+            chosen.insert(queue_index, Some(chunk.tokens.get()));
+        }
+        if chosen.is_empty() {
+            return None;
+        }
+
+        let batch = self.remove_chosen_batch(queue, &chosen, Instant::now());
+
+        let mut held = StepHeldCounts::default();
+        for item in decision.plan.held() {
+            match item.reason {
+                HoldReason::StallCap => held.stall_cap += 1,
+                HoldReason::LaterGroup => held.later_group += 1,
+                HoldReason::Barrier => held.barrier += 1,
+                HoldReason::StepFull => held.step_full += 1,
+                HoldReason::NotChosen => held.not_chosen += 1,
+            }
+        }
+
+        let summary = StepPlanSummary {
+            policy: self.policy.name(),
+            class: decision.class,
+            predicted_ms: decision.predicted.as_secs_f64() * 1_000.0,
+            predicted_stall_ms: decision.predicted_stall.as_secs_f64() * 1_000.0,
+            shrunk: decision.shrunk,
+            held,
+        };
+        Some((batch, summary))
+    }
+
+    fn annotate_prefix_reuse(
+        &self,
+        queue: &VecDeque<DirectIteration>,
+        waiting: &mut [WaitingPrompt],
+        prompt_indices: &[usize],
+        prompt_prefixes: &[(Option<PrefixKey>, usize)],
+    ) {
         for index in 0..waiting.len() {
             let (prefix_key, restorable_now) = prompt_prefixes[index];
             if prefix_key.is_none() && restorable_now == 0 {
@@ -228,45 +414,14 @@ impl StepPlannerState {
                 awaitable,
             });
         }
+    }
 
-        let max_prompts = match limits.prefill_prompts {
-            PrefillPrompts::All => None,
-            PrefillPrompts::AtMost(limit) => {
-                NonZeroUsize::new(usize::try_from(limit.get()).unwrap_or(usize::MAX))
-            }
-        };
-        let step_limits = StepLimits {
-            lanes: NonZeroUsize::new(max_lanes)?,
-            step_tokens: StepTokens::new(NonZeroUsize::new(max_tokens)?),
-            grid: ChunkGrid::DEFAULT,
-            min_chunk: MinChunk::DEFAULT,
-            pool_room_tokens: None,
-            max_prompts,
-        };
-        let step_mixing = match limits.mixing {
-            BatchMixing::Mixed => StepMixing::Mixed,
-            BatchMixing::Separate => StepMixing::Separate,
-        };
-        let view = StepView::new(&generating, &waiting, step_limits)
-            .ok()?
-            .with_mixing(step_mixing);
-        let decision = self.policy.plan(&view, &self.cost).ok()?;
-
-        // Map chosen queue indices -> optional truncated token count for prompts.
-        let mut chosen: BTreeMap<usize, Option<usize>> = BTreeMap::new();
-        if decision.plan.decode() == DecodeRows::All {
-            for &index in &decode_indices {
-                chosen.insert(index, None);
-            }
-        }
-        for chunk in decision.plan.chunks() {
-            let queue_index = *prompt_indices.get(chunk.prompt)?;
-            chosen.insert(queue_index, Some(chunk.tokens.get()));
-        }
-        if chosen.is_empty() {
-            return None;
-        }
-
+    fn remove_chosen_batch(
+        &mut self,
+        queue: &mut VecDeque<DirectIteration>,
+        chosen: &BTreeMap<usize, Option<usize>>,
+        now: Instant,
+    ) -> Vec<DirectIteration> {
         let mut batch = Vec::with_capacity(chosen.len());
         let mut remaining_queue = VecDeque::with_capacity(queue.len());
         for (index, mut request) in std::mem::take(queue).into_iter().enumerate() {
@@ -278,23 +433,7 @@ impl StepPlannerState {
                     // Only the final token of the full offer may sample.
                     request.sample_last = false;
                 }
-                if let Some(key) = request.step_meta.prefix_key
-                    && let Some(next_cp) = request.step_meta.next_checkpoint
-                {
-                    if request.token_ids.len() >= next_cp.get() {
-                        if self
-                            .in_flight_prefixes
-                            .get(&key)
-                            .is_some_and(|(session, _, _)| session == &request.session_id)
-                        {
-                            self.in_flight_prefixes.remove(&key);
-                        }
-                    } else {
-                        let boundary = request.step_meta.done_tokens.saturating_add(next_cp.get());
-                        self.in_flight_prefixes
-                            .insert(key, (request.session_id.clone(), boundary, now));
-                    }
-                }
+                self.update_prefix_leader(&request, now);
                 batch.push(request);
             } else {
                 remaining_queue.push_back(request);
@@ -302,27 +441,27 @@ impl StepPlannerState {
         }
         *queue = remaining_queue;
         batch.sort_unstable_by(|left, right| left.session_id.cmp(&right.session_id));
+        batch
+    }
 
-        let mut held = StepHeldCounts::default();
-        for item in decision.plan.held() {
-            match item.reason {
-                HoldReason::StallCap => held.stall_cap += 1,
-                HoldReason::LaterGroup => held.later_group += 1,
-                HoldReason::Barrier => held.barrier += 1,
-                HoldReason::StepFull => held.step_full += 1,
-                HoldReason::NotChosen => held.not_chosen += 1,
+    fn update_prefix_leader(&mut self, request: &DirectIteration, now: Instant) {
+        if let Some(key) = request.step_meta.prefix_key
+            && let Some(next_cp) = request.step_meta.next_checkpoint
+        {
+            if request.token_ids.len() >= next_cp.get() {
+                if self
+                    .in_flight_prefixes
+                    .get(&key)
+                    .is_some_and(|(session, _, _)| session == &request.session_id)
+                {
+                    self.in_flight_prefixes.remove(&key);
+                }
+            } else {
+                let boundary = request.step_meta.done_tokens.saturating_add(next_cp.get());
+                self.in_flight_prefixes
+                    .insert(key, (request.session_id.clone(), boundary, now));
             }
         }
-
-        let summary = StepPlanSummary {
-            policy: self.policy.name(),
-            class: decision.class,
-            predicted_ms: decision.predicted.as_secs_f64() * 1_000.0,
-            predicted_stall_ms: decision.predicted_stall.as_secs_f64() * 1_000.0,
-            shrunk: decision.shrunk,
-            held,
-        };
-        Some((batch, summary))
     }
 
     pub(super) fn debug_telemetry(&self) -> StepPlannerDebugTelemetry {
@@ -372,6 +511,7 @@ impl StepPlannerState {
             deepest_context: usize::try_from(max_context_tokens).unwrap_or(usize::MAX),
         };
         self.cost.observe(&shape, took);
+        self.publish();
         self.policy.observe(&shape, took);
     }
 
@@ -385,7 +525,10 @@ impl StepPlannerState {
 mod tests {
     use super::*;
     use crate::frontend::iteration_scheduler::iteration_work::{PromptStart, StepRequestMeta};
+    use crate::runtime_state::{CaptureStep, PrefixCaptureShape};
     use skippy_protocol::{BatchMixing, PrefillPrompts};
+    use skippy_scheduler::step_plan::{CacheIoCostTerms, CacheRestoreShape};
+    use std::num::NonZeroU64;
     use std::sync::mpsc as std_mpsc;
 
     fn prompt_iter(
@@ -711,5 +854,186 @@ mod tests {
             .expect("planner produces a batch");
         assert_eq!(batch.len(), 1);
         assert_eq!(queue.len(), 1);
+    }
+
+    fn runtime_with_capture(copied: u64) -> RuntimeState {
+        let mut runtime = RuntimeState::new_modelless_for_test(1);
+        runtime.insert_detached_lane_for_test("active");
+        runtime.offer_prefix_capture(
+            "seed",
+            skippy_scheduler::step_plan::CacheCaptureUrgency::TurnEnd,
+            move |_, _| CaptureStep::Continue {
+                copied,
+                next: Some(PrefixCaptureShape {
+                    tokens: NonZeroUsize::new(512).unwrap(),
+                    bytes: NonZeroU64::new(1 << 20).unwrap(),
+                    parent_tokens: Some(NonZeroUsize::new(256).unwrap()),
+                }),
+            },
+        );
+        runtime
+    }
+
+    #[test]
+    fn a_capture_step_runs_when_the_policy_admits_it_and_teaches_the_cost_model() {
+        let mut planner =
+            StepPlannerState::for_policy(BatchPolicyKind::ShortestFirst, Some(512), None)
+                .expect("shortest_first creates a step planner");
+        let mut runtime = runtime_with_capture(1 << 20);
+        runtime.note_restore(
+            CacheRestoreShape {
+                bytes: 4 << 20,
+                chain_depth: 1,
+            },
+            Duration::from_millis(9),
+        );
+        let empty = VecDeque::new();
+
+        // An idle queue admits the capture. Its first step lays it out; the
+        // second is priced, and the restore and the copy are learned.
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_some()
+        );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_some()
+        );
+        let io = planner.cost.cache_io();
+        assert_eq!(
+            io.restore_per_mib_ms(),
+            1.875,
+            "9 ms less 1 fixed and 1 hop over 4 MiB"
+        );
+        assert!(
+            io.capture_per_mib_ms() < CacheIoCostTerms::DEFAULT.capture_per_mib_ms(),
+            "the copy step's wall time replaces the default capture rate"
+        );
+
+        // Queued decode rows alternate with capture steps, so decode is never starved.
+        let queued = VecDeque::from([decode_iter("dec-1", 4096)]);
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_some()
+        );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_none()
+        );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_capture_whose_steps_are_not_laid_out_runs_unpriced() {
+        let mut planner =
+            StepPlannerState::for_policy(BatchPolicyKind::ShortestFirst, Some(512), None)
+                .expect("shortest_first creates a step planner");
+        let mut runtime = RuntimeState::new_modelless_for_test(1);
+        runtime.insert_detached_lane_for_test("active");
+        let mut steps = 0;
+        runtime.offer_prefix_capture(
+            "seed",
+            skippy_scheduler::step_plan::CacheCaptureUrgency::TurnEnd,
+            move |_, _| {
+                steps += 1;
+                if steps < 3 {
+                    CaptureStep::Continue {
+                        copied: 0,
+                        next: None,
+                    }
+                } else {
+                    CaptureStep::Break { copied: 0 }
+                }
+            },
+        );
+        let empty = VecDeque::new();
+        for _ in 0..3 {
+            assert!(
+                planner
+                    .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                    .is_some()
+            );
+        }
+        assert_eq!(planner.cost.cache_io(), CacheIoCostTerms::DEFAULT);
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_shutdown_capture_step_runs_ahead_of_a_waiting_prompt() {
+        let mut planner =
+            StepPlannerState::for_policy(BatchPolicyKind::ShortestFirst, Some(512), None)
+                .expect("shortest_first creates a step planner");
+        let mut runtime = RuntimeState::new_modelless_for_test(1);
+        runtime.insert_detached_lane_for_test("active");
+        runtime.offer_shutdown_prefix_capture(move |_, _| CaptureStep::Continue {
+            copied: 1 << 20,
+            next: Some(PrefixCaptureShape {
+                tokens: NonZeroUsize::new(512).unwrap(),
+                bytes: NonZeroU64::new(1 << 20).unwrap(),
+                parent_tokens: Some(NonZeroUsize::new(256).unwrap()),
+            }),
+        });
+        // A prompt is waiting and a session is active: either holds every
+        // other capture. The first step lays the capture out and the next
+        // one is priced; both run, and the prompt stays queued.
+        let queued = VecDeque::from([prompt_iter("waiting", 1, 1024, 0, 0, false, true)]);
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_some()
+        );
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_some()
+        );
+        assert_eq!(
+            queued.len(),
+            1,
+            "the capture step takes nothing from the queue"
+        );
+    }
+
+    #[test]
+    fn a_turn_end_capture_step_waits_for_a_waiting_prompt() {
+        let mut planner =
+            StepPlannerState::for_policy(BatchPolicyKind::ShortestFirst, Some(512), None)
+                .expect("shortest_first creates a step planner");
+        let mut runtime = runtime_with_capture(1 << 20);
+        let empty = VecDeque::new();
+
+        // The first step lays the capture out while nothing waits.
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_some()
+        );
+        // A prompt with a chunk to prefill comes first: the turn-end capture
+        // is held, however long the finished turn's prefix has been queued.
+        let queued = VecDeque::from([prompt_iter("waiting", 1, 1024, 0, 0, false, true)]);
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &queued, limits(4, 2048))
+                .is_none()
+        );
+        assert_eq!(queued.len(), 1);
+        // Once the prompt is scheduled the priced step runs.
+        assert!(
+            planner
+                .run_capture_step(&mut runtime, &empty, limits(4, 2048))
+                .is_some()
+        );
     }
 }

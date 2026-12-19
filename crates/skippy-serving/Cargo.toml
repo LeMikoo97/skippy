@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Embedded Skippy staged runtime server"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 
 [lib]
 name = "skippy_serving"
@@ -72,3 +71,6 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storag
 skippy-runtime = { path = "../skippy-runtime", version = "0.80.0", features = ["test-support"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

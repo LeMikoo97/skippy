@@ -2,19 +2,22 @@
 
 #include "llama/model_inventory.h"
 #include "llama/stage_chain.h"
+#include "skippy/narrow.h"
 
 #include <array>
-#include <cstdlib>
+#include <charconv>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 namespace {
-// bounded strtol: a probe count from argv; a non-numeric argument keeps the default
-int parse_int(const char* text, int fallback) noexcept {
-    char* end = nullptr;
-    const long value = std::strtol(text, &end, 10);
-    if (end == text || *end != '\0' || value < 0 || value > 2147483647L) return fallback;
-    return static_cast<int>(value); // bounded by the range check above
+int parse_int(std::string_view text, int fallback) noexcept {
+    int value = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || value < 0) {
+        return fallback;
+    }
+    return value;
 }
 } // namespace
 
@@ -49,7 +52,8 @@ int main(
     }
     std::cout << "chain of " << chain->stage_count() << " stages\n";
 
-    std::vector<llama_token> tokens(static_cast<std::size_t>(count), 1);
+    const auto token_count = skippy::narrow<std::size_t>(count).value_or(4);
+    std::vector<llama_token> tokens(token_count, 1);
     skippy::CopyFrameSink sink;
     const auto outcome = chain->prefill(tokens, sink);
     if (!outcome) {

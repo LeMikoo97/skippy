@@ -235,21 +235,7 @@ fn write_loop(
     while let Ok(item) = rx.recv() {
         match item {
             FileItem::Request(record) => {
-                if !record.model_id.is_empty() {
-                    match &first_model {
-                        None => first_model = Some(record.model_id.clone()),
-                        Some(first) if first != &record.model_id && !warned_mixed_models => {
-                            warned_mixed_models = true;
-                            tracing::warn!(
-                                first_model = %first,
-                                second_model = %record.model_id,
-                                "Mooncake trace file received requests for multiple models; \
-                                 Mooncake JSONL is single-model"
-                            );
-                        }
-                        Some(_) => {}
-                    }
-                }
+                warn_if_mixed_models(&record.model_id, &mut first_model, &mut warned_mixed_models);
                 let t0 = first_arrival_unix_nanos.load(Ordering::Acquire);
                 let delta_ns = record.arrival_unix_nanos.saturating_sub(t0);
                 let timestamp = delta_ns.saturating_add(500_000) / 1_000_000;
@@ -274,6 +260,28 @@ fn write_loop(
         }
     }
     let _ = out.flush();
+}
+
+fn warn_if_mixed_models(
+    model_id: &str,
+    first_model: &mut Option<String>,
+    warned_mixed_models: &mut bool,
+) {
+    if !model_id.is_empty() {
+        match first_model.as_ref() {
+            None => *first_model = Some(model_id.to_owned()),
+            Some(first) if first != model_id && !*warned_mixed_models => {
+                *warned_mixed_models = true;
+                tracing::warn!(
+                    first_model = %first,
+                    second_model = %model_id,
+                    "Mooncake trace file received requests for multiple models; \
+                     Mooncake JSONL is single-model"
+                );
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 fn write_line(out: &mut impl Write, line: &MooncakeLine<'_>) -> io::Result<()> {

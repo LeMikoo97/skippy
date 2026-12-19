@@ -629,35 +629,29 @@ fn resolve_token() -> Option<String> {
         return None;
     }
 
-    if let Ok(token) = std::env::var(constants::HF_TOKEN)
-        && !token.is_empty()
-    {
-        debug!("resolved token from HF_TOKEN env var");
-        return Some(token);
-    }
+    let token = std::env::var(constants::HF_TOKEN)
+        .ok()
+        .filter(|token| !token.is_empty())
+        .map(|token| (token, "resolved token from HF_TOKEN env var"))
+        .or_else(|| {
+            let path = constants::env_value(constants::HF_TOKEN_PATH)?;
+            read_token_file(path).map(|token| (token, "resolved token from HF_TOKEN_PATH file"))
+        })
+        .or_else(|| {
+            let path = constants::hf_home().join(constants::TOKEN_FILENAME);
+            read_token_file(path).map(|token| (token, "resolved token from stored token file"))
+        });
+    let message = token
+        .as_ref()
+        .map_or("no token found", |(_, message)| *message);
+    debug!("{message}");
+    token.map(|(token, _)| token)
+}
 
-    if let Some(path) = constants::env_value(constants::HF_TOKEN_PATH)
-        && let Ok(token) = std::fs::read_to_string(&path)
-    {
-        let token = token.trim().to_string();
-        if !token.is_empty() {
-            debug!("resolved token from HF_TOKEN_PATH file");
-            return Some(token);
-        }
-    }
-
-    let hf_home = constants::hf_home();
-    let token_path = hf_home.join(constants::TOKEN_FILENAME);
-    if let Ok(token) = std::fs::read_to_string(&token_path) {
-        let token = token.trim().to_string();
-        if !token.is_empty() {
-            debug!("resolved token from stored token file");
-            return Some(token);
-        }
-    }
-
-    debug!("no token found");
-    None
+fn read_token_file(path: impl AsRef<std::path::Path>) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let token = contents.trim();
+    (!token.is_empty()).then(|| token.to_owned())
 }
 
 #[cfg(test)]

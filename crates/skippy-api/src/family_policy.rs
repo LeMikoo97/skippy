@@ -78,7 +78,11 @@ fn derive_shared_prefix_record_limit(max_entries: usize) -> u64 {
     )
 }
 
-fn stage_kv_pool_cells(config: &StageConfig) -> u64 {
+/// Cells the native KV pool of a stage holds, as the shared-pool patch
+/// allocates them: `context_length × lane_count` when no pool size is set, the
+/// configured `kv_pool_tokens` otherwise, and never fewer than one lane's
+/// context.
+pub fn stage_kv_pool_cells(config: &StageConfig) -> u64 {
     let per_lane = u64::from(config.ctx_size.max(1));
     let lanes = u64::from(config.lane_count.max(1));
     config

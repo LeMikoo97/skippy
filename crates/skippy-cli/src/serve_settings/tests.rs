@@ -159,6 +159,59 @@ fn structured_values_and_text_files_are_relative_to_settings_file() {
 }
 
 #[test]
+fn reasoning_budget_setting_takes_an_integer_token_count() {
+    let tuning = |value: &str| {
+        let Command::Serve(args) = parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--reasoning-budget",
+            value,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        args.public.settings.tuning(args.public.openai_guardrails)
+    };
+
+    for (value, expected) in [
+        (
+            "8192",
+            skippy_serving::EmbeddedReasoningBudget::Tokens(8_192),
+        ),
+        (
+            "2048",
+            skippy_serving::EmbeddedReasoningBudget::Tokens(2_048),
+        ),
+        ("0", skippy_serving::EmbeddedReasoningBudget::Tokens(0)),
+        ("-1", skippy_serving::EmbeddedReasoningBudget::Unrestricted),
+    ] {
+        assert_eq!(
+            tuning(value).unwrap().request_defaults.reasoning_budget,
+            Some(expected),
+            "--reasoning-budget {value}"
+        );
+    }
+
+    assert!(tuning("-2").is_err(), "a negative budget other than -1");
+    assert!(
+        parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--reasoning-budget",
+            "auto"
+        ])
+        .is_err(),
+        "an effort-shaped budget value"
+    );
+}
+
+#[test]
 fn file_rejects_unknown_keys_and_wrong_sections() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.toml");
@@ -857,6 +910,369 @@ fn invalid_controls_fail_before_loading_models() {
 }
 
 #[test]
+fn prefix_cache_turn_persistence_defaults_to_idle_only_and_routes_through_the_persistence_policy() {
+    let default_cache: skippy_protocol::StageKvCacheConfig =
+        serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(
+        default_cache.turn_persistence(),
+        skippy_protocol::TurnPersistenceTrigger::IdleOnly,
+        "idle-only is the default trigger"
+    );
+    for (text, expected) in [
+        (
+            "idle-only",
+            skippy_protocol::TurnPersistenceTrigger::IdleOnly,
+        ),
+        ("turn-end", skippy_protocol::TurnPersistenceTrigger::TurnEnd),
+        ("off", skippy_protocol::TurnPersistenceTrigger::Off),
+    ] {
+        let Command::Serve(args) = parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--prefix-cache",
+            "on",
+            "--prefix-cache-turn-persistence",
+            text,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        let mut stage: StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        args.public.settings.apply_stage(&mut stage).unwrap();
+        let cache = stage.kv_cache.as_ref().unwrap();
+        assert_eq!(cache.turn_persistence(), expected, "{text}");
+        assert_eq!(
+            cache
+                .persistence
+                .as_ref()
+                .expect("the flag sets the policy")
+                .turn_persistence,
+            expected,
+            "{text}"
+        );
+    }
+
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-turn-persistence",
+        "always",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    let error = args.public.settings.apply_stage(&mut stage).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("prefix-cache-turn-persistence must be idle-only, turn-end, or off"),
+        "{error}"
+    );
+}
+
+#[test]
+fn prefix_cache_record_format_defaults_to_delta_and_routes_through_the_persistence_policy() {
+    let default_cache: skippy_protocol::StageKvCacheConfig =
+        serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(
+        default_cache.record_format(),
+        skippy_protocol::L3RecordFormat::AppendOnlyDelta,
+        "delta capture is the default record format"
+    );
+    assert_eq!(
+        skippy_protocol::CachePersistencePolicy::default().record_format,
+        skippy_protocol::L3RecordFormat::AppendOnlyDelta
+    );
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-record-format=full-snapshot",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    args.public.settings.apply_stage(&mut stage).unwrap();
+    let cache = stage.kv_cache.as_ref().unwrap();
+    assert_eq!(
+        cache.record_format(),
+        skippy_protocol::L3RecordFormat::FullSnapshot
+    );
+    let policy = cache
+        .persistence
+        .as_ref()
+        .expect("the flag sets the policy");
+    assert_eq!(
+        policy.record_format,
+        skippy_protocol::L3RecordFormat::FullSnapshot
+    );
+    assert_eq!(
+        policy.turn_persistence,
+        skippy_protocol::TurnPersistenceTrigger::default()
+    );
+    assert_eq!(
+        policy.shutdown_flush,
+        skippy_protocol::ShutdownFlushPolicy::Disabled
+    );
+}
+
+#[test]
+fn shutdown_flush_settings_reach_the_stage_patch_and_config() {
+    use skippy_protocol::{CachePersistencePolicy, ShutdownFlushPolicy};
+    let bounded = |mib: u64, ms: u64| {
+        serde_json::json!({
+            "mode": "bounded",
+            "budget_bytes": mib * 1024 * 1024,
+            "timeout_ms": ms,
+        })
+    };
+    let policy = |settings: &ServeSettings| {
+        let mut stage: StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        stage.kv_cache = None;
+        settings.apply_stage(&mut stage).unwrap();
+        stage
+            .kv_cache
+            .as_ref()
+            .unwrap()
+            .persistence
+            .as_ref()
+            .expect("the flags set the policy")
+            .shutdown_flush
+    };
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-flush-budget",
+        "512MiB",
+        "--prefix-cache-flush-timeout",
+        "1500",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let patch = args.public.settings.stage_patch().unwrap();
+    assert_eq!(
+        patch["kv_cache"]["persistence"]["shutdown_flush"],
+        bounded(512, 1500)
+    );
+    assert_eq!(
+        policy(&args.public.settings),
+        ShutdownFlushPolicy::Bounded {
+            budget_bytes: std::num::NonZeroU64::new(512 * 1024 * 1024).unwrap(),
+            timeout_ms: std::num::NonZeroU64::new(1500).unwrap(),
+        }
+    );
+    // The other policy fields stay at their defaults.
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    stage.kv_cache = None;
+    args.public.settings.apply_stage(&mut stage).unwrap();
+    let cache = stage.kv_cache.unwrap().persistence.unwrap();
+    assert_eq!(
+        cache.record_format,
+        skippy_protocol::L3RecordFormat::default()
+    );
+    assert_eq!(
+        cache,
+        CachePersistencePolicy {
+            shutdown_flush: ShutdownFlushPolicy::Bounded {
+                budget_bytes: std::num::NonZeroU64::new(512 * 1024 * 1024).unwrap(),
+                timeout_ms: std::num::NonZeroU64::new(1500).unwrap()
+            },
+            ..CachePersistencePolicy::default()
+        }
+    );
+
+    // A lone bound keeps the flush on with the documented default for the
+    // other; a disabled flush wins over any bound.
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-flush-timeout",
+        "250",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    assert_eq!(
+        args.public.settings.stage_patch().unwrap()["kv_cache"]["persistence"]["shutdown_flush"],
+        bounded(1024, 250)
+    );
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-flush-on-shutdown=false",
+        "--prefix-cache-flush-budget",
+        "512MiB",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    assert_eq!(
+        args.public.settings.stage_patch().unwrap()["kv_cache"]["persistence"]["shutdown_flush"],
+        serde_json::json!({ "mode": "disabled" })
+    );
+    assert_eq!(policy(&args.public.settings), ShutdownFlushPolicy::Disabled);
+
+    // No flush flag leaves the policy out of the patch altogether.
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-record-format=full-snapshot",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let patch = args.public.settings.stage_patch().unwrap();
+    assert_eq!(
+        patch["kv_cache"]["persistence"],
+        serde_json::json!({ "record_format": "full-snapshot" })
+    );
+
+    // A flush budget is a positive fixed IEC size, never `auto`; a timeout is
+    // positive milliseconds.
+    for (flag, value, reason) in [
+        (
+            "--prefix-cache-flush-budget",
+            "0",
+            "disk cache size needs an IEC suffix",
+        ),
+        (
+            "--prefix-cache-flush-budget",
+            "auto",
+            "expected a fixed IEC byte budget",
+        ),
+        (
+            "--prefix-cache-flush-timeout",
+            "0",
+            "prefix-cache-flush-timeout requires a positive number of milliseconds",
+        ),
+    ] {
+        let Command::Serve(args) =
+            parse_test(&["skippy", "serve", "--model", "missing.gguf", flag, value])
+                .unwrap()
+                .command
+        else {
+            panic!()
+        };
+        let error = args
+            .public
+            .settings
+            .stage_patch()
+            .expect_err("the setting is refused");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn the_shutdown_flush_defaults_on_with_the_disk_tier() {
+    use super::resolution::{
+        DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES, DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS,
+    };
+    use skippy_protocol::ShutdownFlushPolicy;
+    let defaults = || ShutdownFlushPolicy::Bounded {
+        budget_bytes: std::num::NonZeroU64::new(DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES).unwrap(),
+        timeout_ms: std::num::NonZeroU64::new(DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS).unwrap(),
+    };
+    let flush_of = |settings: &ServeSettings, disk_tier_on: bool| {
+        let mut stage: StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        stage.kv_cache = None;
+        settings.apply_stage(&mut stage).unwrap();
+        settings.apply_default_shutdown_flush(&mut stage, disk_tier_on);
+        serde_json::to_value(&stage).unwrap()["kv_cache"]["persistence"]["shutdown_flush"].clone()
+    };
+    let settings = |flags: &[&str]| {
+        let Command::Serve(args) = parse_test(
+            &[
+                &[
+                    "skippy",
+                    "serve",
+                    "--model",
+                    "missing.gguf",
+                    "--prefix-cache",
+                    "on",
+                ][..],
+                flags,
+            ]
+            .concat(),
+        )
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        args.public.settings
+    };
+    // The protocol policy defaults to off; with the disk tier on and no flag,
+    // the serving default is the documented bounded flush.
+    assert_eq!(flush_of(&settings(&[]), false), serde_json::Value::Null);
+    assert_eq!(
+        flush_of(&settings(&[]), true),
+        serde_json::json!({
+            "mode": "bounded",
+            "budget_bytes": 1024 * 1024 * 1024,
+            "timeout_ms": 5000,
+        })
+    );
+    assert_eq!(
+        flush_of(&settings(&[]), true),
+        serde_json::to_value(defaults()).unwrap()
+    );
+    // A flag is the operator's word: the default never revisits it.
+    assert_eq!(
+        flush_of(&settings(&["--prefix-cache-flush-on-shutdown=false"]), true),
+        serde_json::json!({ "mode": "disabled" })
+    );
+    assert_eq!(
+        flush_of(&settings(&["--prefix-cache-flush-budget", "64MiB"]), true),
+        serde_json::json!({ "mode": "bounded", "budget_bytes": 64 * 1024 * 1024, "timeout_ms": 5000 })
+    );
+}
+
+#[test]
 fn checkpoint_ram_budget_does_not_require_disk() {
     let Command::Serve(args) = parse_test(&[
         "skippy",
@@ -897,6 +1313,188 @@ fn checkpoint_ram_budget_does_not_require_disk() {
             .settings
             .validate_cache_dependencies(&stage)
             .is_err()
+    );
+}
+
+#[test]
+fn disk_budget_and_low_water_reach_the_stage_patch() {
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache-disk-budget",
+        "1GiB",
+        "--prefix-cache-disk-low-water",
+        "50",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    args.public.settings.apply_stage(&mut stage).unwrap();
+    let cache = stage.kv_cache.as_ref().unwrap();
+    let budget = cache
+        .persistence
+        .as_ref()
+        .and_then(|policy| policy.model_disk_budget)
+        .expect("the per-model budget did not reach the persistence policy");
+    assert_eq!(
+        budget.budget_bytes,
+        std::num::NonZeroU64::new(1024 * 1024 * 1024).unwrap()
+    );
+    assert_eq!(
+        budget.low_water,
+        skippy_protocol::LowWaterPercent::new(50).unwrap()
+    );
+    // A patch that names only the budget keeps the policy's other fields at
+    // their defaults rather than inventing a record format.
+    assert_eq!(
+        cache.persistence.as_ref().unwrap().record_format,
+        skippy_protocol::L3RecordFormat::default()
+    );
+
+    // `auto` leaves the node-wide budget alone as the only cap.
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache-disk-budget",
+        "auto",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    args.public.settings.apply_stage(&mut stage).unwrap();
+    assert!(
+        stage
+            .kv_cache
+            .as_ref()
+            .and_then(|cache| cache.persistence.as_ref())
+            .is_none_or(|policy| policy.model_disk_budget.is_none())
+    );
+}
+
+#[test]
+fn disk_budget_flags_reject_values_that_cap_nothing() {
+    let refused = |flags: &[&str]| {
+        let args = [
+            ["skippy", "serve", "--model", "missing.gguf"].as_slice(),
+            flags,
+        ]
+        .concat();
+        let Command::Serve(args) = parse_test(&args).unwrap().command else {
+            panic!()
+        };
+        let mut stage: StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        args.public
+            .settings
+            .apply_stage(&mut stage)
+            .expect_err("a budget that caps nothing was accepted")
+            .to_string()
+    };
+    // A bare zero is not an IEC size at all; the others parse to "no cap".
+    let error = refused(&["--prefix-cache-disk-budget", "0"]);
+    assert!(error.contains("IEC suffix"), "{error}");
+    for budget in ["off", "unbounded"] {
+        let error = refused(&["--prefix-cache-disk-budget", budget]);
+        assert!(
+            error.contains("prefix-cache-disk-budget requires"),
+            "{budget}: {error}"
+        );
+    }
+    for percent in ["0", "100"] {
+        let error = refused(&["--prefix-cache-disk-low-water", percent]);
+        assert!(
+            error.contains("prefix-cache-disk-low-water must be a percentage"),
+            "{percent}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_per_model_disk_budget_reaches_the_disk_cache_only_with_the_disk_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = stage_file(dir.path());
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--kv-cache-disk",
+        "8MiB",
+        "--kv-cache-disk-dir",
+        dir.path().to_str().unwrap(),
+        "--kv-cache-min-free",
+        "1GiB",
+        "--prefix-cache-disk-budget",
+        "1GiB",
+        "--prefix-cache-disk-low-water",
+        "70",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let local = crate::conversion::local_openai_options(args.public).unwrap();
+    let model = local
+        .disk_cache
+        .as_ref()
+        .expect("the disk tier is on")
+        .model_limits
+        .as_ref()
+        .expect("the per-model budget did not reach the disk cache options");
+    assert_eq!(
+        model.model_identity,
+        skippy_cache::numerical_model_identity_for_stage(&local.config)
+    );
+    assert_eq!(
+        model.limits,
+        skippy_cache::ModelLimits {
+            budget_bytes: std::num::NonZeroU64::new(1024 * 1024 * 1024),
+            low_water_percent: std::num::NonZeroU8::new(70),
+        }
+    );
+
+    // Without the node-wide disk tier the per-model budget is inert: there
+    // is no manager to register it on.
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--kv-cache-disk",
+        "off",
+        "--prefix-cache-disk-budget",
+        "1GiB",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let local = crate::conversion::local_openai_options(args.public).unwrap();
+    assert!(local.disk_cache.is_none());
+    assert_eq!(
+        local
+            .config
+            .kv_cache
+            .as_ref()
+            .unwrap()
+            .persistence
+            .as_ref()
+            .and_then(|policy| policy.model_disk_budget)
+            .map(|budget| budget.budget_bytes),
+        std::num::NonZeroU64::new(1024 * 1024 * 1024),
+        "the stage setting itself must survive so the serving layer can report it inert"
     );
 }
 
@@ -1328,7 +1926,7 @@ fn documented_example_is_a_valid_complete_settings_file() {
     assert_eq!(tuning.n_threads, Some(4));
     assert_eq!(
         tuning.request_defaults.reasoning_budget,
-        Some(skippy_serving::EmbeddedReasoningBudget::Auto)
+        Some(skippy_serving::EmbeddedReasoningBudget::Tokens(8_192))
     );
     for spec in OPTIONS {
         assert!(

@@ -245,6 +245,10 @@ mod tests {
         assert_eq!(metrics.accept_rate, 0.75);
         assert_eq!(metrics.proposal_compute_us, 11);
         assert_eq!(metrics.verification_compute_us, 22);
+        assert_batched_mtp_metrics(&metrics);
+    }
+
+    fn assert_batched_mtp_metrics(metrics: &NativeMtpOpenAiMetricsReport) {
         assert_eq!(metrics.batched_accepted_verify_elapsed_ms, 30.0);
         assert_eq!(metrics.batched_accepted_verify_avg_ms, 10.0);
         assert_eq!(metrics.batched_rejected_verify_elapsed_ms, 12.0);

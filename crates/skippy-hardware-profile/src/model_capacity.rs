@@ -50,24 +50,24 @@ fn constrain_host_memory(host: (u64, u64), cgroup: Option<(u64, u64)>) -> (u64, 
 
 #[cfg(not(target_os = "macos"))]
 fn nvidia_capacity() -> Option<u64> {
-    use crate::platform::command_output;
-    #[cfg(not(target_os = "windows"))]
-    if let Some(output) = command_output(
-        "nvidia-smi",
-        &[
-            "--query-gpu=memory.total,memory.reserved",
-            "--format=csv,noheader,nounits",
-        ],
-    ) {
+    nvidia_capacity_from(|args| crate::platform::command_output("nvidia-smi", args))
+}
+
+/// Usable NVIDIA memory from `nvidia-smi`, minus the driver reservation.
+/// WDDM drivers on Windows report `memory.reserved` too. A driver that does
+/// not know the field fails the first query, and the total alone is used.
+#[cfg(any(not(target_os = "macos"), test))]
+fn nvidia_capacity_from(nvidia_smi: impl Fn(&[&str]) -> Option<String>) -> Option<u64> {
+    if let Some(output) = nvidia_smi(&[
+        "--query-gpu=memory.total,memory.reserved",
+        "--format=csv,noheader,nounits",
+    ]) {
         let bytes = nvidia_usable_bytes(&output);
         if bytes > 0 {
             return Some(bytes);
         }
     }
-    let output = command_output(
-        "nvidia-smi",
-        &["--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-    )?;
+    let output = nvidia_smi(&["--query-gpu=memory.total", "--format=csv,noheader,nounits"])?;
     Some(nvidia_usable_bytes(&output)).filter(|bytes| *bytes > 0)
 }
 
@@ -209,6 +209,28 @@ mod tests {
         );
         assert_eq!(nvidia_usable_bytes("1024, 2048"), 0);
         assert_eq!(nvidia_usable_bytes("24576, [N/A]"), 24_576 * 1024 * 1024);
+    }
+    #[test]
+    fn nvidia_budget_subtracts_reserved_memory_on_every_platform() {
+        // RTX 4070 Ti on a Windows WDDM driver.
+        let reserved_known = |args: &[&str]| {
+            let output = match args[0] {
+                "--query-gpu=memory.total,memory.reserved" => "12282, 288\n",
+                _ => "12282\n",
+            };
+            Some(output.to_owned())
+        };
+        assert_eq!(
+            nvidia_capacity_from(reserved_known),
+            Some(11_994 * 1024 * 1024)
+        );
+        let reserved_unsupported =
+            |args: &[&str]| (args[0] == "--query-gpu=memory.total").then(|| "12282\n".to_owned());
+        assert_eq!(
+            nvidia_capacity_from(reserved_unsupported),
+            Some(12_282 * 1024 * 1024)
+        );
+        assert_eq!(nvidia_capacity_from(|_| None), None);
     }
     #[test]
     fn rocm_uses_capacity_without_subtracting_live_usage() {

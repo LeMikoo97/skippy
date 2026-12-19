@@ -8,19 +8,22 @@
 #include "llama/model_inventory.h"
 #include "llama/stage_planner.h"
 #include "llama/staged.h"
+#include "skippy/narrow.h"
 
 #include <array>
-#include <cstdlib>
+#include <charconv>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 namespace {
-// bounded strtol: a probe count from argv; a non-numeric argument keeps the default
-int parse_int(const char* text, int fallback) noexcept {
-    char* end = nullptr;
-    const long value = std::strtol(text, &end, 10);
-    if (end == text || *end != '\0' || value < 0 || value > 2147483647L) return fallback;
-    return static_cast<int>(value); // bounded by the range check above
+int parse_int(std::string_view text, int fallback) noexcept {
+    int value = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || value < 0) {
+        return fallback;
+    }
+    return value;
 }
 } // namespace
 
@@ -34,8 +37,8 @@ int main(
         return 2;
     }
     const std::string path = argv[1];
-    const auto stage_index = static_cast<std::uint32_t>(
-        argc > 2 ? parse_int(argv[2], 0) : 0); // bounded by parse_int's [0, INT_MAX] check
+    const auto stage_index =
+        skippy::narrow<std::uint32_t>(argc > 2 ? parse_int(argv[2], 0) : 0).value_or(0);
 
     auto inventory = skippy::probe::cached_inventory(path);
     if (!inventory) {
@@ -79,14 +82,15 @@ int main(
     skippy_workload_info_v1 info{};
     info.abi_version = SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION;
     info.struct_size = sizeof(info);
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-parameter freed on error
     skippy_error* error = nullptr;
     if (skippy_model_workload_info_v1(model->native(), &info, &error) != SKIPPY_STATUS_OK) {
         std::cerr << "workload info failed\n";
         if (error != nullptr) skippy_error_free(error);
         return 1;
     }
-    std::cout << "workload: kind=" << static_cast<unsigned>(info.kind)
-              << " pooling=" << static_cast<unsigned>(info.pooling)
+    const auto pooling = static_cast<unsigned>(info.pooling); // bounded by skippy_workload_pooling
+    std::cout << "workload: kind=" << static_cast<unsigned>(info.kind) << " pooling=" << pooling
               << " classifier=" << info.classifier_outputs << "\n";
     return 0;
 }

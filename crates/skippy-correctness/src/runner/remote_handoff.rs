@@ -427,36 +427,7 @@ fn run_sender(args: RemoteHandoffArgs) -> Result<()> {
     let continuation = tokens[split];
     let tokenize_ms = elapsed_ms(tokenize_started);
 
-    let stream = TcpStream::connect(peer)
-        .with_context(|| format!("failed to connect to receiver at {peer}"))?;
-    stream.set_nodelay(true).ok();
-    let mut reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, stream.try_clone()?);
-    let mut writer = BufWriter::with_capacity(STREAM_BUFFER_BYTES, stream);
-
-    write_frame(
-        &mut writer,
-        frame_kind::HELLO,
-        &HelloHeader {
-            protocol_version: PROTOCOL_VERSION,
-            model_id: model_identity.model_id.clone(),
-            layer_end: args.runtime.layer_end,
-            ctx_size: args.runtime.ctx_size,
-            state_payload_kind: effective_payload_kind(&args).to_string(),
-            flash_attn: format!("{:?}", args.runtime.flash_attn),
-            decode_token_count: args.decode_tokens,
-            lane_count: effective_lane_count(&args),
-            state_identity: state_identity_for(&args, &model_identity),
-        },
-        &[],
-    )?;
-    writer.flush().context("failed to flush hello frame")?;
-    let (ack, _) = read_frame_expect::<HelloAckHeader>(&mut reader, frame_kind::HELLO_ACK)?;
-    if !ack.ok {
-        bail!(
-            "receiver rejected handoff: {}",
-            ack.reason.unwrap_or_else(|| "no reason given".to_string())
-        );
-    }
+    let (mut reader, mut writer) = connect_handoff_receiver(peer, &args, &model_identity)?;
 
     let mut session = model
         .create_session()
@@ -573,25 +544,7 @@ fn run_sender(args: RemoteHandoffArgs) -> Result<()> {
         store_ms += elapsed_ms(commit_started);
     }
 
-    write_frame(
-        &mut writer,
-        frame_kind::VERIFY,
-        &VerifyHeader {
-            source_tokens: source_tokens.clone(),
-        },
-        &[],
-    )?;
-    writer.flush().context("failed to flush verify frame")?;
-
-    let (result, _) = read_frame_expect::<ResultHeader>(&mut reader, frame_kind::RESULT)?;
-    if !result.ok {
-        bail!(
-            "receiver failed to complete handoff: {}",
-            result
-                .reason
-                .unwrap_or_else(|| "no reason given".to_string())
-        );
-    }
+    let result = verify_handoff_receiver(&mut reader, &mut writer, &source_tokens)?;
 
     let timings = result.timings;
     let ttft_disaggregated_ms = source_prefill_ms
@@ -666,36 +619,7 @@ fn run_sender_streaming(args: RemoteHandoffArgs) -> Result<()> {
     let continuation = tokens[split];
     let tokenize_ms = elapsed_ms(tokenize_started);
 
-    let stream = TcpStream::connect(peer)
-        .with_context(|| format!("failed to connect to receiver at {peer}"))?;
-    stream.set_nodelay(true).ok();
-    let mut reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, stream.try_clone()?);
-    let mut writer = BufWriter::with_capacity(STREAM_BUFFER_BYTES, stream);
-
-    write_frame(
-        &mut writer,
-        frame_kind::HELLO,
-        &HelloHeader {
-            protocol_version: PROTOCOL_VERSION,
-            model_id: model_identity.model_id.clone(),
-            layer_end: args.runtime.layer_end,
-            ctx_size: args.runtime.ctx_size,
-            state_payload_kind: effective_payload_kind(&args).to_string(),
-            flash_attn: format!("{:?}", args.runtime.flash_attn),
-            decode_token_count: args.decode_tokens,
-            lane_count: effective_lane_count(&args),
-            state_identity: state_identity_for(&args, &model_identity),
-        },
-        &[],
-    )?;
-    writer.flush().context("failed to flush hello frame")?;
-    let (ack, _) = read_frame_expect::<HelloAckHeader>(&mut reader, frame_kind::HELLO_ACK)?;
-    if !ack.ok {
-        bail!(
-            "receiver rejected handoff: {}",
-            ack.reason.unwrap_or_else(|| "no reason given".to_string())
-        );
-    }
+    let (mut reader, mut writer) = connect_handoff_receiver(peer, &args, &model_identity)?;
 
     let mut session = model
         .create_session()
@@ -703,78 +627,23 @@ fn run_sender_streaming(args: RemoteHandoffArgs) -> Result<()> {
     let chunk_tokens = args.stream_chunk_tokens.max(1);
     let store = open_store(&args)?;
     let overlap_started = Instant::now();
-    let mut source_prefill_ms = 0.0f64;
-    let mut state_export_ms = 0.0f64;
-    let mut transfer_ms = 0.0f64;
-    let mut store_ms = 0.0f64;
-    let mut payload_hasher = blake3::Hasher::new();
-    let mut segment_refs: Vec<HandoffSegmentRef> = Vec::new();
-    let mut total_bytes = 0u64;
-    let mut page_count = 0usize;
-    for (index, chunk) in prefix.chunks(chunk_tokens).enumerate() {
-        let token_start = (index * chunk_tokens) as u64;
-        let prefill_started = Instant::now();
-        session
-            .prefill_chunked(chunk)
-            .context("sender streaming prefill chunk failed")?;
-        source_prefill_ms += elapsed_ms(prefill_started);
-
-        let export_started = Instant::now();
-        let page = session
-            .export_kv_page(
-                0,
-                args.runtime.layer_end as i32,
-                token_start,
-                chunk.len() as u64,
-            )
-            .with_context(|| format!("failed to export KV page for chunk {index}"))?;
-        state_export_ms += elapsed_ms(export_started);
-
-        let digest = digest_hex(&page.payload);
-        payload_hasher.update(&page.payload);
-        let stream_started = Instant::now();
-        write_frame(
-            &mut writer,
-            frame_kind::PAGE,
-            &PageHeader {
-                index,
-                token_start,
-                token_count: chunk.len() as u64,
-                payload_bytes: page.payload.len() as u64,
-                blake3: digest.clone(),
-                kv_desc: page.desc.clone(),
-            },
-            &page.payload,
-        )?;
-        // Flush per page so the receiver imports while later chunks prefill.
-        writer.flush().context("failed to flush page frame")?;
-        transfer_ms += elapsed_ms(stream_started);
-
-        if let Some(store) = &store {
-            let store_started = Instant::now();
-            store
-                .put_segment(&page.payload)
-                .context("sender page spill failed")?;
-            store_ms += elapsed_ms(store_started);
-            segment_refs.push(HandoffSegmentRef {
-                index: index as u32,
-                offset: total_bytes,
-                bytes: page.payload.len() as u64,
-                digest,
-                codec_identity: Some(SegmentCodecIdentity::native_kv_page(
-                    page.payload.len() as u64
-                )),
-                meta_json: Some(serde_json::to_string(&PageSegmentMeta {
-                    kind: "kv-page".to_string(),
-                    kv_desc: Some(page.desc),
-                    token_start,
-                    token_count: chunk.len() as u64,
-                })?),
-            });
-        }
-        total_bytes += page.payload.len() as u64;
-        page_count += 1;
-    }
+    let StreamedPrefix {
+        source_prefill_ms,
+        mut state_export_ms,
+        mut transfer_ms,
+        mut store_ms,
+        mut payload_hasher,
+        mut segment_refs,
+        mut total_bytes,
+        page_count,
+    } = stream_prefix_pages(
+        &mut session,
+        &mut writer,
+        &prefix,
+        chunk_tokens,
+        args.runtime.layer_end,
+        store.as_ref(),
+    )?;
 
     // Recurrent/SSM state is only final once the whole prompt has prefilled —
     // the uncovered tail of the overlap.
@@ -858,25 +727,7 @@ fn run_sender_streaming(args: RemoteHandoffArgs) -> Result<()> {
         store_ms += elapsed_ms(commit_started);
     }
 
-    write_frame(
-        &mut writer,
-        frame_kind::VERIFY,
-        &VerifyHeader {
-            source_tokens: source_tokens.clone(),
-        },
-        &[],
-    )?;
-    writer.flush().context("failed to flush verify frame")?;
-
-    let (result, _) = read_frame_expect::<ResultHeader>(&mut reader, frame_kind::RESULT)?;
-    if !result.ok {
-        bail!(
-            "receiver failed to complete handoff: {}",
-            result
-                .reason
-                .unwrap_or_else(|| "no reason given".to_string())
-        );
-    }
+    let result = verify_handoff_receiver(&mut reader, &mut writer, &source_tokens)?;
 
     let timings = result.timings;
     // Streaming TTFT: page transfer and import hide inside the prefill wall;
@@ -924,6 +775,170 @@ fn run_sender_streaming(args: RemoteHandoffArgs) -> Result<()> {
     emit_report(&report, report_out.as_deref())?;
     ensure_matches(matches, args.allow_mismatch)?;
     Ok(())
+}
+
+struct StreamedPrefix {
+    source_prefill_ms: f64,
+    state_export_ms: f64,
+    transfer_ms: f64,
+    store_ms: f64,
+    payload_hasher: blake3::Hasher,
+    segment_refs: Vec<HandoffSegmentRef>,
+    total_bytes: u64,
+    page_count: usize,
+}
+
+fn stream_prefix_pages(
+    session: &mut StageSession,
+    writer: &mut impl Write,
+    prefix: &[i32],
+    chunk_tokens: usize,
+    layer_end: u32,
+    store: Option<&HandoffSegmentStore>,
+) -> Result<StreamedPrefix> {
+    let mut source_prefill_ms = 0.0f64;
+    let mut state_export_ms = 0.0f64;
+    let mut transfer_ms = 0.0f64;
+    let mut store_ms = 0.0f64;
+    let mut payload_hasher = blake3::Hasher::new();
+    let mut segment_refs: Vec<HandoffSegmentRef> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut page_count = 0usize;
+    for (index, chunk) in prefix.chunks(chunk_tokens).enumerate() {
+        let token_start = (index * chunk_tokens) as u64;
+        let prefill_started = Instant::now();
+        session
+            .prefill_chunked(chunk)
+            .context("sender streaming prefill chunk failed")?;
+        source_prefill_ms += elapsed_ms(prefill_started);
+
+        let export_started = Instant::now();
+        let page = session
+            .export_kv_page(0, layer_end as i32, token_start, chunk.len() as u64)
+            .with_context(|| format!("failed to export KV page for chunk {index}"))?;
+        state_export_ms += elapsed_ms(export_started);
+
+        let digest = digest_hex(&page.payload);
+        payload_hasher.update(&page.payload);
+        let stream_started = Instant::now();
+        write_frame(
+            writer,
+            frame_kind::PAGE,
+            &PageHeader {
+                index,
+                token_start,
+                token_count: chunk.len() as u64,
+                payload_bytes: page.payload.len() as u64,
+                blake3: digest.clone(),
+                kv_desc: page.desc.clone(),
+            },
+            &page.payload,
+        )?;
+        // Flush per page so the receiver imports while later chunks prefill.
+        writer.flush().context("failed to flush page frame")?;
+        transfer_ms += elapsed_ms(stream_started);
+
+        if let Some(store) = store {
+            let store_started = Instant::now();
+            store
+                .put_segment(&page.payload)
+                .context("sender page spill failed")?;
+            store_ms += elapsed_ms(store_started);
+            segment_refs.push(HandoffSegmentRef {
+                index: index as u32,
+                offset: total_bytes,
+                bytes: page.payload.len() as u64,
+                digest,
+                codec_identity: Some(SegmentCodecIdentity::native_kv_page(
+                    page.payload.len() as u64
+                )),
+                meta_json: Some(serde_json::to_string(&PageSegmentMeta {
+                    kind: "kv-page".to_string(),
+                    kv_desc: Some(page.desc),
+                    token_start,
+                    token_count: chunk.len() as u64,
+                })?),
+            });
+        }
+        total_bytes += page.payload.len() as u64;
+        page_count += 1;
+    }
+
+    Ok(StreamedPrefix {
+        source_prefill_ms,
+        state_export_ms,
+        transfer_ms,
+        store_ms,
+        payload_hasher,
+        segment_refs,
+        total_bytes,
+        page_count,
+    })
+}
+
+fn connect_handoff_receiver(
+    peer: std::net::SocketAddr,
+    args: &RemoteHandoffArgs,
+    model_identity: &skippy_model_artifact::ModelIdentity,
+) -> Result<(BufReader<TcpStream>, BufWriter<TcpStream>)> {
+    let stream = TcpStream::connect(peer)
+        .with_context(|| format!("failed to connect to receiver at {peer}"))?;
+    stream.set_nodelay(true).ok();
+    let mut reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, stream.try_clone()?);
+    let mut writer = BufWriter::with_capacity(STREAM_BUFFER_BYTES, stream);
+
+    write_frame(
+        &mut writer,
+        frame_kind::HELLO,
+        &HelloHeader {
+            protocol_version: PROTOCOL_VERSION,
+            model_id: model_identity.model_id.clone(),
+            layer_end: args.runtime.layer_end,
+            ctx_size: args.runtime.ctx_size,
+            state_payload_kind: effective_payload_kind(args).to_string(),
+            flash_attn: format!("{:?}", args.runtime.flash_attn),
+            decode_token_count: args.decode_tokens,
+            lane_count: effective_lane_count(args),
+            state_identity: state_identity_for(args, model_identity),
+        },
+        &[],
+    )?;
+    writer.flush().context("failed to flush hello frame")?;
+    let (ack, _) = read_frame_expect::<HelloAckHeader>(&mut reader, frame_kind::HELLO_ACK)?;
+    if !ack.ok {
+        bail!(
+            "receiver rejected handoff: {}",
+            ack.reason.unwrap_or_else(|| "no reason given".to_string())
+        );
+    }
+    Ok((reader, writer))
+}
+
+fn verify_handoff_receiver(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    source_tokens: &[i32],
+) -> Result<ResultHeader> {
+    write_frame(
+        writer,
+        frame_kind::VERIFY,
+        &VerifyHeader {
+            source_tokens: source_tokens.to_vec(),
+        },
+        &[],
+    )?;
+    writer.flush().context("failed to flush verify frame")?;
+
+    let (result, _) = read_frame_expect::<ResultHeader>(reader, frame_kind::RESULT)?;
+    if !result.ok {
+        bail!(
+            "receiver failed to complete handoff: {}",
+            result
+                .reason
+                .unwrap_or_else(|| "no reason given".to_string())
+        );
+    }
+    Ok(result)
 }
 
 fn run_receiver(args: RemoteHandoffArgs) -> Result<()> {
@@ -1006,22 +1021,255 @@ fn handle_receiver_connection(
     store: Option<&HandoffSegmentStore>,
     local_state_identity: &str,
 ) -> Result<bool> {
+    let (mut reader, mut writer) =
+        buffer_handoff_from_sender(stream, Duration::from_secs(args.handshake_timeout_secs))?;
+
+    let hello = admit_handoff_sender(
+        &mut reader,
+        &mut writer,
+        args,
+        &model_identity.model_id,
+        local_state_identity,
+    )?;
+    let ReceivedHandoff {
+        commit,
+        mut payload,
+        received_bytes,
+        mut segment_refs,
+        mut store_ms,
+        segments_seen,
+        mut staged,
+        transfer_receive_ms,
+    } = receive_handoff_frames(&mut reader, model, store)?;
+
+    let mut committed_manifest = None;
+    let outcome = if commit.streaming {
+        (|| -> Result<ReceiverAttachOutcome> {
+            let mut stage = staged
+                .take()
+                .context("streaming commit arrived before any staged pages")?;
+            if stage.imported_tokens != commit.prompt_token_count {
+                bail!(
+                    "staged pages cover {} tokens but commit records {}",
+                    stage.imported_tokens,
+                    commit.prompt_token_count
+                );
+            }
+            if segments_seen != commit.segment_count {
+                bail!(
+                    "commit expected {} stream segments but {segments_seen} arrived",
+                    commit.segment_count
+                );
+            }
+            if stage.recurrent.len() as u64 != commit.recurrent_bytes {
+                bail!(
+                    "commit records {} recurrent bytes but {} arrived",
+                    commit.recurrent_bytes,
+                    stage.recurrent.len()
+                );
+            }
+            let running_digest = format!("{}", stage.hasher.finalize().to_hex());
+            if running_digest != commit.payload_blake3 {
+                bail!("streamed payload failed commit digest verification");
+            }
+            let residual_started = Instant::now();
+            if stage.recurrent.is_empty() {
+                stage
+                    .session
+                    .set_position(commit.prompt_token_count)
+                    .context("failed to finalize staged position")?;
+            } else {
+                let recurrent = std::mem::take(&mut stage.recurrent);
+                stage
+                    .session
+                    .import_recurrent_state_for_token_count(&recurrent, commit.prompt_token_count)
+                    .context("failed to import staged recurrent state")?;
+            }
+            if let Some(store) = store {
+                let commit_started = Instant::now();
+                let manifest = manifest_from_commit(
+                    &commit,
+                    std::mem::take(&mut segment_refs),
+                    local_state_identity.to_string(),
+                    effective_payload_kind(args),
+                    Vec::new(),
+                )?;
+                store
+                    .commit(&manifest)
+                    .context("receiver streaming manifest commit failed")?;
+                store_ms += elapsed_ms(commit_started);
+                committed_manifest = Some(manifest);
+            }
+            let mut timings = RemoteHandoffReceiverTimings {
+                kv_attach_ms: stage.kv_attach_ms,
+                ..RemoteHandoffReceiverTimings::default()
+            };
+            timings.attach_residual_ms = elapsed_ms(residual_started);
+            decode_and_baseline(model, args, &commit, stage.session, timings)
+        })()
+    } else {
+        (|| -> Result<ReceiverAttachOutcome> {
+            let payload_bytes = match store {
+                Some(store) => {
+                    let commit_started = Instant::now();
+                    let manifest = manifest_from_commit(
+                        &commit,
+                        std::mem::take(&mut segment_refs),
+                        local_state_identity.to_string(),
+                        payload_kind_name(args.state_payload_kind),
+                        Vec::new(),
+                    )?;
+                    store
+                        .commit(&manifest)
+                        .context("receiver manifest commit failed")?;
+                    // Import from the store, not the socket buffer: the disk
+                    // backend is the path under test, and `assemble` re-verifies
+                    // every segment plus the whole-payload digest.
+                    let assembled = store
+                        .assemble(&manifest)
+                        .context("receiver manifest assembly failed")?;
+                    store_ms += elapsed_ms(commit_started);
+                    committed_manifest = Some(manifest);
+                    assembled
+                }
+                None => {
+                    validate_commit(&commit, segments_seen, &payload)?;
+                    std::mem::take(&mut payload)
+                }
+            };
+            run_receiver_attach_and_decode(model, args, &commit, &payload_bytes)
+        })()
+    };
+    let (attach, reason) = match outcome {
+        Ok(attach) => (Some(attach), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
+
+    let (verify, _) = read_frame_expect::<VerifyHeader>(&mut reader, frame_kind::VERIFY)?;
+    record_handoff_verification(store, committed_manifest, &verify.source_tokens);
+    let (restored_tokens, baseline_tokens, mut timings) = match attach {
+        Some(attach) => (
+            attach.restored_tokens,
+            attach.baseline_tokens,
+            attach.timings,
+        ),
+        None => (
+            Vec::new(),
+            Vec::new(),
+            RemoteHandoffReceiverTimings::default(),
+        ),
+    };
+    timings.model_load_ms = model_load_ms;
+    timings.transfer_receive_ms = transfer_receive_ms;
+    timings.store_ms = store_ms;
+    let tokens_match = !restored_tokens.is_empty() && restored_tokens == verify.source_tokens;
+    let baseline_matches = commit
+        .run_baseline
+        .then(|| !baseline_tokens.is_empty() && baseline_tokens == verify.source_tokens);
+    let ok = reason.is_none();
+    write_frame(
+        &mut writer,
+        frame_kind::RESULT,
+        &ResultHeader {
+            ok,
+            reason: reason.clone(),
+            restored_tokens: restored_tokens.clone(),
+            baseline_tokens,
+            tokens_match,
+            baseline_matches,
+            timings: timings.clone(),
+        },
+        &[],
+    )?;
+    writer.flush().context("failed to flush result frame")?;
+
+    let matches = ok && tokens_match && baseline_matches.unwrap_or(true);
+    let report = RemoteHandoffReport {
+        mode: "remote-handoff",
+        status: status(matches),
+        role: "recv",
+        model_identity: model_identity.clone(),
+        matches,
+        tokens_match,
+        baseline_matches,
+        state_payload_kind: payload_kind_name(args.state_payload_kind),
+        prompt_token_count: commit.prompt_token_count as usize,
+        decode_token_count: hello.decode_token_count,
+        continuation_token: commit.continuation_token,
+        source_tokens: verify.source_tokens,
+        restored_tokens,
+        state_bytes: received_bytes as usize,
+        state_bytes_per_prompt_token: received_bytes as f64
+            / (commit.prompt_token_count as f64).max(1.0),
+        kv_bytes: commit.kv_bytes as usize,
+        recurrent_bytes: commit.recurrent_bytes as usize,
+        segment_count: segments_seen,
+        segment_bytes: args.segment_bytes,
+        payload_digest: commit.payload_blake3.clone(),
+        model_load_ms,
+        tokenize_ms: 0.0,
+        source_prefill_ms: 0.0,
+        state_export_ms: 0.0,
+        transfer_ms: transfer_receive_ms,
+        transfer_gbps: transfer_gbps(received_bytes as usize, transfer_receive_ms),
+        source_decode_ms: 0.0,
+        store_ms: None,
+        overlap_wall_ms: None,
+        receiver: timings,
+        ttft_disaggregated_ms: 0.0,
+        ttft_local_ms: None,
+        ttft_speedup: None,
+    };
+    emit_report(&report, report_out)?;
+    if let Some(reason) = reason {
+        bail!("remote handoff receive failed: {reason}");
+    }
+    Ok(matches)
+}
+
+fn buffer_handoff_from_sender(
+    stream: TcpStream,
+    handshake_timeout: Duration,
+) -> Result<(BufReader<TcpStream>, BufWriter<TcpStream>)> {
     stream.set_nodelay(true).ok();
     // A per-read socket property: it stays in force for every subsequent
     // read on this connection, so a sender that stalls mid-stream errors
     // out after this long rather than wedging the accept loop.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(args.handshake_timeout_secs)))
-        .ok();
-    let mut reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, stream.try_clone()?);
-    let mut writer = BufWriter::with_capacity(STREAM_BUFFER_BYTES, stream);
+    stream.set_read_timeout(Some(handshake_timeout)).ok();
+    let reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, stream.try_clone()?);
+    let writer = BufWriter::with_capacity(STREAM_BUFFER_BYTES, stream);
+    Ok((reader, writer))
+}
 
-    let (hello, _) = read_frame_expect::<HelloHeader>(&mut reader, frame_kind::HELLO)?;
-    if let Err(error) = validate_hello(&hello, args, &model_identity.model_id)
+fn record_handoff_verification(
+    store: Option<&HandoffSegmentStore>,
+    manifest: Option<HandoffManifest>,
+    source_tokens: &[i32],
+) {
+    if let (Some(store), Some(mut manifest)) = (store, manifest) {
+        // Second-phase manifest update: record the reference continuation so
+        // an offline restore can self-verify. Not part of the handoff's
+        // success criteria.
+        manifest.expected_tokens = source_tokens.to_vec();
+        if let Err(error) = store.commit(&manifest) {
+            eprintln!("remote-handoff: failed to record expected tokens in manifest: {error:#}");
+        }
+    }
+}
+
+fn admit_handoff_sender(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    args: &RemoteHandoffArgs,
+    model_id: &str,
+    local_state_identity: &str,
+) -> Result<HelloHeader> {
+    let (hello, _) = read_frame_expect::<HelloHeader>(reader, frame_kind::HELLO)?;
+    if let Err(error) = validate_hello(&hello, args, model_id)
         .and_then(|()| validate_state_identity(&hello, local_state_identity))
     {
         write_frame(
-            &mut writer,
+            writer,
             frame_kind::HELLO_ACK,
             &HelloAckHeader {
                 ok: false,
@@ -1033,7 +1281,7 @@ fn handle_receiver_connection(
         return Err(error);
     }
     write_frame(
-        &mut writer,
+        writer,
         frame_kind::HELLO_ACK,
         &HelloAckHeader {
             ok: true,
@@ -1042,7 +1290,25 @@ fn handle_receiver_connection(
         &[],
     )?;
     writer.flush().context("failed to flush hello ack")?;
+    Ok(hello)
+}
 
+struct ReceivedHandoff {
+    commit: CommitHeader,
+    payload: Vec<u8>,
+    received_bytes: u64,
+    segment_refs: Vec<HandoffSegmentRef>,
+    store_ms: f64,
+    segments_seen: usize,
+    staged: Option<StagedStream>,
+    transfer_receive_ms: f64,
+}
+
+fn receive_handoff_frames(
+    reader: &mut impl Read,
+    model: &StageModel,
+    store: Option<&HandoffSegmentStore>,
+) -> Result<ReceivedHandoff> {
     // Phase one: accumulate segments — into the L3 store when configured
     // (write-behind), in memory otherwise. Nothing touches a session until
     // the commit record validates completeness.
@@ -1054,7 +1320,7 @@ fn handle_receiver_connection(
     let mut segments_seen = 0usize;
     let mut staged: Option<StagedStream> = None;
     let commit = loop {
-        let (kind, header, body) = read_frame(&mut reader)?;
+        let (kind, header, body) = read_frame(reader)?;
         match kind {
             frame_kind::PAGE => {
                 let page: PageHeader =
@@ -1202,198 +1468,16 @@ fn handle_receiver_connection(
         }
     };
     let transfer_receive_ms = elapsed_ms(receive_started);
-
-    let mut committed_manifest = None;
-    let outcome = if commit.streaming {
-        (|| -> Result<ReceiverAttachOutcome> {
-            let mut stage = staged
-                .take()
-                .context("streaming commit arrived before any staged pages")?;
-            if stage.imported_tokens != commit.prompt_token_count {
-                bail!(
-                    "staged pages cover {} tokens but commit records {}",
-                    stage.imported_tokens,
-                    commit.prompt_token_count
-                );
-            }
-            if segments_seen != commit.segment_count {
-                bail!(
-                    "commit expected {} stream segments but {segments_seen} arrived",
-                    commit.segment_count
-                );
-            }
-            if stage.recurrent.len() as u64 != commit.recurrent_bytes {
-                bail!(
-                    "commit records {} recurrent bytes but {} arrived",
-                    commit.recurrent_bytes,
-                    stage.recurrent.len()
-                );
-            }
-            let running_digest = format!("{}", stage.hasher.finalize().to_hex());
-            if running_digest != commit.payload_blake3 {
-                bail!("streamed payload failed commit digest verification");
-            }
-            let residual_started = Instant::now();
-            if stage.recurrent.is_empty() {
-                stage
-                    .session
-                    .set_position(commit.prompt_token_count)
-                    .context("failed to finalize staged position")?;
-            } else {
-                let recurrent = std::mem::take(&mut stage.recurrent);
-                stage
-                    .session
-                    .import_recurrent_state_for_token_count(&recurrent, commit.prompt_token_count)
-                    .context("failed to import staged recurrent state")?;
-            }
-            if let Some(store) = store {
-                let commit_started = Instant::now();
-                let manifest = manifest_from_commit(
-                    &commit,
-                    std::mem::take(&mut segment_refs),
-                    local_state_identity.to_string(),
-                    effective_payload_kind(args),
-                    Vec::new(),
-                )?;
-                store
-                    .commit(&manifest)
-                    .context("receiver streaming manifest commit failed")?;
-                store_ms += elapsed_ms(commit_started);
-                committed_manifest = Some(manifest);
-            }
-            let mut timings = RemoteHandoffReceiverTimings {
-                kv_attach_ms: stage.kv_attach_ms,
-                ..RemoteHandoffReceiverTimings::default()
-            };
-            timings.attach_residual_ms = elapsed_ms(residual_started);
-            decode_and_baseline(model, args, &commit, stage.session, timings)
-        })()
-    } else {
-        (|| -> Result<ReceiverAttachOutcome> {
-            let payload_bytes = match store {
-                Some(store) => {
-                    let commit_started = Instant::now();
-                    let manifest = manifest_from_commit(
-                        &commit,
-                        std::mem::take(&mut segment_refs),
-                        local_state_identity.to_string(),
-                        payload_kind_name(args.state_payload_kind),
-                        Vec::new(),
-                    )?;
-                    store
-                        .commit(&manifest)
-                        .context("receiver manifest commit failed")?;
-                    // Import from the store, not the socket buffer: the disk
-                    // backend is the path under test, and `assemble` re-verifies
-                    // every segment plus the whole-payload digest.
-                    let assembled = store
-                        .assemble(&manifest)
-                        .context("receiver manifest assembly failed")?;
-                    store_ms += elapsed_ms(commit_started);
-                    committed_manifest = Some(manifest);
-                    assembled
-                }
-                None => {
-                    validate_commit(&commit, segments_seen, &payload)?;
-                    std::mem::take(&mut payload)
-                }
-            };
-            run_receiver_attach_and_decode(model, args, &commit, &payload_bytes)
-        })()
-    };
-    let (attach, reason) = match outcome {
-        Ok(attach) => (Some(attach), None),
-        Err(error) => (None, Some(format!("{error:#}"))),
-    };
-
-    let (verify, _) = read_frame_expect::<VerifyHeader>(&mut reader, frame_kind::VERIFY)?;
-    if let (Some(store), Some(mut manifest)) = (store, committed_manifest) {
-        // Second-phase manifest update: record the reference continuation so
-        // an offline restore can self-verify. Not part of the handoff's
-        // success criteria.
-        manifest.expected_tokens = verify.source_tokens.clone();
-        if let Err(error) = store.commit(&manifest) {
-            eprintln!("remote-handoff: failed to record expected tokens in manifest: {error:#}");
-        }
-    }
-    let (restored_tokens, baseline_tokens, mut timings) = match attach {
-        Some(attach) => (
-            attach.restored_tokens,
-            attach.baseline_tokens,
-            attach.timings,
-        ),
-        None => (
-            Vec::new(),
-            Vec::new(),
-            RemoteHandoffReceiverTimings::default(),
-        ),
-    };
-    timings.model_load_ms = model_load_ms;
-    timings.transfer_receive_ms = transfer_receive_ms;
-    timings.store_ms = store_ms;
-    let tokens_match = !restored_tokens.is_empty() && restored_tokens == verify.source_tokens;
-    let baseline_matches = commit
-        .run_baseline
-        .then(|| !baseline_tokens.is_empty() && baseline_tokens == verify.source_tokens);
-    let ok = reason.is_none();
-    write_frame(
-        &mut writer,
-        frame_kind::RESULT,
-        &ResultHeader {
-            ok,
-            reason: reason.clone(),
-            restored_tokens: restored_tokens.clone(),
-            baseline_tokens,
-            tokens_match,
-            baseline_matches,
-            timings: timings.clone(),
-        },
-        &[],
-    )?;
-    writer.flush().context("failed to flush result frame")?;
-
-    let matches = ok && tokens_match && baseline_matches.unwrap_or(true);
-    let report = RemoteHandoffReport {
-        mode: "remote-handoff",
-        status: status(matches),
-        role: "recv",
-        model_identity: model_identity.clone(),
-        matches,
-        tokens_match,
-        baseline_matches,
-        state_payload_kind: payload_kind_name(args.state_payload_kind),
-        prompt_token_count: commit.prompt_token_count as usize,
-        decode_token_count: hello.decode_token_count,
-        continuation_token: commit.continuation_token,
-        source_tokens: verify.source_tokens,
-        restored_tokens,
-        state_bytes: received_bytes as usize,
-        state_bytes_per_prompt_token: received_bytes as f64
-            / (commit.prompt_token_count as f64).max(1.0),
-        kv_bytes: commit.kv_bytes as usize,
-        recurrent_bytes: commit.recurrent_bytes as usize,
-        segment_count: segments_seen,
-        segment_bytes: args.segment_bytes,
-        payload_digest: commit.payload_blake3.clone(),
-        model_load_ms,
-        tokenize_ms: 0.0,
-        source_prefill_ms: 0.0,
-        state_export_ms: 0.0,
-        transfer_ms: transfer_receive_ms,
-        transfer_gbps: transfer_gbps(received_bytes as usize, transfer_receive_ms),
-        source_decode_ms: 0.0,
-        store_ms: None,
-        overlap_wall_ms: None,
-        receiver: timings,
-        ttft_disaggregated_ms: 0.0,
-        ttft_local_ms: None,
-        ttft_speedup: None,
-    };
-    emit_report(&report, report_out)?;
-    if let Some(reason) = reason {
-        bail!("remote handoff receive failed: {reason}");
-    }
-    Ok(matches)
+    Ok(ReceivedHandoff {
+        commit,
+        payload,
+        received_bytes,
+        segment_refs,
+        store_ms,
+        segments_seen,
+        staged,
+        transfer_receive_ms,
+    })
 }
 
 /// Reattach continuation state purely from the local L3 store — no network,

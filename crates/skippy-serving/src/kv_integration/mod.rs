@@ -17,8 +17,9 @@ use skippy_cache::{
     SparseCheckpointPolicy, UnifiedRadixCache,
 };
 use skippy_metrics::attr as attr_key;
-use skippy_protocol::StageKvRetention;
+use skippy_protocol::{L3RecordFormat, StageKvRetention, TurnPersistenceTrigger};
 use skippy_runtime::{ActivationFrame, MemoryCacheCapabilities, ModelStateKind, RuntimeKvPageDesc};
+use skippy_scheduler::step_plan::CacheCaptureUrgency;
 
 use crate::kv_proto::{
     Checksum, ChecksumAlgorithm, KvPageManifest, MANIFEST_SCHEMA_VERSION, PageIdentity, PageState,
@@ -38,6 +39,7 @@ pub(crate) use exact_state::{
 };
 mod identity;
 mod l2_serving;
+mod l3_eviction;
 pub mod lifecycle;
 mod output_tokens;
 mod record_worker;
@@ -47,9 +49,12 @@ mod resident_offload;
 mod resident_prefill_tests;
 mod tier_metrics;
 use record_worker::ExactStateRecordWorker;
+pub(crate) use resident_offload::ShutdownFlush;
 mod resident_prefix;
+mod turn_persistence;
 
-pub use lifecycle::{KvLifecycleEvent, KvLifecycleObserver};
+pub use l3_eviction::SchedulerL3EvictionRanker;
+pub use lifecycle::{KvLifecycleEvent, KvLifecycleObserver, TurnPersistSkipReason};
 pub use records::{
     AttachedPage, ExactStateRecord, ExactStateRestore, ExactStateRetentionPriority,
     LookupBatchOutcome, PrefillKvIdentity, RecordPageOutcome, ResidentActivationRecord,
@@ -188,10 +193,30 @@ pub struct KvStageIntegration {
     /// on the stride grid.
     pub(crate) shared_checkpoint_align: NonZeroU64,
     pub(crate) prefill_admission: scheduling::CacheSchedulingPolicy,
+    /// The format durable captures of this model's prefixes are written in.
+    pub(crate) record_format: L3RecordFormat,
+    /// When finished requests' resident prefixes are captured into the disk
+    /// tier. `Off` refuses every resident capture offer and the shutdown
+    /// flush; a runtime without resident capability still writes its
+    /// exact-state checkpoint through to the tier, so the disk tier is not
+    /// read only for this model.
+    pub(crate) turn_persistence: TurnPersistenceTrigger,
     pub(crate) inflight_records: Arc<Mutex<BTreeSet<String>>>,
     pub(crate) resident_config: ResidentCacheConfig,
     /// What finished requests may keep resident beyond the active sessions.
     pub(crate) retention: StageKvRetention,
+    /// Budget and deadline of the shutdown flush; `None` when it is off.
+    pub(crate) shutdown_flush_limits: Option<resident_offload::FlushLimits>,
+    /// When the stop in progress must be over, set once the scheduler's
+    /// shutdown flush begins and shared with the record worker, whose drain
+    /// then waits for what remains of it.
+    pub(crate) shutdown_deadline: Arc<Mutex<Option<std::time::Instant>>>,
+    /// The scheduler's step cost model, published by its step policy after
+    /// every step it observes. A restore is priced against the prefill it
+    /// saves with the latest copy. Unset until the scheduler hands over its
+    /// integration, and for a stage without a step policy.
+    pub(crate) step_cost:
+        std::sync::OnceLock<Arc<std::sync::RwLock<skippy_scheduler::step_plan::OnlineStepCost>>>,
     pub(crate) resident_capacity_reservations: resident_prefix::ResidentCapacityReservations,
     pub(crate) resident_sequences: Arc<Mutex<ResidentSequencePool>>,
     pub(crate) activations: Arc<Mutex<ResidentActivationCache<ActivationFrame>>>,
@@ -671,6 +696,42 @@ impl KvStageIntegration {
         }
     }
 
+    /// The shutdown flush's budget and deadline; `None` while it is off.
+    pub(crate) fn shutdown_flush_limits(&self) -> Option<resident_offload::FlushLimits> {
+        self.shutdown_flush_limits
+    }
+
+    /// Record when the stop in progress must be over. The record worker's
+    /// drain is bounded by what remains of it.
+    pub(crate) fn set_shutdown_deadline(&self, deadline: std::time::Instant) {
+        *self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
+    }
+
+    /// Price restores with the scheduler's step cost model: the one its step
+    /// policy plans with, which keeps the copy current.
+    pub(crate) fn set_step_cost(
+        &self,
+        cost: Arc<std::sync::RwLock<skippy_scheduler::step_plan::OnlineStepCost>>,
+    ) {
+        let _ = self.step_cost.set(cost);
+    }
+
+    /// The queue to the durable spill worker while that worker is alive.
+    /// A caller must not keep the clone: an owner held past the stage's
+    /// record worker keeps the spill thread from exiting.
+    pub(in crate::kv_integration) fn durable_sender(
+        &self,
+    ) -> Option<config::durable_spill::DurableSpillSender> {
+        self.exact_state_record_worker
+            .durable_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn mode(&self) -> StageKvMode {
         self.mode
     }
@@ -1066,8 +1127,6 @@ impl KvStageIntegration {
             )
         });
         let exact_state_stats_busy = radix_stats.is_none() || exact_blob_stats.is_none();
-        let (exact_physical_bytes, exact_blocks, exact_block_refs) =
-            exact_blob_stats.unwrap_or_default();
         let (resident_allocated_sequences, resident_free_sequences, resident_quarantined_sequences) =
             lock_resident_sequences(&self.resident_sequences).stats();
         let resident_sequence_drift = radix
@@ -1095,7 +1154,7 @@ impl KvStageIntegration {
                 )
             })
             .unwrap_or_default();
-        vec![
+        let mut attrs = vec![
             ("skippy.kv.mode", json!(format!("{:?}", self.mode))),
             ("skippy.kv.payload", json!(format!("{:?}", self.payload))),
             (
@@ -1118,40 +1177,9 @@ impl KvStageIntegration {
                 "skippy.kv.page_size_tokens",
                 json!(self.checkpoint_policy.page_size_tokens),
             ),
-            ("skippy.kv.resident_entries", json!(radix.resident_entries)),
-            ("skippy.kv.resident_tokens", json!(radix.resident_tokens)),
-            ("skippy.kv.radix.namespaces", json!(radix.namespaces)),
-            ("skippy.kv.radix.nodes", json!(radix.nodes)),
-            ("skippy.kv.radix.token_edges", json!(radix.token_edges)),
-            ("skippy.kv.radix.splits", json!(radix.splits)),
-            (
-                "skippy.kv.radix.resident_entries",
-                json!(radix.resident_entries),
-            ),
-            (
-                "skippy.kv.radix.resident_active_refs",
-                json!(radix.resident_active_refs),
-            ),
-            (
-                "skippy.kv.radix.recurrent_entries",
-                json!(radix.recurrent_entries),
-            ),
-            (
-                "skippy.kv.radix.recurrent_active_refs",
-                json!(radix.recurrent_active_refs),
-            ),
-            (
-                "skippy.kv.radix.resident_evictions",
-                json!(radix.resident_evictions),
-            ),
-            (
-                "skippy.kv.radix.recurrent_evictions",
-                json!(radix.recurrent_evictions),
-            ),
-            (
-                "skippy.kv.resident_estimated_bytes",
-                json!(radix.resident_logical_bytes),
-            ),
+        ];
+        Self::append_radix_attrs(&mut attrs, radix);
+        attrs.extend([
             (
                 "skippy.kv.max_entries",
                 json!(self.resident_config.max_entries),
@@ -1165,89 +1193,9 @@ impl KvStageIntegration {
                 "skippy.activation_cache.resident_bytes",
                 json!(activations.resident_bytes),
             ),
-            ("skippy.exact_cache.entries", json!(radix.recurrent_entries)),
-            (
-                "skippy.exact_cache.logical_bytes",
-                json!(radix.recurrent_logical_bytes),
-            ),
-            (
-                "skippy.exact_cache.physical_bytes",
-                json!(exact_physical_bytes),
-            ),
-            ("skippy.exact_cache.blocks", json!(exact_blocks)),
-            ("skippy.exact_cache.block_refs", json!(exact_block_refs)),
-            (
-                "skippy.exact_cache.stats_busy",
-                json!(exact_state_stats_busy),
-            ),
-            (
-                "skippy.exact_cache.export_failures",
-                json!(
-                    self.snapshot_export_failures
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                ),
-            ),
-            (
-                "skippy.exact_cache.headroom_skips",
-                json!(
-                    self.snapshot_headroom_skips
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                ),
-            ),
-            (
-                "skippy.exact_cache.size_probe_failures",
-                json!(
-                    self.snapshot_size_probe_failures
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                ),
-            ),
-            (
-                "skippy.exact_cache.records_queued",
-                json!(
-                    self.exact_state_records_queued
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                ),
-            ),
-            (
-                "skippy.exact_cache.records_dropped",
-                json!(
-                    self.exact_state_records_dropped
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                ),
-            ),
-            (
-                "skippy.exact_cache.records_pending",
-                json!(
-                    self.exact_state_records_pending
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                ),
-            ),
-            (
-                "skippy.exact_cache.worker_healthy",
-                json!(
-                    self.exact_state_record_worker_healthy
-                        .load(std::sync::atomic::Ordering::Acquire)
-                ),
-            ),
-            (
-                "skippy.exact_cache.worker_panics",
-                json!(
-                    self.exact_state_record_worker_panics
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                ),
-            ),
-            (
-                "skippy.exact_cache.max_bytes",
-                json!(self.exact_byte_limits.soft_bytes),
-            ),
-            (
-                "skippy.exact_cache.hard_max_bytes",
-                json!(self.exact_byte_limits.hard_bytes),
-            ),
-            (
-                "skippy.exact_cache.max_entries",
-                json!(self.exact_max_entries),
-            ),
+        ]);
+        self.append_exact_cache_attrs(&mut attrs, radix, exact_blob_stats, exact_state_stats_busy);
+        attrs.extend([
             ("skippy.kv.l2.enabled", json!(self.l2.is_some())),
             ("skippy.kv.l2.budget_bytes", json!(l2.budget_bytes)),
             ("skippy.kv.l2.bytes", json!(l2.bytes)),
@@ -1331,9 +1279,146 @@ impl KvStageIntegration {
                 "skippy.kv.shared_prefix_record_limit",
                 json!(self.checkpoint_policy.record_limit),
             ),
-        ]
-        .into_iter()
-        .collect()
+        ]);
+        attrs
+    }
+
+    fn append_radix_attrs(
+        attrs: &mut Vec<(&'static str, Value)>,
+        radix: skippy_cache::UnifiedRadixCacheStats,
+    ) {
+        attrs.extend([
+            ("skippy.kv.resident_entries", json!(radix.resident_entries)),
+            ("skippy.kv.resident_tokens", json!(radix.resident_tokens)),
+            ("skippy.kv.radix.namespaces", json!(radix.namespaces)),
+            ("skippy.kv.radix.nodes", json!(radix.nodes)),
+            ("skippy.kv.radix.token_edges", json!(radix.token_edges)),
+            ("skippy.kv.radix.splits", json!(radix.splits)),
+            (
+                "skippy.kv.radix.resident_entries",
+                json!(radix.resident_entries),
+            ),
+            (
+                "skippy.kv.radix.resident_active_refs",
+                json!(radix.resident_active_refs),
+            ),
+            (
+                "skippy.kv.radix.recurrent_entries",
+                json!(radix.recurrent_entries),
+            ),
+            (
+                "skippy.kv.radix.recurrent_active_refs",
+                json!(radix.recurrent_active_refs),
+            ),
+            (
+                "skippy.kv.radix.resident_evictions",
+                json!(radix.resident_evictions),
+            ),
+            (
+                "skippy.kv.radix.recurrent_evictions",
+                json!(radix.recurrent_evictions),
+            ),
+            (
+                "skippy.kv.resident_estimated_bytes",
+                json!(radix.resident_logical_bytes),
+            ),
+        ]);
+    }
+
+    fn append_exact_cache_attrs(
+        &self,
+        attrs: &mut Vec<(&'static str, Value)>,
+        radix: skippy_cache::UnifiedRadixCacheStats,
+        exact_blob_stats: Option<(u64, usize, u64)>,
+        exact_state_stats_busy: bool,
+    ) {
+        let (exact_physical_bytes, exact_blocks, exact_block_refs) =
+            exact_blob_stats.unwrap_or_default();
+        attrs.extend([
+            ("skippy.exact_cache.entries", json!(radix.recurrent_entries)),
+            (
+                "skippy.exact_cache.logical_bytes",
+                json!(radix.recurrent_logical_bytes),
+            ),
+            (
+                "skippy.exact_cache.physical_bytes",
+                json!(exact_physical_bytes),
+            ),
+            ("skippy.exact_cache.blocks", json!(exact_blocks)),
+            ("skippy.exact_cache.block_refs", json!(exact_block_refs)),
+            (
+                "skippy.exact_cache.stats_busy",
+                json!(exact_state_stats_busy),
+            ),
+            (
+                "skippy.exact_cache.export_failures",
+                json!(
+                    self.snapshot_export_failures
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            ),
+            (
+                "skippy.exact_cache.headroom_skips",
+                json!(
+                    self.snapshot_headroom_skips
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            ),
+            (
+                "skippy.exact_cache.size_probe_failures",
+                json!(
+                    self.snapshot_size_probe_failures
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            ),
+            (
+                "skippy.exact_cache.records_queued",
+                json!(
+                    self.exact_state_records_queued
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            ),
+            (
+                "skippy.exact_cache.records_dropped",
+                json!(
+                    self.exact_state_records_dropped
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            ),
+            (
+                "skippy.exact_cache.records_pending",
+                json!(
+                    self.exact_state_records_pending
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            ),
+            (
+                "skippy.exact_cache.worker_healthy",
+                json!(
+                    self.exact_state_record_worker_healthy
+                        .load(std::sync::atomic::Ordering::Acquire)
+                ),
+            ),
+            (
+                "skippy.exact_cache.worker_panics",
+                json!(
+                    self.exact_state_record_worker_panics
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            ),
+            (
+                "skippy.exact_cache.max_bytes",
+                json!(self.exact_byte_limits.soft_bytes),
+            ),
+            (
+                "skippy.exact_cache.hard_max_bytes",
+                json!(self.exact_byte_limits.hard_bytes),
+            ),
+            (
+                "skippy.exact_cache.max_entries",
+                json!(self.exact_max_entries),
+            ),
+        ]);
     }
 
     /// Test-only compatibility helper for exercising the side-cache capacity
@@ -1513,7 +1598,13 @@ mod exact_state_record_queue_tests {
                 worker_completed.fetch_add(1, Ordering::Release);
             }
         });
-        let worker = Arc::new(ExactStateRecordWorker::new(sender, task, None, None));
+        let worker = Arc::new(ExactStateRecordWorker::new(
+            sender,
+            task,
+            None,
+            None,
+            Arc::default(),
+        ));
         let (total, best_effort) = budget();
         worker.with_sender(|sender| {
             sender
@@ -1528,6 +1619,47 @@ mod exact_state_record_queue_tests {
         drop(worker);
 
         assert_eq!(completed.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn final_worker_owner_bounds_drop_and_leaves_running_worker_resources_alive() {
+        use std::time::{Duration, Instant};
+
+        let (sender, receiver) = sync_channel(1);
+        let release = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_release = release.clone();
+        let worker_finished = finished.clone();
+        let held = Arc::new(());
+        let worker_held = held.clone();
+        let task = std::thread::spawn(move || {
+            while !worker_release.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(worker_held);
+            drop(receiver);
+            worker_finished.store(true, Ordering::Release);
+        });
+        let worker = ExactStateRecordWorker::new(sender, task, None, None, Arc::default())
+            .with_drain_timeout(Duration::from_millis(20));
+
+        let started = Instant::now();
+        drop(worker);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "drop must not wait without bound for a stalled writer"
+        );
+        assert!(
+            Arc::strong_count(&held) >= 2,
+            "the detached worker must keep owning what its unfinished write uses"
+        );
+
+        release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !finished.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "detached worker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

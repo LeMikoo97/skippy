@@ -18,6 +18,13 @@ something broke.
    entry, or a note in your report. (Keeping this file current)
 6. **Commit only through `just skippy-api-checkpoint`; push only with `--force-with-lease`**
    against a tag set before starting. (Tooling rules)
+7. **Read the matching repo skill and verify target/crate edges before locking cards.** Before
+   editing C++23 domain modules or Rust crates, read the matching repo skill
+   (`.agents/skills/strong-types/SKILL.md`, `.agents/skills/skippy-scheduler/SKILL.md`) alongside
+   `skippy_api/TYPE-RULES.md` §3–§6. Before locking implementation cards, verify
+   `skippy_api/CMakeLists.txt` target linkage (`Skippy::Core` vs `Skippy::Laya` vs `Skippy::Llama`)
+   and `Cargo.toml` dependency direction (`crates/skippy-scheduler/Cargo.toml`) so no card leaks
+   native dependencies into core or inverts the crate DAG.
 
 ## What this library is
 
@@ -88,6 +95,10 @@ have your context, and this file is the only thing that survives it.
   channel — see the trap below).
 - **`bool` is only a yes/no predicate** (`contains`, `guards_match`, `ranges_join`).
   Never an error channel, never a placeholder, never "did it work".
+- **Every pure factory, query, admission, and fallible/outcome-returning function carries
+  `[[nodiscard]]` (C++23) or `#[must_use]` (Rust).** Silently dropping an `expected`, `Result`,
+  admission verdict, or pure query hides failed transitions; marking the declaration turns ignored
+  outcomes into a build failure under `-Werror` / `-D warnings` (`TYPE-RULES.md` §4).
 - **`noexcept` is a terminate contract, not a style choice.** An exception
   escaping a `noexcept` function calls `std::terminate` — it is not an error
   path, and the compiler will not warn you that the body can throw. Every
@@ -369,6 +380,14 @@ just skippy-llama-api-planner-probe <model.gguf>      # plan/probe a model
 
 ## Traps that have already bitten us
 
+- **A rounded log-sum-exp can erase the probability split.** At `2^60`,
+  adding `ln(2)` to a double leaves it unchanged. Subtracting that result
+  assigns probability one to both tied tokens and gives zero scalar entropy.
+  Use `LogitNormalization::log_probability` to subtract the maximum first.
+  Rung 4 covers the numerical behavior that the return type cannot express in
+  `LogprobsTest.TranslationPreservesSampledAndTopScoresAndEntropy`,
+  `LogitMath.EqualLargeLogitsHaveOneBitOfEntropy` and
+  `SignalsTest.EqualLargeLogitsSplitTheMassBetweenBothTokens`.
 - **An invalid fixture span aborts before the rejection path runs.** Hosted
   Ubuntu 26.04's GCC 15 caught `output(7)` and `output(8)` taking `first(n)`
   from the embedding fixture's six-element buffer in PR #48. Earlier standard
@@ -632,6 +651,85 @@ just skippy-llama-api-planner-probe <model.gguf>      # plan/probe a model
   feature-test macro that gates a language feature checks the language mode
   too (`__cplusplus`), and a macro that carries a rule lands together with a
   site that uses it. `include/skippy/poison.h`.
+- **Check binary I/O, prove GGUF narrowing, and wrap raw ggml backend handles in RAII.**
+  Unchecked `fin.read(...)` calls, unvalidated GGUF `u32` hparams or token/qtype/sequence indices,
+  and raw `ggml_backend_t` handles cause silent truncation, out-of-bounds ggml aborts, or leaked
+  backends on early returns; validate with `skippy::narrow` plus positivity and range checks before
+  calling ggml, and own `ggml_backend_t` with an RAII deleter before buffers or schedulers.
+  Rung 1 (RAII handle wrapper + `skippy::narrow`) + Rung 3 (`skippy-explicit-narrowing`,
+  `skippy-no-raw-pointer` via `src/laya/.clang-tidy` under `WarningsAsErrors: '*'`); artefact:
+  `src/laya/laya.cpp`, `include/skippy/narrow.h`, `src/laya/.clang-tidy`; proof:
+  `tests/laya_test.cpp`.
+  Would have caught: `Mesh-LLM/skippy#517` (unchecked stream reads, unproved GGUF narrowing, and
+  raw `ggml_backend_t` ownership in Laya).
+  Why rung 3 alongside rung 1: stream-state checking and call-site narrowing proofs are code-shape
+  rules at the `src/laya/` ggml boundary that no C++ signature can enforce alone.
+- **Define every shared enum once in a canonical `namespace skippy` header.**
+  Declaring the same enum in two headers (outside its canonical home such as
+  `include/receipts_values.h`) causes ODR conflicts or silently divergent enumerator sets when
+  headers are combined.
+  Rung 2 (single canonical declaration compiled together); artefact: `include/receipts_values.h`,
+  `tests/all_core_headers_test.cpp`; proof: `tests/all_core_headers_test.cpp`,
+  `tests/receipts_layers_test.cpp`.
+  Would have caught: `Mesh-LLM/skippy#517` (duplicate enum definitions across `receipts_*.h`).
+- **Guard `.error()` reads on `std::expected` in tests.**
+  Calling `result.error()` without first asserting `ASSERT_FALSE(result.has_value())` triggers a
+  hardened libc++ trap instead of a diagnostic test failure whenever a regression produces a value.
+  Rung 4 (test discipline + hardened libc++ under ASan/UBSan); artefact: `just skippy-api-asan`,
+  `tests/events_test.cpp`, `tests/mtp_draft_test.cpp`, `tests/receipts_layers_test.cpp`; proof:
+  ASan/UBSan test runs with hardened libc++.
+  Would have caught: `Mesh-LLM/skippy#517` (unguarded `.error()` calls trapping on unexpected
+  success in unit tests).
+  Why not rung 1–3: `std::expected::error()` is a standard-library precondition on a runtime
+  branch; tests legitimately inspect errors after asserting failure.
+- **Forbid dead error enumerators, sentinel values, `bool` capacity outcomes, family flags, and duplicate pools.**
+  Dead enumerators rot untested, `-1`/`0` sentinels and `bool` returns collapse distinct failure
+  modes, family booleans (anti-pattern: `is_inkling_arch`) bypass structural capability dispatch,
+  and duplicate checkpoint pools (anti-pattern: `VerifyCheckpointPool`) split ownership invariants;
+  every error enumerator must have a reachable producer and test assertion, capacity or
+  backpressure outcomes must return a typed enum or `std::expected`, and planners must use
+  `std::optional` and structural facts.
+  Rung 1 (typed outcomes, `std::optional`, structural facts) + Rung 4 (reachability and
+  rules-consistency tests); artefact: `include/events.h`, `include/stage_execution.h`,
+  `include/mtp_draft.h`, `include/activation_layout.h`, `include/checkpoint_pool.h`,
+  `tests/rules_consistency_test.cpp`; proof: `tests/events_test.cpp`,
+  `tests/stage_execution_test.cpp`, `tests/mtp_draft_test.cpp`,
+  `tests/activation_layout_test.cpp`, `tests/checkpoint_pool_test.cpp`,
+  `RulesConsistency.AntiPatternSymbolsAreGoneFromSources`.
+  Would have caught: `Mesh-LLM/skippy#517` (dead failure enumerators, `-1`/`0` sentinels, `bool`
+  backpressure returns, `is_inkling_arch`, and `VerifyCheckpointPool`).
+- **Never replace a mutex with an atomic spin-lock under the zero-mutex contract.**
+  Busy-waiting on an atomic flag (anti-pattern: `LifecycleGuard`) defeats the lock-free contract
+  and stalls threads under contention; document owner-serialised lifecycle transitions on lock-free
+  data planes instead.
+  Rung 3–4 (zero-debt `skippy-no-mutex` under `WarningsAsErrors: '*'` + anti-pattern retirement
+  test); artefact: `include/session_state.h`, `src/session_state.cpp`,
+  `tests/rules_consistency_test.cpp`; proof: `tests/session_state_test.cpp`,
+  `RulesConsistency.AntiPatternSymbolsAreGoneFromSources`.
+  Would have caught: `Mesh-LLM/skippy#517` (`LifecycleGuard` atomic spin-wait loop in
+  `session_state`).
+  Why not rung 1–2: an atomic CAS loop is syntactically identical to legitimate lock-free retries
+  and cannot be distinguished by a C++ type signature; applies tree-wide across `skippy_api/`.
+- **Require `: <reason>` on every `NOLINT(...)` and keep planning labels and scratch paths out of the tree.**
+  Bare `NOLINT(...)` suppressions bypass zero-debt `WarningsAsErrors: '*'` checks without a stated
+  justification, and wave/card/PR labels (such as `5C` or `R5-4`), ephemeral agent review logs, or
+  local workstation paths pollute durable code.
+  Rung 4 (verify recipe grep gate + pre-commit hygiene across all `skippy_api/` subdirectories,
+  including `src/laya/`); artefact: `Justfile` (`skippy-llama-api-tidy` / `skippy-api-verify`);
+  proof: `just skippy-api-verify`.
+  Would have caught: `Mesh-LLM/skippy#517` (bare `NOLINT` suppressions in `src/laya/` and wave/card
+  planning labels in source comments).
+  Why not rung 1–3: `clang-tidy` does not currently flag a missing reason suffix or arbitrary
+  comment prose; applies tree-wide across `skippy_api/` and `skippy-api-rs/skippy-sys/cpp/`.
+- **Emit an explicit `GTEST_SKIP()` when llama- or ggml-gated tests compile under `SKIPPY_BUILD_LLAMA=OFF`.**
+  `just skippy-api-asan` builds with `-DSKIPPY_BUILD_LLAMA=OFF`; silently compiling out
+  `#ifdef SKIPPY_HAS_LAYA` (or llama-gated) tests masks unexecuted coverage, so every `#else`
+  branch must call `GTEST_SKIP()` and PR descriptions must report exact ASan scope.
+  Rung 4 (ASan/UBSan test target + explicit skip reporting); artefact: `Justfile`
+  (`skippy-api-asan`), `tests/laya_test.cpp`; proof: `just skippy-api-asan`.
+  Would have caught: `Mesh-LLM/skippy#517` (silently compiled-out Laya tests under ASan).
+  Why not rung 1–3: conditional compilation of optional native backends is a build-matrix property
+  that only test-execution reporting can make visible; applies to `skippy_api/tests/`.
 
 ## Where things stand
 

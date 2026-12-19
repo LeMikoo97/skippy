@@ -1,5 +1,6 @@
 //! Exchange hooks own their cancellation and terminal guards.
 use super::*;
+use skippy_inference_api::InferenceHookPolicy;
 
 impl StageOpenAiBackend {
     #[cfg(test)]
@@ -86,43 +87,10 @@ impl StageOpenAiBackend {
             response.exchange_id = Some(exchange_id.clone());
         }
 
-        if let (Some(hooks), Some(dispatched_request), Ok(response)) =
-            (&hooks, &dispatched_request, &mut result)
-            && let Some(marker) = hooks
-                .capsule_marker_for_response(dispatched_request, &*response)
-                .await
-        {
-            if capsule_id_is_valid(&marker.capsule_id) {
-                response.capsule_marker = Some(marker);
-            } else {
-                tracing::warn!(
-                    capsule_id = %marker.capsule_id,
-                    "dropping capsule marker: invalid capsule id"
-                );
-            }
-        }
+        attach_chat_capsule_marker(hooks.as_deref(), dispatched_request.as_ref(), &mut result)
+            .await;
 
-        if let Some(guard) = guard {
-            let error_message;
-            let terminal = match &result {
-                Ok(response) => ChatCompletionOutcome::Success { response },
-                Err(error) if admission.denied() => {
-                    error_message = error.to_string();
-                    ChatCompletionOutcome::Denied {
-                        status: error.status().as_u16(),
-                        reason: &error_message,
-                    }
-                }
-                Err(error) => {
-                    error_message = error.to_string();
-                    ChatCompletionOutcome::Error {
-                        status: error.status().as_u16(),
-                        message: &error_message,
-                    }
-                }
-            };
-            guard.fire(&terminal).await;
-        }
+        fire_chat_completion_terminal(guard, &result, &admission).await;
         result
     }
 
@@ -224,5 +192,55 @@ impl StageOpenAiBackend {
                 Err(error)
             }
         }
+    }
+}
+
+async fn attach_chat_capsule_marker(
+    hooks: Option<&dyn InferenceHookPolicy>,
+    dispatched_request: Option<&GenerationRequest>,
+    result: &mut InferenceResult<GenerationResponse>,
+) {
+    if let (Some(hooks), Some(dispatched_request), Ok(response)) =
+        (hooks, dispatched_request, result)
+        && let Some(marker) = hooks
+            .capsule_marker_for_response(dispatched_request, &*response)
+            .await
+    {
+        if capsule_id_is_valid(&marker.capsule_id) {
+            response.capsule_marker = Some(marker);
+        } else {
+            tracing::warn!(
+                capsule_id = %marker.capsule_id,
+                "dropping capsule marker: invalid capsule id"
+            );
+        }
+    }
+}
+
+async fn fire_chat_completion_terminal(
+    guard: Option<TerminalGuard>,
+    result: &InferenceResult<GenerationResponse>,
+    admission: &PreparedExchangeAdmission,
+) {
+    if let Some(guard) = guard {
+        let error_message;
+        let terminal = match result {
+            Ok(response) => ChatCompletionOutcome::Success { response },
+            Err(error) if admission.denied() => {
+                error_message = error.to_string();
+                ChatCompletionOutcome::Denied {
+                    status: error.status().as_u16(),
+                    reason: &error_message,
+                }
+            }
+            Err(error) => {
+                error_message = error.to_string();
+                ChatCompletionOutcome::Error {
+                    status: error.status().as_u16(),
+                    message: &error_message,
+                }
+            }
+        };
+        guard.fire(&terminal).await;
     }
 }

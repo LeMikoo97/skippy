@@ -107,6 +107,9 @@ mod tests {
             last_served_direct: true,
             last_served_cache_runtime: false,
             last_emitted_lifecycle_counters: (0, 0, 0, 0),
+            shutdown_flush: Arc::default(),
+            shutdown_deadline: Arc::default(),
+            stopping: false,
         }
     }
 

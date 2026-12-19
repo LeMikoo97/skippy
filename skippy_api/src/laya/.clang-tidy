@@ -1,0 +1,14 @@
+# Inherit skippy_api core rules; boundary isolation permits ggml/gguf in src/laya/.
+# `src/laya/laya.cpp` uses scoped NOLINTBEGIN(skippy-no-raw-pointer) blocks
+# strictly around ggml_tensor* graph structs and extern "C" ABI boundaries.
+InheritParentConfig: true
+Checks: >
+  skippy-no-lock-across-native-call,
+  skippy-const-native-mutation,
+  skippy-explicit-narrowing,
+  skippy-no-alloc-in-oom-handler,
+  skippy-span-buffer-extent
+HeaderFilterRegex: '.*/skippy_api/(include|src)/.*'
+
+CheckOptions:
+  skippy-explicit-narrowing.AllowedFiles: 'narrow\.h$'

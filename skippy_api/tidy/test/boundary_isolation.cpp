@@ -1,5 +1,5 @@
 // CHECKS: skippy-boundary-isolation
-// CONFIG: {CheckOptions: {skippy-boundary-isolation.AllowedDirectories: 'src/llama/;include/llama/;/tools/;/benchmarks/;skippy-sys/cpp/'}}
+// CONFIG: {CheckOptions: {skippy-boundary-isolation.AllowedDirectories: 'src/llama/;include/llama/;src/laya/;/tools/;/benchmarks/;skippy-sys/cpp/'}}
 // This fixture lives in tidy/test/ — not a boundary directory — so every
 // native shape below is a violation.
 #include "llama.h"
