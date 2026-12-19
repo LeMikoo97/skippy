@@ -1456,6 +1456,7 @@ fn flush_integration(
             shared_prefix_record_limit: 2,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            pending_record_wait: Default::default(),
             persistence: Some(skippy_protocol::CachePersistencePolicy {
                 shutdown_flush: bounded_shutdown_flush(1 << 30, 5_000),
                 ..Default::default()

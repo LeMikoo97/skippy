@@ -62,6 +62,7 @@ impl FamilyPolicy {
             shared_prefix_record_limit: derive_shared_prefix_record_limit(bounded_entries),
             prefill_admission: Default::default(),
             retention: Default::default(),
+            pending_record_wait: Default::default(),
             persistence: None,
         })
     }

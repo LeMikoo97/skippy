@@ -56,6 +56,7 @@ pub(super) fn prefix_cache_test_config() -> StageConfig {
             shared_prefix_record_limit: 2,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            pending_record_wait: Default::default(),
             persistence: None,
         }),
         native_mtp_enabled: true,

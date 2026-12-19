@@ -929,6 +929,10 @@ pub struct StageKvCacheConfig {
     /// What finished requests may keep resident in the KV pool for reuse.
     #[serde(default)]
     pub retention: StageKvRetention,
+    /// Whether a prompt lookup waits for an exact-state record of its own
+    /// token path that was captured but is not yet published.
+    #[serde(default)]
+    pub pending_record_wait: PendingRecordWait,
     /// How durable captures of this model's prefixes are written to the L3
     /// disk tier. An unset policy uses the default record format; whether
     /// durable prefixes reach the L3 tier at all is decided when the cache
@@ -953,6 +957,22 @@ impl StageKvCacheConfig {
                 policy.turn_persistence
             })
     }
+}
+
+/// Whether a prompt lookup waits for a captured exact-state record that is
+/// not yet in the in-process cache. A recurrent or full-state checkpoint is
+/// published by a background worker after its capture, which can take
+/// seconds for a long prompt; the next request of the same conversation can
+/// arrive before then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PendingRecordWait {
+    /// Wait for the longest such record on the prompt's own token path, for
+    /// at most the estimated time to prefill the tokens it would save.
+    #[default]
+    Bounded,
+    /// Look up published records only.
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]

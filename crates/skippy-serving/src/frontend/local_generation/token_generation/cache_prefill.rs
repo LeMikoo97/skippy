@@ -147,6 +147,9 @@ impl StageOpenAiBackend {
         {
             return Err(InferenceError::backend("request cancelled"));
         }
+        if let Some(kv) = self.kv.as_ref() {
+            self.wait_for_pending_exact_records(kv, lookup_identities.as_ref(), request);
+        }
         let prepared_restore = self
             .kv
             .as_ref()
@@ -464,6 +467,58 @@ impl StageOpenAiBackend {
             prompt_prefill_sample,
             decode_headroom_pending,
         })
+    }
+
+    /// Wait, outside the runtime, for a captured exact-state record on the
+    /// prompt's own path that the record worker has not yet published, for
+    /// at most the estimated prefill of the tokens it would save. The next
+    /// request of a conversation can arrive right after the previous
+    /// response, before that response's prompt-end checkpoint is published.
+    fn wait_for_pending_exact_records(
+        &self,
+        kv: &crate::kv_integration::KvStageIntegration,
+        identities: &[PrefillKvIdentity],
+        request: &LocalGeneration<'_>,
+    ) {
+        let Some(identity) = identities
+            .iter()
+            .max_by_key(|identity| identity.token_ids.len())
+        else {
+            return;
+        };
+        let outcome = kv.wait_for_pending_exact_record(
+            identity,
+            |saved_tokens| {
+                self.generation_service_estimator
+                    .estimated_prefill_ms(saved_tokens)
+                    .map(|ms| std::time::Duration::from_secs_f64(ms / 1_000.0))
+            },
+            || {
+                request
+                    .cancellation
+                    .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
+            },
+        );
+        if let Some(outcome) = outcome
+            && self.telemetry.is_debug_enabled()
+        {
+            let mut attrs = self.openai_attrs(request.ids);
+            attrs.insert(
+                "skippy.kv.decision".to_string(),
+                json!("pending_record_wait"),
+            );
+            attrs.insert(
+                "skippy.kv.pending_tokens".to_string(),
+                json!(outcome.pending_tokens),
+            );
+            attrs.insert(
+                "skippy.kv.waited_ms".to_string(),
+                json!(outcome.waited.as_secs_f64() * 1_000.0),
+            );
+            attrs.insert("skippy.kv.settled".to_string(), json!(outcome.settled));
+            self.telemetry
+                .emit_debug("stage.openai_kv_lookup_decision", attrs);
+        }
     }
 
     /// Queue the prompt-end exact-state recording and decode-batch headroom
