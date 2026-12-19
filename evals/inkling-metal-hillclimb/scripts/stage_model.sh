@@ -9,16 +9,27 @@ stage() { # stage URL FILE SHA
   local url="$1" f="$2" sha="$3"
   [[ -L "$MODELS/$f" ]] && rm -f "$MODELS/$f" "$MODELS/$f.ok"
   [[ -f "$MODELS/$f.ok" ]] && return 0
-  if [[ ! -e "$MODELS/$f" ]]; then
-    # HTTP/2 stream resets (curl 92) are not retried by --retry, so loop and resume the partial.
-    local n=0
-    until curl -fsSL --http1.1 --retry 5 --retry-all-errors -C - "$url" -o "$MODELS/$f.partial"; do
-      n=$((n + 1)); [[ $n -ge 20 ]] && return 1
-      echo "stage: $f download attempt $n failed; resuming in 10s" >&2; sleep 10
-    done
-    mv "$MODELS/$f.partial" "$MODELS/$f" || return 1
-  fi
-  echo "$sha  $MODELS/$f" | shasum -a 256 -c - && touch "$MODELS/$f.ok"
+  local pass
+  for pass in 1 2; do
+    if [[ ! -e "$MODELS/$f" ]]; then
+      # resume the partial from its current size on every attempt: curl's own --retry restarts
+      # from the offset the command began at and loses what a dropped transfer had fetched.
+      # A transfer under 100 KB/s for 60 s is abandoned and resumed.
+      local n=0
+      until curl -fsSL --http1.1 --speed-limit 102400 --speed-time 60 -C - "$url" -o "$MODELS/$f.partial"; do
+        n=$((n + 1)); [[ $n -ge 200 ]] && return 1
+        echo "stage: $f attempt $n stopped at $(stat -f %z "$MODELS/$f.partial" 2>/dev/null || echo 0) bytes; resuming in 5s" >&2; sleep 5
+      done
+      mv "$MODELS/$f.partial" "$MODELS/$f" || return 1
+    fi
+    if echo "$sha  $MODELS/$f" | shasum -a 256 -c -; then
+      touch "$MODELS/$f.ok"; return 0
+    fi
+    # a corrupt copy (e.g. from an older script's overlapping retries): fetch it again once
+    echo "stage: $f sha256 mismatch, downloading again" >&2
+    rm -f "$MODELS/$f" "$MODELS/$f.partial"
+  done
+  return 1
 }
 if [[ "${INKLING_QUANT:-UD-Q4_K_M}" == IQ4_NL ]]; then
   stage "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-IQ4_NL.gguf" \
