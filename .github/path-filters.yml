@@ -205,6 +205,7 @@ native:
   - 'llama_cpp/**'
   - 'skippy_api/**'
   - 'crates/skippy-ffi/**'
+  - 'crates/skippy-quantize/**'
   - 'ci/llama-canary/**'
   - 'scripts/tools/skippy-stage-rewriter/**'
   - 'scripts/build-llama.sh'

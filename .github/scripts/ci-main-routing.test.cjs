@@ -53,6 +53,7 @@ test('main runs device smokes for inference and packaging changes, Graph Contrac
     ['llama_cpp/patches/core/0001.patch', true, true],
     ['skippy_api/src/api.cpp', true, true],
     ['crates/skippy-ffi/src/lib.rs', true, true],
+    ['crates/skippy-quantize/src/compose_mtp.rs', true, true],
     ['scripts/tools/skippy-stage-rewriter/main.cpp', true, true],
     ['scripts/tools/skippy-stage-rewriter/tests/rewriter_fixture.cpp', true, true],
     ['scripts/check-skippy-generated-family-patch.sh', true, true],

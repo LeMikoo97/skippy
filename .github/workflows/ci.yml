@@ -521,6 +521,14 @@ jobs:
             exit 0
           fi
           just native-checkpoint-tests
+      - name: Run compose-mtp native runtime load test
+        if: ${{ needs.changes.outputs.native_tests == 'true' }}
+        run: |
+          if ! just --show test-compose-mtp-native >/dev/null 2>&1; then
+            echo "::notice::test-compose-mtp-native recipe not present at this head; skipping"
+            exit 0
+          fi
+          just test-compose-mtp-native
       - name: Report sccache statistics after tests
         if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
         uses: ./.github/actions/report-sccache

@@ -185,6 +185,18 @@ native-checkpoint-tests: llama-prepare
     ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --timeout 900 \
       -R '^skippy_(checkpoint|sampling_history|recurrent_retention)'
 
+# Compose a synthetic 2-shard MTP GGUF with skippy-quantize and load it through
+# the dynamic native runtime, including malformed-metadata rejection checks.
+test-compose-mtp-native backend="cpu": llama-prepare
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LLAMA_STAGE_BACKEND="{{ backend }}" LLAMA_STAGE_LINK_MODE=dynamic SKIPPY_SPEECH_RECOGNITION=OFF
+    scripts/build-llama.sh --build-only
+    build_dir="$(scripts/build-llama.sh --print-build-dir)"
+    SKIPPY_COMPOSE_MTP_NATIVE_TEST=1 \
+    SKIPPY_NATIVE_RUNTIME_BUNDLE_DIR="$build_dir/bin" \
+      cargo test --locked -p skippy-quantize --features dynamic-skippy-runtime --test compose_mtp_native_load -- --nocapture
+
 # Includes placement, released-page compaction, sampling-pool, and row-list
 # operator regressions. Accelerator qualification selects its backend explicitly.
 native-full-replay backend="cpu": llama-prepare
