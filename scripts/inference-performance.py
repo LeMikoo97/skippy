@@ -355,6 +355,8 @@ def dispatch(evidence):
     save_ledger(ledger, submissions)
     run = f'{os.environ.get("GITHUB_RUN_ID", "local")}-{os.environ.get("GITHUB_RUN_ATTEMPT", "1")}'
     book = os.environ.get("BOOK", "false") == "true"
+    prefer_node = os.environ.get("PREFER_NODE", "").strip() or None
+    book_fallback_similar = os.environ.get("BOOK_FALLBACK_SIMILAR", "false") == "true"
     deadline = time.monotonic() + 20700
     finished_by_id, polling_error = {}, None
     bookings = []
@@ -367,11 +369,23 @@ def dispatch(evidence):
             if book and kind != "formation":
                 target = spec.get("target") or {}
                 pool = target.get("nodes") or []
-                if pool:
-                    budget = spec.get("budget") or {}
-                    duration_s = int(budget.get("max_duration_s", 18000)) + int(budget.get("grace_s", 300))
+                selector = target.get("selector") or None
+                budget = spec.get("budget") or {}
+                duration_s = int(budget.get("max_duration_s", 18000)) + int(budget.get("grace_s", 300))
+                note = f'skippy-inference-performance-{run}-{job["label"]}'
+                if len(pool) == 1 and book_fallback_similar and selector:
                     booked_node, booking_id = book_first_available(
-                        pilot, pool, duration_s, note=f'skippy-inference-performance-{run}-{job["label"]}')
+                        pilot, duration_s=duration_s, note=note,
+                        selector=selector, prefer_node=prefer_node or pool[0], require_available=True)
+                elif pool:
+                    booked_node, booking_id = book_first_available(
+                        pilot, nodes=pool, duration_s=duration_s, note=note,
+                        prefer_node=prefer_node, require_available=True)
+                elif selector:
+                    booked_node, booking_id = book_first_available(
+                        pilot, selector=selector, duration_s=duration_s, note=note,
+                        prefer_node=prefer_node, require_available=True)
+                if booking_id is not None:
                     bookings.append(booking_id)
                     spec = {**spec, "target": {**target, "nodes": [booked_node]}}
             entry = {"spec": spec, "idempotency_key": f'inference-performance-{run}-{job["label"]}',

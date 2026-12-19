@@ -25,6 +25,7 @@ gh workflow run inference-performance.yml -f candidate=main \
 | `models` | `ci/inference-ladder.json` ids; shards are the hash-pinned files in `ci/inference-artifacts.json` |
 | `nodes` | nodes of that backend, one job each (or one pool job when `node_pool` is true); empty runs one job on any Metal Mac or Spark with room for the largest model plus 16 GiB, and is refused for a backend that must be pinned |
 | `node_pool` | when true, dispatch one JY job with `target.nodes` set to the comma-separated `nodes` list (`num_nodes: 1`) so JY's scheduler picks one free, unbooked host from the pool instead of fanning out N jobs; default off |
+| `book` | when true, reserve one available target host atomically via JY `POST /v1/bookings` (`nodes` or `selector`, optional `prefer_node`, `require_available: true`) before dispatching and release it on completion or cancellation; default off |
 | `servers` | `ci/inference-performance.json` server ids; empty runs the scenario's default servers |
 | `rounds` | rounds per arm, at most 9; default 3 |
 | `trace` | after the rounds, one diagnostic pass of the candidate with debug telemetry; default off |
@@ -101,12 +102,17 @@ measured a cell, the report also records the machine-invariant parity ratio (`pa
 `>= 100%` means Skippy is at least as fast as `llama-server` for both throughput and latency) and
 renders a per-lane parity summary in `nightly.md`.
 
-Opt-in JY machine bookings (`POST /v1/bookings`, `DELETE /v1/bookings/:id`, PR `#733`) are
-supported via `BOOK=true` (default `false`) in `scripts/inference-performance.py`, which tries
-`book_first_available` across a job's node pool with HTTP `409` failover and releases bookings on
-completion or cancellation. Before enabling `BOOK=true` in CI, verify that
-`JIANYANG_INFERENCE_SSH_KEY` maps to a JY person/`user_id` so a 30-minute session renewal never
-locks a job out of its own booking.
+Opt-in atomic JY machine bookings (`POST /v1/bookings`, `DELETE /v1/bookings/:id`) are supported
+via the `book` workflow input (default `false`, forwarded as `BOOK=true` to
+`scripts/inference-performance.py`, and also available on `inference-performance-nightly.yml`
+dispatches). When enabled, `book_first_available` sends one atomic `POST /v1/bookings` request
+with `require_available: true` targeting either the job's `nodes` pool or its hardware
+`selector` (plus optional `prefer_node` via `PREFER_NODE`, or `BOOK_FALLBACK_SIMILAR=true` on a
+single-node job with a `selector` to prefer the pinned host and fall back to any matching
+machine). The dispatched job is pinned to the returned `node`, its `booking_id` is persisted in
+`jobs.json`, and the booking is released on completion or cancellation. Before enabling `book`
+in CI, verify that `JIANYANG_INFERENCE_SSH_KEY` maps to a JY person/`user_id` so a 30-minute
+session renewal never locks a job out of its own booking.
 
 The night's log is the run summary and the `nightly-inference-performance-RUN-ATTEMPT`
 artifact, kept 90 days: `nightly.md`, and `nightly.json` with every lane's checks and cells.

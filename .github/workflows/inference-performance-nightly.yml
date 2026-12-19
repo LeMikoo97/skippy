@@ -10,6 +10,10 @@ on:
         description: Measure main against itself, an A/A noise run, so the next nightly compares with this commit.
         type: boolean
         default: false
+      book:
+        description: Reserve each lane's host atomically via JY POST /v1/bookings before dispatching and release it on completion or cancellation.
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -61,6 +65,7 @@ jobs:
       models: ${{ matrix.model }}
       nodes: ${{ matrix.nodes }}
       node_pool: ${{ matrix.node_pool }}
+      book: ${{ inputs.book || false }}
       servers: ${{ matrix.servers }}
       rounds: ${{ matrix.rounds }}
       trace: ${{ matrix.trace }}

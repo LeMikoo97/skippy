@@ -31,6 +31,10 @@ on:
         description: When true, dispatch one JY job targeting the comma-separated nodes list as a scheduler pool instead of one job per node.
         type: boolean
         default: false
+      book:
+        description: Reserve a target host atomically via JY POST /v1/bookings before dispatching and release it on completion or cancellation.
+        type: boolean
+        default: false
       servers:
         description: Comma-separated ci/inference-performance.json server ids. Empty runs the scenario's default servers.
         type: string
@@ -68,6 +72,10 @@ on:
         type: string
         default: ''
       node_pool:
+        type: boolean
+        default: false
+      book:
+        description: Reserve a target host atomically via JY POST /v1/bookings before dispatching and release it on completion or cancellation.
         type: boolean
         default: false
       servers:
@@ -128,6 +136,7 @@ jobs:
       - name: Measure every arm on each host
         env:
           JIANYANG_INFERENCE_SSH_KEY: ${{ secrets.JIANYANG_INFERENCE_SSH_KEY }}
+          BOOK: ${{ inputs.book }}
         run: just inference-performance-dispatch "$EVIDENCE"
       - name: Cancel outstanding JY jobs
         if: cancelled() || failure()
