@@ -632,6 +632,7 @@ if [[ "$LLAMA_STAGE_FULL_REPLAY" == "ON" ]]; then
     test-skippy-kv-cells-contiguous
     test-skippy-kv-page-export
     test-skippy-kv-rows-aligned
+    test-skippy-afmoe-cuda-kv-rows
     test-skippy-kv-place-together
     test-skippy-kv-release-compact
     test-skippy-task-pool
