@@ -1416,7 +1416,7 @@ unsafe extern "C" {
     pub fn skippy_model_kv_pool_cells(model: *const skippy_model) -> u32;
 }
 unsafe extern "C" {
-    #[doc = " @brief Reads used and total cells of a single unified attention pool, including resident prefixes.\n Returns false when the model has no single shared pool. Serialize this read with inference\n and all other operations that mutate the model's attention memory."]
+    #[doc = " @brief Reads aggregate used and total cells across the model's unified attention pools.\n Includes resident prefixes. Returns false when no shared attention pool is available.\n Serialize this read with any operation that mutates the model's attention memory."]
     pub fn skippy_model_shared_kv_usage(
         model: *const skippy_model,
         used: *mut u64,

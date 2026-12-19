@@ -417,8 +417,17 @@ fn cache_ram_budget_enables_stage_l2_with_disk_authority() {
     .unwrap()
     .expect("prefix cache should remain enabled");
 
-    assert!(kv.l2.is_some());
-    assert!(kv.l3.is_some());
+    let (l2, l3) = kv.tier_snapshots();
+    let l2 = l2.expect("configured L2 snapshot");
+    let l3 = l3.expect("configured L3 snapshot");
+    assert_eq!(l2.used_bytes, Some(0));
+    assert_eq!(l2.budget_bytes, 64 << 20);
+    assert_eq!((l2.hits, l2.misses, l2.bytes_read), (0, 0, None));
+    assert_eq!(l3.budget_bytes, 1 << 30);
+    assert_eq!(
+        (l3.hits, l3.misses, l3.bytes_read, l3.bytes_written),
+        (0, 0, Some(0), Some(0))
+    );
     let attrs = kv.attrs().into_iter().collect::<BTreeMap<_, _>>();
     assert_eq!(attrs["skippy.kv.l2.enabled"], serde_json::json!(true));
     assert_eq!(

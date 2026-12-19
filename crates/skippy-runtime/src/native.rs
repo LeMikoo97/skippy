@@ -300,7 +300,7 @@ impl StageModel {
             .then(|| unsafe { skippy_ffi::skippy_model_kv_pool_cells(self.inner.raw) })
     }
 
-    /// Observe the loaded model's single shared attention pool.
+    /// Observe aggregate occupancy across the loaded model's unified attention pools.
     ///
     /// # Safety
     /// The caller must serialize this read with inference and all other

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use skippy_runtime::ModelWorkload;
 
+use crate::kv_integration::KvStageIntegration;
 use crate::runtime_state::{RuntimeState, panic_recovery::lock_runtime};
 use crate::telemetry::now_unix_nanos;
 
@@ -21,10 +22,25 @@ pub struct SharedKvPoolSnapshot {
     pub captured_at_unix_nanos: i64,
 }
 
+/// Cache budget and cumulative observations for one tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheTierSnapshot {
+    pub used_bytes: Option<u64>,
+    pub budget_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes_read: Option<u64>,
+    pub bytes_written: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RuntimeMetricsSnapshot {
     pub captured_at_unix_nanos: i64,
     pub shared_kv_pool: Option<SharedKvPoolSnapshot>,
+    /// Host RAM cache for this stage, when enabled.
+    pub l2: Option<CacheTierSnapshot>,
+    /// Durable cache shared by stages on this node, when enabled.
+    pub l3: Option<CacheTierSnapshot>,
     pub active_requests: usize,
     pub waiting_requests: usize,
     /// Aggregate text generation output tokens per wall-clock second in the
@@ -42,6 +58,7 @@ pub struct RuntimeMetricsSnapshot {
 pub struct RuntimeMetricsSource {
     runtime: Weak<Mutex<RuntimeState>>,
     kv: Arc<Mutex<KvPoolMonitor>>,
+    cache: Option<Weak<KvStageIntegration>>,
     generation: Arc<GenerationConcurrencyController>,
     waiting_requests: Arc<AtomicUsize>,
     decode: Option<Arc<Mutex<DecodeRate>>>,
@@ -72,6 +89,7 @@ impl RuntimeMetricsSource {
         Self {
             runtime: Arc::downgrade(&backend.runtime),
             kv,
+            cache: backend.kv.as_ref().map(Arc::downgrade),
             generation: backend.generation_limit.clone(),
             waiting_requests: backend.generation_queue_depth.clone(),
             decode,
@@ -99,7 +117,15 @@ impl RuntimeMetricsSource {
                 now_unix_nanos(),
             )
         });
+        let (l2, l3) = self
+            .cache
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|cache| cache.tier_snapshots())
+            .unwrap_or_default();
         RuntimeMetricsSnapshot {
+            l2,
+            l3,
             captured_at_unix_nanos: now_unix_nanos(),
             shared_kv_pool,
             active_requests: self.generation.active_requests(),
