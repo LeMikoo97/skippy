@@ -56,7 +56,7 @@ use lifecycle::{
 };
 use serde_json::json;
 use skippy_inference_api::{InferenceError, InferenceResult};
-use skippy_protocol::binary::{StageReplyStats, WireReplyKind, recv_reply};
+use skippy_protocol::binary::{StageReplyStats, WireReplyKind};
 
 fn draft_fallback_budget(
     proposal_limit: usize,
@@ -157,14 +157,23 @@ impl StageOpenAiBackend {
         cache_stats: &mut GenerationCacheStats,
         result: InferenceResult<()>,
     ) -> InferenceResult<()> {
-        let cancelled = lifecycle_cancelled || is_cancelled_error(&result);
-        finish_generation_lifecycle(lifecycle, cancelled, result.is_ok() || cancelled);
-        if result.is_ok() {
+        let pre_stop_cancelled = lifecycle_cancelled || is_cancelled_error(&result);
+        if result.is_ok() && !pre_stop_cancelled {
             cache_stats.receipt =
                 self.finish_split_receipt_turn(request, session_key, inference_receipt_tokens);
         }
-        self.finish_embedded_generation_session(request, lane_pool, lane, &result, session_key)?;
-        result
+        let stop_result = self.finish_embedded_generation_session(
+            request,
+            lane_pool,
+            lane,
+            &result,
+            pre_stop_cancelled,
+            session_key,
+        );
+        let final_result = result.and(stop_result);
+        let cancelled = pre_stop_cancelled || is_cancelled_error(&final_result);
+        finish_generation_lifecycle(lifecycle, cancelled, final_result.is_ok() || cancelled);
+        final_result
     }
 }
 #[cfg(test)]
@@ -481,6 +490,203 @@ mod tests {
             Some(GenerationLifecycleObservation::Aborted(_))
         ));
 
+        let _peer = server.join().expect("mock downstream server");
+    }
+
+    #[test]
+    fn poll_cancelled_and_stop_ack_failed_split_sessions_retire_and_replace_lanes() {
+        use crate::binary_transport::WireCondition;
+        use crate::frontend::generation::{
+            EmbeddedStageZeroGeneration, GenerationCacheStats, InferenceCacheHints,
+            InferenceGenerationIds, PersistentStageLanePool, SplitDFlashHealth,
+        };
+        use crate::frontend::generation_receipt::{
+            GenerationLifecycleObservation, GenerationTermination,
+        };
+        use crate::frontend::inference_receipts::SampledTokens;
+        use crate::frontend::iteration_scheduler::IterationScheduler;
+        use crate::frontend::prefill::PrefillChunkPolicy;
+        use crate::frontend::speculative::SpeculativeDecodeConfig;
+        use crate::frontend::stage_execution::StageExecution;
+        use crate::runtime_state::RuntimeState;
+        use crate::telemetry::{Telemetry, TelemetryLevel};
+        use skippy_inference_api::CancellationToken;
+        use skippy_protocol::binary::{WireMessageKind, read_stage_message, send_ready};
+        use skippy_protocol::{PeerConfig, StageConfig};
+        use skippy_runtime::SamplingConfig;
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock downstream");
+        let config = StageConfig {
+            stage_id: "stage-0".to_string(),
+            stage_index: 0,
+            bind_addr: "127.0.0.1:0".to_string(),
+            downstream: Some(PeerConfig {
+                persistent_lane_marker: true,
+                stage_id: "stage-1".to_string(),
+                stage_index: 1,
+                endpoint: listener.local_addr().unwrap().to_string(),
+            }),
+            ..StageConfig::default()
+        };
+
+        let telemetry = Telemetry::new(None, 1, config.clone(), TelemetryLevel::Off);
+        let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(1)));
+        let iteration_scheduler =
+            IterationScheduler::new(runtime.clone(), &config, 1, true, None, telemetry.clone())
+                .expect("create iteration scheduler");
+
+        let (replacement_tx, replacement_rx) = mpsc::sync_channel(2);
+        let server = std::thread::spawn(move || {
+            let accept_lane = || {
+                let (mut stream, _) = listener.accept().expect("accept lane");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .expect("set read timeout");
+                send_ready(&mut stream).expect("send ready");
+                let mut marker = [0u8; 4];
+                stream.read_exact(&mut marker).expect("read lane marker");
+                assert_eq!(&marker, b"SPLN");
+                stream
+            };
+
+            let mut first = accept_lane();
+            let mut unexpected = [0u8; 16];
+            assert_eq!(
+                first
+                    .read(&mut unexpected)
+                    .expect("poll-cancelled lane must close without Stop"),
+                0
+            );
+
+            let mut second = accept_lane();
+            replacement_tx.send(()).expect("signal second lane ready");
+            let stop =
+                read_stage_message(&mut second, 0).expect("receive Stop on Ok(()) completion");
+            assert_eq!(stop.kind, WireMessageKind::Stop);
+            drop(second);
+
+            let third = accept_lane();
+            replacement_tx.send(()).expect("signal third lane ready");
+            third
+        });
+
+        let lane_pool = PersistentStageLanePool::new(&config, 1, 2, telemetry.clone())
+            .expect("create lane pool")
+            .expect("lane pool configured");
+        let ingress = Arc::new(RecordingLifecycleIngress::default());
+        let backend = silent_downstream_test_backend(
+            &config,
+            lane_pool.clone(),
+            ingress.clone(),
+            telemetry,
+            runtime,
+            iteration_scheduler,
+        );
+
+        let ids = InferenceGenerationIds::new_with_trust(
+            InferenceCacheHints::default(),
+            None,
+            false,
+            None,
+        );
+        let session_key = ids.session_id.to_string();
+        let execution = StageExecution::default();
+        let prefill_chunk_policy = PrefillChunkPolicy::Fixed { chunk_size: 64 };
+        let speculative = SpeculativeDecodeConfig::default();
+        let sampling = SamplingConfig::default();
+        let prompt_tokens = [101, 102];
+        let cancellation = CancellationToken::new();
+        let request = EmbeddedStageZeroGeneration {
+            execution: &execution,
+            config: &config,
+            prefill_chunk_policy: &prefill_chunk_policy,
+            activation_width: 0,
+            downstream_wire_condition: WireCondition::new(0.0, None).unwrap(),
+            prefill_reply_credit_limit: 0,
+            lane_pool: Some(lane_pool.clone()),
+            prediction_return: None,
+            draft: None,
+            speculative_window: 0,
+            adaptive_speculative_window: false,
+            ngram_max: 0,
+            speculative: &speculative,
+            native_mtp_enabled: false,
+            split_dflash_draft: None,
+            split_dflash_context_window: None,
+            split_dflash_downstream_bytes_per_token: 0,
+            split_dflash_health: SplitDFlashHealth::default(),
+            prompt_token_ids: &prompt_tokens,
+            recurrent_cache_prefix_token_ids: None,
+            max_tokens: 4,
+            sampling: &sampling,
+            chat_sampling_metadata: None,
+            hook_request: None,
+            hook_runtime: None,
+            cancellation: Some(&cancellation),
+            ids: &ids,
+        };
+
+        let first_lane = lane_pool.checkout(&ids).expect("checkout first lane");
+        let first_lane_id = first_lane.id;
+        let poll_cancel_lifecycle =
+            super::lifecycle::begin_generation_lifecycle(&backend, &request);
+        let mut cache_stats = GenerationCacheStats::default();
+        backend
+            .settle_embedded_generation(
+                &request,
+                &lane_pool,
+                first_lane,
+                poll_cancel_lifecycle,
+                true,
+                &session_key,
+                &SampledTokens::default(),
+                &mut cache_stats,
+                Ok(()),
+            )
+            .expect("poll-cancelled Ok(()) settles cleanly");
+        match ingress.observations.lock().unwrap().last() {
+            Some(GenerationLifecycleObservation::Finished(completion)) => {
+                assert_eq!(completion.termination, GenerationTermination::Cancelled);
+            }
+            other => panic!("expected Finished(Cancelled), got {other:?}"),
+        }
+
+        replacement_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replacement after poll-cancel");
+        let second_lane = lane_pool.checkout(&ids).expect("checkout second lane");
+        let second_lane_id = second_lane.id;
+        assert_ne!(second_lane_id, first_lane_id);
+
+        ingress.observations.lock().unwrap().clear();
+        let stop_fail_lifecycle = super::lifecycle::begin_generation_lifecycle(&backend, &request);
+        let stop_fail = backend.settle_embedded_generation(
+            &request,
+            &lane_pool,
+            second_lane,
+            stop_fail_lifecycle,
+            false,
+            &session_key,
+            &SampledTokens::default(),
+            &mut cache_stats,
+            Ok(()),
+        );
+        assert!(stop_fail.is_err(), "failed Stop/ACK must fail request");
+        assert!(matches!(
+            ingress.observations.lock().unwrap().last(),
+            Some(GenerationLifecycleObservation::Aborted(_))
+        ));
+
+        replacement_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background replacement after Stop/ACK failure");
+        let third_lane = lane_pool.checkout(&ids).expect("checkout third lane");
+        assert_ne!(third_lane.id, second_lane_id);
+        drop(third_lane);
         let _peer = server.join().expect("mock downstream server");
     }
 }

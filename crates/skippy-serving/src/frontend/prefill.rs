@@ -1,14 +1,13 @@
 use crate::frontend::generation::PhaseTimer;
-use crate::frontend::util::openai_io_error;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use skippy_inference_api::CancellationToken;
 use skippy_inference_api::InferenceError;
 use skippy_inference_api::InferenceResult;
 use skippy_protocol::binary::StageReplyStats;
 use skippy_protocol::binary::WireReplyKind;
-use skippy_protocol::binary::recv_reply;
 use std::net::TcpStream;
 
 pub(super) fn prefill_chunk_end(
@@ -372,6 +371,7 @@ pub(super) fn send_prefill_frames(
     credit_limit: usize,
     credits: &mut PrefillReplyCredits,
     chain_stats: &mut StageReplyStats,
+    cancellation: Option<&CancellationToken>,
     mut write: impl FnMut(
         &mut TcpStream,
         &skippy_protocol::binary::StageWireMessage,
@@ -379,28 +379,34 @@ pub(super) fn send_prefill_frames(
 ) -> InferenceResult<PrefillFramesSent> {
     let mut sent = PrefillFramesSent::default();
     for frame in frames {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(InferenceError::cancelled("request cancelled"));
+        }
         sent.activation_bytes = sent.activation_bytes.saturating_add(frame.activation.len());
         if credit_limit == 0 {
             let write_timer = PhaseTimer::start();
             write(&mut *downstream, frame)?;
             sent.write_ms += write_timer.elapsed_ms();
             let wait_timer = PhaseTimer::start();
-            let reply = recv_reply(&mut *downstream).map_err(openai_io_error)?;
+            let reply = crate::frontend::embedded_execution::receive_embedded_stage_reply(
+                &mut *downstream,
+                None,
+                WireReplyKind::Ack,
+                cancellation,
+            )?;
             sent.downstream_wait_ms += wait_timer.elapsed_ms();
-            if reply.kind != WireReplyKind::Ack {
-                return Err(InferenceError::backend(format!(
-                    "expected prefill ACK from downstream, got {:?}",
-                    reply.kind
-                )));
-            }
             chain_stats.merge(reply.stats);
             continue;
         }
         while credits.pending >= credit_limit {
             credits.credit_waits = credits.credit_waits.saturating_add(1);
             sent.credit_waits = sent.credit_waits.saturating_add(1);
-            let drained =
-                drain_one_embedded_prefill_reply(downstream, &mut credits.pending, chain_stats)?;
+            let drained = drain_one_embedded_prefill_reply(
+                downstream,
+                &mut credits.pending,
+                chain_stats,
+                cancellation,
+            )?;
             credits.deferred_drained = credits
                 .deferred_drained
                 .saturating_add(drained.drained_replies);
@@ -439,19 +445,19 @@ pub(super) fn drain_one_embedded_prefill_reply(
     downstream: &mut TcpStream,
     pending_prefill_replies: &mut usize,
     stats: &mut StageReplyStats,
+    cancellation: Option<&CancellationToken>,
 ) -> InferenceResult<EmbeddedPrefillDrain> {
     if *pending_prefill_replies == 0 {
         return Ok(EmbeddedPrefillDrain::default());
     }
     let wait_timer = PhaseTimer::start();
-    let reply = recv_reply(&mut *downstream).map_err(openai_io_error)?;
+    let reply = crate::frontend::embedded_execution::receive_embedded_stage_reply(
+        &mut *downstream,
+        None,
+        WireReplyKind::Ack,
+        cancellation,
+    )?;
     let downstream_wait_ms = wait_timer.elapsed_ms();
-    if reply.kind != WireReplyKind::Ack {
-        return Err(InferenceError::backend(format!(
-            "expected deferred prefill ACK from downstream, got {:?}",
-            reply.kind
-        )));
-    }
     stats.merge(reply.stats);
     *pending_prefill_replies = pending_prefill_replies.saturating_sub(1);
     Ok(EmbeddedPrefillDrain {
@@ -465,10 +471,16 @@ pub(super) fn drain_embedded_prefill_replies(
     downstream: &mut TcpStream,
     pending_prefill_replies: &mut usize,
     stats: &mut StageReplyStats,
+    cancellation: Option<&CancellationToken>,
 ) -> InferenceResult<EmbeddedPrefillDrain> {
     let mut drained = EmbeddedPrefillDrain::default();
     while *pending_prefill_replies > 0 {
-        let current = drain_one_embedded_prefill_reply(downstream, pending_prefill_replies, stats)?;
+        let current = drain_one_embedded_prefill_reply(
+            downstream,
+            pending_prefill_replies,
+            stats,
+            cancellation,
+        )?;
         drained.absorb(current);
     }
     Ok(drained)

@@ -467,7 +467,7 @@ impl StageOpenAiBackend {
                 .cancellation
                 .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
             {
-                return Err(InferenceError::backend("request cancelled"));
+                return Err(InferenceError::cancelled("request cancelled"));
             }
             if self.uses_scheduler_builtin_driver(&request) {
                 let model_generation_elapsed = self.run_scheduled_generation(
@@ -524,13 +524,13 @@ impl StageOpenAiBackend {
             Ok(())
         });
         let generation_succeeded = result.is_ok();
-        if generation_succeeded {
-            cache_stats.receipt =
-                self.finish_local_receipt_turn(&request, &session_id, &inference_receipt_tokens);
-        }
         let cancelled =
             receipt_cancelled || crate::frontend::generation_receipt::is_cancelled_error(&result);
         let completed = generation_succeeded || cancelled;
+        if generation_succeeded && !cancelled {
+            cache_stats.receipt =
+                self.finish_local_receipt_turn(&request, &session_id, &inference_receipt_tokens);
+        }
         if cancelled {
             lifecycle.mark_cancelled();
         }
@@ -821,7 +821,7 @@ impl StageOpenAiBackend {
                 .cancellation
                 .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
             {
-                return Err(InferenceError::backend("request cancelled"));
+                return Err(InferenceError::cancelled("request cancelled"));
             }
             current = predicted;
             decoded_tokens += 1;

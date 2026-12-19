@@ -1037,7 +1037,7 @@ impl IterationScheduler {
                     .shared
                     .commands
                     .try_send(SchedulerCommand::Cancel(id.to_string()));
-                return Err(InferenceError::backend("request cancelled"));
+                return Err(InferenceError::cancelled("request cancelled"));
             }
             match events.recv_timeout(CANCELLATION_POLL_INTERVAL) {
                 Ok(SchedulerEvent::Token { token, ack }) if stopped => {

@@ -191,11 +191,6 @@ impl EmbeddedPrefill<'_, '_> {
                 .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
             {
                 *lifecycle_cancelled = true;
-                drain_embedded_prefill_replies(
-                    downstream,
-                    &mut metrics.reply_credits.pending,
-                    &mut metrics.chain_cache_stats,
-                )?;
                 return Ok(None);
             }
             let chunk_size = prefill_planner.chunk_size_for(chunk_index, prefill_token_count);
@@ -231,6 +226,7 @@ impl EmbeddedPrefill<'_, '_> {
             downstream,
             &mut metrics.reply_credits.pending,
             &mut metrics.chain_cache_stats,
+            request.cancellation,
         )?;
         metrics.reply_credits.deferred_drained = metrics
             .reply_credits
@@ -462,6 +458,7 @@ impl EmbeddedPrefill<'_, '_> {
             request.prefill_reply_credit_limit,
             &mut metrics.reply_credits,
             &mut metrics.chain_cache_stats,
+            request.cancellation,
             |downstream, frame| {
                 let write_started = PhaseTimer::start().start_unix_nanos;
                 crate::frontend::backend::write_downstream_or_emit_forward_error(
@@ -559,6 +556,12 @@ impl EmbeddedPrefill<'_, '_> {
         metrics: &mut EmbeddedPrefillMetrics,
     ) -> InferenceResult<()> {
         let request = self.request;
+        if request
+            .cancellation
+            .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
+        {
+            return Err(InferenceError::cancelled("request cancelled"));
+        }
         let lane_pool = self.lane_pool;
         let session_key = self.session_key;
         let request_id = request.ids.request_id;
@@ -585,13 +588,12 @@ impl EmbeddedPrefill<'_, '_> {
             },
         )
         .map_err(openai_io_error)?;
-        let reply = recv_reply(&mut *downstream).map_err(openai_io_error)?;
-        if reply.kind != WireReplyKind::Ack {
-            return Err(InferenceError::backend(format!(
-                "expected generation config ACK from downstream, got {:?}",
-                reply.kind
-            )));
-        }
+        let reply = crate::frontend::embedded_execution::receive_embedded_stage_reply(
+            &mut *downstream,
+            None,
+            WireReplyKind::Ack,
+            request.cancellation,
+        )?;
         metrics.chain_cache_stats.merge(reply.stats);
         lane_pool.observe_prefill_transport(
             &metrics.chain_cache_stats,

@@ -227,7 +227,7 @@ impl StreamEventSender {
             Err(TrySendError::Closed(_)) => {
                 self.emit_lane_freed("receiver_dropped", "in_flight");
                 self.mark_receiver_unreachable(context);
-                return Err(InferenceError::backend("stream receiver dropped"));
+                return Err(InferenceError::cancelled("stream receiver dropped"));
             }
         };
         let cancellation = context.cancellation_token();
@@ -245,7 +245,7 @@ impl StreamEventSender {
                     Err(_) => {
                         self.emit_lane_freed("receiver_dropped", "in_flight");
                         self.mark_receiver_unreachable(context);
-                        Err(InferenceError::backend("stream receiver dropped"))
+                        Err(InferenceError::cancelled("stream receiver dropped"))
                     }
                 },
                 () = sleep => {
@@ -1247,7 +1247,7 @@ impl StageOpenAiBackend {
                 ids,
                 |chunk| {
                     if context.is_cancelled() {
-                        return Err(InferenceError::backend("stream receiver cancelled"));
+                        return Err(request_cancelled_error());
                     }
                     let events = if let Some(parser) = chat_stream_parser.as_mut() {
                         parser.push_delta(chunk)?

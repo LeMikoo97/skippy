@@ -98,7 +98,10 @@ impl StageOpenAiBackend {
                     frontend_request_id: finalization.frontend_request_id,
                 })
             }
-            None => Ok(()),
+            None => {
+                config.receipt_unavailable(finalization.request_id, finalization.session_id);
+                Ok(())
+            }
         }
     }
 

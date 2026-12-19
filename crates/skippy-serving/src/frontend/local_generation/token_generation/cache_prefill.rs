@@ -242,7 +242,7 @@ impl StageOpenAiBackend {
             .cancellation
             .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
         {
-            return Err(InferenceError::backend("request cancelled"));
+            return Err(InferenceError::cancelled("request cancelled"));
         }
         let prepared_restore = self
             .kv
