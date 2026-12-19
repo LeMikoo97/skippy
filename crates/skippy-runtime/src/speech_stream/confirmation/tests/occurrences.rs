@@ -50,6 +50,7 @@ fn captured_prefix() -> ConfirmedPrefix {
                 text: text.into(),
                 canonical: canonical.map(str::to_string),
                 observed,
+                audio_end: None,
             })
             .collect(),
     }

@@ -171,9 +171,6 @@ pub struct SpeechStream {
     confirmed: Vec<String>,
     /// How many of `confirmed` lie in `buffer`, rather than trimmed audio.
     confirmed_in_buffer: usize,
-    /// Absolute sample end of the confirmed audio still tracked in
-    /// `confirmed_prefix`, or `None` when no timed confirmed audio is tracked.
-    confirmed_audio_end: Option<u64>,
     /// Current-window alignment ownership, independent of immutable output.
     confirmed_prefix: ConfirmedPrefix,
     /// The previous pass's words after the confirmed ones.
@@ -206,7 +203,6 @@ impl SpeechStream {
             speech_started_at: None,
             confirmed: Vec::new(),
             confirmed_in_buffer: 0,
-            confirmed_audio_end: None,
             confirmed_prefix: ConfirmedPrefix::default(),
             pending: Vec::new(),
             held: Vec::new(),
@@ -445,7 +441,9 @@ impl SpeechStream {
         }
         let segments = self.transcribe_window(&self.buffer, transcribe)?;
         let words = segments.iter().flatten().cloned().collect::<Vec<_>>();
-        let alignment = self.reconcile_prefix(&words, self.buffer_start);
+        let word_ends =
+            self.segment_word_ends(&segments, self.buffer_start, self.buffer.len() as u64);
+        let alignment = self.reconcile_prefix(&words, &word_ends, self.buffer_start);
         let boundary = alignment.boundary();
         if boundary != self.confirmed_in_buffer {
             // A revised hypothesis can omit already confirmed words. Keep
@@ -483,15 +481,11 @@ impl SpeechStream {
         };
         let (newly_confirmed, pending) = tail.split_at(agreed);
         self.pending = pending.to_vec();
-        self.confirm(newly_confirmed.to_vec(), events);
-        if alignment.is_aligned() || agreed > 0 {
-            self.update_confirmed_audio_end(
-                &segments,
-                boundary + agreed,
-                self.buffer_start,
-                alignment.is_aligned(),
-            );
-        }
+        self.confirm_timed(
+            newly_confirmed.to_vec(),
+            &word_ends[boundary..boundary + agreed],
+            events,
+        );
 
         let buffer_ms = self.buffer.len() as u64 / SAMPLES_PER_MS;
         // A bound configured above the window must still settle the
@@ -504,16 +498,7 @@ impl SpeechStream {
             // words whose audio is retained keep their ownership, so a later
             // pass cannot confirm them a second time.
             let pending = std::mem::take(&mut self.pending);
-            let confirmed_pending = !pending.is_empty();
-            self.confirm(pending, events);
-            if confirmed_pending {
-                self.update_confirmed_audio_end(
-                    &segments,
-                    words.len(),
-                    self.buffer_start,
-                    alignment.is_aligned(),
-                );
-            }
+            self.confirm_timed(pending, &word_ends[boundary + agreed..], events);
             self.held.clear();
             let retain_ms = u64::from(self.config.max_buffer_ms)
                 .min(WHISPER_WINDOW_MS.saturating_sub(u64::from(self.config.step_ms)));
@@ -521,12 +506,16 @@ impl SpeechStream {
             let drop = self.buffer.len() as u64 - retain;
             self.buffer_start += drop;
             self.buffer.drain(0..drop as usize);
-            self.release_dropped_ownership(
-                &segments,
-                drop / SAMPLES_PER_MS,
-                alignment.is_aligned(),
-            );
-            self.speech_started_at = None;
+            self.release_dropped_ownership(&word_ends, alignment, words.len() - boundary);
+            if self.buffer.is_empty() {
+                self.buffer_has_speech = false;
+                self.speech_started_at = None;
+            } else {
+                self.speech_started_at = Some(
+                    self.speech_started_at
+                        .map_or(self.buffer_start, |first| first.max(self.buffer_start)),
+                );
+            }
         } else if !self.whole_windows
             && buffer_ms > u64::from(self.config.trim_after_ms)
             && alignment.is_aligned()
@@ -538,23 +527,37 @@ impl SpeechStream {
     }
 
     #[must_use]
-    fn reconcile_prefix(&mut self, words: &[String], window_start: u64) -> PrefixAlignment {
+    fn reconcile_prefix(
+        &mut self,
+        words: &[String],
+        word_ends: &[Option<u64>],
+        window_start: u64,
+    ) -> PrefixAlignment {
         let canonical = &self.confirmed[self.confirmed.len() - self.confirmed_in_buffer..];
-        if let Some(boundary) =
-            self.confirmed_prefix
-                .align_with_pending(words, &self.pending, canonical)
-        {
+        if let Some(boundary) = self.confirmed_prefix.align_with_pending_timed(
+            words,
+            &self.pending,
+            canonical,
+            word_ends,
+        ) {
             return PrefixAlignment::Aligned(boundary);
         }
         let retention = self.confirmed_audio_retention(window_start);
-        match self
-            .confirmed_prefix
-            .unsupported_boundary(words, &self.pending, retention)
-        {
-            UnsupportedBoundary::Retained(boundary) => PrefixAlignment::Unaligned(boundary),
-            UnsupportedBoundary::Evicted => {
-                self.confirmed_in_buffer = 0;
-                self.confirmed_audio_end = None;
+        match self.confirmed_prefix.unsupported_boundary_timed(
+            words,
+            &self.pending,
+            word_ends,
+            retention,
+        ) {
+            UnsupportedBoundary::Retained {
+                boundary,
+                evicted_owners,
+            } => {
+                self.confirmed_in_buffer -= evicted_owners;
+                PrefixAlignment::Unaligned(boundary)
+            }
+            UnsupportedBoundary::Evicted { evicted_owners } => {
+                self.confirmed_in_buffer -= evicted_owners;
                 PrefixAlignment::Aligned(0)
             }
         }
@@ -562,89 +565,69 @@ impl SpeechStream {
 
     #[must_use]
     fn confirmed_audio_retention(&self, window_start: u64) -> ConfirmedAudioRetention {
-        match self.confirmed_audio_end {
-            Some(end) if window_start >= end => ConfirmedAudioRetention::Evicted,
-            Some(_) | None => ConfirmedAudioRetention::InWindow,
+        if self.whole_windows {
+            ConfirmedAudioRetention::InWindow
+        } else {
+            ConfirmedAudioRetention::WindowStart(window_start)
         }
     }
 
     #[must_use]
-    fn confirmed_words_end(
+    fn segment_word_ends(
         &self,
         segments: &[SegmentWords],
-        word_count: usize,
         window_start: u64,
-    ) -> Option<u64> {
-        if self.whole_windows || word_count == 0 {
-            return None;
+        window_samples: u64,
+    ) -> Vec<Option<u64>> {
+        let total_words = segments.iter().map(|segment| segment.words.len()).sum();
+        if self.whole_windows {
+            return vec![None; total_words];
         }
-        let mut seen = 0;
-        let mut max_end_ms: Option<u64> = None;
+        let window_end = window_start.saturating_add(window_samples);
+        let mut ends = Vec::with_capacity(total_words);
+        let mut previous_end_ms = 0i64;
+        let mut monotonic = true;
         for segment in segments {
-            if segment.end_ms > 0 {
-                let end_ms = segment.end_ms as u64;
-                max_end_ms = Some(max_end_ms.map_or(end_ms, |prev| prev.max(end_ms)));
-            }
-            seen += segment.words.len();
-            if seen >= word_count {
-                break;
-            }
+            let end = if monotonic && segment.end_ms > 0 && segment.end_ms >= previous_end_ms {
+                previous_end_ms = segment.end_ms;
+                let samples = (segment.end_ms as u64)
+                    .saturating_mul(SAMPLES_PER_MS)
+                    .min(window_samples);
+                window_start.saturating_add(samples)
+            } else {
+                monotonic = false;
+                window_end
+            };
+            ends.resize(ends.len() + segment.words.len(), Some(end));
         }
-        max_end_ms.and_then(|end_ms| {
-            end_ms
-                .checked_mul(SAMPLES_PER_MS)
-                .and_then(|samples| window_start.checked_add(samples))
-        })
-    }
-
-    fn update_confirmed_audio_end(
-        &mut self,
-        segments: &[SegmentWords],
-        word_count: usize,
-        window_start: u64,
-        aligned: bool,
-    ) {
-        if self.confirmed_in_buffer == 0 {
-            self.confirmed_audio_end = None;
-            return;
-        }
-        let Some(end) = self.confirmed_words_end(segments, word_count, window_start) else {
-            return;
-        };
-        if aligned && self.confirmed_prefix.all_owners_observed() {
-            self.confirmed_audio_end = Some(end);
-        } else {
-            self.confirmed_audio_end = Some(
-                self.confirmed_audio_end
-                    .map_or(end, |previous| previous.max(end)),
-            );
-        }
+        ends
     }
 
     /// Releases ownership of confirmed words whose audio an overflow dropped.
     /// A segment that reaches into the retained audio keeps its words owned.
-    /// Without a supported alignment no word can be placed in the audio, so
-    /// every owner is released.
     fn release_dropped_ownership(
         &mut self,
-        segments: &[SegmentWords],
-        drop_ms: u64,
-        aligned: bool,
+        word_ends: &[Option<u64>],
+        alignment: PrefixAlignment,
+        new_words: usize,
     ) {
-        if !aligned {
-            self.confirmed_in_buffer = 0;
-            self.confirmed_prefix.clear();
-            self.confirmed_audio_end = None;
-            return;
-        }
-        let dropped_words = segments
+        let dropped_words = word_ends
             .iter()
-            .take_while(|segment| segment.end_ms <= drop_ms as i64)
-            .map(|segment| segment.words.len())
-            .sum();
-        self.confirmed_in_buffer -= self.confirmed_prefix.trim(dropped_words);
-        if self.confirmed_in_buffer == 0 {
-            self.confirmed_audio_end = None;
+            .take_while(|end| end.is_some_and(|end| end <= self.buffer_start))
+            .count();
+        match alignment {
+            PrefixAlignment::Aligned(_) => {
+                self.confirmed_in_buffer -= self.confirmed_prefix.trim(dropped_words);
+            }
+            PrefixAlignment::Unaligned(boundary) => {
+                let retention = self.confirmed_audio_retention(self.buffer_start);
+                self.confirmed_in_buffer -= self.confirmed_prefix.trim_unaligned(
+                    boundary,
+                    new_words,
+                    dropped_words,
+                    retention,
+                );
+            }
         }
     }
 
@@ -698,9 +681,6 @@ impl SpeechStream {
         self.buffer.drain(..samples as usize);
         self.buffer_start += samples;
         self.confirmed_in_buffer -= self.confirmed_prefix.trim(cut_words);
-        if self.confirmed_in_buffer == 0 {
-            self.confirmed_audio_end = None;
-        }
     }
 
     /// Finalizes the turn with one pass over the newest window.
@@ -731,11 +711,9 @@ impl SpeechStream {
                 .buffer
                 .len()
                 .saturating_sub((WHISPER_WINDOW_MS * SAMPLES_PER_MS) as usize);
-            let words = self
-                .transcribe_window(&self.buffer[tail..], transcribe)?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
+            let window_len = self.buffer.len() - tail;
+            let segments = self.transcribe_window(&self.buffer[tail..], transcribe)?;
+            let words = segments.iter().flatten().cloned().collect::<Vec<_>>();
             if words.is_empty() {
                 // The final pass can judge known speech silent (merged
                 // words, a dropped segment). Keep what earlier passes
@@ -746,9 +724,12 @@ impl SpeechStream {
                 self.confirm(held, events);
             } else {
                 let window_start = self.buffer_start + tail as u64;
-                let boundary = self.reconcile_prefix(&words, window_start).boundary();
+                let word_ends = self.segment_word_ends(&segments, window_start, window_len as u64);
+                let boundary = self
+                    .reconcile_prefix(&words, &word_ends, window_start)
+                    .boundary();
                 let rest = words[boundary..].to_vec();
-                self.confirm(rest, events);
+                self.confirm_timed(rest, &word_ends[boundary..], events);
             }
         }
         Ok(())
@@ -760,7 +741,6 @@ impl SpeechStream {
         self.buffer.clear();
         self.buffer_has_speech = false;
         self.confirmed_in_buffer = 0;
-        self.confirmed_audio_end = None;
         self.confirmed_prefix.clear();
         self.pending.clear();
         self.held.clear();
@@ -770,11 +750,12 @@ impl SpeechStream {
     /// Clears the turn's audio, ownership, and reporting state.
     fn reset_turn(&mut self) {
         self.in_turn = false;
+        self.buffer_start = self.received;
         self.buffer.clear();
         self.buffer_has_speech = false;
+        self.preroll.clear();
         self.confirmed.clear();
         self.confirmed_in_buffer = 0;
-        self.confirmed_audio_end = None;
         self.confirmed_prefix.clear();
         self.pending.clear();
         self.held.clear();
@@ -786,6 +767,16 @@ impl SpeechStream {
 
     /// Confirms new words and reports them as deltas.
     fn confirm(&mut self, words: Vec<String>, events: &mut Vec<SpeechStreamEvent>) {
+        let ends = vec![None; words.len()];
+        self.confirm_timed(words, &ends, events);
+    }
+
+    fn confirm_timed(
+        &mut self,
+        words: Vec<String>,
+        ends: &[Option<u64>],
+        events: &mut Vec<SpeechStreamEvent>,
+    ) {
         if words.is_empty() {
             return;
         }
@@ -794,7 +785,7 @@ impl SpeechStream {
             text.insert(0, ' ');
         }
         self.confirmed_in_buffer += words.len();
-        self.confirmed_prefix.append(&words);
+        self.confirmed_prefix.append_timed(&words, ends);
         self.confirmed.extend(words);
         events.push(SpeechStreamEvent::Delta {
             turn: self.turn,

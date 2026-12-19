@@ -320,3 +320,159 @@ fn new_speech_survives_after_an_overflow_advances_past_an_omitted_prefix() {
     events.extend(done);
     assert_eq!(deltas(&events).concat(), "A B fresh words today");
 }
+
+/// An overflow on an unaligned prefix does not reconfirm words in retained audio.
+#[test]
+fn unaligned_overflow_retains_confirmed_ownership_for_surviving_audio() {
+    for (max_buffer_ms, next_pass, expected_transcript) in [
+        (
+            3_500,
+            vec![(400, " Beta"), (3_400, " fresh words")],
+            "Alpha fresh words",
+        ),
+        (
+            3_500,
+            vec![(400, " Alpha"), (3_400, " fresh words")],
+            "Alpha fresh words",
+        ),
+        (
+            2_500,
+            vec![(2_400, " fresh words"), (2_900, " today")],
+            "Alpha fresh words today",
+        ),
+    ] {
+        let mut script = Script::new(vec![
+            vec![(900, " Alpha")],
+            vec![(900, " Alpha")],
+            vec![(900, " Beta"), (2_900, " fresh words")],
+            vec![(900, " Beta"), (3_900, " fresh words")],
+            next_pass,
+        ]);
+        let mut transcribe = |s: &[f32], o: &TranscriptionOptions| script.transcribe(s, o);
+        let mut stream = SpeechStream::new(SpeechStreamConfig {
+            trim_after_ms: 1_500,
+            max_buffer_ms,
+            ..manual()
+        });
+        let mut events = Vec::new();
+        for _ in 0..4 {
+            events.extend(stream.push(&loud(1_000), &mut transcribe).unwrap());
+        }
+        assert_eq!(deltas(&events).concat(), "Alpha fresh words");
+        let done = stream.commit(&mut transcribe).unwrap();
+        assert_eq!(
+            done.last(),
+            Some(&SpeechStreamEvent::Completed {
+                turn: 0,
+                transcript: expected_transcript.into(),
+            })
+        );
+        events.extend(done);
+        assert_eq!(deltas(&events).concat(), expected_transcript);
+    }
+}
+
+/// Future-padded, zero-duration, negative, and merged unconfirmed segment ends still evict vanished audio.
+#[test]
+fn degenerate_and_merged_segment_timestamps_evict_once_confirmed_window_leaves() {
+    for initial_end_ms in [30_000, i64::MAX, 0, -50] {
+        let mut script = Script::new(vec![
+            vec![(initial_end_ms, " A B")],
+            vec![(initial_end_ms, " A B")],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![(3_500, " fresh words")],
+            vec![(2_500, " fresh words"), (3_400, " today")],
+        ]);
+        let mut transcribe = |s: &[f32], o: &TranscriptionOptions| script.transcribe(s, o);
+        let mut stream = SpeechStream::new(SpeechStreamConfig {
+            trim_after_ms: 1_500,
+            max_buffer_ms: 3_500,
+            ..manual()
+        });
+        let mut events = Vec::new();
+        for _ in 0..7 {
+            events.extend(stream.push(&loud(1_000), &mut transcribe).unwrap());
+        }
+        events.extend(stream.commit(&mut transcribe).unwrap());
+        assert_eq!(
+            deltas(&events).concat(),
+            "A B fresh words today",
+            "initial_end_ms={initial_end_ms}"
+        );
+    }
+
+    let mut merged = Script::new(vec![
+        vec![(900, " A B")],
+        vec![(900, " A B")],
+        vec![(900, " A B")],
+        vec![(900, " A B")],
+        vec![(900, " A B")],
+        vec![(900, " A B")],
+        vec![(28_000, " A B flesh")],
+        vec![(29_000, " fresh words today")],
+    ]);
+    let mut transcribe = |s: &[f32], o: &TranscriptionOptions| merged.transcribe(s, o);
+    let mut stream = SpeechStream::new(SpeechStreamConfig {
+        step_ms: 4_000,
+        ..manual()
+    });
+    let mut events = Vec::new();
+    for _ in 0..8 {
+        events.extend(stream.push(&loud(4_000), &mut transcribe).unwrap());
+    }
+    assert_eq!(deltas(&events).concat(), "A B fresh words today");
+}
+
+/// Partial eviction across segments drops only the evicted segment's vanished prefix.
+#[test]
+fn partial_eviction_across_segments_preserves_new_speech_after_in_window_revision() {
+    let mut script = Script::new(vec![
+        vec![(900, " Alpha Beta C")],
+        vec![(900, " Alpha Beta C"), (5_500, " Gamma")],
+        vec![(5_500, " Alpha Beta C Gamma")],
+        vec![(5_500, " Alpha Beta C Gamma")],
+        vec![(5_500, " Alpha Beta C Gamma")],
+        vec![(5_500, " Alpha Beta C Gamma")],
+        vec![(5_500, " Alpha Beta C Gamma")],
+        vec![(3_500, " Gemma"), (29_000, " fresh words today")],
+    ]);
+    let mut transcribe = |s: &[f32], o: &TranscriptionOptions| script.transcribe(s, o);
+    let mut stream = SpeechStream::new(SpeechStreamConfig {
+        step_ms: 4_000,
+        ..manual()
+    });
+    let mut events = Vec::new();
+    for _ in 0..8 {
+        events.extend(stream.push(&loud(4_000), &mut transcribe).unwrap());
+    }
+    assert_eq!(
+        deltas(&events).concat(),
+        "Alpha Beta C Gamma fresh words today"
+    );
+}
+
+/// An empty-output overflow does not freeze initial confirmation on later speech.
+#[test]
+fn an_unconfirmed_overflow_does_not_freeze_later_streaming_confirmation() {
+    let mut script = Script::new(vec![
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![(4_500, " hello world")],
+        vec![(5_500, " hello world")],
+    ]);
+    let mut transcribe = |s: &[f32], o: &TranscriptionOptions| script.transcribe(s, o);
+    let mut stream = SpeechStream::new(SpeechStreamConfig {
+        max_buffer_ms: 3_500,
+        ..manual()
+    });
+    let mut events = Vec::new();
+    for _ in 0..6 {
+        events.extend(stream.push(&loud(1_000), &mut transcribe).unwrap());
+    }
+    assert_eq!(deltas(&events), ["hello world"]);
+}

@@ -5,11 +5,11 @@
 
 use super::same_word;
 
-/// Whether the audio backing the confirmed prefix still overlaps the active
-/// transcription window.
+/// Audio window position against which confirmed anchors check eviction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConfirmedAudioRetention {
     InWindow,
+    WindowStart(u64),
     Evicted,
 }
 
@@ -17,11 +17,15 @@ pub(super) enum ConfirmedAudioRetention {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UnsupportedBoundary {
     /// Confirmed audio remains in the window or an omitted anchor recovered;
-    /// skip the prefix up to this word index without releasing ownership.
-    Retained(usize),
+    /// skip the prefix up to `boundary` after releasing `evicted_owners`
+    /// leading owners whose audio already left the window.
+    Retained {
+        boundary: usize,
+        evicted_owners: usize,
+    },
     /// Confirmed audio left the window and no anchor reappeared; vanished
     /// ownership was cleared so new speech starts at index 0.
-    Evicted,
+    Evicted { evicted_owners: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +34,8 @@ struct Anchor {
     /// The immutable emitted spelling. Hypothesis-only insertions own none.
     canonical: Option<String>,
     observed: bool,
+    /// Absolute sample end of the audio backing this anchor, when timed.
+    audio_end: Option<u64>,
 }
 
 impl Anchor {
@@ -40,6 +46,17 @@ impl Anchor {
                 .canonical
                 .as_ref()
                 .is_some_and(|text| same_word(text, word))
+    }
+
+    #[must_use]
+    fn is_evicted(&self, retention: ConfirmedAudioRetention) -> bool {
+        match retention {
+            ConfirmedAudioRetention::InWindow => false,
+            ConfirmedAudioRetention::WindowStart(start) => {
+                self.audio_end.is_some_and(|end| start >= end)
+            }
+            ConfirmedAudioRetention::Evicted => true,
+        }
     }
 }
 
@@ -52,12 +69,21 @@ pub(super) struct ConfirmedPrefix {
 }
 
 impl ConfirmedPrefix {
+    #[cfg(test)]
     pub(super) fn append(&mut self, words: &[String]) {
-        self.anchors.extend(words.iter().map(|text| Anchor {
-            text: text.clone(),
-            canonical: Some(text.clone()),
-            observed: true,
-        }));
+        let ends = vec![None; words.len()];
+        self.append_timed(words, &ends);
+    }
+
+    pub(super) fn append_timed(&mut self, words: &[String], ends: &[Option<u64>]) {
+        debug_assert_eq!(words.len(), ends.len());
+        self.anchors
+            .extend(words.iter().zip(ends).map(|(text, &audio_end)| Anchor {
+                text: text.clone(),
+                canonical: Some(text.clone()),
+                observed: true,
+                audio_end,
+            }));
         self.observed_words += words.len();
     }
 
@@ -71,15 +97,17 @@ impl ConfirmedPrefix {
     }
 
     #[must_use]
-    pub(super) fn all_owners_observed(&self) -> bool {
+    fn canonical_count(&self) -> usize {
         self.anchors
             .iter()
-            .all(|anchor| anchor.canonical.is_none() || anchor.observed)
+            .filter(|anchor| anchor.canonical.is_some())
+            .count()
     }
 
     /// Recover a supported prefix without making uncertain audio trimmable.
-    /// When the confirmed audio has left the active window and no anchor
-    /// reappears, clear vanished ownership so new speech starts at index 0.
+    /// Leading anchors whose audio has left the active window are released
+    /// when no anchor reappears, clearing vanished ownership once all leave.
+    #[cfg(test)]
     #[must_use]
     pub(super) fn unsupported_boundary(
         &mut self,
@@ -87,18 +115,57 @@ impl ConfirmedPrefix {
         pending: &[String],
         retention: ConfirmedAudioRetention,
     ) -> UnsupportedBoundary {
+        let ends = vec![None; words.len()];
+        self.unsupported_boundary_timed(words, pending, &ends, retention)
+    }
+
+    #[must_use]
+    pub(super) fn unsupported_boundary_timed(
+        &mut self,
+        words: &[String],
+        pending: &[String],
+        word_ends: &[Option<u64>],
+        retention: ConfirmedAudioRetention,
+    ) -> UnsupportedBoundary {
         if let Some(alignment) = self.recovered_alignment(words, pending) {
-            self.anchors = self.aligned_anchors(words, &alignment.cells, alignment.end);
+            self.anchors = self.aligned_anchors(words, &alignment.cells, alignment.end, word_ends);
             self.observed_words = alignment.end;
-            return UnsupportedBoundary::Retained(alignment.end);
+            return UnsupportedBoundary::Retained {
+                boundary: alignment.end,
+                evicted_owners: 0,
+            };
         }
-        if retention == ConfirmedAudioRetention::Evicted {
+        let evicted_anchors = self
+            .anchors
+            .iter()
+            .take_while(|anchor| anchor.is_evicted(retention))
+            .count();
+        if retention == ConfirmedAudioRetention::Evicted
+            || (!self.anchors.is_empty() && evicted_anchors == self.anchors.len())
+        {
+            let evicted_owners = self.canonical_count();
             self.clear();
-            return UnsupportedBoundary::Evicted;
+            return UnsupportedBoundary::Evicted { evicted_owners };
+        }
+        let mut evicted_owners = 0;
+        if evicted_anchors > 0 {
+            let mut evicted_observed = 0;
+            for anchor in self.anchors.drain(..evicted_anchors) {
+                evicted_owners += usize::from(anchor.canonical.is_some());
+                evicted_observed += usize::from(anchor.observed);
+            }
+            let remaining_observed = self.anchors.iter().filter(|a| a.observed).count();
+            self.observed_words = self
+                .observed_words
+                .saturating_sub(evicted_observed)
+                .min(remaining_observed);
         }
         let boundary = self.observed_len().min(words.len());
         if pending.is_empty() {
-            return UnsupportedBoundary::Retained(boundary);
+            return UnsupportedBoundary::Retained {
+                boundary,
+                evicted_owners,
+            };
         }
         let (end, support) = (0..=boundary)
             .map(|end| {
@@ -114,7 +181,10 @@ impl ConfirmedPrefix {
         if support > 0 && end < boundary {
             self.observed_words = end;
         }
-        UnsupportedBoundary::Retained(end)
+        UnsupportedBoundary::Retained {
+            boundary: end,
+            evicted_owners,
+        }
     }
 
     /// A vanished confirmed prefix can leave the previous unconfirmed tail at
@@ -122,14 +192,26 @@ impl ConfirmedPrefix {
     /// when its leading agreement exceeds the exact support in both confirmed
     /// prefix alignments. An omitted start does not erase that evidence. Equal
     /// support is ambiguous, especially for genuine repeated phrases.
+    #[cfg(test)]
     pub(super) fn align_with_pending(
         &mut self,
         words: &[String],
         pending: &[String],
         canonical: &[String],
     ) -> Option<usize> {
+        let ends = vec![None; words.len()];
+        self.align_with_pending_timed(words, pending, canonical, &ends)
+    }
+
+    pub(super) fn align_with_pending_timed(
+        &mut self,
+        words: &[String],
+        pending: &[String],
+        canonical: &[String],
+        word_ends: &[Option<u64>],
+    ) -> Option<usize> {
         if pending.is_empty() {
-            return self.align(words);
+            return self.align_pending(words, &[], word_ends);
         }
         let pending_support = pending
             .iter()
@@ -137,10 +219,11 @@ impl ConfirmedPrefix {
             .take_while(|(a, b)| same_word(a, b))
             .count();
         if pending_support == 0 {
-            return self.align_pending(words, pending);
+            return self.align_pending(words, pending, word_ends);
         }
+        let canonical_ends = vec![None; canonical.len()];
         let mut canonical_prefix = Self::default();
-        canonical_prefix.append(canonical);
+        canonical_prefix.append_timed(canonical, &canonical_ends);
         let confirmed_support = self
             .alignment_support(words, pending)
             .max(canonical_prefix.alignment_support(words, pending));
@@ -152,25 +235,32 @@ impl ConfirmedPrefix {
             self.observed_words = 0;
             return Some(0);
         }
-        self.align_pending(words, pending)
+        self.align_pending(words, pending, word_ends)
     }
 
     /// Consume only a supported prefix. Missing anchors can recover either
     /// their canonical or latest observed spelling, or remain absent. They
     /// cannot consume an unrelated new tail word
     /// as a fresh substitution. Observed anchors may revise their spelling.
+    #[cfg(test)]
     pub(super) fn align(&mut self, words: &[String]) -> Option<usize> {
-        self.align_pending(words, &[])
+        let ends = vec![None; words.len()];
+        self.align_pending(words, &[], &ends)
     }
 
     /// Consumes a supported prefix against the anchors and updates ownership.
-    fn align_pending(&mut self, words: &[String], pending: &[String]) -> Option<usize> {
+    fn align_pending(
+        &mut self,
+        words: &[String],
+        pending: &[String],
+        word_ends: &[Option<u64>],
+    ) -> Option<usize> {
         if self.anchors.is_empty() {
             self.observed_words = 0;
             return Some(0);
         }
         let alignment = self.alignment(words, pending, None)?;
-        self.anchors = self.aligned_anchors(words, &alignment.cells, alignment.end);
+        self.anchors = self.aligned_anchors(words, &alignment.cells, alignment.end, word_ends);
         self.observed_words = alignment.end;
         Some(alignment.end)
     }
@@ -218,7 +308,8 @@ impl ConfirmedPrefix {
         cells: &[Option<Cell>],
         end: usize,
     ) -> bool {
-        self.aligned_anchors(words, cells, end)
+        let ends = vec![None; end];
+        self.aligned_anchors(words, cells, end, &ends)
             .iter()
             .any(|anchor| {
                 !anchor.observed
@@ -372,6 +463,69 @@ impl ConfirmedPrefix {
             .count()
     }
 
+    /// Releases dropped audio ownership after an overflow on an unaligned pass,
+    /// preserving retained newly confirmed words and any in-window old prefix.
+    #[must_use]
+    pub(super) fn trim_unaligned(
+        &mut self,
+        boundary: usize,
+        new_words: usize,
+        dropped_words: usize,
+        retention: ConfirmedAudioRetention,
+    ) -> usize {
+        let old_count = self.anchors.len() - new_words;
+        let dropped_new = dropped_words.saturating_sub(boundary).min(new_words);
+        let surviving_new = new_words - dropped_new;
+        let mut released = self
+            .anchors
+            .drain(old_count..old_count + dropped_new)
+            .filter(|anchor| anchor.canonical.is_some())
+            .count();
+        let old_all_evicted = self.anchors[..old_count]
+            .iter()
+            .all(|anchor| anchor.audio_end.is_none() || anchor.is_evicted(retention));
+        if dropped_words >= boundary && old_all_evicted {
+            released += self
+                .anchors
+                .drain(..old_count)
+                .filter(|anchor| anchor.canonical.is_some())
+                .count();
+            self.observed_words = surviving_new;
+            return released;
+        }
+        let leading_evicted = self.anchors[..old_count]
+            .iter()
+            .take_while(|anchor| anchor.is_evicted(retention))
+            .count();
+        released += self
+            .anchors
+            .drain(..leading_evicted)
+            .filter(|anchor| anchor.canonical.is_some())
+            .count();
+        let rem_old = old_count - leading_evicted;
+        let surviving_old_observed = boundary.saturating_sub(dropped_words);
+        let old_observed = self.anchors[..rem_old]
+            .iter()
+            .filter(|anchor| anchor.observed)
+            .count();
+        let keep_old_observed = surviving_old_observed.min(old_observed);
+        let mut to_unobserve = old_observed - keep_old_observed;
+        let mut kept = Vec::with_capacity(self.anchors.len());
+        for (index, mut anchor) in self.anchors.drain(..).enumerate() {
+            if index < rem_old && anchor.observed && to_unobserve > 0 {
+                to_unobserve -= 1;
+                anchor.observed = false;
+                if anchor.canonical.is_none() {
+                    continue;
+                }
+            }
+            kept.push(anchor);
+        }
+        self.anchors = kept;
+        self.observed_words = keep_old_observed + surviving_new;
+        released
+    }
+
     /// Builds the alignment cell table over the anchors and words.
     fn alignment_cells(
         &self,
@@ -427,7 +581,13 @@ impl ConfirmedPrefix {
     }
 
     /// Rebuilds the anchors' observed state from the selected alignment.
-    fn aligned_anchors(&self, words: &[String], cells: &[Option<Cell>], end: usize) -> Vec<Anchor> {
+    fn aligned_anchors(
+        &self,
+        words: &[String],
+        cells: &[Option<Cell>],
+        end: usize,
+        word_ends: &[Option<u64>],
+    ) -> Vec<Anchor> {
         let columns = words.len() + 1;
         let (mut row, mut column) = (self.anchors.len(), end);
         let mut anchors = Vec::new();
@@ -439,9 +599,16 @@ impl ConfirmedPrefix {
                 Step::Consume => {
                     row -= 1;
                     column -= 1;
+                    let observed_end = word_ends.get(column).copied().flatten();
+                    let audio_end = match (self.anchors[row].audio_end, observed_end) {
+                        (Some(previous), Some(now)) => Some(previous.min(now)),
+                        (Some(previous), None) => Some(previous),
+                        (None, now) => now,
+                    };
                     anchors.push(Anchor {
                         text: words[column].clone(),
                         observed: true,
+                        audio_end,
                         ..self.anchors[row].clone()
                     });
                 }
@@ -460,6 +627,7 @@ impl ConfirmedPrefix {
                         text: words[column].clone(),
                         canonical: None,
                         observed: true,
+                        audio_end: word_ends.get(column).copied().flatten(),
                     });
                 }
             }

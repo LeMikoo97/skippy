@@ -213,7 +213,10 @@ fn unsupported_boundaries_use_the_capped_observed_length_without_mutation() {
     for (text, expected) in [("X Y tail", 2), ("X", 1), ("", 0)] {
         assert_eq!(
             prefix.unsupported_boundary(&words(text), &[], ConfirmedAudioRetention::InWindow),
-            UnsupportedBoundary::Retained(expected)
+            UnsupportedBoundary::Retained {
+                boundary: expected,
+                evicted_owners: 0,
+            }
         );
         assert_eq!(ownership(&prefix), 2);
         assert_eq!(prefix.observed_len(), 2);
@@ -232,7 +235,10 @@ fn restored_owned_spellings_align_only_the_prefix_and_preserve_the_tail() {
         assert_eq!(prefix.align(&hypothesis), None);
         assert_eq!(
             prefix.unsupported_boundary(&hypothesis, &[], ConfirmedAudioRetention::InWindow),
-            UnsupportedBoundary::Retained(3)
+            UnsupportedBoundary::Retained {
+                boundary: 3,
+                evicted_owners: 0,
+            }
         );
         assert_eq!(prefix.observed_len(), 3);
         assert_eq!(ownership(&prefix), 2);
@@ -248,7 +254,10 @@ fn recovering_an_omitted_owner_updates_the_observed_prefix() {
     assert_eq!(prefix.align(&hypothesis), None);
     assert_eq!(
         prefix.unsupported_boundary(&hypothesis, &[], ConfirmedAudioRetention::InWindow),
-        UnsupportedBoundary::Retained(3)
+        UnsupportedBoundary::Retained {
+            boundary: 3,
+            evicted_owners: 0,
+        }
     );
     assert_eq!(ownership(&prefix), 2);
     assert_eq!(prefix.observed_len(), 3);
@@ -263,7 +272,10 @@ fn recovery_retains_supported_paths_that_the_unconstrained_cells_discard() {
     assert!(prefix.alignment(&hypothesis, &[], None).is_none());
     assert_eq!(
         prefix.unsupported_boundary(&hypothesis, &[], ConfirmedAudioRetention::InWindow),
-        UnsupportedBoundary::Retained(5)
+        UnsupportedBoundary::Retained {
+            boundary: 5,
+            evicted_owners: 0,
+        }
     );
     assert_eq!(prefix.observed_len(), 5);
     assert_eq!(ownership(&prefix), 3);
@@ -279,7 +291,10 @@ fn recovery_consumes_all_restored_owners_before_exposing_the_tail() {
         assert_eq!(prefix.align(&hypothesis), None);
         assert_eq!(
             prefix.unsupported_boundary(&hypothesis, &[], ConfirmedAudioRetention::InWindow),
-            UnsupportedBoundary::Retained(end)
+            UnsupportedBoundary::Retained {
+                boundary: end,
+                evicted_owners: 0,
+            }
         );
         assert_eq!(prefix.observed_len(), end);
         assert_eq!(ownership(&prefix), 3);
@@ -300,7 +315,10 @@ fn unsupported_boundaries_count_observed_insertions_without_treating_them_as_own
             &[],
             ConfirmedAudioRetention::InWindow,
         ),
-        UnsupportedBoundary::Retained(3)
+        UnsupportedBoundary::Retained {
+            boundary: 3,
+            evicted_owners: 0,
+        }
     );
     assert_eq!(ownership(&prefix), 2);
     assert_eq!(prefix.observed_len(), 3);
@@ -327,7 +345,10 @@ fn repeated_pending_speech_can_shorten_but_not_extend_an_unsupported_prefix() {
                 &words(pending),
                 ConfirmedAudioRetention::InWindow,
             ),
-            UnsupportedBoundary::Retained(expected),
+            UnsupportedBoundary::Retained {
+                boundary: expected,
+                evicted_owners: 0,
+            },
             "{text}"
         );
         assert_eq!(prefix.observed_len(), expected);
@@ -377,7 +398,10 @@ fn evicted_unsupported_prefix_clears_ownership_and_keeps_new_speech() {
                 &pending_words,
                 ConfirmedAudioRetention::InWindow,
             ),
-            UnsupportedBoundary::Retained(2.min(hypothesis_words.len())),
+            UnsupportedBoundary::Retained {
+                boundary: 2.min(hypothesis_words.len()),
+                evicted_owners: 0,
+            },
             "{hypothesis}"
         );
         assert_eq!(ownership(&retained), 2);
@@ -390,7 +414,7 @@ fn evicted_unsupported_prefix_clears_ownership_and_keeps_new_speech() {
                 &pending_words,
                 ConfirmedAudioRetention::Evicted,
             ),
-            UnsupportedBoundary::Evicted,
+            UnsupportedBoundary::Evicted { evicted_owners: 2 },
             "{hypothesis}"
         );
         assert_eq!(ownership(&evicted), 0);
@@ -404,7 +428,29 @@ fn evicted_unsupported_prefix_clears_ownership_and_keeps_new_speech() {
     assert_eq!(recovered.align(&hypothesis), None);
     assert_eq!(
         recovered.unsupported_boundary(&hypothesis, &[], ConfirmedAudioRetention::Evicted),
-        UnsupportedBoundary::Retained(3)
+        UnsupportedBoundary::Retained {
+            boundary: 3,
+            evicted_owners: 0,
+        }
     );
     assert_eq!(ownership(&recovered), 2);
+
+    let mut partial = ConfirmedPrefix::default();
+    partial.append_timed(&words("Alpha Beta C"), &[Some(900); 3]);
+    partial.append_timed(&words("Gamma"), &[Some(5_500)]);
+    let hypothesis = words("Gemma fresh words");
+    assert_eq!(partial.align(&hypothesis), None);
+    assert_eq!(
+        partial.unsupported_boundary(
+            &hypothesis,
+            &[],
+            ConfirmedAudioRetention::WindowStart(2_000),
+        ),
+        UnsupportedBoundary::Retained {
+            boundary: 1,
+            evicted_owners: 3,
+        }
+    );
+    assert_eq!(ownership(&partial), 1);
+    assert_eq!(partial.observed_len(), 1);
 }
