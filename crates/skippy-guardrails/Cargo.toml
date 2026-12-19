@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Reusable guardrail and compaction primitives for Skippy OpenAI-compatible serving"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [lints]

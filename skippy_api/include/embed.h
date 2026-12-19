@@ -110,7 +110,7 @@ embed(NativeRuntime<Backend>& runtime, const Session& handle, std::span<const To
                 return std::unexpected(
                     WorkloadFailure::code_only(WorkloadError::DimensionMismatch));
             }
-            detail::normalize_embedding(native.data(), output.values.data(), dimensions);
+            detail::normalize_embedding(native.first(dimensions), output.values.first(dimensions));
             return View{output.values.first(dimensions), output.metadata, dimensions};
         });
     };
@@ -160,9 +160,9 @@ embed_batch(NativeRuntime<Backend>& runtime, const Session& handle,
                         WorkloadFailure::code_only(WorkloadError::DimensionMismatch));
                 }
                 for (const std::size_t row : std::views::iota(std::size_t{0}, inputs.size())) {
-                    detail::normalize_embedding(native.data() + (row * dimensions),
-                                                output.values.data() + (row * dimensions),
-                                                dimensions);
+                    detail::normalize_embedding(
+                        native.subspan(row * dimensions, dimensions),
+                        output.values.subspan(row * dimensions, dimensions));
                 }
                 return View{
                     .values = output.values.first(inputs.size() * dimensions),

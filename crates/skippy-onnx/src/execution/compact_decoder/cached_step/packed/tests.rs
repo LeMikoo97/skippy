@@ -210,88 +210,21 @@ fn rust_assembled_loop_replays_registered_tokens() -> Result<()> {
             .map(|&token| token as i32)
             .chain([profile.packed.eos])
             .collect::<Vec<_>>();
-        let mut control_inputs = vec![
-            direct_ane::Port::new(CONTROLS[0], 2)?,
-            direct_ane::Port::new(CONTROLS[1], 2)?,
-            direct_ane::Port::new(CONTROLS[2], 2)?,
-            direct_ane::Port::new(CONTROLS[3], words32(mask.len())?)?,
-            direct_ane::Port::new(CONTROLS[4], words32(bias.len())?)?,
-        ];
-        for port in candidate.cache_ports() {
-            control_inputs.push(direct_ane::Port::new(
-                &bindings[&port.name].name,
-                count(&port.shape)?,
-            )?);
-        }
-        let control_outputs = vec![
-            direct_ane::Port::new(OUTPUTS[0], words32(spec.capacity)?)?,
-            direct_ane::Port::new(OUTPUTS[1], 2)?,
-            direct_ane::Port::new(OUTPUTS[2], 2)?,
-        ];
-        // SAFETY: the trusted archived benchmark package has the fixed
-        // mixed-precision ABI described by the matching cache fixture.
-        let mut control = unsafe {
-            backend.compile_cpu_words(
-                &profile.packed.package.join("model.mil"),
-                &workspace.path().join(format!("{case}-reference")),
-                control_inputs,
-                control_outputs,
-            )
-        }
-        .with_context(|| format!("compile benchmark packed program for {case}"))?;
-        let first = [i32::try_from(first)?];
-        let position = [i32::try_from(past)?];
-        let eos = [profile.packed.eos];
-        let mut reference_input = vec![
-            i32_words(&first),
-            i32_words(&position),
-            i32_words(&eos),
-            i32_words(&mask),
-            f32_words(bias),
-        ];
-        reference_input.extend(cache.iter().copied());
-        let mut pairs = Vec::new();
-        for turn in 0..15 {
-            let mut current = [0; 2];
-            let order = if turn % 2 == 0 { [0, 1] } else { [1, 0] };
-            for arm in order {
-                let start = Instant::now();
-                if arm == 0 {
-                    let generated = candidate.run(req())?;
-                    current[arm] = start.elapsed().as_nanos();
-                    assert_eq!(generated.cache_health, 1, "{case}");
-                    assert_eq!(
-                        generated.final_length,
-                        i32::try_from(past + expected.len())?,
-                        "{case}"
-                    );
-                    assert_eq!(&generated.tokens[..expected.len()], expected, "{case}");
-                    assert!(
-                        generated.tokens[expected.len()..]
-                            .iter()
-                            .all(|&token| token == -1)
-                    );
-                } else {
-                    let outputs = control.run(&reference_input)?;
-                    current[arm] = start.elapsed().as_nanos();
-                    assert_eq!(
-                        outputs[1].as_chunks::<2>().0[0],
-                        i32_words(&[i32::try_from(past + expected.len())?])
-                    );
-                    let tokens: Vec<_> = outputs[0]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(decode_i32)
-                        .collect();
-                    assert_eq!(&tokens[..expected.len()], expected, "{case} reference");
-                }
-            }
-            if turn >= 3 {
-                pairs.push(current);
-            }
-        }
+        let pairs = compare_programs(
+            &mut candidate,
+            &req(),
+            &backend,
+            BenchmarkFixture {
+                case,
+                workspace: workspace.path(),
+                package: &profile.packed.package,
+                capacity: spec.capacity,
+                bindings: &bindings,
+                expected: &expected,
+                first,
+                past,
+            },
+        )?;
         let cancelled_by_eos = candidate.run(Request {
             first: profile.packed.eos,
             ..req()
@@ -334,6 +267,118 @@ fn rust_assembled_loop_replays_registered_tokens() -> Result<()> {
     }
     assert_eq!(fs::read(&fixture.decoder)?, source);
     Ok(())
+}
+
+struct BenchmarkFixture<'a> {
+    case: &'a str,
+    workspace: &'a Path,
+    package: &'a Path,
+    capacity: usize,
+    bindings: &'a BTreeMap<String, &'a Bank>,
+    expected: &'a [i32],
+    first: usize,
+    past: usize,
+}
+
+fn compare_programs(
+    candidate: &mut Program,
+    request: &Request<'_>,
+    backend: &direct_ane::Backend,
+    fixture: BenchmarkFixture<'_>,
+) -> Result<Vec<[u128; 2]>> {
+    let BenchmarkFixture {
+        case,
+        workspace,
+        package,
+        capacity,
+        bindings,
+        expected,
+        first,
+        past,
+    } = fixture;
+    let mut control_inputs = vec![
+        direct_ane::Port::new(CONTROLS[0], 2)?,
+        direct_ane::Port::new(CONTROLS[1], 2)?,
+        direct_ane::Port::new(CONTROLS[2], 2)?,
+        direct_ane::Port::new(CONTROLS[3], words32(request.allowed.len())?)?,
+        direct_ane::Port::new(CONTROLS[4], words32(request.attention_bias.len())?)?,
+    ];
+    for port in candidate.cache_ports() {
+        control_inputs.push(direct_ane::Port::new(
+            &bindings[&port.name].name,
+            count(&port.shape)?,
+        )?);
+    }
+    let control_outputs = vec![
+        direct_ane::Port::new(OUTPUTS[0], words32(capacity)?)?,
+        direct_ane::Port::new(OUTPUTS[1], 2)?,
+        direct_ane::Port::new(OUTPUTS[2], 2)?,
+    ];
+    // SAFETY: the trusted archived benchmark package has the fixed
+    // mixed-precision ABI described by the matching cache fixture.
+    let mut control = unsafe {
+        backend.compile_cpu_words(
+            &package.join("model.mil"),
+            &workspace.join(format!("{case}-reference")),
+            control_inputs,
+            control_outputs,
+        )
+    }
+    .with_context(|| format!("compile benchmark packed program for {case}"))?;
+    let first = [i32::try_from(first)?];
+    let position = [i32::try_from(past)?];
+    let eos = [request.eos];
+    let mut reference_input = vec![
+        i32_words(&first),
+        i32_words(&position),
+        i32_words(&eos),
+        i32_words(request.allowed),
+        f32_words(request.attention_bias),
+    ];
+    reference_input.extend(request.cache.iter().copied());
+    let mut pairs = Vec::new();
+    for turn in 0..15 {
+        let mut current = [0; 2];
+        let order = if turn % 2 == 0 { [0, 1] } else { [1, 0] };
+        for arm in order {
+            let start = Instant::now();
+            if arm == 0 {
+                let generated = candidate.run(Request { ..*request })?;
+                current[arm] = start.elapsed().as_nanos();
+                assert_eq!(generated.cache_health, 1, "{case}");
+                assert_eq!(
+                    generated.final_length,
+                    i32::try_from(past + expected.len())?,
+                    "{case}"
+                );
+                assert_eq!(&generated.tokens[..expected.len()], expected, "{case}");
+                assert!(
+                    generated.tokens[expected.len()..]
+                        .iter()
+                        .all(|&token| token == -1)
+                );
+            } else {
+                let outputs = control.run(&reference_input)?;
+                current[arm] = start.elapsed().as_nanos();
+                assert_eq!(
+                    outputs[1].as_chunks::<2>().0[0],
+                    i32_words(&[i32::try_from(past + expected.len())?])
+                );
+                let tokens: Vec<_> = outputs[0]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(decode_i32)
+                    .collect();
+                assert_eq!(&tokens[..expected.len()], expected, "{case} reference");
+            }
+        }
+        if turn >= 3 {
+            pairs.push(current);
+        }
+    }
+    Ok(pairs)
 }
 
 #[allow(clippy::too_many_arguments)] // The test supplies model assets and fixture controls explicitly.

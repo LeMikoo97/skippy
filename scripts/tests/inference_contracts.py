@@ -1,5 +1,6 @@
 """Offline checks for inference planning and protected placement."""
 
+import base64
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from lib import inference_checks, inference_ladder, inference_metal, inference_throughput, inference_probe
 from lib.inference_inputs import fixture
+from lib.inference_outcome import INFRASTRUCTURE, InfrastructureError, classify
 from lib.jy_qualification import Pilot, PilotHTTPError, placement
 
 
@@ -50,6 +52,39 @@ class LadderTests(unittest.TestCase):
         with patch.object(inference_ladder, "read_json", return_value=ladder):
             with self.assertRaises(ValueError):
                 inference_ladder.plan("pr", self.sha)
+
+    def test_queued_split_uses_the_admitted_commits_template(self):
+        root = Path(__file__).resolve().parents[2]
+        detect = run_path(str(root / "scripts/inference-plan.py"))["detect_queued_pr_split"]
+        templates = json.loads((root / ".gi/templates.yaml").read_text())
+        for has_template in (False, True):
+            with self.subTest(has_template=has_template):
+                rows = inference_ladder.matrix("pr", self.sha)
+                definition = {"templates": [t for t in templates["templates"] if
+                              has_template or t["key"] != "inference-pr-split-queued"]}
+                github = Mock(return_value={"encoding": "base64",
+                                            "content": base64.b64encode(json.dumps(definition).encode())})
+                with patch.dict(detect.__globals__, github=github):
+                    detect(rows, self.sha)
+                github.assert_called_once_with(
+                    f"repos/Mesh-LLM/skippy/contents/.gi/templates.yaml?ref={self.sha}")
+                self.assertEqual([row["mode"] for row in rows if row.get("queue_pr_split")],
+                                 ["split"] * 3 if has_template else [])
+
+    def test_queued_template_keeps_both_roles_and_the_pr_spark_pool(self):
+        templates = json.loads(Path(".gi/templates.yaml").read_text())["templates"]
+        templates = {template["key"]: template for template in templates}
+        legacy = templates["inference-pr-split"]
+        queued = templates["inference-pr-split-queued"]
+        leader, worker = queued["roles"]
+        self.assertEqual((leader["name"], leader["count"]), ("leader", 1))
+        self.assertEqual((worker["name"], worker["count"]), ("worker", 1))
+        pools = {arg["key"]: [value["value"] for value in arg["choices"]]
+                 for arg in legacy["inputs"] if arg["key"].endswith("_node")}
+        self.assertEqual(leader["nodes"], pools["leader_node"])
+        self.assertEqual(worker["nodes"], pools["worker_node"])
+        for field in ("build", "budget", "command", "rendezvous"):
+            self.assertEqual(queued[field], legacy[field])
 
 
 class PilotRequestTests(unittest.TestCase):
@@ -128,13 +163,23 @@ class ThroughputTests(unittest.TestCase):
                           self.prefix + "throughput-probe.json"])
         sleep.assert_called_once_with(inference_throughput.ARTIFACT_RETRY_DELAY)
 
+    def test_receipt_can_arrive_after_the_original_retry_window(self):
+        path = self.prefix + "qualification.json"
+        receipt = {"status": "passed"}
+        pilot = Mock(spec=Pilot)
+        pilot.api.side_effect = [PilotHTTPError(path, 404, "artifact not found")] * 12 + [receipt]
+        with patch.object(inference_throughput.time, "sleep") as sleep:
+            self.assertEqual(inference_throughput.fetch_artifact(pilot, self.run_id, "qualification.json"), receipt)
+        self.assertEqual(sleep.call_count, 12)
+
     def test_persistent_404_stops_and_names_the_artifact(self):
         path = self.prefix + "qualification.json"
         pilot = Mock(spec=Pilot)
         pilot.api.side_effect = PilotHTTPError(path, 404, "artifact not found")
         with patch.object(inference_throughput.time, "sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, r"run_test/qualification\.json: JY HTTP 404"):
+            with self.assertRaisesRegex(InfrastructureError, r"run_test/qualification\.json: JY HTTP 404") as failure:
                 inference_throughput.fetch_artifact(pilot, self.run_id, "qualification.json")
+        self.assertEqual(classify(failure.exception), INFRASTRUCTURE)
         self.assertEqual(pilot.api.call_count, inference_throughput.ARTIFACT_RETRIES + 1)
         self.assertEqual(sleep.call_count, inference_throughput.ARTIFACT_RETRIES)
 

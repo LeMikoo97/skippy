@@ -188,8 +188,8 @@ pub(super) fn build(
         feature("mask", &[rows, context + rows], DType::Fp16, false),
     ];
     let mut states = Vec::with_capacity(profile.layers() * 2);
-    for index in 0..profile.layers() {
-        let kv_heads = profile.kv_heads[index] as i64;
+    for (index, &kv_heads) in profile.kv_heads[..profile.layers()].iter().enumerate() {
+        let kv_heads = kv_heads as i64;
         for kind in ["k", "v"] {
             states.push(feature(
                 &format!("{kind}{index}"),
@@ -715,8 +715,25 @@ fn draft_attention(
         &[kv_heads, group * rows, head_width],
         &format!("{p}_attended"),
     );
+    project_draft_attention(b, &attended, &norm, layer, geometry, p)
+}
+
+fn project_draft_attention(
+    b: &mut Block,
+    attended: &str,
+    norm: &str,
+    layer: &Layer,
+    geometry: &LayerGeometry<'_>,
+    p: &str,
+) -> String {
+    let profile = geometry.profile;
+    let rows = geometry.rows;
+    let width = profile.width;
+    let query_heads = profile.query_heads[geometry.index] as i64;
+    let head_width = profile.head_width as i64;
+    let query_width = query_heads * head_width;
     let attended = b.reshape(
-        &attended,
+        attended,
         &[query_heads, rows, head_width],
         &format!("{p}_attended_heads"),
     );
@@ -735,7 +752,7 @@ fn draft_attention(
         let gate_width = *gate_width as i64;
         let gate = conv(
             b,
-            &norm,
+            norm,
             gate_weight,
             gate_width,
             rows,

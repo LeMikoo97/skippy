@@ -3,12 +3,14 @@ use std::path::Path;
 
 mod compact_meta;
 mod kv_cache;
+mod layer_loop;
 mod split_bundle;
 
 pub use compact_meta::{
     scan_gguf_compact_meta, scan_gguf_dflash_context_window, scan_gguf_dflash_target_layers,
 };
 pub use kv_cache::{GgufKvCacheQuant, GgufKvCacheType};
+pub use layer_loop::GgufLayerLoop;
 pub use split_bundle::scan_gguf_bundle_total_parameters;
 
 /// Whether a direct GGUF advertises native multi-token prediction heads.
@@ -338,6 +340,19 @@ pub struct GgufCompactMeta {
     pub kv_head_count: u32,
     pub kv_head_counts: Vec<u32>,
     pub layer_count: u32,
+    /// Loop reuse (`<arch>.loop.*`): the stored blocks `[loop_start, loop_end)`
+    /// run `loop_count` times, each visit with its own cache slot. Zero when
+    /// the header declares none. Per-layer memory counts the visits
+    /// (`executed_layer_visit_count`, `executions_of_layer`), never
+    /// `layer_count` alone.
+    pub loop_count: u32,
+    pub loop_start: u32,
+    pub loop_end: u32,
+    /// `<arch>.loop.varying`, optional and false by default. The loader reads
+    /// it for one check only: a fixed loop needs at least two passes, a
+    /// varying one at least one. The cache slots are sized by `loop_count`
+    /// either way.
+    pub loop_varying: bool,
     pub feed_forward_length: u32,
     pub key_length: u32,
     pub value_length: u32,
@@ -379,11 +394,12 @@ impl GgufCompactMeta {
         self.basename.as_deref().or(self.name.as_deref())
     }
 
-    /// Number of decoder layers executed by the primary model graph.
+    /// Stored trunk layers: `block_count` without appended NextN/MTP draft
+    /// blocks, which llama.cpp's `n_layer()` excludes too.
     ///
-    /// GGUF `block_count` includes appended NextN/MTP draft blocks, while
-    /// llama.cpp's `n_layer()` excludes them. Stage ranges must use the same
-    /// executable trunk count as llama.cpp.
+    /// Weights, stage ranges and draft targets are indexed by these. A looped
+    /// model executes more layers than it stores; per-layer memory counts
+    /// those visits instead (`executed_layer_visit_count`).
     pub fn executable_layer_count(&self) -> Option<u32> {
         let layer_count = self.layer_count.checked_sub(self.nextn_predict_layers)?;
         (layer_count > 0).then_some(layer_count)
@@ -433,7 +449,12 @@ impl GgufCompactMeta {
             && recurrent_bytes.into_iter().all(|bytes| bytes > 0)
     }
 
-    /// F32 recurrent-state bytes allocated for one native sequence, per layer.
+    /// F32 recurrent-state bytes allocated for one native sequence, per
+    /// stored layer, counting every execution of that layer: a looped model
+    /// keeps its own state at each visit of its core blocks. The vector is
+    /// indexed by stored layer, so a consumer's share of the state — a
+    /// stage's `layer_start..layer_end`, or the whole model — is the sum over
+    /// that range.
     ///
     /// Skippy enables two rollback snapshots for recurrent/hybrid runtimes, so
     /// each live native sequence owns three state planes (current + two
@@ -467,7 +488,13 @@ impl GgufCompactMeta {
 
         self.recurrent_layer_mask()
             .into_iter()
-            .map(|recurrent| if recurrent { bytes } else { 0 })
+            .enumerate()
+            .map(|(layer, recurrent)| {
+                if !recurrent {
+                    return 0;
+                }
+                bytes.saturating_mul(self.executions_of_layer(layer as u32))
+            })
             .collect()
     }
 
@@ -1521,6 +1548,72 @@ mod tests {
         assert_eq!(meta.k_cache_bytes_per_token_f16(), Some(247_808));
         assert_eq!(meta.v_cache_bytes_per_token_f16(), Some(247_808));
         assert_eq!(meta.kv_cache_bytes_per_token_f16(), Some(495_616));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The loop range is read from the declared architecture's namespace only.
+    #[test]
+    fn scan_gguf_compact_meta_reads_the_loop_range() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&0i64.to_le_bytes());
+        bytes.extend_from_slice(&7i64.to_le_bytes());
+        push_gguf_string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&(GgufType::String as u32).to_le_bytes());
+        push_gguf_string(&mut bytes, "inkling2_loop");
+        push_u32_kv(&mut bytes, "inkling2_loop.block_count", 24);
+        push_u32_kv(&mut bytes, "inkling2_loop.loop.count", 3);
+        push_u32_kv(&mut bytes, "inkling2_loop.loop.start", 6);
+        push_u32_kv(&mut bytes, "inkling2_loop.loop.end", 18);
+        push_u32_kv(&mut bytes, "inkling2_loop.attn_res.block_size", 6);
+        push_u32_kv(&mut bytes, "other.loop.count", 5);
+
+        let path = write_bytes("skippy-model-artifact-gguf-loop", &bytes);
+        let meta = scan_gguf_compact_meta(&path).expect("should parse GGUF");
+        assert_eq!(meta.layer_count, 24);
+        assert_eq!(
+            meta.layer_loop().map(|loops| loops.physical_layer(30)),
+            Some(12)
+        );
+        assert_eq!(meta.executed_layer_visit_count(), Some(48));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `loop.varying` is read from the declared architecture's namespace, and
+    /// it is what makes a single-pass loop one the loader accepts.
+    #[test]
+    fn scan_gguf_compact_meta_reads_the_loop_varying_flag() {
+        let header = |varying: Option<&str>| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"GGUF");
+            bytes.extend_from_slice(&2u32.to_le_bytes());
+            bytes.extend_from_slice(&0i64.to_le_bytes());
+            bytes.extend_from_slice(&7i64.to_le_bytes());
+            push_gguf_string(&mut bytes, "general.architecture");
+            bytes.extend_from_slice(&(GgufType::String as u32).to_le_bytes());
+            push_gguf_string(&mut bytes, "inkling2_loop");
+            push_u32_kv(&mut bytes, "inkling2_loop.block_count", 24);
+            push_u32_kv(&mut bytes, "inkling2_loop.loop.count", 1);
+            push_u32_kv(&mut bytes, "inkling2_loop.loop.start", 6);
+            push_u32_kv(&mut bytes, "inkling2_loop.loop.end", 18);
+            push_bool_kv(&mut bytes, varying.unwrap_or("other.loop.varying"), true);
+            push_u32_kv(&mut bytes, "inkling2_loop.attn_res.block_size", 6);
+            write_bytes("skippy-model-artifact-gguf-loop-varying", &bytes)
+        };
+
+        let path = header(Some("inkling2_loop.loop.varying"));
+        let meta = scan_gguf_compact_meta(&path).expect("should parse GGUF");
+        assert!(meta.loop_varying);
+        assert_eq!(meta.executed_layer_visit_count(), Some(24));
+        let _ = std::fs::remove_file(path);
+
+        // Another architecture's flag is not this model's: the fixed
+        // single-pass loop stays refused.
+        let path = header(None);
+        let meta = scan_gguf_compact_meta(&path).expect("should parse GGUF");
+        assert!(!meta.loop_varying);
+        assert_eq!(meta.executed_layer_visit_count(), None);
         let _ = std::fs::remove_file(path);
     }
 

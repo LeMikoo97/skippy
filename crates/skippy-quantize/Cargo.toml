@@ -5,7 +5,6 @@ license.workspace = true
 version.workspace = true
 description = "Resumable GGUF conversion and quantization CLI for Skippy workflows"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 publish = false
 
@@ -25,3 +24,6 @@ skippy-runtime = { path = "../skippy-runtime", default-features = false }
 
 [dev-dependencies]
 regex-lite = "0.1"
+
+[lints]
+workspace = true

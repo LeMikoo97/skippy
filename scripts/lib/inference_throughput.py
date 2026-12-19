@@ -6,11 +6,13 @@ import time
 from pathlib import Path
 
 from .ci_artifacts import read_json, write_json
-from .jy_qualification import PilotHTTPError
 from .inference_inputs import fixture
+from .inference_outcome import InfrastructureError
+from .inference_pr_trace import trace_digest, validate_pr_trace
 from .inference_probe import WORKLOAD, validate_evidence
+from .jy_qualification import PilotHTTPError
 
-ARTIFACT_RETRIES = 6
+ARTIFACT_RETRIES = 24
 ARTIFACT_RETRY_DELAY = 5
 
 
@@ -22,7 +24,7 @@ def fetch_artifact(pilot, run_id, filename):
             return pilot.api("GET", path)
         except PilotHTTPError as error:
             if error.status != 404 or error.path != path or remaining == 0:
-                raise RuntimeError(f"{run_id}/{filename}: {error}") from error
+                raise InfrastructureError(f"{run_id}/{filename}: {error}") from error
             time.sleep(ARTIFACT_RETRY_DELAY)
 
 
@@ -71,6 +73,12 @@ def collect(pilot, job, row, sha, output, key):
         "decode_tokens": d_tokens, "decode_ms": d_ms,
     }
     write_json(output / f'{row["id"]}-throughput.json', receipt)
+    if qualification.get("pr_trace") is True:
+        pr_trace = fetch_artifact(pilot, run_id, "pr-trace.json")
+        validate_pr_trace(pr_trace, sha, row["id"], trace_digest())
+        pr_trace_receipt = {**pr_trace, "job_id": job["id"], "run_id": run_id}
+        validate_pr_trace(pr_trace_receipt, sha, row["id"], trace_digest(), with_job=True)
+        write_json(output / f'{row["id"]}-pr-trace.json', pr_trace_receipt)
     return qualification, receipt
 
 

@@ -19,6 +19,7 @@ pub(in crate::frontend) mod tool_output_validation;
 mod types;
 mod workload;
 
+pub use crate::frontend::iteration_scheduler::StageShutdown;
 pub use cache_hints::{CONTEXT_BUDGET_MAX_TOKENS, DEFAULT_EMBEDDED_MAX_TOKENS};
 pub(in crate::frontend) use live_request_defaults::LiveRequestDefaults;
 pub use live_request_defaults::{

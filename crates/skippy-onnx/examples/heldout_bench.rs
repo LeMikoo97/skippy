@@ -377,6 +377,161 @@ fn peak_rss_bytes() -> Option<u64> {
     }
 }
 
+fn profiler_handshake(args: &Args) -> Result<()> {
+    if let Some(path) = &args.ready_file {
+        std::fs::write(path, std::process::id().to_string())?;
+    }
+    if let Some(path) = &args.start_file {
+        let start = Instant::now();
+        while !path.exists() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(180),
+                "profiler handshake timed out"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    Ok(())
+}
+
+fn benchmark_tokenizer(args: &Args, names: &[String]) -> Result<Option<Tokenizer>> {
+    let tokenizer = match args.task {
+        Task::Mobilenet => {
+            ensure!(names.len() == 1, "classifier must have one input");
+            None
+        }
+        Task::Minilm => {
+            let names = names.iter().map(String::as_str).collect::<BTreeSet<_>>();
+            ensure!(
+                names.contains("input_ids")
+                    && names.contains("attention_mask")
+                    && names.iter().all(|name| matches!(
+                        *name,
+                        "input_ids" | "attention_mask" | "token_type_ids"
+                    )),
+                "unsupported MiniLM token input contract"
+            );
+            let mut tokenizer = Tokenizer::from_file(args.model_dir.join("tokenizer.json"))
+                .map_err(|error| anyhow::anyhow!("load MiniLM tokenizer: {error}"))?;
+            let config: Value =
+                serde_json::from_slice(&std::fs::read(args.model_dir.join("config.json"))?)?;
+            let pad_id = u32::try_from(
+                config["pad_token_id"]
+                    .as_u64()
+                    .context("MiniLM config has no pad token ID")?,
+            )
+            .context("pad ID too large")?;
+            let pad_token = tokenizer
+                .id_to_token(pad_id)
+                .context("MiniLM pad token is absent from vocabulary")?;
+            tokenizer
+                .with_truncation(Some(TruncationParams {
+                    max_length: args.sequence_length,
+                    ..Default::default()
+                }))
+                .map_err(|error| anyhow::anyhow!("configure MiniLM truncation: {error}"))?;
+            tokenizer.with_padding(Some(PaddingParams {
+                strategy: PaddingStrategy::Fixed(args.sequence_length),
+                direction: PaddingDirection::Right,
+                pad_to_multiple_of: None,
+                pad_id,
+                pad_type_id: 0,
+                pad_token,
+            }));
+            Some(tokenizer)
+        }
+    };
+    Ok(tokenizer)
+}
+
+struct Measurements {
+    warmup_ms: Vec<f64>,
+    samples_ms: Vec<f64>,
+    reference: Option<Value>,
+    prepared_inputs: Option<Vec<NamedTensor>>,
+    changed_outputs: Vec<Value>,
+    finite_outputs: bool,
+    repeat_content_exact: bool,
+    task_structure_valid: bool,
+}
+
+fn run_iterations(
+    args: &Args,
+    total: usize,
+    graph: &mut Graph,
+    names: &[String],
+    image: Option<&DynamicImage>,
+    tokenizer: Option<&Tokenizer>,
+) -> Result<Measurements> {
+    let mut warmup_ms = Vec::with_capacity(args.warmups);
+    let mut samples_ms = Vec::with_capacity(args.iterations);
+    let mut reference: Option<Value> = None;
+    let mut prepared_inputs = None;
+    let mut changed_outputs = Vec::new();
+    let mut finite_outputs = true;
+    let mut repeat_content_exact = true;
+    let mut task_structure_valid = true;
+    for iteration in 0..total {
+        if iteration == args.warmups {
+            profiler_handshake(args)?;
+        }
+        let start = Instant::now();
+        let mut output = match args.task {
+            Task::Mobilenet => mobile_request(graph, &names[0], image.context("image missing")?)?,
+            Task::Minilm => mini_request(
+                graph,
+                tokenizer.context("tokenizer missing")?,
+                names,
+                args.batch,
+                args.sequence_length,
+            )?,
+        };
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        // Quality/snapshots are outside timing; failed quality never stops later requests.
+        if iteration < args.warmups {
+            warmup_ms.push(elapsed_ms);
+        } else {
+            samples_ms.push(elapsed_ms);
+        }
+        for tensor in &mut output.raw_outputs {
+            tensor.capture_bits();
+        }
+        finite_outputs &=
+            output.raw_outputs.iter().all(NamedTensor::finite) && output.derived.finite();
+        task_structure_valid &= !matches!(output.derived, Derived::Invalid { .. });
+        if prepared_inputs.is_none() {
+            let mut tensors = output
+                .inputs
+                .iter()
+                .map(|(name, value)| NamedTensor::materialize(name, value))
+                .collect::<Result<Vec<_>>>()?;
+            for tensor in &mut tensors {
+                tensor.capture_bits();
+            }
+            prepared_inputs = Some(tensors);
+        }
+        let content = json!({"outputs":output.raw_outputs,"derived":output.derived});
+        if let Some(expected) = &reference {
+            if *expected != content {
+                repeat_content_exact = false;
+                changed_outputs.push(json!({"iteration":iteration,"content":content}));
+            }
+        } else {
+            reference = Some(content);
+        }
+    }
+    Ok(Measurements {
+        warmup_ms,
+        samples_ms,
+        reference,
+        prepared_inputs,
+        changed_outputs,
+        finite_outputs,
+        repeat_content_exact,
+        task_structure_valid,
+    })
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.iterations > 0, "iterations must be positive");
@@ -433,126 +588,25 @@ fn main() -> Result<()> {
         .iter()
         .map(|input| input.name().to_owned())
         .collect::<Vec<_>>();
-    let tokenizer = match args.task {
-        Task::Mobilenet => {
-            ensure!(names.len() == 1, "classifier must have one input");
-            None
-        }
-        Task::Minilm => {
-            let names = names.iter().map(String::as_str).collect::<BTreeSet<_>>();
-            ensure!(
-                names.contains("input_ids")
-                    && names.contains("attention_mask")
-                    && names.iter().all(|name| matches!(
-                        *name,
-                        "input_ids" | "attention_mask" | "token_type_ids"
-                    )),
-                "unsupported MiniLM token input contract"
-            );
-            let mut tokenizer = Tokenizer::from_file(args.model_dir.join("tokenizer.json"))
-                .map_err(|error| anyhow::anyhow!("load MiniLM tokenizer: {error}"))?;
-            let config: Value =
-                serde_json::from_slice(&std::fs::read(args.model_dir.join("config.json"))?)?;
-            let pad_id = u32::try_from(
-                config["pad_token_id"]
-                    .as_u64()
-                    .context("MiniLM config has no pad token ID")?,
-            )
-            .context("pad ID too large")?;
-            let pad_token = tokenizer
-                .id_to_token(pad_id)
-                .context("MiniLM pad token is absent from vocabulary")?;
-            tokenizer
-                .with_truncation(Some(TruncationParams {
-                    max_length: args.sequence_length,
-                    ..Default::default()
-                }))
-                .map_err(|error| anyhow::anyhow!("configure MiniLM truncation: {error}"))?;
-            tokenizer.with_padding(Some(PaddingParams {
-                strategy: PaddingStrategy::Fixed(args.sequence_length),
-                direction: PaddingDirection::Right,
-                pad_to_multiple_of: None,
-                pad_id,
-                pad_type_id: 0,
-                pad_token,
-            }));
-            Some(tokenizer)
-        }
-    };
+    let tokenizer = benchmark_tokenizer(&args, &names)?;
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
-    let mut warmup_ms = Vec::with_capacity(args.warmups);
-    let mut samples_ms = Vec::with_capacity(args.iterations);
-    let mut reference: Option<Value> = None;
-    let mut prepared_inputs = None;
-    let mut changed_outputs = Vec::new();
-    let mut finite_outputs = true;
-    let mut repeat_content_exact = true;
-    let mut task_structure_valid = true;
-    for iteration in 0..total {
-        if iteration == args.warmups {
-            if let Some(path) = &args.ready_file {
-                std::fs::write(path, std::process::id().to_string())?;
-            }
-            if let Some(path) = &args.start_file {
-                let start = Instant::now();
-                while !path.exists() {
-                    ensure!(
-                        start.elapsed() < Duration::from_secs(180),
-                        "profiler handshake timed out"
-                    );
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-        let start = Instant::now();
-        let mut output = match args.task {
-            Task::Mobilenet => mobile_request(
-                &mut graph,
-                &names[0],
-                image.as_ref().context("image missing")?,
-            )?,
-            Task::Minilm => mini_request(
-                &mut graph,
-                tokenizer.as_ref().context("tokenizer missing")?,
-                &names,
-                args.batch,
-                args.sequence_length,
-            )?,
-        };
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        // Quality/snapshots are outside timing; failed quality never stops later requests.
-        if iteration < args.warmups {
-            warmup_ms.push(elapsed_ms);
-        } else {
-            samples_ms.push(elapsed_ms);
-        }
-        for tensor in &mut output.raw_outputs {
-            tensor.capture_bits();
-        }
-        finite_outputs &=
-            output.raw_outputs.iter().all(NamedTensor::finite) && output.derived.finite();
-        task_structure_valid &= !matches!(output.derived, Derived::Invalid { .. });
-        if prepared_inputs.is_none() {
-            let mut tensors = output
-                .inputs
-                .iter()
-                .map(|(name, value)| NamedTensor::materialize(name, value))
-                .collect::<Result<Vec<_>>>()?;
-            for tensor in &mut tensors {
-                tensor.capture_bits();
-            }
-            prepared_inputs = Some(tensors);
-        }
-        let content = json!({"outputs":output.raw_outputs,"derived":output.derived});
-        if let Some(expected) = &reference {
-            if *expected != content {
-                repeat_content_exact = false;
-                changed_outputs.push(json!({"iteration":iteration,"content":content}));
-            }
-        } else {
-            reference = Some(content);
-        }
-    }
+    let Measurements {
+        warmup_ms,
+        samples_ms,
+        reference,
+        prepared_inputs,
+        changed_outputs,
+        finite_outputs,
+        repeat_content_exact,
+        task_structure_valid,
+    } = run_iterations(
+        &args,
+        total,
+        &mut graph,
+        &names,
+        image.as_ref(),
+        tokenizer.as_ref(),
+    )?;
     let execution_info = graph.execution_info();
     let profiles = if args.diagnostics.is_some() {
         graph.end_profiling()?

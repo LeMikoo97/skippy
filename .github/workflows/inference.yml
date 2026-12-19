@@ -101,11 +101,13 @@ jobs:
         run: just inference-admit
       - id: matrix
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.admission.outputs.source }}
           PROFILE: ${{ steps.admission.outputs.profile }}
           NIGHTLY_PUBLICATION: ${{ steps.admission.outputs.profile == 'nightly' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.repository == 'Mesh-LLM/skippy' }}
         run: |
           flags=()
+          if [[ "$PROFILE" == pr ]]; then flags+=(--detect-queued-pr-split); fi
           if [[ "$NIGHTLY_PUBLICATION" == true ]]; then flags+=(--include-smoke); fi
           just inference-matrix "$PROFILE" "$SOURCE_SHA" "${flags[@]}"
   qualification:
@@ -116,6 +118,13 @@ jobs:
       max-parallel: 3
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    # One dispatch per configuration runs repository-wide across PR, nightly
+    # and release runs, so runs that select the same configuration queue for
+    # its lab nodes instead of competing for them. A queued leg keeps PR
+    # checks pending; superseded PR heads still cancel at the workflow level.
+    concurrency:
+      group: inference-qualification-${{ matrix.configuration }}
+      queue: max
     # PR: up to 90 minutes queued, 31 minutes executing, plus cleanup/upload.
     timeout-minutes: ${{ matrix.profile == 'pr' && 130 || 360 }}
     env:
@@ -125,16 +134,24 @@ jobs:
         with:
           ref: ${{ github.event_name == 'schedule' && github.sha || 'main' }}
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - name: Set up command runner
+        id: setup
+        uses: ./.github/actions/setup
+        continue-on-error: ${{ matrix.profile == 'release' }}
+      - name: Retry release command runner setup
+        if: matrix.profile == 'release' && steps.setup.outcome == 'failure'
+        uses: ./.github/actions/setup
       - name: Dispatch and await native Spark qualification
         env:
           SOURCE_SHA: ${{ needs.plan.outputs.source }}
           PROFILE: ${{ matrix.profile }}
           CONFIGURATION: ${{ matrix.configuration }}
+          QUEUE_PR_SPLIT: ${{ matrix.queue_pr_split == true }}
           NIGHTLY_PUBLICATION: ${{ needs.plan.outputs.profile == 'nightly' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.repository == 'Mesh-LLM/skippy' }}
           JIANYANG_INFERENCE_SSH_KEY: ${{ secrets.JIANYANG_INFERENCE_SSH_KEY }}
         run: |
           flags=()
+          if [[ "$QUEUE_PR_SPLIT" == true ]]; then flags+=(--queue-pr-split); fi
           if [[ "$NIGHTLY_PUBLICATION" == true ]]; then flags+=(--collect-public); fi
           just inference-dispatch "$PROFILE" "$SOURCE_SHA" "$EVIDENCE" "$CONFIGURATION" "${flags[@]}"
       - name: Cancel outstanding JY jobs and formations

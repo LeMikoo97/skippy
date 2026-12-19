@@ -337,3 +337,101 @@ to dlopen. Neither is in this suite yet.
 The retained-context pool is an internal policy with a fixed bound of two.
 There is no `SessionConfig` knob for it; a caller that would rather pay the
 milliseconds than hold the memory has no way to say so.
+
+## Wave 2 pure-CPU & Accelerate A/B results (`aaa3cace`, Apple Silicon arm64, 15 interleaved reps)
+
+| Case | Baseline / FFI median (min) | Optimised API median (min) | Speedup |
+|---|---|---|---|
+| `Argmax/Select/151936` (`just skippy-ab sampling_argmax_select`) | FFI 80,526 ns (77,935 ns); pre-opt API 61,158 ns | **16,957 ns** (16,925 ns) | **4.75× vs FFI** (3.61× vs pre-opt) |
+| `LogSumExp/128256` (`skippy_api_benchmarks`) | Scalar 252,609 ns (248,557 ns) | **135,314 ns** (133,442 ns) | **1.87×** |
+| `LogSumExp/256000` (`skippy_api_benchmarks`) | Scalar 504,239 ns (495,680 ns) | **270,149 ns** (265,545 ns) | **1.87×** |
+| `LogitEntropy/128256` (`skippy_api_benchmarks`) | TwoPassScalar 514,034 ns (503,824 ns) | **202,044 ns** (197,999 ns) | **2.54×** |
+| `LogitEntropy/256000` (`skippy_api_benchmarks`) | TwoPassScalar 1,022,605 ns (1,004,086 ns) | **402,895 ns** (393,916 ns) | **2.54×** |
+
+All rows enforce output-equality / `< 1e-6` parity gates before and after the timed loop (`ArgmaxPlan::select_unique` is pure C++23 with L1D-resident 1,024-float tiles; `logit_math` uses 4,096-float stack tiles with `vvexpf` + 4-lane `double` reduction on macOS).
+
+## R1 trace-selected stress models (recurrent rollback, 248k readout, routed-expert MoE)
+
+`causal_scores`, `expert_placement` and `verify_rollback` were first priced on a
+dense `qwen2.5-0.5b` fixture. That fixture keeps the expert-placement and
+rollback knobs inert — the native runtime reads `host_expert_layer_start/end`
+and `recurrent_rollback_tokens` only for MoE and recurrent/hybrid models — so
+those rows measured threading the settings through, not the work they switch
+on. The replacement fixtures were chosen from recorded traces rather than by
+hand (`.agents/skills/trace-history/SKILL.md`): the `1208-step-plan-wave` OTLP
+runs on Metal (`macstudio-4f19n3` @ `28232841f25c`), attributed with
+`scripts/trace-compare.py steps`.
+
+- The pure-attention MoE `qwen3-coder-30b-a3b` (`job_p5w00xw69cf7zvw`) spends
+  `0 ms` in `llama.recurrent_sync`, which would leave `verify_rollback` inert.
+- Hybrid Gated DeltaNet recurrent models spend 90–96% of their step sync time
+  in `llama.recurrent_sync`: `qwen38-flash-next` (`job_p8hpat1f1ktebck`,
+  `40.35 ms/step` decode / `363.99 ms/step` prompt), `qwen36-35b-a3b`
+  (`job_mecss5c08m5e449`, `232.36 ms` mixed at `d>=4k`) and `qwen35-4b`
+  (`job_6eef0mnw7k4g4ja`, `227.22 ms` of `llama.recurrent_sync` inside a
+  `275.0 ms` `feature-exact-state-checkpoint`, `vocab_size = 248,320`).
+
+That selected the local `qwen35-4b`
+(`UnifiedReward-Edit-qwen35-4b.i1-IQ2_M.gguf`: `ssm.conv_kernel=4`,
+`ssm.state_size=128`, `ssm.inner_size=4096`, `full_attention_interval=4`),
+whose live `n_rs_seq` snapshots activate `verify_rollback` and whose
+248,320-token readout widens `causal_scores`. The local `Granite-4.0-H-350M` is
+dense (`granitehybrid.expert_count = 0`, a Mamba2 hybrid despite `MXFP4_MOE` in
+the filename), so routed-expert coverage comes from a generated fixture,
+`skippy-model-fixture-generator --arch qwen2moe --seed 1` (`qwen2moe-moe.gguf`),
+whose routed `ffn_*_exps` tensors are placed in host memory.
+
+### Results (idle host, Apple Silicon arm64, Metal + BLAS, Release, `@ 6b044dbc`)
+
+`just skippy-ab <case> <model.gguf>` on an idle host: 15 repetitions with
+random interleaving, serialised against other runs by the recipe's exclusive
+`/tmp/skippy-bench.lock`. The ratio is FFI ÷ API, so `1.00x` is parity and
+anything above it favours the API. Every row gates on byte-identical output
+before and after the timed loop (the readout for the three model rows; token
+`151000` for `sampling_argmax_select`). `skippy_api/benchmarks/cases.txt`
+carries the same figures in each row's note.
+
+| Case | Workload | FFI median (mean, CV) | API median (mean, CV) | Ratio | Verdict |
+|---|---|---:|---:|---:|---|
+| `causal_scores` | `qwen35-4b`: 32 blocks, hybrid Gated DeltaNet recurrent, 248,320 vocab, 64 fed / 8 selected | 67.908 ms (68.014 ms, 0.28%) | 67.889 ms (67.873 ms, 0.12%) | 1.000x | parity |
+| `verify_rollback` | `qwen35-4b`: active Gated DeltaNet `n_rs_seq` snapshots, `recurrent_rollback_tokens=64` | 345.577 ms (347.038 ms, 4.30%) | 345.771 ms (343.192 ms, 3.49%) | 0.999x median / 1.011x mean | parity |
+| `expert_placement` | `qwen2moe-moe.gguf`: routed `ffn_*_exps` placed in host memory | 9.652 ms (10.183 ms, 16.3%) | 9.611 ms (10.303 ms, 15.5%) | 1.004x | parity |
+| `sampling_argmax_select` | 151,936 logits with repeated + out-of-range biases; optimised, vectorised `ArgmaxPlan::select_unique` | 88.723 µs (87.680 µs, 4.31%) | 19.606 µs (19.510 µs, 5.52%) | 4.53x | win |
+
+The three stress rows stay at parity with their knobs live: the decode, the
+recurrent snapshot rollback and the staged open are native work, and the
+facade pair adds nothing measurable on top. `expert_placement` spreads widely
+per repetition on *both* sides (CV 16.3% FFI / 15.5% API) while the medians
+agree within 0.4%, so the spread is not introduced by the facade side;
+`verify_rollback` behaves the same way at roughly 4% CV, with its mean ratio
+(`1.011x`) and median ratio (`0.999x`) on either side of parity inside that
+spread. The row is read on the median, and the verdict is parity.
+
+`sampling_argmax_select` ran in the same session as a control: the API side is
+`4.53x` faster than FFI at `6b044dbc`, consistent with the `4.75x` recorded
+above on `aaa3cace`, so its `win` stands.
+
+---
+
+## Wave R3 A/B results (`token_logprobs` & `ngram_cache_draft`, `@ 79ed44b9`)
+
+Idle host, Apple Silicon arm64 (Apple M4 Max), Metal + BLAS, Release, 15
+repetitions with random interleaving (`--benchmark_repetitions=15
+--benchmark_enable_random_interleaving=true`). Every row gates on exact output
+parity before and after the timed loop (`token_logprobs*`: identical top-20
+token IDs and `< 1e-5` logprob delta; `ngram_cache_draft`: identical non-empty
+draft tokens).
+
+| Case | Workload | FFI median (mean, CV) | API median (mean, CV) | Ratio | Verdict |
+|---|---|---:|---:|---:|---|
+| `token_logprobs_model` | `qwen35-4b` decoded logits: 248,320 vocab, `top_logprobs = 20` | 689.387 µs (698.323 µs, 3.21%) | 376.004 µs (375.950 µs, 2.65%) | 1.83x | win |
+| `token_logprobs` | Synthetic 248,320 vocab, `top_logprobs = 20` | 686.290 µs (692.675 µs, 2.01%) | 389.749 µs (385.997 µs, 2.57%) | 1.76x | win |
+| `ngram_cache_draft` (`4096`) | 4,096 committed history tokens, zero-copy `Continuation` view vs legacy full-history copy | 651 ns (647 ns, 2.79%) | 96.4 ns (96.6 ns, 2.22%) | 6.75x | win |
+| `ngram_cache_draft` (`16384`) | 16,384 committed history tokens, zero-copy `Continuation` view vs legacy full-history copy | 2,326 ns (2,338 ns, 2.50%) | 99.1 ns (98.1 ns, 2.93%) | 23.5x | win |
+
+`token_logprobs_model` gains `1.83x` on the 248,320-token `qwen35-4b` logits row
+by replacing `model_support/0010`'s two-pass scalar `std::exp` loop with Wave
+2's L1-tiled Accelerate `logit_math::log_sum_exp`. `ngram_cache_draft` holds
+constant `~96–99 ns` regardless of history length (`6.75x` at 4k, `23.5x` at
+16k) by eliminating legacy `common/ngram-cache.cpp`'s per-call `std::vector`
+copy of the entire committed history.

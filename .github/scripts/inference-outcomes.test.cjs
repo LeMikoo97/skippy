@@ -76,7 +76,7 @@ test('outcome files are read as data with known values only', () => {
   assert.equal(readOutcomes(join(root, 'missing')).size, 0);
 });
 
-function harness({ jobs, current = {}, runs = [], pulls = [] }) {
+function harness({ jobs, current = {}, runs = [], pulls = [], release = false, main = 'f'.repeat(40) }) {
   const calls = [];
   const summary = { addHeading() { return this; }, addRaw() { return this; }, async write() {} };
   const github = {
@@ -86,9 +86,11 @@ function harness({ jobs, current = {}, runs = [], pulls = [] }) {
       getWorkflowRun: async () => ({ data: { status: 'completed', run_attempt: 1, ...current } }),
       listWorkflowRuns: async () => ({ data: { workflow_runs: runs } }),
       reRunWorkflowFailedJobs: async value => calls.push(value),
-    }, repos: { listPullRequestsAssociatedWithCommit: async () => ({ data: pulls }) } },
+    }, repos: { listPullRequestsAssociatedWithCommit: async () => ({ data: pulls }) },
+    git: { getRef: async () => ({ data: { object: { sha: main } } }) } },
   };
   const run = { id: 10, workflow_id: 7, head_sha: 'f'.repeat(40), event: 'pull_request_target', run_attempt: 1 };
+  if (release) Object.assign(run, { name: 'Release', head_branch: 'main', event: 'schedule' });
   const context = { repo: { owner: 'o', repo: 'r' }, payload: { workflow_run: run } };
   const core = { summary, info() {}, setOutput() {} };
   return { calls, args: { github, context, core, directory: null, sleep: async () => {} } };
@@ -102,6 +104,26 @@ test('the controller re-runs failed jobs of a current PR head', async () => {
   const result = await retry(args);
   assert.equal(result.retried, true);
   assert.deepEqual(calls, [{ owner: 'o', repo: 'r', run_id: 10 }]);
+});
+
+test('the controller re-runs an unjudged release leg on current main', async () => {
+  const jobs = [job('admission', 'success'), job('validation / Full CI gate', 'success'),
+    job('inference / qualification (a-split)', 'failure'), job('inference / summary', 'failure'),
+    job('verify', 'skipped'), job('publish', 'skipped')];
+  const { calls, args } = harness({ jobs, release: true });
+  assert.equal((await retry(args)).retried, true);
+  assert.deepEqual(calls, [{ owner: 'o', repo: 'r', run_id: 10 }]);
+
+  for (const options of [
+    { main: '0'.repeat(40) },
+    { runs: [{ id: 11, event: 'workflow_dispatch' }] },
+    { jobs: [...jobs, job('validation / Windows GPU smoke', 'failure')] },
+    { jobs: [...jobs, job('publish', 'failure')] },
+  ]) {
+    const { calls, args } = harness({ jobs, release: true, ...options });
+    await retry(args);
+    assert.deepEqual(calls, []);
+  }
 });
 
 test('the controller leaves superseded and already re-run runs alone', async () => {

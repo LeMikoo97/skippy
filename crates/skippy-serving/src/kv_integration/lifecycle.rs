@@ -61,6 +61,46 @@ pub enum KvLifecycleEvent {
     /// releasable candidate. `admission_deficit_tokens` is the exact
     /// existing shortfall the capacity planner already computes.
     CapacityApproachingLimit { admission_deficit_tokens: u64 },
+    /// The shutdown flush offered resident prefixes to the durable writer
+    /// before the stage stopped: `captured` copies reached the writer's
+    /// queue, summing `bytes` of logical payload; the skips name why the
+    /// other entries were left alone, and `failed` copies did not reach the
+    /// writer. Emitted once per flush, after its last capture.
+    ShutdownFlush {
+        captured: usize,
+        skipped_durable: usize,
+        skipped_min_tokens: usize,
+        skipped_budget: usize,
+        failed: usize,
+        bytes: u64,
+        elapsed_ms: u64,
+    },
+    /// The prefix a finished turn left resident was offered for capture at
+    /// once, under `turn_persistence = "turn-end"`; `token_count` is its
+    /// length. Whether a durable record already covers it, and whether the
+    /// capture extends a shorter one as a delta, is what the capture's own
+    /// ancestor probe finds.
+    TurnPersistOffered { token_count: u64 },
+    /// The prefix a finished turn left resident was not offered for capture
+    /// at once, for `reason`.
+    TurnPersistSkipped { reason: TurnPersistSkipReason },
+}
+
+/// Why the prefix of a finished turn was not offered for capture at once.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnPersistSkipReason {
+    /// The prefix is shorter than the record policy's minimum token count.
+    BelowMinTokens,
+}
+
+impl TurnPersistSkipReason {
+    /// The name telemetry and logs use for this reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BelowMinTokens => "below_min_tokens",
+        }
+    }
 }
 
 /// Optional sink for [`KvLifecycleEvent`]s. `try_observe` never returns an

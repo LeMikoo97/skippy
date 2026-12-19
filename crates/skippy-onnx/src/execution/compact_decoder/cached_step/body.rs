@@ -77,6 +77,113 @@ fn prepare_with_cache(
         .graph
         .as_mut()
         .context("missing fixed-capacity decoder graph")?;
+    let EmbeddingLookups {
+        token_table,
+        position_table,
+        token_embedding,
+        position_embedding,
+        vocabulary,
+    } = embedding_lookups(graph, &candidate.manifest, token, logits)?;
+    let mut live: BTreeSet<_> = graph.output.iter().map(|port| port.name.clone()).collect();
+    let mut nodes = Vec::new();
+    for node in std::mem::take(&mut graph.node).into_iter().rev() {
+        if node.output.iter().any(|name| {
+            live.contains(name) && name != &token_embedding && name != &position_embedding
+        }) {
+            live.extend(node.input.iter().cloned());
+            nodes.push(node);
+        }
+    }
+    ensure!(
+        !live.contains(token) && !live.contains(LOGICAL_SHAPE),
+        "cached body has other consumers of token or position inputs"
+    );
+    ensure!(
+        live.contains(&token_embedding) && live.contains(&position_embedding),
+        "missing lifted embedding uses"
+    );
+    nodes.reverse();
+    graph
+        .initializer
+        .retain(|tensor| live.contains(&tensor.name));
+    graph.input.retain(|port| live.contains(&port.name));
+    graph
+        .input
+        .push(fixed_port(TOKEN_ROW, 1, &[1, 1, token_table.columns])?);
+    graph
+        .input
+        .push(fixed_port(POSITION_ROW, 1, &[1, position_table.columns])?);
+    let mut renamed = BTreeMap::new();
+    let occupied: BTreeSet<_> = nodes
+        .iter()
+        .flat_map(|node| node.output.iter().map(String::as_str))
+        .chain(graph.initializer.iter().map(|t| t.name.as_str()))
+        .collect();
+    let input_names = rename_ports(
+        &mut graph.input,
+        "__mesh_body_input_",
+        &occupied,
+        &mut renamed,
+    )?;
+    let output_names = rename_ports(
+        &mut graph.output,
+        "__mesh_body_output_",
+        &occupied,
+        &mut renamed,
+    )?;
+    renamed.insert(token_embedding, input_names[TOKEN_ROW].clone());
+    renamed.insert(position_embedding, input_names[POSITION_ROW].clone());
+    for node in &mut nodes {
+        for name in node.input.iter_mut().chain(&mut node.output) {
+            if let Some(alias) = renamed.get(name) {
+                name.clone_from(alias);
+            }
+        }
+    }
+    graph.node = nodes;
+    graph.value_info.clear();
+    let input_names = match cache_write {
+        CacheWrite::Masked => {
+            lower_cache_updates(graph, &input_names, &output_names, &candidate.manifest)?;
+            input_names
+        }
+        #[cfg(any(test, target_arch = "aarch64"))]
+        CacheWrite::Append(steps) => {
+            let mut input_names = input_names;
+            append_cache_rows(
+                graph,
+                &mut input_names,
+                &output_names,
+                &candidate.manifest,
+                steps,
+            )?;
+            input_names
+        }
+    };
+    Ok(Body {
+        onnx: model.write_to_bytes()?,
+        token_table,
+        position_table,
+        vocabulary,
+        input_names,
+        output_names,
+    })
+}
+
+struct EmbeddingLookups {
+    token_table: Embeddings,
+    position_table: Embeddings,
+    token_embedding: String,
+    position_embedding: String,
+    vocabulary: usize,
+}
+
+fn embedding_lookups(
+    graph: &GraphProto,
+    manifest: &Manifest,
+    token: &str,
+    logits: &str,
+) -> Result<EmbeddingLookups> {
     let regular_inputs: BTreeMap<_, _> = graph.input.iter().map(|p| (p.name.as_str(), p)).collect();
     let token_port = regular_inputs.get(token).context("missing token port")?;
     let [one, query] = tensor_dims(token_port)? else {
@@ -167,36 +274,20 @@ fn prepare_with_cache(
         anyhow::bail!("unexpected position lookup inputs")
     };
     let token_table = table(weights[token_table.as_str()], vocabulary)?;
-    let capacity = candidate.manifest.cache_shape[2];
+    let capacity = manifest.cache_shape[2];
     let position_table = table(weights[position_table.as_str()], capacity)?;
     ensure!(
         token_table.columns == position_table.columns,
         "mismatched token and position rows"
     );
-    for cursor in 0..capacity {
-        let mut logical = candidate
-            .manifest
-            .cache_shape
-            .map(i64::try_from)
-            .into_iter()
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        logical[2] = i64::try_from(cursor)?;
-        let ints = Ints {
-            nodes: &nodes,
-            weights: &weights,
-            token,
+    validate_position_lookup(
+        manifest,
+        &Ints {
             reshaped_token: token_indices,
-            token_shape: &[1, 1],
-            logical_shape: Some(&logical),
-        };
-        ensure!(
-            ints.read(axes, 24).as_deref() == Some(&[0])
-                && ints.read(steps, 24).as_deref() == Some(&[1])
-                && ints.read(starts, 24).as_deref() == Some(&[logical[2]])
-                && ints.read(ends, 24).as_deref() == Some(&[logical[2] + 1]),
-            "unsupported position table selection"
-        );
-    }
+            ..static_ints
+        },
+        [starts, ends, axes, steps],
+    )?;
 
     let [token_embedding] = gather.output.as_slice() else {
         anyhow::bail!("unexpected token lookup output")
@@ -220,90 +311,41 @@ fn prepare_with_cache(
             && !regular_inputs.contains_key(POSITION_ROW),
         "reserved decoder body ports in source graph"
     );
-    let mut live: BTreeSet<_> = graph.output.iter().map(|port| port.name.clone()).collect();
-    let mut nodes = Vec::new();
-    for node in std::mem::take(&mut graph.node).into_iter().rev() {
-        if node.output.iter().any(|name| {
-            live.contains(name) && name != &token_embedding && name != &position_embedding
-        }) {
-            live.extend(node.input.iter().cloned());
-            nodes.push(node);
-        }
-    }
-    ensure!(
-        !live.contains(token) && !live.contains(LOGICAL_SHAPE),
-        "cached body has other consumers of token or position inputs"
-    );
-    ensure!(
-        live.contains(&token_embedding) && live.contains(&position_embedding),
-        "missing lifted embedding uses"
-    );
-    nodes.reverse();
-    graph
-        .initializer
-        .retain(|tensor| live.contains(&tensor.name));
-    graph.input.retain(|port| live.contains(&port.name));
-    graph
-        .input
-        .push(fixed_port(TOKEN_ROW, 1, &[1, 1, token_table.columns])?);
-    graph
-        .input
-        .push(fixed_port(POSITION_ROW, 1, &[1, position_table.columns])?);
-    let mut renamed = BTreeMap::new();
-    let occupied: BTreeSet<_> = nodes
-        .iter()
-        .flat_map(|node| node.output.iter().map(String::as_str))
-        .chain(graph.initializer.iter().map(|t| t.name.as_str()))
-        .collect();
-    let input_names = rename_ports(
-        &mut graph.input,
-        "__mesh_body_input_",
-        &occupied,
-        &mut renamed,
-    )?;
-    let output_names = rename_ports(
-        &mut graph.output,
-        "__mesh_body_output_",
-        &occupied,
-        &mut renamed,
-    )?;
-    renamed.insert(token_embedding, input_names[TOKEN_ROW].clone());
-    renamed.insert(position_embedding, input_names[POSITION_ROW].clone());
-    for node in &mut nodes {
-        for name in node.input.iter_mut().chain(&mut node.output) {
-            if let Some(alias) = renamed.get(name) {
-                name.clone_from(alias);
-            }
-        }
-    }
-    graph.node = nodes;
-    graph.value_info.clear();
-    let input_names = match cache_write {
-        CacheWrite::Masked => {
-            lower_cache_updates(graph, &input_names, &output_names, &candidate.manifest)?;
-            input_names
-        }
-        #[cfg(any(test, target_arch = "aarch64"))]
-        CacheWrite::Append(steps) => {
-            let mut input_names = input_names;
-            append_cache_rows(
-                graph,
-                &mut input_names,
-                &output_names,
-                &candidate.manifest,
-                steps,
-            )?;
-            input_names
-        }
-    };
-    Ok(Body {
-        onnx: model.write_to_bytes()?,
+    Ok(EmbeddingLookups {
         token_table,
         position_table,
+        token_embedding,
+        position_embedding,
         vocabulary,
-        input_names,
-        output_names,
     })
+}
+
+fn validate_position_lookup(
+    manifest: &Manifest,
+    lookups: &Ints<'_>,
+    [starts, ends, axes, steps]: [&str; 4],
+) -> Result<()> {
+    for cursor in 0..manifest.cache_shape[2] {
+        let mut logical = manifest
+            .cache_shape
+            .map(i64::try_from)
+            .into_iter()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        logical[2] = i64::try_from(cursor)?;
+        let ints = Ints {
+            logical_shape: Some(&logical),
+            ..*lookups
+        };
+        ensure!(
+            ints.read(axes, 24).as_deref() == Some(&[0])
+                && ints.read(steps, 24).as_deref() == Some(&[1])
+                && ints.read(starts, 24).as_deref() == Some(&[logical[2]])
+                && ints.read(ends, 24).as_deref() == Some(&[logical[2] + 1]),
+            "unsupported position table selection"
+        );
+    }
+
+    Ok(())
 }
 
 #[cfg(any(test, target_arch = "aarch64"))]

@@ -74,7 +74,7 @@ public:
         Opts["skippy-explicit-narrowing.AllowedFunctions"] = "skippy::narrow;skippy::checked_mul";
         Opts["skippy-explicit-narrowing.AllowedFiles"] = "narrow\\.h$";
         Opts["skippy-boundary-isolation.AllowedDirectories"] =
-            "src/llama/;include/llama/;/tools/;/benchmarks/;skippy-sys/cpp/";
+            "src/llama/;include/llama/;src/laya/;/tools/;/benchmarks/;skippy-sys/cpp/";
         Opts["skippy-boundary-isolation.NativeRegex"] = "(^|::)(llama_|ggml_|skippy_)";
         Opts["skippy-boundary-isolation.NativeHeaderRegex"] =
             "^(llama|llama-cpp|ggml|ggml-alloc|ggml-backend|gguf|skippy)\\.h$";
@@ -92,6 +92,7 @@ static ClangTidyModuleRegistry::Add<skippy::SkippyModule>
     SkippyModuleRegistration("skippy-module", "skippy_api house rules (AGENTS.md) as checks.");
 
 // Keeps the module's object file in a statically linked build.
-volatile int SkippyModuleAnchorSource = 0; // NOLINT
+// NOLINTNEXTLINE(misc-use-internal-linkage): linker anchor symbol keeping the static tidy module linked
+volatile int SkippyModuleAnchorSource = 0;
 
 } // namespace clang::tidy

@@ -2,14 +2,16 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <span>
 
 TEST(EmbeddingNormalization, NormalizesFourElements) {
-    const float source[] = {1.0F, -2.0F, 2.0F, -4.0F};
-    float output[] = {99.0F, 99.0F, 99.0F, 99.0F};
+    const std::array<float, 4> source{1.0F, -2.0F, 2.0F, -4.0F};
+    std::array<float, 4> output{99.0F, 99.0F, 99.0F, 99.0F};
 
-    skippy::detail::normalize_embedding(source, output, 4);
+    skippy::detail::normalize_embedding(source, output);
 
     EXPECT_FLOAT_EQ(output[0], 0.2F);
     EXPECT_FLOAT_EQ(output[1], -0.4F);
@@ -18,10 +20,10 @@ TEST(EmbeddingNormalization, NormalizesFourElements) {
 }
 
 TEST(EmbeddingNormalization, NormalizesSevenElementsIncludingRemainder) {
-    const float source[] = {1.0F, -2.0F, 3.0F, -4.0F, 5.0F, -6.0F, 7.0F};
-    float output[] = {99.0F, 99.0F, 99.0F, 99.0F, 99.0F, 99.0F, 99.0F};
+    const std::array<float, 7> source{1.0F, -2.0F, 3.0F, -4.0F, 5.0F, -6.0F, 7.0F};
+    std::array<float, 7> output{99.0F, 99.0F, 99.0F, 99.0F, 99.0F, 99.0F, 99.0F};
 
-    skippy::detail::normalize_embedding(source, output, 7);
+    skippy::detail::normalize_embedding(source, output);
 
     const double length = std::sqrt(140.0);
     double squared_norm = 0.0;
@@ -36,9 +38,9 @@ TEST(EmbeddingNormalization, NormalizesSevenElementsIncludingRemainder) {
 }
 
 TEST(EmbeddingNormalization, SupportsInPlaceNormalization) {
-    float values[] = {1.0F, -2.0F, 2.0F, -4.0F};
+    std::array<float, 4> values{1.0F, -2.0F, 2.0F, -4.0F};
 
-    skippy::detail::normalize_embedding(values, values, 4);
+    skippy::detail::normalize_embedding(values, values);
 
     EXPECT_FLOAT_EQ(values[0], 0.2F);
     EXPECT_FLOAT_EQ(values[1], -0.4F);
@@ -47,19 +49,20 @@ TEST(EmbeddingNormalization, SupportsInPlaceNormalization) {
 }
 
 TEST(EmbeddingNormalization, ZeroDimensionsLeavesOutputUntouched) {
-    const float source[] = {3.0F};
-    float output[] = {99.0F};
+    const std::array<float, 1> source{3.0F};
+    std::array<float, 1> output{99.0F};
 
-    skippy::detail::normalize_embedding(source, output, 0);
+    skippy::detail::normalize_embedding(std::span<const float>{source}.first(0),
+                                        std::span<float>{output}.first(0));
 
     EXPECT_FLOAT_EQ(output[0], 99.0F);
 }
 
 TEST(EmbeddingNormalization, ZeroVectorIsCopiedUnchanged) {
-    const float source[] = {0.0F, 0.0F, 0.0F};
-    float output[] = {99.0F, 99.0F, 99.0F};
+    const std::array<float, 3> source{0.0F, 0.0F, 0.0F};
+    std::array<float, 3> output{99.0F, 99.0F, 99.0F};
 
-    skippy::detail::normalize_embedding(source, output, 3);
+    skippy::detail::normalize_embedding(source, output);
 
     EXPECT_FLOAT_EQ(output[0], 0.0F);
     EXPECT_FLOAT_EQ(output[1], 0.0F);

@@ -16,7 +16,7 @@ from lib import performance_arms, performance_backends, performance_load, perfor
 from lib.gguf_header import trained_context
 from lib.inference_checks import memory_figures
 from lib.inference_nightly_metrics import contract
-from lib.performance_arms import REQUIRED, capabilities, may_reject, server_args
+from lib.performance_arms import REQUIRED, capabilities, flag_arguments, may_reject, server_args
 from lib.performance_load import (DATASETS, conversation_args, measurements, profile_args, rejection,
                                   request_rate, run_point)
 from lib import performance_report
@@ -256,6 +256,33 @@ class ConversationTests(unittest.TestCase):
                                                                  "--concurrency", "--extra-inputs")],
                          ["sharegpt", "32", "4", "ignore_eos:true"])
         self.assertFalse([arg for arg in chat if arg.startswith("--synthetic") or arg == "--scenario"])
+
+    def test_a_warmup_of_zero_omits_the_warmup_flag_instead_of_passing_zero(self):
+        # Aiperf rejects a zero warmup count and runs no warmup phase when the flag is
+        # absent, so the restart points ask for their cold server by dropping the flag.
+        sharegpt = {"id": "c1", "dataset": "sharegpt", "concurrency": 4, "requests": 8}
+        chat = conversation_args("http://e", sharegpt, "m@r", "/t", 0, Path("/a"), 16384, {"alias": "sharegpt"})
+        self.assertNotIn("--warmup-request-count", chat)
+        warm = conversation_args("http://e", sharegpt, "m@r", "/t", 2, Path("/a"), 16384, {"alias": "sharegpt"})
+        self.assertEqual(warm[warm.index("--warmup-request-count") + 1], "2")
+        generated = {"id": "p1", "concurrency": 4, "depth": 2048, "input_tokens": 512,
+                     "output_tokens": 128, "requests": 8}
+        cold = profile_args("http://e", generated, "m@r", "/t", 0, Path("/a"))
+        self.assertNotIn("--warmup-request-count", cold)
+        heated = profile_args("http://e", generated, "m@r", "/t", 2, Path("/a"))
+        self.assertEqual(heated[heated.index("--warmup-request-count") + 1], "2")
+        # Every restart point in the shipped scenario asks for no warmup, so the flag is
+        # what carries the restart's cold-server intent on every builder. The restart servers
+        # are named-only variants scenario() filters out by default, so name every manifest
+        # server to cover them, and resolve a point's warmup the way the runner does: an
+        # omitted count falls back to the scenario default, which would heat a server the
+        # restart meant cold.
+        every = performance_plan.read_json(performance_plan.SCENARIO)["servers"]
+        shaped = performance_plan.scenario([server["id"] for server in every])
+        for server in shaped["servers"]:
+            for point in server["points"]:
+                if point.get("restart_before"):
+                    self.assertEqual(point.get("warmup_requests", shaped["warmup_requests"]), 0)
 
     def test_a_conversation_point_checks_its_pin_before_and_after_even_when_aiperf_fails(self):
         from subprocess import CalledProcessError
@@ -665,6 +692,27 @@ class ServerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported.*--microbatch-size"):
             server_args(self.skippy, " ".join(REQUIRED) + " --prefill-chunk-size <N>", "/m.gguf",
                         "org/m@rev", 8192, variant)
+
+    def test_a_variant_attaches_a_switchs_value_to_its_flag(self):
+        # Skippy's `--flag[=<VALUE>]` switches refuse a loose value: clap reports it as an
+        # unexpected argument, and the server exits before its first request.
+        variant = dict(self.server, id="v", skippy_flags={
+            "kv-cache-disk": "auto", "prefix-cache-flush-on-shutdown": "false"})
+        help_text = (" ".join(REQUIRED) + " --kv-cache-disk <KV_CACHE_DISK>"
+                     " --prefix-cache-flush-on-shutdown[=<VALUE>]\n")
+        args, applied, missing = server_args(self.skippy, help_text, "/m.gguf", "org/m@rev", 8192, variant)
+        self.assertEqual(args[args.index("--kv-cache-disk") + 1], "auto")
+        self.assertIn("--prefix-cache-flush-on-shutdown=false", args)
+        self.assertNotIn("false", args)
+        self.assertEqual(applied, {"ctx_size": 8192, "kv_cache_disk": "auto",
+                                   "prefix_cache_flush_on_shutdown": "false"})
+        self.assertEqual(missing, ["--generation-concurrency", "--speculative-strategy", "--kv-pool-tokens",
+                                   "--debug"])
+        self.assertEqual(flag_arguments("--prefix-cache-flush-on-shutdown", "true"),
+                         ["--prefix-cache-flush-on-shutdown=true"])
+        self.assertEqual(flag_arguments("--prefix-cache-flush-budget", "1GiB"),
+                         ["--prefix-cache-flush-budget", "1GiB"])
+        self.assertEqual(flag_arguments("--prefill-chunk-size", 2048), ["--prefill-chunk-size", "2048"])
 
     def test_reference_optional_flags_are_probed_and_omissions_recorded(self):
         built = {"label": "reference", "kind": "llama-server", "binary": "/b/llama-server"}
@@ -1276,6 +1324,10 @@ class CacheRunnerTests(unittest.TestCase):
             ["lanes1-agentx-ctx64k-disk-off", "lanes1-agentx-ctx64k-disk-auto"],
             ["lanes4-pool32k-l3-disk-off", "lanes4-pool32k-l3-disk-auto"],
             ["lanes4-agentx-shared-disk-off", "lanes4-agentx-shared-disk-auto"],
+            ["lanes4-pool32k-l3-disk-auto", "lanes4-pool32k-l3-disk-model-budget"],
+            ["lanes4-pool32k-l3-disk-auto-flush-off", "lanes4-pool32k-l3-disk-auto"],
+            ["lanes4-sharegpt-disk-auto", "lanes4-sharegpt-turn-end"],
+            ["lanes4-sharegpt-turn-end", "lanes4-sharegpt-turn-end-delta-off"],
         ]
         for group in groups:
             self.assertEqual(performance_plan.comparison(alone, group), "servers", group)
@@ -1430,6 +1482,11 @@ class SplitFormationTests(unittest.TestCase):
                 if role == "leader":
                     self.assertEqual(len(samples), 2)
                     self.assertTrue(all(s["split_admissions_sha256"] == "e" * 64 for s in samples))
+                    self.assertIsNone(samples[0]["restart"])
+                    self.assertIn("stop_s", samples[1]["restart"])
+                    self.assertIn("ready_s", samples[1]["restart"])
+                    self.assertGreaterEqual(samples[1]["restart"]["stop_s"], 0.0)
+                    self.assertGreaterEqual(samples[1]["restart"]["ready_s"], 0.0)
                     self.assertIn(("complete",), actions)
                 else:
                     self.assertEqual(samples, [])

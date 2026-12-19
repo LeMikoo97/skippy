@@ -1,8 +1,8 @@
 use super::{
     GgufCompactMeta, GgufHeader, GgufReader, GgufType, open_gguf_header, read_gguf_string,
-    read_gguf_value_as_bool_list, read_gguf_value_as_f32, read_gguf_value_as_string_opt,
-    read_gguf_value_as_u32, read_gguf_value_as_u32_list, read_u32, skip_gguf_value,
-    skip_gguf_value_counting,
+    read_gguf_value_as_bool, read_gguf_value_as_bool_list, read_gguf_value_as_f32,
+    read_gguf_value_as_string_opt, read_gguf_value_as_u32, read_gguf_value_as_u32_list, read_u32,
+    skip_gguf_value, skip_gguf_value_counting,
 };
 use std::io::{Seek, SeekFrom};
 use std::path::Path;
@@ -149,6 +149,9 @@ fn read_structural_field(
         "embedding_length" => Some(&mut meta.embedding_size),
         "attention.head_count" => Some(&mut meta.head_count),
         "block_count" => Some(&mut meta.layer_count),
+        "loop.count" => Some(&mut meta.loop_count),
+        "loop.start" => Some(&mut meta.loop_start),
+        "loop.end" => Some(&mut meta.loop_end),
         "feed_forward_length" => Some(&mut meta.feed_forward_length),
         "attention.key_length" => Some(&mut meta.key_length),
         "attention.key_length_swa" => Some(&mut meta.key_length_swa),
@@ -185,6 +188,11 @@ fn read_structural_field(
         "attention.recurrent_layers" => {
             if let Some(values) = read_gguf_value_as_bool_list(reader, value_type).ok()? {
                 meta.recurrent_layers = values;
+            }
+        }
+        "loop.varying" => {
+            if let Some(value) = read_gguf_value_as_bool(reader, value_type).ok()? {
+                meta.loop_varying = value;
             }
         }
         "rope.scale" | "rope.freq_base" => {

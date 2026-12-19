@@ -1,10 +1,15 @@
-use skippy_model_artifact::gguf::{
-    DEFAULT_RECURRENT_STATE_PLANES, GgufCompactMeta, GgufKvCacheQuant,
-};
+use std::num::NonZeroU32;
 
-const DEFAULT_CONTEXT_LENGTH: u32 = 4096;
+use skippy_model_artifact::gguf::{GgufCompactMeta, GgufKvCacheQuant};
+use skippy_scheduler::MemoryComponent;
+
+use crate::resource_plan::{CostAuthority, FitAutoPolicy, ResourceDecision, ResourcePlanError};
+
+mod view;
+
+use view::StageView;
+
 const DEFAULT_PARALLEL_SLOTS: usize = 4;
-const MIN_AUTO_CONTEXT_LENGTH: u32 = 512;
 /// Auto-planner ceiling on concurrent lanes.
 ///
 /// Matches upstream llama-server: when `--parallel` is left to auto,
@@ -30,6 +35,8 @@ const MIN_AUTO_CONTEXT_LENGTH: u32 = 512;
 /// can still go higher via `parallel_override` /
 /// `[models.throughput] parallel = N` in the TOML config.
 const MAX_AUTO_PARALLEL_SLOTS: usize = 4;
+/// Floor of a planned context length.
+const MIN_AUTO_CONTEXT_LENGTH: u32 = 512;
 /// Default ceiling on auto-planned context length (128k).
 ///
 /// Some published GGUFs advertise a native window far larger than is useful on
@@ -50,12 +57,6 @@ const MAX_AUTO_PARALLEL_SLOTS: usize = 4;
 /// depth safely needs a populated-KV tok/s calibration we do not have yet. That
 /// work is tracked as a follow-up (bandwidth-aware context/lane planning).
 const MAX_AUTO_CONTEXT_LENGTH: u32 = 131_072;
-const KV_CACHE_BUDGET_NUMERATOR: u64 = 85;
-const KV_CACHE_BUDGET_DENOMINATOR: u64 = 100;
-const FALLBACK_CONTEXT_8K_FREE_BYTES: u64 = 3_000_000_000;
-const FALLBACK_CONTEXT_16K_FREE_BYTES: u64 = 6_000_000_000;
-const FALLBACK_CONTEXT_32K_FREE_BYTES: u64 = 12_000_000_000;
-const FALLBACK_CONTEXT_64K_FREE_BYTES: u64 = 30_000_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeResourcePlanningProfile {
@@ -82,41 +83,64 @@ pub struct RuntimeResourcePlan {
 
 impl RuntimeResourcePlan {
     /// Whether the weights, projector and any speculative draft fit the device
-    /// and the planned KV pool fits the budget left beside them. A plan at the
-    /// minimum context that still overruns its budget does not fit.
+    /// and the resource policy did not reject the planned shape. A context the
+    /// planner chose fits the budget the cost model gives it. An explicit
+    /// override is kept as asked unless a measurement of the same model on
+    /// this node proves it cannot fit: the static estimate is not enforced on
+    /// an override because it over-counts sliding-window layers whose cache
+    /// is window-sized. A plan at the minimum context that the cost model
+    /// still proves overruns its budget does not fit, nor does a model whose
+    /// declared layer layout the runtime refuses to load.
     pub fn fits(&self) -> bool {
-        self.breakdown.is_none_or(|breakdown| {
-            let resident = breakdown
-                .model_bytes
-                .saturating_add(breakdown.projector_bytes)
-                .saturating_add(breakdown.speculative_bytes);
-            breakdown.measured_fit != Some(false)
-                && resident <= breakdown.vram_bytes
-                && breakdown.planned_kv_bytes <= breakdown.kv_budget_bytes
-        })
+        self.breakdown
+            .is_none_or(|breakdown| !breakdown.fit.is_rejected())
+    }
+
+    /// The admission pool's memory components as the resource decision exports
+    /// them: the planned KV cache and any recurrent state. Empty for a plan
+    /// the policy rejected or built without a breakdown.
+    pub fn memory_components(&self) -> Vec<MemoryComponent> {
+        self.breakdown
+            .and_then(|breakdown| breakdown.fit.decision())
+            .map_or_else(Vec::new, |decision| decision.to_memory_components())
     }
 }
 
+/// What the resource policy concluded about the plan's shape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimeResourcePlanSource {
-    ExplicitOverride,
-    StaticEstimate,
-    MeasuredFootprint,
+pub enum RuntimeResourcePlanFit {
+    /// The shape fits the usable post-weight budget: the static estimate
+    /// accepted a context the planner chose, or a measurement verified this
+    /// shape.
+    VerifiedFit(ResourceDecision),
+    /// An explicit context and lane count that only the static estimate
+    /// priced, so the override is not verified. The resident weights fit the
+    /// device.
+    UnverifiedOverride(ResourceDecision),
+    /// The resident weights exceed the device budget, the cost model proved
+    /// the shape overruns the budget left beside them, or the header declares
+    /// a layer layout the runtime refuses to load. The last carries no priced
+    /// KV: the plan reports the smallest context at a zero rate.
+    Rejected(ResourcePlanError),
 }
 
-impl RuntimeResourcePlanSource {
-    pub const fn as_str(self) -> &'static str {
+impl RuntimeResourcePlanFit {
+    /// The decision behind an accepted plan.
+    pub const fn decision(self) -> Option<ResourceDecision> {
         match self {
-            Self::ExplicitOverride => "explicit_override",
-            Self::StaticEstimate => "static_estimate",
-            Self::MeasuredFootprint => "measured_footprint",
+            Self::VerifiedFit(decision) | Self::UnverifiedOverride(decision) => Some(decision),
+            Self::Rejected(_) => None,
         }
     }
+
+    pub const fn is_rejected(self) -> bool {
+        matches!(self, Self::Rejected(_))
+    }
 }
 
-/// The accounting selected at plan time. Static plans carry metadata-derived
-/// estimates; measured plans carry the prior compatible load's native KV rate
-/// and lane-scaled compute charge.
+/// The accounting selected at plan time: what the plan holds beside the
+/// weights at its shape, priced by the static estimate or by the prior
+/// compatible load's measured buffers, and what the policy concluded about it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeResourcePlanBreakdown {
     pub vram_bytes: u64,
@@ -129,20 +153,28 @@ pub struct RuntimeResourcePlanBreakdown {
     /// weights plus the extra recurrent rollback snapshots its verify windows
     /// need (`0` without a draft).
     pub speculative_bytes: u64,
-    /// KV budget selected by the active planner. Static planning applies the
-    /// 85% utilization tax; measured planning applies its utilization target
-    /// and then subtracts the lane-scaled measured compute charge.
+    /// Post-weight bytes the cost model's utilization target lets the plan
+    /// fill: 85% of what the weights leave under the static estimate, 88%
+    /// under a measurement.
+    pub usable_post_weight_budget_bytes: u64,
+    /// What the plan may hold for KV: the usable budget less its compute and
+    /// recurrent charges.
     pub kv_budget_bytes: u64,
-    /// Planned unified KV allocation: context_length x slots x kv_bytes_per_token.
+    /// Planned unified KV allocation at the plan's context length and lanes,
+    /// in bytes.
     pub planned_kv_bytes: u64,
-    /// Per-token KV cost used by the plan (layer-fraction scaled).
+    /// Per-token KV cost the plan was priced at, per lane.
     pub kv_bytes_per_token: u64,
-    /// Compute charge held outside `kv_budget_bytes` by the selected planner.
+    /// Recurrent state the plan holds beside the KV (`0` unless the cost
+    /// terms carry any).
+    pub recurrent_bytes: u64,
+    /// Compute charge held outside `kv_budget_bytes`: the worst-case logits
+    /// graph under the static estimate, the lane-scaled measured compute
+    /// buffers under a measurement.
     pub compute_charge_bytes: u64,
-    pub planning_source: RuntimeResourcePlanSource,
-    /// `Some(false)` means a valid measured footprint proved that even the
-    /// minimum context cannot fit. Static and explicit plans use `None`.
-    pub measured_fit: Option<bool>,
+    /// Whether the static estimate or a measurement priced the plan.
+    pub cost_authority: CostAuthority,
+    pub fit: RuntimeResourcePlanFit,
     pub slots: usize,
     pub context_length: u32,
     /// True when slots came from the flat auto default rather than an
@@ -155,6 +187,9 @@ pub struct RuntimeResourcePlanBreakdown {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeResourcePlanInput<'a> {
+    /// An explicit `--ctx-size`, kept as asked whatever the static estimate
+    /// says about it; a measurement of the same model on this node still gets
+    /// to reject it. `None` or `Some(0)` lets the planner size the context.
     pub ctx_size_override: Option<u32>,
     pub parallel_override: Option<usize>,
     /// Model weight bytes **local to this node**.  For a split/layer-package
@@ -181,10 +216,11 @@ pub struct RuntimeResourcePlanInput<'a> {
     pub local_layer_fraction: Option<f64>,
     pub planning_profile: RuntimeResourcePlanningProfile,
     /// Measured native buffer footprint from a prior context init of the same
-    /// shape on this node (compute + KV buffer sizes and the context length
-    /// they were measured at). When present, the planner charges these
-    /// measured sizes instead of the 85% KV tax (budget-driven sizing); when
-    /// absent it falls back to the static tax ladder.
+    /// model on this node (compute + KV buffer sizes and the context length
+    /// they were measured at). A usable footprint prices the plan in place of
+    /// the static estimate: a planned context is sized to the measured budget,
+    /// an override is verified against it. An unusable one (zero context, KV
+    /// or lanes) falls back to the static estimate.
     pub measured_buffers: Option<MeasuredBufferFootprint>,
 }
 
@@ -206,7 +242,7 @@ pub struct PlannedSpeculativeDraft {
 }
 
 /// Measured native buffer sizes from one context init, the ground truth the
-/// budget-driven planner charges in place of the KV-scaled tax.
+/// measured cost model charges in place of the static estimate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MeasuredBufferFootprint {
     /// Compute-graph buffer(s) at context init, bytes.
@@ -237,178 +273,34 @@ pub fn plan_runtime_resources(input: RuntimeResourcePlanInput<'_>) -> RuntimeRes
 
 /// [`plan_runtime_resources`] with room held for a speculative draft, so a
 /// tight machine plans a shallower context instead of running out of memory.
+///
+/// The stage is priced as one [`crate::resource_plan::ResourceView`] under
+/// [`FitAutoPolicy`]: by the static estimate before any load, and by the
+/// measured buffers of a prior load when the input carries them. The policy
+/// sizes the context within the view's constraints and verifies an override
+/// only against a measurement; whatever it concludes is the plan's
+/// [`RuntimeResourcePlanFit`].
 pub fn plan_runtime_resources_with_draft(
     input: RuntimeResourcePlanInput<'_>,
     draft: Option<PlannedSpeculativeDraft>,
 ) -> RuntimeResourcePlan {
-    let context_auto = input.ctx_size_override.is_none();
     let slots_auto = input.parallel_override.is_none();
     let slots = input
         .parallel_override
         .unwrap_or_else(planned_parallel_slots)
         .max(1);
-    let speculative_bytes = speculative_draft_bytes(input.metadata, slots, draft);
-    let draft_kv_bytes_per_token = draft.map_or(0, |draft| draft.kv_bytes_per_token);
-    let projector_bytes = input.projector_bytes;
-    // The draft is charged like the projector: resident beside the weights
-    // before any KV is allocated.
-    let input = RuntimeResourcePlanInput {
-        projector_bytes: projector_bytes.saturating_add(speculative_bytes),
-        ..input
-    };
-    let estimated_kv_bytes_per_token = input
-        .metadata
-        .and_then(|metadata| {
-            input
-                .kv_cache_quant
-                .kv_cache_bytes_per_token(metadata)
-                .map(|bytes| scale_by_layer_fraction(bytes, &input))
-        })
-        .unwrap_or(0)
-        .saturating_add(draft_kv_bytes_per_token);
-    let estimated_kv_budget = static_kv_budget(&input);
-    let estimated_compute_charge =
-        free_bytes_after_weights(input.vram_bytes, input.model_bytes, input.projector_bytes)
-            .saturating_sub(estimated_kv_budget);
-
-    let (
-        context_length,
-        kv_budget_bytes,
-        kv_bytes_per_token,
-        compute_charge_bytes,
-        planning_source,
-        measured_fit,
-    ) = if let Some(context_length) = input.ctx_size_override {
-        (
-            context_length,
-            estimated_kv_budget,
-            estimated_kv_bytes_per_token,
-            estimated_compute_charge,
-            RuntimeResourcePlanSource::ExplicitOverride,
-            None,
+    let policy = FitAutoPolicy::new()
+        .with_auto_context_bounds(
+            NonZeroU32::new(MIN_AUTO_CONTEXT_LENGTH).expect("512 is non-zero"),
+            NonZeroU32::new(MAX_AUTO_CONTEXT_LENGTH).expect("131_072 is non-zero"),
         )
-    } else if let Some(measured) = measured_context_plan(&input, slots, draft_kv_bytes_per_token) {
-        (
-            measured.context_length,
-            measured.kv_budget_bytes,
-            measured.kv_bytes_per_token,
-            measured.compute_charge_bytes,
-            RuntimeResourcePlanSource::MeasuredFootprint,
-            Some(measured.fits),
-        )
-    } else {
-        (
-            planned_context_length(&input, slots, draft_kv_bytes_per_token),
-            estimated_kv_budget,
-            estimated_kv_bytes_per_token,
-            estimated_compute_charge,
-            RuntimeResourcePlanSource::StaticEstimate,
-            None,
-        )
-    };
-    let planned_kv_bytes = kv_bytes_per_token
-        .saturating_mul(u64::from(context_length))
-        .saturating_mul(slots as u64);
-
+        .expect("512 <= 131_072");
+    let stage = StageView::new(&input, draft, slots);
+    let priced = stage.decide(&policy);
     RuntimeResourcePlan {
-        context_length,
+        context_length: priced.shape.context_length.get(),
         slots,
-        breakdown: Some(RuntimeResourcePlanBreakdown {
-            vram_bytes: input.vram_bytes,
-            model_bytes: input.model_bytes,
-            projector_bytes,
-            speculative_bytes,
-            kv_budget_bytes,
-            planned_kv_bytes,
-            kv_bytes_per_token,
-            compute_charge_bytes,
-            planning_source,
-            measured_fit,
-            slots,
-            context_length,
-            slots_auto,
-            context_auto,
-        }),
-    }
-}
-
-/// Draft weights and compute buffers plus the rollback snapshots beyond the
-/// default two that the draft's verify windows need: `rollback + 1`
-/// recurrent-state planes per native sequence instead of three, and a
-/// recurrent runtime keeps two native sequences per lane. The draft's KV is
-/// charged per token with the target's.
-fn speculative_draft_bytes(
-    metadata: Option<&GgufCompactMeta>,
-    slots: usize,
-    draft: Option<PlannedSpeculativeDraft>,
-) -> u64 {
-    let Some(draft) = draft else {
-        return 0;
-    };
-    let planes = u64::from(draft.recurrent_rollback_tokens).saturating_add(1);
-    let extra_planes = planes.saturating_sub(DEFAULT_RECURRENT_STATE_PLANES);
-    let native_sequences = (slots as u64).saturating_mul(2).max(2);
-    let rollback_bytes = metadata
-        .map_or(
-            0,
-            GgufCompactMeta::recurrent_plane_bytes_per_native_sequence,
-        )
-        .saturating_mul(extra_planes)
-        .saturating_mul(native_sequences);
-    draft
-        .weight_bytes
-        .saturating_add(draft.compute_bytes)
-        .saturating_add(rollback_bytes)
-}
-
-fn planned_context_length(
-    input: &RuntimeResourcePlanInput<'_>,
-    slots: usize,
-    draft_kv_bytes_per_token: u64,
-) -> u32 {
-    let fallback_context = fallback_context_length(input);
-    let Some(metadata) = input.metadata else {
-        return fallback_context;
-    };
-    let native_context = metadata.context_length;
-    if native_context == 0 {
-        return fallback_context;
-    }
-    // Clamp the *native* window (read per-artifact from this GGUF's header, not
-    // from a model-name lookup) to the default auto-context ceiling before KV
-    // planning. Keeps 1M-token natives from over-committing KV to a single very
-    // deep context while leaving smaller native windows untouched.
-    let native_context = native_context.min(MAX_AUTO_CONTEXT_LENGTH);
-    let Some(kv_bytes_per_token_full) = input.kv_cache_quant.kv_cache_bytes_per_token(metadata)
-    else {
-        return fallback_context.min(native_context);
-    };
-
-    // In a pipeline-parallel split each stage only holds KV state for its
-    // own layers.  Scale the per-token cost by the local layer fraction.
-    let kv_bytes_per_token = scale_by_layer_fraction(kv_bytes_per_token_full, input)
-        .saturating_add(draft_kv_bytes_per_token);
-
-    let kv_budget = static_kv_budget(input);
-    if kv_bytes_per_token == 0 {
-        return native_context;
-    }
-    let Some(kv_bytes_for_target_slots) = kv_bytes_per_token.checked_mul(slots as u64) else {
-        return MIN_AUTO_CONTEXT_LENGTH.min(native_context);
-    };
-    let max_affordable_context = kv_budget / kv_bytes_for_target_slots;
-    if max_affordable_context == 0 {
-        return MIN_AUTO_CONTEXT_LENGTH.min(native_context);
-    }
-
-    let planned = max_affordable_context
-        .min(u64::from(native_context))
-        .min(u64::from(u32::MAX)) as u32;
-    let minimum = MIN_AUTO_CONTEXT_LENGTH.min(native_context);
-    if planned < minimum {
-        minimum
-    } else {
-        snap_context_length_down(planned).max(minimum)
+        breakdown: Some(stage.breakdown(priced, slots_auto)),
     }
 }
 
@@ -425,187 +317,6 @@ fn planned_parallel_slots() -> usize {
     // llama-server's conservative unified-KV auto default, never above our
     // safety cap. Context planning accounts for the resulting pool size.
     DEFAULT_PARALLEL_SLOTS.min(MAX_AUTO_PARALLEL_SLOTS)
-}
-
-fn scale_by_layer_fraction(kv_bytes_per_token: u64, input: &RuntimeResourcePlanInput<'_>) -> u64 {
-    let fraction = input.local_layer_fraction.unwrap_or(1.0).clamp(0.0, 1.0);
-    if fraction < 1.0 && fraction > 0.0 {
-        ((kv_bytes_per_token as f64) * fraction).ceil() as u64
-    } else {
-        kv_bytes_per_token
-    }
-}
-
-/// Device bytes left once the resident weights are accounted for: the model
-/// weights and the multimodal projector share one pool, and both are committed
-/// before any KV is allocated.
-fn free_bytes_after_weights(vram_bytes: u64, model_bytes: u64, projector_bytes: u64) -> u64 {
-    vram_bytes
-        .saturating_sub(model_bytes)
-        .saturating_sub(projector_bytes)
-}
-
-fn usable_kv_cache_budget(vram_bytes: u64, model_bytes: u64, projector_bytes: u64) -> u64 {
-    let free_bytes = free_bytes_after_weights(vram_bytes, model_bytes, projector_bytes);
-    let budget = u128::from(free_bytes) * u128::from(KV_CACHE_BUDGET_NUMERATOR)
-        / u128::from(KV_CACHE_BUDGET_DENOMINATOR);
-    budget.min(u128::from(u64::MAX)) as u64
-}
-
-/// Tokens in the micro-batch llama.cpp reserves its worst-case graph for, its
-/// default `n_ubatch`. A larger `n_ubatch` the operator sets is picked up by
-/// the measured footprint once the model has loaded.
-const DEFAULT_UBATCH_TOKENS: u64 = 512;
-
-/// Copies of the logits the worst-case graph holds: the output projection's,
-/// and the backend samplers' once every lane has one. On a Radeon 780M
-/// (Vulkan) the compute buffer for a 151,936-token vocabulary is 319 MiB
-/// before the samplers are set and 616 MiB after, at one, two or four lanes.
-const WORST_CASE_LOGITS_COPIES: u64 = 2;
-
-/// Compute bytes the worst-case graph needs for logits whatever the budget:
-/// `n_ubatch` outputs of `vocab_size` f32 values, per copy. Only the node that
-/// holds the output head computes logits, so a pipeline stage holding part of
-/// the layers is charged as before.
-fn logits_compute_floor(input: &RuntimeResourcePlanInput<'_>) -> u64 {
-    if input
-        .local_layer_fraction
-        .is_some_and(|fraction| fraction < 1.0)
-    {
-        return 0;
-    }
-    input.metadata.map_or(0, |metadata| {
-        u64::from(metadata.vocab_size)
-            .saturating_mul(DEFAULT_UBATCH_TOKENS)
-            .saturating_mul(std::mem::size_of::<f32>() as u64)
-            .saturating_mul(WORST_CASE_LOGITS_COPIES)
-    })
-}
-
-/// The KV budget a static plan may fill: what the weights leave, less the 15%
-/// compute tax or the logits floor, whichever is larger. The tax alone shrinks
-/// with the budget, while the logits don't, so on a tight device it charged
-/// a fraction of the compute buffer the context then had to share.
-fn static_kv_budget(input: &RuntimeResourcePlanInput<'_>) -> u64 {
-    let free = free_bytes_after_weights(input.vram_bytes, input.model_bytes, input.projector_bytes);
-    usable_kv_cache_budget(input.vram_bytes, input.model_bytes, input.projector_bytes)
-        .min(free.saturating_sub(logits_compute_floor(input)))
-}
-
-fn fallback_context_length(input: &RuntimeResourcePlanInput<'_>) -> u32 {
-    let free_bytes =
-        free_bytes_after_weights(input.vram_bytes, input.model_bytes, input.projector_bytes);
-    if free_bytes >= FALLBACK_CONTEXT_64K_FREE_BYTES {
-        65_536
-    } else if free_bytes >= FALLBACK_CONTEXT_32K_FREE_BYTES {
-        32_768
-    } else if free_bytes >= FALLBACK_CONTEXT_16K_FREE_BYTES {
-        16_384
-    } else if free_bytes >= FALLBACK_CONTEXT_8K_FREE_BYTES {
-        8192
-    } else {
-        DEFAULT_CONTEXT_LENGTH
-    }
-}
-
-fn snap_context_length_down(value: u32) -> u32 {
-    const CONTEXT_STEPS: &[u32] = &[512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536, 131_072];
-    CONTEXT_STEPS
-        .iter()
-        .rev()
-        .copied()
-        .find(|step| *step <= value)
-        .unwrap_or(value)
-}
-
-/// Fraction of usable memory the budget-driven planner targets (Step 2).
-///
-/// vLLM reserves ~8% of free memory after weights (`gpu_memory_utilization`
-/// 0.92), SGLang ~10% (`mem-fraction-static` 0.9). Ours is deliberately a
-/// little more conservative: mesh nodes can co-host other stages, and Metal
-/// unified-memory nodes share the pool with the OS (where an over-commit
-/// page-out stalls decode rather than failing loudly like a CUDA OOM).
-const DEFAULT_UTILIZATION_TARGET_NUMERATOR: u64 = 88;
-const DEFAULT_UTILIZATION_TARGET_DENOMINATOR: u64 = 100;
-
-/// Budget-driven context planning (Step 2) over the measured footprint from a
-/// prior context init.
-///
-/// Model: `budget = (vram - model) × utilization - measured_compute`, then
-/// solve for the deepest context whose *scaled* KV cost fits the budget. KV
-/// scales linearly with per-lane context (unified pool of `n_ctx` cells), so the
-/// total measured KV bytes give `kv_bytes_per_token_measured =
-/// kv_bytes / (measured_ctx × measured_lanes)`, and the deepest affordable context is
-/// `budget / (kv_bytes_per_token_measured × resolved_lanes)`.
-///
-/// Returns `None` only when the measurement is structurally unusable (zero
-/// context, KV, or lanes), letting the static tax ladder answer instead. A
-/// valid measurement that cannot fit the minimum context returns an explicit
-/// `fits = false` plan so the caller fails closed. Compute buffers do not scale
-/// linearly with context (ubatch/graph shape dominates), so the measured value
-/// is charged as-is apart from the measured-to-requested lane ratio.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MeasuredContextPlan {
-    context_length: u32,
-    kv_budget_bytes: u64,
-    kv_bytes_per_token: u64,
-    compute_charge_bytes: u64,
-    fits: bool,
-}
-
-fn measured_context_plan(
-    input: &RuntimeResourcePlanInput<'_>,
-    resolved_lanes: usize,
-    draft_kv_bytes_per_token: u64,
-) -> Option<MeasuredContextPlan> {
-    let measured = input.measured_buffers?;
-    if measured.context_length == 0 || measured.kv_bytes == 0 || measured.lane_count == 0 {
-        return None;
-    }
-    let metadata = input.metadata?;
-    let native_context = metadata.context_length;
-    if native_context == 0 {
-        return None;
-    }
-    let native_context = native_context.min(MAX_AUTO_CONTEXT_LENGTH);
-
-    let post_weight =
-        free_bytes_after_weights(input.vram_bytes, input.model_bytes, input.projector_bytes);
-    let utilised = u128::from(post_weight) * u128::from(DEFAULT_UTILIZATION_TARGET_NUMERATOR)
-        / u128::from(DEFAULT_UTILIZATION_TARGET_DENOMINATOR);
-    // Scale the measured compute charge by the lane ratio when the plan's
-    // resolved lane count differs from the one the footprint was measured at:
-    // compute buffers scale ~linearly with lanes (CUDA_Host + device graphs),
-    // and the unified KV pool scales with its reserved lane capacity.
-    // Linear-through-origin
-    // slightly overestimates when scaling up (~2-3% at 4→8 on measured data),
-    // which is the conservative direction; scaling down is symmetric.
-    let lane_ratio_num = u128::from(resolved_lanes.max(1) as u64);
-    let lane_ratio_den = u128::from(measured.lane_count);
-    let compute_charge = u128::from(measured.compute_bytes) * lane_ratio_num / lane_ratio_den;
-    let budget = utilised.saturating_sub(compute_charge);
-    let measured_cells = u128::from(measured.context_length) * u128::from(measured.lane_count);
-    let kv_per_token = u128::from(measured.kv_bytes).div_ceil(measured_cells);
-    if kv_per_token == 0 {
-        return None;
-    }
-    let kv_per_token = kv_per_token + u128::from(draft_kv_bytes_per_token);
-    let max_affordable = (budget / kv_per_token / u128::from(resolved_lanes.max(1) as u64))
-        .min(u128::from(u32::MAX)) as u32;
-    let minimum = MIN_AUTO_CONTEXT_LENGTH.min(native_context);
-    let fits = max_affordable >= minimum;
-    let context_length = if fits {
-        snap_context_length_down(max_affordable.min(native_context)).max(minimum)
-    } else {
-        minimum
-    };
-    Some(MeasuredContextPlan {
-        context_length,
-        kv_budget_bytes: budget.min(u128::from(u64::MAX)) as u64,
-        kv_bytes_per_token: kv_per_token.min(u128::from(u64::MAX)) as u64,
-        compute_charge_bytes: compute_charge.min(u128::from(u64::MAX)) as u64,
-        fits,
-    })
 }
 
 #[cfg(test)]

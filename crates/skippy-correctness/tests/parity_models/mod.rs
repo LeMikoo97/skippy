@@ -483,6 +483,22 @@ fn run_mixed_iteration_split(
             spec.family
         );
     }
+    compare_mixed_session_positions(
+        spec,
+        &mixed_stage0,
+        &mixed_stage1,
+        &serial_stage0,
+        &serial_stage1,
+    )
+}
+
+fn compare_mixed_session_positions(
+    spec: FamilySpec,
+    mixed_stage0: &[StageSession; 3],
+    mixed_stage1: &[StageSession; 3],
+    serial_stage0: &[StageSession; 3],
+    serial_stage1: &[StageSession; 3],
+) -> Result<()> {
     for index in 0..3 {
         if mixed_stage0[index].token_count() != serial_stage0[index].token_count()
             || mixed_stage1[index].token_count() != serial_stage1[index].token_count()

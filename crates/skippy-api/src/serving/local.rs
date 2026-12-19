@@ -11,21 +11,51 @@ pub struct LocalDiskCacheOptions {
     pub directory: PathBuf,
     pub budget: skippy_cache::disk_policy::DiskCacheBudget,
     pub minimum_free_bytes: u64,
+    /// The cap on the loaded model's own records inside the node's root,
+    /// registered on the shared manager once it is acquired. `None` leaves
+    /// the model under the node-wide budget alone.
+    pub model_limits: Option<LocalModelDiskLimits>,
+}
+
+/// One model's cap on its own records in the node's disk cache root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalModelDiskLimits {
+    /// The model's numerical identity, as the manifests it writes name it.
+    pub model_identity: String,
+    pub limits: skippy_cache::ModelLimits,
 }
 
 impl LocalDiskCacheOptions {
+    /// Acquire the node's shared manager for this root and register the
+    /// model's cap on it. The manager is shared by every model the node
+    /// serves from the root, so the registration is what makes a cap take
+    /// effect; a registration that fails leaves the model under the node-wide
+    /// budget alone rather than without a cache. A budget pass on the root
+    /// ranks its victims through the scheduler's eviction policy.
     pub fn acquire(self) -> Option<skippy_cache::L3CacheManager> {
-        match skippy_cache::disk_policy::acquire_disk_cache(
+        let manager = match skippy_cache::disk_policy::acquire_disk_cache_with_eviction_ranker(
             &self.directory,
             self.budget,
             self.minimum_free_bytes,
+            std::sync::Arc::new(skippy_serving::kv_integration::SchedulerL3EvictionRanker),
         ) {
-            Ok(manager) => manager,
+            Ok(Some(manager)) => manager,
+            Ok(None) => return None,
             Err(error) => {
                 tracing::warn!(%error, "disk prompt cache unavailable; using cold prefill");
-                None
+                return None;
             }
+        };
+        if let Some(model) = &self.model_limits
+            && let Err(error) = manager.update_model_limits(&model.model_identity, model.limits)
+        {
+            tracing::warn!(
+                %error,
+                model_identity = %model.model_identity,
+                "per-model disk cache budget not enforced; the node-wide budget alone applies"
+            );
         }
+        Some(manager)
     }
 }
 
@@ -213,6 +243,7 @@ impl LocalOpenAiOptions {
                     telemetry_level: self.telemetry_level,
                     session_lifecycle_observer: None,
                     receipts: None,
+                    local_stream_mode: skippy_inference_api::LocalStreamMode::Legacy,
                 },
                 openai,
                 open_events,
@@ -331,9 +362,45 @@ mod tests {
             directory: directory.path().to_path_buf(),
             budget: skippy_cache::disk_policy::DiskCacheBudget::Fixed(1024 * 1024),
             minimum_free_bytes: 0,
+            model_limits: None,
         });
         let (_, request) = options.into_request().unwrap();
         assert!(request.l3_manager.is_some());
+    }
+
+    #[test]
+    fn standalone_registers_each_models_disk_limits_on_the_shared_manager() {
+        let directory = tempfile::tempdir().unwrap();
+        let budget = |bytes: u64| skippy_cache::ModelLimits {
+            budget_bytes: std::num::NonZeroU64::new(bytes),
+            low_water_percent: std::num::NonZeroU8::new(50),
+        };
+        let mut first = options();
+        first.disk_cache = Some(LocalDiskCacheOptions {
+            directory: directory.path().to_path_buf(),
+            budget: skippy_cache::disk_policy::DiskCacheBudget::Fixed(1024 * 1024),
+            minimum_free_bytes: 0,
+            model_limits: Some(LocalModelDiskLimits {
+                model_identity: "model-a".to_string(),
+                limits: budget(4096),
+            }),
+        });
+        let mut second = options();
+        second.disk_cache = Some(LocalDiskCacheOptions {
+            model_limits: Some(LocalModelDiskLimits {
+                model_identity: "model-b".to_string(),
+                limits: budget(8192),
+            }),
+            ..first.disk_cache.clone().unwrap()
+        });
+        let (_, first_request) = first.into_request().unwrap();
+        let (_, second_request) = second.into_request().unwrap();
+        let first_manager = first_request.l3_manager.unwrap();
+        let second_manager = second_request.l3_manager.unwrap();
+        assert!(first_manager.shares_root_with(&second_manager));
+        assert_eq!(first_manager.model_limits("model-a"), Some(budget(4096)));
+        assert_eq!(first_manager.model_limits("model-b"), Some(budget(8192)));
+        assert_eq!(first_manager.model_limits("model-c"), None);
     }
 
     #[test]

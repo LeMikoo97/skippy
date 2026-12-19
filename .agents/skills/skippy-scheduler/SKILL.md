@@ -14,7 +14,8 @@ View + CostModel (+ observe()) + Policy -> validated Plan / Decision
 
 Never replace a policy seam with ad-hoc imperative loops, `Option<bool>`
 side-channels, or lock-held disk I/O. Construct the validated plan/decision at
-the seam; runtime executors only execute what the plan admits.
+the seam using `#[must_use]` fallible constructors; runtime executors only
+execute what the plan admits.
 
 ## Seam map
 
@@ -58,6 +59,14 @@ Re-exported at `skippy_coordinator::resource_plan`.
 
 ## Crate DAG and config placement
 
+- `skippy-scheduler` depends on `skippy-runtime`
+  (`crates/skippy-scheduler/Cargo.toml`), never the reverse. Any shared unit or
+  planning type (`LaneCount`, `TargetRows`, `VerifyWidth`, `DraftLen`,
+  `VerifyBatchPlan`) lives in `skippy-runtime` (or `skippy-protocol`) with
+  private inner fields and `#[must_use]` fallible/plan constructors, and is
+  re-exported by `skippy-scheduler`.
+- Annotate every fallible or validated plan/decision constructor and pure query
+  with `#[must_use]` so discarded plans or outcomes fail under `-D warnings`.
 - `skippy-scheduler` lists `skippy-cache` under `[dev-dependencies]` (both
   crates have `publish = ["crates-io"]`). Never add `skippy-scheduler` as a
   dependency of `skippy-cache`.

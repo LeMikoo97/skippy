@@ -4,11 +4,15 @@ use super::*;
 pub(super) struct RestoreCandidate<'a> {
     pub(super) identity: &'a PrefillKvIdentity,
     pub(super) location: Option<&'a skippy_cache::L3Location>,
+    /// The record's shape as the prepare phase read it, so the restore
+    /// decision never reads the manifest under the runtime lock.
+    pub(super) shape: Option<skippy_cache::L3RestoreShape>,
 }
 
 pub(super) struct DurableRestoreLookup<'a> {
     pub(super) started: Instant,
     pub(super) location: &'a skippy_cache::L3Location,
+    pub(super) shape: Option<skippy_cache::L3RestoreShape>,
 }
 
 /// Durable metadata resolved before entering a scheduled runtime operation.
@@ -16,6 +20,7 @@ pub(super) struct DurableRestoreLookup<'a> {
 pub(crate) struct PreparedExactStateRestore {
     identities: Vec<PrefillKvIdentity>,
     locations: Vec<Option<skippy_cache::L3Location>>,
+    shapes: Vec<Option<skippy_cache::L3RestoreShape>>,
 }
 
 impl PreparedExactStateRestore {
@@ -33,7 +38,7 @@ impl KvStageIntegration {
         identities: &[PrefillKvIdentity],
         shared_durable_fallback: bool,
     ) -> PreparedExactStateRestore {
-        let locations = identities
+        let probes: Vec<_> = identities
             .iter()
             .map(|identity| {
                 if !self.should_lookup() || self.exact_state_payload().is_none() {
@@ -55,12 +60,22 @@ impl KvStageIntegration {
                     crate::telemetry::log_events::KvTier::L3,
                     location.as_ref().map(|location| location.token_count),
                 );
-                location
+                // The record's shape prices the restore against its prefill.
+                // Reading it here keeps the manifest off the runtime lock.
+                let shape = location
+                    .as_ref()
+                    .and_then(|location| l3.restore_shape(location).ok());
+                Some((location, shape))
             })
             .collect();
+        let (locations, shapes) = probes
+            .into_iter()
+            .map(|probe| probe.unwrap_or((None, None)))
+            .unzip();
         PreparedExactStateRestore {
             identities: identities.to_vec(),
             locations,
+            shapes,
         }
     }
 
@@ -73,9 +88,11 @@ impl KvStageIntegration {
                 .identities
                 .iter()
                 .zip(&prepared.locations)
-                .map(|(identity, location)| RestoreCandidate {
+                .zip(&prepared.shapes)
+                .map(|((identity, location), shape)| RestoreCandidate {
                     identity,
                     location: location.as_ref(),
+                    shape: *shape,
                 })
                 .collect();
         }
@@ -90,7 +107,8 @@ impl KvStageIntegration {
             .identities
             .iter()
             .zip(&prepared.locations)
-            .filter_map(|(identity, location)| {
+            .zip(&prepared.shapes)
+            .filter_map(|((identity, location), shape)| {
                 let location = location.as_ref()?;
                 preflight_l3_kv_location(location).ok()?;
                 (location.token_count > resident).then_some((
@@ -98,6 +116,7 @@ impl KvStageIntegration {
                     RestoreCandidate {
                         identity,
                         location: Some(location),
+                        shape: *shape,
                     },
                 ))
             })

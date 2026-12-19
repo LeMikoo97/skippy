@@ -311,67 +311,7 @@ async fn observer_tracks_non_streaming_ingress_rejections_and_backend_dispatch()
     assert_admitted_route(&events, READY_ID, InferenceFrontendRoute::Readyz);
     assert_admitted_route(&events, MODELS_ID, InferenceFrontendRoute::Models);
 
-    assert_terminal_matches(&events, HEALTH_ID, |event| {
-        matches!(
-            event,
-            InferenceLifecycleEvent::NonStreamTerminal {
-                result: InferenceTerminalResult::Completed { status_code: 200 },
-                ..
-            }
-        )
-    });
-    assert_terminal_matches(&events, BACKEND_FAILURE_ID, |event| {
-        matches!(
-            event,
-            InferenceLifecycleEvent::NonStreamTerminal {
-                result: InferenceTerminalResult::Failed {
-                    status_code: 502,
-                    failure: InferenceFailure::Backend,
-                },
-                ..
-            }
-        )
-    });
-    assert_terminal_matches(&events, INVALID_ID, |event| {
-        matches!(
-            event,
-            InferenceLifecycleEvent::Rejected {
-                status_code: 400,
-                rejection: InferenceRejection::InvalidRequest,
-                ..
-            }
-        )
-    });
-    assert_terminal_matches(&events, OVERSIZED_ID, |event| {
-        matches!(
-            event,
-            InferenceLifecycleEvent::Rejected {
-                status_code: 413,
-                rejection: InferenceRejection::PayloadTooLarge,
-                ..
-            }
-        )
-    });
-    assert_terminal_matches(&events, METHOD_ID, |event| {
-        matches!(
-            event,
-            InferenceLifecycleEvent::Rejected {
-                status_code: 405,
-                rejection: InferenceRejection::MethodNotAllowed,
-                ..
-            }
-        )
-    });
-    assert_terminal_matches(&events, NOT_FOUND_ID, |event| {
-        matches!(
-            event,
-            InferenceLifecycleEvent::Rejected {
-                status_code: 404,
-                rejection: InferenceRejection::NotFound,
-                ..
-            }
-        )
-    });
+    assert_non_streaming_terminals(&events);
 
     assert_eq!(
         backend_operations(&events),
@@ -396,6 +336,70 @@ async fn observer_tracks_non_streaming_ingress_rejections_and_backend_dispatch()
             ),
         ]
     );
+}
+
+fn assert_non_streaming_terminals(events: &[InferenceLifecycleEvent]) {
+    assert_terminal_matches(events, HEALTH_ID, |event| {
+        matches!(
+            event,
+            InferenceLifecycleEvent::NonStreamTerminal {
+                result: InferenceTerminalResult::Completed { status_code: 200 },
+                ..
+            }
+        )
+    });
+    assert_terminal_matches(events, BACKEND_FAILURE_ID, |event| {
+        matches!(
+            event,
+            InferenceLifecycleEvent::NonStreamTerminal {
+                result: InferenceTerminalResult::Failed {
+                    status_code: 502,
+                    failure: InferenceFailure::Backend,
+                },
+                ..
+            }
+        )
+    });
+    assert_terminal_matches(events, INVALID_ID, |event| {
+        matches!(
+            event,
+            InferenceLifecycleEvent::Rejected {
+                status_code: 400,
+                rejection: InferenceRejection::InvalidRequest,
+                ..
+            }
+        )
+    });
+    assert_terminal_matches(events, OVERSIZED_ID, |event| {
+        matches!(
+            event,
+            InferenceLifecycleEvent::Rejected {
+                status_code: 413,
+                rejection: InferenceRejection::PayloadTooLarge,
+                ..
+            }
+        )
+    });
+    assert_terminal_matches(events, METHOD_ID, |event| {
+        matches!(
+            event,
+            InferenceLifecycleEvent::Rejected {
+                status_code: 405,
+                rejection: InferenceRejection::MethodNotAllowed,
+                ..
+            }
+        )
+    });
+    assert_terminal_matches(events, NOT_FOUND_ID, |event| {
+        matches!(
+            event,
+            InferenceLifecycleEvent::Rejected {
+                status_code: 404,
+                rejection: InferenceRejection::NotFound,
+                ..
+            }
+        )
+    });
 }
 
 #[tokio::test]

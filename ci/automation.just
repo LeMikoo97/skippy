@@ -29,6 +29,7 @@ inference-contracts:
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_peer_evidence.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_contracts.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_probe.py
+    @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_pr_trace.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/jy_read_recovery.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_outcome.py
     @PYTHONPATH=scripts "{{ automation_python }}" scripts/tests/inference_host.py
