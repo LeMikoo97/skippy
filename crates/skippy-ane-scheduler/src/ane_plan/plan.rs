@@ -70,6 +70,10 @@ impl AnePlan {
         Ok(Self { inner, dispatches })
     }
 
+    pub fn validate_for(&self, view: &AneView<'_>) -> Result<(), AnePlanError> {
+        view.with_offload(|offload_view| self.inner.validate_for(offload_view))
+    }
+
     pub(crate) fn from_offload(inner: OffloadPlan) -> Self {
         let dispatches = inner
             .dispatches()

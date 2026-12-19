@@ -238,15 +238,15 @@ pub enum OffloadAssignment<D: OffloadDevice> {
     Fallback,
 }
 
-/// RAII lease for one active device dispatch slot. Dropping records observed
-/// wall time into the policy and cost model and wakes waiting callers.
+/// RAII lease for one active device dispatch slot. Dropping releases the slot,
+/// records any started observation, and wakes waiting callers.
 #[must_use = "dropping an OffloadGrant releases the device slot; scope device work with `grant.run(...)`"]
 pub struct OffloadGrant<D: OffloadDevice> {
     inner: Arc<SchedulerInner<D>>,
     active_id: u64,
     shape: OffloadShape<D>,
     started: Instant,
-    observe_cost: bool,
+    observing_since: Option<Instant>,
 }
 
 impl<D: OffloadDevice> OffloadGrant<D> {
@@ -260,6 +260,17 @@ impl<D: OffloadDevice> OffloadGrant<D> {
 
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// Exclude setup time and abandoned reservations from runtime observations.
+    pub fn defer_observation(&mut self) {
+        self.observing_since = None;
+    }
+
+    /// Start timing execution once the worker and its profile are ready.
+    pub fn start_observation(&mut self) {
+        self.shape.program_residency = ProgramResidency::Warm;
+        self.observing_since.get_or_insert_with(Instant::now);
     }
 
     /// Executes `f` while holding this grant, releasing the slot when `f` returns or unwinds.
@@ -304,8 +315,7 @@ impl<D: OffloadDevice> Drop for OffloadGrant<D> {
         self.inner.complete(
             self.active_id,
             self.shape,
-            self.started.elapsed(),
-            self.observe_cost,
+            self.observing_since.map(|start| start.elapsed()),
         );
     }
 }
@@ -464,13 +474,16 @@ impl<D: OffloadDevice> ResolvedGrant<D> {
         inner: &Arc<SchedulerInner<D>>,
     ) -> Result<OffloadAssignment<D>, OffloadScheduleError> {
         match self {
-            Self::Device { active_id, shape } => Ok(OffloadAssignment::Device(OffloadGrant {
-                inner: Arc::clone(inner),
-                active_id,
-                shape,
-                started: Instant::now(),
-                observe_cost: true,
-            })),
+            Self::Device { active_id, shape } => {
+                let started = Instant::now();
+                Ok(OffloadAssignment::Device(OffloadGrant {
+                    inner: Arc::clone(inner),
+                    active_id,
+                    shape,
+                    started,
+                    observing_since: Some(started),
+                }))
+            }
             Self::Fallback => Ok(OffloadAssignment::Fallback),
             Self::Failed(error) => Err(error),
         }
@@ -707,16 +720,30 @@ impl<D: OffloadDevice> SchedulerInner<D> {
             if let Some(grant) = guard.take_resolved() {
                 return grant.into_assignment(self);
             }
-            let (own_grant, woken, wait_timeout) = {
+            let (outcome, woken, wait_timeout) = {
                 let mut state = self.lock_state()?;
-                if let Some(grant) = guard.take_resolved() {
-                    (Some(grant), Vec::new(), WAIT_POLL_INTERVAL)
+                if is_cancelled(cancel) {
+                    (
+                        Err(OffloadScheduleError::Cancelled),
+                        Vec::new(),
+                        WAIT_POLL_INTERVAL,
+                    )
+                } else if let Some(grant) = guard.take_resolved() {
+                    (Ok(Some(grant)), Vec::new(), WAIT_POLL_INTERVAL)
                 } else {
                     let woken = state.plan_tick();
                     self.refresh_queue_eta(&state);
-                    let own_grant = guard.take_resolved();
-                    let wait_timeout = state.next_wake_timeout(Instant::now());
-                    (own_grant, woken, wait_timeout)
+                    if is_cancelled(cancel) {
+                        (
+                            Err(OffloadScheduleError::Cancelled),
+                            woken,
+                            WAIT_POLL_INTERVAL,
+                        )
+                    } else {
+                        let own_grant = guard.take_resolved();
+                        let wait_timeout = state.next_wake_timeout(Instant::now());
+                        (Ok(own_grant), woken, wait_timeout)
+                    }
                 }
             };
             for slot in &woken {
@@ -724,20 +751,14 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                     slot.wake();
                 }
             }
-            if let Some(grant) = own_grant {
+            if let Some(grant) = outcome? {
                 return grant.into_assignment(self);
             }
             guard.slot.wait_timeout(wait_timeout)?;
         }
     }
 
-    fn complete(
-        &self,
-        active_id: u64,
-        shape: OffloadShape<D>,
-        elapsed: Duration,
-        observe_cost: bool,
-    ) {
+    fn complete(&self, active_id: u64, shape: OffloadShape<D>, elapsed: Option<Duration>) {
         let woken = {
             let Ok(mut state) = self.state.lock() else {
                 return;
@@ -746,7 +767,7 @@ impl<D: OffloadDevice> SchedulerInner<D> {
                 if entry.priority == OffloadPriority::Background {
                     state.last_background_complete = Some(Instant::now());
                 }
-                if observe_cost {
+                if let Some(elapsed) = elapsed {
                     state.cost.observe(&shape, elapsed);
                     state.policy.observe(&shape, elapsed);
                     state.record_service_ewma(elapsed);
@@ -993,7 +1014,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let (maybe_assignment, wait_timeout) = guard.try_take_or_tick()?;
+            let (maybe_assignment, wait_timeout) = guard.try_take_or_tick(cancel)?;
             if let Some(assignment) = maybe_assignment {
                 return Ok(assignment);
             }
@@ -1008,7 +1029,8 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
     /// and [`assign_workers`].
     ///
     /// Worker 0 executes under the caller's existing device slot, so this never
-    /// deadlocks even when `max_in_flight == 1`.
+    /// deadlocks even when `max_in_flight == 1`. The extra grants reserve slots
+    /// immediately; start their observations after worker setup.
     pub fn plan_batches(
         &self,
         model: OffloadModelKey,
@@ -1023,7 +1045,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         };
         state.refresh_external_sources();
         let predicted = state.predict_batch_costs(model, workload, costs, program_residency);
-        let (extra_grants, woken) = state.reserve_extra_workers(
+        let (mut extra_grants, woken) = state.reserve_extra_workers(
             &self.inner,
             model,
             workload,
@@ -1031,12 +1053,22 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             max_workers.saturating_sub(1),
             program_residency,
         );
+        let workers = NonZeroUsize::new(1 + extra_grants.len()).unwrap_or(NonZeroUsize::MIN);
+        let batches = assign_workers(&predicted, workers);
+        for (grant, batch) in extra_grants.iter_mut().zip(batches.iter().skip(1)) {
+            let units = batch
+                .iter()
+                .map(|&index| batch_cost_units(costs[index]).get())
+                .sum();
+            let units = OffloadCostUnits::new(units).unwrap_or(OffloadCostUnits::ONE);
+            grant.shape.units = units;
+            if let Some(active) = state.active.get_mut(&grant.active_id) {
+                active.units = units;
+            }
+        }
         self.inner.refresh_queue_eta(&state);
         drop(state);
         wake_waiters(&woken);
-
-        let workers = NonZeroUsize::new(1 + extra_grants.len()).unwrap_or(NonZeroUsize::MIN);
-        let batches = assign_workers(&predicted, workers);
         (extra_grants, batches)
     }
 
@@ -1112,17 +1144,32 @@ impl<D: OffloadDevice> WaiterGuard<D> {
     #[cfg(feature = "async")]
     fn try_take_or_tick(
         &mut self,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(Option<OffloadAssignment<D>>, Duration), OffloadScheduleError> {
         let (outcome, woken, wait_timeout) = {
             let mut state = self.inner.lock_state()?;
-            if let Some(grant) = self.slot.take() {
-                (Some(grant), Vec::new(), WAIT_POLL_INTERVAL)
+            if is_cancelled(cancel) {
+                (
+                    Err(OffloadScheduleError::Cancelled),
+                    Vec::new(),
+                    WAIT_POLL_INTERVAL,
+                )
+            } else if let Some(grant) = self.slot.take() {
+                (Ok(Some(grant)), Vec::new(), WAIT_POLL_INTERVAL)
             } else {
                 let woken = state.plan_tick();
                 self.inner.refresh_queue_eta(&state);
-                let resolved = self.slot.take();
-                let wait_timeout = state.next_wake_timeout(Instant::now());
-                (resolved, woken, wait_timeout)
+                if is_cancelled(cancel) {
+                    (
+                        Err(OffloadScheduleError::Cancelled),
+                        woken,
+                        WAIT_POLL_INTERVAL,
+                    )
+                } else {
+                    let resolved = self.slot.take();
+                    let wait_timeout = state.next_wake_timeout(Instant::now());
+                    (Ok(resolved), woken, wait_timeout)
+                }
             }
         };
         for slot in &woken {
@@ -1130,7 +1177,7 @@ impl<D: OffloadDevice> WaiterGuard<D> {
                 slot.wake();
             }
         }
-        let Some(grant) = outcome else {
+        let Some(grant) = outcome? else {
             return Ok((None, wait_timeout));
         };
         self.completed = true;
@@ -1200,7 +1247,9 @@ impl<D: OffloadDevice> SchedulerState<D> {
         if let Some(published) = self.shared_terms.as_ref().and_then(SharedCostTerms::read)
             && published.version != self.terms_version
         {
-            self.cost.set_terms(published.terms);
+            if published.terms.durations_representable() {
+                self.cost.set_terms(published.terms);
+            }
             self.terms_version = published.version;
         }
         let sample = self.host_metrics.sample();
@@ -1477,7 +1526,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
                         active_id,
                         shape,
                         started: now,
-                        observe_cost: false,
+                        observing_since: None,
                     });
                 }
                 Some(ResolvedGrant::Fallback | ResolvedGrant::Failed(_)) => {}
@@ -1514,6 +1563,9 @@ impl<D: OffloadDevice> SchedulerState<D> {
             Ok(decision) => decision,
             Err(error) => return self.fail_waiting(OffloadScheduleError::PlanFailed(error)),
         };
+        if let Err(error) = decision.plan.validate_for(&view) {
+            return self.fail_waiting(OffloadScheduleError::PlanFailed(error));
+        }
         self.apply_decision(&waiting_orders, decision, now)
     }
 
@@ -1835,8 +1887,17 @@ mod tests {
         assert_eq!(scheduler.snapshot().active, 3);
         let total_items: usize = batches.iter().map(Vec::len).sum();
         assert_eq!(total_items, costs.len());
+        let terms = scheduler.snapshot().terms;
+        for (grant, batch) in extra_grants.iter().zip(batches.iter().skip(1)) {
+            let expected: f64 = batch.iter().map(|&index| f64::from(costs[index])).sum();
+            assert_eq!(grant.shape().units.get(), expected);
+            let state = grant.inner.lock_state().unwrap();
+            assert_eq!(state.active[&grant.active_id].units.get(), expected);
+        }
 
         drop(extra_grants);
+        assert_eq!(scheduler.snapshot().terms, terms);
+
         drop(primary);
         assert_eq!(scheduler.snapshot().active, 0);
     }
@@ -1862,6 +1923,19 @@ mod tests {
         assert!(matches!(grant, Some(OffloadAssignment::Device(_))));
         let terms_before = scheduler.snapshot().terms.unwrap();
         assert_eq!(terms_before, updated);
+        shared.publish(&OffloadCostTerms {
+            fixed_ms: 1e30,
+            ..updated
+        });
+        let other = scheduler
+            .try_schedule_sync(OffloadRequest::new(
+                OffloadModelKey::from_name("m2"),
+                MockWorkload::Graph,
+            ))
+            .unwrap();
+        assert!(matches!(other, Some(OffloadAssignment::Device(_))));
+        assert_eq!(scheduler.snapshot().terms, Some(updated));
+        drop(other);
         drop(grant);
         let terms_after = scheduler.snapshot().terms.unwrap();
         assert!(terms_after.fixed_ms.is_finite());
@@ -2914,5 +2988,183 @@ mod tests {
             scheduler.queue_eta_snapshot().ewma_service_time.is_none(),
             "synthetic plan_batches grants must not pollute service EWMA"
         );
+    }
+
+    #[test]
+    fn deferred_grant_observation_skips_unstarted_and_starts_warm() {
+        let scheduler = test_scheduler(2);
+        let terms_before = scheduler.snapshot().terms.unwrap();
+
+        let Some(OffloadAssignment::Device(mut deferred)) = scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(OffloadModelKey::from_name("m1"), MockWorkload::Graph)
+                    .with_program_residency(ProgramResidency::Cold),
+            )
+            .unwrap()
+        else {
+            panic!("expected device grant");
+        };
+        deferred.defer_observation();
+        drop(deferred);
+        assert_eq!(scheduler.snapshot().terms, Some(terms_before));
+        assert!(scheduler.queue_eta_snapshot().ewma_service_time.is_none());
+
+        let Some(OffloadAssignment::Device(mut started)) = scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(OffloadModelKey::from_name("m2"), MockWorkload::Graph)
+                    .with_program_residency(ProgramResidency::Cold),
+            )
+            .unwrap()
+        else {
+            panic!("expected device grant");
+        };
+        assert_eq!(started.shape().program_residency, ProgramResidency::Cold);
+        started.defer_observation();
+        started.start_observation();
+        assert_eq!(started.shape().program_residency, ProgramResidency::Warm);
+        drop(started);
+        assert_ne!(scheduler.snapshot().terms, Some(terms_before));
+        assert!(scheduler.queue_eta_snapshot().ewma_service_time.is_some());
+    }
+
+    #[test]
+    fn stale_policy_plan_cannot_exceed_slot_limit() {
+        struct ReuseDecision(Option<OffloadDecision>);
+        impl OffloadPolicy<MockDevice> for ReuseDecision {
+            fn name(&self) -> &'static str {
+                "reuse_decision"
+            }
+
+            fn plan(
+                &mut self,
+                view: &OffloadView<'_, MockDevice>,
+                cost: &dyn OffloadCostModel<MockDevice>,
+            ) -> Result<OffloadDecision, OffloadPlanError> {
+                if let Some(decision) = &self.0 {
+                    return Ok(decision.clone());
+                }
+                let decision = WorkBalancedPolicy::default().plan(view, cost)?;
+                self.0 = Some(decision.clone());
+                Ok(decision)
+            }
+
+            fn observe(&mut self, _shape: &OffloadShape<MockDevice>, _took: Duration) {}
+
+            fn telemetry(&self) -> Vec<(&'static str, f64)> {
+                Vec::new()
+            }
+        }
+
+        let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            limits: OffloadLimits {
+                max_in_flight: OffloadSlots::new(NonZeroUsize::MIN),
+                ..OffloadLimits::default()
+            },
+            policy: Box::new(ReuseDecision(None)),
+            ..OffloadSchedulerConfig::default()
+        });
+        let first = OffloadRequest::new(OffloadModelKey::from_name("first"), MockWorkload::Graph);
+        let second = OffloadRequest::new(OffloadModelKey::from_name("second"), MockWorkload::Graph);
+        let held = scheduler.try_schedule_sync(first).unwrap();
+        assert!(matches!(held, Some(OffloadAssignment::Device(_))));
+        assert_eq!(
+            scheduler.try_schedule_sync(second).err(),
+            Some(OffloadScheduleError::PlanFailed(
+                OffloadPlanError::OverSlots
+            ))
+        );
+        assert_eq!(scheduler.snapshot().active, 1);
+        drop(held);
+        assert!(matches!(
+            scheduler.try_schedule_sync(second).unwrap(),
+            Some(OffloadAssignment::Device(_))
+        ));
+    }
+
+    #[test]
+    fn blocking_cancellation_during_planning_abandons_reserved_slot_without_observing() {
+        struct CancellingPolicy(Arc<AtomicBool>);
+        impl OffloadPolicy<MockDevice> for CancellingPolicy {
+            fn name(&self) -> &'static str {
+                "cancel_on_plan"
+            }
+
+            fn plan(
+                &mut self,
+                view: &OffloadView<'_, MockDevice>,
+                cost: &dyn OffloadCostModel<MockDevice>,
+            ) -> Result<OffloadDecision, OffloadPlanError> {
+                let decision = WorkBalancedPolicy::default().plan(view, cost)?;
+                self.0.store(true, Ordering::Relaxed);
+                Ok(decision)
+            }
+
+            fn observe(&mut self, _shape: &OffloadShape<MockDevice>, _took: Duration) {
+                panic!("an abandoned reservation must not report a sample");
+            }
+
+            fn telemetry(&self) -> Vec<(&'static str, f64)> {
+                Vec::new()
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            policy: Box::new(CancellingPolicy(Arc::clone(&cancel))),
+            ..OffloadSchedulerConfig::default()
+        });
+        let request =
+            OffloadRequest::new(OffloadModelKey::from_name("cancel"), MockWorkload::Graph);
+        assert_eq!(
+            scheduler.schedule_blocking(request, Some(&cancel)).err(),
+            Some(OffloadScheduleError::Cancelled)
+        );
+        let snapshot = scheduler.snapshot();
+        assert_eq!(snapshot.active, 0);
+        assert_eq!(snapshot.waiting, 0);
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn cancellation_during_planning_abandons_reserved_slot_without_observing() {
+        struct CancellingPolicy(Arc<AtomicBool>);
+        impl OffloadPolicy<MockDevice> for CancellingPolicy {
+            fn name(&self) -> &'static str {
+                "cancel_on_plan"
+            }
+
+            fn plan(
+                &mut self,
+                view: &OffloadView<'_, MockDevice>,
+                cost: &dyn OffloadCostModel<MockDevice>,
+            ) -> Result<OffloadDecision, OffloadPlanError> {
+                let decision = WorkBalancedPolicy::default().plan(view, cost)?;
+                self.0.store(true, Ordering::Relaxed);
+                Ok(decision)
+            }
+
+            fn observe(&mut self, _shape: &OffloadShape<MockDevice>, _took: Duration) {
+                panic!("an abandoned reservation must not report a sample");
+            }
+
+            fn telemetry(&self) -> Vec<(&'static str, f64)> {
+                Vec::new()
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            policy: Box::new(CancellingPolicy(Arc::clone(&cancel))),
+            ..OffloadSchedulerConfig::default()
+        });
+        let request =
+            OffloadRequest::new(OffloadModelKey::from_name("cancel"), MockWorkload::Graph);
+        assert_eq!(
+            scheduler.schedule_async(request, Some(&cancel)).await.err(),
+            Some(OffloadScheduleError::Cancelled)
+        );
+        let snapshot = scheduler.snapshot();
+        assert_eq!(snapshot.active, 0);
+        assert_eq!(snapshot.waiting, 0);
     }
 }

@@ -96,6 +96,15 @@ impl OffloadPlan {
         dispatches: Vec<PlannedDispatch>,
         held: Vec<OffloadHeld>,
     ) -> Result<Self, OffloadPlanError> {
+        let plan = Self { dispatches, held };
+        plan.validate_for(view)?;
+        Ok(plan)
+    }
+
+    pub fn validate_for<D: OffloadDevice>(
+        &self,
+        view: &OffloadView<'_, D>,
+    ) -> Result<(), OffloadPlanError> {
         let waiting = view.waiting();
         let limits = view.limits();
         let mut seen = vec![false; waiting.len()];
@@ -108,7 +117,7 @@ impl OffloadPlan {
             }
         }
         let mut device_picks = 0usize;
-        for planned in &dispatches {
+        for planned in &self.dispatches {
             let item = waiting
                 .get(planned.waiting)
                 .ok_or(OffloadPlanError::NoSuchWaiting)?;
@@ -145,7 +154,7 @@ impl OffloadPlan {
             }
         }
         let mut held_seen = vec![false; waiting.len()];
-        for entry in &held {
+        for entry in &self.held {
             if entry.waiting >= waiting.len() {
                 return Err(OffloadPlanError::NoSuchWaiting);
             }
@@ -163,7 +172,7 @@ impl OffloadPlan {
         {
             return Err(OffloadPlanError::UnaccountedWaiting);
         }
-        Ok(Self { dispatches, held })
+        Ok(())
     }
 
     pub fn dispatches(&self) -> &[PlannedDispatch] {

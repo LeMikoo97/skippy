@@ -72,6 +72,10 @@ impl AneCostTerms {
     pub fn named(&self) -> [(&'static str, f64); OffloadCostTerms::COUNT] {
         self.into_offload().named()
     }
+
+    pub fn durations_representable(&self) -> bool {
+        self.into_offload().durations_representable()
+    }
 }
 
 impl From<AneCostTerms> for OffloadCostTerms {

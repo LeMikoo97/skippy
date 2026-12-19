@@ -907,3 +907,31 @@ fn shared_cost_terms_clamps_negatives_and_rejects_non_finite() {
     let key = OffloadModelKey::from_u64(0x1234_5678_9abc_def0);
     assert_eq!(key.as_u64(), 0x1234_5678_9abc_def0);
 }
+
+#[test]
+fn both_policies_price_dispatches_at_final_concurrency() {
+    let units = OffloadCostUnits::new(10.0).unwrap();
+    let mut heavy = waiting(0, "heavy", units.get());
+    heavy.priority = OffloadPriority::Interactive;
+    let queue = [heavy, waiting(1, "light", 1.0)];
+    let view = OffloadView::new(&[], &queue, limits(2, 2, 1)).unwrap();
+    let cost = FixedOffloadCost::<TestDevice>::default();
+    let concurrent = NonZeroUsize::new(2).unwrap();
+    let final_cost = cost.predict(
+        &OffloadShape::at_concurrency(heavy.workload, units, concurrent, ProgramResidency::Warm)
+            .with_model(heavy.model),
+    );
+    let solo_cost = cost.predict(
+        &OffloadShape::solo(heavy.workload, units, ProgramResidency::Warm).with_model(heavy.model),
+    );
+    let mut policies: [Box<dyn OffloadPolicy<TestDevice>>; 2] = [
+        Box::new(WorkBalancedPolicy::default()),
+        Box::new(LatencyBoundedPolicy::default()),
+    ];
+    for policy in &mut policies {
+        let decision = policy.plan(&view, &cost).unwrap();
+        assert_eq!(decision.plan.device_count(), 2);
+        assert_eq!(decision.predicted, final_cost);
+        assert_eq!(decision.predicted_contention, final_cost - solo_cost);
+    }
+}

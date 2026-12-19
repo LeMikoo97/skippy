@@ -145,8 +145,8 @@ impl From<OffloadAssignment<AppleNeuralEngine>> for AneAssignment {
     }
 }
 
-/// RAII lease for one active ANE dispatch slot. Dropping records observed wall
-/// time into the policy and cost model and wakes waiting callers.
+/// RAII lease for one active ANE dispatch slot. Dropping releases the slot,
+/// records any started observation, and wakes waiting callers.
 #[repr(transparent)]
 #[must_use = "dropping an AneGrant releases the ANE slot; scope ANE work with `grant.run(...)`"]
 pub struct AneGrant(OffloadGrant<AppleNeuralEngine>);
@@ -158,6 +158,16 @@ impl AneGrant {
 
     pub fn elapsed(&self) -> Duration {
         self.0.elapsed()
+    }
+
+    /// Exclude setup time and abandoned reservations from runtime observations.
+    pub fn defer_observation(&mut self) {
+        self.0.defer_observation();
+    }
+
+    /// Start timing execution once the worker and its profile are ready.
+    pub fn start_observation(&mut self) {
+        self.0.start_observation();
     }
 
     /// Reborrows an underlying [`OffloadGrant<AppleNeuralEngine>`] as an [`AneGrant`].
@@ -447,7 +457,8 @@ impl AneScheduler {
     /// workers using [`AneCostModel`] durations and [`assign_workers`].
     ///
     /// Worker 0 executes under the caller's existing ANE slot, so this never
-    /// deadlocks even when `max_in_flight == 1`.
+    /// deadlocks even when `max_in_flight == 1`. The extra grants reserve slots
+    /// immediately; start their observations after worker setup.
     pub fn plan_batches(
         &self,
         model: AneModelKey,
@@ -608,8 +619,15 @@ mod tests {
         assert_eq!(scheduler.snapshot().active, 3);
         let total_items: usize = batches.iter().map(Vec::len).sum();
         assert_eq!(total_items, costs.len());
+        let terms = scheduler.snapshot().terms;
+        for (grant, batch) in extra_grants.iter().zip(batches.iter().skip(1)) {
+            let expected: f64 = batch.iter().map(|&index| f64::from(costs[index])).sum();
+            assert_eq!(grant.shape().units.get(), expected);
+        }
 
         drop(extra_grants);
+        assert_eq!(scheduler.snapshot().terms, terms);
+
         drop(primary);
         assert_eq!(scheduler.snapshot().active, 0);
     }
@@ -635,6 +653,19 @@ mod tests {
         assert!(matches!(grant, Some(AneAssignment::Ane(_))));
         let terms_before = scheduler.snapshot().terms.unwrap();
         assert_eq!(terms_before, updated);
+        shared.publish(&AneCostTerms {
+            fixed_ms: 1e30,
+            ..updated
+        });
+        let other = scheduler
+            .try_schedule_sync(AneRequest::new(
+                AneModelKey::from_name("depth"),
+                AneWorkload::CoreMlGraph,
+            ))
+            .unwrap();
+        assert!(matches!(other, Some(AneAssignment::Ane(_))));
+        assert_eq!(scheduler.snapshot().terms, Some(updated));
+        drop(other);
         drop(grant);
         let terms_after = scheduler.snapshot().terms.unwrap();
         assert!(terms_after.fixed_ms.is_finite());
@@ -1190,5 +1221,139 @@ mod tests {
             scheduler.queue_eta_snapshot().effective_model_slots,
             NonZeroUsize::new(4)
         );
+    }
+
+    #[test]
+    fn ane_grant_defer_and_start_observation_forward_to_offload() {
+        let scheduler = test_scheduler(2);
+        let terms_before = scheduler.snapshot().terms.unwrap();
+
+        let Some(AneAssignment::Ane(mut deferred)) = scheduler
+            .try_schedule_sync(
+                AneRequest::new(AneModelKey::from_name("clip"), AneWorkload::CoreMlGraph)
+                    .with_program_residency(ProgramResidency::Cold),
+            )
+            .unwrap()
+        else {
+            panic!("expected ANE grant");
+        };
+        deferred.defer_observation();
+        drop(deferred);
+        assert_eq!(scheduler.snapshot().terms, Some(terms_before));
+
+        let Some(AneAssignment::Ane(mut started)) = scheduler
+            .try_schedule_sync(
+                AneRequest::new(AneModelKey::from_name("depth"), AneWorkload::CoreMlGraph)
+                    .with_program_residency(ProgramResidency::Cold),
+            )
+            .unwrap()
+        else {
+            panic!("expected ANE grant");
+        };
+        started.defer_observation();
+        started.start_observation();
+        assert_eq!(started.shape().program_residency, ProgramResidency::Warm);
+        drop(started);
+        assert_ne!(scheduler.snapshot().terms, Some(terms_before));
+    }
+
+    #[test]
+    fn stale_policy_plan_cannot_exceed_slot_limit() {
+        use crate::ane_plan::AneDecision;
+
+        struct ReuseDecision(Option<AneDecision>);
+        impl AnePolicy for ReuseDecision {
+            fn name(&self) -> &'static str {
+                "reuse_decision"
+            }
+
+            fn plan(
+                &mut self,
+                view: &AneView<'_>,
+                cost: &dyn AneCostModel,
+            ) -> Result<AneDecision, AnePlanError> {
+                if let Some(decision) = &self.0 {
+                    return Ok(decision.clone());
+                }
+                let decision = WorkBalancedAnePolicy::default().plan(view, cost)?;
+                self.0 = Some(decision.clone());
+                Ok(decision)
+            }
+
+            fn observe(&mut self, _shape: &AneShape, _took: Duration) {}
+
+            fn telemetry(&self) -> Vec<(&'static str, f64)> {
+                Vec::new()
+            }
+        }
+
+        let scheduler = AneScheduler::new(AneSchedulerConfig {
+            limits: AneLimits {
+                max_in_flight: AneSlots::new(NonZeroUsize::MIN),
+                ..AneLimits::default()
+            },
+            policy: Box::new(ReuseDecision(None)),
+            ..AneSchedulerConfig::default()
+        });
+        let first = AneRequest::new(AneModelKey::from_name("first"), AneWorkload::CoreMlGraph);
+        let second = AneRequest::new(AneModelKey::from_name("second"), AneWorkload::CoreMlGraph);
+        let held = scheduler.try_schedule_sync(first).unwrap();
+        assert!(matches!(held, Some(AneAssignment::Ane(_))));
+        assert_eq!(
+            scheduler.try_schedule_sync(second).err(),
+            Some(AneScheduleError::PlanFailed(AnePlanError::OverSlots))
+        );
+        assert_eq!(scheduler.snapshot().active, 1);
+        drop(held);
+        assert!(matches!(
+            scheduler.try_schedule_sync(second).unwrap(),
+            Some(AneAssignment::Ane(_))
+        ));
+    }
+
+    #[cfg(feature = "ane-async")]
+    #[tokio::test]
+    async fn cancellation_during_planning_abandons_reserved_slot_without_observing() {
+        use crate::ane_plan::AneDecision;
+        use std::sync::atomic::Ordering;
+
+        struct CancellingPolicy(Arc<AtomicBool>);
+        impl AnePolicy for CancellingPolicy {
+            fn name(&self) -> &'static str {
+                "cancel_on_plan"
+            }
+
+            fn plan(
+                &mut self,
+                view: &AneView<'_>,
+                cost: &dyn AneCostModel,
+            ) -> Result<AneDecision, AnePlanError> {
+                let decision = WorkBalancedAnePolicy::default().plan(view, cost)?;
+                self.0.store(true, Ordering::Relaxed);
+                Ok(decision)
+            }
+
+            fn observe(&mut self, _shape: &AneShape, _took: Duration) {
+                panic!("an abandoned reservation must not report a sample");
+            }
+
+            fn telemetry(&self) -> Vec<(&'static str, f64)> {
+                Vec::new()
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scheduler = AneScheduler::new(AneSchedulerConfig {
+            policy: Box::new(CancellingPolicy(Arc::clone(&cancel))),
+            ..AneSchedulerConfig::default()
+        });
+        let request = AneRequest::new(AneModelKey::from_name("cancel"), AneWorkload::CoreMlGraph);
+        assert_eq!(
+            scheduler.schedule_async(request, Some(&cancel)).await.err(),
+            Some(AneScheduleError::Cancelled)
+        );
+        let snapshot = scheduler.snapshot();
+        assert_eq!(snapshot.active, 0);
+        assert_eq!(snapshot.waiting, 0);
     }
 }

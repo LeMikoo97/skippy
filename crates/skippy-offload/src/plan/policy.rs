@@ -489,8 +489,6 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
         let mut dispatches = Vec::new();
         let mut held = Vec::new();
         let mut device_picks = 0usize;
-        let mut predicted = Duration::ZERO;
-        let mut predicted_contention = Duration::ZERO;
 
         for (index, solo) in ranked {
             let item = &waiting[index];
@@ -515,19 +513,6 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                 continue;
             }
 
-            let next_conc = NonZeroUsize::new(occupancy.in_flight + 1).unwrap();
-            let shape = OffloadShape::at_concurrency(
-                item.workload,
-                item.units,
-                next_conc,
-                item.program_residency,
-            )
-            .with_model(item.model)
-            .with_transfer_bytes(item.transfer_bytes)
-            .with_residency(item.residency);
-            let at_conc = predict(&shape);
-            predicted = predicted.max(at_conc);
-            predicted_contention = predicted_contention.max(at_conc.saturating_sub(solo));
             occupancy.admit(item);
             device_picks += 1;
             self.admitted_device += 1;
@@ -539,11 +524,49 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
 
         self.decisions += 1;
         let plan = OffloadPlan::new(view, dispatches, held)?;
-        Ok(OffloadDecision {
-            plan,
-            predicted,
-            predicted_contention,
-        })
+        Ok(price_plan(view, &predict, plan))
+    }
+}
+
+fn price_plan<D: OffloadDevice, F>(
+    view: &OffloadView<'_, D>,
+    predict: &F,
+    plan: OffloadPlan,
+) -> OffloadDecision
+where
+    F: Fn(&OffloadShape<D>) -> Duration,
+{
+    let concurrency =
+        NonZeroUsize::new(view.active().len() + plan.device_count()).unwrap_or(NonZeroUsize::MIN);
+    let mut predicted = Duration::ZERO;
+    let mut predicted_contention = Duration::ZERO;
+    for dispatch in plan
+        .dispatches()
+        .iter()
+        .filter(|item| item.target == OffloadTarget::Device)
+    {
+        let request = &view.waiting()[dispatch.waiting];
+        let solo = OffloadShape::solo(request.workload, request.units, request.program_residency)
+            .with_model(request.model)
+            .with_transfer_bytes(request.transfer_bytes)
+            .with_residency(request.residency);
+        let parallel = OffloadShape::at_concurrency(
+            request.workload,
+            request.units,
+            concurrency,
+            request.program_residency,
+        )
+        .with_model(request.model)
+        .with_transfer_bytes(request.transfer_bytes)
+        .with_residency(request.residency);
+        let latency = predict(&parallel);
+        predicted = predicted.max(latency);
+        predicted_contention = predicted_contention.max(latency.saturating_sub(predict(&solo)));
+    }
+    OffloadDecision {
+        plan,
+        predicted,
+        predicted_contention,
     }
 }
 
@@ -751,10 +774,8 @@ impl<D: OffloadDevice> WorkBalancedPolicy<D> {
         let mut dispatches = Vec::new();
         let mut held = Vec::new();
         let mut device_picks = 0usize;
-        let mut predicted = Duration::ZERO;
-        let mut predicted_contention = Duration::ZERO;
 
-        for (index, solo) in ranked {
+        for (index, _) in ranked {
             let item = &waiting[index];
             if let Some(reason) = occupancy.base_block_reason(view, device_picks, item) {
                 held.push(OffloadHeld {
@@ -763,19 +784,6 @@ impl<D: OffloadDevice> WorkBalancedPolicy<D> {
                 });
                 continue;
             }
-            let next_conc = NonZeroUsize::new(occupancy.in_flight + 1).unwrap();
-            let shape = OffloadShape::at_concurrency(
-                item.workload,
-                item.units,
-                next_conc,
-                item.program_residency,
-            )
-            .with_model(item.model)
-            .with_transfer_bytes(item.transfer_bytes)
-            .with_residency(item.residency);
-            let at_conc = predict(&shape);
-            predicted = predicted.max(at_conc);
-            predicted_contention = predicted_contention.max(at_conc.saturating_sub(solo));
             occupancy.admit(item);
             device_picks += 1;
             self.admitted_device += 1;
@@ -787,11 +795,7 @@ impl<D: OffloadDevice> WorkBalancedPolicy<D> {
 
         self.decisions += 1;
         let plan = OffloadPlan::new(view, dispatches, held)?;
-        Ok(OffloadDecision {
-            plan,
-            predicted,
-            predicted_contention,
-        })
+        Ok(price_plan(view, &predict, plan))
     }
 }
 

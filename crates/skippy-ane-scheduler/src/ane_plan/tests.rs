@@ -394,3 +394,31 @@ fn cost_models_saturate_extreme_and_non_finite_predictions() {
         );
     }
 }
+
+#[test]
+fn both_policies_price_dispatches_at_final_concurrency() {
+    let units = AneCostUnits::new(10.0).unwrap();
+    let mut heavy = waiting(0, "heavy", units.get());
+    heavy.priority = AnePriority::Interactive;
+    let queue = [heavy, waiting(1, "light", 1.0)];
+    let view = AneView::new(&[], &queue, limits(2, 2, 1)).unwrap();
+    let cost = FixedAneCost::default();
+    let concurrent = NonZeroUsize::new(2).unwrap();
+    let final_cost = cost.predict(
+        &AneShape::at_concurrency(heavy.workload, units, concurrent, ProgramResidency::Warm)
+            .with_model(heavy.model),
+    );
+    let solo_cost = cost.predict(
+        &AneShape::solo(heavy.workload, units, ProgramResidency::Warm).with_model(heavy.model),
+    );
+    let mut policies: [Box<dyn AnePolicy>; 2] = [
+        Box::new(WorkBalancedAnePolicy::default()),
+        Box::new(LatencyBoundedAnePolicy::default()),
+    ];
+    for policy in &mut policies {
+        let decision = policy.plan(&view, &cost).unwrap();
+        assert_eq!(decision.plan.ane_count(), 2);
+        assert_eq!(decision.predicted, final_cost);
+        assert_eq!(decision.predicted_contention, final_cost - solo_cost);
+    }
+}
