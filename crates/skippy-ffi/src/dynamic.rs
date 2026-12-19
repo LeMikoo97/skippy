@@ -444,6 +444,25 @@ pub fn symbol_present(name: &[u8]) -> bool {
     symbols().symbol_exists(name)
 }
 
+type SkippyModelSharedKvUsageFn = unsafe extern "C" fn(*const Model, *mut u64, *mut u64) -> bool;
+
+/// Returns false for runtimes without the optional shared KV usage symbol.
+///
+/// # Safety
+/// The model and output pointers must be valid. The caller must serialize access
+/// with all operations that mutate the model's attention memory.
+pub unsafe fn skippy_model_shared_kv_usage(
+    model: *const Model,
+    used: *mut u64,
+    total: *mut u64,
+) -> bool {
+    static FUNCTION: OnceLock<Option<SkippyModelSharedKvUsageFn>> = OnceLock::new();
+    let function =
+        FUNCTION.get_or_init(|| symbols().lookup_optional(b"skippy_model_shared_kv_usage\0"));
+    // SAFETY: The caller supplies valid pointers and holds exclusive access.
+    function.is_some_and(|read| unsafe { read(model, used, total) })
+}
+
 pub(crate) fn skippy_clef_read_cancellable_fn() -> Option<crate::ClefReadCancellableFn> {
     static CACHE: OnceLock<Option<crate::ClefReadCancellableFn>> = OnceLock::new();
     *CACHE.get_or_init(|| symbols().lookup_optional(b"skippy_clef_read_cancellable\0"))

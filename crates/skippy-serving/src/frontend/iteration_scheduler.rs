@@ -2121,6 +2121,7 @@ impl SchedulerWorker {
             .collect::<Vec<_>>();
         let result = runtime.iteration_batch_sampled(&requests);
         let hold = hold_started.elapsed();
+        runtime.refresh_shared_kv_usage();
         let kv_used_cells = plan.work.first().and_then(|work| {
             sample_kv_used_cells(self.telemetry.as_ref(), &mut runtime, &work.sequence_id)
         });

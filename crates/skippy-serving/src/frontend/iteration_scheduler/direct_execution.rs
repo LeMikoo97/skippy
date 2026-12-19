@@ -134,6 +134,7 @@ impl SchedulerWorker {
         let kv_used_cells = runnable.first().and_then(|(request, _)| {
             sample_kv_used_cells(self.telemetry.as_ref(), &mut runtime, &request.session_id)
         });
+        runtime.refresh_shared_kv_usage();
         let max_context_tokens = deepest_context(&runtime, &runnable);
         drop(runtime);
         let executed = match &result {

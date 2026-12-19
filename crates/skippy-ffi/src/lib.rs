@@ -168,6 +168,11 @@ pub use runtime::{
 #[cfg(feature = "dynamic-runtime")]
 pub use runtime::skippy_abi_features;
 
+#[cfg(not(feature = "dynamic-runtime"))]
+pub use bindings::skippy::skippy_model_shared_kv_usage;
+#[cfg(feature = "dynamic-runtime")]
+pub use dynamic::skippy_model_shared_kv_usage;
+
 #[cfg(feature = "dynamic-runtime")]
 pub use dynamic::{
     ggml_log_set, llama_get_embeddings_ith, llama_log_set, llama_model_get_vocab,

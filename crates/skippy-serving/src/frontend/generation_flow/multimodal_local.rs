@@ -439,6 +439,7 @@ impl StageOpenAiBackend {
             }
             commit_batcher.commit(current, ids.request_started_at.elapsed());
             lifecycle.commit(current, ids.request_started_at.elapsed());
+            self.generation_limit.record_output_token();
             if collector.push_token(current)? == TokenControl::Stop {
                 if let Some(observation) = receipt.observation.as_mut() {
                     observation.mark_callback_stop();

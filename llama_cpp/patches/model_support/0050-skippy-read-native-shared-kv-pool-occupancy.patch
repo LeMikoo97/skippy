@@ -1,0 +1,50 @@
+From: MeshLLM Contributors <meshllm@users.noreply.github.com>
+Subject: [PATCH] skippy: read native shared KV pool occupancy
+
+diff --git a/include/skippy/state.h b/include/skippy/state.h
+index 4447d35fc..60f7a2a98 100644
+--- a/include/skippy/state.h
++++ b/include/skippy/state.h
+@@ -33,6 +33,13 @@ LLAMA_API uint32_t skippy_model_memory_cache_capabilities(const struct skippy_mo
+ /** @brief Cells in the model's KV pool, the capacity admission shares among its lanes; 0 before a context exists. */
+ LLAMA_API uint32_t skippy_model_kv_pool_cells(const struct skippy_model * model);
+ 
++/** @brief Reads used and total cells of a single unified attention pool, including resident prefixes.
++ * Returns false when the model has no single shared pool. Serialize this read with inference
++ * and all other operations that mutate the model's attention memory.
++ */
++LLAMA_API bool skippy_model_shared_kv_usage(
++        const struct skippy_model * model, uint64_t * used, uint64_t * total);
++
+ /**
+  * @brief Keeps freed recurrent checkpoint buffers for later saves, up to `max_bytes`, and allocates all of them now.
+  *
+diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
+index 3cc2dcf1a..3a2d38d55 100644
+--- a/src/skippy/state_memory.cpp
++++ b/src/skippy/state_memory.cpp
+@@ -170,6 +170,24 @@ extern "C" uint32_t skippy_model_kv_pool_cells(const skippy_model * model) {
+     return model && model->ctx ? model->ctx->n_ctx() : 0;
+ }
+ 
++extern "C" bool skippy_model_shared_kv_usage(
++        const skippy_model * model, uint64_t * used, uint64_t * total) {
++    if (!model || !model->ctx || !model->ctx->get_cparams().kv_unified || !used || !total) {
++        return false;
++    }
++    try {
++        const auto caches = skippy_memory_attention_caches(model->ctx->get_memory());
++        if (caches.size() != 1 || caches.front()->get_n_stream() != 1 || caches.front()->get_size() == 0) {
++            return false;
++        }
++        *used = caches.front()->get_used_cells();
++        *total = caches.front()->get_size();
++        return true;
++    } catch (...) {
++        return false;
++    }
++}
++
+ extern "C" uint32_t skippy_model_memory_cache_capabilities(const skippy_model * model) {
+     uint32_t capabilities = model && model->ctx
+             ? model->ctx->admit_skippy_cache_capabilities(

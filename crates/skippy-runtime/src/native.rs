@@ -118,6 +118,13 @@ pub struct StageModel {
     pub(crate) media: Option<MediaProjector>,
 }
 
+/// Observed occupancy and capacity of the same native shared attention pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedKvUsage {
+    pub used_cells: u64,
+    pub total_cells: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemOneReadSlot {
     pub canvas_position: u32,
@@ -291,6 +298,31 @@ impl StageModel {
     pub fn kv_pool_cells(&self) -> Option<u32> {
         self.has_native_model()
             .then(|| unsafe { skippy_ffi::skippy_model_kv_pool_cells(self.inner.raw) })
+    }
+
+    /// Observe the loaded model's single shared attention pool.
+    ///
+    /// # Safety
+    /// The caller must serialize this read with inference and all other
+    /// operations that mutate the model's attention memory.
+    pub unsafe fn shared_kv_usage(&self) -> Option<SharedKvUsage> {
+        if !self.has_native_model() {
+            return None;
+        }
+        let mut used_cells = 0;
+        let mut total_cells = 0;
+        // SAFETY: The caller serializes memory access; the model and outputs are live.
+        let observed = unsafe {
+            skippy_ffi::skippy_model_shared_kv_usage(
+                self.inner.raw,
+                &mut used_cells,
+                &mut total_cells,
+            )
+        };
+        (observed && total_cells > 0 && used_cells <= total_cells).then_some(SharedKvUsage {
+            used_cells,
+            total_cells,
+        })
     }
 
     /// Keeps freed recurrent checkpoint buffers for later saves, up to

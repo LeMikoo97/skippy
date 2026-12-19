@@ -47,3 +47,4 @@
 0047-skippy-support-iswa-looped-and-hybrid-receipts.patch
 0048-skippy-generalize-receipt-support.patch
 0049-skippy-support-dsa-sparse-indexer-receipts.patch
+0050-skippy-read-native-shared-kv-pool-occupancy.patch

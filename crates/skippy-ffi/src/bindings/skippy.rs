@@ -1416,6 +1416,14 @@ unsafe extern "C" {
     pub fn skippy_model_kv_pool_cells(model: *const skippy_model) -> u32;
 }
 unsafe extern "C" {
+    #[doc = " @brief Reads used and total cells of a single unified attention pool, including resident prefixes.\n Returns false when the model has no single shared pool. Serialize this read with inference\n and all other operations that mutate the model's attention memory."]
+    pub fn skippy_model_shared_kv_usage(
+        model: *const skippy_model,
+        used: *mut u64,
+        total: *mut u64,
+    ) -> bool;
+}
+unsafe extern "C" {
     #[doc = " @brief Keeps freed recurrent checkpoint buffers for later saves, up to `max_bytes`, and allocates all of them now.\n\n Without recurrent memory there are no checkpoint buffers and this reserves nothing.\n `out_reserved_bytes` receives the bytes of the buffers then held for reuse."]
     pub fn skippy_model_reserve_resident_checkpoints(
         model: *mut skippy_model,

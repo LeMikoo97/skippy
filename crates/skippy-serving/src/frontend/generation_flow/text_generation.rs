@@ -123,7 +123,10 @@ impl StageOpenAiBackend {
                 hook_request.as_ref(),
                 cancellation,
                 &ids,
-                |token| collector.push_token(token),
+                |token| {
+                    self.generation_limit.record_output_token();
+                    collector.push_token(token)
+                },
             )?;
             let output = collector.finish(prompt_token_ids.len(), cache_stats)?;
             self.record_mooncake_generation(&prompt_token_ids, &output, &ids);
@@ -208,6 +211,7 @@ impl StageOpenAiBackend {
         let mut first_token_at = None;
         let push_token = |token: i32| {
             first_token_at.get_or_insert_with(Instant::now);
+            self.generation_limit.record_output_token();
             collector.push_token(token)
         };
         let mut execution = StageExecution::default();

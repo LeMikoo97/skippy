@@ -61,6 +61,7 @@ pub struct RuntimeState {
     pub(crate) generation_token_budget:
         Option<Arc<crate::frontend::admission::GenerationTokenBudget>>,
     compute_meter: Arc<crate::compute_meter::StageComputeMeter>,
+    pub(crate) shared_kv_monitor: Option<Arc<Mutex<crate::frontend::KvPoolMonitor>>>,
     layer_start: u32,
     layer_end: u32,
     lane_count: u32,
@@ -354,6 +355,7 @@ impl RuntimeState {
             session_lifecycle_observer: None,
             local_stream_link: None,
             compute_meter: Arc::default(),
+            shared_kv_monitor: None,
             modelless_for_test: true,
             dflash_drafts_for_test: false,
             sliding_window_kv_for_test: false,
@@ -524,6 +526,7 @@ fn runtime_from_loaded_model(
         session_lifecycle_observer,
         local_stream_link: None,
         compute_meter: Arc::default(),
+        shared_kv_monitor: None,
         #[cfg(test)]
         modelless_for_test: false,
         #[cfg(test)]
