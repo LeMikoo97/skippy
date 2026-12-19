@@ -23,7 +23,6 @@ if [ ! -f "$P" ]; then
   python3 -c "import pathlib, sys; sys.path.insert(0, 'scripts'); from lib.native_recipe import write_native_recipe; write_native_recipe(pathlib.Path('.'))" || exit 1
   echo "BISECT_FIX added patch 0098 from {FIX[:8]}"
 fi
-fi
 bash "$K/bootstrap_tools.sh" > "$A/bootstrap.log" 2>&1 || {{ tail -n 30 "$A/bootstrap.log"; exit 1; }}
 export PATH="$(dirname "$(rustup which cargo)"):$PATH"
 just build backend="metal" > "$A/just-build.log" 2>&1 || {{ grep -E "error" "$A/just-build.log" | head -n 20; tail -n 30 "$A/just-build.log"; exit 1; }}
