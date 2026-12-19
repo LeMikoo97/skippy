@@ -587,6 +587,22 @@ fn trace_resident_checkpoint(
     );
 }
 
+fn write_through_l3_offer(
+    mut identity: PrefillKvIdentity,
+    record: &ResidentPrefixRecord,
+    decision_prefix: &str,
+    captures_at_turn_end: bool,
+) -> (PrefillKvIdentity, CacheCaptureUrgency) {
+    identity.token_ids.truncate(record.token_count);
+    identity.identity.token_count = record.token_count as u64;
+    let urgency = if decision_prefix == "chat_prefix_checkpoint" && captures_at_turn_end {
+        CacheCaptureUrgency::TurnEnd
+    } else {
+        CacheCaptureUrgency::Background
+    };
+    (identity, urgency)
+}
+
 fn offer_resident_checkpoint(
     kv: &std::sync::Arc<crate::kv_integration::KvStageIntegration>,
     runtime: &mut RuntimeState,
@@ -607,12 +623,13 @@ fn offer_resident_checkpoint(
     } else if checkpoint.write_through_l3 {
         // A shared grid boundary is also a fallback. It can be
         // offered before this request's exact chat prompt arrives.
-        let urgency = if checkpoint.decision_prefix == "chat_prefix_checkpoint" {
-            CacheCaptureUrgency::TurnEnd
-        } else {
-            CacheCaptureUrgency::Background
-        };
-        kv.offer_prefix_capture(runtime, session_id, identity, urgency);
+        let (prefix, urgency) = write_through_l3_offer(
+            identity,
+            record,
+            checkpoint.decision_prefix,
+            kv.captures_at_turn_end(),
+        );
+        kv.offer_prefix_capture(runtime, session_id, prefix, urgency);
     }
 }
 
@@ -706,5 +723,49 @@ mod capture_guard_tests {
             0,
             "guard releases during unwind"
         );
+    }
+
+    #[test]
+    fn write_through_l3_offer_truncates_to_record_boundary_and_gates_urgency() {
+        use super::write_through_l3_offer;
+        use crate::kv_integration::{PrefillKvIdentity, ResidentPrefixRecord};
+        use crate::kv_proto::PageIdentity;
+        use skippy_scheduler::step_plan::CacheCaptureUrgency;
+
+        let make_identity = || PrefillKvIdentity {
+            namespace: "ns".to_owned(),
+            page_id: "page-5".to_owned(),
+            token_ids: vec![10, 20, 30, 40, 50],
+            identity: PageIdentity {
+                token_count: 5,
+                ..PageIdentity::default()
+            },
+        };
+        let record = ResidentPrefixRecord {
+            page_id: "p".to_owned(),
+            token_count: 3,
+            seq_id: 1,
+            stored: true,
+            evicted_entries: 0,
+            evicted_tokens: 0,
+            entries: 1,
+            resident_tokens: 3,
+        };
+
+        let (prefix, idle_urgency) =
+            write_through_l3_offer(make_identity(), &record, "chat_prefix_checkpoint", false);
+        assert_eq!(prefix.token_ids, [10, 20, 30]);
+        assert_eq!(prefix.identity.token_count, 3);
+        assert_eq!(idle_urgency, CacheCaptureUrgency::Background);
+
+        let (prefix, turn_end_urgency) =
+            write_through_l3_offer(make_identity(), &record, "chat_prefix_checkpoint", true);
+        assert_eq!(prefix.token_ids, [10, 20, 30]);
+        assert_eq!(prefix.identity.token_count, 3);
+        assert_eq!(turn_end_urgency, CacheCaptureUrgency::TurnEnd);
+
+        let (_, grid_urgency) =
+            write_through_l3_offer(make_identity(), &record, "post_decode_checkpoint", true);
+        assert_eq!(grid_urgency, CacheCaptureUrgency::Background);
     }
 }

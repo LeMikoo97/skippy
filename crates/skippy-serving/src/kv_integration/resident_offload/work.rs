@@ -161,22 +161,17 @@ impl KvStageIntegration {
         match state.as_mut() {
             None => {
                 if self.durable_payload == Some(StagePrefixCachePayload::FullState) {
-                    let Some((capabilities, claim, revalidate)) =
+                    let Some((capabilities, claim)) =
                         self.prepare_native_offload_target(namespace, token_ids)
                     else {
                         return Ok(ControlFlow::Break(CaptureBreak::skipped()));
                     };
-                    if revalidate
-                        && let Some(result) = self.spawn_ancestor_probe(
-                            namespace,
-                            token_ids,
-                            true,
-                            capabilities.resident_attention,
-                            None,
-                        )
-                    {
-                        // The hint says the prefix may already be durable:
-                        // the probe confirms it before anything is exported.
+                    if let Some(result) = self.spawn_ancestor_probe(
+                        namespace,
+                        token_ids,
+                        capabilities.resident_attention,
+                        None,
+                    ) {
                         *state = Some(PrefixCapture::Probing(Box::new(AncestorProbe {
                             entry,
                             full_desc: None,
@@ -432,22 +427,17 @@ impl KvStageIntegration {
     }
 
     /// The capture's target, prepared under the runtime lock: capabilities,
-    /// the record writer's presence, the tier, and the offload claim. The
-    /// recorded-checkpoint hint is resident metadata and is read here, but
-    /// the hint outlives L3 eviction, so a capture only skips a prefix the
-    /// tier still confirms — and the tier's confirmation is L3 I/O the
-    /// probe job answers off this lock (`true` in the third slot).
+    /// the record writer's presence, the tier, and the offload claim.
     fn prepare_native_offload_target(
         &self,
         namespace: &str,
         token_ids: &[i32],
-    ) -> Option<(MemoryCacheCapabilities, NativeOffloadClaim, bool)> {
+    ) -> Option<(MemoryCacheCapabilities, NativeOffloadClaim)> {
         let capabilities = self.loaded_memory_cache?;
-        let sender = self.durable_spill_sender()?;
+        let _sender = self.durable_spill_sender()?;
         self.l3.as_ref()?;
-        let revalidate = sender.has_native_checkpoint(namespace, token_ids);
         let claim = NativeOffloadClaim::acquire(&self.inflight_records, namespace, token_ids)?;
-        Some((capabilities, claim, revalidate))
+        Some((capabilities, claim))
     }
 
     /// The record writer's durable-spill sender, for the step that reserves
@@ -539,8 +529,7 @@ impl KvStageIntegration {
         token_ids: &[i32],
         entry: RadixResidentEntry,
     ) -> Result<CaptureStart> {
-        let Some((capabilities, claim, revalidate)) =
-            self.prepare_native_offload_target(namespace, token_ids)
+        let Some((capabilities, claim)) = self.prepare_native_offload_target(namespace, token_ids)
         else {
             return Ok(CaptureStart::Stopped);
         };
@@ -557,7 +546,8 @@ impl KvStageIntegration {
         };
         // Only a single-component page chains: a composite page reuses rows
         // as they fall out of the window, so a range of it is not a suffix
-        // of an earlier record. The revalidation runs whatever the page.
+        // of an earlier record. The durable coverage probe runs whatever the
+        // page or record format, including after a restart.
         let delta = if let Some(desc) = full_desc.as_ref()
             && self.record_format == L3RecordFormat::AppendOnlyDelta
             && !desc.has_sliding_window_component()
@@ -575,23 +565,16 @@ impl KvStageIntegration {
         } else {
             None
         };
-        if delta.is_some() || revalidate {
-            let receiver = self.spawn_ancestor_probe(
-                namespace,
-                token_ids,
-                revalidate,
-                capabilities.resident_attention,
-                delta,
-            );
-            if let Some(result) = receiver {
-                return Ok(CaptureStart::Probing(Box::new(AncestorProbe {
-                    entry,
-                    full_desc,
-                    recurrent_bytes,
-                    claim,
-                    result,
-                })));
-            }
+        if let Some(result) =
+            self.spawn_ancestor_probe(namespace, token_ids, capabilities.resident_attention, delta)
+        {
+            return Ok(CaptureStart::Probing(Box::new(AncestorProbe {
+                entry,
+                full_desc,
+                recurrent_bytes,
+                claim,
+                result,
+            })));
         }
         self.launch_prefix_capture(
             runtime,
@@ -608,14 +591,13 @@ impl KvStageIntegration {
         )
     }
 
-    /// Start the probe thread that answers the checkpoint revalidation and,
-    /// when the capture can chain, the durable ancestor. `None` when the
-    /// thread could not start: the caller captures whole.
+    /// Start the probe thread that checks whether L3 already covers the prefix
+    /// and, when the capture can chain, locates a durable ancestor. `None`
+    /// when the thread could not start: the caller captures whole.
     fn spawn_ancestor_probe(
         &self,
         namespace: &str,
         token_ids: &[i32],
-        revalidate: bool,
         expects_native_kv: bool,
         delta: Option<DeltaChain>,
     ) -> Option<std::sync::mpsc::Receiver<AncestorProbeAnswer>> {
@@ -623,7 +605,6 @@ impl KvStageIntegration {
             l3: self.l3.clone()?,
             namespace: namespace.to_owned(),
             token_ids: token_ids.to_vec(),
-            revalidate,
             expects_native_kv,
             delta,
         };
@@ -943,21 +924,16 @@ fn durable_covering_len(
     (restorable && location.token_count >= token_ids.len() as u64).then_some(location.token_count)
 }
 
-/// The durable ancestor a capture can extend, and — when the
-/// recorded-checkpoint hint fired — whether the tier still holds the whole
-/// prefix in a restorable form. Runs on its own thread: the tier's index
-/// and manifest reads never wait for the runtime lock.
+/// Whether the tier already holds the whole prefix in a restorable form and,
+/// when not, the durable ancestor a delta capture can extend. Runs on its own
+/// thread: the tier's index and manifest reads never wait for the runtime lock.
 struct AncestorProbeJob {
     l3: std::sync::Arc<L3Tier>,
     namespace: String,
     token_ids: Vec<i32>,
-    /// Confirm the checkpoint hint against the tier before the capture may
-    /// run: the hint outlives L3 eviction, so only the tier's own answer
-    /// skips the capture.
-    revalidate: bool,
     expects_native_kv: bool,
     /// What the capture would chain on; `None` when this capture cannot
-    /// extend an ancestor and the probe only revalidates the hint.
+    /// extend an ancestor and the probe only checks coverage.
     delta: Option<DeltaChain>,
 }
 
@@ -979,26 +955,22 @@ struct DeltaChain {
 }
 
 impl DeltaChain {
-    /// The record whose rows the capture follows, and the first token it
-    /// takes.
-    fn resolve(self, l3: &L3Tier, namespace: &str, token_ids: &[i32]) -> Ancestor {
+    /// Classify an already-located durable record: exact-length restorable
+    /// records (native passthrough or cachegen) already cover the prefix,
+    /// while shorter native passthrough records with matching layout may be
+    /// extended as a delta.
+    fn resolve_location(self, l3: &L3Tier, ancestor: L3Location, tokens: u64) -> Ancestor {
         let Self {
             desc,
             min_tokens,
             window_rows,
             runs,
         } = self;
-        let ancestor = match l3.locate_longest(namespace, token_ids, 4) {
-            Ok(ancestor) => ancestor,
-            Err(error) => {
-                tracing::debug!(%error, "durable ancestor lookup failed; capturing the whole prefix");
-                return Ancestor::None;
-            }
-        };
-        let Some(ancestor) = ancestor else {
-            return Ancestor::None;
-        };
-        let tokens = token_ids.len() as u64;
+        if ancestor.token_count == tokens
+            && (ancestor.native_kv_passthrough || ancestor.cachegen_kv)
+        {
+            return Ancestor::Durable;
+        }
         if !ancestor.native_kv_passthrough
             || ancestor.cachegen_kv
             || ancestor.token_count < min_tokens
@@ -1015,9 +987,6 @@ impl DeltaChain {
         };
         if !same_kv_layout(&ancestor_desc, &desc) {
             return Ancestor::None;
-        }
-        if ancestor.token_count == tokens {
-            return Ancestor::Durable;
         }
         let from_token = l3
             .delta_capture_start(&ancestor, window_rows, runs)
@@ -1040,20 +1009,37 @@ impl AncestorProbeJob {
             l3,
             namespace,
             token_ids,
-            revalidate,
             expects_native_kv,
             delta,
         } = self;
-        if revalidate
-            && durable_covering_len(&l3, &namespace, &token_ids, expects_native_kv).is_some()
-        {
+        let max_probes = if delta.is_some() { 4 } else { 1 };
+        let location = match l3.locate_longest(&namespace, &token_ids, max_probes) {
+            Ok(Some(location)) => location,
+            Ok(None) => {
+                return AncestorProbeAnswer {
+                    covered: false,
+                    ancestor: Ancestor::None,
+                };
+            }
+            Err(error) => {
+                tracing::debug!(%error, "durable ancestor lookup failed; capturing the whole prefix");
+                return AncestorProbeAnswer {
+                    covered: false,
+                    ancestor: Ancestor::None,
+                };
+            }
+        };
+        let tokens = token_ids.len() as u64;
+        let restorable =
+            !expects_native_kv || location.native_kv_passthrough || location.cachegen_kv;
+        if restorable && location.token_count >= tokens {
             return AncestorProbeAnswer {
                 covered: true,
                 ancestor: Ancestor::None,
             };
         }
         let ancestor = delta.map_or(Ancestor::None, |delta| {
-            delta.resolve(&l3, &namespace, &token_ids)
+            delta.resolve_location(&l3, location, tokens)
         });
         AncestorProbeAnswer {
             covered: false,
@@ -1078,4 +1064,107 @@ pub(super) fn same_kv_layout(ancestor: &RuntimeKvPageDesc, current: &RuntimeKvPa
     ancestor.token_count = current.token_count;
     ancestor.payload_bytes = current.payload_bytes;
     ancestor == *current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv_integration::config::durable_spill::{SpillOutcome, spill_exact_record_to_l3};
+
+    fn test_kv_desc(token_count: u64) -> RuntimeKvPageDesc {
+        RuntimeKvPageDesc {
+            version: 1,
+            layer_start: 0,
+            layer_end: 1,
+            token_start: 0,
+            token_count,
+            layer_count: 1,
+            k_type: skippy_runtime::GGML_TYPE_F32,
+            v_type: skippy_runtime::GGML_TYPE_F32,
+            k_row_bytes: 16,
+            v_row_bytes: 16,
+            v_element_bytes: 4,
+            k_idx_row_bytes: 0,
+            payload_bytes: token_count * 32,
+            flags: 0,
+            codec: 0,
+            component_count: 0,
+            components: Default::default(),
+        }
+    }
+
+    #[test]
+    fn ancestor_probe_detects_post_restart_full_snapshot_coverage() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens: Vec<i32> = (1..=32).collect();
+        let tier =
+            L3Tier::open(root.path(), 16 << 20, "blake3:probe-test".to_owned(), 4096).unwrap();
+        let pending = PendingDurableSpill {
+            page_id: "full-snapshot-32".to_owned(),
+            payload: ExactStatePayload::kv_recurrent(vec![7_u8; 32 * 32], Vec::new()).into(),
+            extra: ExactStateExtra {
+                kv_desc: Some(test_kv_desc(32)),
+            },
+            namespace: "model".to_owned(),
+            token_ids: tokens.clone(),
+            native_raw: true,
+            chain: None,
+            l3_cost: None,
+        };
+        assert!(matches!(
+            spill_exact_record_to_l3(&tier, false, pending),
+            SpillOutcome::Spilled
+        ));
+        drop(tier);
+
+        // Fresh L3Tier with no in-memory checkpoint hints and delta == None (FullSnapshot).
+        let reopened = Arc::new(
+            L3Tier::open(root.path(), 16 << 20, "blake3:probe-test".to_owned(), 4096).unwrap(),
+        );
+        let answer = AncestorProbeJob {
+            l3: reopened,
+            namespace: "model".to_owned(),
+            token_ids: tokens,
+            expects_native_kv: true,
+            delta: None,
+        }
+        .run();
+        assert!(
+            answer.covered,
+            "post-restart FullSnapshot probe must detect durable L3 coverage"
+        );
+    }
+
+    #[test]
+    fn delta_chain_treats_exact_cachegen_record_as_durable_and_shorter_as_none() {
+        let root = tempfile::tempdir().unwrap();
+        let tier = L3Tier::open(root.path(), 16 << 20, "blake3:cg-test".to_owned(), 4096).unwrap();
+        let make_delta = |tokens: u64| DeltaChain {
+            desc: test_kv_desc(tokens),
+            min_tokens: 1,
+            window_rows: 16,
+            runs: 2,
+        };
+        let mut exact = L3Location {
+            namespace_key: "ns".to_owned(),
+            manifest_key: "m".to_owned(),
+            prefix_key: "p".to_owned(),
+            token_count: 32,
+            manifest_version: 5,
+            kv_bytes: 1024,
+            kv_decoded_bytes: 1024,
+            kv_desc_json: None,
+            native_kv_passthrough: false,
+            cachegen_kv: true,
+        };
+        assert!(matches!(
+            make_delta(32).resolve_location(&tier, exact.clone(), 32),
+            Ancestor::Durable
+        ));
+        exact.token_count = 16;
+        assert!(matches!(
+            make_delta(32).resolve_location(&tier, exact, 32),
+            Ancestor::None
+        ));
+    }
 }

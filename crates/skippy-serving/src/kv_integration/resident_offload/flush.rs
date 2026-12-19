@@ -146,30 +146,34 @@ pub(crate) fn plan_shutdown_flush(
     plan
 }
 
-/// Charge measured entries against the budget in capture order: an entry
-/// that would exceed it is skipped while a smaller one behind it may still
-/// fit. The entries the deadline arrived first, `unmeasured`, follow the
-/// admitted ones still without a byte count: the offer loop's own deadline
-/// check never offers them, and their presence is what ends the flush as
-/// timed out rather than complete. Returns the entries still pending, in
-/// capture order, and how many measured entries did not fit.
+/// Charge one measured candidate against `budget_bytes`, advancing
+/// `offered_bytes` when it fits.
+fn admit_to_budget(offered_bytes: &mut u64, export_bytes: u64, budget_bytes: u64) -> bool {
+    if offered_bytes.saturating_add(export_bytes) > budget_bytes {
+        false
+    } else {
+        *offered_bytes += export_bytes;
+        true
+    }
+}
+
+#[cfg(test)]
 fn charge_budget(
     measured: Vec<FlushCandidate>,
-    unmeasured: VecDeque<FlushCandidate>,
+    mut unmeasured: VecDeque<FlushCandidate>,
     budget_bytes: u64,
 ) -> (VecDeque<FlushCandidate>, usize) {
     let mut offered_bytes = 0u64;
     let mut pending = VecDeque::with_capacity(measured.len() + unmeasured.len());
     let mut skipped = 0;
     for candidate in measured {
-        if offered_bytes.saturating_add(candidate.export_bytes) > budget_bytes {
-            skipped += 1;
-        } else {
-            offered_bytes += candidate.export_bytes;
+        if admit_to_budget(&mut offered_bytes, candidate.export_bytes, budget_bytes) {
             pending.push_back(candidate);
+        } else {
+            skipped += 1;
         }
     }
-    pending.append(&mut { unmeasured });
+    pending.append(&mut unmeasured);
     (pending, skipped)
 }
 
@@ -197,21 +201,6 @@ pub(crate) struct ShutdownFlushSummary {
     pub(crate) failed: usize,
     pub(crate) bytes: u64,
     pub(crate) elapsed_ms: u64,
-}
-
-impl ShutdownFlushSummary {
-    fn disabled() -> Self {
-        Self {
-            outcome: ShutdownFlushOutcome::Disabled,
-            captured: 0,
-            skipped_durable: 0,
-            skipped_min_tokens: 0,
-            skipped_budget: 0,
-            failed: 0,
-            bytes: 0,
-            elapsed_ms: 0,
-        }
-    }
 }
 
 /// The lane a measurement runs under when no session is left: nothing is
@@ -250,11 +239,13 @@ pub(crate) struct ShutdownFlush {
     started: Instant,
     deadline: Instant,
     expects_native_kv: bool,
-    /// The resident entries still to offer: copied out of the radix by
-    /// [`Self::plan`], filtered and ordered by [`Self::rank`], then measured
-    /// and charged against the budget by [`Self::measure`], first to capture
-    /// first.
+    /// Resident entries awaiting measurement and budget admission: copied out
+    /// of the radix by [`Self::plan`], filtered and ordered by [`Self::rank`],
+    /// then drained one entry per runtime lock hold by [`Self::measure_next`].
+    unmeasured: VecDeque<FlushCandidate>,
+    /// Measured entries admitted within the byte budget, first to capture first.
     pending: VecDeque<FlushCandidate>,
+    budget_used: u64,
     /// The entry whose capture is installed in the runtime, and where that
     /// capture reports its progress.
     current: Option<FlushCandidate>,
@@ -265,7 +256,62 @@ pub(crate) struct ShutdownFlush {
     summary: ShutdownFlushSummary,
 }
 
+fn kv_flush_enabled(kv: &KvStageIntegration) -> bool {
+    kv.records_resident_prefixes()
+        && kv.l3.is_some()
+        && kv.durable_sender().is_some()
+        && kv.turn_persistence != TurnPersistenceTrigger::Off
+}
+
 impl ShutdownFlush {
+    fn new_empty(
+        kv: Arc<KvStageIntegration>,
+        started: Instant,
+        deadline: Instant,
+        outcome: ShutdownFlushOutcome,
+    ) -> Self {
+        let expects_native_kv = kv
+            .loaded_memory_cache
+            .is_some_and(|capabilities| capabilities.resident_attention);
+        Self {
+            kv,
+            started,
+            deadline,
+            expects_native_kv,
+            unmeasured: VecDeque::new(),
+            pending: VecDeque::new(),
+            budget_used: 0,
+            current: None,
+            progress: None,
+            stopped: None,
+            summary: ShutdownFlushSummary {
+                outcome,
+                captured: 0,
+                skipped_durable: 0,
+                skipped_min_tokens: 0,
+                skipped_budget: 0,
+                failed: 0,
+                bytes: 0,
+                elapsed_ms: 0,
+            },
+        }
+    }
+
+    /// Construct a flush that reached its deadline before it could take the
+    /// runtime lock to plan.
+    pub(crate) fn timed_out(
+        kv: Arc<KvStageIntegration>,
+        started: Instant,
+        deadline: Instant,
+    ) -> Self {
+        let outcome = if kv_flush_enabled(&kv) {
+            ShutdownFlushOutcome::TimedOut
+        } else {
+            ShutdownFlushOutcome::Disabled
+        };
+        Self::new_empty(kv, started, deadline, outcome)
+    }
+
     /// Plan the flush while the runtime lock is held: drop the captures
     /// already queued, which would redo a copy this flush makes itself, and
     /// copy the resident entries out of the radix. Nothing here reads disk
@@ -277,38 +323,11 @@ impl ShutdownFlush {
         deadline: Instant,
     ) -> Self {
         runtime.cancel_prefix_captures();
-        let expects_native_kv = kv
-            .loaded_memory_cache
-            .is_some_and(|capabilities| capabilities.resident_attention);
-        let mut flush = Self {
-            kv,
-            started,
-            deadline,
-            expects_native_kv,
-            pending: VecDeque::new(),
-            current: None,
-            progress: None,
-            stopped: None,
-            summary: ShutdownFlushSummary {
-                outcome: ShutdownFlushOutcome::Complete,
-                captured: 0,
-                skipped_durable: 0,
-                skipped_min_tokens: 0,
-                skipped_budget: 0,
-                failed: 0,
-                bytes: 0,
-                elapsed_ms: 0,
-            },
-        };
-        if !flush.kv.records_resident_prefixes()
-            || flush.kv.l3.is_none()
-            || flush.kv.durable_sender().is_none()
-            || flush.kv.turn_persistence == TurnPersistenceTrigger::Off
-        {
-            flush.summary = ShutdownFlushSummary::disabled();
-            return flush;
+        if !kv_flush_enabled(&kv) {
+            return Self::new_empty(kv, started, deadline, ShutdownFlushOutcome::Disabled);
         }
-        flush.pending = flush
+        let mut flush = Self::new_empty(kv, started, deadline, ShutdownFlushOutcome::Complete);
+        flush.unmeasured = flush
             .kv
             .radix
             .lock()
@@ -331,14 +350,14 @@ impl ShutdownFlush {
         }
         let expects_native_kv = self.expects_native_kv;
         let plan = plan_shutdown_flush(
-            std::mem::take(&mut self.pending).into(),
+            std::mem::take(&mut self.unmeasured).into(),
             |candidate| self.kv.durable_prefix_len(candidate, expects_native_kv),
             self.kv.checkpoint_policy.min_tokens,
         );
         self.summary.skipped_durable = plan.skipped_durable;
         self.summary.skipped_min_tokens = plan.skipped_min_tokens;
-        self.pending = plan.captures.into();
-        for candidate in self.pending.iter_mut() {
+        self.unmeasured = plan.captures.into();
+        for candidate in self.unmeasured.iter_mut() {
             if let Some((from_token, layout)) = self.kv.flush_delta_from(candidate) {
                 candidate.delta_from = Some(from_token);
                 candidate.delta_layout = Some(layout);
@@ -346,13 +365,27 @@ impl ShutdownFlush {
         }
     }
 
-    /// Measure the entries in capture order and charge them against the
-    /// budget. Runs under the runtime lock and reads nothing from disk; the
-    /// measurement is the same state selection the capture path makes. An
-    /// entry that cannot be measured is counted as failed, and the entries
-    /// the deadline arrives first stay pending, unmeasured and unoffered,
-    /// which ends the flush as timed out.
-    pub(crate) fn measure(&mut self, runtime: &mut RuntimeState) {
+    /// Whether ranked entries remain to measure under the runtime lock.
+    pub(crate) fn has_unmeasured(&self) -> bool {
+        !self.unmeasured.is_empty()
+    }
+
+    /// Measure one ranked entry under the runtime lock and charge it against
+    /// the budget. Running one entry per lock hold avoids holding `&mut
+    /// RuntimeState` across unbounded export copies. An entry that cannot be
+    /// measured is counted as failed; when the deadline arrives with entries
+    /// still unmeasured, they stay unmeasured and the flush is marked timed
+    /// out so `Complete` is never emitted after a measurement timeout.
+    pub(crate) fn measure_next(&mut self, runtime: &mut RuntimeState) -> bool {
+        if self.unmeasured.is_empty() {
+            return false;
+        }
+        if Instant::now() >= self.deadline {
+            if self.summary.outcome != ShutdownFlushOutcome::Disabled {
+                self.summary.outcome = ShutdownFlushOutcome::TimedOut;
+            }
+            return false;
+        }
         let budget = self
             .kv
             .shutdown_flush_limits
@@ -368,18 +401,17 @@ impl ShutdownFlush {
                 .ok()
                 .map(|()| IDLE_SESSION.to_owned())
         }) else {
-            self.summary.failed += self.pending.len();
-            self.pending.clear();
-            return;
+            self.summary.failed += self.unmeasured.len();
+            self.unmeasured.clear();
+            return false;
         };
-        let mut measured = Vec::with_capacity(self.pending.len());
-        while let Some(candidate) = self.pending.pop_front() {
-            if Instant::now() >= self.deadline {
-                self.pending.push_front(candidate);
-                break;
-            }
+        if let Some(candidate) = self.unmeasured.pop_front() {
             if let Some(candidate) = self.measure_candidate(runtime, &session, candidate) {
-                measured.push(candidate);
+                if admit_to_budget(&mut self.budget_used, candidate.export_bytes, budget) {
+                    self.pending.push_back(candidate);
+                } else {
+                    self.summary.skipped_budget += 1;
+                }
             } else {
                 self.summary.failed += 1;
             }
@@ -389,10 +421,13 @@ impl ShutdownFlush {
                 tracing::debug!(%error, "shutdown prefix flush could not release idle lane");
             });
         }
-        let unmeasured = std::mem::take(&mut self.pending);
-        let (pending, skipped) = charge_budget(measured, unmeasured, budget);
-        self.summary.skipped_budget = skipped;
-        self.pending = pending;
+        if !self.unmeasured.is_empty() && Instant::now() >= self.deadline {
+            if self.summary.outcome != ShutdownFlushOutcome::Disabled {
+                self.summary.outcome = ShutdownFlushOutcome::TimedOut;
+            }
+            return false;
+        }
+        !self.unmeasured.is_empty()
     }
 
     fn measure_candidate(
@@ -431,9 +466,14 @@ impl ShutdownFlush {
         export_bytes.map(|bytes| candidate.with_export_bytes(bytes))
     }
 
-    /// Whether nothing is left to capture.
+    #[cfg(test)]
+    pub(in crate::kv_integration) fn measure(&mut self, runtime: &mut RuntimeState) {
+        while self.measure_next(runtime) {}
+    }
+
+    /// Whether nothing is left to measure or capture.
     pub(crate) fn finished(&self) -> bool {
-        self.pending.is_empty() && self.current.is_none()
+        self.unmeasured.is_empty() && self.pending.is_empty() && self.current.is_none()
     }
 
     /// Install the next entry's capture in the runtime as a shutdown
@@ -565,7 +605,7 @@ impl ShutdownFlush {
 
     /// The flush's deadline arrived: nothing still pending is offered.
     pub(crate) fn time_out(&mut self) {
-        if !self.finished() {
+        if !self.finished() && self.summary.outcome != ShutdownFlushOutcome::Disabled {
             self.summary.outcome = ShutdownFlushOutcome::TimedOut;
         }
     }
@@ -946,5 +986,62 @@ mod tests {
                 timeout: Duration::from_millis(250),
             })
         );
+    }
+
+    #[test]
+    fn measure_deadline_expiry_emits_timed_out_even_when_admitted_is_empty() {
+        use skippy_protocol::{CachePersistencePolicy, ShutdownFlushPolicy, StageConfig};
+        let root = tempfile::tempdir().unwrap();
+        let manager = skippy_cache::L3CacheManager::acquire(
+            root.path(),
+            skippy_cache::StoreLimits::new(1 << 30, 0),
+        )
+        .unwrap();
+        let config = StageConfig {
+            source_model_sha256: Some("0".repeat(64)),
+            kv_cache: Some(cache_with(CachePersistencePolicy {
+                shutdown_flush: ShutdownFlushPolicy::Bounded {
+                    budget_bytes: NonZeroU64::new(1 << 20).unwrap(),
+                    timeout_ms: NonZeroU64::new(50).unwrap(),
+                },
+                ..Default::default()
+            })),
+            ..StageConfig::default()
+        };
+        let kv = Arc::new(
+            KvStageIntegration::from_loaded_model_with_l3_manager(
+                &config,
+                Some(skippy_runtime::ModelStateKind::Hybrid),
+                Some(skippy_runtime::MemoryCacheCapabilities {
+                    resident: true,
+                    resident_attention: true,
+                    resident_checkpoint: true,
+                    kv_recurrent: true,
+                    full_state: true,
+                }),
+                Some(manager),
+                None,
+            )
+            .unwrap()
+            .expect("resident hybrid stage with L3 builds integration"),
+        );
+        let mut runtime = RuntimeState::new_modelless_for_test(1);
+        let started = Instant::now();
+        let expired = started
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or(started);
+        let mut flush = ShutdownFlush::plan(kv, &mut runtime, started, expired);
+        flush
+            .unmeasured
+            .push_back(candidate("m", &[1, 2, 3], 0, 5, 1));
+
+        flush.measure(&mut runtime);
+
+        assert!(!flush.finished(), "unmeasured entry remains pending");
+        assert!(flush.pending.is_empty(), "nothing was admitted");
+        assert_eq!(flush.summary.outcome, ShutdownFlushOutcome::TimedOut);
+        let summary = flush.finish();
+        assert_eq!(summary.outcome, ShutdownFlushOutcome::TimedOut);
+        assert_eq!(summary.captured, 0);
     }
 }

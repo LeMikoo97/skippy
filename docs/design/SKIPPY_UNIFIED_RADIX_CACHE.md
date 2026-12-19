@@ -209,7 +209,8 @@ idle captures and while the session still holds its lane, but behind waiting
 prompts and under the stall cap), or `off` (no resident capture is offered on
 any path, the shutdown flush included; restore is unchanged. Eligible
 nonresident exact-state checkpoints can still write through to the tier, subject
-to alignment and best-effort admission). The offer reads nothing from disk: the capture's own ancestor probe, off the runtime lock, finds
+to alignment and best-effort admission). The offer reads nothing from disk: the
+capture's own ancestor probe, off the runtime lock, finds
 whether a durable record already covers the prefix (then nothing is written)
 or whether it extends a shorter one as a delta. Only the record policy's
 `min_tokens` gates the offer. A turn the client cancelled records its state

@@ -176,6 +176,13 @@ fn off_refuses_every_capture_offer_while_idle_only_keeps_them() {
                 enabled,
                 "{urgency:?} capture under {trigger:?}"
             );
+            let runs_while_active = trigger == TurnPersistenceTrigger::TurnEnd
+                && urgency == CacheCaptureUrgency::TurnEnd;
+            assert_eq!(
+                runtime.has_prefix_capture_work(),
+                runs_while_active,
+                "{urgency:?} work while active under {trigger:?}"
+            );
         }
         assert!(
             observer.turn_events().is_empty(),

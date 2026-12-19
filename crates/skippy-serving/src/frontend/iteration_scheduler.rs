@@ -66,7 +66,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -80,7 +80,127 @@ const CACHE_AGING_COST_PER_TURN: u64 = 4_096;
 /// attempts to take the runtime lock for one: long enough for the durable
 /// writer to make room or a request thread to finish its iteration.
 const SHUTDOWN_STEP_RETRY: Duration = Duration::from_millis(1);
+const MAX_SHUTDOWN_SEND_RETRY: Duration = Duration::from_millis(10);
+const DROP_SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_CANCEL_LOCK_GRACE: Duration = Duration::from_millis(50);
 const SAFE_MODE_ENV: &str = "SKIPPY_ITERATION_SCHEDULER_SAFE_MODE";
+
+#[derive(Default)]
+struct WorkerShutdownInner {
+    deadline: Option<Instant>,
+    exited: bool,
+}
+
+#[derive(Default)]
+struct ShutdownSync {
+    state: Mutex<WorkerShutdownInner>,
+    changed: Condvar,
+}
+
+impl ShutdownSync {
+    fn publish_deadline(&self, deadline: Instant) {
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.deadline = Some(deadline);
+        self.changed.notify_all();
+    }
+
+    fn mark_exited(&self) {
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.exited = true;
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    fn deadline(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deadline
+    }
+
+    #[cfg(test)]
+    fn stop_deadline(&self, outer: Instant) -> Instant {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deadline
+            .map_or(outer, |published| outer.min(published))
+    }
+
+    fn wait_exited(&self, outer_deadline: Instant) -> bool {
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if inner.exited {
+                return true;
+            }
+            let deadline = inner
+                .deadline
+                .map_or(outer_deadline, |published| outer_deadline.min(published));
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, _) = self
+                .changed
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner = next;
+        }
+    }
+
+    /// Wait briefly before retrying a full shutdown send; returns `Some(true)`
+    /// once the worker has exited, `Some(false)` to retry, or `None` past the
+    /// active stop deadline.
+    fn wait_send_retry(&self, outer_deadline: Instant, retry_delay: Duration) -> Option<bool> {
+        let inner = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.exited {
+            return Some(true);
+        }
+        let deadline = inner
+            .deadline
+            .map_or(outer_deadline, |published| outer_deadline.min(published));
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let (next, _) = self
+            .changed
+            .wait_timeout(inner, remaining.min(retry_delay))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(next.exited)
+    }
+}
+
+struct WorkerExitGuard(Arc<ShutdownSync>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.mark_exited();
+    }
+}
+
+fn try_lock_runtime_until(
+    runtime: &Mutex<RuntimeState>,
+    deadline: Instant,
+) -> Option<std::sync::MutexGuard<'_, RuntimeState>> {
+    loop {
+        if let Some(guard) = try_lock_runtime(runtime) {
+            return Some(guard);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(SHUTDOWN_STEP_RETRY);
+    }
+}
 
 /// One planned iteration's native outputs and the pool occupancy observed
 /// under the same runtime lease.
@@ -163,7 +283,8 @@ struct IterationSchedulerShared {
     /// When the stop in progress must be over, published by the worker as its
     /// shutdown flush begins. Every wait for that worker is then bounded by
     /// what remains of it instead of by a bound of its own.
-    shutdown_deadline: Arc<Mutex<Option<Instant>>>,
+    shutdown_deadline: Arc<ShutdownSync>,
+    drop_shutdown_timeout: Duration,
     /// The step policy's cost model as its latest copy: handed to the KV
     /// integration with the shutdown flush, so a restore is priced with the
     /// terms the policy plans with. `None` without a step policy.
@@ -478,7 +599,7 @@ struct SchedulerWorker {
     shutdown_flush: Arc<Mutex<Option<Arc<KvStageIntegration>>>>,
     /// When the stop in progress must be over; see the scheduler handle's
     /// slot of the same name.
-    shutdown_deadline: Arc<Mutex<Option<Instant>>>,
+    shutdown_deadline: Arc<ShutdownSync>,
     /// Shutdown began: a panic after this point must not restart the loop,
     /// or the thread joining this worker would wait forever.
     stopping: bool,
@@ -684,7 +805,7 @@ impl IterationScheduler {
         let worker_direct_sessions = Arc::clone(&direct_sessions);
         let shutdown_flush: Arc<Mutex<Option<Arc<KvStageIntegration>>>> = Arc::default();
         let worker_shutdown_flush = Arc::clone(&shutdown_flush);
-        let shutdown_deadline: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let shutdown_deadline = Arc::new(ShutdownSync::default());
         let worker_shutdown_deadline = Arc::clone(&shutdown_deadline);
         // The worker outlives whatever constructs it, so its span hangs off
         // the process root rather than the setup section that starts it.
@@ -745,6 +866,7 @@ impl IterationScheduler {
                 worker: Mutex::new(Some(worker)),
                 shutdown_flush,
                 shutdown_deadline,
+                drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
                 step_cost,
             }),
         })
@@ -766,54 +888,58 @@ impl IterationScheduler {
         *slot = kv;
     }
 
+    fn try_send_shutdown(&self, outer_deadline: Instant) -> bool {
+        let mut retry_delay = SHUTDOWN_STEP_RETRY;
+        loop {
+            match self.shared.commands.try_send(SchedulerCommand::Shutdown) {
+                // A disconnected queue means the worker already left its loop.
+                Ok(()) | Err(std_mpsc::TrySendError::Disconnected(_)) => return true,
+                Err(std_mpsc::TrySendError::Full(_)) => {
+                    match self
+                        .shared
+                        .shutdown_deadline
+                        .wait_send_retry(outer_deadline, retry_delay)
+                    {
+                        Some(true) => return true,
+                        Some(false) => {
+                            retry_delay = (retry_delay * 2).min(MAX_SHUTDOWN_SEND_RETRY);
+                        }
+                        None => return false,
+                    }
+                }
+            }
+        }
+    }
+
     /// Stop the worker and wait up to `timeout` for it to finish its shutdown
     /// flush and exit. Once the worker publishes the stop's deadline the wait
     /// ends there when that is sooner: the flush, the durable writer's drain
     /// and this join share one budget. False when the worker is still running.
     pub(crate) fn shutdown_and_join(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        loop {
-            match self.shared.commands.try_send(SchedulerCommand::Shutdown) {
-                // A disconnected queue means the worker already left its loop.
-                Ok(()) | Err(std_mpsc::TrySendError::Disconnected(_)) => break,
-                Err(std_mpsc::TrySendError::Full(_)) => {
-                    if Instant::now() >= deadline {
-                        return false;
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                }
-            }
+        if !self.try_send_shutdown(deadline) {
+            return false;
         }
-        let mut worker = self
+        if !self.shared.shutdown_deadline.wait_exited(deadline) {
+            return false;
+        }
+        let worker = self
             .shared
             .worker
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            match worker.as_ref() {
-                None => return true,
-                Some(handle) if handle.is_finished() => {
-                    let _ = worker.take().map(JoinHandle::join);
-                    return true;
-                }
-                Some(_) => {
-                    if Instant::now() >= self.stop_deadline(deadline) {
-                        return false;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = worker {
+            let _ = handle.join();
         }
+        true
     }
 
     /// When a wait for the worker that began its stop must end: the sooner of
     /// `outer` and the deadline the worker published for its shutdown flush.
+    #[cfg(test)]
     fn stop_deadline(&self, outer: Instant) -> Instant {
-        self.shared
-            .shutdown_deadline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map_or(outer, |published| outer.min(published))
+        self.shared.shutdown_deadline.stop_deadline(outer)
     }
 
     pub(super) fn generate(
@@ -1270,7 +1396,8 @@ impl Drop for IterationScheduler {
         if self.shared.owner_count.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
-        let _ = self.shared.commands.send(SchedulerCommand::Shutdown);
+        let outer_deadline = Instant::now() + self.shared.drop_shutdown_timeout;
+        let sent = self.try_send_shutdown(outer_deadline);
         let worker = match self.shared.worker.lock() {
             Ok(mut worker) => worker.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -1278,29 +1405,16 @@ impl Drop for IterationScheduler {
         let Some(worker) = worker else {
             return;
         };
-        // A worker that published its stop's deadline is waited for until
-        // then and no longer: past it the flush is over by its own bound, and
-        // the handle is dropped rather than joined. A worker that published
-        // none is joined as before.
-        loop {
-            if worker.is_finished() {
-                let _ = worker.join();
-                return;
-            }
-            let published = self
-                .shared
-                .shutdown_deadline
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some_and(|deadline| Instant::now() >= deadline);
-            if published {
-                tracing::warn!(
-                    "stage scheduler outlived its shutdown flush deadline; the worker is detached"
-                );
-                return;
-            }
-            thread::sleep(Duration::from_millis(5));
+        if (sent && self.shared.shutdown_deadline.wait_exited(outer_deadline))
+            || worker.is_finished()
+        {
+            let _ = worker.join();
+            return;
         }
+        tracing::warn!(
+            shutdown_sent = sent,
+            "stage scheduler did not stop within its shutdown budget; detaching worker"
+        );
     }
 }
 
@@ -1328,6 +1442,7 @@ impl StageShutdown {
 
 impl SchedulerWorker {
     fn run(mut self) {
+        let _exit_guard = WorkerExitGuard(Arc::clone(&self.shutdown_deadline));
         // A panic must not end the worker: every later request would find a
         // disconnected command channel and never reach the runtime lock's
         // recovery. Fail the work that was in flight, then keep serving the
@@ -1380,26 +1495,24 @@ impl SchedulerWorker {
         };
         let started = Instant::now();
         let deadline = started + limits.timeout;
-        *self
-            .shutdown_deadline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
+        self.shutdown_deadline.publish_deadline(deadline);
         kv.set_shutdown_deadline(deadline);
-        let mut flush = {
-            let mut runtime = lock_runtime(&self.runtime);
-            ShutdownFlush::plan(kv, &mut runtime, started, deadline)
+        let Some(mut flush) = try_lock_runtime_until(&self.runtime, deadline).map(|mut runtime| {
+            ShutdownFlush::plan(Arc::clone(&kv), &mut runtime, started, deadline)
+        }) else {
+            ShutdownFlush::timed_out(kv, started, deadline).finish();
+            return;
         };
         // Ordering the entries asks the durable tier which a record covers.
         flush.rank();
-        // Measuring reads the resident pages the capture will copy, so it
-        // runs under the lock as well, in capture order and in one pass.
-        while !flush.finished() && Instant::now() < deadline {
+        // Measuring reads the resident pages the capture will copy, one entry
+        // per lock hold so the runtime lock is not held across unbounded copies.
+        while flush.has_unmeasured() && Instant::now() < deadline {
             let Some(mut runtime) = try_lock_runtime(&self.runtime) else {
                 thread::sleep(SHUTDOWN_STEP_RETRY);
                 continue;
             };
-            flush.measure(&mut runtime);
-            break;
+            flush.measure_next(&mut runtime);
         }
         while !flush.finished() && Instant::now() < deadline {
             let Some(mut runtime) = try_lock_runtime(&self.runtime) else {
@@ -1430,7 +1543,8 @@ impl SchedulerWorker {
             }
         }
         if !flush.finished()
-            && let Some(mut runtime) = try_lock_runtime(&self.runtime)
+            && let Some(mut runtime) =
+                try_lock_runtime_until(&self.runtime, Instant::now() + SHUTDOWN_CANCEL_LOCK_GRACE)
         {
             runtime.cancel_prefix_captures();
         }

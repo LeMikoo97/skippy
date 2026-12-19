@@ -4,6 +4,7 @@
 //! so time the runtime sits unused between native calls has a name.
 
 use super::*;
+use crate::runtime_state::CaptureStepOutcome;
 use crate::runtime_state::panic_recovery::try_lock_runtime;
 use skippy_protocol::WaitSessions;
 
@@ -23,7 +24,7 @@ pub(super) fn step_prefix_capture(
     runtime: &mut RuntimeState,
     queue: &VecDeque<DirectIteration>,
     limits: BatchLimits,
-) -> Option<u64> {
+) -> Option<CaptureStepOutcome> {
     match planner {
         Some(planner) => planner.run_capture_step(runtime, queue, limits),
         None => runtime.run_prefix_capture_step(),
@@ -79,7 +80,7 @@ impl SchedulerWorker {
         }
     }
 
-    fn advance_prefix_capture(&mut self) -> Option<u64> {
+    fn advance_prefix_capture(&mut self) -> Option<CaptureStepOutcome> {
         let mut runtime = try_lock_runtime(&self.runtime)?;
         let limits = self.batch_limits();
         step_prefix_capture(
@@ -91,12 +92,11 @@ impl SchedulerWorker {
     }
 
     /// Advance pending checkpoint copies while idle, checking for requests
-    /// before every bounded step. A copying step repeats without pausing; a
-    /// step that ran without copying — an ancestor probe pending on its
-    /// thread — waits briefly for a command and hands control back to the
-    /// scheduler either way, so a command received while waiting runs
-    /// before the next probe check. When no copy can run at all, block for
-    /// commands.
+    /// before every bounded step. A copying, layout, or finished step repeats
+    /// without pausing; only a deferred step — an ancestor probe pending on
+    /// its thread — waits briefly for a command and hands control back to the
+    /// scheduler either way, so a command received while waiting runs before
+    /// the next probe check. When no copy can run at all, block for commands.
     pub(super) fn wait_idle(&mut self) -> bool {
         loop {
             match self.commands.try_recv() {
@@ -109,12 +109,14 @@ impl SchedulerWorker {
                     return true;
                 }
                 Err(std_mpsc::TryRecvError::Empty) => match self.advance_prefix_capture() {
-                    Some(copied) if copied > 0 => {}
+                    Some(
+                        CaptureStepOutcome::Progressed { .. } | CaptureStepOutcome::Finished { .. },
+                    ) => {}
                     // Returning here is what runs a command the wait received:
                     // handling it queued work the scheduler owes, and staying in
                     // this loop would leave it queued until another command
                     // happened to arrive.
-                    Some(_) => {
+                    Some(CaptureStepOutcome::Deferred) => {
                         return self.wait_for_scheduler_command(
                             "stage.scheduler_capture_wait",
                             CAPTURE_STEP_WAIT,

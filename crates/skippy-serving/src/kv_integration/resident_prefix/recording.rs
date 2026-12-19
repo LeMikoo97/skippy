@@ -39,8 +39,12 @@ impl KvStageIntegration {
             identity.token_ids.truncate(record.token_count);
             identity.identity.token_count = record.token_count as u64;
             // A record of the whole prompt a request just prefilled is worth
-            // its turn's end; a shorter or later record is background work.
-            let urgency = if prefer_full_prompt && record.token_count == token_ids.len() {
+            // its turn's end when turn-end persistence is active; under
+            // idle-only or for a shorter record it stays background work.
+            let urgency = if prefer_full_prompt
+                && record.token_count == token_ids.len()
+                && self.captures_at_turn_end()
+            {
                 CacheCaptureUrgency::TurnEnd
             } else {
                 CacheCaptureUrgency::Background

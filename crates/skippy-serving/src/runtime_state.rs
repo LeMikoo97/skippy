@@ -28,7 +28,7 @@ pub mod panic_recovery;
 mod receipt_turns;
 mod resident_prefix;
 pub use receipt_turns::SessionTurn;
-pub(crate) use resident_prefix::{CaptureStep, PrefixCaptureShape};
+pub(crate) use resident_prefix::{CaptureStep, CaptureStepOutcome, PrefixCaptureShape};
 mod restore_transaction;
 mod session_end_exports;
 mod state_transfer;

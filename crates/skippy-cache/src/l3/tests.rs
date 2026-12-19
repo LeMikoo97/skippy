@@ -2056,8 +2056,9 @@ fn a_model_low_water_decides_how_far_its_records_are_evicted() {
     }
     std::thread::sleep(std::time::Duration::from_millis(20));
     spill_for_model(&default_store, "A", 7).expect("fifth record");
-    // The default 85% only needs one record to go.
+    // The default 75% only needs one record to go.
     assert_eq!(committed_digests(&default_store).len(), 4);
+    assert_eq!(StoreLimits::new(20_000, 0).low_water_bytes(), Some(15_000));
 }
 
 #[test]
@@ -2113,7 +2114,7 @@ fn shrinking_a_model_cap_live_evicts_its_inactive_records() {
         !manifests.contains(&digest_of(1)) && !manifests.contains(&digest_of(3)),
         "the shrink did not evict A's inactive records: {manifests:?}"
     );
-    assert!(store.model_usage_bytes("A").expect("A usage") <= 17_000);
+    assert!(store.model_usage_bytes("A").expect("A usage") <= 15_000);
     drop(pinned);
 
     // The pinned record released, the next write is admitted normally.
@@ -2642,4 +2643,135 @@ fn an_eviction_updates_the_tracked_usage_without_a_rescan() {
             "{model}'s ledger disagrees with a scan after the node-wide pass"
         );
     }
+}
+
+#[test]
+fn model_budget_eviction_never_unlinks_a_concurrently_pinned_manifest() {
+    let root = temp_root("model-budget-pin-race");
+    let store = std::sync::Arc::new(store(&root, 1_000_000));
+    store
+        .update_model_limits("A", cap(20_000, Some(50)))
+        .expect("register cap");
+    spill_for_model(&store, "A", 1).expect("seed 1");
+    spill_for_model(&store, "A", 2).expect("seed 2");
+
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_store = std::sync::Arc::clone(&store);
+    let reader_done = std::sync::Arc::clone(&done);
+    let reader = std::thread::spawn(move || {
+        let mut verified_reads = 0usize;
+        while !reader_done.load(Ordering::Acquire) {
+            let Ok(keys) = reader_store.list_manifests() else {
+                continue;
+            };
+            for key in keys.into_iter().rev() {
+                let pin = reader_store.pin(&key);
+                if let Ok(manifest) = reader_store.load_manifest(&key) {
+                    assert!(
+                        reader_store.manifest_path(&key).exists(),
+                        "pinned manifest {key} was unlinked under an active pin"
+                    );
+                    reader_store
+                        .assemble(&manifest)
+                        .expect("pinned manifest segments disappeared during model eviction");
+                    verified_reads += 1;
+                }
+                drop(pin);
+            }
+        }
+        verified_reads
+    });
+
+    for fill in 3u8..=30 {
+        let _ = spill_for_model(&store, "A", fill);
+    }
+    done.store(true, Ordering::Release);
+    let verified_reads = reader.join().expect("reader thread");
+    assert!(
+        verified_reads > 0,
+        "reader never observed a pinned manifest"
+    );
+}
+
+#[test]
+fn concurrent_clear_and_evict_manifest_keys_keep_model_ledger_consistent() {
+    let root = temp_root("model-ledger-clear-evict-race");
+    let store = std::sync::Arc::new(store(&root, 1_000_000));
+    store
+        .update_model_limits("A", cap(40_000, Some(50)))
+        .expect("register cap");
+    let b_manifest = spill_for_model(&store, "B", 200).expect("b seed");
+    for fill in 1u8..=3 {
+        spill_for_model(&store, "A", fill).expect("a seed");
+    }
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let writer = {
+        let store = std::sync::Arc::clone(&store);
+        let barrier = std::sync::Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            barrier.wait();
+            for fill in 10u8..34 {
+                let _ = spill_for_model(&store, "A", fill);
+            }
+        })
+    };
+    let clearer = {
+        let store = std::sync::Arc::clone(&store);
+        let barrier = std::sync::Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..16 {
+                store.clear_model("A").expect("clear model A");
+                std::thread::yield_now();
+            }
+        })
+    };
+    let evictor = {
+        let store = std::sync::Arc::clone(&store);
+        let barrier = std::sync::Arc::clone(&barrier);
+        let b_digest = b_manifest.payload_digest.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..16 {
+                let keys = store
+                    .list_manifests()
+                    .expect("list")
+                    .into_iter()
+                    .filter(|key| key != &b_digest)
+                    .take(1)
+                    .collect::<Vec<_>>();
+                store
+                    .evict_manifest_keys(&keys)
+                    .expect("evict selected manifest");
+                std::thread::yield_now();
+            }
+        })
+    };
+
+    writer.join().expect("writer");
+    clearer.join().expect("clearer");
+    evictor.join().expect("evictor");
+
+    if let Some((tracked, inflight)) = store.tracked_model_usage("A") {
+        assert_eq!(inflight, 0);
+        assert_eq!(
+            tracked,
+            store.model_usage_bytes("A").expect("A usage"),
+            "ledger retained phantom usage after concurrent clear/evict"
+        );
+    }
+    spill_for_model(&store, "A", 99).expect("post-race write");
+    assert_eq!(
+        store.tracked_model_usage("A"),
+        Some((
+            store.model_usage_bytes("A").expect("A usage after write"),
+            0
+        )),
+        "ledger disagrees with scan after post-race write"
+    );
+    assert!(
+        committed_digests(&store).contains(&b_manifest.payload_digest),
+        "other model's record was affected"
+    );
 }

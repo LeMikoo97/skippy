@@ -1,6 +1,5 @@
 use super::super::resident_offload::NativeCapturePayload;
 use super::*;
-use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]
 pub(in crate::kv_integration) struct DurableRecordTarget<'a> {
@@ -54,13 +53,6 @@ impl DurableSpillPayload {
 }
 
 #[derive(Debug)]
-struct NativeCheckpoint {
-    namespace: String,
-    tokens: Vec<i32>,
-    location: skippy_cache::L3Location,
-}
-
-#[derive(Debug)]
 pub(in crate::kv_integration) struct DurableSpillReservation {
     bytes: u64,
     held_bytes: Arc<std::sync::atomic::AtomicU64>,
@@ -107,44 +99,15 @@ pub(in crate::kv_integration) struct DurableSpillSender {
     tx: std::sync::mpsc::SyncSender<QueuedDurableSpill>,
     held_bytes: Arc<std::sync::atomic::AtomicU64>,
     byte_cap: u64,
-    recent_checkpoints: Arc<Mutex<VecDeque<NativeCheckpoint>>>,
 }
 
 impl DurableSpillSender {
-    pub(in crate::kv_integration) fn has_native_checkpoint(
-        &self,
-        namespace: &str,
-        tokens: &[i32],
-    ) -> bool {
-        self.recent_checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|entry| entry.namespace == namespace && entry.tokens == tokens)
-    }
-
     fn new(tx: std::sync::mpsc::SyncSender<QueuedDurableSpill>, byte_cap: u64) -> Self {
         Self {
             tx,
             held_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             byte_cap,
-            recent_checkpoints: Arc::default(),
         }
-    }
-
-    fn remember_native_checkpoint(
-        recent: &Mutex<VecDeque<NativeCheckpoint>>,
-        checkpoint: NativeCheckpoint,
-    ) {
-        const RECENT_NATIVE_CHECKPOINTS: usize = 16;
-        let mut recent = recent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        recent.retain(|entry| entry.location.manifest_key != checkpoint.location.manifest_key);
-        if recent.len() >= RECENT_NATIVE_CHECKPOINTS {
-            recent.pop_front();
-        }
-        recent.push_back(checkpoint);
     }
 
     /// Reserve bounded host bytes before materializing a native cold prefix.
@@ -250,6 +213,7 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
     cachegen_enabled: bool,
     byte_cap: u64,
     stage_id: &str,
+    completion: Option<&Arc<super::super::WorkerCompletion>>,
     #[cfg(test)] received: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)] pause: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<DurableSpillWorker> {
@@ -258,10 +222,11 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
     };
     let (tx, rx) = std::sync::mpsc::sync_channel::<QueuedDurableSpill>(EXACT_STATE_RECORD_CAPACITY);
     let sender = DurableSpillSender::new(tx, byte_cap);
-    let recent_checkpoints = Arc::clone(&sender.recent_checkpoints);
+    let completion_guard = completion.map(super::super::WorkerCompletion::register);
     let task = std::thread::Builder::new()
         .name(format!("skippy-l3-spill-{stage_id}"))
         .spawn(move || {
+            let _completion_guard = completion_guard;
             while let Ok(queued) = rx.recv() {
                 let QueuedDurableSpill {
                     pending,
@@ -274,38 +239,7 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
                 while pause.load(std::sync::atomic::Ordering::Acquire) {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                let prefix = pending.native_raw.then(|| {
-                    (
-                        pending.namespace.clone(),
-                        pending.token_ids.clone(),
-                        pending.extra.kv_desc.is_some(),
-                    )
-                });
-                let outcome = spill_exact_record_to_l3(&l3, cachegen_enabled, pending);
-                if let Some((namespace, tokens, expects_native_kv)) = prefix {
-                    let location = match outcome {
-                        SpillOutcome::AlreadyPresent(location) => Some(location),
-                        SpillOutcome::Spilled => l3
-                            .locate_longest(&namespace, &tokens, 1)
-                            .ok()
-                            .flatten()
-                            .filter(|loc| {
-                                loc.token_count == tokens.len() as u64
-                                    && (!expects_native_kv || loc.native_kv_passthrough)
-                            }),
-                        SpillOutcome::SkippedOrFailed => None,
-                    };
-                    if let Some(location) = location {
-                        DurableSpillSender::remember_native_checkpoint(
-                            &recent_checkpoints,
-                            NativeCheckpoint {
-                                namespace,
-                                tokens,
-                                location,
-                            },
-                        );
-                    }
-                }
+                let _ = spill_exact_record_to_l3(&l3, cachegen_enabled, pending);
             }
         })?;
     Ok((Some(sender), Some(task)))
@@ -313,7 +247,7 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
 
 /// Outcome of a durable spill attempt.
 pub(in crate::kv_integration) enum SpillOutcome {
-    AlreadyPresent(skippy_cache::L3Location),
+    AlreadyPresent,
     Spilled,
     SkippedOrFailed,
 }
@@ -338,10 +272,9 @@ pub(in crate::kv_integration) fn spill_exact_record_to_l3(
     // committed disk entries here on the durable worker, never under either
     // scheduler lock. The in-flight claim remains held across this lookup.
     if native_raw
-        && let Some(entry) =
-            existing_native_spill(l3, &namespace, &token_ids, extra.kv_desc.is_some())
+        && existing_native_spill(l3, &namespace, &token_ids, extra.kv_desc.is_some()).is_some()
     {
-        return SpillOutcome::AlreadyPresent(entry);
+        return SpillOutcome::AlreadyPresent;
     }
     let Ok(payload) = payload.assemble() else {
         tracing::debug!(%page_id, "durable checkpoint assembly failed");
@@ -759,10 +692,10 @@ mod native_reservation_tests {
                 Some(skippy_cache::ChainRef::for_ancestor(&ancestor)),
             ),
         );
-        let SpillOutcome::AlreadyPresent(entry) = again else {
-            panic!("a durable chained record must be already present");
-        };
-        assert_eq!(entry.token_count, 200);
+        assert!(
+            matches!(again, SpillOutcome::AlreadyPresent),
+            "a durable chained record must be already present"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
