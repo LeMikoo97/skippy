@@ -1,22 +1,22 @@
-From eb659dfa757de30a069039e06281121cd165f0de Mon Sep 17 00:00:00 2001
+From c77a6c665f047baa2d65f2dfd78420a376877bff Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Sat, 19 Dec 2026 18:51:20 +1100
 Subject: [PATCH] llama: disable fused_kv_rows for AFMoE on CUDA backend
 
 Upstream CUDA ggml_flash_attn_ext_rows corrupts AFMoE unified-KV flash attention outputs (Mesh-LLM/skippy#527). Suppress fused_kv_rows during fused-op resolution when an AFMoE model assigns at least one attention layer to the CUDA backend, keeping flash_attn and kv_unified enabled via the dense-mask fallback.
 ---
- src/llama-context.cpp                    |  45 ++++++++
- src/llama-context.h                      |   9 ++
+ src/llama-context.cpp                    |  19 +++
+ src/llama-context.h                      |  28 +++++
  tests/CMakeLists.txt                     |   2 +
- tests/test-skippy-afmoe-cuda-kv-rows.cpp | 136 +++++++++++++++++++++++
- 4 files changed, 192 insertions(+)
+ tests/test-skippy-afmoe-cuda-kv-rows.cpp | 153 +++++++++++++++++++++++
+ 4 files changed, 202 insertions(+)
  create mode 100644 tests/test-skippy-afmoe-cuda-kv-rows.cpp
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 798b7983c..7f115c7c9 100644
+index 798b7983c..889aea844 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -149,6 +149,36 @@ struct llm_fused_op_probe {
+@@ -149,6 +149,14 @@ struct llm_fused_op_probe {
      uint32_t n_tokens_per_seq;
  };
  
@@ -28,58 +28,56 @@ index 798b7983c..7f115c7c9 100644
 +    return reg != nullptr ? ggml_backend_reg_name(reg) : nullptr;
 +}
 +
-+bool llama_suppress_fused_kv_rows_for_backend(
-+        llm_arch arch,
-+        const std::vector<const char *> & attention_backend_reg_names,
-+        llama_cparams & cparams) {
-+    if (!cparams.fused_kv_rows || arch != LLM_ARCH_AFMOE) {
-+        return false;
-+    }
-+
-+    const bool has_cuda_attention = std::any_of(
-+            attention_backend_reg_names.begin(),
-+            attention_backend_reg_names.end(),
-+            [](const char * reg_name) {
-+                return reg_name != nullptr && std::strcmp(reg_name, "CUDA") == 0;
-+            });
-+    if (!has_cuda_attention) {
-+        return false;
-+    }
-+
-+    cparams.fused_kv_rows = false;
-+    return true;
-+}
-+
  static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
      /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN,
      /*.name             =*/ "Flash Attention",
-@@ -784,6 +814,21 @@ void llama_context::resolve_fused_ops(
-     // the fallback attends to the whole unified cache with a dense mask
-     if (cparams.auto_fkvr) {
-         cparams.fused_kv_rows = cparams.flash_attn;
-+        if (cparams.fused_kv_rows) {
-+            std::vector<const char *> attention_backends;
-+            attention_backends.reserve(model.hparams.n_layer_all);
-+            for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
-+                if (model.hparams.has_kv(il)) {
-+                    attention_backends.push_back(llama_backend_dev_reg_name(model.dev_layer(il)));
-+                }
+@@ -741,6 +749,7 @@ void llama_context::resolve_fused_ops(
+         }
+ 
+         bool device_mismatch = false;
++        std::vector<const char *> fused_backend_reg_names;
+         for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+             if (node.op != probe.op) {
+                 continue;
+@@ -750,6 +759,9 @@ void llama_context::resolve_fused_ops(
+ 
+             ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+             ggml_backend_dev_t device_fused = backend_fused ? ggml_backend_get_device(backend_fused) : nullptr;
++            if (probe.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
++                fused_backend_reg_names.push_back(llama_backend_dev_reg_name(device_fused));
 +            }
-+            if (llama_suppress_fused_kv_rows_for_backend(model.arch, attention_backends, cparams)) {
-+                LLAMA_LOG_INFO(
-+                        "%s: disabling Flash Attention over K/V rows for %s on CUDA backend "
-+                        "(keeping Flash Attention and unified KV with dense-mask fallback; Mesh-LLM/skippy#527)\n",
-+                        func, llm_arch_name(model.arch));
-+            }
-+        }
-         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
-         cparams.auto_fkvr = false;
-     }
+ 
+             // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
+             // but is still wrong for cases like --no-kv-offload.
+@@ -770,6 +782,13 @@ void llama_context::resolve_fused_ops(
+         if (device_mismatch) {
+             enabled = false;
+             LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
++        } else if (probe.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS &&
++                llama_suppress_fused_kv_rows_for_backend(model.arch, fused_backend_reg_names, cparams)) {
++            enabled = cparams.fused_kv_rows;
++            LLAMA_LOG_INFO(
++                    "%s: disabling %s for %s on CUDA backend "
++                    "(keeping Flash Attention and unified KV with dense-mask fallback; Mesh-LLM/skippy#527)\n",
++                    func, probe.name, llm_arch_name(model.arch));
+         } else {
+             enabled = true;
+             LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e09428d41..ed4d16e7e 100644
+index e09428d41..1fc050fd6 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -639,3 +639,12 @@ private:
+@@ -12,7 +12,9 @@
+ #include "ggml-cpp.h"
+ #include "ggml-opt.h"
+ 
++#include <algorithm>
+ #include <array>
++#include <cstring>
+ #include <map>
+ #include <mutex>
+ #include <string>
+@@ -639,3 +641,29 @@ private:
  
      mutable int32_t n_reused = 0; // number of times the previous graph was reused
  };
@@ -88,33 +86,51 @@ index e09428d41..ed4d16e7e 100644
 +// known kernel corruption (leaving flash_attn and kv_unified enabled so
 +// llama.cpp falls back to its dense-mask attention path). Returns true if
 +// fused_kv_rows was cleared.
-+bool llama_suppress_fused_kv_rows_for_backend(
++inline bool llama_suppress_fused_kv_rows_for_backend(
 +        llm_arch arch,
-+        const std::vector<const char *> & attention_backend_reg_names,
-+        llama_cparams & cparams);
++        const std::vector<const char *> & fused_backend_reg_names,
++        llama_cparams & cparams) {
++    if (!cparams.fused_kv_rows || arch != LLM_ARCH_AFMOE) {
++        return false;
++    }
++
++    const bool has_cuda_kv_rows = std::any_of(
++            fused_backend_reg_names.begin(),
++            fused_backend_reg_names.end(),
++            [](const char * reg_name) {
++                return reg_name != nullptr && std::strcmp(reg_name, "CUDA") == 0;
++            });
++    if (!has_cuda_kv_rows) {
++        return false;
++    }
++
++    cparams.fused_kv_rows = false;
++    return true;
++}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 9e506160f..e4624549c 100644
+index 9e506160f..1f955fa76 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -195,6 +195,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
-     llama_build_and_test(test-skippy-verify-checkpoint-retirement.cpp)
-     llama_build_and_test(test-skippy-kv-cells-contiguous.cpp)
-     llama_build_and_test(test-skippy-kv-rows-aligned.cpp)
-+    llama_build_and_test(test-skippy-afmoe-cuda-kv-rows.cpp)
-+    target_include_directories(test-skippy-afmoe-cuda-kv-rows PRIVATE ${PROJECT_SOURCE_DIR}/src)
-     llama_build_and_test(test-skippy-kv-place-together.cpp)
-     llama_build_and_test(test-skippy-kv-release-compact.cpp)
-     llama_build_and_test(test-skippy-task-pool.cpp)
+@@ -184,6 +184,8 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
+ llama_build_and_test(test-skippy-rerank-template.cpp)
+ llama_build_and_test(test-skippy-activation-validation.cpp)
+ llama_build_and_test(test-skippy-top-p-growth.cpp)
++llama_build_and_test(test-skippy-afmoe-cuda-kv-rows.cpp)
++target_include_directories(test-skippy-afmoe-cuda-kv-rows PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ 
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # scopes are internal to libllama
 diff --git a/tests/test-skippy-afmoe-cuda-kv-rows.cpp b/tests/test-skippy-afmoe-cuda-kv-rows.cpp
 new file mode 100644
-index 000000000..879d9074f
+index 000000000..d50e9b511
 --- /dev/null
 +++ b/tests/test-skippy-afmoe-cuda-kv-rows.cpp
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,153 @@
 +// Verify that the AFMoE CUDA fused-kv-rows workaround (Mesh-LLM/skippy#527)
-+// suppresses fused_kv_rows only when an AFMoE model assigns at least one
-+// attention layer to the CUDA backend, while keeping flash_attn and kv_unified
-+// enabled and leaving non-AFMoE and non-CUDA configurations untouched.
++// suppresses fused_kv_rows only when an AFMoE context schedules at least one
++// fused KV-row flash-attention node on the CUDA backend, while keeping
++// flash_attn and kv_unified enabled and leaving CPU-only stages, non-CUDA
++// backends, and non-AFMoE architectures untouched.
 +#include "../src/llama-context.h"
 +
 +#include <cstdio>
@@ -186,6 +202,22 @@ index 000000000..879d9074f
 +            "afmoe-rocm",
 +            LLM_ARCH_AFMOE,
 +            { "ROCm" },
++            true,
++            false,
++            true,
++        },
++        {
++            "afmoe-musa",
++            LLM_ARCH_AFMOE,
++            { "MUSA" },
++            true,
++            false,
++            true,
++        },
++        {
++            "afmoe-no-kv-row-nodes",
++            LLM_ARCH_AFMOE,
++            {},
 +            true,
 +            false,
 +            true,
