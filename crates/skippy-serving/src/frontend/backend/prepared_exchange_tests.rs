@@ -45,9 +45,11 @@ async fn prepared_admission_denies_after_preparation_before_generation() {
     let backend = super::tests::hooks_test_backend(Some(policy.clone()));
     let generated = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let marker = generated.clone();
+    let context = InferenceRequestContext::new();
     let result = backend
         .chat_completion_with_prepared_hooks(
             GenerationRequest::default(),
+            &context,
             move |mut request, admission| async move {
                 // This models defaults/template preparation inside the dispatch closure.
                 request.model = "prepared-denied".into();
@@ -62,5 +64,6 @@ async fn prepared_admission_denies_after_preparation_before_generation() {
     let seen = policy.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert!(uuid::Uuid::parse_str(&seen[0]).is_ok());
+    assert_eq!(context.exchange_id().as_deref(), Some(seen[0].as_str()));
     assert_eq!(*policy.terminals.lock().unwrap(), ["prepared-denied"]);
 }

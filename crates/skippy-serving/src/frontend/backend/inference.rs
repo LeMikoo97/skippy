@@ -76,8 +76,10 @@ impl InferenceBackend for StageOpenAiBackend {
             );
             let request_timer = PhaseTimer::start();
             let _request = self.enter_openai_summary_task(&request_timer);
+            let exchange_context = context.clone();
             self.chat_completion_with_prepared_hooks(
                 request,
+                &exchange_context,
                 move |mut request, admission| async move {
                     self.ensure_model(&request.model)?;
                     let (request_defaults, defaults_diagnostics) =

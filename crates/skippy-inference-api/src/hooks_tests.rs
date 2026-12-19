@@ -89,6 +89,7 @@ struct RecordingPolicy {
     deny: bool,
     effective: Mutex<Vec<(GenerationRequest, ChatExchangeRoute)>>,
     terminals: Mutex<Vec<TerminalRecord>>,
+    terminal_exchange_ids: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -119,9 +120,13 @@ impl InferenceHookPolicy for RecordingPolicy {
     async fn on_chat_completion_terminal(
         &self,
         _request: &GenerationRequest,
-        _exchange_id: &str,
+        exchange_id: &str,
         outcome: &ChatCompletionOutcome<'_>,
     ) {
+        self.terminal_exchange_ids
+            .lock()
+            .unwrap()
+            .push(exchange_id.to_string());
         let record = match outcome {
             ChatCompletionOutcome::Success { response } => TerminalRecord::Success {
                 model: response.model.clone(),
@@ -1235,4 +1240,80 @@ async fn streaming_backend_failure_before_any_chunk_reports_terminal_error_exact
         TerminalRecord::Error { status: 502, message }
             if message.contains("upstream exploded")
     ));
+}
+
+#[tokio::test]
+async fn unary_chat_completion_publishes_exchange_id_on_context_across_outcomes() {
+    let success_policy = Arc::new(RecordingPolicy::default());
+    let success_hooked = HookedInferenceBackend::new(
+        Arc::new(RecordingBackend {
+            seen: Mutex::new(None),
+        }),
+        success_policy.clone(),
+    );
+    let success_ctx = InferenceRequestContext::new();
+    let response = success_hooked
+        .chat_completion_with_context(request_for("gpt-mesh"), success_ctx.clone())
+        .await
+        .expect("unary success");
+    let success_id = success_ctx
+        .exchange_id()
+        .expect("context must carry exchange_id on unary success");
+    assert_eq!(response.exchange_id.as_deref(), Some(success_id.as_str()));
+    assert_eq!(
+        success_policy
+            .terminal_exchange_ids
+            .lock()
+            .unwrap()
+            .as_slice(),
+        [success_id.as_str()]
+    );
+
+    let denied_policy = Arc::new(RecordingPolicy {
+        deny: true,
+        ..RecordingPolicy::default()
+    });
+    let denied_hooked = HookedInferenceBackend::new(
+        Arc::new(RecordingBackend {
+            seen: Mutex::new(None),
+        }),
+        denied_policy.clone(),
+    );
+    let denied_ctx = InferenceRequestContext::new();
+    let denied_err = denied_hooked
+        .chat_completion_with_context(request_for("gpt-mesh"), denied_ctx.clone())
+        .await
+        .expect_err("policy denies unary request");
+    assert_eq!(denied_err.status().as_u16(), 400);
+    let denied_id = denied_ctx
+        .exchange_id()
+        .expect("context must carry exchange_id on unary policy denial");
+    assert_eq!(
+        denied_policy
+            .terminal_exchange_ids
+            .lock()
+            .unwrap()
+            .as_slice(),
+        [denied_id.as_str()]
+    );
+
+    let error_policy = Arc::new(RecordingPolicy::default());
+    let error_hooked = HookedInferenceBackend::new(Arc::new(FailingBackend), error_policy.clone());
+    let error_ctx = InferenceRequestContext::new();
+    let backend_err = error_hooked
+        .chat_completion_with_context(request_for("gpt-mesh"), error_ctx.clone())
+        .await
+        .expect_err("backend fails unary request");
+    assert_eq!(backend_err.status().as_u16(), 502);
+    let error_id = error_ctx
+        .exchange_id()
+        .expect("context must carry exchange_id on unary backend error");
+    assert_eq!(
+        error_policy
+            .terminal_exchange_ids
+            .lock()
+            .unwrap()
+            .as_slice(),
+        [error_id.as_str()]
+    );
 }

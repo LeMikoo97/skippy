@@ -7,22 +7,28 @@ impl StageOpenAiBackend {
     pub(super) async fn chat_completion_with_hooks<F, Fut>(
         &self,
         request: GenerationRequest,
+        context: &InferenceRequestContext,
         dispatch: F,
     ) -> InferenceResult<GenerationResponse>
     where
         F: FnOnce(GenerationRequest) -> Fut,
         Fut: std::future::Future<Output = InferenceResult<GenerationResponse>>,
     {
-        self.chat_completion_with_prepared_hooks(request, move |request, admission| async move {
-            admission.admit(&request).await?;
-            dispatch(request).await
-        })
+        self.chat_completion_with_prepared_hooks(
+            request,
+            context,
+            move |request, admission| async move {
+                admission.admit(&request).await?;
+                dispatch(request).await
+            },
+        )
         .await
     }
 
     pub(super) async fn chat_completion_with_prepared_hooks<F, Fut>(
         &self,
         mut request: GenerationRequest,
+        context: &InferenceRequestContext,
         dispatch: F,
     ) -> InferenceResult<GenerationResponse>
     where
@@ -36,6 +42,9 @@ impl StageOpenAiBackend {
         let mut guard = hooks
             .as_ref()
             .map(|hooks| TerminalGuard::new(hooks.clone(), request.clone(), exchange_id.clone()));
+        if guard.is_some() {
+            context.publish_exchange_id(exchange_id.clone());
+        }
         let mut dispatched_request = None;
 
         if let Some(hooks) = hooks.clone() {

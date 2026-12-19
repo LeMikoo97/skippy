@@ -458,6 +458,7 @@ impl InferenceBackend for HookedInferenceBackend {
     ) -> InferenceResult<GenerationResponse> {
         request.request_class = context.request_class();
         let exchange_id = crate::http_exchange::dispatch_exchange_id();
+        context.publish_exchange_id(exchange_id.clone());
         // Armed immediately after minting the exchange id — before
         // `before_chat_completion` and `on_effective_chat_completion` run —
         // so a future dropped during either of those pre-backend awaits

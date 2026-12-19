@@ -99,15 +99,27 @@ impl InferenceBackend for PreparedBackend {
         &self,
         request: GenerationRequest,
     ) -> InferenceResult<GenerationResponse> {
+        self.chat_completion_with_context(request, InferenceRequestContext::new())
+            .await
+    }
+    async fn chat_completion_with_context(
+        &self,
+        request: GenerationRequest,
+        context: InferenceRequestContext,
+    ) -> InferenceResult<GenerationResponse> {
         self.0
-            .chat_completion_with_prepared_hooks(request, |request, admission| async move {
-                admission.admit(&request).await?;
-                Ok(GenerationResponse::new(
-                    request.model,
-                    "hello",
-                    Usage::new(2, 1),
-                ))
-            })
+            .chat_completion_with_prepared_hooks(
+                request,
+                &context,
+                |request, admission| async move {
+                    admission.admit(&request).await?;
+                    Ok(GenerationResponse::new(
+                        request.model,
+                        "hello",
+                        Usage::new(2, 1),
+                    ))
+                },
+            )
             .await
     }
     async fn chat_completion_stream(
