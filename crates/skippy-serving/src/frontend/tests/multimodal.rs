@@ -902,3 +902,198 @@ fn rescued_media_leaves_unhandled_second_media_in_prompt_media() {
         "[Audio context: hello]\n\n\ncompare these\n<__media__>"
     );
 }
+
+#[test]
+fn cancelled_split_multimodal_decode_skips_stop_ack_and_replaces_lane() {
+    use crate::frontend::embedded_execution::receive_embedded_stage_reply;
+    use crate::frontend::generation::{
+        GenerationTokenLimit, InferenceCacheHints, InferenceGenerationIds,
+        PreparedGenerationPrompt, SplitMultimodalGeneration,
+    };
+    use crate::runtime_state::RuntimeState;
+    use skippy_inference_api::{CancellationToken, InferenceErrorKind};
+    use skippy_protocol::binary::{WireReplyKind, send_ready};
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock downstream");
+    let config = StageConfig {
+        stage_id: "stage-0".to_string(),
+        stage_index: 0,
+        bind_addr: "127.0.0.1:0".to_string(),
+        downstream: Some(PeerConfig {
+            persistent_lane_marker: true,
+            stage_id: "stage-1".to_string(),
+            stage_index: 1,
+            endpoint: listener.local_addr().unwrap().to_string(),
+        }),
+        ..StageConfig::default()
+    };
+
+    let telemetry = Telemetry::new(
+        None,
+        1,
+        config.clone(),
+        crate::telemetry::TelemetryLevel::Off,
+    );
+    let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(1)));
+    let iteration_scheduler =
+        IterationScheduler::new(runtime.clone(), &config, 1, true, None, telemetry.clone())
+            .expect("create iteration scheduler");
+    let runtime_lane_admission = runtime.lock().unwrap().lane_admission();
+    let model = LoadedModel::from_runtime(&runtime);
+
+    let (replacement_tx, replacement_rx) = mpsc::sync_channel(1);
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().expect("accept initial lane");
+        first
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set read timeout");
+        send_ready(&mut first).expect("send ready on initial lane");
+        let mut marker = [0u8; 4];
+        first.read_exact(&mut marker).expect("read lane marker");
+        assert_eq!(&marker, b"SPLN");
+
+        let mut unexpected = [0u8; 16];
+        let bytes_read = first
+            .read(&mut unexpected)
+            .expect("initial lane must close without blocking on Stop/ACK");
+        assert_eq!(
+            bytes_read, 0,
+            "cancelled split multimodal teardown must not send Stop"
+        );
+
+        let (mut replacement, _) = listener.accept().expect("accept replacement lane");
+        replacement
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set replacement read timeout");
+        send_ready(&mut replacement).expect("send ready on replacement lane");
+        replacement
+            .read_exact(&mut marker)
+            .expect("read replacement lane marker");
+        assert_eq!(&marker, b"SPLN");
+        replacement_tx.send(()).expect("signal replacement ready");
+        replacement
+    });
+
+    let lane_pool = PersistentStageLanePool::new(&config, 1, 2, telemetry.clone())
+        .expect("create lane pool")
+        .expect("lane pool configured");
+    let backend = StageOpenAiBackend {
+        runtime_lane_admission,
+        speculation_governor: None,
+        runahead_governor: None,
+        runtime: runtime.clone(),
+        model,
+        workload: Default::default(),
+        telemetry,
+        config: config.clone(),
+        model_id: "mm-cancel-test".to_string(),
+        default_max_tokens: 16,
+        request_defaults: EmbeddedOpenAiRequestDefaults::default().into(),
+        thinking: None,
+        ctx_size: 2048,
+        mode: InferenceBackendMode::EmbeddedStageZero {
+            stage_coordinator: None,
+            config: config.clone(),
+            prefill_chunk_policy: PrefillChunkPolicy::Fixed { chunk_size: 64 },
+            activation_width: 0,
+            downstream_wire_condition: WireCondition::new(0.0, None).unwrap(),
+            prefill_reply_credit_limit: 0,
+            lane_pool: Some(lane_pool.clone()),
+            prediction_returns: None,
+        },
+        draft: None,
+        speculative_window: 0,
+        adaptive_speculative_window: false,
+        ngram_max: 0,
+        speculative: SpeculativeDecodeConfig::default(),
+        generation_limit: Arc::new(GenerationConcurrencyController::fixed(1)),
+        generation_queue_depth: Arc::new(AtomicUsize::new(0)),
+        generation_queue_limit: 1,
+        generation_admission_timeout: Duration::from_secs(5),
+        generation_service_estimator: Arc::new(crate::frontend::GenerationServiceEstimator::new(1)),
+        generation_session_locks: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        generation_token_budget: Arc::new(GenerationTokenBudget::new(2048)),
+        hook_policy: None,
+        generation_receipt: None,
+        generation_lifecycle: None,
+        linear_proposal_ingress: None,
+        kv: None,
+        iteration_scheduler,
+        decision_calibration: None,
+    };
+
+    let ids =
+        InferenceGenerationIds::new_with_trust(InferenceCacheHints::default(), None, false, None);
+    let session_key = ids.session_id.to_string();
+    runtime
+        .lock()
+        .unwrap()
+        .track_session_tokens_for_test(&session_key, 4);
+
+    let cancellation = CancellationToken::new();
+    let request = SplitMultimodalGeneration {
+        prompt: PreparedGenerationPrompt::text("describe".to_string()),
+        max_tokens: GenerationTokenLimit::Explicit(4),
+        stop: None,
+        sampling: skippy_runtime::SamplingConfig::default(),
+        cancellation: Some(&cancellation),
+        ids,
+        config,
+        activation_width: 0,
+        downstream_wire_condition: WireCondition::new(0.0, None).unwrap(),
+        lane_pool: lane_pool.clone(),
+        prediction_return: None,
+        emulation_active: false,
+    };
+
+    let mut lane = lane_pool.checkout(&request.ids).expect("checkout lane");
+    let retired_lane_id = lane.id;
+    let canceller = {
+        let cancellation = cancellation.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancellation.cancel();
+        })
+    };
+
+    let started = Instant::now();
+    let decode_result = receive_embedded_stage_reply(
+        &mut lane.stream,
+        None,
+        WireReplyKind::PredictedToken,
+        request.cancellation,
+    )
+    .map(|_| ());
+    let finish_result =
+        backend.finish_split_media_session(&request, lane, &decode_result, &session_key);
+    let elapsed = started.elapsed();
+    canceller.join().expect("canceller thread");
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancelled split multimodal teardown waited {elapsed:?}"
+    );
+    assert_eq!(
+        decode_result.unwrap_err().kind(),
+        InferenceErrorKind::Cancelled
+    );
+    finish_result.expect("teardown should succeed off the error path");
+    assert_eq!(
+        runtime.lock().unwrap().session_token_count(&session_key),
+        None
+    );
+
+    replacement_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background lane replacement never connected");
+    let replacement = lane_pool
+        .checkout(&request.ids)
+        .expect("replacement lane checkout");
+    assert_ne!(replacement.id, retired_lane_id);
+    drop(replacement);
+    let _peer = server.join().expect("mock downstream server");
+}

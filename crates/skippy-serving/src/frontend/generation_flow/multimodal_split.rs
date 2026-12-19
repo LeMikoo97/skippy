@@ -1,6 +1,7 @@
 //! Multimodal stage-zero prefill, downstream decode, and lane settlement.
 
 use super::*;
+use crate::frontend::generation::PersistentStageLane;
 use skippy_protocol::binary::{StageReply, StageSamplingConfig, StageWireMessage};
 use skippy_runtime::MediaPrefillFrame;
 use std::net::TcpStream;
@@ -139,13 +140,7 @@ impl StageOpenAiBackend {
             generation_succeeded,
         );
 
-        let stop_result = self.stop_split_media_session(&request, &session_key, &mut lane.stream);
-        let lane_id = lane.id;
-        let stop_result = stop_result.map_err(openai_io_error);
-        match (&result, &stop_result) {
-            (Ok(_), Ok(_)) => request.lane_pool.return_lane(lane),
-            _ => request.lane_pool.replace_lane(lane_id),
-        }
+        let stop_result = self.finish_split_media_session(&request, lane, &result, &session_key);
         if result.is_ok() {
             receipt_result?;
             stop_result?;
@@ -597,29 +592,41 @@ impl StageOpenAiBackend {
         Ok(predicted)
     }
 
-    fn stop_split_media_session(
+    pub(in crate::frontend) fn finish_split_media_session(
+        &self,
+        request: &SplitMultimodalGeneration<'_>,
+        mut lane: PersistentStageLane,
+        result: &InferenceResult<()>,
+        session_key: &str,
+    ) -> InferenceResult<()> {
+        if result.is_err() {
+            self.end_split_media_runtime_session(request, session_key);
+            let lane_id = lane.id;
+            drop(lane);
+            request.lane_pool.replace_lane_in_background(lane_id);
+            return Ok(());
+        }
+
+        let stop_result =
+            stop_split_media_wire_session(request, &mut lane.stream).map_err(openai_io_error);
+        self.end_split_media_runtime_session(request, session_key);
+
+        let lane_id = lane.id;
+        match &stop_result {
+            Ok(_) => request.lane_pool.return_lane(lane),
+            Err(_) => {
+                drop(lane);
+                request.lane_pool.replace_lane(lane_id);
+            }
+        }
+        stop_result
+    }
+
+    fn end_split_media_runtime_session(
         &self,
         request: &SplitMultimodalGeneration<'_>,
         session_key: &str,
-        stream: &mut TcpStream,
-    ) -> std::io::Result<()> {
-        let request_id = request.ids.request_id;
-        let session_id = request.ids.session_id;
-        let stop_result = write_stage_message(
-            &mut *stream,
-            &stop_message(request_id, session_id, request.ids.request_class()),
-        )
-        .and_then(|_| recv_reply(&mut *stream).map(|reply| reply.kind))
-        .and_then(|kind| {
-            if kind == WireReplyKind::Ack {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("expected stop ACK, got {kind:?}"),
-                ))
-            }
-        });
+    ) {
         let scheduler_session_key = session_key.to_owned();
         if let Ok(outcome) = self.iteration_scheduler.execute_runtime_timed(
             "openai-embedded-session-stop",
@@ -666,6 +673,28 @@ impl StageOpenAiBackend {
             self.telemetry
                 .emit_debug("stage.openai_session_stop", attrs);
         }
-        stop_result
     }
+}
+
+fn stop_split_media_wire_session(
+    request: &SplitMultimodalGeneration<'_>,
+    stream: &mut TcpStream,
+) -> std::io::Result<()> {
+    let request_id = request.ids.request_id;
+    let session_id = request.ids.session_id;
+    write_stage_message(
+        &mut *stream,
+        &stop_message(request_id, session_id, request.ids.request_class()),
+    )
+    .and_then(|_| recv_reply(&mut *stream).map(|reply| reply.kind))
+    .and_then(|kind| {
+        if kind == WireReplyKind::Ack {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("expected stop ACK, got {kind:?}"),
+            ))
+        }
+    })
 }
