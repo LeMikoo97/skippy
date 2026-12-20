@@ -74,6 +74,11 @@ pub(crate) fn native_mtp_verification_report(
     } else {
         accepted_tokens as f64 / verification_count as f64
     };
+    let draft_yield = if drafted_tokens == 0 {
+        0.0
+    } else {
+        accepted_tokens as f64 / drafted_tokens as f64
+    };
 
     Some(NativeMtpVerificationReport {
         drafted_tokens,
@@ -82,6 +87,7 @@ pub(crate) fn native_mtp_verification_report(
         pending_tokens,
         verification_count,
         accept_rate,
+        draft_yield,
         byte_identical,
         draft_tokens: first.draft_tokens.clone(),
         second_target_token,
@@ -416,6 +422,7 @@ mod tests {
         assert_eq!(report.pending_tokens, 1);
         assert_eq!(report.verification_count, 1);
         assert_eq!(report.accept_rate, 1.0);
+        assert_eq!(report.draft_yield, 0.5);
         assert!(report.byte_identical);
         assert_eq!(report.draft_tokens, vec![12, 13]);
         assert_eq!(report.proposal_compute_us, Some(34));
@@ -448,6 +455,7 @@ mod tests {
         assert_eq!(report.pending_tokens, 0);
         assert_eq!(report.verification_count, 1);
         assert_eq!(report.accept_rate, 0.0);
+        assert_eq!(report.draft_yield, 0.0);
         assert!(report.byte_identical);
         assert!(native_mtp_verification_satisfies_requirement(
             &Some(report),
@@ -465,6 +473,8 @@ mod tests {
 
         assert_eq!(report.drafted_tokens, 0);
         assert_eq!(report.verification_count, 0);
+        assert_eq!(report.accept_rate, 0.0);
+        assert_eq!(report.draft_yield, 0.0);
         assert!(report.byte_identical);
         assert!(!native_mtp_verification_satisfies_requirement(
             &Some(report),

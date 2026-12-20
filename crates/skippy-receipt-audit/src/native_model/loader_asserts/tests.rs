@@ -315,7 +315,7 @@ fn the_values_the_native_code_asserts_on_are_refused() {
         ),
         (
             "a step of 0",
-            llama().with(".interleave_moe_layer_step", Value::U32(0)),
+            Model::new("ernie4_5-moe").with(".interleave_moe_layer_step", Value::U32(0)),
         ),
         ("no context", llama().with(".context_length", Value::U32(0))),
         (
@@ -327,10 +327,6 @@ fn the_values_the_native_code_asserts_on_are_refused() {
         (
             "all layers share a KV cache",
             Model::new("gemma4").with(".attention.shared_kv_layers", Value::U32(1)),
-        ),
-        (
-            "layers that read another's cache",
-            Model::new("mistral-large4"),
         ),
         // llama-vocab.cpp
         (
@@ -405,17 +401,23 @@ fn the_values_a_model_may_have_pass() {
 }
 
 #[test]
-fn a_layer_that_reads_another_layers_cache_is_not_loaded_alone() {
+fn a_layer_that_reads_another_layers_cache_uses_the_full_graph() {
     let gemma3n = Model::new("gemma3n")
         .with(".block_count", Value::U32(30))
         .open();
-    check_layer(&gemma3n, 19).unwrap();
-    assert!(CannotAudit::caused(&check_layer(&gemma3n, 20).unwrap_err()));
+    assert!(!layer_needs_full_graph(&gemma3n, 19).unwrap());
+    assert!(layer_needs_full_graph(&gemma3n, 20).unwrap());
     let gemma4 = Model::new("gemma4")
         .with(".block_count", Value::U32(30))
         .with(".attention.shared_kv_layers", Value::U32(10))
         .open();
-    check_layer(&gemma4, 19).unwrap();
-    assert!(check_layer(&gemma4, 20).is_err());
-    check_layer(&Model::new("llama").open(), 1).unwrap();
+    assert!(!layer_needs_full_graph(&gemma4, 19).unwrap());
+    assert!(layer_needs_full_graph(&gemma4, 20).unwrap());
+    let mistral_large4 = Model::new("mistral-large4").open();
+    assert!(layer_needs_full_graph(&mistral_large4, 0).unwrap());
+    let dsa = Model::new("glm-dsa")
+        .with(".attention.indexer.top_k", Value::U32(8))
+        .open();
+    assert!(layer_needs_full_graph(&dsa, 0).unwrap());
+    assert!(!layer_needs_full_graph(&Model::new("llama").open(), 1).unwrap());
 }

@@ -80,6 +80,15 @@ impl ModelLimits {
     }
 }
 
+impl From<skippy_protocol::ModelDiskBudget> for ModelLimits {
+    fn from(budget: skippy_protocol::ModelDiskBudget) -> Self {
+        Self {
+            budget_bytes: Some(budget.budget_bytes),
+            low_water_percent: NonZeroU8::new(budget.low_water.get()),
+        }
+    }
+}
+
 /// Per-model bookkeeping of a [`HandoffSegmentStore`].
 #[derive(Debug)]
 pub(super) struct ModelBudgetState {
@@ -498,7 +507,6 @@ pub struct ModelCharge<'store> {
     bytes: u64,
     /// The packs the write published, keyed as the store names objects.
     objects: Vec<ObjectRef>,
-    committed: bool,
 }
 
 impl<'store> ModelCharge<'store> {
@@ -513,7 +521,6 @@ impl<'store> ModelCharge<'store> {
             model,
             bytes,
             objects,
-            committed: false,
         }
     }
 
@@ -539,7 +546,7 @@ impl Drop for ModelCharge<'_> {
         // An abandoned write leaves a pack no manifest references, which the
         // next collection removes; it is nobody's bytes until then.
         self.store
-            .settle_model_charge(model, self.bytes, self.committed, &self.objects);
+            .settle_model_charge(model, self.bytes, false, &self.objects);
     }
 }
 
@@ -646,6 +653,7 @@ impl HandoffSegmentStore {
     /// the manifests. This parses every manifest, so the write path keeps a
     /// ledger between scans instead; see [`Self::admit_model_write`].
     pub fn model_usage_bytes(&self, model_identity: &str) -> Result<u64> {
+        let _admission = self.lock_admission();
         Ok(self.scan()?.model_usage(model_identity))
     }
 
@@ -748,8 +756,7 @@ impl HandoffSegmentStore {
             return Ok(None);
         };
         let mut freeable = before;
-        // Files are about to be removed in bulk.
-        self.invalidate_usage();
+        let mut evicted = 0usize;
         for victim in &victims {
             if freeable <= target_bytes {
                 break;
@@ -758,25 +765,28 @@ impl HandoffSegmentStore {
             // A reader may have pinned the record since the plan was made.
             // The figures of the victims after it assumed its removal, and
             // any of them may extend its chain, so the pass stops here.
-            if self.is_pinned(key) {
+            if self
+                .remove_manifest_if_unpinned(
+                    key,
+                    "failed to evict manifest for its model budget",
+                    true,
+                )?
+                .is_none()
+            {
                 break;
             }
-            let path = self.manifest_path(key);
-            fs::remove_file(&path)
-                .with_context(|| format!("failed to evict manifest {key} for its model budget"))?;
-            self.packed.remove_manifest_index(key)?;
-            self.evicted_manifests.fetch_add(1, Ordering::Relaxed);
+            evicted += 1;
             freeable = freeable.saturating_sub(victim.freed);
             self.record_eviction(key);
         }
-        if victims.is_empty() || freeable == before {
+        if evicted == 0 {
             return Ok(Some(freeable));
         }
         self.remove_dangling_prefix_links()?;
         self.collect_unreferenced_segments()?;
         tracing::debug!(
             model_identity,
-            evicted = victims.len(),
+            evicted,
             freed_bytes = before.saturating_sub(freeable),
             remaining_bytes = freeable,
             target_bytes,
@@ -1038,7 +1048,12 @@ mod tests {
             budget_bytes: Some(cap),
             low_water_percent: None,
         };
-        assert_eq!(default.low_water_bytes(), Some(17_000));
+        assert_eq!(default.low_water_bytes(), Some(15_000));
+        let from_budget = ModelLimits::from(skippy_protocol::ModelDiskBudget {
+            budget_bytes: cap,
+            low_water: skippy_protocol::LowWaterPercent::DEFAULT,
+        });
+        assert_eq!(from_budget.low_water_bytes(), Some(15_000));
         let half = ModelLimits {
             budget_bytes: Some(cap),
             low_water_percent: Some(NonZeroU8::new(50).unwrap()),

@@ -79,6 +79,20 @@ impl GgufLayerLoop {
         }
     }
 
+    /// Physical block whose weights run at executed visit `visit`: the
+    /// prelude once, the core range `passes` times in order, then the tail.
+    pub fn physical_layer_of_visit(&self, visit: u32) -> u32 {
+        let core_len = self.core_end - self.core_start;
+        let core_visits = self.passes.saturating_mul(core_len);
+        if visit < self.core_start {
+            visit
+        } else if visit < self.core_start.saturating_add(core_visits) {
+            self.core_start + (visit - self.core_start) % core_len
+        } else {
+            self.core_end + (visit - self.core_start - core_visits)
+        }
+    }
+
     /// Cache slots the loop allocates: one per executed visit. `None` for a
     /// header that declares more than the loader accepts: no estimate may
     /// stand in a count that model does not produce.
@@ -329,5 +343,26 @@ mod tests {
         // A stage holding only the core owns all three passes of its state.
         let core_stage: u64 = by_block[2..4].iter().sum();
         assert_eq!(core_stage, 6 * unit);
+    }
+
+    #[test]
+    fn physical_layer_of_visit_maps_prelude_core_passes_and_tail() {
+        let meta = looped(24, 6, 18, 3);
+        let loops = meta.layer_loop().expect("a loop");
+        assert_eq!(loops.visit_count(), Some(48));
+        // prelude 0..6
+        for v in 0..6 {
+            assert_eq!(loops.physical_layer_of_visit(v), v);
+        }
+        // core pass 0 (6..18), pass 1 (18..30), pass 2 (30..42)
+        for pass in 0..3 {
+            for off in 0..12 {
+                assert_eq!(loops.physical_layer_of_visit(6 + pass * 12 + off), 6 + off);
+            }
+        }
+        // tail 42..48 -> physical 18..24
+        for off in 0..6 {
+            assert_eq!(loops.physical_layer_of_visit(42 + off), 18 + off);
+        }
     }
 }

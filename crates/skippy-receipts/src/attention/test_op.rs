@@ -15,6 +15,7 @@ pub(crate) fn op() -> AttentionOp {
         window: Window::Causal,
         output_rotation: None,
         q_rounding: None,
+        max_bias: 0.0,
     }
 }
 

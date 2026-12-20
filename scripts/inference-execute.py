@@ -113,7 +113,7 @@ def _run_pr_trace_server(model, coordinate, inputs, output, sha, configuration, 
         try:
             wait_for(server, ENDPOINT + "/v1/models", 900, 2, lambda _body: True)
             offload(trace_log)
-            run_pr_trace(coordinate, inputs, output, sha, configuration)
+            return run_pr_trace(coordinate, inputs, output, sha, configuration)
         except (Exception, KeyboardInterrupt) as error:
             record_failure(output, sha, configuration, profile, error, server.pid)
             if server.poll() is not None and cuda_init_failed(trace_log):
@@ -215,10 +215,11 @@ def execute(profile, key, mode):
             finally:
                 stop(server)
             pr_trace_ran = profile == "pr" and not worker and f"{key}-{mode}" == PR_TRACE_CONFIGURATION
+            trace = None
             if pr_trace_ran:
-                _run_pr_trace_server(model, coordinate, inputs, output, sha, f"{key}-{mode}", profile)
+                trace = _run_pr_trace_server(model, coordinate, inputs, output, sha, f"{key}-{mode}", profile)
             if not worker:
-                write_json(output / "qualification.json", {
+                qualification = {
                     "source_sha": sha, "model": key, "mode": mode, "profile": profile, "status": "passed",
                     "performance_claim": result["performance_claim"], "gpu": gpu, "layers": inputs["layers"],
                     "artifact_manifest_sha256": input_hashes()["model_manifest_sha256"],
@@ -227,7 +228,10 @@ def execute(profile, key, mode):
                     "split_peer": peer.proof() if peer is not None else None,
                     "split_admissions_sha256": (split_admissions_digest(read_json(output / "split-admissions.json"))
                                                  if mode == "split" else None),
-                })
+                }
+                if pr_trace_ran:
+                    qualification["pr_trace_receipt"] = trace
+                write_json(output / "qualification.json", qualification)
 
 
 if __name__ == "__main__":

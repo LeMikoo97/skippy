@@ -43,15 +43,31 @@ impl NativeMtpStats {
     }
 
     pub(in crate::frontend) fn verified_tokens(self) -> u64 {
-        self.accepted_tokens + self.rejected_tokens
+        self.accepted_tokens.saturating_add(self.rejected_tokens)
     }
 
+    /// Comparison accept rate: `accepted_tokens / (accepted_tokens + rejected_tokens)`.
+    ///
+    /// Unexamined suffix proposals dropped after the first mismatch are excluded
+    /// from the denominator. Distinct from [`Self::draft_yield`] (`accepted / drafted`),
+    /// the speculation-gate window acceptance threshold, and native sampler `p_min`.
     pub(in crate::frontend) fn accept_rate(self) -> f64 {
         let verified = self.verified_tokens();
         if verified == 0 {
             0.0
         } else {
             self.accepted_tokens as f64 / verified as f64
+        }
+    }
+
+    /// Effective draft yield: `accepted_tokens / drafted_tokens` (`0.0` when `drafted_tokens == 0`).
+    ///
+    /// Includes unexamined suffix proposals dropped after an earlier mismatch in the denominator.
+    pub(in crate::frontend) fn draft_yield(self) -> f64 {
+        if self.drafted_tokens == 0 {
+            0.0
+        } else {
+            self.accepted_tokens as f64 / self.drafted_tokens as f64
         }
     }
 
@@ -83,6 +99,10 @@ impl NativeMtpStats {
             json!(self.accept_rate()),
         );
         attrs.insert(
+            "llama_stage.native_mtp.draft_yield".to_string(),
+            json!(self.draft_yield()),
+        );
+        attrs.insert(
             "llama_stage.native_mtp.proposal_compute_us".to_string(),
             json!(self.proposal_compute_us),
         );
@@ -109,6 +129,7 @@ mod tests {
             attrs.get("llama_stage.native_mtp.enabled"),
             Some(&json!(false))
         );
+        assert_eq!(attrs.get("llama_stage.native_mtp.draft_yield"), None);
         assert!(!NativeMtpStats::default().enabled());
 
         let stats = NativeMtpStats {
@@ -130,7 +151,53 @@ mod tests {
             attrs.get("llama_stage.native_mtp.accept_rate"),
             Some(&json!(1.0))
         );
+        assert_eq!(
+            attrs.get("llama_stage.native_mtp.draft_yield"),
+            Some(&json!(1.0))
+        );
         assert!(stats.enabled());
+    }
+
+    #[test]
+    fn accept_rate_and_draft_yield_separate_verified_and_drafted_denominators() {
+        let empty = NativeMtpStats::default();
+        assert_eq!(empty.accept_rate(), 0.0);
+        assert_eq!(empty.draft_yield(), 0.0);
+
+        let stats = NativeMtpStats {
+            drafted_tokens: 232,
+            accepted_tokens: 93,
+            rejected_tokens: 50,
+            verification_count: 143,
+            ..NativeMtpStats::default()
+        };
+        let expected_accept_rate = 93.0 / 143.0;
+        let expected_draft_yield = 93.0 / 232.0;
+        assert!((stats.accept_rate() - expected_accept_rate).abs() < 1e-12);
+        assert!((stats.draft_yield() - expected_draft_yield).abs() < 1e-12);
+
+        let mut attrs = BTreeMap::new();
+        stats.insert_attrs(&mut attrs);
+        assert_eq!(
+            attrs.get("llama_stage.native_mtp.drafted"),
+            Some(&json!(232))
+        );
+        assert_eq!(
+            attrs.get("llama_stage.native_mtp.accepted"),
+            Some(&json!(93))
+        );
+        assert_eq!(
+            attrs.get("llama_stage.native_mtp.rejected"),
+            Some(&json!(50))
+        );
+        assert_eq!(
+            attrs.get("llama_stage.native_mtp.accept_rate"),
+            Some(&json!(expected_accept_rate))
+        );
+        assert_eq!(
+            attrs.get("llama_stage.native_mtp.draft_yield"),
+            Some(&json!(expected_draft_yield))
+        );
     }
 
     #[test]

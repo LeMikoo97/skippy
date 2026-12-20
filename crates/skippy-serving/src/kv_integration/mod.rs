@@ -48,7 +48,7 @@ mod resident_offload;
 #[cfg(test)]
 mod resident_prefill_tests;
 mod tier_metrics;
-use record_worker::ExactStateRecordWorker;
+use record_worker::{ExactStateRecordWorker, WorkerCompletion};
 pub(crate) use resident_offload::ShutdownFlush;
 mod resident_prefix;
 mod turn_persistence;
@@ -217,6 +217,7 @@ pub struct KvStageIntegration {
     /// integration, and for a stage without a step policy.
     pub(crate) step_cost:
         std::sync::OnceLock<Arc<std::sync::RwLock<skippy_scheduler::step_plan::OnlineStepCost>>>,
+    restore_probe: exact_state::RestoreProbe,
     pub(crate) resident_capacity_reservations: resident_prefix::ResidentCapacityReservations,
     pub(crate) resident_sequences: Arc<Mutex<ResidentSequencePool>>,
     pub(crate) activations: Arc<Mutex<ResidentActivationCache<ActivationFrame>>>,
@@ -1521,7 +1522,8 @@ mod exact_state_record_queue_tests {
     use super::{
         BTreeSet, EXACT_STATE_RECORD_CAPACITY, ExactStateExtra, ExactStateRecordAdmission,
         ExactStateRecordWorker, ExactStateWorkerHandles, KvLifecycleEvent, KvLifecycleObserver,
-        PendingExactStateRecord, enqueue_exact_state_record, run_exact_state_record_job,
+        PendingExactStateRecord, WorkerCompletion, enqueue_exact_state_record,
+        run_exact_state_record_job,
     };
     use crate::kv_integration::exact_state::{
         CaptureAdmission, ExactStateAdmissionBudget, ExactStateAdmissionCredit,
@@ -1593,7 +1595,10 @@ mod exact_state_record_queue_tests {
         let (sender, receiver) = sync_channel(2);
         let completed = Arc::new(AtomicUsize::new(0));
         let worker_completed = completed.clone();
+        let completion = Arc::new(WorkerCompletion::default());
+        let done = completion.register();
         let task = std::thread::spawn(move || {
+            let _done = done;
             while receiver.recv().is_ok() {
                 worker_completed.fetch_add(1, Ordering::Release);
             }
@@ -1604,6 +1609,7 @@ mod exact_state_record_queue_tests {
             None,
             None,
             Arc::default(),
+            completion,
         ));
         let (total, best_effort) = budget();
         worker.with_sender(|sender| {
@@ -1632,7 +1638,10 @@ mod exact_state_record_queue_tests {
         let worker_finished = finished.clone();
         let held = Arc::new(());
         let worker_held = held.clone();
+        let completion = Arc::new(WorkerCompletion::default());
+        let done = completion.register();
         let task = std::thread::spawn(move || {
+            let _done = done;
             while !worker_release.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1640,8 +1649,9 @@ mod exact_state_record_queue_tests {
             drop(receiver);
             worker_finished.store(true, Ordering::Release);
         });
-        let worker = ExactStateRecordWorker::new(sender, task, None, None, Arc::default())
-            .with_drain_timeout(Duration::from_millis(20));
+        let worker =
+            ExactStateRecordWorker::new(sender, task, None, None, Arc::default(), completion)
+                .with_drain_timeout(Duration::from_millis(20));
 
         let started = Instant::now();
         drop(worker);

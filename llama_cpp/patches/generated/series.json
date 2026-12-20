@@ -1,5 +1,5 @@
 {
-  "full_patch_sha256": "52af42de84215e2b72070bdc3efcbd9a3e2fcf145cd1f35df71c7aadd71a8ca9",
+  "full_patch_sha256": "b2b1b9940fe3cf7bab4c7cbe867aa849aab04dce21cfd09c243d2da313060332",
   "generator_version": "0.5.0",
   "schema_version": 1,
   "shards": [
@@ -232,7 +232,7 @@
         "gemma4"
       ],
       "file": "0023-family-gemma4.patch",
-      "sha256": "58707788c1fbbb9d27cf40038a915581e5bc85ce9007b1dbee8e21def987b5c7",
+      "sha256": "dfdedc1236c72d23fb4a9acdd3cab2050e65442abff7dfa54a97d70ed5084de9",
       "sources": [
         "src/models/gemma4.cpp"
       ]
@@ -821,7 +821,7 @@
     {
       "families": [],
       "file": "0081-family-unmapped.patch",
-      "sha256": "8824a4773ffca5bde42cceba31eecd12e11435c6ecc685422fd2145d18c86600",
+      "sha256": "fed998829d4398bd9a9c10815a8ae8670eae5059dd59e56c8a8cec7df3caa7bc",
       "sources": [
         "src/models/arctic.cpp",
         "src/models/baichuan.cpp",

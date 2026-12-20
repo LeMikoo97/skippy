@@ -43,6 +43,9 @@ pub enum TensorKind {
     MixingState,
     /// A region evaluation's state the op leaves after its tokens.
     MixingStateOut,
+    /// An earlier layer's residual read by this layer's glue (`index` is the
+    /// source layer index).
+    CrossResidual,
 }
 
 /// The kinds the token-mixing leaf commits to, in leaf order.
@@ -68,6 +71,7 @@ impl TensorKind {
             9 => Self::Logits,
             10 => Self::MixingState,
             11 => Self::MixingStateOut,
+            12 => Self::CrossResidual,
             _ => return None,
         })
     }
@@ -86,6 +90,7 @@ impl TensorKind {
             Self::Logits => 9,
             Self::MixingState => 10,
             Self::MixingStateOut => 11,
+            Self::CrossResidual => 12,
         }
     }
 
@@ -103,6 +108,7 @@ impl TensorKind {
             Self::Logits => "logits",
             Self::MixingState => "mixing state",
             Self::MixingStateOut => "mixing state out",
+            Self::CrossResidual => "cross residual",
         }
     }
 }
@@ -152,6 +158,11 @@ impl TensorColumn<'_> {
 pub trait UbatchColumns: Sync {
     /// Tensors of `kind` the ubatch reported for `layer`.
     fn count(&self, layer: u32, kind: TensorKind) -> u32;
+    /// Distinct indices of `kind` the ubatch reported for `layer`, in
+    /// increasing order.
+    fn indices(&self, layer: u32, kind: TensorKind) -> Vec<u32> {
+        (0..self.count(layer, kind)).collect()
+    }
     /// Column `col` of a tensor; `None` when the tensor holds no row for the
     /// column (the final layer of a final stage keeps only output rows) or
     /// was not reported.
@@ -187,9 +198,9 @@ mod tests {
 
     #[test]
     fn kind_codes_round_trip() {
-        for code in 0..12 {
+        for code in 0..13 {
             assert_eq!(TensorKind::from_code(code).unwrap().code(), code);
         }
-        assert!(TensorKind::from_code(12).is_none());
+        assert!(TensorKind::from_code(13).is_none());
     }
 }

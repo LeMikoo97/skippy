@@ -22,21 +22,25 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 
 use super::event_log::last_writes;
-use super::stage_opening::name_receipt;
-use super::{CommittedTurn, PrefixCell, Recorder, ReplayedLayer, Replayer, StoredRows, turn_mut};
+use super::stage_opening::{ReplayPlan, name_receipt, replay_plan_layers};
+use super::{
+    CommittedTurn, PrefixCell, Recorder, ReplayScope, ReplayedLayer, Replayer, StoredRows, turn_mut,
+};
 use crate::attention::opening::{
-    AttentionPartials, AttentionPick, BlockChallenge, RowOpening, RowProof, StageRows,
-    stored_digests,
+    AttentionPartials, AttentionPick, BlockChallenge, RowOpening, RowProof, SharedIndexerOpening,
+    SparseSelection, StageRows, stored_digests,
 };
 use crate::attention::{
-    AttentionLayout, BLOCKS_PER_PICK, ContextRow, block_positions, blocks, context_positions,
-    head_partials, layer_layout,
+    AttentionLayout, BLOCKS_PER_PICK, ContextRow, SparseIndexer, block_positions, blocks,
+    context_positions, head_partials_at, head_partials_masked, layer_layout,
 };
 use crate::commitment::{
-    Hash, MerkleTree, encode_path, leaf_index, mixing_leaf_from, mixing_slot, slots_per_position,
-    stored_leaf,
+    Hash, MerkleTree, encode_path, leaf_index, mixing_leaf_from, mixing_rest, mixing_slot,
+    slots_per_position, stored_leaf,
 };
-use crate::wire::{CannotOpenReason, LayerOpening, MixingKind, TensorOpening};
+use crate::wire::{
+    CannotOpenReason, LayerOpening, MixingKind, TensorOpening, mixing_bytes, mixing_values,
+};
 
 use super::cells::{CellRecord, prefix_leaves};
 
@@ -46,6 +50,8 @@ use super::cells::{CellRecord, prefix_leaves};
 pub(super) struct OpenedAttention {
     position: u32,
     layer: u32,
+    kv_layer: u32,
+    indexer_layer: Option<u32>,
     context: Vec<u32>,
 }
 
@@ -61,10 +67,12 @@ impl Recorder {
         receipt_id: &str,
         picks: &[AttentionPick],
         layers: &[LayerOpening],
+        plan: &ReplayPlan,
         replayed: &Replayed,
         replayer: &dyn Replayer,
     ) -> Result<Vec<AttentionPartials>> {
         let mut by_layer: BTreeMap<u32, Vec<(&AttentionPick, AttentionLayout)>> = BTreeMap::new();
+        let mut shared_idx_layers: BTreeSet<u32> = BTreeSet::new();
         for pick in picks.iter().filter(|p| self.layers.contains(&p.layer)) {
             let values = replayed
                 .get(&(pick.position, pick.layer))
@@ -72,20 +80,62 @@ impl Recorder {
             // the client decides from its own build what a layer without a
             // layout the check follows means
             if let Ok(Some(layout)) = layer_layout(&values.attention) {
+                if let Some(sp) = layout.sparse
+                    && sp.indexer_layer != pick.layer
+                    && !replayed.contains_key(&(pick.position, sp.indexer_layer))
+                {
+                    ensure!(
+                        self.layers.contains(&sp.indexer_layer),
+                        "layer {} reads sparse indexer state of layer {}, which this stage does not hold",
+                        pick.layer,
+                        sp.indexer_layer
+                    );
+                    shared_idx_layers.insert(sp.indexer_layer);
+                }
                 by_layer
                     .entry(pick.layer)
                     .or_default()
                     .push((pick, layout.clone()));
             }
         }
+        let shared_replayed = if shared_idx_layers.is_empty() {
+            Replayed::new()
+        } else {
+            let extra: Vec<u32> = shared_idx_layers.into_iter().collect();
+            replay_plan_layers(replayer, plan, &extra, ReplayScope::Committed)?
+        };
         let mut partials = Vec::new();
         let mut opened = Vec::new();
         for (layer, picks) in by_layer {
+            let kv_layer = picks[0].1.kv_layer;
+            ensure!(
+                self.layers.contains(&kv_layer),
+                "layer {layer} reads KV rows of layer {kv_layer}, which this stage does not hold"
+            );
+            let sparse = picks[0].1.sparse;
+            if let Some(sp) = sparse {
+                ensure!(
+                    self.layers.contains(&sp.indexer_layer),
+                    "layer {layer} reads sparse indexer rows of layer {}, which this stage does not hold",
+                    sp.indexer_layer
+                );
+            }
             let last = picks.iter().map(|(p, _)| p.position).max().unwrap_or(0);
             let cells = self.context_cells(receipt_id, 0..last + 1)?;
             self.verify_exposed(replayer, &cells)?;
             self.check_cells(&cells)?;
-            let rows = read_context(replayer, layer, &cells, &picks[0].1)?;
+            let kv_stored = replayer.read_rows(kv_layer, &cells)?;
+            let rows = decode_context(&cells, &kv_stored, &picks[0].1)?;
+            let idx_keys = match sparse {
+                Some(sp) if sp.indexer_layer == kv_layer => {
+                    Some(decode_indexer_keys(&cells, &kv_stored, &sp)?)
+                }
+                Some(sp) => {
+                    let idx_stored = replayer.read_rows(sp.indexer_layer, &cells)?;
+                    Some(decode_indexer_keys(&cells, &idx_stored, &sp)?)
+                }
+                None => None,
+            };
             for (pick, layout) in picks {
                 let leaf = layers
                     .iter()
@@ -93,14 +143,73 @@ impl Recorder {
                     .and_then(|l| l.leaves.iter().find(|leaf| leaf.position == pick.position))
                     .context("an attention pick outside the opened positions")?;
                 let q = layout.q_values(&leaf.mixing)?;
+                let bias_table = layout.bias_table_values(&leaf.mixing)?;
+                let bias = layout
+                    .bias_table
+                    .zip(bias_table.as_deref())
+                    .map(|((_, extent), table)| (table, extent));
                 let head = pick.head_draw % u32::try_from(layout.op.n_head)?;
                 let context = context_positions(&layout.op, pick.position);
-                let values =
-                    head_partials(&layout.op, head as usize, &q, &attended(&rows, &context))?;
-                partials.push(AttentionPartials::new(pick, head, &values));
+                let partial = if let (Some(sp), Some(all_idx_keys)) = (layout.sparse, &idx_keys) {
+                    let (idx_mixing, shared_opening) = if sp.indexer_layer == layer {
+                        (Cow::Borrowed(leaf.mixing.as_slice()), None)
+                    } else {
+                        let idx_values = replayed
+                            .get(&(pick.position, sp.indexer_layer))
+                            .or_else(|| shared_replayed.get(&(pick.position, sp.indexer_layer)))
+                            .with_context(|| {
+                                format!(
+                                    "shared indexer layer {} at position {} was not replayed",
+                                    sp.indexer_layer, pick.position
+                                )
+                            })?;
+                        let shared = self.shared_indexer_opening(
+                            receipt_id,
+                            pick.position,
+                            sp.indexer_layer,
+                            idx_values,
+                        )?;
+                        (Cow::Owned(shared.mixing.clone()), Some(shared))
+                    };
+                    let idx_q = sp.q_values(&idx_mixing)?;
+                    let idx_w = sp.w_values(&idx_mixing)?;
+                    let ctx_idx_keys: Vec<Vec<f64>> = context
+                        .iter()
+                        .map(|&p| all_idx_keys[p as usize].clone())
+                        .collect();
+                    let (threshold, masks) = sp.select_blocks(&idx_q, &idx_w, &ctx_idx_keys);
+                    let values = head_partials_masked(
+                        &layout.op,
+                        head as usize,
+                        pick.position,
+                        &q,
+                        bias,
+                        &attended(&rows, &context),
+                        &masks,
+                    )?;
+                    AttentionPartials::new_sparse(
+                        pick,
+                        head,
+                        &values,
+                        SparseSelection::new(threshold, &masks, shared_opening),
+                    )
+                } else {
+                    let values = head_partials_at(
+                        &layout.op,
+                        head as usize,
+                        pick.position,
+                        &q,
+                        bias,
+                        &attended(&rows, &context),
+                    )?;
+                    AttentionPartials::new(pick, head, &values)
+                };
+                partials.push(partial);
                 opened.push(OpenedAttention {
                     position: pick.position,
                     layer,
+                    kv_layer: layout.kv_layer,
+                    indexer_layer: layout.sparse.map(|s| s.indexer_layer),
                     context,
                 });
             }
@@ -284,9 +393,17 @@ impl Recorder {
                     "block {block} is past the context"
                 );
                 wanted
-                    .entry(pick.layer)
+                    .entry(opened.kv_layer)
                     .or_default()
                     .extend(block_positions(&opened.context, block));
+                if let Some(idx_layer) = opened.indexer_layer
+                    && idx_layer != opened.kv_layer
+                {
+                    wanted
+                        .entry(idx_layer)
+                        .or_default()
+                        .extend(block_positions(&opened.context, block));
+                }
             }
         }
         Ok(wanted
@@ -419,22 +536,82 @@ impl Recorder {
             path: encode_path(&turn.tree.path(index)?),
         })
     }
+
+    /// Builds a Merkle-proven [`SharedIndexerOpening`] for an IndexShare
+    /// layer whose top-K selection comes from `indexer_layer` at `position`.
+    fn shared_indexer_opening(
+        &self,
+        receipt_id: &str,
+        position: u32,
+        indexer_layer: u32,
+        values: &ReplayedLayer,
+    ) -> Result<SharedIndexerOpening> {
+        let mut rest_openings = Vec::new();
+        let mut stored_openings = Vec::new();
+        for m in &values.mixing {
+            let value = m.value.as_ref().map(|(t, b)| (*t, b.as_slice()));
+            let opening = TensorOpening::new(m.kind, m.index, value);
+            if m.kind == MixingKind::Stored {
+                stored_openings.push(opening);
+            } else {
+                rest_openings.push(opening);
+            }
+        }
+        let decoded_rest = mixing_bytes(&rest_openings)?;
+        let rest_hash = mixing_rest(&crate::commitment::mixing_digests(&mixing_values(
+            &decoded_rest,
+        )));
+        let stored_hash = stored_leaf(position, indexer_layer, &stored_digests(&stored_openings)?);
+        let state = self.lock();
+        let turn = self.opening_turn(&state.committed, receipt_id)?;
+        let slots = slots_per_position(self.layers.start, self.layers.end);
+        let index = leaf_index(
+            position,
+            mixing_slot(indexer_layer, self.layers.start),
+            turn.position_start,
+            slots,
+        );
+        let leaf = mixing_leaf_from(position, indexer_layer, &rest_hash, &stored_hash);
+        ensure!(
+            turn.tree.leaf(index) == Some(leaf),
+            "replayed shared indexer layer {indexer_layer} at position {position} did not match committed mixing leaf"
+        );
+        Ok(SharedIndexerOpening {
+            mixing: rest_openings,
+            stored: hex::encode(stored_hash),
+            path: encode_path(&turn.tree.path(index)?),
+        })
+    }
 }
 
-/// The K and V rows of the cells, by position from 0.
-fn read_context(
-    replayer: &dyn Replayer,
-    layer: u32,
+/// Decodes the K and V rows of `cells` from `stored`, by position from 0.
+fn decode_context(
     cells: &[PrefixCell],
+    stored: &[StoredRows],
     layout: &AttentionLayout,
 ) -> Result<Vec<ContextRow>> {
-    let stored = replayer.read_rows(layer, cells)?;
     cells
         .iter()
         .enumerate()
         .map(|(i, cell)| {
             let rows: Vec<(i32, &[u8])> = stored.iter().map(|s| (s.ggml_type, s.row(i))).collect();
             layout.context_row(u32::try_from(cell.pos)?, &rows)
+        })
+        .collect()
+}
+
+/// Decodes the Lightning Indexer keys of `cells` from `stored`, by position from 0.
+fn decode_indexer_keys(
+    cells: &[PrefixCell],
+    stored: &[StoredRows],
+    sparse: &SparseIndexer,
+) -> Result<Vec<Vec<f64>>> {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let rows: Vec<(i32, &[u8])> = stored.iter().map(|s| (s.ggml_type, s.row(i))).collect();
+            sparse.key_row(&rows)
         })
         .collect()
 }

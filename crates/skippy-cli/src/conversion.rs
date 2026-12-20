@@ -1,4 +1,5 @@
 use crate::cli::ServeBinaryArgs;
+use crate::serve_settings::ShutdownFlushOrigin;
 use anyhow::{Context, Result, bail};
 use skippy_config::load_json;
 use skippy_protocol::{StageConfig, StageTopology};
@@ -6,7 +7,9 @@ use skippy_serving::{
     binary_transport::{BinaryStageOptions, EmbeddedOpenAiStageOptions, WireCondition},
     frontend::SpeculativeDecodeConfig,
 };
-pub fn binary_stage_options(args: ServeBinaryArgs) -> Result<BinaryStageOptions> {
+pub(crate) fn binary_stage_options(
+    args: ServeBinaryArgs,
+) -> Result<(BinaryStageOptions, ShutdownFlushOrigin)> {
     if args.openai_generation_concurrency == Some(0) {
         bail!("--generation-concurrency must be greater than zero");
     }
@@ -26,9 +29,7 @@ pub fn binary_stage_options(args: ServeBinaryArgs) -> Result<BinaryStageOptions>
         args.downstream_wire_stall_p,
     )?;
     let tuning = args.settings.tuning(args.settings.guardrail_mode()?)?;
-    let mut config = load_json::<StageConfig>(&args.config)
-        .with_context(|| format!("load stage config {}", args.config.display()))?;
-    args.settings.apply_stage(&mut config)?;
+    let (mut config, flush_origin) = args.settings.load_stage(&args.config)?;
     let topology = match args.topology.as_ref() {
         Some(path) => Some(
             load_json::<StageTopology>(path)
@@ -131,7 +132,7 @@ pub fn binary_stage_options(args: ServeBinaryArgs) -> Result<BinaryStageOptions>
     let receipts = args.receipts.stage_options(&config.model_id)?;
     let trace = trace_options_from_otlp_http(args.metrics_otlp_http);
     let native_mtp_enabled = config.native_mtp_enabled;
-    Ok(BinaryStageOptions {
+    let options = BinaryStageOptions {
         tuning: tuning.clone(),
         config,
         topology,
@@ -158,7 +159,8 @@ pub fn binary_stage_options(args: ServeBinaryArgs) -> Result<BinaryStageOptions>
         openai,
         l3_manager: None,
         receipts,
-    })
+    };
+    Ok((options, flush_origin))
 }
 
 fn binary_frontend_defaults(
@@ -191,7 +193,7 @@ fn binary_frontend_defaults(
 pub fn local_openai_options(
     args: crate::cli::ServeOpenAiArgs,
 ) -> Result<skippy_api::serving::LocalOpenAiOptions> {
-    let mut config = crate::local_model::prepare_openai_stage(&args)?;
+    let (mut config, flush_origin) = crate::local_model::prepare_openai_stage(&args)?;
     let topology = args
         .topology
         .as_ref()
@@ -280,7 +282,7 @@ pub fn local_openai_options(
         Some(&config),
     )?;
     args.settings
-        .apply_default_shutdown_flush(&mut config, disk_cache.is_some());
+        .apply_default_shutdown_flush(&mut config, flush_origin, disk_cache.is_some());
     args.settings.validate_cache_dependencies(&config)?;
     args.settings.validate_prefill_chunking(&config)?;
     let trace = trace_options_from_otlp_http(args.metrics_otlp_http);
@@ -553,7 +555,7 @@ mod tests {
             plan_path.to_str().expect("UTF-8 plan path"),
         ])
         .expect("parse binary stage CLI");
-        let options = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
+        let (options, _) = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
         assert_eq!(options.resolved_mtp_source(), MtpSource::Integrated);
         let openai = options.openai.expect("embedded OpenAI configuration");
 
@@ -595,6 +597,7 @@ mod tests {
         .expect("parse binary stage CLI");
         let openai = binary_stage_options(binary_args(cli))
             .expect("resolve binary stage")
+            .0
             .openai
             .expect("embedded OpenAI configuration");
 
@@ -636,7 +639,7 @@ mod tests {
             sidecar_path.to_str().expect("UTF-8 sidecar path"),
         ])
         .expect("parse binary stage CLI");
-        let options = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
+        let (options, _) = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
         assert_eq!(options.resolved_mtp_source(), MtpSource::External);
         let openai = options.openai.expect("embedded OpenAI configuration");
 
@@ -670,7 +673,7 @@ mod tests {
             "binary",
         ])
         .expect("parse binary stage CLI");
-        let options = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
+        let (options, _) = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
         assert_eq!(options.resolved_mtp_source(), MtpSource::Disabled);
     }
 
@@ -782,7 +785,7 @@ mod tests {
             "http://127.0.0.1:4318/v1/traces",
         ])
         .expect("parse binary stage CLI");
-        let options = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
+        let (options, _) = binary_stage_options(binary_args(cli)).expect("resolve binary stage");
         if cfg!(feature = "trace") {
             assert_eq!(
                 options.trace.otlp_http_endpoint(),

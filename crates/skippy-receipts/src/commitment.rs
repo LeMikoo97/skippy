@@ -142,18 +142,22 @@ pub(crate) struct MixingDigest {
     pub value: Option<(i32, ValueDigest)>,
 }
 
-/// The mixing leaf of `layer` at `position`, over its values in leaf order
-/// (inputs, stored rows, outputs, each by index).
-pub(crate) fn mixing_leaf(position: u32, layer: u32, values: &[MixingValue<'_>]) -> Hash {
-    let digests: Vec<MixingDigest> = values
+/// Converts borrowed [`MixingValue`]s to their [`MixingDigest`]s.
+pub(crate) fn mixing_digests(values: &[MixingValue<'_>]) -> Vec<MixingDigest> {
+    values
         .iter()
         .map(|v| MixingDigest {
             kind: v.kind,
             index: v.index,
             value: v.value.map(|(t, bytes)| (t, ValueDigest::of(bytes))),
         })
-        .collect();
-    mixing_leaf_of(position, layer, &digests)
+        .collect()
+}
+
+/// The mixing leaf of `layer` at `position`, over its values in leaf order
+/// (inputs, stored rows, outputs, each by index).
+pub(crate) fn mixing_leaf(position: u32, layer: u32, values: &[MixingValue<'_>]) -> Hash {
+    mixing_leaf_of(position, layer, &mixing_digests(values))
 }
 
 /// [`mixing_leaf`] from the digests of the values.

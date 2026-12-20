@@ -18,7 +18,8 @@ use crate::claimed_file;
 use crate::claimed_model::{CacheTypes, ClaimedModel};
 use anyhow::{Context, Result, bail};
 use skippy_receipts::attention::{
-    AttentionDescriptor, AttentionLayout, AttentionOp, OutputRotation, Window, q_rounding,
+    AttentionDescriptor, AttentionLayout, AttentionOp, OutputRotation, SparseIndexer, Window,
+    q_rounding,
 };
 use skippy_receipts::glue::{
     GlueEvaluator, GlueInput, GlueOutput, GlueRequest, GlueTensor, GlueValues, StoredRowError,
@@ -84,6 +85,49 @@ impl NativeGlueEvaluator {
         }
         let model = StageModel::open(path, &config)
             .with_context(|| format!("load layer {layer} of {}", path.display()))?;
+        Ok(Self { model })
+    }
+
+    /// Loads `layer` (which may be a looped visit index) in audit-only mode,
+    /// keeping only the shared non-matrix tensors and the physical layer's
+    /// tensors resident so looped trunks and non-sliceable graphs can be
+    /// audited without materializing the full model.
+    fn load_for_audit(
+        path: &Path,
+        weights: &skippy_receipts::weights::WeightFile,
+        layer: u32,
+        cache: CacheTypes,
+    ) -> Result<Self> {
+        let phys = weights.physical_layer_of_visit(layer);
+        let mut config = RuntimeConfig {
+            ctx_size: PLAN_CTX,
+            n_gpu_layers: 0,
+            op_offload: Some(false),
+            kv_offload: Some(false),
+            ..RuntimeConfig::default()
+        };
+        if let Some(k) = cache.k {
+            config.cache_type_k = k;
+        }
+        if let Some(v) = cache.v {
+            config.cache_type_v = v;
+        }
+        let keep_tok_embd = layer == 0
+            || weights.tensors.contains_key("per_layer_model_proj.weight")
+            || weights.tensors.contains_key("per_layer_token_embd.weight");
+        let resident: Vec<&str> = weights
+            .tensors
+            .values()
+            .filter(|t| match t.layer() {
+                Some(blk) => blk == phys,
+                None => {
+                    t.name != "output.weight" && (keep_tok_embd || t.name != "token_embd.weight")
+                }
+            })
+            .map(|t| t.name.as_str())
+            .collect();
+        let model = StageModel::open_for_receipt_audit(path, &config, &resident)
+            .with_context(|| format!("load layer {layer} of {} for audit", path.display()))?;
         Ok(Self { model })
     }
 }
@@ -222,15 +266,28 @@ impl NativeClaimedModel {
     /// Loads `layer` alone from the file as it is now, by a plan made once.
     fn open_layer(&self, layer: u32, cache: CacheTypes) -> Result<NativeGlueEvaluator> {
         let header = self.checked_header()?;
-        loader_asserts::check_layer(&header.weights, layer)?;
+        if header.weights.is_looped()
+            || loader_asserts::layer_needs_full_graph(&header.weights, layer)?
+        {
+            return NativeGlueEvaluator::load_for_audit(&self.path, &header.weights, layer, cache);
+        }
         let known = self.plans.borrow().get(&layer).cloned();
         let plan = match known {
             Some(plan) => plan,
-            None => {
-                let plan = plan_layer(&self.path, layer)?;
-                self.plans.borrow_mut().insert(layer, plan.clone());
-                plan
-            }
+            None => match plan_layer(&self.path, layer) {
+                Ok(plan) => {
+                    self.plans.borrow_mut().insert(layer, plan.clone());
+                    plan
+                }
+                Err(_) => {
+                    return NativeGlueEvaluator::load_for_audit(
+                        &self.path,
+                        &header.weights,
+                        layer,
+                        cache,
+                    );
+                }
+            },
         };
         NativeGlueEvaluator::load(&self.path, layer, cache, plan)
     }
@@ -281,6 +338,7 @@ impl GlueEvaluator for NativeGlueEvaluator {
         let result = self.model.eval_receipt_glue(&ReceiptGlueRequestRef {
             layer: request.layer,
             positions: &request.positions,
+            tokens: request.tokens.as_deref(),
             residual: &request.residual,
             inputs: &inputs,
         })?;
@@ -303,6 +361,7 @@ impl GlueEvaluator for NativeGlueEvaluator {
         let result = self.model.eval_receipt_region(&ReceiptGlueRequestRef {
             layer: request.layer,
             positions: &request.positions,
+            tokens: request.tokens.as_deref(),
             residual: &request.residual,
             inputs: &inputs,
         })?;
@@ -320,7 +379,7 @@ impl GlueEvaluator for NativeGlueEvaluator {
         Ok(GlueOutput {
             tensors,
             unchecked_weights: result.unchecked_weights,
-            attention: Vec::new(),
+            attention: result.attention.iter().map(attention_descriptor).collect(),
         })
     }
 
@@ -365,6 +424,7 @@ fn attention_descriptor(op: &ReceiptAttentionOp) -> AttentionDescriptor {
     let a = op.op.as_ref().map_err(Clone::clone)?;
     Ok(AttentionLayout {
         layer: op.layer,
+        kv_layer: a.kv_layer,
         op: AttentionOp {
             n_head: a.n_head,
             n_head_kv: a.n_head_kv,
@@ -387,12 +447,23 @@ fn attention_descriptor(op: &ReceiptAttentionOp) -> AttentionDescriptor {
                 ReceiptAttentionWindow::Sliding(n) => Window::Sliding(n),
                 ReceiptAttentionWindow::Chunked(n) => Window::Chunked(n),
             },
+            max_bias: f64::from(a.max_bias),
         },
         q_input: a.q_input,
         k_store: a.k_store,
         v_store: a.v_store,
         output: a.output,
         output_gate: a.output_gate,
+        bias_table: a.bias_table,
+        sparse: a.sparse.map(|s| SparseIndexer {
+            indexer_layer: s.indexer_layer,
+            top_k: s.top_k,
+            n_head: s.n_head,
+            head_dim: s.head_dim,
+            q_input: s.q_input,
+            w_input: s.w_input,
+            k_store: s.k_store,
+        }),
     })
 }
 

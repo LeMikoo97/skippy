@@ -25,10 +25,24 @@ pub enum ReceiptAttentionWindow {
     Chunked(u32),
 }
 
+/// Sparse top-K Lightning Indexer descriptor for a DSA attention op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiptSparseIndexer {
+    pub top_k: u32,
+    pub indexer_layer: u32,
+    pub n_head: usize,
+    pub head_dim: usize,
+    pub q_input: u32,
+    pub w_input: u32,
+    pub k_store: u32,
+}
+
 /// An attention op the check can follow, by the indices of its values
 /// among the layer's reported tensors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReceiptAttention {
+    /// Layer whose stored K/V rows this attention op reads (same as the op's layer unless KV-shared).
+    pub kv_layer: u32,
     /// q, among the layer's mixing inputs.
     pub q_input: u32,
     /// K and V, among the layer's stored rows.
@@ -55,6 +69,13 @@ pub struct ReceiptAttention {
     /// A ggml type the kernel rounds each head of q to before its dot with
     /// K.
     pub q_rounding: Option<u32>,
+    /// Per-token relative-position bias table among the layer's mixing inputs,
+    /// as `(mixing_input_index, bias_extent)`.
+    pub bias_table: Option<(u32, u32)>,
+    /// Nonzero ALiBi max bias slope parameter.
+    pub max_bias: f32,
+    /// Sparse top-K Lightning Indexer parameters, or `None` for dense attention.
+    pub sparse: Option<ReceiptSparseIndexer>,
 }
 
 /// One attention op of a reported layer, or why the check cannot follow it.
@@ -107,9 +128,33 @@ unsafe fn attention_op(a: &skippy_ffi::ReceiptAttention) -> Result<ReceiptAttent
     } else {
         None
     };
+    let kv_layer = if a.kv_layer >= 0 {
+        index(a.kv_layer)?
+    } else {
+        layer
+    };
+    let sparse = if a.sparse_top_k > 0 {
+        Some(ReceiptSparseIndexer {
+            top_k: u32::try_from(a.sparse_top_k)
+                .map_err(|_| "a negative sparse top_k".to_string())?,
+            indexer_layer: if a.sparse_indexer_layer >= 0 {
+                index(a.sparse_indexer_layer)?
+            } else {
+                layer
+            },
+            n_head: count(a.sparse_n_head)?,
+            head_dim: count(a.sparse_head_dim)?,
+            q_input: index(a.sparse_q_input)?,
+            w_input: index(a.sparse_w_input)?,
+            k_store: index(a.sparse_k_store)?,
+        })
+    } else {
+        None
+    };
     Ok(ReceiptAttentionOp {
         layer,
         op: Ok(ReceiptAttention {
+            kv_layer,
             q_input: index(a.q_input)?,
             k_store: index(a.k_store)?,
             v_store: index(a.v_store)?,
@@ -127,6 +172,16 @@ unsafe fn attention_op(a: &skippy_ffi::ReceiptAttention) -> Result<ReceiptAttent
             sinks,
             output_rotation,
             q_rounding: u32::try_from(a.q_rounding).ok(),
+            bias_table: if a.bias_table >= 0 && a.bias_extent >= 0 {
+                Some((
+                    index(a.bias_table)?,
+                    u32::try_from(a.bias_extent).map_err(|_| "negative bias extent".to_string())?,
+                ))
+            } else {
+                None
+            },
+            max_bias: a.max_bias,
+            sparse,
         }),
     })
 }

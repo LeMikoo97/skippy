@@ -54,12 +54,27 @@ pub(super) fn check(weights: &WeightFile) -> Result<Checked> {
     Ok(Checked { vocabulary })
 }
 
-/// Checks that a stage of `layer` alone loads: a layer that reads the KV
-/// cache of another layer makes the cache assert when that layer is
-/// outside the stage.
-pub(super) fn check_layer(weights: &WeightFile, layer: u32) -> Result<()> {
+/// Whether auditing `layer` requires the full graph (via `load_for_audit`)
+/// instead of a one-layer stage slice: layers that read an earlier layer's
+/// KV cache (Gemma 3n, Gemma 4 KV sharing) or models with global per-layer
+/// embeddings (`per_layer_model_proj.weight` / `per_layer_token_embd.weight`)
+/// cannot be sliced into a standalone one-layer stage.
+pub(super) fn layer_needs_full_graph(weights: &WeightFile, layer: u32) -> Result<bool> {
+    if weights.tensors.contains_key("per_layer_model_proj.weight")
+        || weights.tensors.contains_key("per_layer_token_embd.weight")
+    {
+        return Ok(true);
+    }
     let meta = Meta { weights };
     let arch = meta.string("general.architecture")?;
+    if arch == "mistral-large4"
+        || meta
+            .int(&format!("{arch}.attention.indexer.top_k"))?
+            .unwrap_or(0)
+            > 0
+    {
+        return Ok(true);
+    }
     let shared_from = match arch.as_str() {
         "gemma3n" => Some(u64::from(GEMMA3N_SHARED_KV_FROM)),
         "gemma4" => {
@@ -71,12 +86,7 @@ pub(super) fn check_layer(weights: &WeightFile, layer: u32) -> Result<()> {
         }
         _ => None,
     };
-    match shared_from {
-        Some(from) if u64::from(layer) >= from => refuse(format!(
-            "layer {layer} of this {arch} model reads the KV cache of an earlier layer, which a one-layer stage does not hold"
-        )),
-        _ => Ok(()),
-    }
+    Ok(matches!(shared_from, Some(from) if u64::from(layer) >= from))
 }
 
 /// The metadata of the file, read for the checks.
@@ -169,11 +179,6 @@ fn check_layers(meta: &Meta<'_>, arch: &str) -> Result<u64> {
                 "its {shared} layers that share a KV cache leave fewer than 2 of its {layers}"
             ));
         }
-    }
-    if arch == "mistral-large4" {
-        return refuse(
-            "a layer of mistral-large4 may read the KV cache of another, which this client cannot tell from the header",
-        );
     }
     Ok(layers)
 }
@@ -335,10 +340,8 @@ fn check_options(meta: &Meta<'_>, arch: &str) -> Result<()> {
         None | Some(0 | 0xffff_ffff) => {}
         Some(kind) => return refuse(format!("it pools its output (pooling type {kind})")),
     }
-    for key in [
-        format!("{arch}.interleave_moe_layer_step"),
-        format!("{arch}.attention.indexer.top_k_frequency"),
-    ] {
+    if arch == "ernie4_5-moe" {
+        let key = format!("{arch}.interleave_moe_layer_step");
         if meta.int(&key)? == Some(0) {
             return refuse(format!("its {key} is 0, which a graph divides by"));
         }

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use skippy_cache::ExactStatePayload;
@@ -20,6 +20,40 @@ use resident_preference::DurableRestoreLookup;
 pub(crate) use resident_preference::PreparedExactStateRestore;
 mod restore;
 mod snapshot_headroom;
+
+/// A cold sample can close the restore gate to the requests that would
+/// teach it about the warm tier. Allow one new sample per stage per interval.
+const RESTORE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Default)]
+pub(super) struct RestoreProbe {
+    next: Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
+impl RestoreProbe {
+    fn admits_restore(
+        &self,
+        cost: &OnlineStepCost,
+        shape: &CacheRestoreShape,
+        prefill_tokens: usize,
+        prompt_tokens: usize,
+        now: Instant,
+    ) -> bool {
+        if restore_beats_prefill(cost, shape, prefill_tokens, prompt_tokens) {
+            return true;
+        }
+        let mut next = self
+            .next
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let due = next.get_or_insert_with(|| now + RESTORE_PROBE_INTERVAL);
+        if now < *due {
+            return false;
+        }
+        *due = now + RESTORE_PROBE_INTERVAL;
+        true
+    }
+}
 
 /// The gate a restore passes: predicted faster than prefilling the
 /// `prefill_tokens` it covers, at the context depth the request reaches
@@ -1016,7 +1050,8 @@ impl KvStageIntegration {
     /// Whether the record is worth restoring for this request, by the
     /// scheduler's step cost model: a restore predicted slower than
     /// prefilling the tokens it covers is skipped, and the record stays in
-    /// place for a request it does help. Every restore proceeds without a
+    /// place for a request it does help. A bounded probe lets a past refusal
+    /// be reconsidered as the tier warms up. Every restore proceeds without a
     /// step policy, and the load below reports a missing or foreign manifest
     /// as a miss. The record's shape is the one the prepare phase read off
     /// the manifest, so this decision never reads the disk under the
@@ -1038,9 +1073,8 @@ impl KvStageIntegration {
         // steps, on this same thread.
         let cost = published
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        restore_beats_prefill(
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.restore_probe.admits_restore(
             &cost,
             &CacheRestoreShape {
                 bytes: shape.bytes,
@@ -1048,6 +1082,7 @@ impl KvStageIntegration {
             },
             prefill_tokens,
             prompt_tokens,
+            Instant::now(),
         )
     }
 
@@ -1900,6 +1935,51 @@ mod restore_gate_tests {
         assert!(restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 4096));
         // The prompt may run past the record; the depth is the request's.
         assert!(restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 8192));
+    }
+
+    #[test]
+    fn a_closed_restore_gate_recovers_through_one_admitted_probe_per_interval() {
+        let probe = RestoreProbe::default();
+        let started = Instant::now();
+        let mut cost = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+        cost.observe_restore(&TYPICAL_RESTORE, Duration::from_secs(2));
+        let admits = |cost: &OnlineStepCost, at: Instant| {
+            probe.admits_restore(cost, &TYPICAL_RESTORE, 4096, 4096, at)
+        };
+        assert!(!admits(&cost, started));
+        assert!(!admits(&cost, started + RESTORE_PROBE_INTERVAL / 2));
+
+        // A cold outlier raises the rate by the innovation clamp, and every warm
+        // sample lowers it by a fifth of the distance to that sample, so a few
+        // probes reopen the gate. Only the samples of admitted probes count.
+        const MAX_PROBES: u32 = 8;
+        let mut probes = 0;
+        while !restore_beats_prefill(&cost, &TYPICAL_RESTORE, 4096, 4096) {
+            let admitted = probes + 1;
+            assert!(
+                admitted <= MAX_PROBES,
+                "the gate is still closed after {MAX_PROBES} admitted probes"
+            );
+            let due = started + RESTORE_PROBE_INTERVAL * admitted;
+            assert!(
+                admits(&cost, due),
+                "probe {admitted} is admitted once its interval has passed"
+            );
+            assert!(
+                !admits(&cost, due + RESTORE_PROBE_INTERVAL / 2),
+                "no second probe is admitted inside one interval"
+            );
+            probes = admitted;
+            // The admitted probe restores, and its finished sample is observed.
+            cost.observe_restore(&TYPICAL_RESTORE, Duration::from_millis(22));
+        }
+        assert!(
+            admits(
+                &cost,
+                started + RESTORE_PROBE_INTERVAL * probes + Duration::from_millis(1)
+            ),
+            "an open gate admits every restore within {probes} probes, whatever the interval"
+        );
     }
 
     #[test]

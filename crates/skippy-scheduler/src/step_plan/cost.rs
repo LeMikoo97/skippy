@@ -646,13 +646,13 @@ impl OnlineStepCost {
                 &mut self.restore_observed,
             )
         };
+        let innovation = (sample - *rate).clamp(
+            -Self::CACHE_IO_MAX_INNOVATION_MS,
+            Self::CACHE_IO_MAX_INNOVATION_MS,
+        );
         if *count == 0 {
-            *rate = sample;
+            *rate = (*rate + innovation).max(0.0);
         } else {
-            let innovation = (sample - *rate).clamp(
-                -Self::CACHE_IO_MAX_INNOVATION_MS,
-                Self::CACHE_IO_MAX_INNOVATION_MS,
-            );
             *rate = (*rate + Self::CACHE_IO_EWMA_ALPHA * innovation).max(0.0);
         }
         *count = count.saturating_add(1);
@@ -698,6 +698,10 @@ impl OnlineStepCost {
 
     pub fn decode_observed(&self) -> u64 {
         self.decode_observed
+    }
+
+    pub fn capture_observed(&self) -> u64 {
+        self.capture_observed
     }
 }
 
@@ -842,5 +846,33 @@ impl StepCostSource {
                 ubatch,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_cold_cache_restore_outlier_is_innovation_clamped_and_recovers() {
+        let mut cost = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+        let restore = CacheRestoreShape {
+            bytes: 20 * 1_048_576,
+            chain_depth: 1,
+        };
+        // A 60 s cold page-cache stall (3,000 ms/MiB) must not pin restore_per_mib_ms so high
+        // that long-prompt restores are permanently locked out and unable to feed warm samples.
+        cost.observe_restore(&restore, Duration::from_secs(60));
+        let expected_max = CacheIoCostTerms::DEFAULT.restore_per_mib_ms()
+            + OnlineStepCost::CACHE_IO_MAX_INNOVATION_MS;
+        assert!((cost.cache_io().restore_per_mib_ms() - expected_max).abs() < 1e-6);
+        assert!(cost.restore_beats_prefill(&restore, 32_768, 32_768));
+
+        // Subsequent warm samples at 1.0 ms/MiB converge back down cleanly.
+        for _ in 0..32 {
+            cost.observe_restore(&restore, Duration::from_millis(22));
+        }
+        assert!((cost.cache_io().restore_per_mib_ms() - 1.025).abs() < 0.1);
+        assert!(cost.restore_beats_prefill(&restore, 4_096, 4_096));
     }
 }

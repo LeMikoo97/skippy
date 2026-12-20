@@ -59,7 +59,9 @@ pub fn unauditable(receipt: &Receipt, weights: &WeightFile, runtime: &str) -> Op
                 stage.stage_index, stage.backend
             ));
         };
-        let layers = stage.layer_start..stage.layer_end;
+        let layers: std::collections::BTreeSet<u32> = (stage.layer_start..stage.layer_end)
+            .map(|visit| weights.physical_layer_of_visit(visit))
+            .collect();
         let multiplied = weights
             .tensors
             .values()

@@ -528,6 +528,65 @@ impl WeightFile {
         }
         out
     }
+
+    /// Loop parameters `(core_start, core_end, passes)` when this model loops
+    /// a core block range across multiple passes.
+    fn loop_params(&self) -> Option<(u32, u32, u32)> {
+        let arch = self.metadata_str("general.architecture").ok()?;
+        let int = |suffix: &str| match self.metadata.get(&format!("{arch}.{suffix}")) {
+            Some(MetaValue::Int(v)) => u32::try_from(*v).ok(),
+            _ => None,
+        };
+        let layers = int("block_count")?;
+        let core_start = int("loop.start")?;
+        let core_end = int("loop.end")?;
+        let passes = int("loop.count")?;
+        let varying = matches!(
+            self.metadata.get(&format!("{arch}.loop.varying")),
+            Some(MetaValue::Int(v)) if *v != 0
+        );
+        let min_passes = if varying { 1 } else { 2 };
+        if passes < min_passes || core_start == 0 || core_start >= core_end || core_end > layers {
+            return None;
+        }
+        Some((core_start, core_end, passes))
+    }
+
+    /// Whether this model loops a core block range across multiple passes.
+    pub fn is_looped(&self) -> bool {
+        self.loop_params().is_some()
+    }
+
+    /// Physical block whose weights execute at visit `visit`.
+    pub fn physical_layer_of_visit(&self, visit: u32) -> u32 {
+        let Some((core_start, core_end, passes)) = self.loop_params() else {
+            return visit;
+        };
+        let core_len = core_end - core_start;
+        let core_visits = passes.saturating_mul(core_len);
+        if visit < core_start {
+            visit
+        } else if visit < core_start.saturating_add(core_visits) {
+            core_start + (visit - core_start) % core_len
+        } else {
+            core_end + (visit - core_start - core_visits)
+        }
+    }
+
+    /// Output vocabulary rows: `{arch}.vocab_size_unpadded` when declared and
+    /// within the output matrix, otherwise all rows of the output matrix.
+    pub fn head_vocabulary_rows(&self) -> Result<u64> {
+        let rows = self.tensor(crate::head::head_weight(self))?.rows();
+        if let Ok(arch) = self.metadata_str("general.architecture")
+            && let Some(MetaValue::Int(unpadded)) =
+                self.metadata.get(&format!("{arch}.vocab_size_unpadded"))
+            && *unpadded > 0
+            && *unpadded <= rows
+        {
+            return Ok(*unpadded);
+        }
+        Ok(rows)
+    }
 }
 
 /// Checks that the shard at `index` of `count` says it is.

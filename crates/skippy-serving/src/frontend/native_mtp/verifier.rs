@@ -538,4 +538,38 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn dropped_suffix_drafts_lower_draft_yield_below_comparison_accept_rate() {
+        let mut verifier = NativeMtpVerifier::default();
+        assert_eq!(verifier.stats().accept_rate(), 0.0);
+        assert_eq!(verifier.stats().draft_yield(), 0.0);
+
+        let spans: &[(usize, &[i32], &[i32])] = &[
+            (32, &[1, 2, 3, 4, 5], &[1, 2, 99, 4, 5]),
+            (11, &[1, 2, 3, 4], &[1, 2, 99, 4]),
+            (7, &[1, 2, 3, 4], &[1, 99, 3, 4]),
+        ];
+        for &(repeats, draft_tokens, target_tokens) in spans {
+            for _ in 0..repeats {
+                verifier.observe_next_draft(
+                    Some(NativeMtpDraft {
+                        tokens: draft_tokens.to_vec(),
+                        proposal_compute_us: 1,
+                    }),
+                    NativeMtpDraftOrigin::VerifyNext,
+                );
+                let pending = verifier.take_pending_draft().expect("pending draft");
+                let result = verifier.observe_taken_draft_span(&pending.tokens, target_tokens, 1);
+                assert!(result.rejected);
+            }
+        }
+
+        let stats = verifier.stats();
+        assert_eq!(stats.drafted_tokens, 232);
+        assert_eq!(stats.accepted_tokens, 93);
+        assert_eq!(stats.rejected_tokens, 50);
+        assert!((stats.accept_rate() - (93.0 / 143.0)).abs() < 1e-12);
+        assert!((stats.draft_yield() - (93.0 / 232.0)).abs() < 1e-12);
+    }
 }

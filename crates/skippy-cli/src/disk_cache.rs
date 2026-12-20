@@ -88,14 +88,9 @@ pub(crate) fn from_public_settings_for_model(
 fn model_disk_limits(config: &skippy_protocol::StageConfig) -> Option<LocalModelDiskLimits> {
     let cache = config.kv_cache.as_ref()?;
     let budget = cache.persistence.as_ref()?.model_disk_budget?;
-    // `LowWaterPercent` only constructs from 1..=99, which is never zero.
-    let low_water_percent = Some(std::num::NonZeroU8::new(budget.low_water.get()).unwrap());
     Some(LocalModelDiskLimits {
         model_identity: skippy_cache::numerical_model_identity_for_stage(config),
-        limits: ModelLimits {
-            budget_bytes: Some(budget.budget_bytes),
-            low_water_percent,
-        },
+        limits: ModelLimits::from(budget),
     })
 }
 

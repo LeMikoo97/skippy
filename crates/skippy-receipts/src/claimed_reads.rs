@@ -49,7 +49,10 @@ pub fn glue_ranges(
         .flat_map(|leaf| &leaf.matrices)
         .map(|m| m.weight.as_str())
         .collect();
-    let mut layers: BTreeSet<u32> = layers.iter().copied().collect();
+    let mut layers: BTreeSet<u32> = layers
+        .iter()
+        .map(|&visit| weights.physical_layer_of_visit(visit))
+        .collect();
     let anchors: Vec<i32> = opening
         .stages
         .first()

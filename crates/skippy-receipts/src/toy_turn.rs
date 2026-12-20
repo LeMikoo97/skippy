@@ -845,6 +845,7 @@ impl Turn {
                 index: 0,
                 ids: values.selection.clone(),
             }],
+            skip_residuals: Vec::new(),
         }
     }
 

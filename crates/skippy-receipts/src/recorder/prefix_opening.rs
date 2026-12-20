@@ -47,6 +47,11 @@ impl PrefixPlan {
                 .collect(),
         })
     }
+
+    pub(super) fn leaf(&self, position: u32, slot: u64) -> Option<Hash> {
+        let index = usize::try_from(slot).ok()?;
+        self.picked.get(&position)?.get(index).copied()
+    }
 }
 
 impl Recorder {
@@ -115,6 +120,68 @@ impl Recorder {
                 })
             })
             .collect()
+    }
+    /// The replays of the picked positions of `turn`'s prefix on a recurrent
+    /// stage: each picked position walks back to its nearest starting recurrent
+    /// state checkpoint (or position 0, zero state) and replays forward. Picks
+    /// sharing the same checkpoint share one replay.
+    pub(super) fn recurrent_lineage_replays(
+        &self,
+        turn: &CommittedTurn,
+        cells: &CellMirror,
+        lineage: &BTreeMap<u32, Lineage>,
+    ) -> Result<Vec<Replay>> {
+        struct Group {
+            chain: Vec<Lineage>,
+            state: Option<Arc<[u8]>>,
+            captures: Vec<u32>,
+        }
+        let mut by_checkpoint: BTreeMap<i32, Group> = BTreeMap::new();
+        for &position in lineage.keys() {
+            let (chain, state) = cells
+                .recurrent_lineage_chain(&turn.prefix, position)
+                .map_err(|(cell, record)| self.lost_cell(&cell, record))?;
+            let start = chain.first().map_or(0, |r| r.first);
+            let entry = by_checkpoint.entry(start).or_insert_with(|| Group {
+                chain: Vec::new(),
+                state: state.clone(),
+                captures: Vec::new(),
+            });
+            if chain.len() > entry.chain.len() {
+                entry.chain = chain;
+                entry.state = state;
+            }
+            entry.captures.push(position);
+        }
+        Ok(by_checkpoint
+            .into_iter()
+            .map(|(start, group)| {
+                let steps: Vec<ReplayStep> = group
+                    .chain
+                    .iter()
+                    .map(|run| {
+                        let capture = group
+                            .captures
+                            .iter()
+                            .copied()
+                            .filter(|&p| {
+                                i32::try_from(p).is_ok_and(|p| p >= run.first && p < run.end)
+                            })
+                            .collect();
+                        ReplayStep::Decode {
+                            record: lineage_columns(&run.record, run.writer(), turn.seq),
+                            capture,
+                            mixing: Vec::new(),
+                        }
+                    })
+                    .collect();
+                let below = usize::try_from(start).unwrap_or(0);
+                let prefix_cells = turn.prefix.cells[..below.min(turn.prefix.len())].to_vec();
+                let seed = (!prefix_cells.is_empty() || group.state.is_some())
+                    .then(|| seed_for(prefix_cells, &steps, group.state));
+                Replay { seed, steps }
+            })
+            .collect())
     }
 }
 

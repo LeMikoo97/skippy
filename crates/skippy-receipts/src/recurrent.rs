@@ -40,16 +40,17 @@ use crate::wire::{Challenge, MixingKind, MixingLeafOpening, Receipt, RecurrentOp
 pub(crate) const RECURRENT_TOLERANCE: f64 = 1e-3;
 
 /// The attention pick of `challenge` a stage holding `layers` opens the
-/// region of: its first on a layer in `state_layers`.
+/// region of: its first turn position (at or after `position_start`) on a
+/// layer in `state_layers`.
 pub fn region_pick<'a>(
     challenge: &'a Challenge,
     layers: &Range<u32>,
     state_layers: &BTreeSet<u32>,
+    position_start: u32,
 ) -> Option<&'a AttentionPick> {
-    challenge
-        .attention
-        .iter()
-        .find(|p| layers.contains(&p.layer) && state_layers.contains(&p.layer))
+    challenge.attention.iter().find(|p| {
+        p.position >= position_start && layers.contains(&p.layer) && state_layers.contains(&p.layer)
+    })
 }
 
 /// Checks that `opening` is the region of `pick`, and every leaf against
@@ -209,6 +210,7 @@ fn opened_region(opening: &RecurrentOpening, residual_len: usize) -> Result<Glue
         layer: opening.layer,
         residual: vec![0.0; residual_len * n],
         positions,
+        tokens: None,
         inputs,
     })
 }
@@ -240,9 +242,32 @@ pub fn check_region(
     let eval_seconds = started.elapsed().as_secs_f64();
     let computed = Computed::new(&output, opening.layer);
     let mut verdicts = Verdicts::default();
+    let mut attn_outputs = BTreeSet::new();
+    for desc in &output.attention {
+        match desc {
+            Ok(layout) if layout.layer == opening.layer => {
+                attn_outputs.insert(layout.output);
+            }
+            Ok(_) => {}
+            Err(reason) => {
+                verdicts.inconsistent(format!("attention in recurrent layer: {reason}"));
+            }
+        }
+    }
+    let expected_outputs: BTreeSet<u32> = output
+        .tensors
+        .iter()
+        .filter(|t| t.layer == opening.layer && t.kind == TensorKind::MixingOutput)
+        .map(|t| t.index)
+        .collect();
     let n = request.positions.len();
     for (col, leaf) in opening.leaves[..n].iter().enumerate() {
+        let mut checked = BTreeSet::new();
         for out in leaf.mixing.iter().filter(|t| t.kind == MixingKind::Output) {
+            if attn_outputs.contains(&out.index) {
+                continue;
+            }
+            checked.insert(out.index);
             let what = format!("position {}: mixing output {}", leaf.position, out.index);
             let reference = computed
                 .get(TensorKind::MixingOutput, out.index)
@@ -252,6 +277,12 @@ pub fn check_region(
                 _ => f64::INFINITY,
             };
             verdicts.add_within("recurrent outputs", &what, error, RECURRENT_TOLERANCE);
+        }
+        for &missing in expected_outputs.difference(&checked) {
+            verdicts.inconsistent(format!(
+                "position {}: mixing output {missing} is not opened",
+                leaf.position
+            ));
         }
     }
     let states = |leaf: &MixingLeafOpening| -> Result<Vec<(u32, Vec<f32>)>> {

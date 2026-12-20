@@ -19,6 +19,7 @@ pub const RECEIPT_TENSOR_SELECTION_SCORES: i32 = TensorKind::SelectionScores as 
 pub const RECEIPT_TENSOR_LOGITS: i32 = TensorKind::Logits as i32;
 pub const RECEIPT_TENSOR_MIXING_STATE: i32 = TensorKind::MixingState as i32;
 pub const RECEIPT_TENSOR_MIXING_STATE_OUT: i32 = TensorKind::MixingStateOut as i32;
+pub const RECEIPT_TENSOR_CROSS_RESIDUAL: i32 = TensorKind::CrossResidual as i32;
 
 pub const RECEIPT_TENSOR_ROUTER: i32 = TensorFlag::Router as i32;
 

@@ -118,6 +118,13 @@ pub struct StageModel {
     pub(crate) media: Option<MediaProjector>,
 }
 
+/// Observed occupancy and capacity of the same native shared attention pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedKvUsage {
+    pub used_cells: u64,
+    pub total_cells: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemOneReadSlot {
     pub canvas_position: u32,
@@ -293,6 +300,31 @@ impl StageModel {
             .then(|| unsafe { skippy_ffi::skippy_model_kv_pool_cells(self.inner.raw) })
     }
 
+    /// Observe aggregate occupancy across the loaded model's unified attention pools.
+    ///
+    /// # Safety
+    /// The caller must serialize this read with inference and all other
+    /// operations that mutate the model's attention memory.
+    pub unsafe fn shared_kv_usage(&self) -> Option<SharedKvUsage> {
+        if !self.has_native_model() {
+            return None;
+        }
+        let mut used_cells = 0;
+        let mut total_cells = 0;
+        // SAFETY: The caller serializes memory access; the model and outputs are live.
+        let observed = unsafe {
+            skippy_ffi::skippy_model_shared_kv_usage(
+                self.inner.raw,
+                &mut used_cells,
+                &mut total_cells,
+            )
+        };
+        (observed && total_cells > 0 && used_cells <= total_cells).then_some(SharedKvUsage {
+            used_cells,
+            total_cells,
+        })
+    }
+
     /// Keeps freed recurrent checkpoint buffers for later saves, up to
     /// `max_bytes`, and allocates all of them now. Returns the bytes
     /// then held for reuse: none for the dummy model or without recurrent memory.
@@ -409,6 +441,38 @@ impl StageModel {
             .ok()
     }
 
+    /// Executed layer visits for a looped model (e.g. `inkling2_loop`), or
+    /// `None` when the model does not loop its core layers.
+    pub fn executed_layer_visits(&self) -> Option<u32> {
+        if self.inner.raw.is_null() {
+            return None;
+        }
+        let model: *const skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
+        if model.is_null() {
+            return None;
+        }
+        let arch = unsafe { skippy_ffi::llama_model_meta_val_str(model, "general.architecture") }?;
+        let meta_u32 = |suffix: &str| -> Option<u32> {
+            let key = format!("{arch}.{suffix}");
+            unsafe { skippy_ffi::llama_model_meta_val_str(model, &key) }?
+                .parse()
+                .ok()
+        };
+        let blocks = meta_u32("block_count")?;
+        let core_start = meta_u32("loop.start")?;
+        let core_end = meta_u32("loop.end")?;
+        let passes = meta_u32("loop.count")?;
+        let varying =
+            unsafe { skippy_ffi::llama_model_meta_val_str(model, &format!("{arch}.loop.varying")) }
+                .is_some_and(|v| v == "true" || v == "1");
+        let min_passes = if varying { 1 } else { 2 };
+        if passes < min_passes || core_start == 0 || core_start >= core_end || core_end > blocks {
+            return None;
+        }
+        blocks.checked_add((passes - 1).checked_mul(core_end - core_start)?)
+    }
+
     /// A loaded causal graph can read next-token scores without sampling.
     /// This is independent of whether this worker owns the terminal head.
     pub fn supports_causal_readout(&self) -> bool {
@@ -451,6 +515,47 @@ impl StageModel {
 
     pub(crate) fn source_gguf(&self) -> Option<&Path> {
         self.inner.source_gguf.as_deref()
+    }
+
+    pub fn open_for_receipt_audit(
+        path: impl AsRef<Path>,
+        config: &RuntimeConfig,
+        resident_tensors: &[&str],
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        skippy_model_ref::validate_gguf_model_path(path).map_err(anyhow::Error::msg)?;
+        let source_gguf = std::path::absolute(path)?;
+        clear_last_native_error();
+        let c_path = path_to_cstring(&source_gguf, "model path")?;
+        let raw_config = config.as_raw()?;
+        let c_names: Vec<CString> = resident_tensors
+            .iter()
+            .map(|name| CString::new(*name).map_err(|e| anyhow!("invalid tensor name: {e}")))
+            .collect::<Result<_>>()?;
+        let name_ptrs: Vec<*const std::ffi::c_char> = c_names.iter().map(|s| s.as_ptr()).collect();
+        let mut raw = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let status = unsafe {
+            native_call!(skippy_model_open_for_receipt_audit(
+                c_path.as_ptr(),
+                &raw_config.raw,
+                if name_ptrs.is_empty() {
+                    ptr::null()
+                } else {
+                    name_ptrs.as_ptr()
+                },
+                name_ptrs.len(),
+                &mut raw,
+                &mut error,
+            ))
+        };
+        ensure_ok(status, error).map_err(with_last_native_error)?;
+        Self::from_opened_raw(
+            raw,
+            Some(source_gguf),
+            config,
+            "skippy_model_open_for_receipt_audit returned a null handle",
+        )
     }
 
     fn open_path_with_optional_event_queue(

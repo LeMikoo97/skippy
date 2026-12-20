@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::frontend::iteration_scheduler::command_waits::CoalesceWork;
 
 fn worker(commands: std_mpsc::Receiver<SchedulerCommand>) -> SchedulerWorker {
     SchedulerWorker {
@@ -93,6 +94,38 @@ fn nonempty_direct_batch_collects_queued_commands_to_its_target() {
 }
 
 #[test]
+fn coalesce_uses_active_prefill_wait_while_scheduled_request_runs() {
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    worker.active_runtime_sessions = 1;
+    let (reply, _events) = std_mpsc::channel();
+    worker.submit(ScheduledRequest {
+        id: "scheduled".into(),
+        priority: 0,
+        prompt_tokens: vec![1, 2],
+        max_tokens: 4,
+        sampling: None,
+        chat_sampling_metadata: None,
+        generated_tokens: vec![3],
+        runtime_configured: true,
+        retain_runtime: true,
+        reply,
+    });
+    worker
+        .direct_iterations
+        .push_back(tests::direct_iteration("prompt-1", 64));
+    commands
+        .send(SchedulerCommand::ExecuteIteration(Box::new(
+            tests::direct_iteration("prompt-2", 64),
+        )))
+        .unwrap();
+
+    assert!(worker.coalesce_direct_iterations());
+    assert_eq!(worker.direct_iterations.len(), 1);
+    assert_eq!(worker.direct_iterations[0].session_id, "prompt-1");
+}
+
+#[test]
 fn planned_work_reaches_runtime_admission_without_coalescing_an_empty_direct_queue() {
     let (commands, receiver) = std_mpsc::channel();
     let mut worker = worker(receiver);
@@ -126,4 +159,205 @@ fn planned_work_reaches_runtime_admission_without_coalescing_an_empty_direct_que
     assert!(worker.requests.is_empty());
     assert!(worker.direct_iterations.is_empty());
     assert!(!worker.last_served_direct);
+}
+
+#[test]
+fn coalesce_preserves_cold_wave_while_scheduled_request_is_prefilling() {
+    for kind in [
+        skippy_protocol::BatchPolicyKind::ArrivalOrder,
+        skippy_protocol::BatchPolicyKind::PromptOrder,
+    ] {
+        let (commands, receiver) = std_mpsc::channel();
+        let mut worker = worker(receiver);
+        worker.active_runtime_sessions = 1;
+        let config = skippy_protocol::BatchConfig {
+            policy: Some(kind),
+            ..Default::default()
+        };
+        worker.batch_policy = batch_policy(
+            kind,
+            BatchTuning::resolve(BatchPlatform::Other, &config, None),
+        );
+        let (reply, _events) = std_mpsc::channel();
+        worker.submit(ScheduledRequest {
+            id: "scheduled-prefill".into(),
+            priority: 0,
+            prompt_tokens: vec![1, 2],
+            max_tokens: 4,
+            sampling: None,
+            chat_sampling_metadata: None,
+            generated_tokens: Vec::new(),
+            runtime_configured: false,
+            retain_runtime: false,
+            reply,
+        });
+        worker
+            .direct_iterations
+            .push_back(tests::direct_iteration("prompt-1", 64));
+        commands
+            .send(SchedulerCommand::ExecuteIteration(Box::new(
+                tests::direct_iteration("prompt-2", 64),
+            )))
+            .unwrap();
+
+        assert!(worker.coalesce_direct_iterations_with(
+            |rx, _| {
+                (
+                    rx.try_recv()
+                        .map_err(|_| std_mpsc::RecvTimeoutError::Timeout),
+                    Duration::ZERO,
+                )
+            },
+            |worker, command| {
+                worker.handle_command(command);
+                CoalesceWork::default()
+            },
+        ));
+        assert_eq!(worker.direct_iterations.len(), 2);
+        assert_eq!(worker.direct_iterations[1].session_id, "prompt-2");
+    }
+}
+
+#[test]
+fn coalesce_excludes_single_inline_runtime_work_and_bounds_additional_work() {
+    // A single inline runtime operation exceeding the 2 ms coalesce window
+    // must not exhaust the remaining idle budget before the follower arrives.
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    worker.active_runtime_sessions = 2;
+    let _generating = DirectSession::enter(&worker.direct_sessions, DirectRole::Generating);
+    let mut first = tests::direct_iteration("first", 1);
+    first.work = IterationWork::Generation;
+    worker.direct_iterations.push_back(first);
+
+    let (op1, res1) = runtime_operation("save-prefix-1", |_| Ok(()));
+    commands
+        .send(SchedulerCommand::ExecuteRuntime(op1))
+        .unwrap();
+    commands
+        .send(SchedulerCommand::ExecuteIteration(Box::new(
+            tests::direct_iteration("second", 7),
+        )))
+        .unwrap();
+
+    assert!(worker.coalesce_direct_iterations_with(
+        |rx, _| {
+            (
+                rx.try_recv()
+                    .map_err(|_| std_mpsc::RecvTimeoutError::Timeout),
+                Duration::from_micros(100),
+            )
+        },
+        |worker, command| {
+            let is_runtime = matches!(command, SchedulerCommand::ExecuteRuntime(_));
+            worker.handle_command(command);
+            let runtime_time = is_runtime.then(|| Duration::from_millis(6));
+            CoalesceWork {
+                elapsed: runtime_time.unwrap_or_default(),
+                first_runtime_operation: runtime_time,
+            }
+        },
+    ));
+    res1.recv().unwrap().unwrap();
+    assert_eq!(worker.direct_iterations.len(), 2);
+    assert_eq!(worker.direct_iterations[1].session_id, "second");
+
+    // Additional inline runtime operations beyond the first are charged to the
+    // remaining budget so a burst cannot extend the wait without limit.
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = self::worker(receiver);
+    worker.active_runtime_sessions = 2;
+    let _generating = DirectSession::enter(&worker.direct_sessions, DirectRole::Generating);
+    let mut first = tests::direct_iteration("first", 1);
+    first.work = IterationWork::Generation;
+    worker.direct_iterations.push_back(first);
+
+    let (op1, res1) = runtime_operation("save-prefix-1", |_| Ok(()));
+    let (op2, res2) = runtime_operation("save-prefix-2", |_| Ok(()));
+    let (op3, _res3) = runtime_operation("save-prefix-3", |_| Ok(()));
+    commands
+        .send(SchedulerCommand::ExecuteRuntime(op1))
+        .unwrap();
+    commands
+        .send(SchedulerCommand::ExecuteRuntime(op2))
+        .unwrap();
+    commands
+        .send(SchedulerCommand::ExecuteRuntime(op3))
+        .unwrap();
+    commands
+        .send(SchedulerCommand::ExecuteIteration(Box::new(
+            tests::direct_iteration("late", 7),
+        )))
+        .unwrap();
+
+    assert!(worker.coalesce_direct_iterations_with(
+        |rx, _| {
+            (
+                rx.try_recv()
+                    .map_err(|_| std_mpsc::RecvTimeoutError::Timeout),
+                Duration::ZERO,
+            )
+        },
+        |worker, command| {
+            let is_runtime = matches!(command, SchedulerCommand::ExecuteRuntime(_));
+            worker.handle_command(command);
+            let runtime_time = is_runtime.then(|| Duration::from_millis(3));
+            CoalesceWork {
+                elapsed: runtime_time.unwrap_or_default(),
+                first_runtime_operation: runtime_time,
+            }
+        },
+    ));
+    res1.recv().unwrap().unwrap();
+    res2.recv().unwrap().unwrap();
+    assert_eq!(worker.direct_iterations.len(), 1);
+    assert!(matches!(
+        worker.commands.try_recv(),
+        Ok(SchedulerCommand::ExecuteRuntime(op)) if op.label == "save-prefix-3"
+    ));
+    assert!(matches!(
+        worker.commands.try_recv(),
+        Ok(SchedulerCommand::ExecuteIteration(iteration)) if iteration.session_id == "late"
+    ));
+}
+
+#[test]
+fn coalesce_charges_handler_time_outside_the_first_runtime_operation() {
+    for exempt in [None, Some(Duration::from_millis(3))] {
+        let (commands, receiver) = std_mpsc::channel();
+        let mut worker = self::worker(receiver);
+        worker.active_runtime_sessions = 2;
+        let mut first = tests::direct_iteration("first", 1);
+        first.work = IterationWork::Generation;
+        worker.direct_iterations.push_back(first);
+        commands
+            .send(SchedulerCommand::Cancel("gone".into()))
+            .unwrap();
+        commands
+            .send(SchedulerCommand::ExecuteIteration(Box::new(
+                tests::direct_iteration("late", 7),
+            )))
+            .unwrap();
+
+        assert!(worker.coalesce_direct_iterations_with(
+            |rx, _| {
+                (
+                    rx.try_recv()
+                        .map_err(|_| std_mpsc::RecvTimeoutError::Timeout),
+                    Duration::ZERO,
+                )
+            },
+            |_, command| {
+                assert!(matches!(command, SchedulerCommand::Cancel(_)));
+                CoalesceWork {
+                    elapsed: Duration::from_millis(3) + exempt.unwrap_or_default(),
+                    first_runtime_operation: exempt,
+                }
+            },
+        ));
+        assert!(matches!(
+            worker.commands.try_recv(),
+            Ok(SchedulerCommand::ExecuteIteration(iteration)) if iteration.session_id == "late"
+        ));
+    }
 }

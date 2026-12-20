@@ -321,15 +321,51 @@ fn a_prefix_past_the_input_budget_gets_no_receipt() {
 }
 
 #[test]
-fn a_hybrid_stage_gives_no_receipt_for_a_cached_prefix() {
+fn a_hybrid_stage_commits_and_opens_a_cached_prefix() {
     let recorder = Recorder::new(1, STAGES[1].clone(), "cpu");
     recorder.set_recurrent(true);
+    // Turn 1: positions 0..2 across two ubatches, starting from zero state
     recorder.record_state(1, Some(b"state at 0"));
-    record(&recorder, ubatch(&[(1, 0), (1, 1)], &[0, 1], true));
+    record(&recorder, ubatch(&[(1, 0)], &[0], true));
+    record(&recorder, ubatch(&[(1, 1)], &[1], true));
     recorder.commit("r0", 1, TurnId::default(), 0..2).unwrap();
+    // Turn 2: positions 2..4 across two ubatches, continuing prefix 0..2
     recorder.record_state(1, Some(b"state at 2"));
-    let message = refused(&recorder, 2);
-    assert!(message.contains("recurrent state"), "{message}");
+    record(&recorder, ubatch(&[(1, 2)], &[2], true));
+    record(&recorder, ubatch(&[(1, 3)], &[3], true));
+    let c1 = recorder.commit("r1", 1, TurnId::default(), 2..4).unwrap();
+    assert_eq!(c1.prefix.as_ref().unwrap().positions, 2);
+    assert!(c1.recurrent_state.is_some());
+    // Turn 3: position 4, continuing prefix 0..4
+    recorder.record_state(1, Some(b"state at 4"));
+    record(&recorder, ubatch(&[(1, 4)], &[4], true));
+    let c2 = recorder.commit("r2", 1, TurnId::default(), 4..5).unwrap();
+    assert_eq!(c2.prefix.as_ref().unwrap().positions, 4);
+    assert!(c2.recurrent_state.is_some());
+
+    // Opening prefix position 1 (in Turn 1) replays from pos 0 with no seeded state,
+    // and prefix position 3 (in Turn 2) replays from Turn 2's checkpoint state at pos 2.
+    let replayer = FakeReplayer::for_stage(1);
+    let mut ch = challenge(&[(2, &[1, 3, 4])]);
+    ch.receipt_id = "r2".into();
+    let opened = recorder.open(&ch, &replayer).unwrap();
+    assert_eq!(opened.prefix.len(), 2);
+    assert_eq!(opened.prefix[0].position, 1);
+    assert_eq!(opened.prefix[1].position, 3);
+    let states = replayer.seed_states.borrow();
+    // Turn 3 replay + pos 3 checkpoint replay both carry their checkpoint states
+    assert!(
+        states
+            .iter()
+            .any(|s| s.as_deref() == Some(b"state at 4".as_slice()))
+    );
+    assert!(
+        states
+            .iter()
+            .any(|s| s.as_deref() == Some(b"state at 2".as_slice()))
+    );
+    // Pos 1 replay starts from pos 0 (zero initial state -> no seed)
+    assert!(states.iter().any(Option::is_none));
 }
 
 #[test]
