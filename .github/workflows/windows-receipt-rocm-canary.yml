@@ -1,0 +1,46 @@
+name: Windows ROCm receipt build canary
+
+on:
+  push:
+    branches: [canary/windows-rocm-receipts]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_BENCH_DEBUG: '0'
+  SCCACHE_GHA_ENABLED: 'true'
+  SKIPPY_REQUIRE_SCCACHE: '1'
+  SKIPPY_CUDA_ARCHITECTURE_MODE: release
+  SKIPPY_CI_SOURCE_REF: 5477c96c6945c57636e2379a273f686ea3421c06
+  SKIPPY_ARTIFACT_SCOPE: windows-rocm-canary
+  SKIPPY_CI_PROFILE: full
+
+jobs:
+  package:
+    name: Build and verify archive · Windows x64 ROCm
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SKIPPY_CI_SOURCE_REF }}
+          persist-credentials: false
+      - name: Verify candidate checkout
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SKIPPY_CI_SOURCE_REF) {
+            throw 'Checkout does not match the Windows ROCm candidate.'
+          }
+      - uses: ./.github/actions/ci-package
+        with:
+          runtime-id: windows-x86_64-rocm
+          host-id: windows-x86_64
+          build-cli: 'true'
+          setup-host: 'true'
+          smoke: artifact
+          windows-rocm: '7.2.0'
