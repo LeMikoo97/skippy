@@ -61,14 +61,23 @@ for arm, prompts in keys:
     tps = [r["decode_tps"] for r in rs if r["decode_tps"]]
     tok = sum(r["tokens"] for r in rs); dn = sum(r["draft_n"] or 0 for r in rs); da = sum(r["draft_accepted"] or 0 for r in rs)
     same = total = 0
+    # where a text leaves the off arm's: a late split is batch-shape rounding, an early one is a bug
+    first = []
     for f in texts.glob(f"{arm}.{prompts}.r*-*.txt"):
         ref = texts / f.name.replace(f"{arm}.", "off.", 1)
-        if ref.exists(): total += 1; same += f.read_text() == ref.read_text()
+        if not ref.exists(): continue
+        a, b = f.read_text(), ref.read_text()
+        total += 1; same += a == b
+        if a != b:
+            n = min(len(a), len(b))
+            first.append(next((i for i in range(n) if a[i] != b[i]), n))
     print("INKLING_ARM_SUMMARY " + json.dumps({"arm": arm, "prompts": prompts, "rounds": len(rs), "decode_tps": tps,
           "decode_tps_median": round(statistics.median(tps), 2) if tps else None,
           "acceptance": round(da / dn, 3) if dn else None,
           "drafted_per_token": round(dn / tok, 3) if tok else None, "accepted_per_token": round(da / tok, 3) if tok else None,
-          "texts_matching_off": f"{same}/{total}"}))
+          "texts_matching_off": f"{same}/{total}",
+          "first_diff_char_min": min(first) if first else None,
+          "first_diff_char_median": int(statistics.median(first)) if first else None}))
 PY
 tar -czf "$OUT/texts.tgz" -C "$OUT" texts 2>/dev/null
 log done
