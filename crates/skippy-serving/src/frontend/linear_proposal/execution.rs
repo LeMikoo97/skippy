@@ -19,6 +19,8 @@ pub(crate) struct LinearProposalExecution {
     pub(crate) position_after_verification: u64,
     pub(crate) canonical_position: u64,
     pub(crate) verification_elapsed_us: u64,
+    /// Time the committed tokens took to hand to the caller.
+    pub(crate) emit_elapsed_us: u64,
     pub(crate) repair_elapsed_us: u64,
     pub(crate) runtime_lock_wait_us: u64,
     pub(crate) runtime_lock_hold_us: u64,
@@ -81,6 +83,7 @@ impl StageOpenAiBackend {
             &queried.proposal.token_ids,
             &verify_inputs,
             cancellation,
+            &mut |_, _| {},
             on_token,
         )?
         else {
@@ -151,12 +154,15 @@ impl StageOpenAiBackend {
     /// Verifies `[current] + proposal_tokens` in one target forward, emits the
     /// committed prefix, and trims or retires the speculative suffix. `None`
     /// means the session was not at `base_position` and nothing ran.
+    /// `after_verify` gets the predictions and the commit decision before any
+    /// token is emitted, so the caller can queue work to run meanwhile.
     pub(crate) fn execute_local_linear_proposal_inner(
         &self,
         params: LinearProposalExecutionParams<'_>,
         proposal_tokens: &[i32],
         verify_inputs: &[i32],
         cancellation: Option<&skippy_inference_api::CancellationToken>,
+        after_verify: &mut dyn FnMut(&[i32], &NativeMtpVerifyWindowDecision),
         on_token: &mut (impl FnMut(i32) -> InferenceResult<TokenControl> + ?Sized),
     ) -> InferenceResult<Option<LinearProposalExecution>> {
         ensure_request_active(cancellation)?;
@@ -219,7 +225,9 @@ impl StageOpenAiBackend {
             )));
         }
         let verification_elapsed_us = elapsed_us(verify_timer);
+        after_verify(&predictions, &decision);
 
+        let emit_timer = Instant::now();
         let mut committed_tokens = Vec::with_capacity(decision.commit_count);
         let mut reached_stop = false;
         let mut callback_error = None;
@@ -241,6 +249,7 @@ impl StageOpenAiBackend {
                 }
             }
         }
+        let emit_elapsed_us = elapsed_us(emit_timer);
         let canonical_position = params
             .base_position
             .checked_add(
@@ -280,6 +289,7 @@ impl StageOpenAiBackend {
             position_after_verification,
             canonical_position,
             verification_elapsed_us,
+            emit_elapsed_us,
             repair_elapsed_us: repair.elapsed_us,
             runtime_lock_wait_us: verification_lock_wait_us
                 .saturating_add(repair.runtime_lock_wait_us),

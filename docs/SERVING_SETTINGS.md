@@ -346,7 +346,22 @@ to measured verify cost and acceptance, up to `--dflash-max-tokens`;
 request asks its draft for no more than the block the draft returns;
 `SKIPPY_DFLASH_LEARN_BLOCK=0` is the off switch. `SKIPPY_DFLASH_TRACE=<file>`
 appends one line per decode step of every DFlash request, with what the step
-drafted, accepted and cost. DSpark
+drafted, accepted and cost.
+
+A draft that scores its tokens (DFlash2) is verified by its own confidence:
+each block is drafted whole, and the target verifies the anchor plus the
+prefix of drafts expected to commit the most tokens per unit of measured
+time, where the chance of each draft is learned from how often drafts of
+that confidence and depth were accepted. Windows come in three sizes (half
+the block, three quarters, all of it), which with the plain step are the
+shapes a speculative context keeps a graph for;
+`SKIPPY_DFLASH_ROW_LADDER=0` allows every size. Drafting goes on until the
+expected advantages of about the last fifty blocks over plain steps sum to a
+loss, and then stops for 8 to 64 tokens at a time; `SKIPPY_DFLASH_DRAFT_GATE=0`
+drafts on every step, and `SKIPPY_DFLASH_CHOOSER=0` returns to pausing on
+the measured rate of the steps that drafted. The next block is drafted while
+the tokens of a step are emitted; `SKIPPY_DFLASH_DRAFT_OVERLAP=0` drafts it
+at the start of its own step. DSpark
 drafts (DFlash with a Markov head) run the same way. LiliCorr drafts are rejected
 unless `SKIPPY_DFLASH_LILICORR_HEADLESS=1`, which runs one as plain DFlash without
 its correlation head. An explicit `--dflash-max-tokens` requires

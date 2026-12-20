@@ -11,6 +11,7 @@ use std::time::Instant;
 use skippy_inference_api::{InferenceError, InferenceResult};
 
 use crate::frontend::generation::{LocalGeneration, StageOpenAiBackend, TokenControl};
+use crate::frontend::iteration_scheduler::PendingRuntime;
 use crate::frontend::linear_proposal::{LinearProposalExecution, LinearProposalExecutionParams};
 use crate::frontend::speculative::InferenceSpeculativeStats;
 use crate::frontend::util::openai_backend_error;
@@ -74,9 +75,32 @@ fn trace_step(line: impl FnOnce() -> String) {
     }
 }
 
+/// Whether the next block is drafted while the tokens just decoded are handed
+/// to the caller, instead of after. `SKIPPY_DFLASH_DRAFT_OVERLAP=0` drafts
+/// each block at the start of its own step.
+fn draft_overlap_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("SKIPPY_DFLASH_DRAFT_OVERLAP").ok().as_deref() != Some("0"))
+}
+
+/// The draft decision for the step that starts at `anchor`, taken while the
+/// step before it emitted its tokens, and the block if one was started.
+struct NextDraft {
+    anchor: i32,
+    position: u64,
+    limit: usize,
+    started: Instant,
+    /// Time the tokens of the step before took to emit, when it measured it.
+    emit_micros: Option<f64>,
+    /// `None` when the step decodes plainly.
+    block: Option<PendingRuntime<Option<skippy_runtime::DFlashProposal>>>,
+}
+
 /// Request-local DFlash bounds and counters.
 pub(super) struct DFlashDecodeState {
     max_draft_tokens: usize,
+    next_draft: Option<NextDraft>,
     backoff: DFlashBackoff,
     adaptive: Option<AdaptiveBlocks>,
     /// Sizes each window after its block is drafted. Never set together with
@@ -260,6 +284,7 @@ impl DFlashDecodeState {
         let sizing = window_sizing();
         (speculation_admitted && !generation_hooks_active).then(|| Self {
             max_draft_tokens: dflash.max_draft_tokens.unwrap_or(usize::MAX),
+            next_draft: None,
             backoff: DFlashBackoff::default(),
             adaptive: (sizing == WindowSizing::BlockLength)
                 .then(|| AdaptiveBlocks::new(dflash.draft_model_path.clone())),
@@ -366,6 +391,123 @@ impl StageOpenAiBackend {
         Ok(dflash.capped_to_batch(batch_size))
     }
 
+    /// Decides, as soon as a step has its tokens, whether the step after it
+    /// drafts, and starts that block so it runs while the tokens are emitted.
+    /// `anchor` is the last token the step commits and `decoded_tokens` the
+    /// request's count with it. Does nothing unless the request weighs
+    /// drafting block by block: other requests decide at the start of a step.
+    fn decide_next_dflash_draft(
+        &self,
+        request: &LocalGeneration<'_>,
+        session_id: &str,
+        dflash: Option<&mut DFlashDecodeState>,
+        anchor: i32,
+        decoded_tokens: usize,
+    ) {
+        let Some(dflash) = dflash else {
+            return;
+        };
+        dflash.next_draft = None;
+        if !draft_overlap_enabled() {
+            return;
+        }
+        let Some(rows) = dflash.rows.as_mut().filter(|rows| rows.weighs_blocks()) else {
+            return;
+        };
+        let remaining = (request.max_tokens as usize).saturating_sub(decoded_tokens);
+        let limit = dflash_block_limit(dflash.max_draft_tokens, remaining);
+        let Some(position) = request
+            .prompt_token_ids
+            .len()
+            .saturating_sub(1)
+            .checked_add(decoded_tokens)
+            .and_then(|position| u64::try_from(position).ok())
+            .filter(|_| limit > 0)
+        else {
+            return;
+        };
+        let started = Instant::now();
+        let block = if rows.wants_draft() {
+            let owned_session_id = session_id.to_string();
+            // The target may still hold rows past the anchor that the step
+            // is about to trim; the draft drops its copies of them first.
+            match self
+                .iteration_scheduler
+                .start_runtime("dflash-propose", move |runtime| {
+                    runtime
+                        .dflash_propose_at(&owned_session_id, anchor, position, limit)
+                        .map_err(openai_backend_error)
+                }) {
+                Ok(block) => Some(block),
+                // The step that follows decides again and reports the error.
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        dflash.next_draft = Some(NextDraft {
+            anchor,
+            position,
+            limit,
+            started,
+            emit_micros: None,
+            block,
+        });
+    }
+
+    /// The plain-step form of [`Self::decide_next_dflash_draft`]: called with
+    /// the token a plain step decoded, before it is emitted.
+    pub(super) fn decide_dflash_draft_after_plain_step(
+        &self,
+        request: &LocalGeneration<'_>,
+        session_id: &str,
+        state: &mut DecodeState,
+    ) {
+        let (anchor, decoded_tokens) = (state.current, state.decoded_tokens);
+        self.decide_next_dflash_draft(
+            request,
+            session_id,
+            state.dflash.as_mut(),
+            anchor,
+            decoded_tokens,
+        );
+    }
+
+    /// The block for a step anchored at `anchor`, and the time it held the
+    /// request up: the one `decided` started, or else one drafted now.
+    fn dflash_block(
+        &self,
+        session_id: &str,
+        anchor: i32,
+        limit: usize,
+        decided: Option<NextDraft>,
+    ) -> InferenceResult<(Option<skippy_runtime::DFlashProposal>, f64)> {
+        let started = Instant::now();
+        if let Some(next) = decided
+            && let Some(block) = next.block
+        {
+            // The block ran beside the emit: only the rest of it held this
+            // request up.
+            let emit_micros = next
+                .emit_micros
+                .unwrap_or_else(|| next.started.elapsed().as_secs_f64() * 1_000_000.0);
+            let proposal = block.wait()?;
+            let compute_micros = proposal
+                .as_ref()
+                .map_or(0.0, |proposal| proposal.proposal_compute_us as f64);
+            return Ok((proposal, (compute_micros - emit_micros).max(0.0)));
+        }
+        let owned_session_id = session_id.to_string();
+        let proposal =
+            self.iteration_scheduler
+                .execute_runtime("dflash-propose", move |runtime| {
+                    runtime
+                        .dflash_propose(&owned_session_id, anchor, limit)
+                        .map_err(openai_backend_error)
+                })?;
+        Ok((proposal, started.elapsed().as_secs_f64() * 1_000_000.0))
+    }
+
     /// Drafts one DFlash block and commits its verified prefix.
     ///
     /// Returns [`DFlashSpanProgress::NotUsed`] without advancing the session
@@ -398,23 +540,35 @@ impl StageOpenAiBackend {
         if let Some(adaptive) = dflash.adaptive.as_mut() {
             limit = adaptive.next_drafts(limit);
         }
+        // Prefill leaves the final prompt token undecoded; see the linear
+        // proposal path for the shared position contract.
+        let base_position = request
+            .prompt_token_ids
+            .len()
+            .saturating_sub(1)
+            .checked_add(state.decoded_tokens)
+            .and_then(|position| u64::try_from(position).ok())
+            .ok_or_else(|| InferenceError::backend("DFlash base position overflow"))?;
+        // The step before may have decided this one already, and started its
+        // block. A decision for another anchor is stale: its block is left
+        // to finish unread.
+        let decided = dflash.next_draft.take().filter(|next| {
+            next.anchor == state.current && next.position == base_position && next.limit == limit
+        });
+        let wants_draft = match &decided {
+            Some(next) => next.block.is_some(),
+            None => limit > 0 && dflash.rows.as_mut().is_none_or(|rows| rows.wants_draft()),
+        };
         // A block is drafted whole or not at all; its window is sized below.
-        if limit == 0 || dflash.rows.as_mut().is_some_and(|rows| !rows.wants_draft()) {
+        if limit == 0 || !wants_draft {
             trace_step(|| format!("serial chosen n={}", state.decoded_tokens));
             return Ok(DFlashSpanProgress::NotUsed);
         }
         let propose_started = Instant::now();
-        let owned_session_id = session_id.to_string();
-        let anchor = state.current;
-        let proposal =
-            self.iteration_scheduler
-                .execute_runtime("dflash-propose", move |runtime| {
-                    runtime
-                        .dflash_propose(&owned_session_id, anchor, limit)
-                        .map_err(openai_backend_error)
-                })?;
-        let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
+        let (proposal, draft_micros) =
+            self.dflash_block(session_id, state.current, limit, decided)?;
         let mut verify_drafts = None;
+        let mut advantage = None;
         if let Some(dflash) = state.dflash.as_mut() {
             dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
             dflash.stats.draft_blocks += usize::from(
@@ -431,6 +585,7 @@ impl StageOpenAiBackend {
                 rows.drafted(draft_micros);
                 let chosen = rows.rows_for(&proposal.confidences, proposal.tokens.len());
                 verify_drafts = Some(chosen.saturating_sub(1));
+                advantage = rows.last_advantage();
             }
         }
         let Some(mut proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty()) else {
@@ -442,13 +597,21 @@ impl StageOpenAiBackend {
             });
             return Ok(DFlashSpanProgress::NotUsed);
         };
+        let full_confidences = proposal
+            .confidences
+            .iter()
+            .map(|confidence| format!("{confidence:.3}"))
+            .collect::<Vec<_>>()
+            .join(",");
         if let Some(drafts) = verify_drafts {
             // No draft is worth a row: this token is a plain step.
             if drafts == 0 {
                 trace_step(|| {
                     format!(
-                        "serial no-rows n={} draft_us={draft_micros:.0}",
-                        state.decoded_tokens
+                        "serial no-rows n={} draft_us={draft_micros:.0} adv={:.3} conf={}",
+                        state.decoded_tokens,
+                        advantage.unwrap_or(f64::NAN),
+                        full_confidences
                     )
                 });
                 return Ok(DFlashSpanProgress::NotUsed);
@@ -459,18 +622,10 @@ impl StageOpenAiBackend {
             }
         }
 
-        // Prefill leaves the final prompt token undecoded; see the linear
-        // proposal path for the shared position contract.
-        let base_position = request
-            .prompt_token_ids
-            .len()
-            .saturating_sub(1)
-            .checked_add(state.decoded_tokens)
-            .and_then(|position| u64::try_from(position).ok())
-            .ok_or_else(|| InferenceError::backend("DFlash base position overflow"))?;
         let mut verify_inputs = Vec::with_capacity(proposal.tokens.len() + 1);
         verify_inputs.push(state.current);
         verify_inputs.extend_from_slice(&proposal.tokens);
+        let decoded_before = state.decoded_tokens;
         let Some(execution) = self.execute_local_linear_proposal_inner(
             LinearProposalExecutionParams {
                 request_id: request.ids.request_id,
@@ -487,11 +642,42 @@ impl StageOpenAiBackend {
             &proposal.tokens,
             &verify_inputs,
             request.cancellation,
+            &mut |predictions, decision| {
+                // The window's last committed token anchors the next block.
+                let Some(&anchor) = decision
+                    .commit_count
+                    .checked_sub(1)
+                    .and_then(|last| predictions.get(last))
+                else {
+                    return;
+                };
+                self.decide_next_dflash_draft(
+                    request,
+                    session_id,
+                    state.dflash.as_mut(),
+                    anchor,
+                    decoded_before + decision.commit_count,
+                );
+            },
             emit_token,
         )?
         else {
             return Ok(DFlashSpanProgress::NotUsed);
         };
+        // The repair of a window whose step started the next block waits for
+        // that block: its time is the draft's, already counted there.
+        let mut window_micros =
+            (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64;
+        if let Some(next) = state
+            .dflash
+            .as_mut()
+            .and_then(|dflash| dflash.next_draft.as_mut())
+        {
+            next.emit_micros = Some(execution.emit_elapsed_us as f64);
+            if next.block.is_some() {
+                window_micros = execution.verification_elapsed_us as f64;
+            }
+        }
         if let Some(dflash) = state.dflash.as_mut() {
             let accepted = record_window(
                 &mut dflash.stats,
@@ -502,13 +688,15 @@ impl StageOpenAiBackend {
             dflash.backoff.record_window(accepted);
             trace_step(|| {
                 format!(
-                    "window n={} pos={base_position} asked={limit} drafts={} accepted={accepted} committed={} draft_us={draft_micros:.0} verify_us={} repair_us={} span_us={}",
+                    "window n={} pos={base_position} asked={limit} drafts={} accepted={accepted} committed={} draft_us={draft_micros:.0} verify_us={} repair_us={} span_us={} emit_us={} adv={:.3} conf={full_confidences}",
                     state.decoded_tokens,
                     proposal.tokens.len(),
                     execution.committed_tokens.len(),
                     execution.verification_elapsed_us,
                     execution.repair_elapsed_us,
                     propose_started.elapsed().as_micros(),
+                    execution.emit_elapsed_us,
+                    advantage.unwrap_or(f64::NAN),
                 )
             });
             if let Some(adaptive) = dflash.adaptive.as_mut() {
@@ -523,7 +711,7 @@ impl StageOpenAiBackend {
             if let Some(rows) = dflash.rows.as_mut() {
                 rows.verified(
                     verify_inputs.len(),
-                    (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
+                    window_micros,
                     &proposal.confidences,
                     proposal.tokens.len(),
                     accepted,
@@ -636,6 +824,7 @@ mod tests {
     fn blocks_fit_the_target_batch_with_the_anchor() {
         let state = |max_draft_tokens| DFlashDecodeState {
             max_draft_tokens,
+            next_draft: None,
             backoff: DFlashBackoff::default(),
             adaptive: None,
             rows: None,
@@ -692,6 +881,7 @@ mod tests {
             position_after_verification: 0,
             canonical_position: 0,
             verification_elapsed_us: 2_000,
+            emit_elapsed_us: 0,
             repair_elapsed_us: 0,
             runtime_lock_wait_us: 0,
             runtime_lock_hold_us: 0,

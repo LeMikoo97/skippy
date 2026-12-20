@@ -1510,6 +1510,47 @@ impl IterationScheduler {
             InferenceError::backend(format!("iteration scheduler stopped: {error}"))
         })?
     }
+
+    /// Queues an operation like [`Self::execute_runtime`] and returns at
+    /// once, so the caller can work while it runs. Operations run in the
+    /// order they were queued.
+    pub(crate) fn start_runtime<T>(
+        &self,
+        label: &'static str,
+        operation: impl FnOnce(&mut RuntimeState) -> InferenceResult<T> + Send + 'static,
+    ) -> InferenceResult<PendingRuntime<T>>
+    where
+        T: Send + 'static,
+    {
+        let (operation, result) = runtime_operation(label, operation);
+        self.enqueue_command(
+            SchedulerCommand::ExecuteRuntime(operation),
+            WhenQueueFull::Wait {
+                deadline: None,
+                cancellation: None,
+            },
+        )?;
+        Ok(PendingRuntime { result })
+    }
+}
+
+/// The result of an operation queued with
+/// [`IterationScheduler::start_runtime`]. Dropping it leaves the operation
+/// to run and discards what it returns.
+pub(crate) struct PendingRuntime<T> {
+    result: std_mpsc::Receiver<InferenceResult<SchedulerRuntimeOutcome<T>>>,
+}
+
+impl<T> PendingRuntime<T> {
+    /// Waits for the operation and returns its value.
+    pub(crate) fn wait(self) -> InferenceResult<T> {
+        self.result
+            .recv()
+            .map_err(|error| {
+                InferenceError::backend(format!("iteration scheduler stopped: {error}"))
+            })?
+            .map(|outcome| outcome.value)
+    }
 }
 
 fn wait_for_cache_runtime<T>(

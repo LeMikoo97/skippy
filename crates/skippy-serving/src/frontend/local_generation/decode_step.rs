@@ -182,6 +182,7 @@ impl StageOpenAiBackend {
             token_attrs.insert("llama_stage.message_kind".to_string(), json!("DecodeToken"));
             self.emit_openai_phase("stage.openai_decode_token", token_timer, token_attrs);
         }
+        self.decide_dflash_draft_after_plain_step(request, session_id, state);
         emit_token(state.current)
     }
 
