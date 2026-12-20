@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 /// Positions tracked for per-position acceptance; longer blocks reuse the last.
 const MAX_TRACKED_POSITIONS: usize = 64;
 /// Weight kept per new observation by the decayed estimates.
-const DECAY: f64 = 0.97;
+pub(super) const DECAY: f64 = 0.97;
 /// Prior acceptance and its weight in pseudo-observations.
 const PRIOR_ACCEPTANCE: f64 = 0.6;
 const PRIOR_WEIGHT: f64 = 2.0;
@@ -27,7 +27,9 @@ const EXPLORE_STEP: usize = 2;
 pub(super) const MIN_SERIAL_SAMPLES: f64 = 2.0;
 /// Weight, in windows, a request gives the shared acceptance it starts from,
 /// so its own text dominates within a few windows.
-const SEED_ACCEPTANCE_WEIGHT: f64 = 4.0;
+pub(super) const SEED_ACCEPTANCE_WEIGHT: f64 = 4.0;
+/// Windows measured at one row count before their mean prices that count.
+const MIN_ROW_SAMPLES: f64 = 2.0;
 
 /// Whether DFlash block lengths adapt instead of using the configured maximum.
 /// On by default: on every machine measured, adaptive matched or beat the best
@@ -38,6 +40,34 @@ pub(super) fn adaptive_enabled() -> bool {
 
 fn adaptive_enabled_by(setting: Option<&str>) -> bool {
     setting != Some("0")
+}
+
+/// How a single-node request sizes its DFlash windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowSizing {
+    /// Every window drafts and verifies the configured maximum.
+    Fixed,
+    /// The block length is chosen before drafting, from acceptance by
+    /// position.
+    BlockLength,
+    /// A full block is drafted, then the rows to verify are chosen from the
+    /// draft's own confidence in each token.
+    VerifyRows,
+}
+
+/// The sizing `SKIPPY_DFLASH_ADAPTIVE` selects: `0` is [`WindowSizing::Fixed`],
+/// `block` is [`WindowSizing::BlockLength`], anything else, or nothing, is
+/// [`WindowSizing::VerifyRows`].
+pub(super) fn window_sizing() -> WindowSizing {
+    window_sizing_by(std::env::var("SKIPPY_DFLASH_ADAPTIVE").ok().as_deref())
+}
+
+fn window_sizing_by(setting: Option<&str>) -> WindowSizing {
+    match setting {
+        Some("0") => WindowSizing::Fixed,
+        Some("block") => WindowSizing::BlockLength,
+        _ => WindowSizing::VerifyRows,
+    }
 }
 
 /// Decayed least-squares fit of `time = intercept + slope * rows`, plus the
@@ -57,6 +87,8 @@ pub(super) struct BlockCost {
     draft_time_sum: f64,
     serial_weight: f64,
     serial_time_sum: f64,
+    /// Decayed weight and time sum of the windows seen at each row count.
+    by_rows: Vec<(f64, f64)>,
 }
 
 impl BlockCost {
@@ -70,7 +102,7 @@ impl BlockCost {
         self.serial_weight >= MIN_SERIAL_SAMPLES * DECAY.powi(2)
     }
 
-    fn serial_micros(&self) -> Option<f64> {
+    pub(super) fn serial_micros(&self) -> Option<f64> {
         self.serial_measured()
             .then(|| self.serial_time_sum / self.serial_weight)
     }
@@ -82,6 +114,32 @@ impl BlockCost {
         self.sum_time = self.sum_time * DECAY + micros;
         self.sum_rows_sq = self.sum_rows_sq * DECAY + rows * rows;
         self.sum_rows_time = self.sum_rows_time * DECAY + rows * micros;
+        let index = rows as usize;
+        if index <= MAX_TRACKED_POSITIONS {
+            if self.by_rows.len() <= index {
+                self.by_rows.resize(index + 1, (0.0, 0.0));
+            }
+            let (weight, time) = &mut self.by_rows[index];
+            *weight = *weight * DECAY + 1.0;
+            *time = *time * DECAY + micros;
+        }
+    }
+
+    /// Time of one target step over `rows` rows. One row is the measured
+    /// serial step. More rows are the mean of the windows measured at that
+    /// row count once there are a few, because the cost of a row falls as a
+    /// window grows and a line through every count misprices short windows;
+    /// counts not yet measured read the fitted line.
+    pub(super) fn step_micros(&self, rows: usize) -> Option<f64> {
+        if rows <= 1 {
+            return self.serial_micros().or_else(|| self.verify_micros(1));
+        }
+        match self.by_rows.get(rows) {
+            Some(&(weight, time)) if weight >= MIN_ROW_SAMPLES * DECAY.powi(2) => {
+                Some(time / weight)
+            }
+            _ => self.verify_micros(rows),
+        }
     }
 
     pub(super) fn observe_draft(&mut self, micros: f64) {
@@ -89,7 +147,7 @@ impl BlockCost {
         self.draft_time_sum = self.draft_time_sum * DECAY + micros;
     }
 
-    fn draft_micros(&self) -> f64 {
+    pub(super) fn draft_micros(&self) -> f64 {
         if self.draft_weight > 0.0 {
             self.draft_time_sum / self.draft_weight
         } else {
@@ -159,7 +217,7 @@ impl Acceptance {
         self
     }
 
-    fn conditional(&self, position: usize) -> f64 {
+    pub(super) fn conditional(&self, position: usize) -> f64 {
         let position = position.min(MAX_TRACKED_POSITIONS - 1);
         (self.accepted[position] / self.reached[position]).clamp(0.0, 1.0)
     }
@@ -300,6 +358,35 @@ mod tests {
             accepted: vec![p * 100.0; MAX_TRACKED_POSITIONS],
             reached: vec![100.0; MAX_TRACKED_POSITIONS],
         }
+    }
+
+    #[test]
+    fn the_setting_selects_how_windows_are_sized() {
+        assert_eq!(window_sizing_by(None), WindowSizing::VerifyRows);
+        assert_eq!(window_sizing_by(Some("1")), WindowSizing::VerifyRows);
+        assert_eq!(window_sizing_by(Some("block")), WindowSizing::BlockLength);
+        assert_eq!(window_sizing_by(Some("0")), WindowSizing::Fixed);
+    }
+
+    #[test]
+    fn measured_row_counts_price_themselves_and_others_read_the_fit() {
+        // A concave cost: the second row is dear, later rows are cheap.
+        let mut cost = BlockCost::default();
+        for _ in 0..4 {
+            cost.observe_verify(2, 21_000.0);
+            cost.observe_verify(8, 38_000.0);
+        }
+        cost.observe_verify(4, 99_000.0);
+        cost.observe_serial(16_000.0);
+        cost.observe_serial(16_000.0);
+
+        assert!((cost.step_micros(1).unwrap() - 16_000.0).abs() < 1e-6);
+        assert!((cost.step_micros(2).unwrap() - 21_000.0).abs() < 1e-6);
+        assert!((cost.step_micros(8).unwrap() - 38_000.0).abs() < 1e-6);
+        // One window at four rows is not enough to price four rows.
+        let fitted = cost.verify_micros(4).unwrap();
+        assert!((cost.step_micros(4).unwrap() - fitted).abs() < 1e-6);
+        assert!((cost.step_micros(6).unwrap() - cost.verify_micros(6).unwrap()).abs() < 1e-6);
     }
 
     #[test]

@@ -35,6 +35,16 @@ pub(crate) fn argmax_token(logits: &[f32]) -> Option<i32> {
     i32::try_from(index).ok()
 }
 
+/// One walk of a DFlash2 selector lattice.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LatticeWalk {
+    /// One token per draft position.
+    pub(crate) tokens: Vec<i32>,
+    /// The selector's probability for each token among its position's
+    /// candidates, given the token chosen before it.
+    pub(crate) confidences: Vec<f32>,
+}
+
 /// Walks a DFlash2 selector lattice and returns one token per draft position.
 ///
 /// `rows` holds the lattice rows for block positions `1..` in order, each at
@@ -46,9 +56,9 @@ pub(crate) fn walk_dflash2_lattice<'a>(
     rows: impl IntoIterator<Item = &'a [f32]>,
     top_k: usize,
     n_vocab: usize,
-) -> Vec<i32> {
+) -> LatticeWalk {
     let row_used = top_k + top_k * top_k;
-    let mut tokens = Vec::new();
+    let mut walk = LatticeWalk::default();
     let mut predecessor = 0usize;
     for row in rows {
         if top_k == 0 || row.len() < row_used {
@@ -61,9 +71,21 @@ pub(crate) fn walk_dflash2_lattice<'a>(
         let Some(token) = lattice_token(candidate, n_vocab) else {
             break;
         };
-        tokens.push(token);
+        walk.tokens.push(token);
+        walk.confidences.push(softmax_share(scores, predecessor));
     }
-    tokens
+    walk
+}
+
+/// The softmax probability of `scores[chosen]`, or 0 when it is not finite.
+fn softmax_share(scores: &[f32], chosen: usize) -> f32 {
+    let top = scores[chosen];
+    let total: f32 = scores.iter().map(|&score| (score - top).exp()).sum();
+    if total.is_finite() && total > 0.0 {
+        (1.0 / total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// The token id a lattice candidate names, truncated as upstream reads it, if
@@ -210,7 +232,22 @@ mod tests {
             1_000,
         );
 
-        assert_eq!(tokens, vec![200, 400, 500]);
+        assert_eq!(tokens.tokens, vec![200, 400, 500]);
+    }
+
+    #[test]
+    fn dflash2_walk_reports_each_token_s_share_of_its_candidates() {
+        // Scores ln(3) apart split 3:1; equal scores split evenly.
+        let split = 3.0f32.ln();
+        let first = lattice_row(&[100.0, 200.0], &[[0.0, split], [0.0, split]]);
+        let second = lattice_row(&[300.0, 400.0], &[[9.0, 9.0], [2.0, 2.0]]);
+
+        let walk = walk_dflash2_lattice([first.as_slice(), second.as_slice()], 2, 1_000);
+
+        assert_eq!(walk.tokens, vec![200, 300]);
+        assert!((walk.confidences[0] - 0.75).abs() < 1e-6);
+        assert!((walk.confidences[1] - 0.5).abs() < 1e-6);
+        assert_eq!(softmax_share(&[f32::NAN, 1.0], 0), 0.0);
     }
 
     #[test]
@@ -219,10 +256,14 @@ mod tests {
         let narrow = vec![1.0, 2.0, 3.0];
 
         assert_eq!(
-            walk_dflash2_lattice([first.as_slice(), narrow.as_slice()], 2, 1_000),
+            walk_dflash2_lattice([first.as_slice(), narrow.as_slice()], 2, 1_000).tokens,
             vec![7]
         );
-        assert!(walk_dflash2_lattice([first.as_slice()], 0, 1_000).is_empty());
+        assert!(
+            walk_dflash2_lattice([first.as_slice()], 0, 1_000)
+                .tokens
+                .is_empty()
+        );
     }
 
     #[test]
@@ -231,11 +272,16 @@ mod tests {
         for candidate in [-1.0, 1_000.0, f32::NAN, f32::INFINITY, 1e12] {
             let row = lattice_row(&[candidate, 3.0], &scores);
             assert!(
-                walk_dflash2_lattice([row.as_slice()], 2, 1_000).is_empty(),
+                walk_dflash2_lattice([row.as_slice()], 2, 1_000)
+                    .tokens
+                    .is_empty(),
                 "{candidate}"
             );
         }
         let last = lattice_row(&[999.0, 3.0], &scores);
-        assert_eq!(walk_dflash2_lattice([last.as_slice()], 2, 1_000), vec![999]);
+        assert_eq!(
+            walk_dflash2_lattice([last.as_slice()], 2, 1_000).tokens,
+            vec![999]
+        );
     }
 }
