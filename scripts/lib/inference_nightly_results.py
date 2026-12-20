@@ -68,7 +68,15 @@ def failure_outcome(directory, entry, sha):
 
 
 def read_configuration(root, entry, sha, run_id, attempt):
-    directory = root / f'inference-{entry["id"]}-{run_id}-{attempt}'
+    # On a failed-job rerun, GitHub retains the prior artifacts for legs it
+    # did not execute again. Use the newest evidence directory as a unit.
+    prefix = f'inference-{entry["id"]}-{run_id}-'
+    directory = root / f"{prefix}{attempt}"
+    for number in range(int(attempt), 0, -1):
+        candidate = root / f"{prefix}{number}"
+        if candidate.is_dir():
+            directory = candidate
+            break
     try:
         workload, rows = measurements(directory, entry, sha)
         return {"id": entry["configuration"], "workload": workload, "outcome": "passed", "metrics": rows}

@@ -31,15 +31,15 @@ index 8d710ed646eb00880f69437e5a2130d6ab423047..cd65095a5cca1baa93c540c1a1e4c465
  
  #endif // SKIPPY_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index fc60f2856487183d660ea16df927c6fd1204a3d0..108d50c48519c0f09fe9e85b641bf9b7a2f24db5 100644
+index 557ba51694839de1611ef2b33a7cce90437e8b84..108d50c48519c0f09fe9e85b641bf9b7a2f24db5 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
  
  #define SKIPPY_ABI_VERSION_MAJOR 0
  #define SKIPPY_ABI_VERSION_MINOR 1
--#define SKIPPY_ABI_VERSION_PATCH 91
-+#define SKIPPY_ABI_VERSION_PATCH 92
+-#define SKIPPY_ABI_VERSION_PATCH 73
++#define SKIPPY_ABI_VERSION_PATCH 74
  
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
@@ -144,7 +144,7 @@ index 0000000000000000000000000000000000000000..672d1da7dcf5e5f4e9881e46af1cc5f0
 +
 +#endif // SKIPPY_SYSTEM_ONE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 5d5d8a749cc8f3155e95c9a666d3be4215f3ee83..7e174b4d3e96ee60f91a6e515cc1dab22af53cf6 100644
+index 3ef703016283a8a3d0806019c4e9584a590ec380..7e174b4d3e96ee60f91a6e515cc1dab22af53cf6 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -100,6 +100,7 @@ add_library(llama
@@ -156,7 +156,7 @@ index 5d5d8a749cc8f3155e95c9a666d3be4215f3ee83..7e174b4d3e96ee60f91a6e515cc1dab2
              ${LLAMA_MODELS_SOURCES}
              )
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index 8f716fa94b7d5f39a9833bc2ae8fa5e751b6a290..95a845de0d09b3e36643c8612c0746c9e4ac1063 100644
+index 15c5c343bc42e295cb01a435d71b6d3b59096c3f..95a845de0d09b3e36643c8612c0746c9e4ac1063 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -47,6 +47,7 @@ uint64_t skippy_abi_features(void) {

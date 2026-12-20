@@ -21,31 +21,70 @@ fn deferred_suffix_split(
     (suffix_start, checkpoint)
 }
 
+/// Whether a repeat of this prompt has a checkpoint to resume from: the
+/// chat boundary (restored or just exported), a restored lookup prefix, or
+/// the exported prompt end. A lookup stops one token short of the sampled
+/// tail, so the full-prompt state could never match it; exporting one is
+/// then redundant.
+fn prompt_end_covered(
+    recurrent_cache_prefix_token_ids: Option<&[i32]>,
+    prefill_tokens: &[i32],
+    restored_prefill_tokens: usize,
+    exported_chat_prefix: bool,
+    exported_prompt_end: bool,
+) -> bool {
+    if exported_chat_prefix || exported_prompt_end {
+        return true;
+    }
+    restored_prefill_tokens >= prefill_tokens.len()
+        || recurrent_cache_prefix_token_ids.is_some_and(|checkpoint_tokens| {
+            !checkpoint_tokens.is_empty()
+                && checkpoint_tokens.len() <= prefill_tokens.len()
+                && prefill_tokens.starts_with(checkpoint_tokens)
+                && restored_prefill_tokens >= checkpoint_tokens.len()
+        })
+}
+
 /// The boundaries a deferred prefill checkpoints, in prompt order.
 ///
 /// Recurrent state resumes only at a checkpoint that is a whole prefix of the
 /// request, so each kind serves requests the others cannot: the chat boundary
 /// the next turn of the same conversation, the system boundary any request
-/// with the same system messages, and the shared grid a request sharing an
-/// earlier part without message boundaries. Every distinct one is kept. A
-/// boundary the cache would not record, being shorter than `min_tokens`, is not
-/// worth splitting the prefill for. Candidates earlier in the list name a
-/// boundary they share.
+/// with the same system messages, the shared grid a request sharing an
+/// earlier part without message boundaries, and the prompt end an identical
+/// repeat. Every distinct one is kept. A boundary the cache would not
+/// record, being shorter than `min_tokens`, is not worth splitting the
+/// prefill for. Candidates earlier in the list name a boundary they share.
+///
+/// The prompt end is the last token a lookup names, one short of the sampled
+/// tail; the full-prompt state after it could never match a repeat's lookup.
+/// It is kept only where the chat boundary does not already serve repeats.
 fn deferred_checkpoint_boundaries(
     candidates: [(Option<usize>, DeferredCheckpointKind); 3],
+    prompt_end: usize,
     restored_prefill_tokens: usize,
     prompt_token_count: usize,
     min_tokens: u64,
 ) -> Vec<(usize, DeferredCheckpointKind)> {
-    let valid = |boundary: &usize| {
-        *boundary > restored_prefill_tokens
-            && *boundary < prompt_token_count
-            && u64::try_from(*boundary).unwrap_or(u64::MAX) >= min_tokens
+    let recordable = |boundary: usize| {
+        boundary > restored_prefill_tokens
+            && boundary < prompt_token_count
+            && u64::try_from(boundary).unwrap_or(u64::MAX) >= min_tokens
     };
+    let [(chat, _), ..] = candidates;
     let mut boundaries: Vec<_> = candidates
         .into_iter()
-        .filter_map(|(boundary, kind)| boundary.filter(valid).map(|boundary| (boundary, kind)))
+        .filter_map(|(boundary, kind)| {
+            boundary
+                .filter(|&boundary| recordable(boundary))
+                .map(|boundary| (boundary, kind))
+        })
         .collect();
+    let chat_serves_repeats =
+        chat.is_some_and(|chat| chat <= restored_prefill_tokens || recordable(chat));
+    if !chat_serves_repeats && recordable(prompt_end) {
+        boundaries.push((prompt_end, DeferredCheckpointKind::PromptEnd));
+    }
     boundaries.sort_by_key(|&(boundary, _)| boundary);
     boundaries.dedup_by_key(|&mut (boundary, _)| boundary);
     boundaries
@@ -60,6 +99,8 @@ enum DeferredCheckpointKind {
     SystemPrefix,
     /// The stride grid's boundary before the prompt's tail.
     SharedGrid,
+    /// The last token a lookup of this prompt names; a repeat resumes here.
+    PromptEnd,
 }
 
 impl DeferredCheckpointKind {
@@ -68,6 +109,7 @@ impl DeferredCheckpointKind {
             Self::ChatPrefix => "chat_prefix",
             Self::SystemPrefix => "system_prefix",
             Self::SharedGrid => "shared_grid",
+            Self::PromptEnd => "prompt_end",
         }
     }
 
@@ -76,6 +118,16 @@ impl DeferredCheckpointKind {
             Self::ChatPrefix => "chat_prefix_checkpoint",
             Self::SystemPrefix => "system_prefix_checkpoint",
             Self::SharedGrid => "shared_prefill_checkpoint",
+            Self::PromptEnd => "prompt_end_checkpoint",
+        }
+    }
+
+    /// Boundaries shared between requests are durable checkpoints; the
+    /// prompt end is durable only where it is the shared checkpoint itself.
+    fn writes_through_l3(self, kv: Option<&KvStageIntegration>, boundary: usize) -> bool {
+        match self {
+            Self::PromptEnd => kv.is_some_and(|kv| kv.full_exact_state_writes_through_l3(boundary)),
+            Self::ChatPrefix | Self::SystemPrefix | Self::SharedGrid => true,
         }
     }
 }
@@ -332,6 +384,8 @@ impl StageOpenAiBackend {
             None,
         );
         let mut checkpoint_chunks = 0usize;
+        let mut exported_chat_prefix = false;
+        let mut exported_prompt_end = false;
         for (checkpoint, kind) in checkpoints {
             let Some(boundary) = deferred_suffix_split(
                 suffix_start,
@@ -371,7 +425,7 @@ impl StageOpenAiBackend {
                 request.prompt_token_ids[..boundary].to_vec(),
                 ExactStateCheckpoint {
                     decision_prefix: kind.decision_prefix(),
-                    write_through_l3: true,
+                    write_through_l3: kind.writes_through_l3(self.kv.as_deref(), boundary),
                     kv_export: ExactStateKvExport::Now,
                     turn_end: false,
                 },
@@ -380,6 +434,8 @@ impl StageOpenAiBackend {
                     .record
                     .resident_enqueued_checkpoints
                     .saturating_add(1);
+                exported_chat_prefix |= kind == DeferredCheckpointKind::ChatPrefix;
+                exported_prompt_end |= boundary == prefill_tokens.len();
             }
             suffix_start = boundary;
         }
@@ -428,6 +484,15 @@ impl StageOpenAiBackend {
             // full here, checkpoint capture stays optional and the
             // eviction is carried onto the first decode operation instead
             // so decode never starts without freeing headroom.
+            if prompt_end_covered(
+                request.recurrent_cache_prefix_token_ids,
+                prefill_tokens.as_ref(),
+                restored_prefill_tokens,
+                exported_chat_prefix,
+                exported_prompt_end,
+            ) {
+                return Ok(self.enqueue_decode_headroom(session_id, &mut outcome.record));
+            }
             return Ok(self.enqueue_final_exact_state_and_headroom(
                 session_id,
                 request.ids,
@@ -547,7 +612,7 @@ impl StageOpenAiBackend {
         attrs
     }
 
-    /// Queue the prompt-end exact-state recording and decode-batch headroom
+    /// Queue the full-prompt exact-state recording and decode-batch headroom
     /// eviction together as one detached scheduler operation. Returns `true`
     /// when resident decode-batch headroom could not be queued and must run
     /// with the session's first decode operation instead.
@@ -604,6 +669,37 @@ impl StageOpenAiBackend {
         frees_decode_batch && !queued
     }
 
+    /// Queue resident decode-batch headroom eviction alone when the prompt's
+    /// chat-prefix checkpoint already covers the reusable history. Returns
+    /// `true` when eviction could not be queued and must run with the first
+    /// decode operation.
+    pub(in crate::frontend::local_generation) fn enqueue_decode_headroom(
+        &self,
+        session_id: &str,
+        record: &mut KvRecordResult,
+    ) -> bool {
+        let Some(headroom) = self
+            .kv
+            .as_ref()
+            .filter(|kv| kv.records_resident_prefixes())
+            .map(|kv| self.decode_headroom_operation(Arc::clone(kv), session_id))
+        else {
+            return false;
+        };
+        let queued = self
+            .iteration_scheduler
+            .execute_runtime_detached("feature-decode-headroom", move |runtime| {
+                let _ = headroom(runtime);
+            })
+            .is_ok();
+        record.proactive_eviction_status = if queued {
+            "enqueued"
+        } else {
+            "deferred_to_decode"
+        };
+        !queued
+    }
+
     /// The recurrent checkpoints a deferred prefill exports, in prompt order.
     fn deferred_exact_checkpoints(
         &self,
@@ -653,6 +749,7 @@ impl StageOpenAiBackend {
                 (system_boundary, DeferredCheckpointKind::SystemPrefix),
                 (shared_boundary, DeferredCheckpointKind::SharedGrid),
             ],
+            prefill_tokens.len(),
             restored_prefill_tokens,
             prompt_tokens,
             kv.checkpoint_policy.min_tokens,
@@ -692,6 +789,9 @@ impl StageOpenAiBackend {
                     DeferredCheckpointKind::ChatPrefix => chat_checkpoint.take(),
                     DeferredCheckpointKind::SystemPrefix => system_checkpoint.take(),
                     DeferredCheckpointKind::SharedGrid => shared_checkpoint.take(),
+                    DeferredCheckpointKind::PromptEnd => {
+                        Some(kv.prefill_identity(&self.config, &base, 0, prefill_tokens))
+                    }
                 }
                 .map(|identity| (identity, kind))
             })
@@ -964,8 +1064,9 @@ fn deferred_suffix_split_respects_restore_and_prompt_boundaries() {
 #[cfg(test)]
 #[test]
 fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
-    use DeferredCheckpointKind::{ChatPrefix, SharedGrid, SystemPrefix};
+    use DeferredCheckpointKind::{ChatPrefix, PromptEnd, SharedGrid, SystemPrefix};
     let prompt = 10;
+    let prompt_end = 9;
     for (chat, system, shared, restored, expected) in [
         // The next turn needs the chat boundary, a new conversation with the
         // same system messages the system boundary, and others the grid.
@@ -985,6 +1086,7 @@ fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
         ),
         // A shared boundary is exported once, named by the earlier candidate.
         (Some(6), None, Some(6), 0, vec![(6, ChatPrefix)]),
+        (Some(9), None, None, 0, vec![(9, ChatPrefix)]),
         (
             Some(8),
             Some(4),
@@ -992,15 +1094,37 @@ fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
             0,
             vec![(4, SystemPrefix), (8, ChatPrefix)],
         ),
-        (None, None, Some(8), 0, vec![(8, SharedGrid)]),
+        // Without a chat boundary serving repeats, an identical repeat
+        // resumes from the last token its lookup names.
+        (
+            None,
+            None,
+            Some(8),
+            0,
+            vec![(8, SharedGrid), (9, PromptEnd)],
+        ),
+        (None, None, None, 0, vec![(9, PromptEnd)]),
+        (None, Some(9), None, 0, vec![(9, SystemPrefix)]),
         (Some(6), None, None, 0, vec![(6, ChatPrefix)]),
         // Restored, at the prompt end, or beyond it: not exported.
         (Some(4), Some(3), Some(8), 4, vec![(8, SharedGrid)]),
         (Some(6), None, Some(4), 4, vec![(6, ChatPrefix)]),
-        (Some(10), None, Some(8), 0, vec![(8, SharedGrid)]),
-        (Some(99), None, Some(8), 0, vec![(8, SharedGrid)]),
-        (Some(10), None, Some(4), 4, vec![]),
-        (None, None, None, 0, vec![]),
+        (
+            Some(10),
+            None,
+            Some(8),
+            0,
+            vec![(8, SharedGrid), (9, PromptEnd)],
+        ),
+        (
+            Some(99),
+            None,
+            Some(8),
+            0,
+            vec![(8, SharedGrid), (9, PromptEnd)],
+        ),
+        (Some(10), None, Some(4), 4, vec![(9, PromptEnd)]),
+        (None, None, None, 9, vec![]),
     ] {
         assert_eq!(
             deferred_checkpoint_boundaries(
@@ -1009,6 +1133,7 @@ fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
                     (system, SystemPrefix),
                     (shared, SharedGrid)
                 ],
+                prompt_end,
                 restored,
                 prompt,
                 0,
@@ -1022,19 +1147,36 @@ fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
 #[cfg(test)]
 #[test]
 fn deferred_checkpoints_skip_boundaries_the_cache_would_not_record() {
-    use DeferredCheckpointKind::{ChatPrefix, SharedGrid, SystemPrefix};
+    use DeferredCheckpointKind::{ChatPrefix, PromptEnd, SharedGrid, SystemPrefix};
+    for (chat, system, shared, expected) in [
+        (
+            (Some(300), ChatPrefix),
+            (Some(40), SystemPrefix),
+            (Some(256), SharedGrid),
+            vec![(256, SharedGrid), (300, ChatPrefix)],
+        ),
+        (
+            (None, ChatPrefix),
+            (Some(40), SystemPrefix),
+            (Some(256), SharedGrid),
+            vec![(256, SharedGrid), (399, PromptEnd)],
+        ),
+    ] {
+        assert_eq!(
+            deferred_checkpoint_boundaries([chat, system, shared], 399, 0, 400, 256),
+            expected,
+            "{chat:?} {system:?} {shared:?}"
+        );
+    }
     assert_eq!(
         deferred_checkpoint_boundaries(
-            [
-                (Some(300), ChatPrefix),
-                (Some(40), SystemPrefix),
-                (Some(256), SharedGrid)
-            ],
+            [(None, ChatPrefix), (None, SystemPrefix), (None, SharedGrid)],
+            199,
             0,
-            400,
+            200,
             256,
         ),
-        vec![(256, SharedGrid), (300, ChatPrefix)]
+        vec![]
     );
 }
 
@@ -1044,4 +1186,34 @@ fn deferred_exact_prefill_satisfies_the_recurrent_checkpoint_gate() {
     assert!(initial_recurrent_checkpoint_attempted(true, Some(42)));
     assert!(!initial_recurrent_checkpoint_attempted(true, None));
     assert!(initial_recurrent_checkpoint_attempted(false, None));
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_end_covered_by_export_or_restore() {
+    let prefill = [1, 2, 3, 4, 5, 6];
+    let chat = [1, 2, 3, 4];
+    for (candidate, restored, exported_chat, exported_prompt_end, expected) in [
+        (Some(chat.as_slice()), 0, true, false, true),
+        (Some(chat.as_slice()), 4, false, false, true),
+        (Some(chat.as_slice()), 6, false, false, true),
+        (Some(chat.as_slice()), 2, false, false, false),
+        (Some([1, 2, 9, 4].as_slice()), 4, false, false, false),
+        (None, 4, false, false, false),
+        (None, 0, false, true, true),
+        (None, prefill.len(), false, false, true),
+    ] {
+        assert_eq!(
+            prompt_end_covered(
+                candidate,
+                &prefill,
+                restored,
+                exported_chat,
+                exported_prompt_end
+            ),
+            expected,
+            "candidate {candidate:?} restored {restored} exported_chat {exported_chat} \
+             exported_prompt_end {exported_prompt_end}"
+        );
+    }
 }

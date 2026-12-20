@@ -149,7 +149,7 @@ index 347378e612fa754e1235ab1f5b25143de1d440f3..8f101e52f5f9676d917023d78eaefad8
  
      MODEL_ARCH.FLINT: [
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 12327b23993283d11bdb3fc5953c52d7de57f566..c36c211cf2f37ceac6599520eb81da15e3e56d76 100644
+index 3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7..c36c211cf2f37ceac6599520eb81da15e3e56d76 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -262,6 +262,14 @@ if (LLAMA_STAGE_BUILD_TESTS)

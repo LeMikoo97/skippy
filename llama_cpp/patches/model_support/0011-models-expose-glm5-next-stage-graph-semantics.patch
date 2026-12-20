@@ -12,7 +12,7 @@ Subject: [PATCH] models: expose glm5-next stage graph semantics
  5 files changed, 217 insertions(+), 8 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 8918bc6bc97adb8f03ca240c013fbfad4a1dd4c1..41fc936e93d78accb11bc0dc1a9447e3892d2852 100644
+index 2746e6bf87969a515b8f2bfb3994a3570073375c..41fc936e93d78accb11bc0dc1a9447e3892d2852 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -308,6 +308,17 @@ if (LLAMA_STAGE_BUILD_TESTS)

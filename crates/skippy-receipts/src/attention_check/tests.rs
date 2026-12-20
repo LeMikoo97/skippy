@@ -1,5 +1,6 @@
 use super::*;
 use crate::activation_rounding::Profile;
+use crate::attention::block_partial;
 use crate::attention::test_op::{context, exact, op, query, value};
 use crate::attention::{AttentionOp, OutputRotation, head_partials, q_rounding};
 use crate::wire::{MixingKind, TensorOpening};
@@ -97,15 +98,19 @@ fn check_transformed(
         ],
         matrices: Vec::new(),
         selections: Vec::new(),
+        skip_residuals: Vec::new(),
     };
     let layout = read_as(AttentionLayout {
         layer: 0,
+        kv_layer: 0,
         op: op.clone(),
         q_input: 0,
         k_store: 0,
         v_store: 1,
         output: 0,
         output_gate: Some(1),
+        bias_table: None,
+        sparse: None,
     });
     check_partials(&layout, &pick, &leaf, &opened)
         .unwrap()
@@ -221,9 +226,11 @@ mod asked_rows {
         };
         let head = OpenedHead {
             pick,
+            kv_layer: 1,
             head: 0,
             partials: Vec::new(),
             context: (0..100).collect(),
+            sparse: None,
             combine_error: 0.0,
         };
         let blocks = BlockChallenge {
@@ -289,6 +296,37 @@ mod asked_rows {
         let (turn, blocks, heads, mut rows) = asked();
         rows.receipt_id = "another".into();
         assert!(verify_answer(&turn.receipt, &blocks, &heads, &rows).is_err());
+    }
+
+    #[test]
+    fn shared_indexer_layer_rows_are_required_alongside_kv_rows() {
+        use crate::attention_check::OpenedSparse;
+
+        let (turn, blocks, mut heads, mut rows) = asked();
+        heads[0].sparse = Some(OpenedSparse {
+            indexer_layer: 0,
+            threshold: Some(0.5),
+            masks: vec![0, 1],
+            q: Vec::new(),
+            w: Vec::new(),
+        });
+        // Missing stage 0's indexer rows is the node's fault.
+        let err = verify_answer(&turn.receipt, &blocks, &heads, &rows).unwrap_err();
+        assert!(NodeFault::find(&err).is_some(), "{err:#}");
+
+        // Supplying stage 0's indexer rows for block 1 (64..100) satisfies verify_answer.
+        rows.stages[0].rows = (64..100)
+            .map(|position| RowOpening {
+                position,
+                layer: 0,
+                stored: Vec::new(),
+                proof: RowProof::Turn {
+                    rest: String::new(),
+                    path: Vec::new(),
+                },
+            })
+            .collect();
+        verify_answer(&turn.receipt, &blocks, &heads, &rows).unwrap();
     }
 }
 
@@ -361,4 +399,209 @@ fn a_partial_no_block_can_give_is_refused() {
             "block {block}, sum {sum}"
         );
     }
+}
+
+#[test]
+fn sparse_top_k_attention_passes_honest_and_catches_forged_selection() {
+    use crate::attention::opening::{SparseSelection, encode_u64};
+    use crate::attention::{SparseIndexer, head_partials_masked};
+    use crate::ggml_types::GGML_F16;
+    use crate::node_fault::NodeFault;
+
+    let op = op();
+    let n_pos = 150u32; // 3 blocks: 64, 64, 22
+    let top_k = 10u32;
+    let rows = context(&op, n_pos);
+    let q = query(&op);
+    let head = 1usize;
+
+    let sparse = SparseIndexer {
+        top_k,
+        indexer_layer: 0,
+        n_head: 2,
+        head_dim: 4,
+        q_input: 1,
+        w_input: 2,
+        k_store: 2,
+    };
+    let iq: Vec<f32> = (0..sparse.n_head * sparse.head_dim)
+        .map(|i| 0.5 + value(5000 + i as u64).abs())
+        .collect();
+    let iw: Vec<f32> = (0..sparse.n_head)
+        .map(|i| 0.5 + value(6000 + i as u64).abs())
+        .collect();
+
+    // Score positions using deterministic indexer keys; make block 1 have all
+    // negative keys (score 0) while blocks 0 and 2 have positive scores so
+    // block 1 is completely empty (mask == 0) in the top-10 selection.
+    let mut ik_keys_f32: Vec<Vec<f32>> = Vec::with_capacity(n_pos as usize);
+    let mut ik_keys_f64: Vec<Vec<f64>> = Vec::with_capacity(n_pos as usize);
+    for pos in 0..n_pos {
+        let k_f32: Vec<f32> = (0..sparse.head_dim)
+            .map(|d| {
+                let raw = value(7000 + u64::from(pos) * 17 + d as u64);
+                let v = if (64..128).contains(&pos) {
+                    -raw.abs() - 1.0
+                } else {
+                    raw + 0.5
+                };
+                half::f16::from_f32(v).to_f32()
+            })
+            .collect();
+        ik_keys_f64.push(k_f32.iter().map(|&x| f64::from(x)).collect());
+        ik_keys_f32.push(k_f32);
+    }
+    let (threshold, masks) = sparse.select_blocks(&iq, &iw, &ik_keys_f64);
+    assert!(threshold.is_some());
+    assert_eq!(masks.len(), 3);
+    assert_eq!(masks[1], 0, "middle block should be empty");
+    assert_eq!(masks.iter().map(|m| m.count_ones()).sum::<u32>(), top_k);
+
+    let partials = head_partials_masked(&op, head, n_pos - 1, &q, None, &rows, &masks).unwrap();
+    let combined = combine(&op, head, &partials).unwrap();
+    let mut output = vec![0.0f32; op.n_head * op.head_dim_v];
+    for (d, &v) in combined.iter().enumerate() {
+        output[head * op.head_dim_v + d] = v as f32;
+    }
+
+    let layout = AttentionLayout {
+        layer: 0,
+        kv_layer: 0,
+        op: op.clone(),
+        q_input: 0,
+        k_store: 0,
+        v_store: 1,
+        output: 0,
+        output_gate: None,
+        bias_table: None,
+        sparse: Some(sparse),
+    };
+    let pick = AttentionPick {
+        position: n_pos - 1,
+        layer: 0,
+        head_draw: head as u32,
+    };
+    let block_pick = BlockPick {
+        position: n_pos - 1,
+        layer: 0,
+        blocks: vec![0, 1, 2],
+    };
+    let leaf = LeafOpening {
+        position: n_pos - 1,
+        residual_in: String::new(),
+        residual_out: None,
+        residual_in_path: Vec::new(),
+        mixing_path: Vec::new(),
+        residual_out_path: Vec::new(),
+        mixing: vec![
+            f32_opening(MixingKind::Input, 0, &q),
+            f32_opening(MixingKind::Input, 1, &iq),
+            f32_opening(MixingKind::Input, 2, &iw),
+            f32_opening(MixingKind::Output, 0, &output),
+        ],
+        matrices: Vec::new(),
+        selections: Vec::new(),
+        skip_residuals: Vec::new(),
+    };
+    let opened = AttentionPartials::new_sparse(
+        &pick,
+        head as u32,
+        &partials,
+        SparseSelection {
+            threshold,
+            masks: encode_u64(&masks),
+            shared_indexer: None,
+        },
+    );
+    let head_checked = check_partials(&layout, &pick, &leaf, &opened).unwrap();
+    assert!(head_checked.passed());
+
+    let f16_bytes = |vals: &[f32]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect()
+    };
+    let f32_bytes = |vals: &[f64]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| (v as f32).to_le_bytes())
+            .collect()
+    };
+    let mut stored_rows = VerifiedStoredRows::new();
+    for pos in 0..n_pos {
+        let r = &rows[pos as usize];
+        stored_rows.insert(
+            (0, pos),
+            vec![
+                (crate::layer_tensors::GGML_F32, f32_bytes(&r.key)),
+                (crate::layer_tensors::GGML_F32, f32_bytes(&r.value)),
+                (GGML_F16 as i32, f16_bytes(&ik_keys_f32[pos as usize])),
+            ],
+        );
+    }
+
+    // Honest blocks (including the empty middle block 1) all pass.
+    let err = check_blocks_with_stored(&layout, &head_checked, &block_pick, &q, None, &stored_rows)
+        .unwrap();
+    assert!(block_passed(err), "honest block check error {err}");
+
+    // Tamper 1: wrong popcount is rejected at check_partials.
+    let mut bad_masks = masks.clone();
+    bad_masks[1] |= 1;
+    let bad_count = AttentionPartials::new_sparse(
+        &pick,
+        head as u32,
+        &partials,
+        SparseSelection {
+            threshold,
+            masks: encode_u64(&bad_masks),
+            shared_indexer: None,
+        },
+    );
+    let err = check_partials(&layout, &pick, &leaf, &bad_count).unwrap_err();
+    assert!(NodeFault::find(&err).is_some());
+
+    // Tamper 2: missing sparse selection on a sparse layout is rejected.
+    let missing_sparse = AttentionPartials::new(&pick, head as u32, &partials);
+    let err = check_partials(&layout, &pick, &leaf, &missing_sparse).unwrap_err();
+    assert!(NodeFault::find(&err).is_some());
+
+    // Tamper 3: swap one selected position in block 0 with a low-scoring
+    // position in block 1 (same popcount = top_k), keeping partials matching
+    // the forged mask -> rejected by threshold score check in block 0 or 1.
+    let mut swapped_masks = masks.clone();
+    let dropped_bit = swapped_masks[0].trailing_zeros();
+    swapped_masks[0] &= !(1u64 << dropped_bit);
+    swapped_masks[1] |= 1u64;
+    let swapped_partials =
+        head_partials_masked(&op, head, n_pos - 1, &q, None, &rows, &swapped_masks).unwrap();
+    let swapped_combined = combine(&op, head, &swapped_partials).unwrap();
+    let mut swapped_out = vec![0.0f32; op.n_head * op.head_dim_v];
+    for (d, &v) in swapped_combined.iter().enumerate() {
+        swapped_out[head * op.head_dim_v + d] = v as f32;
+    }
+    let mut swapped_leaf = leaf.clone();
+    swapped_leaf.mixing[3] = f32_opening(MixingKind::Output, 0, &swapped_out);
+    let swapped_opened = AttentionPartials::new_sparse(
+        &pick,
+        head as u32,
+        &swapped_partials,
+        SparseSelection {
+            threshold,
+            masks: encode_u64(&swapped_masks),
+            shared_indexer: None,
+        },
+    );
+    let swapped_head = check_partials(&layout, &pick, &swapped_leaf, &swapped_opened).unwrap();
+    let swap_blocks = BlockPick {
+        position: n_pos - 1,
+        layer: 0,
+        blocks: vec![0, 1],
+    };
+    let err =
+        check_blocks_with_stored(&layout, &swapped_head, &swap_blocks, &q, None, &stored_rows)
+            .unwrap_err();
+    assert!(
+        NodeFault::find(&err).is_some(),
+        "expected NodeFault: {err:#}"
+    );
 }

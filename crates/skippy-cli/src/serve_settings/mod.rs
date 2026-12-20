@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, ffi::OsString, path::Path};
 
 use anyhow::{Context, Result};
 use clap::{Arg, ArgAction, ArgMatches, CommandFactory, FromArgMatches, parser::ValueSource};
+pub(crate) use resolution::ShutdownFlushOrigin;
 use serde_json::Value;
 
 use crate::cli::{Cli, Command};

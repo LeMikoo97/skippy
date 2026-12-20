@@ -234,3 +234,106 @@ fn the_most_recent_of_the_snapshots_is_compared() {
     assert_eq!(most_recent(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2), &[1.0, 2.0]);
     assert_eq!(most_recent(&[1.0, 2.0, 3.0], 2), &[1.0, 2.0, 3.0]);
 }
+
+/// A mixed KV-attention + recurrent layer skips the attention mixing output in
+/// `check_region` while still checking every recurrent mixing output and state.
+struct MixedToyRegion;
+
+impl GlueEvaluator for MixedToyRegion {
+    fn evaluate(&self, r: &GlueRequest) -> Result<GlueOutput> {
+        ToyRegion.evaluate(r)
+    }
+
+    fn evaluate_region(&self, request: &GlueRequest) -> Result<GlueOutput> {
+        let mut out = ToyRegion.evaluate_region(request)?;
+        out.attention.push(Ok(crate::attention::AttentionLayout {
+            layer: request.layer,
+            kv_layer: request.layer,
+            op: crate::attention::AttentionOp {
+                n_head: 2,
+                n_head_kv: 2,
+                head_dim_k: 2,
+                head_dim_v: 2,
+                scale: 1.0,
+                softcap: 0.0,
+                sinks: None,
+                window: crate::attention::Window::Causal,
+                output_rotation: None,
+                q_rounding: None,
+                max_bias: 0.0,
+            },
+            q_input: 0,
+            k_store: 0,
+            v_store: 1,
+            output: 1,
+            output_gate: None,
+            bias_table: None,
+            sparse: None,
+        }));
+        Ok(out)
+    }
+
+    fn entry(&self, t: &[i32], p: &[i32]) -> Result<Vec<f32>> {
+        ToyRegion.entry(t, p)
+    }
+
+    fn stored_row_error(&self, ty: i32, s: &[u8], c: &[f32]) -> Result<StoredRowError> {
+        ToyRegion.stored_row_error(ty, s, c)
+    }
+}
+
+#[test]
+fn mixed_layer_skips_attention_output_and_checks_recurrent_outputs() {
+    let mut opening = region(4, [1.0, -1.0], &[[0.5, 0.5], [2.0, 0.0]]);
+    // Add mixing output 1 (the attention output) to every leaf; region check must ignore it.
+    for leaf in &mut opening.leaves {
+        leaf.mixing.push(TensorOpening {
+            kind: MixingKind::Output,
+            index: 1,
+            ggml_type: crate::layer_tensors::GGML_F32,
+            values: Some(encode_f32(&[99.0, -99.0])),
+        });
+    }
+    let report = check_region(&MixedToyRegion, &opening, 8).unwrap();
+    assert!(report.pass, "{report:?}");
+    assert_eq!(verdict(&report, "recurrent outputs").tokens, 2);
+
+    // Dropping the recurrent output (index 0) must fail as an inconsistent plan.
+    let mut missing = opening.clone();
+    missing.leaves[0]
+        .mixing
+        .retain(|m| !(m.kind == MixingKind::Output && m.index == 0));
+    let report = check_region(&MixedToyRegion, &missing, 8).unwrap();
+    assert!(!report.pass, "missing recurrent output must fail");
+}
+
+#[test]
+fn region_pick_ignores_cached_prefix_positions() {
+    let challenge = crate::wire::Challenge {
+        receipt_id: "r".into(),
+        picks: Vec::new(),
+        proof: None,
+        head: Vec::new(),
+        attention: vec![
+            AttentionPick {
+                position: 10,
+                layer: 2,
+                head_draw: 0,
+            },
+            AttentionPick {
+                position: 64,
+                layer: 1,
+                head_draw: 0,
+            },
+            AttentionPick {
+                position: 70,
+                layer: 3,
+                head_draw: 0,
+            },
+        ],
+    };
+    let state_layers = BTreeSet::from([1u32, 2u32]);
+    let picked = region_pick(&challenge, &(0..4), &state_layers, 64).unwrap();
+    assert_eq!(picked.position, 64);
+    assert_eq!(picked.layer, 1);
+}

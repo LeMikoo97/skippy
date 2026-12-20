@@ -136,20 +136,24 @@ fn start_exact_record_worker(settings: RecordWorkerConfig<'_>) -> Result<Started
     let exact_state_record_worker_panics = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let worker_exact_state_record_worker_panics = exact_state_record_worker_panics.clone();
     let worker_observer = observer.cloned();
+    let worker_completion = Arc::new(super::WorkerCompletion::default());
     let (durable_spill_tx, durable_spill_task) = start_durable_spill_worker(
         worker_l3.clone(),
         worker_cachegen,
         EXACT_STATE_RECORD_QUEUE_BYTES,
         &config.stage_id,
+        Some(&worker_completion),
         #[cfg(test)]
         worker_l3_spill_received,
         #[cfg(test)]
         worker_l3_spill_pause,
     )?;
     let worker_durable_spill_tx = durable_spill_tx.clone();
+    let record_completion = worker_completion.register();
     let exact_state_record_task = std::thread::Builder::new()
         .name(format!("skippy-exact-cache-{}", config.stage_id))
         .spawn(move || {
+            let _record_completion = record_completion;
             while let Ok(pending) = exact_state_record_rx.recv() {
                 let fill_claim = pending.l3_fill_claim.clone();
                 #[cfg(test)]
@@ -241,6 +245,7 @@ fn start_exact_record_worker(settings: RecordWorkerConfig<'_>) -> Result<Started
         durable_spill_task,
         durable_spill_tx,
         shutdown_deadline,
+        worker_completion,
     ));
     Ok(StartedRecordWorker {
         radix,
@@ -368,7 +373,16 @@ impl KvStageIntegration {
             .and_then(|_| durable_cache_payload(admitted));
         let l3 = l3_manager
             .zip(durable_payload)
-            .map(|(manager, payload)| l3_tier_for_manager(config, payload, manager))
+            .map(|(manager, payload)| {
+                if let Some(budget) = cache_config
+                    .persistence
+                    .as_ref()
+                    .and_then(|policy| policy.model_disk_budget)
+                {
+                    apply_model_disk_budget(config, &manager, budget);
+                }
+                l3_tier_for_manager(config, payload, manager)
+            })
             .transpose()?;
         let l2 = l3
             .as_ref()
@@ -478,6 +492,7 @@ impl KvStageIntegration {
                 .and_then(|_| super::resident_offload::FlushLimits::resolve(&cache_config)),
             shutdown_deadline,
             step_cost: std::sync::OnceLock::new(),
+            restore_probe: Default::default(),
             resident_capacity_reservations: Default::default(),
             resident_sequences: Arc::new(Mutex::new(ResidentSequencePool::new(
                 resident_config.reserved_seq_count,
@@ -592,17 +607,46 @@ fn warn_cache_without_disk_tier(
     }
 }
 
+fn apply_model_disk_budget(
+    config: &StageConfig,
+    manager: &L3CacheManager,
+    budget: skippy_protocol::ModelDiskBudget,
+) {
+    let model_identity = numerical_model_identity_for_stage(config);
+    let limits = skippy_cache::ModelLimits::from(budget);
+    if let Err(error) = manager.update_model_limits(&model_identity, limits) {
+        let _ = skippy_events::diagnostics::emit(
+            skippy_events::diagnostics::ServingDiagnostic::Warning {
+                message: "Skippy per-model disk cache budget not enforced for this model stage"
+                    .to_string(),
+                context: Some(format!(
+                    "stage_id={} model_id={} model_identity={model_identity} reason={error:#}",
+                    config.stage_id, config.model_id
+                )),
+            },
+        );
+    }
+}
+
 fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
     let Ok(root) = std::env::var("SKIPPY_L3_DIR") else {
         return Ok(None);
     };
+    let budget_bytes = std::env::var("SKIPPY_L3_BUDGET_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    l3_manager_for_dir(config, &root, budget_bytes)
+}
+
+fn l3_manager_for_dir(
+    config: &StageConfig,
+    root: &str,
+    budget_bytes: Option<u64>,
+) -> Result<Option<L3CacheManager>> {
     if root.trim().is_empty() {
         return Ok(None);
     }
-    let budget_bytes = match std::env::var("SKIPPY_L3_BUDGET_BYTES")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    {
+    let budget_bytes = match budget_bytes {
         // There is no unbounded mode. Zero is rejected rather than
         // silently reinterpreted as "no cap".
         Some(0) => {
@@ -619,7 +663,7 @@ fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
         None => DEFAULT_L3_BUDGET_BYTES,
     };
     let manager = match L3CacheManager::acquire_with_eviction_ranker(
-        &root,
+        root,
         StoreLimits::new(budget_bytes, DEFAULT_L3_MINIMUM_FREE_BYTES),
         Arc::new(SchedulerL3EvictionRanker),
     ) {

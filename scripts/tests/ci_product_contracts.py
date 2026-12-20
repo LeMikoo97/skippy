@@ -100,9 +100,16 @@ class TargetPlannerContract(unittest.TestCase):
         plan = '{"hosts":{"include":[]},"runtimes":{"include":[]}}'
         with (patch.object(ci_targets.platform, "system", return_value="Windows"),
               patch.object(ci_targets.shutil, "which", return_value=bash),
-              patch.object(ci_targets, "capture", return_value=plan) as capture):
+              patch.object(ci_targets, "command", return_value=plan) as command):
             self.assertEqual(ci_targets.targets(), ({}, {}))
-        capture.assert_called_once_with([bash, "scripts/ci-plan.sh"])
+        command.assert_called_once_with([bash, "scripts/ci-plan.sh"], capture_stdout=True,
+                                        overrides={"SKIPPY_CI_PROFILE": "full"})
+
+    def test_windows_cpu_package_resolves_even_in_the_short_profile(self):
+        with patch.dict(os.environ, SKIPPY_CI_PROFILE="pr"):
+            hosts, runtimes = ci_targets.targets()
+        runtime = runtimes["windows-x86_64-cpu"]
+        self.assertEqual(hosts[runtime["host"]]["target"], "x86_64-pc-windows-msvc")
 
 
 class WindowsCudaCacheContract(unittest.TestCase):

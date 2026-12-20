@@ -78,7 +78,7 @@ index 53014189cef124cbf87148b8c1459fe2eb34fc43..96483642d6ada056699c8f859a047b65
      function(add_skippy_sampling_history_state_tests family fixture state)
          add_test(NAME skippy_sampling_history_${family}_state
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 1070d6851dd683f85e35216eb64bd10d1b12bec7..28fe55e76adbfc0fa33cfd9cb591bb44be563143 100644
+index 398d3edd19210e50a82229e76ccca2f397b66093..28fe55e76adbfc0fa33cfd9cb591bb44be563143 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -565,6 +565,11 @@ static bool skippy_resolve_tristate(int32_t tristate, bool derived_default) {
@@ -141,7 +141,7 @@ index 1070d6851dd683f85e35216eb64bd10d1b12bec7..28fe55e76adbfc0fa33cfd9cb591bb44
          if (stage_model->mtp_ctx != nullptr) {
              skippy_apply_kv_memory_config(stage_model->mtp_ctx->get_memory(), config);
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 57bdb69586364eb0c9b5cf2794539db424c558e2..653a911a4a7a58547f5b6cfffd80318ed82398e2 100644
+index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318ed82398e2 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
 @@ -21,6 +21,7 @@

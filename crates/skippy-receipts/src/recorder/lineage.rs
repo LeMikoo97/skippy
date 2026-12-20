@@ -84,7 +84,11 @@ pub(super) struct Run {
     pub after: Stamp,
     /// Cells that still hold a position of the run.
     cells: usize,
-    /// Bytes of input rows the run counts against the budget.
+    /// Recurrent state before this run's first position, when this run
+    /// started a turn after position 0 on a hybrid stage.
+    pub start_state: Option<Arc<[u8]>>,
+    /// Bytes of input rows and starting recurrent state the run counts
+    /// against the budget.
     input_bytes: usize,
 }
 
@@ -138,6 +142,7 @@ impl Runs {
         columns: usize,
         positions: Range<i32>,
         before: Option<Stamp>,
+        start_state: Option<Arc<[u8]>>,
     ) -> (u64, Stamp) {
         let id = self.next;
         self.next += 1;
@@ -148,7 +153,8 @@ impl Runs {
         let input_bytes = record
             .input
             .as_ref()
-            .map_or(0, |input| columns * input.row_bytes);
+            .map_or(0, |input| columns * input.row_bytes)
+            + start_state.as_ref().map_or(0, |state| state.len());
         if input_bytes > 0 {
             self.input_bytes += input_bytes;
             self.with_input.push_back(id);
@@ -161,6 +167,7 @@ impl Runs {
                 before,
                 after,
                 cells: 0,
+                start_state,
                 input_bytes,
             },
         );
@@ -218,6 +225,7 @@ impl Runs {
             if let Some(run) = self.runs.get_mut(&id)
                 && run.record.take().is_some()
             {
+                run.start_state = None;
                 self.input_bytes -= run.input_bytes;
             }
         }
@@ -265,8 +273,8 @@ mod tests {
     #[test]
     fn a_stamp_names_the_runs_below_and_where_they_were_cut() {
         let mut runs = Runs::default();
-        let (a, after_a) = runs.begin(&record(3, 0), 3, 0..3, Some(EMPTY));
-        let (b, after_b) = runs.begin(&record(2, 0), 2, 3..5, Some(after_a));
+        let (a, after_a) = runs.begin(&record(3, 0), 3, 0..3, Some(EMPTY), None);
+        let (b, after_b) = runs.begin(&record(2, 0), 2, 3..5, Some(after_a), None);
         assert_eq!(runs.stamp_through(a, 2), Some(after_a));
         assert_eq!(runs.stamp_through(b, 4), Some(after_b));
         // a cut inside a run is a state of its own, one per position
@@ -274,10 +282,10 @@ mod tests {
         assert_ne!(cut, after_a);
         assert_ne!(cut, runs.stamp_through(a, 0).unwrap());
         // the same ubatch on other cells leaves another stamp
-        let (_, on_cut) = runs.begin(&record(2, 0), 2, 2..4, Some(cut));
+        let (_, on_cut) = runs.begin(&record(2, 0), 2, 2..4, Some(cut), None);
         assert_ne!(on_cut, after_b);
         // a run that did not append has a stamp nothing else leaves
-        let (c, alone) = runs.begin(&record(1, 0), 1, 9..10, None);
+        let (c, alone) = runs.begin(&record(1, 0), 1, 9..10, None, None);
         assert_eq!(runs.get(c).unwrap().before, None);
         assert_ne!(alone, EMPTY);
         assert_eq!(runs.stamp_through(99, 0), None);
@@ -286,7 +294,7 @@ mod tests {
     #[test]
     fn a_run_lives_while_a_cell_holds_it() {
         let mut runs = Runs::default();
-        let (a, _) = runs.begin(&record(2, 8), 2, 0..2, Some(EMPTY));
+        let (a, _) = runs.begin(&record(2, 8), 2, 0..2, Some(EMPTY), None);
         runs.hold(a);
         runs.hold(a);
         assert_eq!(runs.input_bytes(), 16);
@@ -303,7 +311,7 @@ mod tests {
         runs.set_input_budget(40);
         let ids: Vec<u64> = (0..3)
             .map(|i| {
-                let (id, _) = runs.begin(&record(2, 8), 2, 2 * i..2 * i + 2, None);
+                let (id, _) = runs.begin(&record(2, 8), 2, 2 * i..2 * i + 2, None, None);
                 runs.hold(id);
                 runs.enforce_budget(&BTreeSet::new());
                 id
@@ -313,7 +321,7 @@ mod tests {
         assert!(runs.get(ids[0]).unwrap().record.is_none());
         assert!(runs.get(ids[1]).unwrap().record.is_some());
         // a run without input rows costs nothing and is never dropped
-        let (free, _) = runs.begin(&record(64, 0), 64, 6..70, None);
+        let (free, _) = runs.begin(&record(64, 0), 64, 6..70, None, None);
         runs.hold(free);
         runs.enforce_budget(&BTreeSet::new());
         assert!(runs.get(free).unwrap().record.is_some());

@@ -72,20 +72,96 @@ fn l3_admission_takes_the_record_format_from_the_persistence_policy() {
         "the stage writes the format the policy names"
     );
 
-    // The per-model budget rides on the same policy. The stage admits it and
-    // keeps the disk tier; the api and cli layers that own the disk root
-    // register its limits on the shared manager.
+    let budget = skippy_protocol::ModelDiskBudget {
+        budget_bytes: std::num::NonZeroU64::new(4_096).unwrap(),
+        low_water: skippy_protocol::LowWaterPercent::DEFAULT,
+    };
     config.kv_cache.as_mut().unwrap().persistence = Some(skippy_protocol::CachePersistencePolicy {
-        model_disk_budget: Some(skippy_protocol::ModelDiskBudget {
-            budget_bytes: std::num::NonZeroU64::new(4_096).unwrap(),
-            low_water: skippy_protocol::LowWaterPercent::DEFAULT,
-        }),
+        model_disk_budget: Some(budget),
         ..Default::default()
     });
     let stage = admit(&config)
         .expect("L3 admission refused a policy with a per-model disk budget")
         .expect("L3 admission disabled the disk tier under a per-model disk budget");
     assert!(stage.l3.is_some());
+    assert_eq!(
+        manager.model_limits(&numerical_model_identity_for_stage(&config)),
+        Some(skippy_cache::ModelLimits::from(budget)),
+        "stage admission must register persistence.model_disk_budget on the L3 manager"
+    );
+}
+
+#[test]
+fn persistence_model_disk_budget_applies_on_injected_and_dir_l3_managers() {
+    let memory = skippy_runtime::MemoryCacheCapabilities {
+        resident: true,
+        resident_attention: true,
+        resident_checkpoint: false,
+        kv_recurrent: true,
+        full_state: true,
+    };
+    let budget = skippy_protocol::ModelDiskBudget {
+        budget_bytes: std::num::NonZeroU64::new(8_192).unwrap(),
+        low_water: skippy_protocol::LowWaterPercent::new(60).unwrap(),
+    };
+    let expected = skippy_cache::ModelLimits {
+        budget_bytes: Some(budget.budget_bytes),
+        low_water_percent: std::num::NonZeroU8::new(60),
+    };
+
+    let mut config = enabled_auto_config("model-budget-injected");
+    config.kv_cache.as_mut().unwrap().persistence = Some(skippy_protocol::CachePersistencePolicy {
+        model_disk_budget: Some(budget),
+        ..Default::default()
+    });
+    let model_identity = numerical_model_identity_for_stage(&config);
+
+    let root = tempfile::tempdir().unwrap();
+    let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1_000_000, 0)).unwrap();
+    let stage = KvStageIntegration::from_loaded_model_with_l3_manager(
+        &config,
+        Some(ModelStateKind::Dense),
+        Some(memory),
+        Some(manager.clone()),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(stage.l3.is_some());
+    assert_eq!(manager.model_limits(&model_identity), Some(expected));
+
+    // A stage without model_disk_budget must not clear limits already registered on the manager.
+    let mut unbudgeted = config.clone();
+    unbudgeted.kv_cache.as_mut().unwrap().persistence = None;
+    let stage_without_budget = KvStageIntegration::from_loaded_model_with_l3_manager(
+        &unbudgeted,
+        Some(ModelStateKind::Dense),
+        Some(memory),
+        Some(manager.clone()),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(stage_without_budget.l3.is_some());
+    assert_eq!(manager.model_limits(&model_identity), Some(expected));
+
+    // The SKIPPY_L3_DIR acquisition path applies persistence.model_disk_budget identically.
+    let env_root = tempfile::tempdir().unwrap();
+    let env_root_str = env_root.path().display().to_string();
+    let env_stage = KvStageIntegration::from_loaded_model_with_l3(
+        &config,
+        Some(ModelStateKind::Dense),
+        Some(memory),
+        || l3_manager_for_dir(&config, &env_root_str, Some(1_000_000)),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let tier = env_stage
+        .l3
+        .as_ref()
+        .expect("SKIPPY_L3_DIR path enables L3");
+    assert_eq!(tier.store().model_limits(&model_identity), Some(expected));
 }
 
 #[test]
@@ -341,8 +417,17 @@ fn cache_ram_budget_enables_stage_l2_with_disk_authority() {
     .unwrap()
     .expect("prefix cache should remain enabled");
 
-    assert!(kv.l2.is_some());
-    assert!(kv.l3.is_some());
+    let (l2, l3) = kv.tier_snapshots();
+    let l2 = l2.expect("configured L2 snapshot");
+    let l3 = l3.expect("configured L3 snapshot");
+    assert_eq!(l2.used_bytes, Some(0));
+    assert_eq!(l2.budget_bytes, 64 << 20);
+    assert_eq!((l2.hits, l2.misses, l2.bytes_read), (0, 0, None));
+    assert_eq!(l3.budget_bytes, 1 << 30);
+    assert_eq!(
+        (l3.hits, l3.misses, l3.bytes_read, l3.bytes_written),
+        (0, 0, Some(0), Some(0))
+    );
     let attrs = kv.attrs().into_iter().collect::<BTreeMap<_, _>>();
     assert_eq!(attrs["skippy.kv.l2.enabled"], serde_json::json!(true));
     assert_eq!(

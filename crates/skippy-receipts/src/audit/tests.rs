@@ -327,6 +327,7 @@ fn metal_q4k_and_q4_0_profiles_match_kernels_and_reject_cheating() {
                 output: encode_f32(y),
             }],
             selections: Vec::new(),
+            skip_residuals: Vec::new(),
         }],
     };
 

@@ -412,6 +412,24 @@ pub struct BoundaryLeaf {
     pub path: Vec<String>,
 }
 
+/// An earlier layer's committed residual read by this layer's glue (for
+/// example, a residual-attention block input or looped message bank).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SkipResidualOpening {
+    pub source_layer: u32,
+    /// Base64 little-endian f32.
+    pub values: String,
+    /// Hex sibling hashes of the source layer's residual leaf.
+    pub path: Vec<String>,
+}
+
+impl SkipResidualOpening {
+    pub fn f32_values(&self) -> Result<Vec<f32>> {
+        decode_f32(&self.values)
+            .with_context(|| format!("decode cross-layer residual {}", self.source_layer))
+    }
+}
+
 /// One challenged position: the layer's committed leaves with their Merkle
 /// paths, and the layer's weight matmuls and selections recomputed by replay.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -433,6 +451,10 @@ pub struct LeafOpening {
     /// the layer dropped this position's row are absent.
     pub matrices: Vec<MatrixOpening>,
     pub selections: Vec<SelectionOpening>,
+    /// Earlier layers' committed residuals read by this layer's glue, in
+    /// increasing `source_layer` order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip_residuals: Vec<SkipResidualOpening>,
 }
 
 impl LeafOpening {

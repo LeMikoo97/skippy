@@ -51,6 +51,8 @@ runs:
         $gitRoot = Split-Path (Split-Path (Get-Command git.exe).Source)
         Join-Path $gitRoot 'bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
         'SKIPPY_PYTHON=python' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        # ort-sys rc.12 stages DLLs relative to Cargo's old OUT_DIR layout.
+        '__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
     # CMake, Ninja, nvcc, and the HIP compilers need the MSVC tools on PATH;
     # rustc locates Visual Studio itself, the native stage does not.
     - name: Enable the MSVC developer environment

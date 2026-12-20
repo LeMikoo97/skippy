@@ -2,19 +2,16 @@
 use crate::cli::ServeOpenAiArgs;
 use anyhow::{Context, Result};
 use skippy_api::SingleStageOptions;
-use skippy_config::load_json;
 use skippy_protocol::StageConfig;
 
 use crate::local_resource_planning::{LocalResourcePlanningInput, plan_local_resources};
+use crate::serve_settings::ShutdownFlushOrigin;
 
-pub(crate) fn prepare_openai_stage(args: &ServeOpenAiArgs) -> Result<StageConfig> {
+pub(crate) fn prepare_openai_stage(
+    args: &ServeOpenAiArgs,
+) -> Result<(StageConfig, ShutdownFlushOrigin)> {
     match (&args.config, &args.model_path) {
-        (Some(path), None) => {
-            let mut config =
-                load_json(path).with_context(|| format!("load stage config {}", path.display()))?;
-            args.settings.apply_stage(&mut config)?;
-            Ok(config)
-        }
+        (Some(path), None) => args.settings.load_stage(path),
         (None, Some(path)) => {
             // Preserve the final path component so strict source verification
             // can reject user-provided symlinks rather than silently following them.
@@ -124,7 +121,7 @@ pub(crate) fn prepare_openai_stage(args: &ServeOpenAiArgs) -> Result<StageConfig
                     &config,
                 )?;
             }
-            Ok(config)
+            Ok((config, ShutdownFlushOrigin::Omitted))
         }
         _ => anyhow::bail!("provide exactly one of --config or --model-path"),
     }
@@ -421,7 +418,7 @@ mod tests {
             "--generation-concurrency",
             "2",
         ]);
-        let config = prepare_openai_stage(&explicit_args).unwrap();
+        let (config, _) = prepare_openai_stage(&explicit_args).unwrap();
         let identity = skippy_api::source::synthetic_direct_gguf_package("tiny", &path).unwrap();
         assert_eq!(
             config.source_model_sha256.as_deref(),
@@ -444,7 +441,7 @@ mod tests {
         assert!(config.run_id.starts_with("skippy-"));
 
         let default_args = args(&["skippy", "serve", "--model-path", path.to_str().unwrap()]);
-        let default_config = prepare_openai_stage(&default_args).unwrap();
+        let (default_config, _) = prepare_openai_stage(&default_args).unwrap();
         assert_eq!(default_config.ctx_size, 4096);
         assert_eq!(default_config.lane_count, 4);
     }
@@ -484,7 +481,7 @@ mod tests {
             "--mmproj",
             projector.to_str().unwrap(),
         ]);
-        let config = prepare_openai_stage(&args).unwrap();
+        let (config, _) = prepare_openai_stage(&args).unwrap();
         assert_eq!(config.projector_path.as_deref(), projector.to_str());
     }
 }

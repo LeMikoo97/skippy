@@ -69,15 +69,15 @@ index cd65095a5cca1baa93c540c1a1e4c465651f9ebb..a1d73ac5aeb58a1096bd2e9a747cd124
  
  #endif // SKIPPY_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 37b99239747d3a8a06761ec80ead89a70a9dfeaa..2c9342d9168d2663babb5922f68d6ddfa9e706dc 100644
+index 108d50c48519c0f09fe9e85b641bf9b7a2f24db5..2c9342d9168d2663babb5922f68d6ddfa9e706dc 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
  
  #define SKIPPY_ABI_VERSION_MAJOR 0
  #define SKIPPY_ABI_VERSION_MINOR 1
--#define SKIPPY_ABI_VERSION_PATCH 92
-+#define SKIPPY_ABI_VERSION_PATCH 94
+-#define SKIPPY_ABI_VERSION_PATCH 74
++#define SKIPPY_ABI_VERSION_PATCH 76
  
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
@@ -264,7 +264,7 @@ index 0000000000000000000000000000000000000000..002fac5980f2d02c84d0408640e21d5a
 +
 +#endif // SKIPPY_LAYA_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 63b01d00f6e43d8f13ea19c160b502222e1821f9..3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7 100644
+index 7e174b4d3e96ee60f91a6e515cc1dab22af53cf6..3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -101,6 +101,8 @@ add_library(llama
@@ -403,7 +403,7 @@ index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f
      LLM_TENSOR_CONVNEXT_DW,
      LLM_TENSOR_CONVNEXT_NORM,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 4f21a9895d723b3157c61b9e4dc32a686bd34239..ba5fbb9f2bb9cf66a47834a3ee1703e01019c869 100644
+index c257f9bbbf9f81a79fdf2dd36a2c2adb378e9ace..ba5fbb9f2bb9cf66a47834a3ee1703e01019c869 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -411,6 +411,11 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -435,7 +435,7 @@ index 4f21a9895d723b3157c61b9e4dc32a686bd34239..ba5fbb9f2bb9cf66a47834a3ee1703e0
          case LLM_ARCH_NOMIC_BERT_MOE:
          case LLM_ARCH_EUROBERT:
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index 7ded5f4d49e8998b29591fed3c5d8ec0f0231684..bce6251184f529def3f8215b3f711e2c096cf6a7 100644
+index 95a845de0d09b3e36643c8612c0746c9e4ac1063..bce6251184f529def3f8215b3f711e2c096cf6a7 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -48,7 +48,8 @@ uint64_t skippy_abi_features(void) {

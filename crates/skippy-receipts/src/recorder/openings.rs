@@ -124,7 +124,19 @@ fn opening_bytes(opening: &StageOpening) -> usize {
         .sum();
     let tokens = opening.prefix_tokens.len() * size_of::<i32>();
     // grow with the context and with every position of a recurrent ubatch
-    let attention: usize = opening.attention.iter().map(|a| a.partials.len()).sum();
+    let attention: usize = opening
+        .attention
+        .iter()
+        .map(|a| {
+            let sparse = a.sparse.as_ref().map_or(0, |s| {
+                s.masks.len()
+                    + s.shared_indexer.as_ref().map_or(0, |si| {
+                        tensors_bytes(&si.mixing) + si.stored.len() + paths(&si.path)
+                    })
+            });
+            a.partials.len() + sparse
+        })
+        .sum();
     let recurrent: usize = opening
         .recurrent
         .iter()
@@ -199,6 +211,7 @@ mod tests {
                     mixing: Vec::new(),
                     matrices: Vec::new(),
                     selections: Vec::new(),
+                    skip_residuals: Vec::new(),
                 }],
             }],
             anchors: Vec::new(),
@@ -248,6 +261,7 @@ mod tests {
             layer: 0,
             head: 0,
             partials: "0".repeat(40),
+            sparse: None,
         });
         heavy.recurrent.push(RecurrentOpening {
             position: 1,

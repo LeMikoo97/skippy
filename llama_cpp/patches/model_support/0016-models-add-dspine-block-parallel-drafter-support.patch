@@ -313,7 +313,7 @@ index a4de98e8f20e70473ace7e21605d993d2b66ba75..f51d7c0b5b7ffcba6314e9b6653eea27
      LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ,
      LLM_TENSOR_LILICORR_SLOT_EMBD,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index daf472ff2a834bacf52705e2698b0ef8385331a3..a92c7dad3200fddcfb6fcfdc2ce1663c9af2e8c3 100644
+index 0c082ad2e1d4bca443825ef0134d90a2db12fa40..a92c7dad3200fddcfb6fcfdc2ce1663c9af2e8c3 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -422,6 +422,8 @@ struct llama_layer {

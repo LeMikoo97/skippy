@@ -22,7 +22,7 @@ It exits 77 when no model is named.
  create mode 100644 src/skippy/tests/resident_checkpoint_timing.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 3ef703016283a8a3d0806019c4e9584a590ec380..08a6e0c04384c602e1b769e5ce99eac8e16cfe34 100644
+index 87eaa0d7ec8daf40eaa492eca1891773965c1243..08a6e0c04384c602e1b769e5ce99eac8e16cfe34 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -603,6 +603,7 @@ if (LLAMA_STAGE_BUILD_TESTS)

@@ -96,29 +96,160 @@ enum NormKind {
 }
 
 #[derive(Clone, Debug)]
+enum HcHead {
+    /// Uniform mean across `count` hyper-connection residual streams (e.g.
+    /// `raon1`, `xing4_0`).
+    Mean { count: usize },
+    /// Learned pre-mix weights over `count` residual streams (`output_hc_fn`,
+    /// `output_hc_scale`, `output_hc_base`, e.g. `hy_v4`).
+    Learned {
+        count: usize,
+        fn_rows: Vec<Vec<f64>>,
+        scale: f64,
+        base: Vec<f64>,
+        hc_eps: f64,
+        rms_eps: f64,
+    },
+}
+
+impl HcHead {
+    fn from_weights(
+        weights: &WeightFile,
+        arch: &str,
+        n_embd: usize,
+        rms_eps: f64,
+    ) -> Result<Option<Self>> {
+        let count = match weights
+            .metadata
+            .get(&format!("{arch}.hyper_connection.count"))
+        {
+            Some(MetaValue::Int(c)) if *c > 1 => usize::try_from(*c)?,
+            _ => return Ok(None),
+        };
+        if !weights.tensors.contains_key("output_hc_fn.weight") {
+            return Ok(Some(Self::Mean { count }));
+        }
+        let fn_tensor = weights.tensor("output_hc_fn.weight")?;
+        if fn_tensor.rows() != count as u64 || fn_tensor.row_len() != (count * n_embd) as u64 {
+            bail!(
+                "output_hc_fn.weight has shape [{}, {}], expected [{}, {}]",
+                fn_tensor.row_len(),
+                fn_tensor.rows(),
+                count * n_embd,
+                count
+            );
+        }
+        let mut fn_rows = Vec::with_capacity(count);
+        for r in 0..count {
+            fn_rows.push(weights.row("output_hc_fn.weight", r as u64)?);
+        }
+        let scale_vec = weights.vector("output_hc_scale.weight")?;
+        if scale_vec.is_empty() {
+            bail!("output_hc_scale.weight is empty");
+        }
+        let base = weights.vector("output_hc_base.weight")?;
+        if base.len() != count {
+            bail!(
+                "output_hc_base.weight has {} values, expected {count}",
+                base.len()
+            );
+        }
+        let hc_eps = match weights
+            .metadata
+            .get(&format!("{arch}.hyper_connection.epsilon"))
+        {
+            Some(MetaValue::Float(eps)) if eps.is_finite() => *eps,
+            _ => 0.0,
+        };
+        Ok(Some(Self::Learned {
+            count,
+            fn_rows,
+            scale: scale_vec[0],
+            base,
+            hc_eps,
+            rms_eps,
+        }))
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Self::Mean { count } | Self::Learned { count, .. } => *count,
+        }
+    }
+
+    fn reduce(&self, x: &[f32], n_embd: usize) -> Vec<f64> {
+        match self {
+            Self::Mean { count } => {
+                let inv = 1.0 / (*count as f64);
+                let mut out = vec![0.0f64; n_embd];
+                for s in 0..*count {
+                    let stream = &x[s * n_embd..(s + 1) * n_embd];
+                    for (o, &v) in out.iter_mut().zip(stream) {
+                        *o += f64::from(v) * inv;
+                    }
+                }
+                out
+            }
+            Self::Learned {
+                count,
+                fn_rows,
+                scale,
+                base,
+                hc_eps,
+                rms_eps,
+            } => {
+                let n = x.len() as f64;
+                let ms = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / n;
+                let rms_inv = 1.0 / (ms + rms_eps).sqrt();
+                let flat_norm: Vec<f64> = x.iter().map(|&v| f64::from(v) * rms_inv).collect();
+                let mut out = vec![0.0f64; n_embd];
+                for s in 0..*count {
+                    let mix: f64 = fn_rows[s]
+                        .iter()
+                        .zip(&flat_norm)
+                        .map(|(&w, &v)| w * v)
+                        .sum();
+                    let pre = 1.0 / (1.0 + (-(mix * scale + base[s])).exp()) + hc_eps;
+                    let stream = &x[s * n_embd..(s + 1) * n_embd];
+                    for (o, &v) in out.iter_mut().zip(stream) {
+                        *o += f64::from(v) * pre;
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct OutputNorm {
     kind: NormKind,
     eps: f64,
     weight: Vec<f64>,
     bias: Option<Vec<f64>>,
+    hc: Option<HcHead>,
 }
 
 impl OutputNorm {
     /// The norm of an opened residual. A residual of another width, or one
     /// that holds a value that is not a number, is the node's fault.
     fn apply(&self, x: &[f32]) -> Result<Vec<f64>> {
+        let expected_len = self.weight.len() * self.hc.as_ref().map_or(1, HcHead::count);
         ensure_node!(
-            x.len() == self.weight.len(),
+            x.len() == expected_len,
             "the output residual has {} values, the output norm {}",
             x.len(),
-            self.weight.len()
+            expected_len
         );
         ensure_node!(
             crate::error_bound::all_finite(x),
             "the output residual holds a value that is not a number"
         );
+        let x: Vec<f64> = match &self.hc {
+            Some(hc) => hc.reduce(x, self.weight.len()),
+            None => x.iter().map(|&v| f64::from(v)).collect(),
+        };
         let n = x.len() as f64;
-        let x: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
         let mean = match self.kind {
             NormKind::Rms => 0.0,
             NormKind::Layer => x.iter().sum::<f64>() / n,
@@ -147,10 +278,10 @@ pub(crate) struct OutputHead {
 /// them with the matrix and judges the token on them. Otherwise it
 /// computes the logits itself ([`check_computed_head`]).
 pub fn logits_are_linear(weights: &WeightFile) -> bool {
-    !weights
-        .metadata
-        .keys()
-        .any(|k| k.ends_with(".final_logit_softcapping"))
+    !weights.metadata.iter().any(|(k, v)| {
+        k.ends_with(".final_logit_softcapping")
+            && !matches!(v, MetaValue::Float(cap) if *cap == 0.0)
+    })
 }
 
 /// The output matrix of the claimed model: `output.weight`, or the token
@@ -180,8 +311,15 @@ impl OutputHead {
         let (kind, eps) = match (rms, layer) {
             (Some(eps), None) => (NormKind::Rms, eps),
             (None, Some(eps)) => (NormKind::Layer, eps),
-            (Some(_), Some(_)) => {
-                bail!("the claimed GGUF names both an RMS and a layer norm epsilon")
+            // Architectures such as Nemotron-H and RWKV6-Qwen2 carry both an
+            // RMS epsilon for the trunk and output norm and a layer-norm
+            // epsilon for auxiliary sub-blocks (e.g. MTP heads or indexers).
+            (Some(rms_eps), Some(layer_eps)) => {
+                if rms_eps == 0.0 && weights.tensors.contains_key("output_norm.bias") {
+                    (NormKind::Layer, layer_eps)
+                } else {
+                    (NormKind::Rms, rms_eps)
+                }
             }
             (None, None) => bail!("the claimed GGUF names no norm epsilon"),
         };
@@ -196,14 +334,17 @@ impl OutputHead {
                 .transpose()
         };
         let weight = head_weight(weights);
+        let norm_weight = weights.vector("output_norm.weight")?;
+        let hc = HcHead::from_weights(weights, arch, norm_weight.len(), eps)?;
         let head = Self {
             weight: weight.to_owned(),
             bias: optional("output.bias")?,
             norm: OutputNorm {
                 kind,
                 eps,
-                weight: weights.vector("output_norm.weight")?,
+                weight: norm_weight,
                 bias: optional("output_norm.bias")?,
+                hc,
             },
         };
         let t = weights.tensor(&head.weight)?;
@@ -275,7 +416,7 @@ impl OutputHead {
         weights: &WeightFile,
         inputs: &[Vec<f64>],
     ) -> Result<Vec<Vec<f64>>> {
-        let rows = weights.tensor(&self.weight)?.rows();
+        let rows = weights.head_vocabulary_rows()?;
         let threads = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
             .min(16) as u64;
@@ -540,7 +681,7 @@ pub fn token_rule_for(
 
 /// The end-of-generation tokens among the rows of the claimed output head.
 fn end_tokens(weights: &WeightFile, is_end: &dyn Fn(i32) -> Result<bool>) -> Result<Vec<i32>> {
-    let rows = weights.tensor(head_weight(weights))?.rows();
+    let rows = weights.head_vocabulary_rows()?;
     let rows = i32::try_from(rows).context("the output head has more rows than tokens")?;
     let mut tokens = Vec::new();
     for token in 0..rows {
@@ -919,5 +1060,31 @@ mod tests {
         let logits = head.logits(&weights, &[vec![1.0, 1.0]]).unwrap();
         assert_eq!(logits[0].len(), rows as usize);
         assert!(logits[0].windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn dual_norm_epsilons_select_rms_when_output_norm_has_no_bias() {
+        let weights = test_gguf::open(
+            &[
+                ("general.architecture", MetaValue::Str("toy".into())),
+                ("toy.attention.layer_norm_epsilon", MetaValue::Float(1e-5)),
+                (
+                    "toy.attention.layer_norm_rms_epsilon",
+                    MetaValue::Float(1e-6),
+                ),
+            ],
+            &[
+                ("output_norm.weight", vec![3], vec![1.0, 1.0, 1.0]),
+                (
+                    "token_embd.weight",
+                    vec![3, 2],
+                    vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                ),
+            ],
+        );
+        let head = OutputHead::from_weights(&weights).unwrap();
+        // RMS norm does not subtract the mean, so a constant residual stays non-zero.
+        let logits = head.logits(&weights, &[vec![2.0, 2.0, 2.0]]).unwrap();
+        assert!((logits[0][0] - 1.0).abs() < 1e-4, "{logits:?}");
     }
 }

@@ -46,6 +46,12 @@ const SHUTDOWN_FLUSH_SETTINGS: [&str; 3] = [
 pub(crate) const DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES: u64 = 1 << 30;
 pub(crate) const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS: u64 = 5_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShutdownFlushOrigin {
+    Omitted,
+    ExplicitStageFile,
+}
+
 impl ServeSettings {
     pub fn validate_mode(&self, args: &crate::cli::ServeCommandArgs) -> Result<()> {
         for name in self.values.keys() {
@@ -285,28 +291,14 @@ impl ServeSettings {
         if on_shutdown.is_none() && budget.is_none() && timeout.is_none() {
             return Ok(None);
         }
+        let budget_bytes = parse_positive_flush_budget(budget)?;
+        let timeout_ms = parse_positive_flush_timeout(timeout)?;
         if on_shutdown == Some(&Value::Bool(false)) {
             return Ok(Some(json!({ "mode": "disabled" })));
         }
-        let budget_bytes = match budget {
-            Some(value) => bytes(value)?
-                .as_u64()
-                .filter(|bytes| *bytes > 0)
-                .context("prefix-cache-flush-budget requires a positive fixed IEC budget")?,
-            None => DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES,
-        };
-        let timeout_ms = match timeout {
-            Some(value) => value
-                .as_u64()
-                .filter(|ms| *ms > 0)
-                .context("prefix-cache-flush-timeout requires a positive number of milliseconds")?,
-            None => DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS,
-        };
         let policy = ShutdownFlushPolicy::Bounded {
-            budget_bytes: NonZeroU64::new(budget_bytes)
-                .context("prefix-cache-flush-budget requires a positive fixed IEC budget")?,
-            timeout_ms: NonZeroU64::new(timeout_ms)
-                .context("prefix-cache-flush-timeout requires a positive number of milliseconds")?,
+            budget_bytes,
+            timeout_ms,
         };
         Ok(Some(
             serde_json::to_value(policy).expect("a shutdown flush policy serializes"),
@@ -316,23 +308,26 @@ impl ServeSettings {
     /// The serving default for a model the flush flags leave alone: once the
     /// node's disk tier is on, its hot prefixes flush at unload within
     /// `DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES` and `DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS`.
-    /// A stage configuration that already bounds its flush keeps its bounds,
-    /// and without the disk tier there is nothing to flush to.
-    pub fn apply_default_shutdown_flush(&self, config: &mut StageConfig, disk_tier_on: bool) {
+    /// Preserve any shutdown flush explicitly named in the stage file or
+    /// serving settings, including an explicit disabled policy.
+    pub(crate) fn apply_default_shutdown_flush(
+        &self,
+        config: &mut StageConfig,
+        origin: ShutdownFlushOrigin,
+        disk_tier_on: bool,
+    ) {
         if !disk_tier_on
+            || origin == ShutdownFlushOrigin::ExplicitStageFile
             || SHUTDOWN_FLUSH_SETTINGS
                 .iter()
                 .any(|name| self.values.contains_key(*name))
         {
             return;
         }
-        let Some(policy) = config
-            .kv_cache
-            .as_mut()
-            .map(|cache| cache.persistence.get_or_insert_with(Default::default))
-        else {
+        let Some(cache) = config.kv_cache.as_mut() else {
             return;
         };
+        let policy = cache.persistence.get_or_insert_with(Default::default);
         if policy.shutdown_flush == ShutdownFlushPolicy::Disabled {
             policy.shutdown_flush = ShutdownFlushPolicy::Bounded {
                 budget_bytes: NonZeroU64::new(DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES)
@@ -341,6 +336,25 @@ impl ServeSettings {
                     .expect("the default flush timeout is nonzero"),
             };
         }
+    }
+
+    pub(crate) fn load_stage(&self, path: &Path) -> Result<(StageConfig, ShutdownFlushOrigin)> {
+        let read_error = || format!("load stage config {}", path.display());
+        let contents = std::fs::read_to_string(path).with_context(read_error)?;
+        let mut config = serde_json::from_str(&contents).with_context(read_error)?;
+        // Read explicitness from the original JSON. Deserialize the typed
+        // config directly from the same text so it still rejects duplicates.
+        let document: Value = serde_json::from_str(&contents).with_context(read_error)?;
+        let origin = if document
+            .pointer("/kv_cache/persistence/shutdown_flush")
+            .is_some()
+        {
+            ShutdownFlushOrigin::ExplicitStageFile
+        } else {
+            ShutdownFlushOrigin::Omitted
+        };
+        self.apply_stage(&mut config)?;
+        Ok((config, origin))
     }
 
     pub fn apply_stage(&self, config: &mut StageConfig) -> Result<()> {
@@ -657,6 +671,27 @@ fn fill_sampler_defaults(request: &mut Value) {
         merge(&mut xtc, request["xtc"].take());
         request["xtc"] = xtc;
     }
+}
+
+fn parse_positive_flush_budget(value: Option<&Value>) -> Result<NonZeroU64> {
+    let raw = match value {
+        Some(value) => bytes(value)?
+            .as_u64()
+            .context("prefix-cache-flush-budget requires a positive fixed IEC budget")?,
+        None => DEFAULT_SHUTDOWN_FLUSH_BUDGET_BYTES,
+    };
+    NonZeroU64::new(raw).context("prefix-cache-flush-budget requires a positive fixed IEC budget")
+}
+
+fn parse_positive_flush_timeout(value: Option<&Value>) -> Result<NonZeroU64> {
+    let raw = match value {
+        Some(value) => value
+            .as_u64()
+            .context("prefix-cache-flush-timeout requires a positive number of milliseconds")?,
+        None => DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS,
+    };
+    NonZeroU64::new(raw)
+        .context("prefix-cache-flush-timeout requires a positive number of milliseconds")
 }
 
 fn bytes(value: &Value) -> Result<Value> {

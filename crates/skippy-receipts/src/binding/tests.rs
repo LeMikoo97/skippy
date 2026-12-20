@@ -342,20 +342,14 @@ fn a_cached_prefix_is_committed_exactly_when_the_turn_continues_one() {
     no_tokens.stages[0].prefix.as_mut().unwrap().tokens = None;
     let mut extra_tokens = continued.clone();
     extra_tokens.stages[1].prefix.as_mut().unwrap().tokens = Some(hex::encode([1u8; 32]));
-    // a stage that keeps a recurrent state never commits a cached prefix
+    // a stage that keeps a recurrent state commits a cached prefix alongside its starting state
     let mut recurrent = continued.clone();
     recurrent.stages[1].recurrent_state = Some(hex::encode([2u8; 32]));
+    verify_shape(&recurrent, LAYERS).unwrap();
     let mut fresh_recurrent = fresh.clone();
     fresh_recurrent.stages[1].recurrent_state = Some(hex::encode([2u8; 32]));
     verify_shape(&fresh_recurrent, LAYERS).unwrap();
-    for receipt in [
-        claimed,
-        uncommitted,
-        shorter,
-        no_tokens,
-        extra_tokens,
-        recurrent,
-    ] {
+    for receipt in [claimed, uncommitted, shorter, no_tokens, extra_tokens] {
         let error = verify_shape(&receipt, LAYERS).unwrap_err();
         assert!(NodeFault::find(&error).is_some(), "{error:#}");
         assert!(format!("{error:#}").contains("cached prefix"), "{error:#}");
@@ -390,4 +384,147 @@ fn a_turn_whose_first_sampled_token_comes_from_its_cached_prefix_is_refused() {
     let error = verify_shape(&receipt, LAYERS).unwrap_err();
     assert!(NodeFault::find(&error).is_some(), "{error:#}");
     assert!(format!("{error:#}").contains("first token"), "{error:#}");
+}
+
+#[test]
+fn skip_residual_opening_is_bound_by_its_merkle_proof() {
+    use crate::wire::SkipResidualOpening;
+    let turn = Turn::new();
+    // Challenge layer 1 at position 3 (stage 1 owns layers 1..2; stage 0 owns 0..1)
+    let challenge = turn.challenge(&[(0, &[3]), (1, &[3])], &[4]);
+    let mut opening = turn.open(&challenge);
+    // A cross-layer residual must name a strictly earlier layer than the opening's layer.
+    let same_layer = {
+        let leaf = &opening.stages[1].layers[0].leaves[0];
+        SkipResidualOpening {
+            source_layer: 1,
+            values: leaf.residual_in.clone(),
+            path: leaf.residual_in_path.clone(),
+        }
+    };
+    opening.stages[1].layers[0].leaves[0]
+        .skip_residuals
+        .push(same_layer);
+    let error = verify_paths(&turn.receipt, &challenge, &opening).unwrap_err();
+    assert!(NodeFault::find(&error).is_some(), "{error:#}");
+
+    // An honest cross-layer residual from layer 0 (stage 0) opened on layer 1 (stage 1)
+    // is rejected when stage 1 does not own layer 0, and accepted on a stage that owns 0..2.
+    let leaf0 = &opening.stages[0].layers[0].leaves[0];
+    let skip0 = SkipResidualOpening {
+        source_layer: 0,
+        values: leaf0.residual_in.clone(),
+        path: leaf0.residual_in_path.clone(),
+    };
+    opening.stages[1].layers[0].leaves[0].skip_residuals = vec![skip0.clone()];
+    let error = verify_paths(&turn.receipt, &challenge, &opening).unwrap_err();
+    assert!(NodeFault::find(&error).is_some(), "{error:#}");
+
+    // Build a single-stage commitment owning layers 0..2 and verify honest vs tampered skip residual.
+    let mut leaves = Vec::new();
+    let r0 = [1.0f32, 2.0, 3.0, 4.0];
+    let r1 = [5.0f32, 6.0, 7.0, 8.0];
+    let r2 = [9.0f32, 10.0, 11.0, 12.0];
+    let r0_bytes: Vec<u8> = r0.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let r1_bytes: Vec<u8> = r1.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let r2_bytes: Vec<u8> = r2.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let pos = 0u32;
+    let m0 = crate::commitment::mixing_leaf(pos, 0, &[]);
+    let m1 = crate::commitment::mixing_leaf(pos, 1, &[]);
+    leaves.push(crate::commitment::residual_leaf(
+        pos,
+        0,
+        Some(1),
+        Some(&r0_bytes),
+    ));
+    leaves.push(m0);
+    leaves.push(crate::commitment::residual_leaf(
+        pos,
+        1,
+        None,
+        Some(&r1_bytes),
+    ));
+    leaves.push(m1);
+    leaves.push(crate::commitment::residual_leaf(
+        pos,
+        2,
+        None,
+        Some(&r2_bytes),
+    ));
+    let tree = crate::commitment::MerkleTree::new(leaves).unwrap();
+    let mut receipt = turn.receipt.clone();
+    receipt.position_start = 0;
+    receipt.position_end = 1;
+    receipt.generation_start = 0;
+    receipt.tokens = vec![1];
+    receipt.stages = vec![crate::wire::StageCommitment {
+        stage_index: 0,
+        layer_start: 0,
+        layer_end: 2,
+        leaf_count: tree.leaf_count(),
+        root: hex::encode(tree.root()),
+        backend: "CPU".into(),
+        cache_types: Vec::new(),
+        ubatches: vec![0],
+        prefix: None,
+        recurrent_state: None,
+    }];
+    let ch = Challenge {
+        receipt_id: receipt.receipt_id.clone(),
+        picks: vec![crate::wire::Pick {
+            layer: 1,
+            positions: vec![0],
+        }],
+        proof: None,
+        head: Vec::new(),
+        attention: Vec::new(),
+    };
+    let mut op = Opening {
+        receipt_id: receipt.receipt_id.clone(),
+        stages: vec![crate::wire::StageOpening {
+            stage_index: 0,
+            layers: vec![crate::wire::LayerOpening {
+                layer: 1,
+                leaves: vec![LeafOpening {
+                    position: 0,
+                    residual_in: crate::wire::encode_f32(&r1),
+                    residual_in_path: crate::commitment::encode_path(&tree.path(2).unwrap()),
+                    residual_out: Some(crate::wire::encode_f32(&r2)),
+                    residual_out_path: crate::commitment::encode_path(&tree.path(4).unwrap()),
+                    mixing: Vec::new(),
+                    mixing_path: crate::commitment::encode_path(&tree.path(3).unwrap()),
+                    matrices: Vec::new(),
+                    selections: Vec::new(),
+                    skip_residuals: vec![SkipResidualOpening {
+                        source_layer: 0,
+                        values: crate::wire::encode_f32(&r0),
+                        path: crate::commitment::encode_path(&tree.path(0).unwrap()),
+                    }],
+                }],
+            }],
+            anchors: vec![crate::wire::AnchorOpening {
+                position: 0,
+                token: 1,
+                residual: crate::wire::encode_f32(&r0),
+                path: crate::commitment::encode_path(&tree.path(0).unwrap()),
+            }],
+            entry: Vec::new(),
+            exit: vec![crate::wire::BoundaryLeaf {
+                position: 0,
+                leaf: hex::encode(tree.leaf(4).unwrap()),
+                path: crate::commitment::encode_path(&tree.path(4).unwrap()),
+            }],
+            head: Vec::new(),
+            attention: Vec::new(),
+            recurrent: Vec::new(),
+            prefix_tokens: Vec::new(),
+            prefix: Vec::new(),
+        }],
+    };
+    verify_paths(&receipt, &ch, &op).unwrap();
+
+    // Tampering with the skip residual values breaks the Merkle proof.
+    op.stages[0].layers[0].leaves[0].skip_residuals[0].values = crate::wire::encode_f32(&[99.0; 4]);
+    let error = verify_paths(&receipt, &ch, &op).unwrap_err();
+    assert!(NodeFault::find(&error).is_some(), "{error:#}");
 }

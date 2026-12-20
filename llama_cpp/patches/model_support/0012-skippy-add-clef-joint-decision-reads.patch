@@ -200,15 +200,15 @@ index 0000000000000000000000000000000000000000..31c0a04269e114f6f47b49cdb6852899
 +
 +#endif // SKIPPY_CLEF_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index b39da35421f0bb4aafe38569a9e77bccd6636a8d..63a16bd85b67620114d5a76537140610b1f73ebf 100644
+index d014c10da1e5fe6fd0cbd957a4ee61bbe3c2b884..63a16bd85b67620114d5a76537140610b1f73ebf 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
  
  #define SKIPPY_ABI_VERSION_MAJOR 0
  #define SKIPPY_ABI_VERSION_MINOR 1
--#define SKIPPY_ABI_VERSION_PATCH 99
-+#define SKIPPY_ABI_VERSION_PATCH 104
+-#define SKIPPY_ABI_VERSION_PATCH 81
++#define SKIPPY_ABI_VERSION_PATCH 86
  
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
@@ -222,7 +222,7 @@ index b39da35421f0bb4aafe38569a9e77bccd6636a8d..63a16bd85b67620114d5a76537140610
  enum skippy_status {
      SKIPPY_STATUS_OK                      = 0,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index c345ca30c9adf71cd82695efbb7532cda33d3d22..4f568de0fac3147fea085e7132fba962463a8a61 100644
+index 41fc936e93d78accb11bc0dc1a9447e3892d2852..4f568de0fac3147fea085e7132fba962463a8a61 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -103,6 +103,8 @@ add_library(llama
@@ -260,7 +260,7 @@ index c345ca30c9adf71cd82695efbb7532cda33d3d22..4f568de0fac3147fea085e7132fba962
  target_include_directories(llama PUBLIC ../include)
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index 6d8d5189256df2f4236298edd1c2e5d78b707c85..c772a376619df8ac204f51dd61eb59cc2169fa6d 100644
+index ec369088b9395c5105d5356fd7b39a420c221bea..c772a376619df8ac204f51dd61eb59cc2169fa6d 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -50,6 +50,7 @@ uint64_t skippy_abi_features(void) {

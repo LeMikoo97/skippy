@@ -137,7 +137,7 @@ class PRTraceManifestTests(unittest.TestCase):
     def test_only_trace_server_uses_8192_token_context(self):
         execute = run_path(str(pr_trace.ROOT / "scripts/inference-execute.py"))["execute"]
         configuration = pr_trace.PR_TRACE_CONFIGURATION
-        start, trace = Mock(), Mock()
+        start, trace = Mock(), Mock(return_value=valid_receipt("a" * 40))
         with TemporaryDirectory() as tmp, patch.dict(os.environ, JIANYANG_ARTIFACT_DIR=tmp, JIANYANG_ROLE=""), \
                 patch.object(os, "geteuid", return_value=1000), patch.dict(execute.__globals__, {
                     "authority": lambda: ("a" * 40, "GB10"),
@@ -148,6 +148,8 @@ class PRTraceManifestTests(unittest.TestCase):
                     "streaming": Mock(), "measure": Mock(), "run_pr_trace": trace,
                 }):
             execute("pr", "qwen35-4b", "standalone")
+            receipt = json.loads((Path(tmp) / "qualification.json").read_text())
+            self.assertEqual(receipt["pr_trace_receipt"], trace.return_value)
         commands = [call.args[0] for call in start.call_args_list]
         self.assertEqual([args[args.index("--ctx-size") + 1] for args in commands], ["4096", "8192"])
         self.assertEqual(trace.call_args.args[-1], configuration)
@@ -202,7 +204,7 @@ class PRTraceManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "recorded error"):
                 pr_trace.parse_pr_trace_exports(directory)
 
-    def test_collect_fetches_pr_trace_when_qualification_sets_pr_trace_true(self):
+    def test_collect_accepts_inline_and_standalone_pr_trace_evidence(self):
         sha = "a" * 40
         model = "qwen35-4b"
         row = {"id": model + "-standalone", "mode": "standalone"}
@@ -230,21 +232,23 @@ class PRTraceManifestTests(unittest.TestCase):
                                            "completion_tokens": payload["max_tokens"],
                                            "prompt_tokens_details": {"cached_tokens": 0}}}}
             probes["samples"].append(pair)
-        pilot = Pilot()
-        replies = [
-            io.BytesIO(json.dumps(qualification).encode()),
-            io.BytesIO(json.dumps(samples).encode()),
-            io.BytesIO(json.dumps(probes).encode()),
-            io.BytesIO(json.dumps(valid_receipt(sha)).encode()),
-        ]
-        with TemporaryDirectory() as directory, patch.object(pilot, "auth", return_value="test"), \
-                patch.object(pilot.opener, "open", side_effect=replies):
-            output = Path(directory)
-            inference_throughput.collect(pilot, job, row, sha, output, model)
-            saved = json.loads((output / f'{row["id"]}-pr-trace.json').read_text())
-        self.assertEqual(saved["job_id"], "job_test")
-        self.assertEqual(saved["run_id"], "run_test")
-        self.assertEqual(saved["output_tok_s"], 180.5)
+        trace = valid_receipt(sha)
+        for inline in (False, True):
+            with self.subTest(inline=inline), TemporaryDirectory() as directory:
+                pilot = Pilot()
+                artifact = {**qualification, "pr_trace_receipt": trace} if inline else qualification
+                replies = [artifact, samples, probes] if inline else [artifact, samples, probes, trace]
+                with patch.object(pilot, "auth", return_value="test"), \
+                        patch.object(pilot.opener, "open", side_effect=[
+                            io.BytesIO(json.dumps(reply).encode()) for reply in replies
+                        ]) as fetch:
+                    output = Path(directory)
+                    inference_throughput.collect(pilot, job, row, sha, output, model)
+                self.assertEqual(fetch.call_count, 3 if inline else 4)
+                saved = json.loads((output / f'{row["id"]}-pr-trace.json').read_text())
+                self.assertEqual(saved["job_id"], "job_test")
+                self.assertEqual(saved["run_id"], "run_test")
+                self.assertEqual(saved["output_tok_s"], 180.5)
 
     def test_run_pr_trace_omits_max_context_length_for_mooncake_trace(self):
         sha = "a" * 40

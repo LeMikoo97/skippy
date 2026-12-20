@@ -76,14 +76,26 @@ pub(crate) fn check_opening(
             continue;
         };
         let checked = match &fetched {
-            Ok(()) => check_layer(
-                checks.timing_runs,
-                model,
-                weights,
-                layer,
-                rows_seed,
-                backend,
-            ),
+            Ok(()) => {
+                let leaf_tokens: Option<Vec<i32>> = layer
+                    .leaves
+                    .iter()
+                    .map(|leaf| {
+                        opening.receipt().token_at(leaf.position).or_else(|| {
+                            opening.prefix_tokens().get(leaf.position as usize).copied()
+                        })
+                    })
+                    .collect();
+                check_layer(
+                    checks.timing_runs,
+                    model,
+                    weights,
+                    layer,
+                    leaf_tokens,
+                    rows_seed,
+                    backend,
+                )
+            }
             Err(error) => CheckedLayer::unavailable(layer, &format!("{error:#}")),
         };
         output.layers.push(checked.output);
@@ -357,6 +369,7 @@ fn check_layer(
     model: &dyn ClaimedModel,
     weights: &WeightFile,
     opening: &LayerOpening,
+    leaf_tokens: Option<Vec<i32>>,
     rows_seed: &[u8],
     backend: &str,
 ) -> CheckedLayer {
@@ -369,10 +382,10 @@ fn check_layer(
         layer_cache_types(opening),
         &mut |evaluator| {
             let check_started = Instant::now();
-            let checked = glue::check_glue(evaluator, opening)?;
+            let checked = glue::check_glue_with_tokens(evaluator, opening, leaf_tokens.clone())?;
             glue_check_seconds = check_started.elapsed().as_secs_f64();
             glue_eval_seconds.push(checked.eval_seconds);
-            let request = glue::glue_request(opening)?;
+            let request = glue::glue_request_with_tokens(opening, leaf_tokens.clone())?;
             for _ in 1..timing_runs {
                 let run_started = Instant::now();
                 evaluator.evaluate(&request)?;
@@ -483,6 +496,7 @@ mod tests {
                 mixing,
                 matrices: Vec::new(),
                 selections: Vec::new(),
+                skip_residuals: Vec::new(),
             }],
         }
     }

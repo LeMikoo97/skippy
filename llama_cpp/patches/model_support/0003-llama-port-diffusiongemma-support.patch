@@ -2463,7 +2463,7 @@ index f89d2c95a568732185a08dc2de9fd5a243db9c5e..dcf8d90d860fc69a27b68ef1da0e7bd0
      LLM_TENSOR_PER_LAYER_TOKEN_EMBD, // gemma3n
      LLM_TENSOR_PER_LAYER_MODEL_PROJ, // gemma3n
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 360a24e3a8d6c241e012a9217013b54ea94b2587..c257f9bbbf9f81a79fdf2dd36a2c2adb378e9ace 100644
+index e3a295b99e4ecb01b90824e1728ff2024cf74588..c257f9bbbf9f81a79fdf2dd36a2c2adb378e9ace 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -171,6 +171,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -2492,7 +2492,7 @@ index 360a24e3a8d6c241e012a9217013b54ea94b2587..c257f9bbbf9f81a79fdf2dd36a2c2adb
          case LLM_ARCH_GEMMA_EMBEDDING2:
          case LLM_ARCH_STARCODER2:
 diff --git a/src/llama-model.h b/src/llama-model.h
-index e411b47f4011734761c48583a3d88e6a000478da..0c082ad2e1d4bca443825ef0134d90a2db12fa40 100644
+index c841eae96638845f2db50326545b31abbda1d515..0c082ad2e1d4bca443825ef0134d90a2db12fa40 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -674,6 +674,8 @@ struct llama_layer {

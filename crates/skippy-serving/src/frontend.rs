@@ -22,6 +22,11 @@ mod native_mtp;
 mod prefill;
 mod prefix_cache;
 mod prompting;
+mod runtime_metrics;
+pub(crate) use runtime_metrics::KvPoolMonitor;
+pub use runtime_metrics::{
+    CacheTierSnapshot, RuntimeMetricsSnapshot, RuntimeMetricsSource, SharedKvPoolSnapshot,
+};
 mod request;
 pub mod runahead_search;
 mod sampling_cache_key;

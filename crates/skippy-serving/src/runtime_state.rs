@@ -28,7 +28,7 @@ pub mod panic_recovery;
 mod receipt_turns;
 mod resident_prefix;
 pub use receipt_turns::SessionTurn;
-pub(crate) use resident_prefix::{CaptureStep, PrefixCaptureShape};
+pub(crate) use resident_prefix::{CaptureStep, CaptureStepOutcome, PrefixCaptureShape};
 mod restore_transaction;
 mod session_end_exports;
 mod state_transfer;
@@ -48,6 +48,11 @@ pub struct RuntimeLaunchOverrides {
     /// snapshots for a known non-drafting runtime. An MTP source without an
     /// explicit depth retains a two-input compatibility default.
     pub recurrent_rollback_tokens: u32,
+    /// When true, verifiable inference receipts are active on this stage;
+    /// forces `recurrent_rollback_tokens = 0` so serving contexts do not
+    /// enable `rs_replay` pending-input buffers that diverge from receipt
+    /// replay (`n_rs_seq = 0`).
+    pub receipts_enabled: bool,
 }
 
 pub struct RuntimeState {
@@ -56,6 +61,7 @@ pub struct RuntimeState {
     pub(crate) generation_token_budget:
         Option<Arc<crate::frontend::admission::GenerationTokenBudget>>,
     compute_meter: Arc<crate::compute_meter::StageComputeMeter>,
+    pub(crate) shared_kv_monitor: Option<Arc<Mutex<crate::frontend::KvPoolMonitor>>>,
     layer_start: u32,
     layer_end: u32,
     lane_count: u32,
@@ -103,8 +109,7 @@ pub struct RuntimeState {
     receipt_turns: receipt_turns::ReceiptTurns,
     /// Verifiable inference receipts, when the operator turned them on.
     receipts: Option<Arc<crate::receipts::StageReceipts>>,
-    prefix_capture: Option<resident_prefix::PrefixCaptureJob>,
-    next_prefix_capture: Option<resident_prefix::PrefixCaptureJob>,
+    prefix_captures: VecDeque<resident_prefix::PrefixCaptureJob>,
     /// The next capture's place in the order captures were offered.
     prefix_capture_order: u64,
     /// Restores finished since the step planner last read their timings.
@@ -343,14 +348,14 @@ impl RuntimeState {
             completing_parked_session_ends: false,
             receipt_turns: receipt_turns::ReceiptTurns::default(),
             receipts: None,
-            prefix_capture: None,
-            next_prefix_capture: None,
+            prefix_captures: VecDeque::new(),
             prefix_capture_order: 0,
             restore_samples: VecDeque::new(),
             session_resident_prefixes: BTreeMap::new(),
             session_lifecycle_observer: None,
             local_stream_link: None,
             compute_meter: Arc::default(),
+            shared_kv_monitor: None,
             modelless_for_test: true,
             dflash_drafts_for_test: false,
             sliding_window_kv_for_test: false,
@@ -383,6 +388,14 @@ impl RuntimeState {
 
     pub fn lane_count(&self) -> u32 {
         self.lane_count
+    }
+
+    pub(crate) fn token_is_eog(&self, token_id: i32) -> Result<bool> {
+        #[cfg(test)]
+        if self.modelless_for_test {
+            return Ok(false);
+        }
+        self.model.token_is_eog(token_id)
     }
 
     /// Compute-busy accounting for this stage runtime.
@@ -514,14 +527,14 @@ fn runtime_from_loaded_model(
         completing_parked_session_ends: false,
         receipt_turns: receipt_turns::ReceiptTurns::default(),
         receipts: None,
-        prefix_capture: None,
-        next_prefix_capture: None,
+        prefix_captures: VecDeque::new(),
         prefix_capture_order: 0,
         restore_samples: VecDeque::new(),
         session_resident_prefixes: BTreeMap::new(),
         session_lifecycle_observer,
         local_stream_link: None,
         compute_meter: Arc::default(),
+        shared_kv_monitor: None,
         #[cfg(test)]
         modelless_for_test: false,
         #[cfg(test)]
@@ -704,7 +717,9 @@ pub(crate) fn runtime_config_from_stage_config(
             skippy_protocol::GlmDsaPolicy::V1 => RuntimeGlmDsaPolicy::V1,
         },
         mtp_source: overrides.mtp_source,
-        recurrent_rollback_tokens: if overrides.mtp_source != MtpSource::Disabled
+        recurrent_rollback_tokens: if overrides.receipts_enabled {
+            0
+        } else if overrides.mtp_source != MtpSource::Disabled
             && overrides.recurrent_rollback_tokens == 0
         {
             2
@@ -1020,6 +1035,7 @@ mod tests {
             n_threads_batch: Some(4),
             mtp_source: MtpSource::External,
             recurrent_rollback_tokens: 16,
+            receipts_enabled: false,
         };
 
         let runtime_config = runtime_config_from_stage_config(&config, &overrides).unwrap();

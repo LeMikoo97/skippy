@@ -225,6 +225,18 @@ class NightlyTests(unittest.TestCase):
             wrong_source = nightly_run(root, "b" * 40, "23", "1", report["started_at"], True)
             self.assertTrue(all(config["outcome"] != "passed" for config in wrong_source["configurations"]))
 
+    def test_rerun_keeps_prior_legs_but_prefers_the_latest_artifact(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            entry = next(row for row in matrix("nightly", SOURCE, include_smoke=True)
+                         if row["id"] == "smoke-qwen35-4b-standalone")
+            smoke_receipt(root, SOURCE, "23")
+            (root / f'inference-{entry["id"]}-23-4').mkdir()
+            (root / f'inference-{entry["id"]}-24-3').mkdir()
+            self.assertEqual(read_configuration(root, entry, SOURCE, "23", "3")["outcome"], "passed")
+            (root / f'inference-{entry["id"]}-23-3').mkdir()
+            self.assertEqual(read_configuration(root, entry, SOURCE, "23", "3")["outcome"], "incomplete")
+
     def test_only_exact_protected_schedule_can_publish(self):
         admit = run_path(str(PR_PATH))["admit"]
         environment = {

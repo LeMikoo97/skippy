@@ -15,7 +15,7 @@ case runs in native-rollback mode.
  3 files changed, 134 insertions(+), 17 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 87bd1468430022babd762080cfb0d532db861195..079a9636386ac40a44fef22c2da19b52f9975ecd 100644
+index bc4d8c6f3f71e1da71d8e4c29d5930001cecd33a..079a9636386ac40a44fef22c2da19b52f9975ecd 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -532,6 +532,9 @@ if (LLAMA_STAGE_BUILD_TESTS)

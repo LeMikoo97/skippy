@@ -30,15 +30,15 @@ index 15d9af0320da4f7a647332ba7963c3dae991cccf..27f96181ea737b795d78d12cebd4a0db
  #include "skippy/activation.h"
  #include "skippy/sampling.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 6f3b4d6c31692c3a05f59643d0a39cbf6b818f3a..e06e491d546c2d8497d49092cdee347f1d9cbd39 100644
+index 63a16bd85b67620114d5a76537140610b1f73ebf..e06e491d546c2d8497d49092cdee347f1d9cbd39 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
  
  #define SKIPPY_ABI_VERSION_MAJOR 0
  #define SKIPPY_ABI_VERSION_MINOR 1
--#define SKIPPY_ABI_VERSION_PATCH 104
-+#define SKIPPY_ABI_VERSION_PATCH 105
+-#define SKIPPY_ABI_VERSION_PATCH 86
++#define SKIPPY_ABI_VERSION_PATCH 87
  
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
@@ -142,7 +142,7 @@ index 5d77f4804b3a34f9ccb7057d82846060c587ef37..00000000000000000000000000000000
 -
 -#endif // SKIPPY_MODEL_SOURCE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index d7ffa156d33d658d91cbce2b8b054417de492eba..74622f4ea1d92b687ef84ee8b954ae9e24eb069d 100644
+index 6d41c77f9a7ac91e1794f0d08d5b5a150400a1a3..74622f4ea1d92b687ef84ee8b954ae9e24eb069d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -56,7 +56,6 @@ add_library(llama
@@ -198,7 +198,7 @@ index bad9730ba0830c202cce3eb77225131aa8db4812..8fee4d61bdaf2157eec97eb0397cf77d
          const char * path_model,
          struct llama_model_params params) {
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index f3e183223b5b1e587cff4ba94780c3dd6fd8ed2a..8ac906c9ed4739bd32d8e6bf0ecce4ad771739cc 100644
+index c772a376619df8ac204f51dd61eb59cc2169fa6d..8ac906c9ed4739bd32d8e6bf0ecce4ad771739cc 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -38,7 +38,6 @@ uint64_t skippy_abi_features(void) {
@@ -210,7 +210,7 @@ index f3e183223b5b1e587cff4ba94780c3dd6fd8ed2a..8ac906c9ed4739bd32d8e6bf0ecce4ad
             SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 |
             SKIPPY_FEATURE_KV_EVENTS |
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index bff852b250086c5d863d1c6bd75c1efdc9aa8fac..0e3b77c2bf52647ac21d2775e5df6c4fe33f7cd5 100644
+index 28fe55e76adbfc0fa33cfd9cb591bb44be563143..0e3b77c2bf52647ac21d2775e5df6c4fe33f7cd5 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -35,12 +35,14 @@

@@ -645,15 +645,15 @@ index 27f96181e..abe4423e7 100644
  #include "skippy/system_one.h"
  #include "skippy/laya.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 8e611a5b4c20373cfccf7b1c226f473e180ca50d..5a2a5cbc0 100644
+index ee9bb3f1f..5a2a5cbc0 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
  
  #define SKIPPY_ABI_VERSION_MAJOR 0
  #define SKIPPY_ABI_VERSION_MINOR 1
--#define SKIPPY_ABI_VERSION_PATCH 106
-+#define SKIPPY_ABI_VERSION_PATCH 107
+-#define SKIPPY_ABI_VERSION_PATCH 88
++#define SKIPPY_ABI_VERSION_PATCH 89
  
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
@@ -1400,7 +1400,7 @@ index c1a755c4c..2ff44e01e 100644
  enum skippy_sampler_type {
      SKIPPY_SAMPLER_PENALTIES = 1,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 5ea10fa9a8ac58e05709d532c158a27ac39df697..87eaa0d7e 100644
+index 74622f4ea..87eaa0d7e 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -89,6 +89,18 @@ add_library(llama
@@ -1457,7 +1457,7 @@ index 5ea10fa9a8ac58e05709d532c158a27ac39df697..87eaa0d7e 100644
  
  # The Clef decision read renders the model's `systemone` chat template with
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 60d6b301cabceb67bcce5e4e43079711a53560c7..c5b2a4aa7 100644
+index ff6538748..c5b2a4aa7 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -17,6 +17,7 @@
@@ -1593,7 +1593,7 @@ index e09428d41..4b9e2b2a3 100644
  
      // pointers and buffer types used for the compute buffer of each backend
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index ec5ae2ce2ea57a06a210d33f8d9f2a1c35b52a74..8d502e907 100644
+index c32fcdde2..8d502e907 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1782,6 +1782,7 @@ void llm_graph_result::reset() {
@@ -1669,7 +1669,7 @@ index 6e12da792..22d718095 100644
      std::vector<skippy_input_choice> input_choices;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 5356667387f4c0416d3a34cf0bcc9984eebebc7f..6db5e5b0e 100644
+index bc8fdc058..6db5e5b0e 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -551,6 +551,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
@@ -2261,7 +2261,7 @@ index caa9fcd6d..1029871f6 100644
              llama_free(model->ctx);
          }
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 0d47fe193c00884914b276ad47f82c6d1d5e3121..22797b9e3 100644
+index 0e3b77c2b..22797b9e3 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -22,6 +22,7 @@
@@ -7954,7 +7954,7 @@ new file mode 100644
 index 000000000..e0af3744e
 --- /dev/null
 +++ b/src/skippy/receipts_token_axis.cpp
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,431 @@
 +// Token-axis rules of the layer classifier; see receipts_token_axis.h.
 +
 +#include "receipts_token_axis.h"
@@ -8268,10 +8268,9 @@ index 000000000..e0af3744e
 +//   (receipts_layers.cpp, receipts_mixing_state.cpp).
 +// Upstream removed ADD1 and both DIAG_MASK ops, and added SLEEP and SIGMOID_BACK.
 +// The new scheduling/training ops remain refused below. Skippy's core patch
-+// 0073 adds GATED_DELTA_NET_AT, which mixes tokens like GATED_DELTA_NET,
-+// 0081 adds SSM_CONV_UPDATE, which mixes tokens like SSM_CONV, and 0085 adds
-+// TURBO_WHT, which transforms each token column along ne0 on its own.
-+static_assert(GGML_OP_COUNT == 104, "ggml ops changed: review the receipt op table (see the comment above)");
++// 0073 adds GATED_DELTA_NET_AT, which mixes tokens like GATED_DELTA_NET, and
++// 0081 adds SSM_CONV_UPDATE, which mixes tokens like SSM_CONV.
++static_assert(GGML_OP_COUNT == 103, "ggml ops changed: review the receipt op table (see the comment above)");
 +
 +axis_rule token_axis_rules::clean_rule(const ggml_tensor * node) const {
 +    const ggml_tensor * x = node->src[0];
@@ -8298,7 +8297,6 @@ index 000000000..e0af3744e
 +        case GGML_OP_DIV:
 +            return binary(node);
 +        case GGML_OP_GLU:
-+        case GGML_OP_TURBO_WHT:
 +            if (node->src[1] != nullptr) {
 +                const axis_rule both = agree(a0, x, info(node->src[1]).axis, node->src[1]);
 +                if (both.kind != axis_rule::per_token) {
@@ -8658,7 +8656,7 @@ index 481528345..9791cd17d 100644
      ggml_cgraph * graph = ggml_new_graph_custom(
              result.get_ctx(), result.get_max_nodes(), false);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index b2fb29f8d8d5126778e8b24b81e84f910afde94b..e65d53e4d 100644
+index f07c0fc21..e65d53e4d 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -199,6 +199,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
