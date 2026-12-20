@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 00:52:12 +1100
+Subject: [PATCH] models: inkling2 reads the conv history of a steady
+ decode in place
+
+Every layer gathered its whole conv history (all channels of K, V, the
+attention output and the FFN output) into a graph tensor before its four
+short convs read it: a GET_ROWS of the full state per layer visit, and a
+FILL on the first token. When each sequence's state already sits in its
+cell, the convs now read their channels from the cell, as the delta-net
+models do. Each conv reads only its own channels and stores its next state
+over them afterwards, so no reader sees a newer state.
+
+Rollback snapshots, zeroed or forked states and receipt capture keep the
+gather. INKLING2_RS_IN_PLACE_DISABLE=1 keeps it everywhere.
+---
+ src/models/inkling2.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index dfcbbb5b4..0e620a340 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -514,7 +514,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+     };
+ 
+     ggml_tensor * state   = recr->mctx->get_r_l(il);
+-    ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
++    // a steady decode reads the conv history from its cell: each conv reads its own channels of the cell and
++    // stores its next state over them afterwards, so no gather is needed. INKLING2_RS_IN_PLACE_DISABLE=1
++    // gathers the history as before
++    static const bool rs_in_place_off = getenv("INKLING2_RS_IN_PLACE_DISABLE") != nullptr;
++    ggml_tensor * history = !rs_in_place_off && !cparams.receipt_capture
++        ? build_rs_in_place(recr, state, hparams.n_embd_r(), ubatch.n_seqs, skippy_state_kind::recurrent_conv, il)
++        : build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs, skippy_state_kind::recurrent_conv, il);
+     history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+ 
+     ggml_tensor * inpSA = cur;
+-- 
+2.54.0 (Apple Git-157)
+

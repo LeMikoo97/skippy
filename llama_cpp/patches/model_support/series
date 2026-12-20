@@ -60,3 +60,4 @@
 0060-llama-small-decode-graphs-of-several-shapes-can-stay-allocated.patch
 0061-models-inkling2-adds-each-control-blend-right-after-.patch
 0062-models-inkling2-adds-the-sink-logits-before-the-bias.patch
+0063-models-inkling2-reads-the-conv-history-of-a-steady-d.patch
