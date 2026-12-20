@@ -54,17 +54,32 @@ for r in $(seq 1 "$ROUNDS"); do
     [[ -n "$name" ]] && arm "$name" "$strategy" "$envs" "$r" </dev/null
   done < <(printf '%s\n' "$ARMS" | tr ';' '\n' | if (( r % 2 )); then cat; else tail -r; fi)
 done
-python3 - "$OUT/spec_arms.txt" <<'PY'
-import json, sys
+python3 - "$OUT/spec_arms.txt" "$OUT" <<'PY'
+import glob, json, os, sys
 rows = [json.loads(l.split(" ", 1)[1]) for l in open(sys.argv[1]) if l.startswith("SPEC_BENCH_SUMMARY ")]
+texts = {}
+for path in glob.glob(os.path.join(sys.argv[2], "*.jsonl")):
+    for l in open(path):
+        r = json.loads(l)
+        texts[(r["tag"], r["case"], r["mode"], r["i"])] = r.get("text")
 keys = []
 for r in rows:
     k = (r["tag"].rsplit("_r", 1)[0], r["case"], r["mode"])
     if k not in keys: keys.append(k)
+first = keys[0][0] if keys else None
 for arm, case, mode in keys:
     rs = [r for r in rows if r["tag"].rsplit("_r", 1)[0] == arm and r["case"] == case and r["mode"] == mode]
-    print("INKLING_SPEC_ARM " + json.dumps({"arm": arm, "case": case, "mode": mode, "rounds": [r["decode_tps"] for r in rs],
-          "tokens": sum(r["tokens"] for r in rs), "requests": sum(r["requests"] for r in rs), "failed": sum(r["failed"] for r in rs),
-          "prompt_tokens": rs[0]["prompt_tokens"][:1]}))
+    out = {"arm": arm, "case": case, "mode": mode, "rounds": [r["decode_tps"] for r in rs],
+           "tokens": sum(r["tokens"] for r in rs), "requests": sum(r["requests"] for r in rs), "failed": sum(r["failed"] for r in rs),
+           "prompt_tokens": rs[0]["prompt_tokens"][:1]}
+    if mode == "greedy" and case == "long":
+        # the long prompt is the same text for every arm: greedy completions can be compared with the first arm's
+        same = total = 0
+        for (tag, c, m, i), text in texts.items():
+            if tag.rsplit("_r", 1)[0] == arm and c == case and m == mode:
+                ref = texts.get((first + "_r" + tag.rsplit("_r", 1)[1], c, m, i))
+                if ref is not None: total += 1; same += ref == text
+        out["greedy_texts_matching_first_arm"] = f"{same}/{total}"
+    print("INKLING_SPEC_ARM " + json.dumps(out))
 PY
 log done

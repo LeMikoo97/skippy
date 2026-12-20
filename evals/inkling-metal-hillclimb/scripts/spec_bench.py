@@ -67,7 +67,7 @@ for i, prompt in enumerate(SHORT if CASE == "short" else LONG):
     if MODE == "greedy":
         body["temperature"] = 0
     req = urllib.request.Request(BASE + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-    t0 = time.time(); stamps = []; usage = {}
+    t0 = time.time(); stamps = []; usage = {}; text = []
     try:
         with urllib.request.urlopen(req, timeout=900) as r:
             for line in r:
@@ -79,6 +79,7 @@ for i, prompt in enumerate(SHORT if CASE == "short" else LONG):
                     d = c.get("delta", {})
                     if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"):
                         stamps.append(time.time())
+                        text.append((d.get("reasoning_content") or "") + (d.get("content") or "") + json.dumps(d.get("tool_calls") or ""))
     except Exception as e:  # a failed request is recorded, not fatal
         print(f"SPEC_BENCH_ERROR {TAG} {CASE} {MODE} {i}: {e}", flush=True)
         rows.append({"tag": TAG, "case": CASE, "mode": MODE, "i": i, "error": str(e)})
@@ -87,7 +88,7 @@ for i, prompt in enumerate(SHORT if CASE == "short" else LONG):
     span = stamps[-1] - stamps[0] if len(stamps) > 1 else 0.0
     rows.append({"tag": TAG, "case": CASE, "mode": MODE, "i": i, "prompt_tokens": usage.get("prompt_tokens"), "n": n,
                  "chunks": len(stamps), "ttft": (stamps[0] - t0) if stamps else None, "span": span,
-                 "rate": (n - 1) / span if span > 0 else None})
+                 "rate": (n - 1) / span if span > 0 else None, "text": "".join(text)})
 with open(OUT, "a") as f:
     for row in rows:
         f.write(json.dumps(row) + "\n")

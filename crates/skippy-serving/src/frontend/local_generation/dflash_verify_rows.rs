@@ -17,6 +17,16 @@
 //! because it is a property of the machine. Acceptance is learned per
 //! request, seeded from the shared estimate, because it is a property of the
 //! text.
+//!
+//! Whether to draft at all is weighed from the blocks themselves. Each
+//! drafted block has an expected advantage over a plain step, known before it
+//! is verified: what its best window is expected to commit, less what the
+//! draft and the window cost at the going rate. Blocks pay very unevenly (one
+//! that lands repays more than ten that are declined), so drafting goes on
+//! while the recent average is positive and stops for a few tokens at a time
+//! when it is not. `SKIPPY_DFLASH_CHOOSER=0` returns to pausing on the
+//! measured rate of the cycles that drafted, and `SKIPPY_DFLASH_DRAFT_GATE=0`
+//! drafts on every step.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,6 +55,139 @@ const PROBE_MEMORY_CYCLES: f64 = 2.5;
 /// further loss doubles it up to [`MAX_PAUSE_TOKENS`].
 const FIRST_PAUSE_TOKENS: usize = 16;
 const MAX_PAUSE_TOKENS: usize = 128;
+/// Weight kept per drafted block by the average advantage of drafting.
+const GATE_DECAY: f64 = 0.8;
+/// The advantage, in tokens, a request assumes before its first block.
+const GATE_START_ADVANTAGE: f64 = 1.0;
+/// Plain tokens decoded after the average advantage turns negative; each
+/// probe that does not pay doubles it up to [`GATE_MAX_PAUSE_TOKENS`].
+const GATE_FIRST_PAUSE_TOKENS: usize = 4;
+const GATE_MAX_PAUSE_TOKENS: usize = 32;
+/// Windows remembered per row count; their median prices that count, so a
+/// window that also built its graph does not.
+const RECENT_ROW_SAMPLES: usize = 5;
+
+/// Whether drafting is weighed from each block's expected advantage and every
+/// row count is priced from its recent windows. On unless
+/// `SKIPPY_DFLASH_CHOOSER=0`.
+pub(super) fn chooser_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SKIPPY_DFLASH_CHOOSER").ok().as_deref() != Some("0"))
+}
+
+/// Whether the chooser may skip drafting. `SKIPPY_DFLASH_DRAFT_GATE=0` drafts
+/// a block on every step.
+fn draft_gate_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SKIPPY_DFLASH_DRAFT_GATE").ok().as_deref() != Some("0"))
+}
+
+/// The last few verify times at each row count.
+#[derive(Clone, Debug, Default)]
+struct RecentSteps {
+    by_rows: Vec<RecentRow>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RecentRow {
+    samples: [f64; RECENT_ROW_SAMPLES],
+    len: usize,
+    next: usize,
+}
+
+impl RecentSteps {
+    fn observe(&mut self, rows: usize, micros: f64) {
+        if rows > MAX_RECENT_ROWS {
+            return;
+        }
+        if self.by_rows.len() <= rows {
+            self.by_rows.resize(rows + 1, RecentRow::default());
+        }
+        let row = &mut self.by_rows[rows];
+        row.samples[row.next] = micros;
+        row.next = (row.next + 1) % RECENT_ROW_SAMPLES;
+        row.len = (row.len + 1).min(RECENT_ROW_SAMPLES);
+    }
+
+    /// The median of the remembered windows at `rows`, or the faster of the
+    /// first two: the first window at a row count often builds its graph.
+    fn micros(&self, rows: usize) -> Option<f64> {
+        let row = self.by_rows.get(rows).filter(|row| row.len > 0)?;
+        let mut samples = row.samples;
+        let samples = &mut samples[..row.len];
+        samples.sort_by(f64::total_cmp);
+        Some(if row.len < 3 {
+            samples[0]
+        } else {
+            samples[row.len / 2]
+        })
+    }
+}
+
+/// Row counts whose windows are remembered one by one.
+const MAX_RECENT_ROWS: usize = 64;
+
+/// Weighs drafting against plain steps from the expected advantage of the
+/// blocks drafted so far.
+#[derive(Clone, Copy, Debug)]
+struct DraftGate {
+    /// Decayed mean advantage of a drafted block over a plain step, in
+    /// tokens at the going rate.
+    advantage: f64,
+    /// Plain tokens still to decode before a block is drafted again.
+    pause_tokens: usize,
+    next_pause_tokens: usize,
+    /// The next block is the probe that ends a pause.
+    probing: bool,
+}
+
+impl Default for DraftGate {
+    fn default() -> Self {
+        Self {
+            advantage: GATE_START_ADVANTAGE,
+            pause_tokens: 0,
+            next_pause_tokens: GATE_FIRST_PAUSE_TOKENS,
+            probing: false,
+        }
+    }
+}
+
+impl DraftGate {
+    fn wants_draft(&mut self) -> bool {
+        if self.pause_tokens > 0 {
+            self.pause_tokens -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Records the expected advantage of the block just drafted.
+    fn observe(&mut self, advantage: f64) {
+        if self.probing {
+            self.probing = false;
+            if advantage > 0.0 {
+                // The text changed: start over from this block.
+                self.advantage = advantage * (1.0 - GATE_DECAY);
+                self.next_pause_tokens = GATE_FIRST_PAUSE_TOKENS;
+            } else {
+                self.pause();
+            }
+            return;
+        }
+        self.advantage = self.advantage * GATE_DECAY + advantage * (1.0 - GATE_DECAY);
+        if self.advantage < 0.0 {
+            self.pause();
+        } else if advantage > 0.0 {
+            self.next_pause_tokens = GATE_FIRST_PAUSE_TOKENS;
+        }
+    }
+
+    fn pause(&mut self) {
+        self.pause_tokens = self.next_pause_tokens;
+        self.next_pause_tokens = (self.next_pause_tokens * 2).min(GATE_MAX_PAUSE_TOKENS);
+        self.probing = true;
+    }
+}
 
 /// The chance a draft is accepted given the draft before it was, by depth in
 /// the block and by the draft's own confidence.
@@ -160,15 +303,40 @@ pub(super) fn choose_rows(
     going_rate: Option<f64>,
     window_index: u64,
 ) -> usize {
+    choose_rows_by(
+        |rows| cost.step_micros(rows),
+        cost.serial_micros(),
+        cost.draft_micros(),
+        chances,
+        going_rate,
+        window_index,
+    )
+    .0
+}
+
+/// [`choose_rows`] over any step costs: `step(rows)` is the time of a window
+/// of `rows` rows, `plain` that of a measured plain step and `draft` that of
+/// drafting the block. Also returns the block's expected advantage over a
+/// plain step that drafted nothing, in tokens at the going rate, once there
+/// is a rate and a measured plain step: what the chosen rows are expected to
+/// commit beyond what the same time yields, less the draft.
+fn choose_rows_by(
+    step: impl Fn(usize) -> Option<f64>,
+    plain: Option<f64>,
+    draft: f64,
+    chances: &[f64],
+    going_rate: Option<f64>,
+    window_index: u64,
+) -> (usize, Option<f64>) {
     let most = chances.len() + 1;
-    if cost.step_micros(2).is_none() {
-        return if window_index.is_multiple_of(2) {
+    if step(2).is_none() {
+        let rows = if window_index.is_multiple_of(2) {
             most
         } else {
             most.div_ceil(2).max(2.min(most))
         };
+        return (rows, None);
     }
-    let draft = cost.draft_micros();
     let mut survive = 1.0;
     let mut expected = 1.0;
     let mut best: Option<(usize, f64)> = None;
@@ -177,29 +345,32 @@ pub(super) fn choose_rows(
             survive *= chances[rows - 2].clamp(0.0, 1.0);
             expected += survive;
         }
-        let step = if rows == 1 {
-            cost.serial_micros()
-        } else {
-            cost.step_micros(rows)
-        };
-        let Some(step) = step else {
+        let micros = if rows == 1 { plain } else { step(rows) };
+        let Some(micros) = micros else {
             continue;
         };
         let value = match going_rate {
-            Some(rate) => expected - rate * step,
-            None => expected / (draft + step),
+            Some(rate) => expected - rate * micros,
+            None => expected / (draft + micros),
         };
         if best.is_none_or(|(_, best_value)| value > best_value) {
             best = Some((rows, value));
         }
     }
-    best.map_or(most, |(rows, _)| rows)
+    let Some((rows, value)) = best else {
+        return (most, None);
+    };
+    let advantage = going_rate
+        .zip(plain)
+        .map(|(rate, plain)| value - (1.0 - rate * plain) - rate * draft);
+    (rows, advantage)
 }
 
 /// Shared per-draft-model estimates, learned across requests.
 #[derive(Clone, Debug, Default)]
 struct SharedRows {
     cost: BlockCost,
+    recent: RecentSteps,
     by_confidence: ConfidenceAcceptance,
     by_depth: Acceptance,
 }
@@ -256,6 +427,11 @@ pub(super) struct AdaptiveRows {
     /// Plain tokens still to decode before drafting is tried again.
     pause_tokens: usize,
     next_pause_tokens: usize,
+    /// Drafting is weighed by `gate`, and rows are priced from `recent`.
+    chooser: bool,
+    recent: RecentSteps,
+    /// `None` drafts on every step.
+    gate: Option<DraftGate>,
 }
 
 impl AdaptiveRows {
@@ -272,7 +448,16 @@ impl AdaptiveRows {
             open: None,
             pause_tokens: 0,
             next_pause_tokens: FIRST_PAUSE_TOKENS,
+            chooser: chooser_enabled(),
+            recent: shared.recent,
+            gate: draft_gate_enabled().then(DraftGate::default),
         }
+    }
+
+    /// Whether drafting is weighed block by block, so the draft decision for
+    /// a step can be taken as soon as the step before it has its tokens.
+    pub(super) fn weighs_blocks(&self) -> bool {
+        self.chooser
     }
 
     /// Starts a cycle at a request that has decoded `decoded_tokens`, and
@@ -313,7 +498,9 @@ impl AdaptiveRows {
         }
         if !matches!(kind, CycleKind::Plain) {
             self.drafting.observe(tokens, micros);
-            self.weigh_drafting();
+            if !self.chooser {
+                self.weigh_drafting();
+            }
         }
     }
 
@@ -343,6 +530,9 @@ impl AdaptiveRows {
         if self.windows > 0 && !self.cost.serial_measured() {
             return false;
         }
+        if self.chooser {
+            return self.gate.as_mut().is_none_or(DraftGate::wants_draft);
+        }
         if self.pause_tokens > 0 {
             self.pause_tokens -= 1;
             return false;
@@ -350,11 +540,24 @@ impl AdaptiveRows {
         true
     }
 
+    /// Time of a window of `rows` rows: its recent windows when there are
+    /// any, the shared fit otherwise.
+    fn window_micros(&self, rows: usize) -> Option<f64> {
+        let fitted = self.cost.step_micros(rows);
+        match (self.recent.micros(rows), fitted) {
+            (Some(recent), Some(fitted)) if self.recent.by_rows[rows].len < 2 => {
+                Some(recent.min(fitted))
+            }
+            (Some(recent), _) => Some(recent),
+            (None, fitted) => fitted,
+        }
+    }
+
     /// Rows to verify for a drafted block of `drafts` tokens: the anchor plus
     /// the drafts to keep. `confidences` holds the draft's confidence in each
     /// token, or nothing when the draft reports none, in which case
     /// acceptance by position stands in.
-    pub(super) fn rows_for(&self, confidences: &[f32], drafts: usize) -> usize {
+    pub(super) fn rows_for(&mut self, confidences: &[f32], drafts: usize) -> usize {
         let chances: Vec<f64> = if confidences.len() == drafts {
             confidences
                 .iter()
@@ -366,7 +569,21 @@ impl AdaptiveRows {
                 .map(|position| self.by_depth.conditional(position))
                 .collect()
         };
-        choose_rows(&self.cost, &chances, self.going_rate(), self.windows)
+        if !self.chooser {
+            return choose_rows(&self.cost, &chances, self.going_rate(), self.windows);
+        }
+        let (rows, advantage) = choose_rows_by(
+            |rows| self.window_micros(rows),
+            self.cost.serial_micros(),
+            self.cost.draft_micros(),
+            &chances,
+            self.going_rate(),
+            self.windows,
+        );
+        if let (Some(gate), Some(advantage)) = (self.gate.as_mut(), advantage) {
+            gate.observe(advantage);
+        }
+        rows
     }
 
     /// The rate a row must beat: what the request achieves, and never less
@@ -405,6 +622,7 @@ impl AdaptiveRows {
     ) {
         self.windows += 1;
         self.cost.observe_verify(rows, verify_micros);
+        self.recent.observe(rows, verify_micros);
         let scored = confidences.len() == drafts;
         if scored {
             self.by_confidence.observe(confidences, accepted);
@@ -413,6 +631,7 @@ impl AdaptiveRows {
         }
         update_shared(&self.draft_model_path, |model| {
             model.cost.observe_verify(rows, verify_micros);
+            model.recent.observe(rows, verify_micros);
             if scored {
                 model.by_confidence.observe(confidences, accepted);
             } else {
@@ -574,7 +793,139 @@ mod tests {
     fn rows(name: &str) -> AdaptiveRows {
         let mut rows = AdaptiveRows::new(PathBuf::from(name));
         rows.cost = measured_cost();
+        rows.chooser = false;
         rows
+    }
+
+    /// A request with measured costs whose drafting is weighed block by block.
+    fn weighed_rows(name: &str) -> AdaptiveRows {
+        let mut rows = rows(name);
+        rows.chooser = true;
+        rows.gate = Some(DraftGate::default());
+        rows
+    }
+
+    fn weighed_plain_run(rows: &mut AdaptiveRows) -> usize {
+        std::iter::from_fn(|| (!rows.wants_draft()).then_some(())).count()
+    }
+
+    #[test]
+    fn declined_blocks_stop_drafting_for_a_few_tokens_at_a_time() {
+        let mut rows = weighed_rows("/test/rows-gate-declined.gguf");
+        // A block nobody would verify costs its draft: 4 of 16 ms.
+        let mut declined = 0;
+        while rows.wants_draft() {
+            assert_eq!(rows.rows_for(&[0.05; 7], 7), 1);
+            declined += 1;
+            assert!(declined < 20, "drafting never paused");
+        }
+        assert!(declined >= 5, "paused after {declined} declined blocks");
+        assert_eq!(weighed_plain_run(&mut rows), GATE_FIRST_PAUSE_TOKENS - 1);
+
+        // Each probe that is declined too doubles the pause.
+        assert_eq!(rows.rows_for(&[0.05; 7], 7), 1);
+        assert_eq!(weighed_plain_run(&mut rows), 2 * GATE_FIRST_PAUSE_TOKENS);
+        for _ in 0..6 {
+            rows.rows_for(&[0.05; 7], 7);
+            weighed_plain_run(&mut rows);
+        }
+        rows.rows_for(&[0.05; 7], 7);
+        assert_eq!(weighed_plain_run(&mut rows), GATE_MAX_PAUSE_TOKENS);
+    }
+
+    #[test]
+    fn one_block_worth_verifying_resumes_drafting() {
+        let mut rows = weighed_rows("/test/rows-gate-resume.gguf");
+        while rows.wants_draft() {
+            rows.rows_for(&[0.05; 7], 7);
+        }
+        weighed_plain_run(&mut rows);
+        assert_eq!(rows.rows_for(&[0.99; 7], 7), 8);
+        assert!(rows.wants_draft());
+        // One confident block repays several declined ones.
+        for _ in 0..3 {
+            rows.rows_for(&[0.05; 7], 7);
+            assert!(rows.wants_draft());
+        }
+        assert_eq!(
+            rows.gate.unwrap().next_pause_tokens,
+            GATE_FIRST_PAUSE_TOKENS
+        );
+    }
+
+    #[test]
+    fn mixed_blocks_keep_drafting() {
+        let mut rows = weighed_rows("/test/rows-gate-mixed.gguf");
+        for block in 0..200 {
+            assert!(rows.wants_draft(), "paused at block {block}");
+            let confidence = if block % 6 == 0 { 0.99 } else { 0.05 };
+            rows.rows_for(&[confidence; 7], 7);
+        }
+    }
+
+    #[test]
+    fn without_the_gate_every_step_drafts() {
+        let mut rows = weighed_rows("/test/rows-gate-off.gguf");
+        rows.gate = None;
+        for _ in 0..50 {
+            assert!(rows.wants_draft());
+            assert_eq!(rows.rows_for(&[0.05; 7], 7), 1);
+        }
+    }
+
+    #[test]
+    fn the_advantage_of_a_declined_block_is_its_draft() {
+        let cost = measured_cost();
+        let (rows, advantage) = choose_rows_by(
+            |rows| cost.step_micros(rows),
+            cost.serial_micros(),
+            cost.draft_micros(),
+            &[0.0; 7],
+            Some(PLAIN_RATE),
+            0,
+        );
+        assert_eq!(rows, 1);
+        assert!((advantage.unwrap() + 4_000.0 * PLAIN_RATE).abs() < 1e-9);
+
+        // Eight tokens in 4 + 38 ms against 16 ms each.
+        let (rows, advantage) = choose_rows_by(
+            |rows| cost.step_micros(rows),
+            cost.serial_micros(),
+            cost.draft_micros(),
+            &[1.0; 7],
+            Some(PLAIN_RATE),
+            0,
+        );
+        assert_eq!(rows, 8);
+        assert!((advantage.unwrap() - (7.0 - 26_000.0 * PLAIN_RATE)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_row_count_is_priced_by_the_median_of_its_recent_windows() {
+        let mut recent = RecentSteps::default();
+        assert_eq!(recent.micros(4), None);
+        // The first window at a row count built its graph.
+        recent.observe(4, 36_000.0);
+        recent.observe(4, 29_000.0);
+        assert_eq!(recent.micros(4), Some(29_000.0));
+        recent.observe(4, 30_000.0);
+        assert_eq!(recent.micros(4), Some(30_000.0));
+        for _ in 0..RECENT_ROW_SAMPLES {
+            recent.observe(4, 31_000.0);
+        }
+        assert_eq!(recent.micros(4), Some(31_000.0));
+        assert_eq!(recent.micros(5), None);
+    }
+
+    #[test]
+    fn a_rarely_used_row_count_is_not_priced_by_its_first_window() {
+        let mut rows = weighed_rows("/test/rows-recent-first.gguf");
+        // One slow window at five rows, 10 ms over the 32 ms the fit gives.
+        rows.recent.observe(5, 42_000.0);
+        let fitted = rows.cost.step_micros(5).unwrap();
+        assert_eq!(rows.window_micros(5), Some(fitted));
+        rows.recent.observe(5, 31_000.0);
+        assert_eq!(rows.window_micros(5), Some(31_000.0));
     }
 
     /// Runs cycles that each drafted, took `micros` and committed `tokens`.
