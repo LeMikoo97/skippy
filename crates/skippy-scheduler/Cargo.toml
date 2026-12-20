@@ -15,14 +15,14 @@ ane-async = ["dep:tokio"]
 scheduler-lab = ["runtime", "skippy-runtime/dynamic-native-runtime"]
 
 [dependencies]
-skippy-runtime = { path = "../skippy-runtime", version = "0.80.0", optional = true }
+skippy-runtime = { path = "../skippy-runtime", version = "0.80.18", optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "time"], optional = true }
 
 [dev-dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-skippy-cache = { path = "../skippy-cache", version = "0.80.0" }
+skippy-cache = { path = "../skippy-cache", version = "0.80.18" }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [[test]]
