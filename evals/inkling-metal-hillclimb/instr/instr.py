@@ -20,5 +20,5 @@ if len(sys.argv) > 3:
     }
 '''
     k=s.index(anchor, s.index('enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {'))+len(anchor)
-    s=s[:k]+'    if (getenv("GI_OP_PROFILE")) { return gi_profile_graph(ctx, gf, ggml_metal_device_get_queue(ctx->dev)); }\n'+s[k:]
+    s=s[:k]+'    if (getenv("GI_OP_PROFILE")) { enum ggml_status gi_st = gi_profile_graph(ctx, gf, ggml_metal_device_get_queue(ctx->dev)); if ((int) gi_st != -100) return gi_st; }\n'+s[k:]
     open(p,'w').write(s); print("profiler added")

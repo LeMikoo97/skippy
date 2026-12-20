@@ -7,7 +7,7 @@ static void gi_prof_dump(void) {
     for (int i=0;i<GI_NK;i++) if (gi_c[i]) { idx[n++]=i; tot+=gi_t[i]; }
     for (int a=1;a<n;a++){int v=idx[a],b=a-1; while(b>=0&&gi_t[idx[b]]<gi_t[v]){idx[b+1]=idx[b];b--;} idx[b+1]=v;}
     fprintf(stderr,"GI_PROF graphs=%ld total_gpu_ms_per_graph=%.3f\n", gi_graphs, gi_graphs? tot*1e3/gi_graphs:0);
-    for (int a=0;a<n && a<60;a++){int i=idx[a]; fprintf(stderr,"GI_PROF %7.1fus/graph %5.1f%% n/graph=%5.1f  %s\n", gi_t[i]*1e6/gi_graphs, gi_t[i]/tot*100, (double)gi_c[i]/gi_graphs, gi_k[i]);}
+    for (int a=0;a<n && a<(getenv("GI_PROF_TOP") ? atoi(getenv("GI_PROF_TOP")) : 60);a++){int i=idx[a]; fprintf(stderr,"GI_PROF %7.1fus/graph %5.1f%% n/graph=%5.1f  %s\n", gi_t[i]*1e6/gi_graphs, gi_t[i]/tot*100, (double)gi_c[i]/gi_graphs, gi_k[i]);}
 }
 static void gi_prof_add(const char * key, double dt) {
     unsigned h=5381; for (const char*p=key;*p;p++) h=h*33+(unsigned char)*p;
@@ -15,6 +15,14 @@ static void gi_prof_add(const char * key, double dt) {
 }
 static enum ggml_status gi_profile_graph(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
     static int inited=0; if (!inited){inited=1; atexit(gi_prof_dump);}
+    // GI_PROF_ROWS=k: profile only graphs whose first MUL_MAT by a quantized weight yields k rows;
+    // GI_PROF_SKIP=n: run the first n such graphs unprofiled (warm-up). Others take the normal path.
+    if (getenv("GI_PROF_ROWS")) {
+        static int skipped = 0; long long rows = -1;
+        for (int j = 0; j < gf->n_nodes; j++) if (gf->nodes[j]->op == GGML_OP_MUL_MAT && ggml_is_quantized(gf->nodes[j]->src[0]->type)) { rows = gf->nodes[j]->ne[1]; break; }
+        if (rows != atoll(getenv("GI_PROF_ROWS"))) return (enum ggml_status) -100;
+        if (skipped < (getenv("GI_PROF_SKIP") ? atoi(getenv("GI_PROF_SKIP")) : 0)) { skipped++; return (enum ggml_status) -100; }
+    }
     if (ctx->cmd_buf_last) { [ctx->cmd_buf_last waitUntilCompleted]; }
     gi_graphs++;
 #define GI_EMPTY(n) (ggml_op_is_empty((n)->op) || ggml_is_empty(n))
