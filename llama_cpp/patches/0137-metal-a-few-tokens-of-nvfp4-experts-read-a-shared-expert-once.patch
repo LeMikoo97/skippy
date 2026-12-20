@@ -11,7 +11,8 @@ batch takes decodes a shared expert's weights once per token.
 kernel_mul_mv_id_nvfp4_f32_shr keeps the dispatch of the per-entry kernel, one
 set of threadgroups per (token, slot) entry. The threadgroups of the first
 entry routed to an expert decode its weights once and take the dot product
-with the input of every entry routed to it, up to 8 per pass over the weights;
+with the input of every entry routed to it, up to 2, 4 or 8 per pass over the
+weights (by the token count, a compile-time size so the sums stay in registers);
 the threadgroups of the other entries return at once. Each thread compares one
 or two ids and a simdgroup OR gives the entries of the expert, so there is no
 prepass, no extra dispatch and no barrier. An entry that shares its expert with
@@ -23,13 +24,13 @@ by default for 2 tokens. GGML_METAL_MV_ID_SHARED_OFF=1 turns it off,
 GGML_METAL_MV_ID_SHARED_MIN/MAX move the token range and
 GGML_METAL_MV_ID_SHARED_NSG sets the simdgroups per threadgroup.
 ---
- ggml/src/ggml-metal/ggml-metal-common.cpp |  20 +++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-common.cpp |  20 ++++++++++++++
  ggml/src/ggml-metal/ggml-metal-common.h   |   3 +++
- ggml/src/ggml-metal/ggml-metal-device.cpp |  13 +++++++++-
- ggml/src/ggml-metal/ggml-metal-ops.cpp    |   7 ++++--
- ggml/src/ggml-metal/kernels/mul_mv.metal  | 202 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- tests/test-backend-ops.cpp                |  11 +++++++++
- 6 files changed, 253 insertions(+), 3 deletions(-)
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  17 +++++++++++-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |   7 +++--
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 215 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp                |  11 ++++++++
+ 6 files changed, 270 insertions(+), 3 deletions(-)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
 index 969fc1894..5f6876d6e 100644
@@ -77,26 +78,30 @@ index c438dd9d5..221214fe4 100644
  #define GGML_METAL_MUL_MAT_ID_MMA_NR1 8
  bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index bf3513ab7..252e3b6ec 100644
+index bf3513ab7..78748c420 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -1715,7 +1715,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+@@ -1715,7 +1715,22 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
              }
      };
  
 -    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
 +    // a few tokens of NVFP4 experts: an expert shared by several tokens is read once
-+    bool shared = false;
++    char shared_sfx[32] = "";
 +    if (ggml_metal_op_mul_mat_id_use_shared(op)) {
 +        static const int nsg_shr = getenv("GGML_METAL_MV_ID_SHARED_NSG") ? atoi(getenv("GGML_METAL_MV_ID_SHARED_NSG")) : 0;
 +
 +        if (nsg_shr == 1 || nsg_shr == 2 || nsg_shr == 4 || nsg_shr == 8) {
 +            nsg = nsg_shr;
 +        }
-+        shared = true;
++
++        // the entries per pass over the weights: no expert has more entries than tokens unless a token repeats it
++        const int64_t ne21 = op->src[2]->ne[1];
++        const int ne_shr = ne21 <= 2 ? 2 : ne21 <= 4 ? 4 : 8;
++        snprintf(shared_sfx, sizeof(shared_sfx), "_shr%d", ne_shr);
 +    }
 +
-+    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix, shared ? "_shr" : "");
++    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix, shared_sfx);
      snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
  
      // firing proof: a sweep must find this line, else its knobs are not in the build.
@@ -126,10 +131,10 @@ index 3abed1715..3349e4d50 100644
          // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
          //switch (op->src[0]->type) {
 diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
-index 817a92504..1d84d1160 100644
+index 817a92504..e14190cb8 100644
 --- a/ggml/src/ggml-metal/kernels/mul_mv.metal
 +++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
-@@ -3651,6 +3651,208 @@ template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t
+@@ -3651,6 +3651,221 @@ template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t
  template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
  template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
  
@@ -139,9 +144,8 @@ index 817a92504..1d84d1160 100644
 +// of the other entries return at once. The entries of an expert are found in the kernel (one id compare per thread and a
 +// simdgroup OR), so there is no prepass and no barrier. An entry that shares nothing runs the per-entry kernel unchanged.
 +// At most 64 entries (ids->ne[0]*ids->ne[1]).
-+#define N_ENT_MV_ID_SHR 8
-+
-+[[host_name("kernel_mul_mv_id_nvfp4_f32_shr")]]
++// NE: the entries per pass over the weights, a compile-time size so the sums stay in registers (2 for 2 tokens, 4 for 3-4, 8 above)
++template<short NE>
 +kernel void kernel_mul_mv_id_nvfp4_f32_shr(
 +        constant ggml_metal_kargs_mul_mv_id & args,
 +        device const char * src0s,
@@ -241,35 +245,37 @@ index 817a92504..1d84d1160 100644
 +    const short ix = tiisg/2;  // 0...15
 +    const short it = tiisg%2;  // 0 or 1
 +
-+    // up to N_ENT_MV_ID_SHR entries per pass over the weights
++    // up to NE entries per pass over the weights
 +    while ((m_lo | m_hi) != 0) {
-+        short n = 0;
-+        int   ej[N_ENT_MV_ID_SHR];
-+
-+        while ((m_lo | m_hi) != 0 && n < N_ENT_MV_ID_SHR) {
++        // the src1 and dst offsets of the next (up to) NE entries, unrolled so nothing is indexed at run time
++        short    n = 0;
++        uint64_t offs1[NE];
++        uint64_t offsd[NE];
++        FOR_UNROLL (short r = 0; r < NE; r++) {
++            offs1[r] = 0;
++            offsd[r] = 0;
++            if ((m_lo | m_hi) == 0) {
++                continue;
++            }
++            int e;
 +            if (m_lo != 0) {
-+                ej[n++] = (int) ctz(m_lo);
++                e = (int) ctz(m_lo);
 +                m_lo &= m_lo - 1;
 +            } else {
-+                ej[n++] = 32 + (int) ctz(m_hi);
++                e = 32 + (int) ctz(m_hi);
 +                m_hi &= m_hi - 1;
 +            }
-+        }
-+
-+        // the src1 and dst offsets of the entries
-+        uint64_t offs1[N_ENT_MV_ID_SHR];
-+        uint64_t offsd[N_ENT_MV_ID_SHR];
-+        for (short r = 0; r < n; r++) {
-+            const int e1 = ej[r]%args.nei0;
-+            const int e2 = ej[r]/args.nei0;
++            const int e1 = e%args.nei0;
++            const int e2 = e/args.nei0;
 +
 +            offs1[r] = (e1%args.ne11)*args.nb11 + e2*args.nb12;
 +            offsd[r] = ((uint64_t) e1*args.ne0 + (uint64_t) e2*args.ne1*args.ne0)*sizeof(float);
++            n = r + 1;
 +        }
 +
-+        float sumf[N_R0_NVFP4][N_ENT_MV_ID_SHR];
-+        for (short row = 0; row < NR0; row++) {
-+            for (short r = 0; r < N_ENT_MV_ID_SHR; r++) {
++        float sumf[N_R0_NVFP4][NE];
++        FOR_UNROLL (short row = 0; row < NR0; row++) {
++            FOR_UNROLL (short r = 0; r < NE; r++) {
 +                sumf[row][r] = 0.0f;
 +            }
 +        }
@@ -300,7 +306,10 @@ index 817a92504..1d84d1160 100644
 +                const float d0 = ue4m3_to_fp32(xb.d[2*it + 0])*16384.0f;
 +                const float d1 = ue4m3_to_fp32(xb.d[2*it + 1])*16384.0f;
 +
-+                for (short r = 0; r < n; r++) {
++                FOR_UNROLL (short r = 0; r < NE; r++) {
++                    if (r >= n) {
++                        break;
++                    }
 +                    device const float4 * y4 = (device const float4 *) (src1 + offs1[r] + offs_y);
 +
 +                    float4 acc1 = y4[0]*v0;
@@ -322,7 +331,10 @@ index 817a92504..1d84d1160 100644
 +            }
 +        }
 +
-+        for (short r = 0; r < n; r++) {
++        FOR_UNROLL (short r = 0; r < NE; r++) {
++            if (r >= n) {
++                break;
++            }
 +            device float * dst_f32 = (device float *) (dst + offsd[r]);
 +
 +            for (short row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
@@ -334,6 +346,12 @@ index 817a92504..1d84d1160 100644
 +        }
 +    }
 +}
++
++typedef decltype(kernel_mul_mv_id_nvfp4_f32_shr<2>) kernel_mul_mv_id_nvfp4_f32_shr_t;
++
++template [[host_name("kernel_mul_mv_id_nvfp4_f32_shr2")]] kernel kernel_mul_mv_id_nvfp4_f32_shr_t kernel_mul_mv_id_nvfp4_f32_shr<2>;
++template [[host_name("kernel_mul_mv_id_nvfp4_f32_shr4")]] kernel kernel_mul_mv_id_nvfp4_f32_shr_t kernel_mul_mv_id_nvfp4_f32_shr<4>;
++template [[host_name("kernel_mul_mv_id_nvfp4_f32_shr8")]] kernel kernel_mul_mv_id_nvfp4_f32_shr_t kernel_mul_mv_id_nvfp4_f32_shr<8>;
 +
  template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
  template [[host_name("kernel_mul_mv_id_q3_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q3_K_f32_impl   <N_R0_Q3_K>>>;
