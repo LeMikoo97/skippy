@@ -25,6 +25,7 @@ pub(crate) fn generate_dflash(
     let mut stats = SpecStats::default();
     let mut target_decode_ms = 0.0;
     let mut draft_decode_ms = 0.0;
+    let mut resolve_ms = 0.0;
     let mut ttft_ms = 0.0;
     let started = Instant::now();
 
@@ -73,11 +74,13 @@ pub(crate) fn generate_dflash(
                 break;
             }
         }
+        let resolve_started = Instant::now();
         if committed == inputs.len() {
             session.retire_verify_checkpoint(base, inputs.len() as u64)?;
         } else {
             session.trim_session(base + committed as u64)?;
         }
+        resolve_ms += elapsed_ms(resolve_started);
         if stopped {
             break;
         }
@@ -90,6 +93,7 @@ pub(crate) fn generate_dflash(
         draft_prefill_ms: 0.0,
         target_decode_ms,
         draft_decode_ms,
+        resolve_ms,
         ttft_ms,
     })
 }

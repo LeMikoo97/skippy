@@ -86,6 +86,9 @@ struct Summary {
     baseline_decode_ms: f64,
     speculative_target_decode_ms: f64,
     speculative_draft_decode_ms: f64,
+    /// Wall time resolving verified windows: trimming a rejected suffix or
+    /// retiring an accepted window's checkpoint.
+    speculative_resolve_ms: f64,
     baseline_tokens_per_second: f64,
     speculative_target_tokens_per_second: f64,
     draft_tokens_per_second: f64,
@@ -115,6 +118,7 @@ struct PromptReport {
     speculative_prefill_ms: f64,
     speculative_target_decode_ms: f64,
     speculative_draft_decode_ms: f64,
+    speculative_resolve_ms: f64,
     speculative_ttft_ms: f64,
     baseline_text_preview: String,
     speculative_text_preview: String,
@@ -136,6 +140,8 @@ struct SpecGeneration {
     draft_prefill_ms: f64,
     target_decode_ms: f64,
     draft_decode_ms: f64,
+    /// Wall time trimming or retiring verified windows.
+    resolve_ms: f64,
     ttft_ms: f64,
 }
 
@@ -431,6 +437,7 @@ fn run_prompt_pair(
         speculative_prefill_ms: speculative.target_prefill_ms + speculative.draft_prefill_ms,
         speculative_target_decode_ms: speculative.target_decode_ms,
         speculative_draft_decode_ms: speculative.draft_decode_ms,
+        speculative_resolve_ms: speculative.resolve_ms,
         speculative_ttft_ms: speculative.ttft_ms,
         baseline_text_preview: preview_text(target, &baseline.tokens)?,
         speculative_text_preview: preview_text(target, &speculative.tokens)?,
@@ -565,6 +572,7 @@ fn generate_speculative(
         draft_prefill_ms,
         target_decode_ms,
         draft_decode_ms,
+        resolve_ms: 0.0,
         ttft_ms,
     })
 }
@@ -607,6 +615,7 @@ fn summarize(prompts: &[PromptReport]) -> Summary {
         summary.baseline_decode_ms += prompt.baseline_decode_ms;
         summary.speculative_target_decode_ms += prompt.speculative_target_decode_ms;
         summary.speculative_draft_decode_ms += prompt.speculative_draft_decode_ms;
+        summary.speculative_resolve_ms += prompt.speculative_resolve_ms;
     }
     summary.accept_rate = if summary.draft_tokens == 0 {
         0.0
@@ -621,8 +630,7 @@ fn summarize(prompts: &[PromptReport]) -> Summary {
     );
     summary.draft_tokens_per_second =
         tokens_per_second(summary.draft_tokens, summary.speculative_draft_decode_ms);
-    let current_spec_total_ms =
-        summary.speculative_target_decode_ms + summary.speculative_draft_decode_ms;
+    let current_spec_total_ms = speculative_total_ms(&summary);
     summary.speculative_total_tokens_per_second =
         tokens_per_second(summary.speculative_generated_total, current_spec_total_ms);
     summary.speculative_speedup_vs_baseline =
@@ -637,8 +645,7 @@ fn summarize(prompts: &[PromptReport]) -> Summary {
 
 fn print_human_summary(report: &Report) {
     let summary = &report.summary;
-    let current_spec_total_ms =
-        summary.speculative_target_decode_ms + summary.speculative_draft_decode_ms;
+    let current_spec_total_ms = speculative_total_ms(summary);
     eprintln!("speculative pair benchmark:");
     eprintln!(
         "  prompts       total={} correct={} mismatched={}",
@@ -683,12 +690,21 @@ fn print_human_summary(report: &Report) {
     );
     eprintln!();
     eprintln!(
-        "  components    target_verify={:.2}ms draft_propose={:.2}ms target_only={:.2} tok/s draft_only={:.2} tok/s",
+        "  components    target_verify={:.2}ms draft_propose={:.2}ms resolve={:.2}ms target_only={:.2} tok/s draft_only={:.2} tok/s",
         summary.speculative_target_decode_ms,
         summary.speculative_draft_decode_ms,
+        summary.speculative_resolve_ms,
         summary.speculative_target_tokens_per_second,
         summary.draft_tokens_per_second
     );
+}
+
+/// Everything the speculative path spent to decode: verifying, drafting, and
+/// resolving each window.
+fn speculative_total_ms(summary: &Summary) -> f64 {
+    summary.speculative_target_decode_ms
+        + summary.speculative_draft_decode_ms
+        + summary.speculative_resolve_ms
 }
 
 fn tokens_per_second(tokens: usize, elapsed_ms: f64) -> f64 {
@@ -808,5 +824,24 @@ mod tests {
     fn cli_definition_is_internally_consistent() {
         use clap::CommandFactory;
         Args::command().debug_assert();
+    }
+
+    #[test]
+    fn speculative_rate_counts_window_resolution_time() {
+        let summary = Summary {
+            speculative_generated_total: 100,
+            baseline_generated_total: 100,
+            baseline_decode_ms: 2_000.0,
+            speculative_target_decode_ms: 700.0,
+            speculative_draft_decode_ms: 100.0,
+            speculative_resolve_ms: 200.0,
+            ..Summary::default()
+        };
+        assert!((speculative_total_ms(&summary) - 1_000.0).abs() < 1e-9);
+        let rate = tokens_per_second(
+            summary.speculative_generated_total,
+            speculative_total_ms(&summary),
+        );
+        assert!((rate - 100.0).abs() < 1e-9);
     }
 }
