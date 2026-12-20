@@ -1,0 +1,532 @@
+From b30e99944c33a4cae14f57ecbf302ab08043c135 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 21:38:22 +1100
+Subject: [PATCH] metal: fuse the inkling2 mix() chain into one depth-mix
+ kernel
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  18 ++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 108 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  15 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  89 +++++++++++++++++-
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   1 +
+ ggml/src/ggml-metal/kernels/misc.metal    |  87 +++++++++++++++++
+ tests/test-backend-ops.cpp                |  50 ++++++++++
+ 9 files changed, 367 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 65da5d6e3..fb3d3de53 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -3019,6 +3019,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store(ggml_
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_depth_mix_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    // per simdgroup partial scores (8 x 32) and the probabilities (32)
++    res.smem = (8*32 + 32)*sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 9cb36c75a..0f81cca5b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -189,6 +189,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_depth
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctrl_tail            (ggml_metal_library_t lib); // Skippy FK round 7
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_gate_norm       (ggml_metal_library_t lib); // Skippy FK round 8
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store           (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index cb84ba3f6..37d40dd24 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -832,6 +832,105 @@ static bool ggml_metal_fusion_check_ctl_blend(
+     return true;
+ }
+ 
++// the inkling2 mix() chain, attention over the depth: [CONCAT] + CONT + MUL_MAT + SOFT_MAX + MUL_MAT,
++// with the CONT and the scores MUL_MAT in either order.
++//   states = concat(stack, block) along dim1, [E, S, T] (or a ready stack when there is no CONCAT)
++//   scores = mul_mat(states, queries)                      [S, Q, T]
++//   p      = soft_max_ext(scores, no mask, scale)
++//   out    = mul_mat(cont(transpose(states)), p)            [E, Q, T]
++// one kernel reads the stack and the block in place and writes out; the concat, the transposed
++// copy, the scores and the probabilities are never materialised
++static bool ggml_metal_fusion_check_depth_mix(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    const int n = (int) fusion->ops.size();
++    if (n != 4 && n != 5) {
++        return false;
++    }
++
++    const ggml_tensor * cat  = nullptr;
++    const ggml_tensor * cont = nullptr;
++    const ggml_tensor * mm_s = nullptr;
++    for (int j = 0; j < n - 2; ++j) {
++        switch (nodes[j]->op) {
++            case GGML_OP_CONCAT:  cat  = nodes[j]; break;
++            case GGML_OP_CONT:    cont = nodes[j]; break;
++            case GGML_OP_MUL_MAT: mm_s = nodes[j]; break;
++            default: return false;
++        }
++    }
++    const ggml_tensor * sm   = nodes[n - 2];
++    const ggml_tensor * mm_o = nodes[n - 1];
++    if (!cont || !mm_s || sm->op != GGML_OP_SOFT_MAX || mm_o->op != GGML_OP_MUL_MAT || (n == 5 && !cat)) {
++        return false;
++    }
++
++    // states: the matrix both the scores and the transposed copy read
++    const ggml_tensor * states = mm_s->src[0];
++    if (cat && states != cat) {
++        return false;
++    }
++    const ggml_tensor * tr = cont->src[0];
++    if (!tr || tr->op != GGML_OP_TRANSPOSE || tr->src[0] != states) {
++        return false;
++    }
++    if (mm_o->src[0] != cont || mm_o->src[1] != sm || sm->src[0] != mm_s || sm->src[1] != nullptr) {
++        return false;
++    }
++    float max_bias = 0.0f;
++    memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
++    if (max_bias != 0.0f) {
++        return false;
++    }
++
++    const ggml_tensor * q = mm_s->src[1];
++    const int64_t E = states->ne[0];
++    const int64_t S = states->ne[1];
++    const int64_t T = states->ne[2];
++    if (states->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || mm_o->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(states) || states->ne[3] != 1 || S < 1 || S > 32 ||
++        q->ne[0] != E || q->nb[0] != sizeof(float) || q->ne[3] != 1 || (q->ne[2] != 1 && q->ne[2] != T) ||
++        mm_o->ne[0] != E || mm_o->ne[1] != q->ne[1] || mm_o->ne[2] != T || !ggml_is_contiguous(mm_o)) {
++        return false;
++    }
++    if (cat) {
++        const ggml_tensor * a = cat->src[0];
++        const ggml_tensor * b = cat->src[1];
++        if (ggml_get_op_params_i32(cat, 0) != 1 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
++            a->ne[0] != E || b->ne[0] != E || a->ne[2] != T || b->ne[2] != T || a->ne[1] + b->ne[1] != S ||
++            a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) ||
++            a->nb[1] != E*sizeof(float) || b->nb[1] != E*sizeof(float) || a->ne[3] != 1 || b->ne[3] != 1) {
++            return false;
++        }
++    }
++
++    // only the output may be read outside the group
++    int raw_idxs[5];
++    ggml_op ops[5];
++    for (int j = 0; j < n; ++j) {
++        raw_idxs[j] = node_idxs[idx + j];
++        ops[j] = nodes[j]->op;
++    }
++    const int outputs[1] = { node_idxs[idx + n - 1] };
++    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, n, ops, outputs, 1)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        const ggml_tensor * a = cat ? cat->src[0] : states;
++        const ggml_tensor * b = cat ? cat->src[1] : states;
++        if (!a->data || !b->data || !q->data || !mm_o->data) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ // UNARY(tanh) + MUL + SUB + UNARY(tanh) + MUL + ADD (or the gain branch first): the inkling2
+ // control() blend with the two gate tanhs absorbed, out = (cur - tanh(gf_f)*cur) +
+ // tanh(gf_g)*message. both tanhs read strided views of one stacked gate projection. this
+@@ -3438,6 +3537,10 @@ static const std::vector<ggml_op> ops_mix_tail = { GGML_OP_CONCAT, GGML_OP_RMS_N
+ static const std::vector<ggml_op> ops_mix_tail3 = { GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_CONT };
+ static const std::vector<ggml_op> ops_mix_tail4 = { GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_CONT };
+ static const std::vector<ggml_op> ops_mix_tail5 = { GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_CONT };
++static const std::vector<ggml_op> ops_depth_mix_a = { GGML_OP_CONCAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
++static const std::vector<ggml_op> ops_depth_mix_b = { GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
++static const std::vector<ggml_op> ops_depth_mix_c = { GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
++static const std::vector<ggml_op> ops_depth_mix_d = { GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+ static const std::vector<ggml_op> ops_situ = {
+     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_SCALE,
+     GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL
+@@ -3621,6 +3724,11 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_CONV_STORE, ops_conv_store, {}, true, ggml_metal_fusion_check_conv_store },
+ 
+ 
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_a, {}, true, ggml_metal_fusion_check_depth_mix },
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_b, {}, true, ggml_metal_fusion_check_depth_mix },
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_c, {}, true, ggml_metal_fusion_check_depth_mix },
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_d, {}, true, ggml_metal_fusion_check_depth_mix },
++
+     { GGML_METAL_FUSION_SIGMOID_MUL, ops_sigmoid_mul, {}, false, ggml_metal_fusion_check_sigmoid_mul },
+ 
+     { GGML_METAL_FUSION_MUL_SQR_SUM, ops_mul_sqr_sum, {0}, true, ggml_metal_fusion_check_sqr_sum },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 85fd14102..ed5b5bc6e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -75,6 +75,7 @@ typedef enum ggml_metal_fusion_id {
+     // Skippy FK round 8: dormant unless the process sets GGML_METAL_CTRL_GATE (the check answers false
+     // first); appended so the indices of the entries above (the fusion stats) do not move
+     GGML_METAL_FUSION_CTL_GATE_NORM, // UNARY + MUL + SUB + UNARY + MUL + ADD + RMS_NORM + MUL (the control() blend of the round-34 pattern followed by its norm and weight mul, both emission orders of the blend)
++    GGML_METAL_FUSION_DEPTH_MIX,    // [CONCAT] + CONT + MUL_MAT + SOFT_MAX + MUL_MAT (inkling2 mix(): attention over the depth)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index a81177255..7a7fa392c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -984,6 +984,21 @@ typedef struct {
+     uint64_t nbs2;      // state: channel stride (bytes)
+ } ggml_metal_kargs_conv_store;
+ 
++typedef struct {
++    int32_t  ne0;    // E: state width
++    int32_t  n_a;    // states read from the stack (a)
++    int32_t  n_b;    // states read from the block (b), 0 without a concat
++    float    scale;  // soft_max scale
++    uint64_t nba1;   // stack row stride (bytes)
++    uint64_t nba2;   // stack token stride
++    uint64_t nbb1;
++    uint64_t nbb2;
++    uint64_t nbq1;   // query row stride
++    uint64_t nbq2;   // query token stride, 0 when the queries are shared
++    uint64_t nb1;    // out query stride
++    uint64_t nb2;    // out token stride
++} ggml_metal_kargs_depth_mix;
++
+ typedef struct {
+     int32_t  IC;
+     int32_t  IH;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 5e25150e3..5dddef760 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -485,6 +485,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+                     } else {
+                         n_fuse = 1;
+                     }
++                    if (n_fuse == 1) {
++                        // PR #570 0110: the whole mix chain as one kernel for what the patterns above leave (batches)
++                        n_fuse = ggml_metal_op_depth_mix(ctx, idx);
++                    }
+                     if (n_fuse == 1) {
+                         n_fuse = ggml_metal_op_mix_prep(ctx, idx);
+                     }
+@@ -592,8 +596,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             } break;
+         case GGML_OP_MUL_MAT:
+             {
+-                n_fuse = ggml_metal_op_mul_mat(ctx, idx);
+-                ggml_metal_op_mul_mat_scale(ctx, idx);
++                n_fuse = ctx->use_fusion() ? ggml_metal_op_depth_mix(ctx, idx) : 1;
++                if (n_fuse == 1) {
++                    n_fuse = ggml_metal_op_mul_mat(ctx, idx);
++                    ggml_metal_op_mul_mat_scale(ctx, idx);
++                }
+             } break;
+         case GGML_OP_MUL_MAT_ID:
+             {
+@@ -718,7 +725,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+         case GGML_OP_CPY:
+         case GGML_OP_CONT:
+             {
+-                n_fuse = ggml_metal_op_cpy(ctx, idx);
++                n_fuse = node->op == GGML_OP_CONT && ctx->use_fusion() ? ggml_metal_op_depth_mix(ctx, idx) : 1;
++                if (n_fuse == 1) {
++                    n_fuse = ggml_metal_op_cpy(ctx, idx);
++                }
+             } break;
+         case GGML_OP_POOL_1D:
+             {
+@@ -8235,6 +8245,79 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
+     return n_fuse;
+ }
+ 
++// the inkling2 mix() chain in one kernel (see GGML_METAL_FUSION_DEPTH_MIX)
++int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    int n_fuse = 1;
++    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
++    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_DEPTH_MIX) {
++        return 1;
++    }
++
++    const ggml_tensor * cat  = nullptr;
++    const ggml_tensor * mm_s = nullptr;
++    for (int j = 0; j < n_fuse - 2; ++j) {
++        const ggml_tensor * n = ctx->node(idx + j);
++        if (n->op == GGML_OP_CONCAT)  { cat  = n; }
++        if (n->op == GGML_OP_MUL_MAT) { mm_s = n; }
++    }
++    const ggml_tensor * sm  = ctx->node(idx + n_fuse - 2);
++    ggml_tensor       * out = ctx->node(idx + n_fuse - 1);
++
++    const ggml_tensor * states = mm_s->src[0];
++    const ggml_tensor * q      = mm_s->src[1];
++    const ggml_tensor * a      = cat ? cat->src[0] : states;
++    const ggml_tensor * b      = cat ? cat->src[1] : states;
++
++    // the encode loop pre-checked the leading node only, check the rest of the chain
++    for (int i = 1; i < n_fuse; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++            break;
++        }
++    }
++
++    float scale = 1.0f;
++    memcpy(&scale, (const float *) sm->op_params + 0, sizeof(float));
++
++    ggml_metal_kargs_depth_mix args = {
++        /*.ne0   =*/ (int32_t) states->ne[0],
++        /*.n_a   =*/ (int32_t) a->ne[1],
++        /*.n_b   =*/ cat ? (int32_t) b->ne[1] : 0,
++        /*.scale =*/ scale,
++        /*.nba1  =*/ a->nb[1],
++        /*.nba2  =*/ a->nb[2],
++        /*.nbb1  =*/ b->nb[1],
++        /*.nbb2  =*/ b->nb[2],
++        /*.nbq1  =*/ q->nb[1],
++        /*.nbq2  =*/ q->ne[2] == 1 ? 0 : q->nb[2],
++        /*.nb1   =*/ out->nb[1],
++        /*.nb2   =*/ out->nb[2],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a),   1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(b),   2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(q),   3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(out), 4);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, (int) q->ne[1], (int) states->ne[2], 1, 256, 1, 1);
++
++    ctx->count_fusions(fusion);
++
++    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++        GGML_LOG_DEBUG("%s: fuse: DEPTH_MIX (%lld states, %lld queries)\n", __func__, (long long) states->ne[1], (long long) q->ne[1]);
++    }
++
++    return n_fuse;
++}
++
+ // the mix() concat cascade fused into one copy kernel
+ int ggml_metal_op_mix_prep(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_library_t lib = ctx->lib;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 98588c448..bde2f1d33 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -64,6 +64,7 @@ size_t ggml_metal_op_top_k_extra(const struct ggml_tensor * op);
+ size_t ggml_metal_op_conv_2d_extra_tmp(const struct ggml_tensor * op);
+ 
+ int ggml_metal_op_concat            (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_depth_mix         (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_mix_prep          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_repeat            (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_acc               (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 6dae6721d..43a7182af 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -678,6 +678,93 @@ kernel void kernel_ctl_blend_f32(
+     d[i0] = s + t2;
+ }
+ 
++// inkling2 mix(), attention over the depth, for one (query, token) per threadgroup:
++//   score_s = scale * dot(state_s, query)       s < S = n_a + n_b <= 32
++//   p       = softmax(score)
++//   out     = sum_s p_s * state_s
++// the states are the n_a stack rows of a then the n_b block rows of b, read in place
++kernel void kernel_depth_mix_f32(
++        constant ggml_metal_kargs_depth_mix & args,
++        device const char * src_a,
++        device const char * src_b,
++        device const char * src_q,
++        device       char * dst,
++        threadgroup float * shmem [[threadgroup(0)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort3 tpitg3 [[thread_position_in_threadgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort3 ntg3  [[threads_per_threadgroup]]) {
++    const int tpitg = tpitg3.x;
++    const int ntg   = ntg3.x;
++    const int iq = tgpig.x;
++    const int it = tgpig.y;
++    const int E  = args.ne0;
++    const int S  = args.n_a + args.n_b;
++
++    device const float * q = (device const float *) (src_q + iq*args.nbq1 + it*args.nbq2);
++
++    float acc[32];
++    for (int s = 0; s < 32; ++s) {
++        acc[s] = 0.0f;
++    }
++
++    for (int e = tpitg; e < E; e += ntg) {
++        const float qe = q[e];
++        for (int s = 0; s < S; ++s) {
++            device const float * row = s < args.n_a
++                ? (device const float *) (src_a + s*args.nba1 + it*args.nba2)
++                : (device const float *) (src_b + (s - args.n_a)*args.nbb1 + it*args.nbb2);
++            acc[s] += row[e]*qe;
++        }
++    }
++
++    threadgroup float * part = shmem;          // [8][32]
++    threadgroup float * prob = shmem + 8*32;   // [32]
++    const int nsg = (ntg + 31)/32;
++
++    for (int s = 0; s < S; ++s) {
++        const float v = simd_sum(acc[s]);
++        if (tiisg == 0) {
++            part[sgitg*32 + s] = v;
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tpitg < S) {
++        float sum = 0.0f;
++        for (int g = 0; g < nsg; ++g) {
++            sum += part[g*32 + tpitg];
++        }
++        prob[tpitg] = sum*args.scale;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    float vmax = -INFINITY;
++    for (int s = 0; s < S; ++s) {
++        vmax = max(vmax, prob[s]);
++    }
++    float p[32];
++    float denom = 0.0f;
++    for (int s = 0; s < S; ++s) {
++        p[s] = exp(prob[s] - vmax);
++        denom += p[s];
++    }
++    const float inv = 1.0f/denom;
++
++    device float * out = (device float *) (dst + iq*args.nb1 + it*args.nb2);
++    for (int e = tpitg; e < E; e += ntg) {
++        float v = 0.0f;
++        for (int s = 0; s < S; ++s) {
++            device const float * row = s < args.n_a
++                ? (device const float *) (src_a + s*args.nba1 + it*args.nba2)
++                : (device const float *) (src_b + (s - args.n_a)*args.nbb1 + it*args.nbb2);
++            v += (p[s]*inv)*row[e];
++        }
++        out[e] = v;
++    }
++}
++
+ // inkling2 control() with the gate tanhs absorbed: out = (cur - tanh(gf_f)*cur) + tanh(gf_g)*msg,
+ // one pass over the two strided gate views of the stacked gate projection. every product is
+ // rounded before its sub/add exactly like the unfused TANH/MUL/SUB/MUL/ADD chain: fp contract
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index da37446a3..0db709c90 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5303,6 +5303,49 @@ struct test_situ_fuse : public test_case {
+ 
+ // gated control blend (inkling2 control()): out = (cur - forget*cur) + gain*message.
+ // The Metal backend fuses the exact 4-op chain (either emission order) into one kernel.
++// the inkling2 mix() chain: attention over the depth, fused on Metal as DEPTH_MIX
++struct test_depth_mix_fuse : public test_case {
++    const int64_t n_embd;
++    const int64_t n_stack;   // states before the new block; 0 builds no concat
++    const int64_t n_queries;
++    const int64_t n_tokens;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "DEPTH_MIX_FUSE";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR4(n_embd, n_stack, n_queries, n_tokens);
++    }
++
++    test_depth_mix_fuse(int64_t n_embd = 2304, int64_t n_stack = 5, int64_t n_queries = 3, int64_t n_tokens = 1)
++        : n_embd(n_embd), n_stack(n_stack), n_queries(n_queries), n_tokens(n_tokens) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * block = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
++        ggml_set_name(block, "block");
++        ggml_tensor * states = block;
++        if (n_stack > 0) {
++            ggml_tensor * stack = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_stack, n_tokens);
++            ggml_set_name(stack, "stack");
++            states = ggml_concat(ctx, stack, block, 1);
++        }
++        // per-token queries, as the model's repeat produces them (built ahead of the chain there)
++        ggml_tensor * queries = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_queries, n_tokens);
++        ggml_set_name(queries, "queries");
++
++        ggml_tensor * scores = ggml_mul_mat(ctx, states, queries);
++        scores = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f/sqrtf((float) n_embd), 0.0f);
++        ggml_tensor * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++};
++
+ struct test_ctl_blend_fuse : public test_case {
+     const std::array<int64_t, 3> ne;
+ 
+@@ -13175,6 +13218,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_conv_store_fuse({64, 5, 1}));     // fewer windows than tokens, unused slots behind them
+     test_cases.emplace_back(new test_conv_store_fuse({1024, 8, 2}));   // 64-bit indices
+     test_cases.emplace_back(new test_conv_store_fuse({1024, 8, 3}));   // the concat output has another consumer: must not fuse
++    for (int64_t n_stack : {0, 1, 5, 19}) {
++        for (int64_t n_queries : {1, 3}) {
++            for (int64_t n_tokens : {1, 2}) {
++                test_cases.emplace_back(new test_depth_mix_fuse(2304, n_stack, n_queries, n_tokens));
++            }
++        }
++    }
+     // full SiTU MoE activation: 48 per token
+     test_cases.emplace_back(new test_situ_fuse({1152, 8, 1}));
+     test_cases.emplace_back(new test_situ_fuse({1152, 24, 1}));
+-- 
+2.56.1
+

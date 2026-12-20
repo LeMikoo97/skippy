@@ -1,0 +1,107 @@
+From 7c5090441884a34dd5e81094d53477a03e10327e Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 21:54:30 +1100
+Subject: [PATCH] metal: verify-batch kernel choice for 2-row q8_0 and short
+ f32 mat-muls
+
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 24 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-common.h   |  2 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  1 +
+ tests/test-backend-ops.cpp                | 13 ++++++++++++
+ 4 files changed, 40 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index fc3b00ddf..969fc1894 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -177,6 +177,18 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
+     }
+ }
+ 
++// f32 weights with long rows and few of them (the inkling2 loop-control down projection, 64 x 4608, and
++// router, 128 x 2304): the mat-vec kernels run once per src1 row, so a verify batch reads the matrix
++// once per row (64 x 4608 on an M5 Pro: 3.4 us at 1 row, 7.4 at 4, 15.1 at 8). One MMA pass whose
++// simdgroups split K reads it once (5.2 us at 3 rows, 5.4 at 4, 6.4 at 8); at 2 rows the two mat-vec
++// passes are still level or ahead. With so few src0 rows the pass has fewer threadgroups than the
++// caller's occupancy gate asks for, but each one runs up to 32 simdgroups, so such a matrix skips the gate.
++// GGML_METAL_MMA_F32_SHORT_OFF restores the type threshold and the gate for A/B.
++bool ggml_metal_op_mul_mat_mma_short(const struct ggml_tensor * src0) {
++    static const bool short_off = getenv("GGML_METAL_MMA_F32_SHORT_OFF") != nullptr;
++    return !short_off && src0->type == GGML_TYPE_F32 && src0->ne[0] > 256 && src0->ne[1] <= 128;
++}
++
+ // f32 weights with short rows (k <= 256) gain nothing from the per-row GEMV at 2-5 rows: one MMA pass
+ // reads the small matrix once for every row (the inkling2 control projections, 2304 x 64, run about
+ // 200 times per token and cost 1.4x-2.3x their single-row time per verify row otherwise).
+@@ -186,6 +198,18 @@ static int64_t ggml_metal_mul_mv_mma_rows_min_op(const struct ggml_tensor * src0
+     if (!small_k_off && src0->type == GGML_TYPE_F32 && src0->ne[0] <= 256) {
+         return 2;
+     }
++    if (ggml_metal_op_mul_mat_mma_short(src0)) {
++        return 3;
++    }
++    // a 2-row q8_0 batch is cheaper on the small-batch mat-vec kernel, which does two rows of work per
++    // weight read, than on an 8-row MMA tile that computes six unused rows: [2304 -> 3072] takes 17.0 us
++    // at 2 rows against 20.6 for the tile and 17.0 for one row (M5 Pro); from 3 rows the tile is level
++    // or ahead. That kernel takes rows that are a multiple of 128 long.
++    // GGML_METAL_MMA_Q8_0_2ROW_OFF keeps the tile at 2 rows for A/B.
++    static const bool q8_0_2row_off = getenv("GGML_METAL_MMA_Q8_0_2ROW_OFF") != nullptr;
++    if (!q8_0_2row_off && src0->type == GGML_TYPE_Q8_0 && src0->ne[0] % 128 == 0) {
++        return 3;
++    }
+     return ggml_metal_mul_mv_mma_rows_min(src0->type);
+ }
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index 3bca9ef3f..c438dd9d5 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -67,6 +67,8 @@ bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op);
+ // the most entries of an expert tile of the MMA MUL_MAT_ID kernels: one 8-row src1 tile
+ #define GGML_METAL_MUL_MAT_ID_MMA_NR1 8
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
++// f32 weights src0 with long rows and few of them: the few-row MMA kernel from 3 src1 rows, whatever the threadgroup count
++bool ggml_metal_op_mul_mat_mma_short  (const struct ggml_tensor * src0);
+ bool ggml_metal_op_mul_mat_occupancy_ok(const struct ggml_tensor * op, int64_t rows_per_tg, int64_t cols_per_tg, uint32_t gpu_core_count);
+ 
+ // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 16510a7d0..e583e7f8a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3410,6 +3410,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+     if (props_dev->has_simdgroup_mm &&
+         ggml_metal_op_mul_mat_use_mma(op) &&
+         (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm) ||
++         ggml_metal_op_mul_mat_mma_short(op->src[0]) ||
+          ggml_metal_op_mul_mat_occupancy_ok(op, 8, 8, props_dev->gpu_core_count))) {
+         return ggml_metal_op_mul_mat_mma(ctx, idx);
+     }
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ce4dfc5c6..61db7c7e1 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14738,6 +14738,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+ 
++    // verify batches (2-16 src1 rows): f32 weights with long rows and few of them, and q8_0 at 2 and 3 rows
++    for (int64_t n : {2, 3, 5, 8, 9, 16}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64,  n, 4608, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, n, 2304, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 7,   n, 320,  {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 100, n, 448,  {2, 1}, {1, 1}));
++    }
++    for (int64_t n : {2, 3}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 2304, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 100,  n, 384,  {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 100,  n, 320,  {1, 1}, {1, 1}));
++    }
++
+ 
+     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
+     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
+-- 
+2.56.1
+

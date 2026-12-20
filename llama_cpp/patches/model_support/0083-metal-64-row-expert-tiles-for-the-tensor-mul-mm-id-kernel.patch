@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 19 Dec 2026 09:29:21 +1100
+Subject: [PATCH] metal: 64-row expert tiles for the tensor mul_mm_id kernel
+
+The tensor-API mul_mm_id kernel tiled each expert's rows by at most 32, so a large
+batch dequantized every expert weight tile once per 32 routed rows, where the dense
+tensor mat-mul reads 128 rows per tile (an M5 Max runs 2048-token inkling2 expert
+GEMMs at about two thirds of the dense Q8_0 rate). The kernel now also takes 64-row
+tiles as four 16-row cooperative tiles, skipping the quarters past an expert's valid
+rows, so a tile never computes more rows than two 32-row tiles would. The prepass and
+the kernel use 64 where the generic choice is 32 on tensor-API devices; the buffer
+sizing keeps the generic choice, an upper bound on the tile count.
+GGML_METAL_MUL_MM_ID_NR1_MAX=32 keeps 32-row tiles.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp     |  13 +++
+ ggml/src/ggml-metal/ggml-metal-common.h       |   3 +
+ ggml/src/ggml-metal/ggml-metal-device.cpp     |   4 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp        |   3 +-
+ .../ggml-metal/kernels/mul_mm_tensor.metal    | 106 ++++++++++++------
+ 5 files changed, 92 insertions(+), 37 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index ac06ce321..84d771b22 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -66,6 +66,19 @@ int ggml_metal_op_mul_mat_id_nr1(const struct ggml_tensor * op) {
+     return 32;
+ }
+ 
++// with 64-row tiles each expert's weights are dequantized half as often; the tiles past an
++// expert's valid rows are skipped in 16-row steps, so a tile never computes more rows than two
++// 32-row tiles would. GGML_METAL_MUL_MM_ID_NR1_MAX=32 keeps 32-row tiles
++int ggml_metal_op_mul_mat_id_nr1_dev(const struct ggml_tensor * op, bool has_tensor) {
++    static const int nr1_max = getenv("GGML_METAL_MUL_MM_ID_NR1_MAX") ? atoi(getenv("GGML_METAL_MUL_MM_ID_NR1_MAX")) : 64;
++
++    const int nr1 = ggml_metal_op_mul_mat_id_nr1(op);
++
++    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && op->src[1]->type == GGML_TYPE_F32;
++
++    return has_tensor && !prec_f32 && nr1 == 32 && nr1_max >= 64 ? 64 : nr1;
++}
++
+ // the most src1 rows of the few-row MMA kernels
+ static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index 122aef460..ac6fe6e26 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -55,6 +55,9 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
+ bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
+ int  ggml_metal_op_mul_mat_id_nr1   (const struct ggml_tensor * op);
++// the tile height the mul_mm_id prepass and kernel use on a device: the tensor-API kernel takes
++// 64-row tiles where the generic choice is 32 (fewer tiles, so the sizing above stays an upper bound)
++int  ggml_metal_op_mul_mat_id_nr1_dev(const struct ggml_tensor * op, bool has_tensor);
+ 
+ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 8eb85e97b..e42d5098b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1405,10 +1405,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
+ 
+     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+ 
+-    const int nr1 = ggml_metal_op_mul_mat_id_nr1(op);
+-
+     const bool use_tensor = props_dev->has_tensor && !prec_f32;
+ 
++    const int nr1 = ggml_metal_op_mul_mat_id_nr1_dev(op, props_dev->has_tensor);
++
+     const char * infix = use_tensor ? "_tensor" : "";
+     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
+     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index aa12ccc4c..8b630a00a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3357,7 +3357,8 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+                 nb21,
+             };
+ 
+-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20, ggml_metal_op_mul_mat_id_nr1(op));
++            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20,
++                    ggml_metal_op_mul_mat_id_nr1_dev(op, ggml_metal_device_get_props(ctx->dev)->has_tensor));
+ 
+             const size_t smem = pipeline.smem;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+index 2cba24500..4f0e9d262 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+@@ -217,43 +217,58 @@ static inline void kernel_mul_mm_id_tensor_impl(
+ 
+     const short iy = 8*(tiitg % NL1);
+ 
+-    // NR1 == 32 splits into two 16-row halves; NR1 == 8 or 16 uses one tile of size NR1
+-    constexpr short NR1_TILE = (NR1 == 32) ? 16 : NR1;
++    // NR1 == 32 splits into two 16-row halves and NR1 == 64 into four quarters; NR1 == 8 or 16
++    // uses one tile of size NR1
++    constexpr short NR1_TILE = (NR1 >= 32) ? 16 : NR1;
+ 
+     auto tA  = tensor<threadgroup S0, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
+ 
+     // sb is [NR1][NK] row-major
+-    auto tB0 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb,               dextents<int32_t, 2>(NK, NR1_TILE));
+-    auto tB1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + NR1_TILE*NK, dextents<int32_t, 2>(NK, NR1_TILE));
++    auto tB0 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb,                 dextents<int32_t, 2>(NK, NR1_TILE));
++    auto tB1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + 1*NR1_TILE*NK, dextents<int32_t, 2>(NK, NR1_TILE));
++    auto tB2 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + 2*NR1_TILE*NK, dextents<int32_t, 2>(NK, NR1_TILE));
++    auto tB3 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + 3*NR1_TILE*NK, dextents<int32_t, 2>(NK, NR1_TILE));
+ 
+     mpp::tensor_ops::matmul2d<
+         mpp::tensor_ops::matmul2d_descriptor(NR1_TILE, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+         execution_simdgroups<4>> mm;
+ 
++    // 128 threads load NL1 = 4 chunks of 8 per B row: NR1 = 64 takes two rows per thread
++    constexpr short NY = (NR1*NL1 + 127)/128;
++
+     const bool load_y = (short)tiitg < NR1*NL1;
+ 
+     short il = il0;
+ 
+     device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+ 
+-    device const T1 * y = nullptr;
+-    if (load_y) {
+-        const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1;
+-        const int id = ids_i32[idb + lr1];
+-        const short i11 = (id % args.ne20) % args.ne11;
+-        const int   i12 = (id / args.ne20);
+-
+-        y = (device const T1 *)(src1
+-            + args.nb13*i13
+-            + args.nb12*i12
+-            + args.nb11*i11
+-            + args.nb10*iy);
++    device const T1 * y[NY];
++    FOR_UNROLL (short q = 0; q < NY; ++q) {
++        y[q] = nullptr;
++        if (load_y) {
++            const short r1  = (short)tiitg/NL1 + q*(128/NL1);
++            const short lr1 = r1 < nr1 ? r1 : nr1 - 1;
++            const int id = ids_i32[idb + lr1];
++            const short i11 = (id % args.ne20) % args.ne11;
++            const int   i12 = (id / args.ne20);
++
++            y[q] = (device const T1 *)(src1
++                + args.nb13*i13
++                + args.nb12*i12
++                + args.nb11*i11
++                + args.nb10*iy);
++        }
+     }
+ 
+-    const bool has_hi = (NR1 == 32) && (nr1 > NR1_TILE);
++    // the cooperative tiles past the valid rows are skipped
++    const bool has_1 = (NR1 >= 32) && (nr1 > 1*NR1_TILE);
++    const bool has_2 = (NR1 == 64) && (nr1 > 2*NR1_TILE);
++    const bool has_3 = (NR1 == 64) && (nr1 > 3*NR1_TILE);
+ 
+     auto cT0 = mm.template get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
+     auto cT1 = mm.template get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
++    auto cT2 = mm.template get_destination_cooperative_tensor<decltype(tB2), decltype(tA), float>();
++    auto cT3 = mm.template get_destination_cooperative_tensor<decltype(tB3), decltype(tA), float>();
+ 
+     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+         // load data and store to threadgroup memory
+@@ -288,26 +303,30 @@ static inline void kernel_mul_mm_id_tensor_impl(
+         }
+ 
+         if (load_y) {
+-            if (FC_mul_mm_bc_inp) {
+-                for (short i = 0; i < 8; ++i) {
++            FOR_UNROLL (short q = 0; q < NY; ++q) {
++                const short r1 = (short)tiitg/NL1 + q*(128/NL1);
++
++                if (FC_mul_mm_bc_inp) {
++                    for (short i = 0; i < 8; ++i) {
++                        const short sx = (tiitg%NL1);
++                        const short sy = r1/8;
++
++                        const short lx = i;
++                        const short ly = r1%8;
++
++                        *(sb + NK*(8*sy + ly) + 8*sx + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y[q] + i) : 0;
++                    }
++                } else {
+                     const short sx = (tiitg%NL1);
+-                    const short sy = (tiitg/NL1)/8;
++                    const short sy = r1/8;
+ 
+-                    const short lx = i;
+-                    const short ly = (tiitg/NL1)%8;
++                    const short ly = r1%8;
+ 
+-                    *(sb + NK*(8*sy + ly) + 8*sx + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
++                    *(threadgroup S1_2x4 *)(sb + NK*(8*sy + ly) + 8*sx) = (S1_2x4)(*((device T1_2x4 *) y[q]));
+                 }
+-            } else {
+-                const short sx = (tiitg%NL1);
+-                const short sy = (tiitg/NL1)/8;
+ 
+-                const short ly = (tiitg/NL1)%8;
+-
+-                *(threadgroup S1_2x4 *)(sb + NK*(8*sy + ly) + 8*sx) = (S1_2x4)(*((device T1_2x4 *) y));
++                y[q] += NK;
+             }
+-
+-            y += NK;
+         }
+ 
+         il = (il + 2 < nl) ? il + 2 : il % 2;
+@@ -320,11 +339,21 @@ static inline void kernel_mul_mm_id_tensor_impl(
+ 
+         mm.run(sB0, sA, cT0);
+ 
+-        if (has_hi) {
++        if (has_1) {
+             auto sB1 = tB1.slice(0, 0);
+ 
+             mm.run(sB1, sA, cT1);
+         }
++        if (has_2) {
++            auto sB2 = tB2.slice(0, 0);
++
++            mm.run(sB2, sA, cT2);
++        }
++        if (has_3) {
++            auto sB3 = tB3.slice(0, 0);
++
++            mm.run(sB3, sA, cT3);
++        }
+     }
+ 
+     // block is smaller than 64xNR1, we should avoid writing data outside of the matrix
+@@ -333,10 +362,18 @@ static inline void kernel_mul_mm_id_tensor_impl(
+     auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NR0, NR1_TILE));
+     cT0.store(tC0);
+ 
+-    if (has_hi) {
+-        auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1_TILE*NR0, dextents<int32_t, 2>(NR0, NR1_TILE));
++    if (has_1) {
++        auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 1*NR1_TILE*NR0, dextents<int32_t, 2>(NR0, NR1_TILE));
+         cT1.store(tC1);
+     }
++    if (has_2) {
++        auto tC2 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 2*NR1_TILE*NR0, dextents<int32_t, 2>(NR0, NR1_TILE));
++        cT2.store(tC2);
++    }
++    if (has_3) {
++        auto tC3 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 3*NR1_TILE*NR0, dextents<int32_t, 2>(NR0, NR1_TILE));
++        cT3.store(tC3);
++    }
+ 
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+@@ -382,6 +419,7 @@ kernel void kernel_mul_mm_id_tensor(
+     switch (FC_mul_mm_id_nr1) {
+         case  8: kernel_mul_mm_id_tensor_impl<FWD_TMPL,  8>(FWD_ARGS); break;
+         case 16: kernel_mul_mm_id_tensor_impl<FWD_TMPL, 16>(FWD_ARGS); break;
++        case 64: kernel_mul_mm_id_tensor_impl<FWD_TMPL, 64>(FWD_ARGS); break;
+         default: kernel_mul_mm_id_tensor_impl<FWD_TMPL, 32>(FWD_ARGS); break;
+     }
+ #undef FWD_TMPL
+-- 
+2.54.0 (Apple Git-157)
+

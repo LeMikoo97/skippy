@@ -1,0 +1,138 @@
+From d75a9957c59667309e6c40551d3aa15a231a16ba Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 21:47:19 +1100
+Subject: [PATCH] models: pad the inkling2 relative-bias weights once, not per
+ forward
+
+---
+ src/models/inkling2-loop.cpp |  2 ++
+ src/models/inkling2.cpp      | 60 +++++++++++++++++++++++++++++++++++-
+ src/models/models.h          |  7 +++++
+ 3 files changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index 9978a1b4a..a55c895d7 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -3,6 +3,7 @@
+ 
+ void inkling2_ensure_attn_batch(const llama_model_inkling2 & m);
+ void inkling2_ensure_moe_soa(const llama_model_inkling2 & m);
++void inkling2_ensure_rel_pad(const llama_model_inkling2 & m);
+ 
+ #include <mutex>
+ #include <vector>
+@@ -189,6 +190,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+     inkling2_ensure_attn_batch(m);
+     inkling2_ensure_moe_soa(m); // the base ctor body does not run for this builder
+     inkling2_ensure_ctrl_gf(m);
++    inkling2_ensure_rel_pad(m);
+     const int start = m.core_start;
+     const int end   = m.core_end;
+ 
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 11430e614..cb9c7e3a6 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -14,6 +14,61 @@
+ llama_model_inkling2::~llama_model_inkling2() {
+     if (attn_bat_buf) { ggml_backend_buffer_free(attn_bat_buf); attn_bat_buf = nullptr; }
+     if (attn_bat_ctx) { ggml_free(attn_bat_ctx); attn_bat_ctx = nullptr; }
++    if (rel_pad_buf) { ggml_backend_buffer_free(rel_pad_buf); rel_pad_buf = nullptr; }
++    if (rel_pad_ctx) { ggml_free(rel_pad_ctx); rel_pad_ctx = nullptr; }
++}
++
++// ggml_pad(attn_rel_bias, 0, 1) is a constant: build it once per physical layer in a device weights
++// buffer (same values, zero bin appended) so the per-token graph has no PAD node per layer.
++// INKLING2_REL_PAD_DISABLE=1 keeps the ggml_pad in the graph.
++void inkling2_ensure_rel_pad(const llama_model_inkling2 & m) {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++
++    if (!m.rel_pad.empty()) return;
++    m.rel_pad.assign(m.layers.size(), nullptr);
++
++    if (getenv("INKLING2_REL_PAD_DISABLE")) return;
++
++    std::map<const ggml_tensor *, ggml_tensor *> padded_of;
++    for (const auto & l : m.layers) {
++        const ggml_tensor * w = l.attn_rel_bias;
++        if (!w || !w->buffer) continue;
++        if (!w->data) return; // a no_alloc model (the memory-fit dry run)
++        if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) return;
++        padded_of[w] = nullptr;
++    }
++    if (padded_of.empty()) return;
++
++    const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(padded_of.begin()->first->buffer));
++    if (!dev) return;
++
++    ggml_init_params ip = { ggml_tensor_overhead()*(padded_of.size() + 8), nullptr, /*.no_alloc =*/ true };
++    m.rel_pad_ctx = ggml_init(ip);
++    if (!m.rel_pad_ctx) return;
++
++    for (auto & kv : padded_of) {
++        kv.second = ggml_new_tensor_2d(m.rel_pad_ctx, GGML_TYPE_F32, kv.first->ne[0], kv.first->ne[1] + 1);
++        ggml_set_name(kv.second, kv.first->name);
++    }
++
++    m.rel_pad_buf = ggml_backend_alloc_ctx_tensors_from_buft(m.rel_pad_ctx, ggml_backend_dev_buffer_type(dev));
++    if (!m.rel_pad_buf) {
++        ggml_free(m.rel_pad_ctx); m.rel_pad_ctx = nullptr;
++        LLAMA_LOG_WARN("inkling2: padded relative-bias weights skipped (buffer alloc failed)\n");
++        return;
++    }
++    ggml_backend_buffer_set_usage(m.rel_pad_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    for (const auto & kv : padded_of) {
++        std::vector<float> rows(ggml_nelements(kv.second), 0.0f);
++        ggml_backend_tensor_get(kv.first, rows.data(), 0, ggml_nbytes(kv.first));
++        ggml_backend_tensor_set(kv.second, rows.data(), 0, ggml_nbytes(kv.second));
++    }
++    for (size_t il = 0; il < m.layers.size(); ++il) {
++        auto it = padded_of.find(m.layers[il].attn_rel_bias);
++        m.rel_pad[il] = it == padded_of.end() ? nullptr : it->second;
++    }
+ }
+ 
+ // repack each IQ4_NL MoE expert row from the interleaved 18-byte blocks to
+@@ -596,7 +651,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         cb(Vcur, "Vcur", il);
+         cb(Rcur, "Rcur", il);
+ 
+-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
++        ggml_tensor * rel_w = il < (int64_t) mi.rel_pad.size() && mi.rel_pad[il] ? mi.rel_pad[il] :
++                ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
++        ggml_tensor * table = ggml_mul_mat(ctx0, rel_w, Rcur);
+ 
+         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+         table = ggml_sub(ctx0, table, sinks);
+@@ -697,6 +754,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+ }
+ 
+ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    inkling2_ensure_rel_pad(static_cast<const llama_model_inkling2 &>(model));
+     inkling2_ensure_attn_batch(static_cast<const llama_model_inkling2 &>(model));
+     inkling2_ensure_moe_soa(static_cast<const llama_model_inkling2 &>(model));
+     build_inputs();
+diff --git a/src/models/models.h b/src/models/models.h
+index 0cbc08e38..80c39be33 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2864,6 +2864,13 @@ struct llama_model_inkling2 : public llama_model_base {
+     // set once at the first graph build
+     mutable bool moe_soa_done = false;
+ 
++    // attn_rel_bias with the zero bin appended ([n_rel, n_extent + 1]) per physical layer, built
++    // once at first graph build so the graph does not pad a constant weight on every forward;
++    // a null entry leaves the ggml_pad in the graph
++    mutable std::vector<ggml_tensor *> rel_pad;
++    mutable ggml_context *             rel_pad_ctx = nullptr;
++    mutable ggml_backend_buffer_t      rel_pad_buf = nullptr;
++
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+-- 
+2.56.1
+
