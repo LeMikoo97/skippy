@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 13:18:42 +1100
+Subject: [PATCH] metal: depth mix takes in its concat
+
+The depth-mix fusion's check counted the concat's transposed view, which the
+CONT inside the group reads, as a use outside the group, so the concat of the
+earlier states and the current one never joined: one extra dispatch per mix,
+about 120 a decoded token. The view is now part of the group.
+GGML_METAL_DEPTH_MIX_CONCAT_OFF restores the old grouping.
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 26 +++++++++++++++++------
+ 1 file changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index ff5d14963..5946926cf 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -850,15 +850,29 @@ static bool ggml_metal_fusion_check_depth_mix(
+         }
+     }
+ 
+-    // only the output may be read outside the group
+-    int raw_idxs[5];
+-    ggml_op ops[5];
++    // only the output may be read outside the group; with the concat in the group, the transposed
++    // view the CONT reads is part of it too (it sits just before the CONT in the graph), else the
++    // concat counts as read outside and never joins (GGML_METAL_DEPTH_MIX_CONCAT_OFF restores that)
++    static const bool concat_off = getenv("GGML_METAL_DEPTH_MIX_CONCAT_OFF") != nullptr;
++    int raw_idxs[6];
++    ggml_op ops[6];
++    int n_raw = 0;
+     for (int j = 0; j < n; ++j) {
+-        raw_idxs[j] = node_idxs[idx + j];
+-        ops[j] = nodes[j]->op;
++        const int gi = node_idxs[idx + j];
++        if (cat && !concat_off && nodes[j] == cont) {
++            for (int k = gi - 1; k >= 0 && k >= gi - 4; --k) {
++                if (gf->nodes[k] == tr) {
++                    raw_idxs[n_raw] = k;
++                    ops[n_raw++] = GGML_OP_TRANSPOSE;
++                    break;
++                }
++            }
++        }
++        raw_idxs[n_raw] = gi;
++        ops[n_raw++] = nodes[j]->op;
+     }
+     const int outputs[1] = { node_idxs[idx + n - 1] };
+-    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, n, ops, outputs, 1)) {
++    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, n_raw, ops, outputs, 1)) {
+         return false;
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

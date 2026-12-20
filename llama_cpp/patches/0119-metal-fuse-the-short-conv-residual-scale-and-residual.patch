@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 13:42:15 +1100
+Subject: [PATCH] metal: fuse the short conv's residual, scale and the residual
+ after it
+
+For one token, SSM_CONV_UPDATE + CPY + ADD + SCALE [+ ADD] runs as one
+dispatch: the conv kernel adds its own input to the conv output, scales the
+sum and adds the residual that follows, writing only the last result. Inkling
+2 runs about 350 short convs a decoded token; this removes one or two
+dispatches from each. GGML_METAL_CONV_EPI_OFF turns it off.
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 98 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  2 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 39 ++++++++-
+ ggml/src/ggml-metal/kernels/ssm.metal     | 14 +++-
+ 5 files changed, 152 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 5946926cf..9a6cdc281 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -376,6 +376,100 @@ static bool ggml_metal_fusion_check_ssm_conv_update_cache(
+     return true;
+ }
+ 
++// SSM_CONV_UPDATE + CPY + ADD + SCALE [+ ADD], one token: y = (x + conv(x))*s [+ r]. The kernel adds its own input to
++// the conv output, scales the sum and adds the residual, writing only the last result, so the conv output, the sum
++// and the scaled sum must be read nowhere else. GGML_METAL_CONV_EPI_OFF turns it off.
++static bool ggml_metal_fusion_check_ssm_conv_update_epi(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    static const bool off = getenv("GGML_METAL_CONV_EPI_OFF") != nullptr;
++    if (off || !ggml_metal_fusion_check_ssm_conv_update_cache(fusion, nodes, gf, node_idxs, idx, mode)) {
++        return false;
++    }
++
++    const int n = (int) fusion->ops.size();
++    const ggml_tensor * conv = nodes[0];
++    const ggml_tensor * add  = nodes[2];
++    const ggml_tensor * scl  = nodes[3];
++    const ggml_tensor * res  = n == 5 ? nodes[4] : nullptr;
++
++    const ggml_tensor * x = conv->src[1];
++    const int64_t nr = conv->src[2]->ne[1];
++    if (x->ne[1] != 1 || x->ne[2] != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) {
++        return false;
++    }
++
++    // the add: the conv's own input and the conv output (a view at offset 0 of the result)
++    const ggml_tensor * x_base = x->view_src ? x->view_src : x;
++    auto is_input = [&](const ggml_tensor * t) {
++        const ggml_tensor * b = t->view_src ? t->view_src : t;
++        return b == x_base && t->data == x->data && ggml_is_contiguous(t) && ggml_nelements(t) == nr;
++    };
++    auto is_out = [&](const ggml_tensor * t) {
++        return t->op == GGML_OP_VIEW && t->view_src == conv && t->view_offs == 0 && ggml_is_contiguous(t) && ggml_nelements(t) == nr;
++    };
++    const ggml_tensor * a0 = add->src[0];
++    const ggml_tensor * a1 = add->src[1];
++    if (!((is_input(a0) && is_out(a1)) || (is_out(a0) && is_input(a1)))) {
++        return false;
++    }
++    if (add->type != GGML_TYPE_F32 || ggml_nelements(add) != nr || !ggml_is_contiguous(add)) {
++        return false;
++    }
++
++    // the scale of the sum, with no bias
++    float bias = 0.0f;
++    memcpy(&bias, (const float *) scl->op_params + 1, sizeof(float));
++    if (scl->src[0] != add || bias != 0.0f || !ggml_is_contiguous(scl)) {
++        return false;
++    }
++
++    const ggml_tensor * r = nullptr;
++    if (res) {
++        r = res->src[0] == scl ? res->src[1] : res->src[1] == scl ? res->src[0] : nullptr;
++        if (!r || r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || ggml_nelements(r) != nr ||
++            res->type != GGML_TYPE_F32 || !ggml_is_contiguous(res) || ggml_nelements(res) != nr) {
++            return false;
++        }
++    }
++
++    // the intermediates are read only inside the chain: the conv by its two views (next states and output), the
++    // output view by the add, the add by the scale and, with a residual, the scale by the residual add. (The
++    // generic subgraph check can't take this group: the CPY's result is a view of the cache rows.)
++    const int first = node_idxs[idx];
++    const int last  = node_idxs[idx + n - 1];
++    if (last - first + 1 > 16) {
++        return false;
++    }
++    auto uses_of = [&](const ggml_tensor * t) -> int {
++        for (int k = first; k <= last; ++k) {
++            if (gf->nodes[k] == t) {
++                return ggml_node_get_use_count(gf, k);
++            }
++        }
++        return -1;
++    };
++    const ggml_tensor * out_view = is_out(a0) ? a0 : a1;
++    if (uses_of(conv) != 2 || uses_of(out_view) != 1 || uses_of(add) != 1 || (res && uses_of(scl) != 1)) {
++        return false;
++    }
++    if ((conv->flags | out_view->flags | add->flags | (res ? scl->flags : 0)) & GGML_TENSOR_FLAG_OUTPUT) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        const ggml_tensor * out = res ? res : scl;
++        if (!out->data || (r && !r->data)) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // MUL + SIN + SQR + MUL + ADD (snake activation)
+ static bool ggml_metal_fusion_check_snake(
+         const ggml_metal_fusion       * fusion,
+@@ -1815,6 +1909,8 @@ static const std::vector<ggml_op> ops_sqr_sum     = { GGML_OP_SQR, GGML_OP_SUM_R
+ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
+ 
+ static const std::vector<ggml_op> ops_ssm_conv_update_cache = { GGML_OP_SSM_CONV_UPDATE, GGML_OP_CPY };
++static const std::vector<ggml_op> ops_ssm_conv_update_epi   = { GGML_OP_SSM_CONV_UPDATE, GGML_OP_CPY, GGML_OP_ADD, GGML_OP_SCALE };
++static const std::vector<ggml_op> ops_ssm_conv_update_epi_r = { GGML_OP_SSM_CONV_UPDATE, GGML_OP_CPY, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
+ 
+ static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
+ 
+@@ -1929,6 +2025,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+ 
+     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
+ 
++    { GGML_METAL_FUSION_SSM_CONV_UPDATE_EPI,   ops_ssm_conv_update_epi_r, {}, true, ggml_metal_fusion_check_ssm_conv_update_epi },
++    { GGML_METAL_FUSION_SSM_CONV_UPDATE_EPI,   ops_ssm_conv_update_epi,   {}, true, ggml_metal_fusion_check_ssm_conv_update_epi },
+     { GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE, ops_ssm_conv_update_cache, {}, true, ggml_metal_fusion_check_ssm_conv_update_cache },
+ 
+     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe,                     {1}, true, ggml_metal_fusion_check_topk_moe },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 482e4d2a1..0efa26d98 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -40,6 +40,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_SNAKE,        // MUL + SIN + SQR + MUL + ADD
+     GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
+     GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE, // SSM_CONV_UPDATE + CPY (write the next conv states into the cache)
++    GGML_METAL_FUSION_SSM_CONV_UPDATE_EPI,   // SSM_CONV_UPDATE + CPY + ADD + SCALE [+ ADD] (one token: the conv's residual and scale, and the residual after it)
+     GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
+     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
+     GGML_METAL_FUSION_MIX_PREP,     // a CONCAT cascade of same-shape blocks stacked along dim1 (mix() states)
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 62dd504b4..4511a8be3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1122,6 +1122,8 @@ typedef struct {
+     uint64_t nb21;
+     uint64_t nb_next;   // between sequences' next states
+     uint64_t offs_next; // of the first next state in the next-state buffer
++    int32_t  epi;       // 0: write the conv output; 1: (x + conv)*epi_scale; 2: that plus a residual
++    float    epi_scale;
+ } ggml_metal_kargs_ssm_conv_update;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 8b630a00a..a9d3241a3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2071,12 +2071,45 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+     uint64_t             nb_next   = ggml_row_size(GGML_TYPE_F32, (nc - 1)*nr);
+     uint64_t             offs_next = ggml_row_size(GGML_TYPE_F32, nr*n_t*n_s);
+     int                  n_fuse    = 1;
++    int32_t              epi       = 0;
++    float                epi_scale = 1.0f;
++    ggml_metal_buffer_id bid_epi   = ggml_metal_get_buffer_id(op);
++    ggml_metal_buffer_id bid_res   = ggml_metal_get_buffer_id(op);
+ 
+     if (ctx->use_fusion()) {
+         int n = 1;
+         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+ 
+-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE) {
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SSM_CONV_UPDATE_EPI) {
++            const ggml_tensor * cache = ctx->node(idx + 1)->src[1];
++            const ggml_tensor * scl   = ctx->node(idx + 3);
++            const ggml_tensor * res   = n == 5 ? ctx->node(idx + 4) : nullptr;
++
++            // the encode loop pre-checked the conv only; the residual and the outputs may still be in flight
++            for (int i = 1; i < n; ++i) {
++                if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++                    ggml_metal_op_concurrency_reset(ctx);
++                    break;
++                }
++            }
++
++            bid_next  = ggml_metal_get_buffer_id(cache);
++            nb_next   = cache->nb[1];
++            offs_next = 0;
++            n_fuse    = n;
++            epi       = res ? 2 : 1;
++            memcpy(&epi_scale, (const float *) scl->op_params + 0, sizeof(float));
++            bid_epi   = ggml_metal_get_buffer_id(res ? res : scl);
++            if (res) {
++                bid_res = ggml_metal_get_buffer_id(res->src[0] == scl ? res->src[1] : res->src[0]);
++            }
++
++            ctx->count_fusions(fusion);
++
++            if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++                GGML_LOG_DEBUG("%s: fuse: SSM_CONV_UPDATE + CPY + ADD + SCALE%s\n", __func__, res ? " + ADD" : "");
++            }
++        } else if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE) {
+             const ggml_tensor * cache = ctx->node(idx + 1)->src[1];
+ 
+             bid_next  = ggml_metal_get_buffer_id(cache);
+@@ -2103,6 +2136,8 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+         /*.nb21      =*/ c->nb[1],
+         /*.nb_next   =*/ nb_next,
+         /*.offs_next =*/ offs_next,
++        /*.epi       =*/ epi,
++        /*.epi_scale =*/ epi_scale,
+     };
+ 
+     if (n_t > 1 && nc >= 2 && nc <= 16) {
+@@ -2135,6 +2170,8 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c),  3);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 4);
+     ggml_metal_encoder_set_buffer  (enc, bid_next,                     5);
++    ggml_metal_encoder_set_buffer  (enc, bid_epi,                      6);
++    ggml_metal_encoder_set_buffer  (enc, bid_res,                      7);
+ 
+     const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), (int) std::min<int64_t>(256, nr));
+ 
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index e285ed6ca..c1bf3879a 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -83,6 +83,8 @@ kernel void kernel_ssm_conv_update_f32(
+         device const char * src2,
+         device      float * dst,
+         device       char * next,
++        device      float * epi_dst,
++        device const float * epi_res,
+         uint3   tgpig[[threadgroup_position_in_grid]],
+         ushort3 tpitg[[thread_position_in_threadgroup]],
+         ushort3   ntg[[threads_per_threadgroup]]) {
+@@ -113,7 +115,17 @@ kernel void kernel_ssm_conv_update_f32(
+         for (int j = 0; j < nc; ++j) {
+             sumf += window[j]*c[j];
+         }
+-        y[args.nr*t] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
++        const float conv_out = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
++        if (args.epi == 0) {
++            y[args.nr*t] = conv_out;
++        } else {
++            // GGML_METAL_FUSION_SSM_CONV_UPDATE_EPI: (x + conv)*scale, plus the residual
++            float v = (window[nc - 1] + conv_out)*args.epi_scale;
++            if (args.epi == 2) {
++                v += epi_res[ir + args.nr*t + args.nr*args.n_t*is];
++            }
++            epi_dst[ir + args.nr*t + args.nr*args.n_t*is] = v;
++        }
+ 
+         for (int j = 0; j < nc - 1; ++j) {
+             window[j] = window[j + 1];
+-- 
+2.54.0 (Apple Git-157)
+
