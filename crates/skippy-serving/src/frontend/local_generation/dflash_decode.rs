@@ -16,9 +16,10 @@ use crate::frontend::speculative::InferenceSpeculativeStats;
 use crate::frontend::util::openai_backend_error;
 
 use super::dflash_block_size::{
-    Acceptance, BlockCost, adaptive_enabled, choose_block, record_shared, record_shared_serial,
-    shared_model,
+    Acceptance, BlockCost, WindowSizing, adaptive_enabled, choose_block, record_shared,
+    record_shared_serial, shared_model, window_sizing,
 };
+use super::dflash_verify_rows::AdaptiveRows;
 use super::token_generation::DecodeState;
 
 /// Outcome of one DFlash block attempt.
@@ -53,6 +54,9 @@ pub(super) struct DFlashDecodeState {
     max_draft_tokens: usize,
     backoff: DFlashBackoff,
     adaptive: Option<AdaptiveBlocks>,
+    /// Sizes each window after its block is drafted. Never set together with
+    /// `adaptive`, which sizes the block before drafting it.
+    rows: Option<AdaptiveRows>,
     pub(super) stats: InferenceSpeculativeStats,
 }
 
@@ -228,11 +232,14 @@ impl DFlashDecodeState {
         generation_hooks_active: bool,
     ) -> Option<Self> {
         let dflash = request.speculative.dflash.as_ref()?;
+        let sizing = window_sizing();
         (speculation_admitted && !generation_hooks_active).then(|| Self {
             max_draft_tokens: dflash.max_draft_tokens.unwrap_or(usize::MAX),
             backoff: DFlashBackoff::default(),
-            adaptive: adaptive_enabled()
+            adaptive: (sizing == WindowSizing::BlockLength)
                 .then(|| AdaptiveBlocks::new(dflash.draft_model_path.clone())),
+            rows: (sizing == WindowSizing::VerifyRows)
+                .then(|| AdaptiveRows::new(dflash.draft_model_path.clone())),
             stats: InferenceSpeculativeStats::default(),
         })
     }
@@ -324,8 +331,12 @@ impl StageOpenAiBackend {
         if let Some(adaptive) = dflash.adaptive.as_mut() {
             adaptive.finish_serial_step();
         }
-        // The adaptive chooser already weighs misses against serial steps.
-        if dflash.adaptive.is_none() && dflash.backoff.take_serial_token() {
+        if let Some(rows) = dflash.rows.as_mut() {
+            rows.begin_cycle(state.decoded_tokens);
+        }
+        // The adaptive choosers already weigh misses against serial steps.
+        if dflash.adaptive.is_none() && dflash.rows.is_none() && dflash.backoff.take_serial_token()
+        {
             return Ok(DFlashSpanProgress::NotUsed);
         }
         let max_draft_tokens = dflash.max_draft_tokens;
@@ -334,7 +345,8 @@ impl StageOpenAiBackend {
         if let Some(adaptive) = dflash.adaptive.as_mut() {
             limit = adaptive.next_drafts(limit);
         }
-        if limit == 0 {
+        // A block is drafted whole or not at all; its window is sized below.
+        if limit == 0 || dflash.rows.as_mut().is_some_and(|rows| !rows.wants_draft()) {
             return Ok(DFlashSpanProgress::NotUsed);
         }
         let propose_started = Instant::now();
@@ -348,12 +360,28 @@ impl StageOpenAiBackend {
                         .map_err(openai_backend_error)
                 })?;
         let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
+        let mut verify_drafts = None;
         if let Some(dflash) = state.dflash.as_mut() {
             dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
+            if let (Some(rows), Some(proposal)) = (dflash.rows.as_mut(), proposal.as_ref()) {
+                rows.drafted(draft_micros);
+                let chosen = rows.rows_for(&proposal.confidences, proposal.tokens.len());
+                verify_drafts = Some(chosen.saturating_sub(1));
+            }
         }
-        let Some(proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty()) else {
+        let Some(mut proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty()) else {
             return Ok(DFlashSpanProgress::NotUsed);
         };
+        if let Some(drafts) = verify_drafts {
+            // No draft is worth a row: this token is a plain step.
+            if drafts == 0 {
+                return Ok(DFlashSpanProgress::NotUsed);
+            }
+            proposal.tokens.truncate(drafts);
+            if proposal.confidences.len() > drafts {
+                proposal.confidences.truncate(drafts);
+            }
+        }
 
         // Prefill leaves the final prompt token undecoded; see the linear
         // proposal path for the shared position contract.
@@ -401,6 +429,15 @@ impl StageOpenAiBackend {
                     verify_inputs.len(),
                     (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
                     draft_micros,
+                    proposal.tokens.len(),
+                    accepted,
+                );
+            }
+            if let Some(rows) = dflash.rows.as_mut() {
+                rows.verified(
+                    verify_inputs.len(),
+                    (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
+                    &proposal.confidences,
                     proposal.tokens.len(),
                     accepted,
                 );
@@ -502,6 +539,7 @@ mod tests {
             max_draft_tokens,
             backoff: DFlashBackoff::default(),
             adaptive: None,
+            rows: None,
             stats: InferenceSpeculativeStats::default(),
         };
 
