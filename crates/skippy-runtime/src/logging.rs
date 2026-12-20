@@ -104,7 +104,8 @@ impl ProgressTracker {
 /// Latest measured buffer sizes parsed from native log lines, keyed by the
 /// line's kind (compute vs KV). These are what llama.cpp actually allocated
 /// during `sched_reserve`, and are the ground truth the memory planner should
-/// charge instead of the KV-scaled estimate.
+/// charge instead of the KV-scaled estimate. The compute size covers every
+/// scheduler the context reserved, those of its parked decode graphs included.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MeasuredNativeBuffers {
     pub compute_mib: Option<f64>,

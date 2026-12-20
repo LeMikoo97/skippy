@@ -169,6 +169,12 @@ pub struct RuntimeConfig {
     /// speculative plan sets it to its largest verify window so verify rolls
     /// back in place; `0` disables snapshots. Windows outside native retention
     /// use the existing checkpoint/replay fallback.
+    ///
+    /// A depth of 2 or more also marks the context as speculative: where the
+    /// model's builder asks for parked decode graphs and no device has memory
+    /// of its own, the context reserves them at load for ubatches of up to
+    /// this many tokens (16 at most), inside the compute memory it reports.
+    /// `LLAMA_GRAPH_SLOTS` overrides the count; `0` turns them off.
     pub recurrent_rollback_tokens: u32,
 }
 
