@@ -171,6 +171,17 @@ fn check_leaf(layer: u32, leaf: &LeafOpening) -> Result<()> {
         increasing(leaf.selections.iter().map(|s| s.index).collect()),
         "position {position}: layer {layer} does not open each selection once, in order"
     );
+    ensure_node!(
+        increasing(leaf.skip_residuals.iter().map(|s| s.source_layer).collect()),
+        "position {position}: layer {layer} does not open each cross-layer residual once, in order"
+    );
+    if let Some(skip) = leaf.skip_residuals.iter().find(|s| s.source_layer >= layer) {
+        ensure_node!(
+            false,
+            "position {position}: layer {layer} opens cross-layer residual {}, not an earlier layer",
+            skip.source_layer
+        );
+    }
     Ok(())
 }
 

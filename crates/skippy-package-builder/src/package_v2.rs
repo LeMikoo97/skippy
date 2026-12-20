@@ -236,33 +236,14 @@ pub(crate) fn write_package(
         });
         manifest.artifact_catalog.entries.push(artifact);
     }
-    for metadata_path in &publisher_metadata {
-        let (artifact, metadata) = copy_publisher_metadata(
-            metadata_path,
-            &manifest,
-            &out_dir,
-            options.resume_existing_artifacts,
-        )?;
-        progress.start_step(&artifact.path)?;
-        run_artifact_hook(
-            &artifact_hook,
-            &out_dir.join(&artifact.path),
-            &artifact.path,
-        )?;
-        if artifact_hook.command.is_some() && out_dir.join(&artifact.path).exists() {
-            ensure!(
-                file_sha256(&out_dir.join(&artifact.path))? == artifact.sha256,
-                "publisher metadata changed after artifact hook"
-            );
-        }
-        progress.finish_step(&format!(
-            "{} {}",
-            artifact.path,
-            format_bytes(artifact.byte_size)
-        ))?;
-        manifest.publisher_metadata.push(metadata);
-        manifest.artifact_catalog.entries.push(artifact);
-    }
+    write_publisher_metadata(
+        &publisher_metadata,
+        &mut manifest,
+        &out_dir,
+        &artifact_hook,
+        options.resume_existing_artifacts,
+        &mut progress,
+    )?;
     manifest.publisher_defaults = publisher_defaults;
     manifest.package_id = manifest.computed_package_id()?;
     manifest.validate()?;
@@ -278,6 +259,36 @@ pub(crate) fn write_package(
     progress.finish_step("model-package.json")?;
     progress.finish()?;
     println!("{}", serde_json::to_string_pretty(&manifest)?);
+    Ok(())
+}
+
+fn write_publisher_metadata(
+    publisher_metadata: &[PathBuf],
+    manifest: &mut PackageManifest,
+    out_dir: &Path,
+    artifact_hook: &ArtifactHook,
+    resume_existing_artifacts: bool,
+    progress: &mut PackageProgress,
+) -> Result<()> {
+    for metadata_path in publisher_metadata {
+        let (artifact, metadata) =
+            copy_publisher_metadata(metadata_path, manifest, out_dir, resume_existing_artifacts)?;
+        progress.start_step(&artifact.path)?;
+        run_artifact_hook(artifact_hook, &out_dir.join(&artifact.path), &artifact.path)?;
+        if artifact_hook.command.is_some() && out_dir.join(&artifact.path).exists() {
+            ensure!(
+                file_sha256(&out_dir.join(&artifact.path))? == artifact.sha256,
+                "publisher metadata changed after artifact hook"
+            );
+        }
+        progress.finish_step(&format!(
+            "{} {}",
+            artifact.path,
+            format_bytes(artifact.byte_size)
+        ))?;
+        manifest.publisher_metadata.push(metadata);
+        manifest.artifact_catalog.entries.push(artifact);
+    }
     Ok(())
 }
 

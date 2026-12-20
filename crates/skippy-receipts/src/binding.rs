@@ -153,15 +153,6 @@ fn verify_prefix(receipt: &Receipt, stage: &StageCommitment) -> Result<()> {
                 "does not commit"
             }
         );
-        // an honest stage with recurrent state refuses to commit such a turn:
-        // the state the prefix's ubatches started from is gone, so nothing
-        // checks the state the turn started from
-        ensure_node!(
-            stage.recurrent_state.is_none(),
-            "stage {} commits a recurrent state with a cached prefix, which a stage that keeps \
-             one never does",
-            stage.stage_index
-        );
     }
     Ok(())
 }
@@ -396,6 +387,27 @@ fn verify_layer(tree: &Tree<'_>, opened: &StageOpening, opening: &LayerOpening) 
             &leaf.residual_out_path,
             "residual-out",
         )?;
+        for skip in &leaf.skip_residuals {
+            if skip.source_layer < start || skip.source_layer >= layer {
+                bail!(
+                    "position {position}: layer {layer} opens cross-layer residual {} outside stage layers {start}..{layer}",
+                    skip.source_layer
+                );
+            }
+            let skip_token = if skip.source_layer == 0 {
+                Some(tree.token(opened, position)?)
+            } else {
+                None
+            };
+            let skip_values = f32_bytes(&skip.f32_values()?);
+            tree.check(
+                position,
+                residual_slot(skip.source_layer, start),
+                residual_leaf(position, skip.source_layer, skip_token, Some(&skip_values)),
+                &skip.path,
+                "cross-layer residual",
+            )?;
+        }
     }
     Ok(())
 }

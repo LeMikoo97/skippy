@@ -30,3 +30,6 @@ libc = "0.2"
 
 [dev-dependencies]
 skippy-runtime = { path = "../skippy-runtime", features = ["test-support"] }
+
+[lints]
+workspace = true

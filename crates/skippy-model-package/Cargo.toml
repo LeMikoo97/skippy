@@ -6,7 +6,6 @@ publish = ["crates-io"]
 version.workspace = true
 description = "Model package manifest and materialization helpers for Skippy"
 repository = "https://github.com/Mesh-LLM/skippy"
-homepage = "https://github.com/Mesh-LLM/skippy"
 readme = "README.md"
 
 [build-dependencies]
@@ -42,3 +41,6 @@ path = "src/bin/model-package-mtp-checkpoint.rs"
 [[bin]]
 name = "model-package-generic-jobs"
 path = "src/bin/model-package-generic-jobs.rs"
+
+[lints]
+workspace = true

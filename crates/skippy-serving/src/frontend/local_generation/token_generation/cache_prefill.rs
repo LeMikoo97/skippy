@@ -21,31 +21,70 @@ fn deferred_suffix_split(
     (suffix_start, checkpoint)
 }
 
+/// Whether a repeat of this prompt has a checkpoint to resume from: the
+/// chat boundary (restored or just exported), a restored lookup prefix, or
+/// the exported prompt end. A lookup stops one token short of the sampled
+/// tail, so the full-prompt state could never match it; exporting one is
+/// then redundant.
+fn prompt_end_covered(
+    recurrent_cache_prefix_token_ids: Option<&[i32]>,
+    prefill_tokens: &[i32],
+    restored_prefill_tokens: usize,
+    exported_chat_prefix: bool,
+    exported_prompt_end: bool,
+) -> bool {
+    if exported_chat_prefix || exported_prompt_end {
+        return true;
+    }
+    restored_prefill_tokens >= prefill_tokens.len()
+        || recurrent_cache_prefix_token_ids.is_some_and(|checkpoint_tokens| {
+            !checkpoint_tokens.is_empty()
+                && checkpoint_tokens.len() <= prefill_tokens.len()
+                && prefill_tokens.starts_with(checkpoint_tokens)
+                && restored_prefill_tokens >= checkpoint_tokens.len()
+        })
+}
+
 /// The boundaries a deferred prefill checkpoints, in prompt order.
 ///
 /// Recurrent state resumes only at a checkpoint that is a whole prefix of the
 /// request, so each kind serves requests the others cannot: the chat boundary
 /// the next turn of the same conversation, the system boundary any request
-/// with the same system messages, and the shared grid a request sharing an
-/// earlier part without message boundaries. Every distinct one is kept. A
-/// boundary the cache would not record, being shorter than `min_tokens`, is not
-/// worth splitting the prefill for. Candidates earlier in the list name a
-/// boundary they share.
+/// with the same system messages, the shared grid a request sharing an
+/// earlier part without message boundaries, and the prompt end an identical
+/// repeat. Every distinct one is kept. A boundary the cache would not
+/// record, being shorter than `min_tokens`, is not worth splitting the
+/// prefill for. Candidates earlier in the list name a boundary they share.
+///
+/// The prompt end is the last token a lookup names, one short of the sampled
+/// tail; the full-prompt state after it could never match a repeat's lookup.
+/// It is kept only where the chat boundary does not already serve repeats.
 fn deferred_checkpoint_boundaries(
     candidates: [(Option<usize>, DeferredCheckpointKind); 3],
+    prompt_end: usize,
     restored_prefill_tokens: usize,
     prompt_token_count: usize,
     min_tokens: u64,
 ) -> Vec<(usize, DeferredCheckpointKind)> {
-    let valid = |boundary: &usize| {
-        *boundary > restored_prefill_tokens
-            && *boundary < prompt_token_count
-            && u64::try_from(*boundary).unwrap_or(u64::MAX) >= min_tokens
+    let recordable = |boundary: usize| {
+        boundary > restored_prefill_tokens
+            && boundary < prompt_token_count
+            && u64::try_from(boundary).unwrap_or(u64::MAX) >= min_tokens
     };
+    let [(chat, _), ..] = candidates;
     let mut boundaries: Vec<_> = candidates
         .into_iter()
-        .filter_map(|(boundary, kind)| boundary.filter(valid).map(|boundary| (boundary, kind)))
+        .filter_map(|(boundary, kind)| {
+            boundary
+                .filter(|&boundary| recordable(boundary))
+                .map(|boundary| (boundary, kind))
+        })
         .collect();
+    let chat_serves_repeats =
+        chat.is_some_and(|chat| chat <= restored_prefill_tokens || recordable(chat));
+    if !chat_serves_repeats && recordable(prompt_end) {
+        boundaries.push((prompt_end, DeferredCheckpointKind::PromptEnd));
+    }
     boundaries.sort_by_key(|&(boundary, _)| boundary);
     boundaries.dedup_by_key(|&mut (boundary, _)| boundary);
     boundaries
@@ -60,6 +99,8 @@ enum DeferredCheckpointKind {
     SystemPrefix,
     /// The stride grid's boundary before the prompt's tail.
     SharedGrid,
+    /// The last token a lookup of this prompt names; a repeat resumes here.
+    PromptEnd,
 }
 
 impl DeferredCheckpointKind {
@@ -68,6 +109,7 @@ impl DeferredCheckpointKind {
             Self::ChatPrefix => "chat_prefix",
             Self::SystemPrefix => "system_prefix",
             Self::SharedGrid => "shared_grid",
+            Self::PromptEnd => "prompt_end",
         }
     }
 
@@ -76,6 +118,16 @@ impl DeferredCheckpointKind {
             Self::ChatPrefix => "chat_prefix_checkpoint",
             Self::SystemPrefix => "system_prefix_checkpoint",
             Self::SharedGrid => "shared_prefill_checkpoint",
+            Self::PromptEnd => "prompt_end_checkpoint",
+        }
+    }
+
+    /// Boundaries shared between requests are durable checkpoints; the
+    /// prompt end is durable only where it is the shared checkpoint itself.
+    fn writes_through_l3(self, kv: Option<&KvStageIntegration>, boundary: usize) -> bool {
+        match self {
+            Self::PromptEnd => kv.is_some_and(|kv| kv.full_exact_state_writes_through_l3(boundary)),
+            Self::ChatPrefix | Self::SystemPrefix | Self::SharedGrid => true,
         }
     }
 }
@@ -83,6 +135,20 @@ impl DeferredCheckpointKind {
 pub(super) struct KvPrefillOutcome {
     pub(super) prompt_prefill_sample: Option<i32>,
     pub(super) decode_headroom_pending: bool,
+}
+
+struct PrefillRuntimeMetrics {
+    runtime_lock_wait_ms: f64,
+    runtime_lock_hold_ms: f64,
+    runtime_lock_acquires: usize,
+    prefill_chunk_count: usize,
+    scheduler_batch_size_max: usize,
+}
+
+struct ScheduledKvPrefill {
+    outcome: KvRestoreOutcome,
+    prefill_deadline: PrefillDeadline,
+    metrics: PrefillRuntimeMetrics,
 }
 
 impl StageOpenAiBackend {
@@ -96,6 +162,90 @@ impl StageOpenAiBackend {
         let prefilling = self.enter_openai_phase(&prefill_timer);
         let prefill_tokens =
             Arc::<[i32]>::from(&request.prompt_token_ids[..request.prompt_token_ids.len() - 1]);
+        let ScheduledKvPrefill {
+            mut outcome,
+            prefill_deadline,
+            mut metrics,
+        } = self.schedule_kv_prefill(request, session_id, &prefill_tokens, cache_stats)?;
+        let decode_headroom_pending = if outcome.capacity.admitted
+            && deferred_suffix_prefill_enabled(
+                self.kv.as_ref().map(|kv| kv.scheduling_policy()),
+                request.max_tokens,
+            ) {
+            self.advance_deferred_kv_prefill(
+                request,
+                session_id,
+                &prefill_tokens,
+                prefill_deadline,
+                &mut outcome,
+                &mut metrics,
+            )?
+        } else {
+            false
+        };
+        let KvRestoreOutcome {
+            restored_prefill_tokens,
+            prompt_prefill_sample,
+            ..
+        } = &outcome;
+        if prompt_prefill_sample.is_some() {
+            cache_stats.suffix_prefill_tokens = saturating_u32(
+                request
+                    .prompt_token_ids
+                    .len()
+                    .saturating_sub(*restored_prefill_tokens),
+            );
+        }
+        cache_stats.prompt_ms = prefill_timer.elapsed_ms();
+        if self.telemetry.is_debug_enabled() {
+            let attrs = self.kv_prefill_attrs(
+                request.ids,
+                request.prompt_token_ids.len(),
+                &outcome,
+                &metrics,
+            );
+            drop(prefilling);
+            self.emit_openai_phase("stage.openai_prefill", prefill_timer, attrs);
+        }
+        let KvRestoreOutcome {
+            capacity,
+            record,
+            prompt_prefill_sample,
+            ..
+        } = outcome;
+        self.telemetry.emit(
+            "stage.openai_kv_record_decision",
+            proactive_eviction_attrs(
+                record.proactive_eviction_status,
+                record.proactive_eviction_error_kind,
+                record.proactive_eviction_target_tokens,
+                record.proactive_evicted_entries,
+                record.proactive_evicted_tokens,
+            ),
+        );
+        let mut capacity_attrs = self.openai_attrs(request.ids);
+        insert_resident_capacity_attrs(&mut capacity_attrs, &capacity);
+        self.telemetry
+            .emit("stage.openai_kv_capacity_decision", capacity_attrs);
+        if !capacity.admitted {
+            return Err(resident_capacity_admission_error(&capacity));
+        }
+        if let Some(error) = record.proactive_eviction_error {
+            return Err(openai_backend_error(error));
+        }
+        Ok(KvPrefillOutcome {
+            prompt_prefill_sample,
+            decode_headroom_pending,
+        })
+    }
+
+    fn schedule_kv_prefill(
+        &self,
+        request: &LocalGeneration<'_>,
+        session_id: &str,
+        prefill_tokens: &Arc<[i32]>,
+        cache_stats: &mut GenerationCacheStats,
+    ) -> InferenceResult<ScheduledKvPrefill> {
         let recurrent_cache_prefix_token_ids = request
             .recurrent_cache_prefix_token_ids
             .map(<[i32]>::to_vec);
@@ -135,8 +285,7 @@ impl StageOpenAiBackend {
         let scheduler_backend = self.clone();
         let scheduler_session_id = session_id.to_string();
         let scheduler_ids = request.ids.clone();
-        let scheduler_prefill_tokens = Arc::clone(&prefill_tokens);
-        let record_prefill_tokens = Arc::clone(&prefill_tokens);
+        let scheduler_prefill_tokens = Arc::clone(prefill_tokens);
         let mut scheduler_cache_stats = std::mem::take(cache_stats);
         let prefill_deadline = self.prefill_deadline(request.prompt_token_ids.len());
         // Disk metadata probes must not occupy the iteration worker or runtime.
@@ -157,7 +306,7 @@ impl StageOpenAiBackend {
                 operation_id: request.ids.request_id_string(),
                 deadline: prefill_deadline.overall(),
                 cancellation: request.cancellation,
-                prompt_tokens: Arc::clone(&prefill_tokens),
+                prompt_tokens: Arc::clone(prefill_tokens),
                 priority: request.ids.request_tier().priority(),
                 scheduling: cache_scheduling,
                 refresh_affinity: refresh_cache_affinity,
@@ -178,295 +327,292 @@ impl StageOpenAiBackend {
                 Ok((outcome, scheduler_cache_stats))
             },
         )?;
-        let mut runtime_lock_wait_ms = outcome.runtime_lock_wait_ms;
-        let mut runtime_lock_hold_ms = outcome.runtime_lock_hold_ms;
-        let mut runtime_lock_acquires = 1usize;
+        let metrics = PrefillRuntimeMetrics {
+            runtime_lock_wait_ms: outcome.runtime_lock_wait_ms,
+            runtime_lock_hold_ms: outcome.runtime_lock_hold_ms,
+            runtime_lock_acquires: 1,
+            prefill_chunk_count: 1,
+            scheduler_batch_size_max: 1,
+        };
         let (outcome, updated_cache_stats) = outcome.value;
         *cache_stats = updated_cache_stats;
-        let KvRestoreOutcome {
-            runtime_sessions_before,
-            mut runtime_sessions_after,
-            restored_prefill,
-            restored_prefill_tokens,
-            capacity,
-            mut record,
-            mut prompt_prefill_sample,
-        } = outcome;
-        let mut prefill_chunk_count = 1usize;
-        let mut scheduler_batch_size_max = 1usize;
-        let mut decode_headroom_pending = false;
-        let deferred_suffix_prefill = deferred_suffix_prefill_enabled(
-            self.kv.as_ref().map(|kv| kv.scheduling_policy()),
-            max_tokens,
-        );
-        if deferred_suffix_prefill && capacity.admitted {
-            let mut prompt = PromptPrefill::begin(
-                session_id,
-                request.prompt_token_ids.len(),
-                std::num::NonZeroU32::new(max_tokens),
-                restored_prefill_tokens,
-                prefill_deadline,
-                request.cancellation,
-                self.iteration_scheduler.prefilling(),
-            );
-            let exact_state = self
-                .kv
-                .as_ref()
-                .is_some_and(|kv| kv.retains_recurrent_checkpoints());
-            let checkpoints = if exact_state {
-                self.deferred_exact_checkpoints(
-                    request,
-                    session_id,
-                    &prefill_tokens,
-                    restored_prefill_tokens,
-                )
-            } else {
-                Vec::new()
-            };
-            let (mut suffix_start, _) = deferred_suffix_split(
-                restored_prefill_tokens,
-                request.prompt_token_ids.len(),
-                None,
-            );
-            let mut checkpoint_chunks = 0usize;
-            for (checkpoint, kind) in checkpoints {
-                let Some(boundary) = deferred_suffix_split(
-                    suffix_start,
-                    request.prompt_token_ids.len(),
-                    usize::try_from(checkpoint.identity.token_count).ok(),
-                )
-                .1
-                else {
-                    continue;
-                };
-                let target = CheckpointTarget {
-                    boundary,
-                    key: prefix_key_of(&checkpoint.page_id),
-                };
-                let checkpoint_prefill = self.prefill_suffix(
-                    &prompt,
-                    suffix_start,
-                    Some(target),
-                    &request.prompt_token_ids[suffix_start..boundary],
-                    None,
-                    false,
-                )?;
-                prompt.note_captured_prefix(target.key, boundary);
-                checkpoint_chunks =
-                    checkpoint_chunks.saturating_add(checkpoint_prefill.chunk_count);
-                scheduler_batch_size_max =
-                    scheduler_batch_size_max.max(checkpoint_prefill.max_batch_size);
-                runtime_lock_wait_ms += checkpoint_prefill.runtime_lock_wait_ms;
-                runtime_lock_hold_ms += checkpoint_prefill.runtime_lock_hold_ms;
-                runtime_lock_acquires =
-                    runtime_lock_acquires.saturating_add(checkpoint_prefill.chunk_count);
-
-                if self.enqueue_exact_state_record_at_tokens(
-                    session_id,
-                    request.ids,
-                    request.prompt_token_ids[..boundary].to_vec(),
-                    ExactStateCheckpoint {
-                        decision_prefix: kind.decision_prefix(),
-                        write_through_l3: true,
-                        kv_export: ExactStateKvExport::Now,
-                        turn_end: false,
-                    },
-                ) {
-                    record.resident_enqueued_checkpoints =
-                        record.resident_enqueued_checkpoints.saturating_add(1);
-                }
-                suffix_start = boundary;
-            }
-
-            let suffix_outcome = self.prefill_suffix(
-                &prompt,
-                suffix_start,
-                None,
-                &request.prompt_token_ids[suffix_start..],
-                request.sampling.enabled.then_some(request.sampling),
-                max_tokens > 0,
-            )?;
-            prompt_prefill_sample = if max_tokens > 0 {
-                Some(suffix_outcome.predicted.ok_or_else(|| {
-                    InferenceError::backend("deferred suffix prefill was not sampled")
-                })?)
-            } else {
-                None
-            };
-            prefill_chunk_count = checkpoint_chunks.saturating_add(suffix_outcome.chunk_count);
-            scheduler_batch_size_max = scheduler_batch_size_max.max(suffix_outcome.max_batch_size);
-            runtime_lock_wait_ms += suffix_outcome.runtime_lock_wait_ms;
-            runtime_lock_hold_ms += suffix_outcome.runtime_lock_hold_ms;
-            runtime_lock_acquires =
-                runtime_lock_acquires.saturating_add(suffix_outcome.chunk_count);
-
-            if exact_state {
-                // The final chunk samples the prompt's next token but leaves
-                // the native session at the full-prompt boundary. Exporting
-                // that state is useful for growing prompts, but is strictly
-                // best-effort after the preferred shared checkpoint above.
-                // Keep off-checkpoint states resident so every stage reopens
-                // from the same durable boundary after a restart.
-                //
-                // A recurrent prompt records its states here rather than in
-                // `record_and_evict_kv`, so it also frees its decode batch
-                // here, in the same queued operation as its prompt-end state.
-                // Waiting for the eviction would hold back the token this
-                // prefill has already sampled. Queuing it as a command of its
-                // own fills the scheduler's command queue when several
-                // prompts finish prefill together, and their first decode
-                // steps are then rejected. If the command queue is already
-                // full here, checkpoint capture stays optional and the
-                // eviction is carried onto the first decode operation instead
-                // so decode never starts without freeing headroom.
-                decode_headroom_pending = self.enqueue_final_exact_state_and_headroom(
-                    session_id,
-                    request.ids,
-                    request.prompt_token_ids.to_vec(),
-                    &mut record,
-                );
-            } else {
-                let scheduler_backend = self.clone();
-                let scheduler_session_id = session_id.to_string();
-                let scheduler_ids = request.ids.clone();
-                let emit_debug = self.telemetry.is_debug_enabled();
-                let record_outcome = self.iteration_scheduler.execute_runtime_timed_bounded(
-                    "feature-kv-record",
-                    request.ids.request_id_string(),
-                    prefill_deadline.record(),
-                    request.cancellation,
-                    move |runtime| {
-                        let record = scheduler_backend.record_and_evict_kv(
-                            runtime,
-                            &scheduler_session_id,
-                            &scheduler_ids,
-                            record_prefill_tokens.as_ref(),
-                            restored_prefill,
-                            restored_prefill_tokens < record_prefill_tokens.len(),
-                        );
-                        Ok((record, emit_debug.then(|| runtime.session_stats())))
-                    },
-                )?;
-                runtime_lock_wait_ms += record_outcome.runtime_lock_wait_ms;
-                runtime_lock_hold_ms += record_outcome.runtime_lock_hold_ms;
-                runtime_lock_acquires = runtime_lock_acquires.saturating_add(1);
-                (record, runtime_sessions_after) = record_outcome.value;
-            }
-        }
-        if prompt_prefill_sample.is_some() {
-            cache_stats.suffix_prefill_tokens = saturating_u32(
-                request
-                    .prompt_token_ids
-                    .len()
-                    .saturating_sub(restored_prefill_tokens),
-            );
-        }
-        let prompt_tail_tokens = usize::from(prompt_prefill_sample.is_some());
-        cache_stats.prompt_ms = prefill_timer.elapsed_ms();
-        if self.telemetry.is_debug_enabled() {
-            let mut attrs = self.openai_attrs(request.ids);
-            attrs.insert(
-                "llama_stage.prefill_token_count".to_string(),
-                json!(
-                    request
-                        .prompt_token_ids
-                        .len()
-                        .saturating_sub(1)
-                        .saturating_add(prompt_tail_tokens)
-                ),
-            );
-            attrs.insert(
-                "llama_stage.prefill_chunk_count".to_string(),
-                json!(prefill_chunk_count),
-            );
-            attrs.insert(
-                "skippy.scheduler.prefill_batch_size_max".to_string(),
-                json!(scheduler_batch_size_max),
-            );
-            attrs.insert(
-                "skippy.kv.restored_prefill".to_string(),
-                json!(restored_prefill),
-            );
-            attrs.insert(
-                "skippy.kv.restored_prefill_tokens".to_string(),
-                json!(restored_prefill_tokens),
-            );
-            attrs.insert(
-                "skippy.kv.prefill_suffix_tokens".to_string(),
-                json!(
-                    request
-                        .prompt_token_ids
-                        .len()
-                        .saturating_sub(1)
-                        .saturating_sub(restored_prefill_tokens)
-                        .saturating_add(prompt_tail_tokens)
-                ),
-            );
-            attrs.insert(
-                "skippy.kv.recorded_pages".to_string(),
-                json!(record.resident_recorded_pages),
-            );
-            attrs.insert(
-                "skippy.kv.enqueued_checkpoint_pages".to_string(),
-                json!(record.resident_enqueued_checkpoints),
-            );
-            insert_resident_capacity_attrs(&mut attrs, &capacity);
-            attrs.insert(
-                "llama_stage.runtime_lock_wait_ms".to_string(),
-                json!(runtime_lock_wait_ms),
-            );
-            attrs.insert(
-                "llama_stage.runtime_lock_hold_ms".to_string(),
-                json!(runtime_lock_hold_ms),
-            );
-            attrs.insert(
-                "llama_stage.runtime_lock_acquires".to_string(),
-                json!(runtime_lock_acquires),
-            );
-            Self::insert_runtime_session_stats(
-                &mut attrs,
-                "llama_stage.runtime_sessions_before",
-                runtime_sessions_before
-                    .as_ref()
-                    .expect("debug session snapshot collected"),
-            );
-            Self::insert_runtime_session_stats(
-                &mut attrs,
-                "llama_stage.runtime_sessions_after",
-                runtime_sessions_after
-                    .as_ref()
-                    .expect("debug session snapshot collected"),
-            );
-            drop(prefilling);
-            self.emit_openai_phase("stage.openai_prefill", prefill_timer, attrs);
-        }
-        self.telemetry.emit(
-            "stage.openai_kv_record_decision",
-            proactive_eviction_attrs(
-                record.proactive_eviction_status,
-                record.proactive_eviction_error_kind,
-                record.proactive_eviction_target_tokens,
-                record.proactive_evicted_entries,
-                record.proactive_evicted_tokens,
-            ),
-        );
-        let mut capacity_attrs = self.openai_attrs(request.ids);
-        insert_resident_capacity_attrs(&mut capacity_attrs, &capacity);
-        self.telemetry
-            .emit("stage.openai_kv_capacity_decision", capacity_attrs);
-        if !capacity.admitted {
-            return Err(resident_capacity_admission_error(&capacity));
-        }
-        if let Some(error) = record.proactive_eviction_error {
-            return Err(openai_backend_error(error));
-        }
-        Ok(KvPrefillOutcome {
-            prompt_prefill_sample,
-            decode_headroom_pending,
+        Ok(ScheduledKvPrefill {
+            outcome,
+            prefill_deadline,
+            metrics,
         })
     }
 
-    /// Queue the prompt-end exact-state recording and decode-batch headroom
+    fn advance_deferred_kv_prefill(
+        &self,
+        request: &LocalGeneration<'_>,
+        session_id: &str,
+        prefill_tokens: &Arc<[i32]>,
+        prefill_deadline: PrefillDeadline,
+        outcome: &mut KvRestoreOutcome,
+        metrics: &mut PrefillRuntimeMetrics,
+    ) -> InferenceResult<bool> {
+        let max_tokens = request.max_tokens;
+        let restored_prefill = outcome.restored_prefill;
+        let restored_prefill_tokens = outcome.restored_prefill_tokens;
+        let mut prompt = PromptPrefill::begin(
+            session_id,
+            request.prompt_token_ids.len(),
+            std::num::NonZeroU32::new(max_tokens),
+            restored_prefill_tokens,
+            prefill_deadline,
+            request.cancellation,
+            self.iteration_scheduler.prefilling(),
+        );
+        let exact_state = self
+            .kv
+            .as_ref()
+            .is_some_and(|kv| kv.retains_recurrent_checkpoints());
+        let checkpoints = if exact_state {
+            self.deferred_exact_checkpoints(
+                request,
+                session_id,
+                prefill_tokens,
+                restored_prefill_tokens,
+            )
+        } else {
+            Vec::new()
+        };
+        let (mut suffix_start, _) = deferred_suffix_split(
+            restored_prefill_tokens,
+            request.prompt_token_ids.len(),
+            None,
+        );
+        let mut checkpoint_chunks = 0usize;
+        let mut exported_chat_prefix = false;
+        let mut exported_prompt_end = false;
+        for (checkpoint, kind) in checkpoints {
+            let Some(boundary) = deferred_suffix_split(
+                suffix_start,
+                request.prompt_token_ids.len(),
+                usize::try_from(checkpoint.identity.token_count).ok(),
+            )
+            .1
+            else {
+                continue;
+            };
+            let target = CheckpointTarget {
+                boundary,
+                key: prefix_key_of(&checkpoint.page_id),
+            };
+            let checkpoint_prefill = self.prefill_suffix(
+                &prompt,
+                suffix_start,
+                Some(target),
+                &request.prompt_token_ids[suffix_start..boundary],
+                None,
+                false,
+            )?;
+            prompt.note_captured_prefix(target.key, boundary);
+            checkpoint_chunks = checkpoint_chunks.saturating_add(checkpoint_prefill.chunk_count);
+            metrics.scheduler_batch_size_max = metrics
+                .scheduler_batch_size_max
+                .max(checkpoint_prefill.max_batch_size);
+            metrics.runtime_lock_wait_ms += checkpoint_prefill.runtime_lock_wait_ms;
+            metrics.runtime_lock_hold_ms += checkpoint_prefill.runtime_lock_hold_ms;
+            metrics.runtime_lock_acquires = metrics
+                .runtime_lock_acquires
+                .saturating_add(checkpoint_prefill.chunk_count);
+
+            if self.enqueue_exact_state_record_at_tokens(
+                session_id,
+                request.ids,
+                request.prompt_token_ids[..boundary].to_vec(),
+                ExactStateCheckpoint {
+                    decision_prefix: kind.decision_prefix(),
+                    write_through_l3: kind.writes_through_l3(self.kv.as_deref(), boundary),
+                    kv_export: ExactStateKvExport::Now,
+                    turn_end: false,
+                },
+            ) {
+                outcome.record.resident_enqueued_checkpoints = outcome
+                    .record
+                    .resident_enqueued_checkpoints
+                    .saturating_add(1);
+                exported_chat_prefix |= kind == DeferredCheckpointKind::ChatPrefix;
+                exported_prompt_end |= boundary == prefill_tokens.len();
+            }
+            suffix_start = boundary;
+        }
+
+        let suffix_outcome = self.prefill_suffix(
+            &prompt,
+            suffix_start,
+            None,
+            &request.prompt_token_ids[suffix_start..],
+            request.sampling.enabled.then_some(request.sampling),
+            max_tokens > 0,
+        )?;
+        outcome.prompt_prefill_sample = if max_tokens > 0 {
+            Some(suffix_outcome.predicted.ok_or_else(|| {
+                InferenceError::backend("deferred suffix prefill was not sampled")
+            })?)
+        } else {
+            None
+        };
+        metrics.prefill_chunk_count = checkpoint_chunks.saturating_add(suffix_outcome.chunk_count);
+        metrics.scheduler_batch_size_max = metrics
+            .scheduler_batch_size_max
+            .max(suffix_outcome.max_batch_size);
+        metrics.runtime_lock_wait_ms += suffix_outcome.runtime_lock_wait_ms;
+        metrics.runtime_lock_hold_ms += suffix_outcome.runtime_lock_hold_ms;
+        metrics.runtime_lock_acquires = metrics
+            .runtime_lock_acquires
+            .saturating_add(suffix_outcome.chunk_count);
+
+        if exact_state {
+            // The final chunk samples the prompt's next token but leaves
+            // the native session at the full-prompt boundary. Exporting
+            // that state is useful for growing prompts, but is strictly
+            // best-effort after the preferred shared checkpoint above.
+            // Keep off-checkpoint states resident so every stage reopens
+            // from the same durable boundary after a restart.
+            //
+            // A recurrent prompt records its states here rather than in
+            // `record_and_evict_kv`, so it also frees its decode batch
+            // here, in the same queued operation as its prompt-end state.
+            // Waiting for the eviction would hold back the token this
+            // prefill has already sampled. Queuing it as a command of its
+            // own fills the scheduler's command queue when several
+            // prompts finish prefill together, and their first decode
+            // steps are then rejected. If the command queue is already
+            // full here, checkpoint capture stays optional and the
+            // eviction is carried onto the first decode operation instead
+            // so decode never starts without freeing headroom.
+            if prompt_end_covered(
+                request.recurrent_cache_prefix_token_ids,
+                prefill_tokens.as_ref(),
+                restored_prefill_tokens,
+                exported_chat_prefix,
+                exported_prompt_end,
+            ) {
+                return Ok(self.enqueue_decode_headroom(session_id, &mut outcome.record));
+            }
+            return Ok(self.enqueue_final_exact_state_and_headroom(
+                session_id,
+                request.ids,
+                request.prompt_token_ids.to_vec(),
+                &mut outcome.record,
+            ));
+        } else {
+            let record_prefill_tokens = Arc::clone(prefill_tokens);
+            let scheduler_backend = self.clone();
+            let scheduler_session_id = session_id.to_string();
+            let scheduler_ids = request.ids.clone();
+            let emit_debug = self.telemetry.is_debug_enabled();
+            let record_outcome = self.iteration_scheduler.execute_runtime_timed_bounded(
+                "feature-kv-record",
+                request.ids.request_id_string(),
+                prefill_deadline.record(),
+                request.cancellation,
+                move |runtime| {
+                    let record = scheduler_backend.record_and_evict_kv(
+                        runtime,
+                        &scheduler_session_id,
+                        &scheduler_ids,
+                        record_prefill_tokens.as_ref(),
+                        restored_prefill,
+                        restored_prefill_tokens < record_prefill_tokens.len(),
+                    );
+                    Ok((record, emit_debug.then(|| runtime.session_stats())))
+                },
+            )?;
+            metrics.runtime_lock_wait_ms += record_outcome.runtime_lock_wait_ms;
+            metrics.runtime_lock_hold_ms += record_outcome.runtime_lock_hold_ms;
+            metrics.runtime_lock_acquires = metrics.runtime_lock_acquires.saturating_add(1);
+            (outcome.record, outcome.runtime_sessions_after) = record_outcome.value;
+        }
+        Ok(false)
+    }
+
+    fn kv_prefill_attrs(
+        &self,
+        ids: &InferenceGenerationIds,
+        prompt_tokens: usize,
+        outcome: &KvRestoreOutcome,
+        metrics: &PrefillRuntimeMetrics,
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let prompt_tail_tokens = usize::from(outcome.prompt_prefill_sample.is_some());
+        let mut attrs = self.openai_attrs(ids);
+        attrs.insert(
+            "llama_stage.prefill_token_count".to_string(),
+            json!(
+                prompt_tokens
+                    .saturating_sub(1)
+                    .saturating_add(prompt_tail_tokens)
+            ),
+        );
+        attrs.insert(
+            "llama_stage.prefill_chunk_count".to_string(),
+            json!(metrics.prefill_chunk_count),
+        );
+        attrs.insert(
+            "skippy.scheduler.prefill_batch_size_max".to_string(),
+            json!(metrics.scheduler_batch_size_max),
+        );
+        attrs.insert(
+            "skippy.kv.restored_prefill".to_string(),
+            json!(outcome.restored_prefill),
+        );
+        attrs.insert(
+            "skippy.kv.restored_prefill_tokens".to_string(),
+            json!(outcome.restored_prefill_tokens),
+        );
+        attrs.insert(
+            "skippy.kv.prefill_suffix_tokens".to_string(),
+            json!(
+                prompt_tokens
+                    .saturating_sub(1)
+                    .saturating_sub(outcome.restored_prefill_tokens)
+                    .saturating_add(prompt_tail_tokens)
+            ),
+        );
+        attrs.insert(
+            "skippy.kv.recorded_pages".to_string(),
+            json!(outcome.record.resident_recorded_pages),
+        );
+        attrs.insert(
+            "skippy.kv.enqueued_checkpoint_pages".to_string(),
+            json!(outcome.record.resident_enqueued_checkpoints),
+        );
+        insert_resident_capacity_attrs(&mut attrs, &outcome.capacity);
+        attrs.insert(
+            "llama_stage.runtime_lock_wait_ms".to_string(),
+            json!(metrics.runtime_lock_wait_ms),
+        );
+        attrs.insert(
+            "llama_stage.runtime_lock_hold_ms".to_string(),
+            json!(metrics.runtime_lock_hold_ms),
+        );
+        attrs.insert(
+            "llama_stage.runtime_lock_acquires".to_string(),
+            json!(metrics.runtime_lock_acquires),
+        );
+        Self::insert_runtime_session_stats(
+            &mut attrs,
+            "llama_stage.runtime_sessions_before",
+            outcome
+                .runtime_sessions_before
+                .as_ref()
+                .expect("debug session snapshot collected"),
+        );
+        Self::insert_runtime_session_stats(
+            &mut attrs,
+            "llama_stage.runtime_sessions_after",
+            outcome
+                .runtime_sessions_after
+                .as_ref()
+                .expect("debug session snapshot collected"),
+        );
+        attrs
+    }
+
+    /// Queue the full-prompt exact-state recording and decode-batch headroom
     /// eviction together as one detached scheduler operation. Returns `true`
     /// when resident decode-batch headroom could not be queued and must run
     /// with the session's first decode operation instead.
@@ -523,6 +669,37 @@ impl StageOpenAiBackend {
         frees_decode_batch && !queued
     }
 
+    /// Queue resident decode-batch headroom eviction alone when the prompt's
+    /// chat-prefix checkpoint already covers the reusable history. Returns
+    /// `true` when eviction could not be queued and must run with the first
+    /// decode operation.
+    pub(in crate::frontend::local_generation) fn enqueue_decode_headroom(
+        &self,
+        session_id: &str,
+        record: &mut KvRecordResult,
+    ) -> bool {
+        let Some(headroom) = self
+            .kv
+            .as_ref()
+            .filter(|kv| kv.records_resident_prefixes())
+            .map(|kv| self.decode_headroom_operation(Arc::clone(kv), session_id))
+        else {
+            return false;
+        };
+        let queued = self
+            .iteration_scheduler
+            .execute_runtime_detached("feature-decode-headroom", move |runtime| {
+                let _ = headroom(runtime);
+            })
+            .is_ok();
+        record.proactive_eviction_status = if queued {
+            "enqueued"
+        } else {
+            "deferred_to_decode"
+        };
+        !queued
+    }
+
     /// The recurrent checkpoints a deferred prefill exports, in prompt order.
     fn deferred_exact_checkpoints(
         &self,
@@ -572,6 +749,7 @@ impl StageOpenAiBackend {
                 (system_boundary, DeferredCheckpointKind::SystemPrefix),
                 (shared_boundary, DeferredCheckpointKind::SharedGrid),
             ],
+            prefill_tokens.len(),
             restored_prefill_tokens,
             prompt_tokens,
             kv.checkpoint_policy.min_tokens,
@@ -611,6 +789,9 @@ impl StageOpenAiBackend {
                     DeferredCheckpointKind::ChatPrefix => chat_checkpoint.take(),
                     DeferredCheckpointKind::SystemPrefix => system_checkpoint.take(),
                     DeferredCheckpointKind::SharedGrid => shared_checkpoint.take(),
+                    DeferredCheckpointKind::PromptEnd => {
+                        Some(kv.prefill_identity(&self.config, &base, 0, prefill_tokens))
+                    }
                 }
                 .map(|identity| (identity, kind))
             })
@@ -883,8 +1064,9 @@ fn deferred_suffix_split_respects_restore_and_prompt_boundaries() {
 #[cfg(test)]
 #[test]
 fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
-    use DeferredCheckpointKind::{ChatPrefix, SharedGrid, SystemPrefix};
+    use DeferredCheckpointKind::{ChatPrefix, PromptEnd, SharedGrid, SystemPrefix};
     let prompt = 10;
+    let prompt_end = 9;
     for (chat, system, shared, restored, expected) in [
         // The next turn needs the chat boundary, a new conversation with the
         // same system messages the system boundary, and others the grid.
@@ -904,6 +1086,7 @@ fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
         ),
         // A shared boundary is exported once, named by the earlier candidate.
         (Some(6), None, Some(6), 0, vec![(6, ChatPrefix)]),
+        (Some(9), None, None, 0, vec![(9, ChatPrefix)]),
         (
             Some(8),
             Some(4),
@@ -911,15 +1094,37 @@ fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
             0,
             vec![(4, SystemPrefix), (8, ChatPrefix)],
         ),
-        (None, None, Some(8), 0, vec![(8, SharedGrid)]),
+        // Without a chat boundary serving repeats, an identical repeat
+        // resumes from the last token its lookup names.
+        (
+            None,
+            None,
+            Some(8),
+            0,
+            vec![(8, SharedGrid), (9, PromptEnd)],
+        ),
+        (None, None, None, 0, vec![(9, PromptEnd)]),
+        (None, Some(9), None, 0, vec![(9, SystemPrefix)]),
         (Some(6), None, None, 0, vec![(6, ChatPrefix)]),
         // Restored, at the prompt end, or beyond it: not exported.
         (Some(4), Some(3), Some(8), 4, vec![(8, SharedGrid)]),
         (Some(6), None, Some(4), 4, vec![(6, ChatPrefix)]),
-        (Some(10), None, Some(8), 0, vec![(8, SharedGrid)]),
-        (Some(99), None, Some(8), 0, vec![(8, SharedGrid)]),
-        (Some(10), None, Some(4), 4, vec![]),
-        (None, None, None, 0, vec![]),
+        (
+            Some(10),
+            None,
+            Some(8),
+            0,
+            vec![(8, SharedGrid), (9, PromptEnd)],
+        ),
+        (
+            Some(99),
+            None,
+            Some(8),
+            0,
+            vec![(8, SharedGrid), (9, PromptEnd)],
+        ),
+        (Some(10), None, Some(4), 4, vec![(9, PromptEnd)]),
+        (None, None, None, 9, vec![]),
     ] {
         assert_eq!(
             deferred_checkpoint_boundaries(
@@ -928,6 +1133,7 @@ fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
                     (system, SystemPrefix),
                     (shared, SharedGrid)
                 ],
+                prompt_end,
                 restored,
                 prompt,
                 0,
@@ -941,19 +1147,36 @@ fn deferred_checkpoints_keep_every_distinct_boundary_in_prompt_order() {
 #[cfg(test)]
 #[test]
 fn deferred_checkpoints_skip_boundaries_the_cache_would_not_record() {
-    use DeferredCheckpointKind::{ChatPrefix, SharedGrid, SystemPrefix};
+    use DeferredCheckpointKind::{ChatPrefix, PromptEnd, SharedGrid, SystemPrefix};
+    for (chat, system, shared, expected) in [
+        (
+            (Some(300), ChatPrefix),
+            (Some(40), SystemPrefix),
+            (Some(256), SharedGrid),
+            vec![(256, SharedGrid), (300, ChatPrefix)],
+        ),
+        (
+            (None, ChatPrefix),
+            (Some(40), SystemPrefix),
+            (Some(256), SharedGrid),
+            vec![(256, SharedGrid), (399, PromptEnd)],
+        ),
+    ] {
+        assert_eq!(
+            deferred_checkpoint_boundaries([chat, system, shared], 399, 0, 400, 256),
+            expected,
+            "{chat:?} {system:?} {shared:?}"
+        );
+    }
     assert_eq!(
         deferred_checkpoint_boundaries(
-            [
-                (Some(300), ChatPrefix),
-                (Some(40), SystemPrefix),
-                (Some(256), SharedGrid)
-            ],
+            [(None, ChatPrefix), (None, SystemPrefix), (None, SharedGrid)],
+            199,
             0,
-            400,
+            200,
             256,
         ),
-        vec![(256, SharedGrid), (300, ChatPrefix)]
+        vec![]
     );
 }
 
@@ -963,4 +1186,34 @@ fn deferred_exact_prefill_satisfies_the_recurrent_checkpoint_gate() {
     assert!(initial_recurrent_checkpoint_attempted(true, Some(42)));
     assert!(!initial_recurrent_checkpoint_attempted(true, None));
     assert!(initial_recurrent_checkpoint_attempted(false, None));
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_end_covered_by_export_or_restore() {
+    let prefill = [1, 2, 3, 4, 5, 6];
+    let chat = [1, 2, 3, 4];
+    for (candidate, restored, exported_chat, exported_prompt_end, expected) in [
+        (Some(chat.as_slice()), 0, true, false, true),
+        (Some(chat.as_slice()), 4, false, false, true),
+        (Some(chat.as_slice()), 6, false, false, true),
+        (Some(chat.as_slice()), 2, false, false, false),
+        (Some([1, 2, 9, 4].as_slice()), 4, false, false, false),
+        (None, 4, false, false, false),
+        (None, 0, false, true, true),
+        (None, prefill.len(), false, false, true),
+    ] {
+        assert_eq!(
+            prompt_end_covered(
+                candidate,
+                &prefill,
+                restored,
+                exported_chat,
+                exported_prompt_end
+            ),
+            expected,
+            "candidate {candidate:?} restored {restored} exported_chat {exported_chat} \
+             exported_prompt_end {exported_prompt_end}"
+        );
+    }
 }

@@ -67,11 +67,129 @@ impl Window {
 /// Blocks of a picked head the client recomputes.
 pub(crate) const BLOCKS_PER_PICK: usize = 2;
 
+/// Sparse top-K Lightning Indexer layout for a DSA attention op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseIndexer {
+    /// Layer that owns `q_input`, `w_input`, and `k_store` (equals
+    /// `AttentionLayout::layer` unless this layer shares an earlier layer's top-K).
+    pub indexer_layer: u32,
+    /// Maximum context positions selected per query (`indexer_top_k`).
+    pub top_k: u32,
+    /// Number of Lightning Indexer query heads.
+    pub n_head: usize,
+    /// Indexer key/query head dimension.
+    pub head_dim: usize,
+    /// Indexer query `q` among `indexer_layer`'s mixing inputs.
+    pub q_input: u32,
+    /// Pre-scaled indexer head weights `w` among `indexer_layer`'s mixing inputs.
+    pub w_input: u32,
+    /// Stored indexer keys `k` among `indexer_layer`'s stored rows.
+    pub k_store: u32,
+}
+
+impl SparseIndexer {
+    pub fn q_values(&self, mixing: &[TensorOpening]) -> Result<Vec<f32>> {
+        let q = opened_f32(mixing, MixingKind::Input, self.q_input, "indexer q")?;
+        let expected = self
+            .n_head
+            .checked_mul(self.head_dim)
+            .context("indexer q size overflows")?;
+        ensure_node!(
+            q.len() == expected,
+            "indexer q has {} values, expected {expected}",
+            q.len()
+        );
+        Ok(q)
+    }
+
+    pub fn w_values(&self, mixing: &[TensorOpening]) -> Result<Vec<f32>> {
+        let w = opened_f32(mixing, MixingKind::Input, self.w_input, "indexer weights")?;
+        ensure_node!(
+            w.len() == self.n_head,
+            "indexer weights has {} values, expected {}",
+            w.len(),
+            self.n_head
+        );
+        Ok(w)
+    }
+
+    pub fn key_row(&self, stored: &[(i32, &[u8])]) -> Result<Vec<f64>> {
+        let Some((ggml_type, bytes)) = stored.get(self.k_store as usize) else {
+            node_fault!("indexer stored row {} is missing", self.k_store);
+        };
+        let row = crate::cache_types::decode_row(*ggml_type, bytes)?;
+        ensure_node!(
+            row.len() == self.head_dim,
+            "indexer key row {} holds {} values, expected {}",
+            self.k_store,
+            row.len(),
+            self.head_dim
+        );
+        Ok(row)
+    }
+
+    /// Computes the Lightning Indexer score `sum_h w[h] * max(0, q[h] . k)` in f64.
+    pub fn score(&self, q: &[f32], w: &[f32], k: &[f64]) -> f64 {
+        let mut total = 0.0f64;
+        for (h, &weight) in w.iter().enumerate().take(self.n_head) {
+            let start = h * self.head_dim;
+            let dot: f64 = q[start..start + self.head_dim]
+                .iter()
+                .zip(k)
+                .map(|(&qv, &kv)| f64::from(qv) * kv)
+                .sum();
+            if dot > 0.0 {
+                total += dot * f64::from(weight);
+            }
+        }
+        total
+    }
+
+    /// Selects the top-K context positions for a query and returns
+    /// `(threshold, block_masks)` with one 64-position bitmask per block.
+    pub fn select_blocks(
+        &self,
+        q: &[f32],
+        w: &[f32],
+        indexer_keys: &[Vec<f64>],
+    ) -> (Option<f32>, Vec<u64>) {
+        let n = indexer_keys.len();
+        let n_blocks = blocks(n);
+        let top_k = usize::try_from(self.top_k).unwrap_or(usize::MAX);
+        if n <= top_k {
+            let mut masks = vec![0u64; n_blocks];
+            for (b, mask) in masks.iter_mut().enumerate() {
+                let len = (n - b * BLOCK_POSITIONS).min(BLOCK_POSITIONS);
+                *mask = if len == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << len) - 1
+                };
+            }
+            return (None, masks);
+        }
+        let mut scored: Vec<(f64, usize)> = indexer_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (self.score(q, w, k), i))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let threshold = scored[top_k - 1].0 as f32;
+        let mut masks = vec![0u64; n_blocks];
+        for &(_, idx) in &scored[..top_k] {
+            masks[idx / BLOCK_POSITIONS] |= 1u64 << (idx % BLOCK_POSITIONS);
+        }
+        (Some(threshold), masks)
+    }
+}
+
 /// One attention op of a layer as the graph computes it, by the indices
 /// of its values among the layer's committed tensors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttentionLayout {
     pub layer: u32,
+    /// Layer whose stored K/V rows this attention op reads (same as `layer` unless KV-shared).
+    pub kv_layer: u32,
     pub op: AttentionOp,
     /// q, among the layer's mixing inputs.
     pub q_input: u32,
@@ -81,9 +199,14 @@ pub struct AttentionLayout {
     /// The attention output, among the layer's mixing outputs.
     pub output: u32,
     /// A gate among the layer's mixing inputs that multiplies the
-    /// attention output, value by value, before it leaves the token-mixing
-    /// region; the committed output is the gated one.
+    /// attention output, value by value (or one scalar per head), before it
+    /// leaves the token-mixing region; the committed output is the gated one.
     pub output_gate: Option<u32>,
+    /// Per-token relative-position bias table among the layer's mixing inputs,
+    /// as `(mixing_input_index, bias_extent)`.
+    pub bias_table: Option<(u32, u32)>,
+    /// Sparse top-K Lightning Indexer descriptor, or `None` for dense attention.
+    pub sparse: Option<SparseIndexer>,
 }
 
 /// An attention op of a layer, or why the check cannot follow it.
@@ -155,6 +278,15 @@ impl AttentionLayout {
             .transpose()
     }
 
+    /// The per-token relative-position bias table at one position, or `None`.
+    pub fn bias_table_values(&self, mixing: &[TensorOpening]) -> Result<Option<Vec<f32>>> {
+        self.bias_table
+            .map(|(index, _)| {
+                opened_f32(mixing, MixingKind::Input, index, "the attention bias table")
+            })
+            .transpose()
+    }
+
     /// The K and V rows of one position from the layer's stored rows, by
     /// index, in their cache types. A row that is missing, of a type the
     /// auditor does not check, of another length than the layer's heads, or
@@ -173,10 +305,27 @@ impl AttentionLayout {
             );
             Ok(row)
         };
+        let key = read(self.k_store, op.n_head_kv * op.head_dim_k)?;
+        let value = if self.v_store == self.k_store {
+            ensure_node!(
+                op.head_dim_v <= op.head_dim_k,
+                "shared K/V store value head dim {} exceeds key head dim {}",
+                op.head_dim_v,
+                op.head_dim_k
+            );
+            let mut v = Vec::with_capacity(op.n_head_kv * op.head_dim_v);
+            for h in 0..op.n_head_kv {
+                let start = h * op.head_dim_k;
+                v.extend_from_slice(&key[start..start + op.head_dim_v]);
+            }
+            v
+        } else {
+            read(self.v_store, op.n_head_kv * op.head_dim_v)?
+        };
         Ok(ContextRow {
             position,
-            key: read(self.k_store, op.n_head_kv * op.head_dim_k)?,
-            value: read(self.v_store, op.n_head_kv * op.head_dim_v)?,
+            key,
+            value,
         })
     }
 }
@@ -215,6 +364,8 @@ pub struct AttentionOp {
     /// How the kernel rounds each head of q before its dot with K, or
     /// `None`.
     pub q_rounding: Option<Profile>,
+    /// Nonzero ALiBi max bias slope parameter (`-m_h * (pos_q - pos_k)`).
+    pub max_bias: f64,
 }
 
 /// Values in one block of a q rounding.
@@ -326,6 +477,22 @@ impl AttentionOp {
             self.softcap * (logit / self.softcap).tanh()
         }
     }
+
+    /// ALiBi slope `m_h` for query head `head` (matching `ggml_compute_forward_soft_max_f32`
+    /// and `ggml_compute_forward_flash_attn_ext_f16_one_chunk`).
+    pub(crate) fn alibi_slope(&self, head: usize) -> f64 {
+        if self.max_bias <= 0.0 {
+            return 1.0;
+        }
+        let n_head_log2 = 1u32 << (self.n_head as f64).log2().floor() as u32;
+        let m0 = 2.0f64.powf(-self.max_bias / f64::from(n_head_log2));
+        let m1 = 2.0f64.powf(-(self.max_bias / 2.0) / f64::from(n_head_log2));
+        if (head as u32) < n_head_log2 {
+            m0.powi(head as i32 + 1)
+        } else {
+            m1.powi(2 * (head as i32 - n_head_log2 as i32) + 1)
+        }
+    }
 }
 
 /// One attended position's K and V rows, all heads, dequantized from the
@@ -339,18 +506,57 @@ pub struct ContextRow {
 
 /// A block's partial for one head: the largest logit, the sum of
 /// `exp(logit - max)`, and the values weighted by those exponentials.
+#[cfg(test)]
 pub(crate) fn block_partial(
     op: &AttentionOp,
     head: usize,
     q: &[f32],
     rows: &[ContextRow],
 ) -> Result<Vec<f64>> {
+    let query_pos = rows.last().map_or(0, |r| r.position);
+    block_partial_at(op, head, query_pos, q, None, rows)
+}
+
+/// A block's partial for one head at `query_pos`, with optional relative-position
+/// `bias_table` (`(table_values, extent)`).
+pub(crate) fn block_partial_at(
+    op: &AttentionOp,
+    head: usize,
+    query_pos: u32,
+    q: &[f32],
+    bias_table: Option<(&[f32], u32)>,
+    rows: &[ContextRow],
+) -> Result<Vec<f64>> {
     let g = op.kv_head(head);
     let q = op.rounded_q(q, head)?;
+    let head_bias = bias_table
+        .map(|(table, extent)| {
+            let bins = usize::try_from(extent)?
+                .checked_add(1)
+                .context("attention bias extent overflows")?;
+            let slice = head_slice(table, head, bins).context("a bias table")?;
+            Ok::<_, anyhow::Error>((slice, extent))
+        })
+        .transpose()?;
+    let slope = op.alibi_slope(head);
     let mut logits = Vec::with_capacity(rows.len());
     for row in rows {
         let k = head_slice(&row.key, g, op.head_dim_k).context("a K row")?;
-        logits.push(op.logit(&q, k));
+        let mut logit = op.logit(&q, k);
+        let dist = query_pos.saturating_sub(row.position);
+        let mut mask = 0.0f64;
+        if op.max_bias > 0.0 {
+            mask -= f64::from(dist);
+        }
+        if let Some((bins, extent)) = head_bias {
+            let bin = dist.min(extent) as usize;
+            mask += f64::from(bins[bin]);
+        }
+        if op.max_bias > 0.0 {
+            mask *= slope;
+        }
+        logit += mask;
+        logits.push(logit);
     }
     let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let mut partial = vec![0.0; op.partial_len()];
@@ -368,15 +574,82 @@ pub(crate) fn block_partial(
 
 /// Every block's partial for one head, block after block, over `context`
 /// (the attended positions, in order).
+#[cfg(test)]
 pub(crate) fn head_partials(
     op: &AttentionOp,
     head: usize,
     q: &[f32],
     context: &[ContextRow],
 ) -> Result<Vec<f32>> {
+    let query_pos = context.last().map_or(0, |r| r.position);
+    head_partials_at(op, head, query_pos, q, None, context)
+}
+
+/// A block's partial for one head at `query_pos`, filtered by a 64-position
+/// selection bitmask `mask`. An empty mask produces an all-zero partial.
+pub(crate) fn block_partial_masked(
+    op: &AttentionOp,
+    head: usize,
+    query_pos: u32,
+    q: &[f32],
+    bias_table: Option<(&[f32], u32)>,
+    rows: &[ContextRow],
+    mask: u64,
+) -> Result<Vec<f64>> {
+    if mask == 0 {
+        return Ok(vec![0.0; op.partial_len()]);
+    }
+    let selected: Vec<ContextRow> = rows
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| (mask >> i) & 1 != 0)
+        .map(|(_, r)| r.clone())
+        .collect();
+    if selected.is_empty() {
+        return Ok(vec![0.0; op.partial_len()]);
+    }
+    block_partial_at(op, head, query_pos, q, bias_table, &selected)
+}
+
+/// Every block's partial for one head at `query_pos`, with per-block sparse
+/// selection bitmasks `masks` (one per 64-position block).
+pub(crate) fn head_partials_masked(
+    op: &AttentionOp,
+    head: usize,
+    query_pos: u32,
+    q: &[f32],
+    bias_table: Option<(&[f32], u32)>,
+    context: &[ContextRow],
+    masks: &[u64],
+) -> Result<Vec<f32>> {
+    let mut partials = Vec::with_capacity(blocks(context.len()) * op.partial_len());
+    for (block, &mask) in context.chunks(BLOCK_POSITIONS).zip(masks) {
+        partials.extend(
+            block_partial_masked(op, head, query_pos, q, bias_table, block, mask)?
+                .iter()
+                .map(|&x| x as f32),
+        );
+    }
+    Ok(partials)
+}
+
+/// Every block's partial for one head at `query_pos`, with optional
+/// relative-position `bias_table` (`(table_values, extent)`).
+pub(crate) fn head_partials_at(
+    op: &AttentionOp,
+    head: usize,
+    query_pos: u32,
+    q: &[f32],
+    bias_table: Option<(&[f32], u32)>,
+    context: &[ContextRow],
+) -> Result<Vec<f32>> {
     let mut partials = Vec::with_capacity(blocks(context.len()) * op.partial_len());
     for block in context.chunks(BLOCK_POSITIONS) {
-        partials.extend(block_partial(op, head, q, block)?.iter().map(|&x| x as f32));
+        partials.extend(
+            block_partial_at(op, head, query_pos, q, bias_table, block)?
+                .iter()
+                .map(|&x| x as f32),
+        );
     }
     Ok(partials)
 }

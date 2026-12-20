@@ -1,0 +1,895 @@
+From a156b53ed8515f9cf55bc3a0693ede33286fbb83 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Fri, 18 Dec 2026 17:44:13 -0600
+Subject: [PATCH] skippy: support DSA sparse top-K indexer receipts
+
+Generalize receipt KV-cache helpers to multi-cache memories (DSA,
+DSA-ISWA, non-pooled hybrid-idx), classify cross-layer IndexShare
+top-K selections, and emit Lightning Indexer descriptors on
+skippy_receipt_attention.
+---
+ include/skippy/receipts.h         |  11 +++
+ src/llama-graph.cpp               |   4 +-
+ src/skippy/receipts.cpp           |  90 ++++++++++----------
+ src/skippy/receipts_attention.cpp | 137 +++++++++++++++++++++++++++---
+ src/skippy/receipts_attention.h   |  10 +++
+ src/skippy/receipts_glue.cpp      |   6 +-
+ src/skippy/receipts_graph.cpp     |   3 +-
+ src/skippy/receipts_internal.h    |  46 ++++++----
+ src/skippy/receipts_layers.cpp    |  45 ++++++++++
+ src/skippy/receipts_readback.cpp  |  25 ++++--
+ src/skippy/receipts_state.cpp     | 126 ++++++++++++++++++++++-----
+ src/skippy/receipts_token_axis.h  |   1 +
+ 12 files changed, 395 insertions(+), 109 deletions(-)
+
+diff --git a/include/skippy/receipts.h b/include/skippy/receipts.h
+index 9a709582f..de8739cb9 100644
+--- a/include/skippy/receipts.h
++++ b/include/skippy/receipts.h
+@@ -201,6 +201,17 @@ struct skippy_receipt_attention {
+     float max_bias;
+     /** Layer whose stored K/V rows this attention op reads (same as `layer` unless KV-shared). */
+     int32_t kv_layer;
++    /** Nonzero: sparse top-K Lightning Indexer selects at most this many positions per query. */
++    int32_t sparse_top_k;
++    /** Layer whose Lightning Indexer owns q, weights, and stored keys (same as `layer` unless IndexShare), or -1. */
++    int32_t sparse_indexer_layer;
++    /** Number of Lightning Indexer query heads and key/query head dimension, or 0 for dense attention. */
++    int32_t sparse_n_head;
++    int32_t sparse_head_dim;
++    /** Indices of indexer q and pre-scaled weights among `sparse_indexer_layer`'s MIXING_INPUT values, and indexer K among its MIXING_STORED rows; or -1. */
++    int32_t sparse_q_input;
++    int32_t sparse_w_input;
++    int32_t sparse_k_store;
+ };
+ 
+ /**
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 84176f59e..7d706f393 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -919,7 +919,9 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
+         mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
+     }
+ 
+-    mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
++    if (self_attn_mask_lid.raw && self_attn_mask_lid.raw->buffer) {
++        mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
++    }
+ }
+ 
+ bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
+diff --git a/src/skippy/receipts.cpp b/src/skippy/receipts.cpp
+index 4d90afd43..e046a331c 100644
+--- a/src/skippy/receipts.cpp
++++ b/src/skippy/receipts.cpp
+@@ -57,7 +57,7 @@ bool skippy_receipt_stage_input(const skippy_model & model, ggml_type & type, in
+ 
+ namespace {
+ 
+-skippy_receipt_kv_pair receipt_kv_caches(llama_context * ctx) {
++skippy_receipt_kv_list receipt_kv_caches(llama_context * ctx) {
+     return skippy_receipt_attention_caches(ctx);
+ }
+ 
+@@ -73,17 +73,18 @@ enum skippy_status skippy_model_set_receipt_recorder(
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "model with a context is required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    const skippy_receipt_kv_pair kv = receipt_kv_caches(model->ctx);
++    const skippy_receipt_kv_list kv = receipt_kv_caches(model->ctx);
+     auto * const recr = dynamic_cast<llama_memory_recurrent *>(model->ctx->get_memory());
+     if (on_ubatch == nullptr && on_memory == nullptr) {
+         model->ctx->set_receipt_capture(nullptr);
+         model->receipt_recorder.reset();
+         if (kv) {
+-            kv.primary->receipt_memory_observer = nullptr;
+-            kv.primary->receipt_pin({});
+-            if (kv.secondary != nullptr) {
+-                kv.secondary->receipt_keep_swa_cells = false;
+-                kv.secondary->receipt_pin({});
++            kv.primary()->receipt_memory_observer = nullptr;
++            for (size_t i = 0; i < kv.count; ++i) {
++                kv.caches[i]->receipt_pin({});
++                if (i > 0) {
++                    kv.caches[i]->receipt_keep_swa_cells = false;
++                }
+             }
+         } else if (recr != nullptr) {
+             recr->receipt_memory_observer = nullptr;
+@@ -115,10 +116,10 @@ enum skippy_status skippy_model_set_receipt_recorder(
+         on_memory(user_data, &event);
+     };
+     if (kv) {
+-        if (kv.secondary != nullptr) {
+-            kv.secondary->receipt_keep_swa_cells = true;
++        for (size_t i = 1; i < kv.count; ++i) {
++            kv.caches[i]->receipt_keep_swa_cells = true;
+         }
+-        kv.primary->receipt_memory_observer = std::move(observer);
++        kv.primary()->receipt_memory_observer = std::move(observer);
+     } else if (recr != nullptr) {
+         recr->receipt_memory_observer = std::move(observer);
+     }
+@@ -216,7 +217,7 @@ enum skippy_status ensure_scratch(
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to create the receipt replay context");
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
+-    const skippy_receipt_kv_pair scratch_kv = receipt_kv_caches(scratch.ctx);
++    const skippy_receipt_kv_list scratch_kv = receipt_kv_caches(scratch.ctx);
+     if (!skippy_receipt_has_supported_memory(scratch.ctx)) {
+         // not kept: a later call would take it for a replay context
+         llama_free(scratch.ctx);
+@@ -232,15 +233,16 @@ enum skippy_status ensure_scratch(
+                 // mark advances, or hands the pages of its free chunks back, would wipe the seeded
+                 // rows at the first ubatch and leave the cells above the mark as they were allocated.
+                 // So the replay cache is zeroed once, here, and keeps its pages.
+-                scratch_kv.primary->clear_eagerly();
+-                if (scratch_kv.secondary != nullptr) {
+-                    scratch_kv.secondary->receipt_keep_swa_cells = true;
+-                    scratch_kv.secondary->clear_eagerly();
++                for (size_t i = 0; i < scratch_kv.count; ++i) {
++                    if (i > 0) {
++                        scratch_kv.caches[i]->receipt_keep_swa_cells = true;
++                    }
++                    scratch_kv.caches[i]->clear_eagerly();
+                 }
+             }
+             scratch.capture->windows =
+                     skippy_receipt_attention_windows(model->model, scratch.ctx->get_cparams().causal_attn);
+-            scratch.cells = scratch_kv ? scratch_kv.primary->get_size() : UINT32_MAX;
++            scratch.cells = scratch_kv ? scratch_kv.primary()->get_size() : UINT32_MAX;
+             scratch.ctx->set_receipt_capture(scratch.capture);
+             match_stage_outputs(model, scratch.ctx);
+         })) {
+@@ -300,7 +302,7 @@ std::string step_error(const skippy_model * model, const skippy_receipt_replay_s
+ enum skippy_status replay_decode(
+         skippy_model * model,
+         llama_context * ctx,
+-        const skippy_receipt_kv_pair & kv,
++        const skippy_receipt_kv_list & kv,
+         const skippy_receipt_replay_step & step,
+         skippy_error ** out_error) {
+     int32_t rc = 0;
+@@ -337,21 +339,17 @@ enum skippy_status replay_decode(
+             step.n_tokens, tokens.data(), nullptr, positions.data(), n_seq_id.data(), seq_ids.data(), logits.data(),
+         };
+         if (kv) {
+-            kv.primary->receipt_forced_cells.assign(step.cell, step.cell + n);
+-            kv.primary->receipt_forced_n_kv = step.n_kv;
+-            if (kv.secondary != nullptr) {
+-                kv.secondary->receipt_forced_cells.assign(step.cell, step.cell + n);
+-                kv.secondary->receipt_forced_n_kv = step.n_kv;
++            for (size_t i = 0; i < kv.count; ++i) {
++                kv.caches[i]->receipt_forced_cells.assign(step.cell, step.cell + n);
++                kv.caches[i]->receipt_forced_n_kv = step.n_kv;
+             }
+         }
+         rc = ctx->decode(batch, inputs);
+     });
+     if (kv) {
+-        kv.primary->receipt_forced_cells.clear();
+-        kv.primary->receipt_forced_n_kv = 0;
+-        if (kv.secondary != nullptr) {
+-            kv.secondary->receipt_forced_cells.clear();
+-            kv.secondary->receipt_forced_n_kv = 0;
++        for (size_t i = 0; i < kv.count; ++i) {
++            kv.caches[i]->receipt_forced_cells.clear();
++            kv.caches[i]->receipt_forced_n_kv = 0;
+         }
+     }
+     if (!contained) {
+@@ -430,7 +428,7 @@ enum skippy_status replay_receipt(
+         return status;
+     }
+     llama_context * ctx = scratch->ctx;
+-    const skippy_receipt_kv_pair kv = receipt_kv_caches(ctx);
++    const skippy_receipt_kv_list kv = receipt_kv_caches(ctx);
+     llama_memory_t memory = ctx->get_memory();
+     // checked before anything changes the cache: its operations assert on a
+     // sequence it does not hold
+@@ -568,7 +566,7 @@ enum skippy_status skippy_model_seed_receipt_replay(
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+     auto scratch = model->receipt_scratch;
+-    const skippy_receipt_kv_pair live = receipt_kv_caches(model->ctx);
++    const skippy_receipt_kv_list live = receipt_kv_caches(model->ctx);
+     if (!scratch || !skippy_receipt_has_supported_memory(model->ctx)) {
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "the model cannot replay receipts");
+         return SKIPPY_STATUS_UNSUPPORTED;
+@@ -591,14 +589,14 @@ enum skippy_status skippy_model_seed_receipt_replay(
+         std::vector<llama_pos> positions(pos, pos + n_seeded);
+         // the stage context may still be computing its last ubatch
+         model->ctx->synchronize();
+-        const skippy_receipt_kv_pair dst = receipt_kv_caches(scratch->ctx);
+-        if (!dst || (dst.secondary != nullptr) != (live.secondary != nullptr)) {
++        const skippy_receipt_kv_list dst = receipt_kv_caches(scratch->ctx);
++        if (!dst || dst.count != live.count) {
+             error = "the replay and stage KV cache layouts differ";
+             return;
+         }
+-        seeded = dst.primary->receipt_seed_from(*live.primary, seq, wanted, positions, error);
+-        if (seeded && dst.secondary != nullptr) {
+-            seeded = dst.secondary->receipt_seed_from(*live.secondary, seq, wanted, positions, error);
++        seeded = true;
++        for (size_t i = 0; i < live.count && seeded; ++i) {
++            seeded = dst.caches[i]->receipt_seed_from(*live.caches[i], seq, wanted, positions, error);
+         }
+     });
+     if (!contained) {
+@@ -666,7 +664,7 @@ enum skippy_status skippy_model_read_receipt_rows(
+                 "model, layer, a sequence of the context, cells and callback are required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    const skippy_receipt_kv_pair kv = receipt_kv_caches(model->ctx);
++    const skippy_receipt_kv_list kv = receipt_kv_caches(model->ctx);
+     if (!kv) {
+         if (skippy_receipt_has_supported_memory(model->ctx) && layer >= 0 &&
+                 layer < llama_model_n_layer(model->model)) {
+@@ -686,7 +684,7 @@ enum skippy_status skippy_model_read_receipt_rows(
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "receipts need a plain KV cache");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+-    const uint32_t kv_size = kv.primary->get_size();
++    const uint32_t kv_size = kv.primary()->get_size();
+     for (size_t j = 0; j < n_cells; ++j) {
+         if (cells[j] >= kv_size) {
+             skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "a cell past the end of the cache");
+@@ -694,7 +692,7 @@ enum skippy_status skippy_model_read_receipt_rows(
+         }
+     }
+     // the cache tensors hold the streams one after another
+-    const size_t first_row = static_cast<size_t>(kv.primary->get_stream(seq)) * kv_size;
++    const size_t first_row = static_cast<size_t>(kv.primary()->get_stream(seq)) * kv_size;
+     auto recorder = model->receipt_recorder.lock();
+     if (!recorder) {
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "the receipt recorder is not installed");
+@@ -805,7 +803,7 @@ enum skippy_status skippy_model_pin_receipt_cells(
+                 "model with a context, streams and cells are required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    const skippy_receipt_kv_pair kv = receipt_kv_caches(model->ctx);
++    const skippy_receipt_kv_list kv = receipt_kv_caches(model->ctx);
+     if (!kv) {
+         if (skippy_receipt_has_supported_memory(model->ctx)) {
+             return skippy_success(out_error);
+@@ -818,20 +816,20 @@ enum skippy_status skippy_model_pin_receipt_cells(
+     const bool contained = skippy_contain_native_failure(out_error, [&] {
+         std::vector<bool> pinned;
+         if (n_cells > 0) {
+-            pinned.assign(static_cast<size_t>(kv.primary->get_size()) * kv.primary->get_n_stream(), false);
++            pinned.assign(static_cast<size_t>(kv.primary()->get_size()) * kv.primary()->get_n_stream(), false);
+             for (size_t i = 0; i < n_cells; ++i) {
+-                if (streams[i] >= kv.primary->get_n_stream() || cells[i] >= kv.primary->get_size()) {
++                if (streams[i] >= kv.primary()->get_n_stream() || cells[i] >= kv.primary()->get_size()) {
+                     bounds_error = "cell " + std::to_string(cells[i]) + " of stream " +
+                             std::to_string(streams[i]) + " is outside the KV cache";
+                     return;
+                 }
+-                pinned[static_cast<size_t>(streams[i]) * kv.primary->get_size() + cells[i]] = true;
++                pinned[static_cast<size_t>(streams[i]) * kv.primary()->get_size() + cells[i]] = true;
+             }
+         }
+-        if (kv.secondary != nullptr) {
+-            kv.secondary->receipt_pin(pinned);
++        for (size_t i = 1; i < kv.count; ++i) {
++            kv.caches[i]->receipt_pin(pinned);
+         }
+-        kv.primary->receipt_pin(std::move(pinned));
++        kv.primary()->receipt_pin(std::move(pinned));
+     });
+     if (!contained) {
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+@@ -851,7 +849,7 @@ enum skippy_status skippy_model_receipt_kv_streams(
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "model with a context and an output are required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    const skippy_receipt_kv_pair kv = receipt_kv_caches(model->ctx);
++    const skippy_receipt_kv_list kv = receipt_kv_caches(model->ctx);
+     if (!kv) {
+         if (skippy_receipt_has_supported_memory(model->ctx)) {
+             *out_streams = 0;
+@@ -860,7 +858,7 @@ enum skippy_status skippy_model_receipt_kv_streams(
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "receipts need a plain KV cache");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+-    *out_streams = kv.primary->get_n_stream();
++    *out_streams = kv.primary()->get_n_stream();
+     return skippy_success(out_error);
+ }
+ 
+diff --git a/src/skippy/receipts_attention.cpp b/src/skippy/receipts_attention.cpp
+index 87b5c22f0..bc7e4f0d5 100644
+--- a/src/skippy/receipts_attention.cpp
++++ b/src/skippy/receipts_attention.cpp
+@@ -188,6 +188,126 @@ const ggml_tensor * dense_bias_table(const ggml_tensor * mask) {
+     return nullptr;
+ }
+ 
++const ggml_tensor * unwrap_mask_layout(const ggml_tensor * t) {
++    for (int hop = 0; t != nullptr && hop < 6; ++hop) {
++        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_CONT ||
++                t->op == GGML_OP_CPY || t->op == GGML_OP_UNARY) {
++            t = t->src[0] != nullptr ? t->src[0] : t->view_src;
++        } else {
++            break;
++        }
++    }
++    return t;
++}
++
++bool is_plain_mask(const ggml_tensor * mask) {
++    const ggml_tensor * base = unwrap_mask_layout(mask);
++    return base != nullptr && base->op == GGML_OP_NONE;
++}
++
++const ggml_tensor * unwrap_top_k_mask(const ggml_tensor * mask) {
++    const ggml_tensor * m = unwrap_mask_layout(mask);
++    if (m == nullptr) {
++        return nullptr;
++    }
++    if (m->op == GGML_OP_TOP_K_MASK) {
++        if (m->src[2] != nullptr || m->src[3] != nullptr || m->src[4] != nullptr) {
++            return nullptr;
++        }
++        return is_plain_mask(m->src[0]) ? m->src[1] : nullptr;
++    }
++    if (m->op == GGML_OP_ADD) {
++        for (int side = 0; side < 2; ++side) {
++            if (!is_plain_mask(m->src[side])) {
++                continue;
++            }
++            const ggml_tensor * b = unwrap_mask_layout(m->src[1 - side]);
++            if (b != nullptr && b->op == GGML_OP_SET_ROWS) {
++                const ggml_tensor * dst = unwrap_mask_layout(b->src[0]);
++                const ggml_tensor * val = unwrap_mask_layout(b->src[1]);
++                if (dst != nullptr && dst->op == GGML_OP_FILL && val != nullptr && val->op == GGML_OP_FILL) {
++                    return b->src[2];
++                }
++            }
++        }
++    }
++    return nullptr;
++}
++
++int32_t find_mixing_input_unwrapped(const skippy_receipt_layer_plan & plan, const ggml_tensor * t) {
++    for (int hop = 0; t != nullptr && hop < 5; ++hop) {
++        const int32_t idx = index_where(plan.mixing_inputs, [&](const ggml_tensor * x) { return x == t; });
++        if (idx >= 0) {
++            return idx;
++        }
++        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_CONT) {
++            t = t->src[0] != nullptr ? t->src[0] : t->view_src;
++        } else {
++            break;
++        }
++    }
++    return -1;
++}
++
++bool describe_sparse_mask(const ggml_tensor * mask, const skippy_receipt_layer_plan & plan,
++        const std::vector<skippy_receipt_layer_plan> & all_plans, const skippy_receipt_attention_window & window,
++        skippy_receipt_attention_op & op) {
++    if (window.sparse_top_k <= 0) {
++        return false;
++    }
++    const ggml_tensor * top_k = unwrap_mask_layout(unwrap_top_k_mask(mask));
++    if (top_k == nullptr || top_k->op != GGML_OP_TOP_K) {
++        return false;
++    }
++    const ggml_tensor * idx = unwrap_mask_layout(top_k->src[0]);
++    if (idx == nullptr || idx->op != GGML_OP_LIGHTNING_INDEXER) {
++        return false;
++    }
++    const ggml_tensor * idx_q = idx->src[0];
++    const ggml_tensor * idx_k = idx->src[1];
++    const ggml_tensor * idx_w = idx->src[2];
++    const ggml_tensor * idx_m = idx->src[3];
++    if (idx_q == nullptr || idx_k == nullptr || idx_w == nullptr || !is_plain_mask(idx_m)) {
++        return false;
++    }
++    if (top_k->ne[0] != std::min<int64_t>(idx->ne[0], window.sparse_top_k)) {
++        return false;
++    }
++    if (idx_q->ne[0] <= 0 || idx_q->ne[0] != idx_k->ne[0] || idx_q->ne[1] <= 0 ||
++            idx_q->ne[1] != idx_w->ne[0] || idx_k->ne[1] != 1 || idx_q->ne[3] != 1 || idx_w->ne[3] != 1) {
++        return false;
++    }
++    const auto [idx_layer, idx_k_store] = store_reading_any(plan, all_plans, idx_k);
++    if (idx_layer < 0 || idx_k_store < 0) {
++        return false;
++    }
++    const skippy_receipt_layer_plan * idx_plan = idx_layer == plan.layer ? &plan : nullptr;
++    if (idx_plan == nullptr) {
++        for (const auto & p : all_plans) {
++            if (p.layer == idx_layer) {
++                idx_plan = &p;
++                break;
++            }
++        }
++    }
++    if (idx_plan == nullptr) {
++        return false;
++    }
++    const int32_t q_input = find_mixing_input_unwrapped(*idx_plan, idx_q);
++    const int32_t w_input = find_mixing_input_unwrapped(*idx_plan, idx_w);
++    if (q_input < 0 || w_input < 0) {
++        return false;
++    }
++    op.sparse_top_k = window.sparse_top_k;
++    op.sparse_indexer_layer = idx_layer;
++    op.sparse_n_head = static_cast<int32_t>(idx_q->ne[1]);
++    op.sparse_head_dim = static_cast<int32_t>(idx_q->ne[0]);
++    op.sparse_q_input = q_input;
++    op.sparse_w_input = w_input;
++    op.sparse_k_store = idx_k_store;
++    return true;
++}
++
+ skippy_receipt_attention_op describe(ggml_cgraph * gf, const ggml_tensor * node, const skippy_receipt_layer_plan & plan,
+         const std::vector<skippy_receipt_layer_plan> & all_plans,
+         const skippy_receipt_attention_window & window, const constant_set & constants) {
+@@ -245,19 +365,7 @@ skippy_receipt_attention_op describe(ggml_cgraph * gf, const ggml_tensor * node,
+     const ggml_tensor * mask = node->src[3];
+     const ggml_tensor * bias = node->src[6] != nullptr ? node->src[6] : dense_bias_table(mask);
+     if (op.error.empty() && mask != nullptr && bias == nullptr) {
+-        const ggml_tensor * base = mask;
+-        for (int hop = 0; base != nullptr && hop < 6; ++hop) {
+-            if (base->op == GGML_OP_NONE) {
+-                break;
+-            }
+-            if (base->op == GGML_OP_VIEW || base->op == GGML_OP_RESHAPE || base->op == GGML_OP_CONT ||
+-                    base->op == GGML_OP_CPY || base->op == GGML_OP_UNARY) {
+-                base = base->src[0] != nullptr ? base->src[0] : base->view_src;
+-            } else {
+-                base = nullptr;
+-            }
+-        }
+-        if (base == nullptr || base->op != GGML_OP_NONE) {
++        if (!is_plain_mask(mask) && !describe_sparse_mask(mask, plan, all_plans, window, op)) {
+             op.error = "an attention mask the check cannot follow";
+         }
+     }
+@@ -297,6 +405,9 @@ std::vector<skippy_receipt_attention_window> skippy_receipt_attention_windows(co
+             }
+         } else {
+             window.kind = SKIPPY_RECEIPT_ATTENTION_CAUSAL;
++            if (hparams.indexer_top_k > 0 && hparams.indexer_kpool == 0 && !hparams.is_recr(il)) {
++                window.sparse_top_k = static_cast<int32_t>(hparams.indexer_top_k);
++            }
+         }
+     }
+     return windows;
+diff --git a/src/skippy/receipts_attention.h b/src/skippy/receipts_attention.h
+index 5b5b69831..416c6f1f8 100644
+--- a/src/skippy/receipts_attention.h
++++ b/src/skippy/receipts_attention.h
+@@ -23,6 +23,8 @@ struct llama_model;
+ struct skippy_receipt_attention_window {
+     int32_t kind = 0;
+     int32_t size = 0;
++    // Direct per-token Lightning Indexer top-K limit, or 0 for dense / non-DSA layers.
++    int32_t sparse_top_k = 0;
+ };
+ 
+ struct skippy_receipt_attention_op {
+@@ -61,6 +63,14 @@ struct skippy_receipt_attention_op {
+     float max_bias = 0.0f;
+     // layer whose stored K/V rows this op reads (equals `layer` unless KV-shared)
+     int32_t kv_layer = -1;
++    // sparse top-K Lightning Indexer fields (sparse_top_k == 0 for dense attention)
++    int32_t sparse_top_k = 0;
++    int32_t sparse_indexer_layer = -1;
++    int32_t sparse_n_head = 0;
++    int32_t sparse_head_dim = 0;
++    int32_t sparse_q_input = -1;
++    int32_t sparse_w_input = -1;
++    int32_t sparse_k_store = -1;
+     // why the check cannot follow the op; empty when it can
+     std::string error;
+ };
+diff --git a/src/skippy/receipts_glue.cpp b/src/skippy/receipts_glue.cpp
+index 349b66778..73aea2853 100644
+--- a/src/skippy/receipts_glue.cpp
++++ b/src/skippy/receipts_glue.cpp
+@@ -93,14 +93,14 @@ enum skippy_status ensure_context(skippy_model * model, skippy_receipt_eval_cont
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to create the receipt glue context");
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
+-    const skippy_receipt_kv_pair eval_kv = skippy_receipt_attention_caches(eval.ctx);
++    const skippy_receipt_kv_list eval_kv = skippy_receipt_attention_caches(eval.ctx);
+     if (!skippy_receipt_has_supported_memory(eval.ctx)) {
+         eval.release();
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "the glue context has no plain KV cache");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+-    if (eval_kv.secondary != nullptr) {
+-        eval_kv.secondary->receipt_keep_swa_cells = true;
++    for (size_t i = 1; i < eval_kv.count; ++i) {
++        eval_kv.caches[i]->receipt_keep_swa_cells = true;
+     }
+     if (!skippy_contain_native_failure(out_error, [&] {
+             eval.capture->windows = skippy_receipt_attention_windows(model->model, eval.ctx->get_cparams().causal_attn);
+diff --git a/src/skippy/receipts_graph.cpp b/src/skippy/receipts_graph.cpp
+index 8b1ae2024..2e4bf5e20 100644
+--- a/src/skippy/receipts_graph.cpp
++++ b/src/skippy/receipts_graph.cpp
+@@ -128,7 +128,8 @@ skippy_receipt_graph_facts graph_facts(const skippy_receipt_capture & capture, c
+             facts.output_indices.insert(binding.tensor);
+         } else if (name == "attention.key_indices" || name == "attention.value_indices" ||
+                    name == "attention.base.key_indices" || name == "attention.base.value_indices" ||
+-                   name == "attention.swa.key_indices" || name == "attention.swa.value_indices") {
++                   name == "attention.swa.key_indices" || name == "attention.swa.value_indices" ||
++                   name == "attention.dsa.mla.key_indices" || name == "attention.dsa.indexer.key_indices") {
+             facts.cell_indices.insert(binding.tensor);
+         } else if (selects_state(name)) {
+             facts.state_selectors.insert(binding.tensor);
+diff --git a/src/skippy/receipts_internal.h b/src/skippy/receipts_internal.h
+index 98ead9d0b..a5de93465 100644
+--- a/src/skippy/receipts_internal.h
++++ b/src/skippy/receipts_internal.h
+@@ -417,26 +417,40 @@ void skippy_receipt_state_event(skippy_receipt_capture & capture, const skippy_r
+ class llama_kv_cache;
+ class llama_kv_cache_context;
+ 
+-// The KV cache(s) of a context's memory: a single plain cache (directly or
+-// inside non-indexed hybrid memory), or a synchronized (base, SWA) pair from
+-// an ISWA cache (directly or inside hybrid-ISWA memory) whose two halves have
+-// the same cell capacity and stream count. Empty for any other memory.
+-struct skippy_receipt_kv_pair {
+-    llama_kv_cache * primary = nullptr;
+-    llama_kv_cache * secondary = nullptr;
+-
+-    explicit operator bool() const { return primary != nullptr; }
++// The KV cache(s) of a context's memory: one or more synchronized plain
++// caches (plain, ISWA, DSA, DSA+ISWA, hybrid, hybrid-ISWA, or direct
++// non-pooled hybrid-idx) whose halves share cell capacity and stream count.
++// Empty for any other memory.
++struct skippy_receipt_kv_list {
++    static constexpr size_t MAX = 4;
++    llama_kv_cache * caches[MAX] = {};
++    size_t count = 0;
++
++    llama_kv_cache * primary() const { return count > 0 ? caches[0] : nullptr; }
++    explicit operator bool() const { return count > 0; }
++    void push(llama_kv_cache * kv) {
++        if (kv != nullptr && count < MAX) {
++            caches[count++] = kv;
++        }
++    }
+ };
+ 
+-struct skippy_receipt_kv_context_pair {
+-    const llama_kv_cache_context * primary = nullptr;
+-    const llama_kv_cache_context * secondary = nullptr;
+-
+-    explicit operator bool() const { return primary != nullptr; }
++struct skippy_receipt_kv_context_list {
++    static constexpr size_t MAX = 4;
++    const llama_kv_cache_context * ctxs[MAX] = {};
++    size_t count = 0;
++
++    const llama_kv_cache_context * primary() const { return count > 0 ? ctxs[0] : nullptr; }
++    explicit operator bool() const { return count > 0; }
++    void push(const llama_kv_cache_context * ctx) {
++        if (ctx != nullptr && count < MAX) {
++            ctxs[count++] = ctx;
++        }
++    }
+ };
+ 
+-skippy_receipt_kv_pair skippy_receipt_attention_caches(llama_context * ctx);
+-skippy_receipt_kv_context_pair skippy_receipt_attention_contexts(const llama_memory_context_i * mctx);
++skippy_receipt_kv_list skippy_receipt_attention_caches(llama_context * ctx);
++skippy_receipt_kv_context_list skippy_receipt_attention_contexts(const llama_memory_context_i * mctx);
+ bool skippy_receipt_has_supported_memory(llama_context * ctx);
+ bool skippy_receipt_is_pure_recurrent_context(const llama_memory_context_i * mctx);
+ void skippy_receipt_collect_recurrent_storage(
+diff --git a/src/skippy/receipts_layers.cpp b/src/skippy/receipts_layers.cpp
+index 5ce66ddf4..1fbb88bf3 100644
+--- a/src/skippy/receipts_layers.cpp
++++ b/src/skippy/receipts_layers.cpp
+@@ -154,6 +154,46 @@ private:
+         return {value_class::opaque, AXIS_LOST, true};
+     }
+ 
++    // Whether `t` is a cross-layer DSA IndexShare selection (top_k or
++    // top_k_mask derived directly from a GGML_OP_LIGHTNING_INDEXER in an
++    // earlier layer). Such values stay opaque (never clean) so they can only
++    // feed a downstream attention mask, where receipts_attention verifies them.
++    static const ggml_tensor * unwrap_layout(const ggml_tensor * t) {
++        for (int hop = 0; t != nullptr && hop < 6; ++hop) {
++            if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_CONT ||
++                    t->op == GGML_OP_CPY || t->op == GGML_OP_UNARY) {
++                t = t->src[0] != nullptr ? t->src[0] : t->view_src;
++            } else {
++                break;
++            }
++        }
++        return t;
++    }
++
++    static bool is_shared_indexer_selection(const ggml_tensor * t) {
++        t = unwrap_layout(t);
++        if (t == nullptr) {
++            return false;
++        }
++        if (t->op == GGML_OP_TOP_K) {
++            const ggml_tensor * s = unwrap_layout(t->src[0]);
++            return s != nullptr && s->op == GGML_OP_LIGHTNING_INDEXER;
++        }
++        if (t->op == GGML_OP_TOP_K_MASK) {
++            return t->src[2] == nullptr && t->src[3] == nullptr && t->src[4] == nullptr &&
++                    is_shared_indexer_selection(t->src[1]);
++        }
++        if (t->op == GGML_OP_ADD) {
++            for (int side = 0; side < 2; ++side) {
++                const ggml_tensor * b = unwrap_layout(t->src[side]);
++                if (b != nullptr && b->op == GGML_OP_SET_ROWS && is_shared_indexer_selection(b->src[2])) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
+     // Resolves a node computed before this layer if it is pure per-token glue
+     // (no weights, no state, no token mixing) over earlier committed residuals.
+     value_info resolve_cross_node(const ggml_tensor * t) const {
+@@ -191,6 +231,11 @@ private:
+         if (out_v.cls == value_class::constant) {
+             return out_v;
+         }
++        if (is_shared_indexer_selection(t)) {
++            const value_info vi = {value_class::opaque, AXIS_LOST, false};
++            const_cast<classifier *>(this)->cross_cache_[t] = vi;
++            return vi;
++        }
+         // Only trace pure per-token glue ops (no weights, no state, no mixing ops).
+         if (mixes_tokens(t->op) || t->op == GGML_OP_SET_ROWS || t->op == GGML_OP_MUL_MAT_ID ||
+                 (t->op == GGML_OP_MUL_MAT && is_weight(t->src[0]))) {
+diff --git a/src/skippy/receipts_readback.cpp b/src/skippy/receipts_readback.cpp
+index db68f6736..fba9999bb 100644
+--- a/src/skippy/receipts_readback.cpp
++++ b/src/skippy/receipts_readback.cpp
+@@ -389,21 +389,21 @@ std::string describe(skippy_receipt_capture & capture, const llama_ubatch & ubat
+     if (ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.output == nullptr) {
+         return "the ubatch has no positions, sequences or output flags";
+     }
+-    const skippy_receipt_kv_context_pair kv = skippy_receipt_attention_contexts(mctx);
++    const skippy_receipt_kv_context_list kv = skippy_receipt_attention_contexts(mctx);
+     const uint32_t n = ubatch.n_tokens;
+     if (kv) {
+-        if (!kv.primary->get_receipt_cells(rec.cell, rec.row) || rec.cell.size() != n) {
++        if (!kv.primary()->get_receipt_cells(rec.cell, rec.row) || rec.cell.size() != n) {
+             return "receipts need a plain KV cache";
+         }
+-        if (kv.secondary != nullptr) {
+-            std::vector<uint32_t> swa_cell;
+-            std::vector<uint32_t> swa_row;
+-            if (!kv.secondary->get_receipt_cells(swa_cell, swa_row) || swa_cell != rec.cell || swa_row != rec.row ||
+-                    kv.secondary->get_n_kv() != kv.primary->get_n_kv()) {
+-                return "SWA and non-SWA KV caches have different cells";
++        for (size_t i = 1; i < kv.count; ++i) {
++            std::vector<uint32_t> other_cell;
++            std::vector<uint32_t> other_row;
++            if (!kv.ctxs[i]->get_receipt_cells(other_cell, other_row) || other_cell != rec.cell ||
++                    other_row != rec.row || kv.ctxs[i]->get_n_kv() != kv.primary()->get_n_kv()) {
++                return "KV caches of this memory have different cells";
+             }
+         }
+-        rec.n_kv = kv.primary->get_n_kv();
++        rec.n_kv = kv.primary()->get_n_kv();
+     } else if (skippy_receipt_is_pure_recurrent_context(mctx)) {
+         rec.cell.resize(n);
+         for (uint32_t i = 0; i < n; ++i) {
+@@ -557,6 +557,13 @@ std::vector<skippy_receipt_attention> attention_reports(skippy_receipt_capture &
+         report.bias_extent = op.bias_extent;
+         report.max_bias = op.max_bias;
+         report.kv_layer = op.kv_layer >= 0 ? op.kv_layer : op.layer;
++        report.sparse_top_k = op.sparse_top_k;
++        report.sparse_indexer_layer = op.sparse_indexer_layer;
++        report.sparse_n_head = op.sparse_n_head;
++        report.sparse_head_dim = op.sparse_head_dim;
++        report.sparse_q_input = op.sparse_q_input;
++        report.sparse_w_input = op.sparse_w_input;
++        report.sparse_k_store = op.sparse_k_store;
+         reports.push_back(report);
+     }
+     return reports;
+diff --git a/src/skippy/receipts_state.cpp b/src/skippy/receipts_state.cpp
+index eaabbf0e4..af16e9a37 100644
+--- a/src/skippy/receipts_state.cpp
++++ b/src/skippy/receipts_state.cpp
+@@ -18,6 +18,8 @@
+ #include "llama-context.h"
+ #include "llama-io.h"
+ #include "llama-kv-cache.h"
++#include "llama-kv-cache-dsa.h"
++#include "llama-kv-cache-dsa-iswa.h"
+ #include "llama-kv-cache-iswa.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-idx.h"
+@@ -135,56 +137,128 @@ std::shared_ptr<skippy_receipt_capture> installed_recorder(skippy_model * model,
+ 
+ }  // namespace
+ 
+-static skippy_receipt_kv_pair iswa_kv_pair(llama_kv_cache_iswa * iswa) {
+-    if (iswa == nullptr) {
++static bool kv_caches_aligned(const skippy_receipt_kv_list & list) {
++    if (!list) {
++        return false;
++    }
++    const uint32_t size = list.caches[0]->get_size();
++    const uint32_t streams = list.caches[0]->get_n_stream();
++    for (size_t i = 1; i < list.count; ++i) {
++        if (list.caches[i]->get_size() != size || list.caches[i]->get_n_stream() != streams) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static skippy_receipt_kv_list iswa_kv_list(llama_kv_cache_iswa * iswa) {
++    if (iswa == nullptr || iswa->get_base() == nullptr || iswa->get_swa() == nullptr) {
+         return {};
+     }
+-    llama_kv_cache * base = iswa->get_base();
+-    llama_kv_cache * swa = iswa->get_swa();
+-    if (base == nullptr || swa == nullptr || base->get_size() != swa->get_size() ||
+-            base->get_n_stream() != swa->get_n_stream()) {
++    skippy_receipt_kv_list list;
++    list.push(iswa->get_base());
++    list.push(iswa->get_swa());
++    return kv_caches_aligned(list) ? list : skippy_receipt_kv_list{};
++}
++
++static skippy_receipt_kv_list dsa_kv_list(llama_kv_cache_dsa * dsa, llama_kv_cache * extra = nullptr) {
++    if (dsa == nullptr || dsa->get_mla() == nullptr || dsa->get_lid() == nullptr) {
+         return {};
+     }
+-    return {base, swa};
++    skippy_receipt_kv_list list;
++    list.push(dsa->get_mla());
++    list.push(dsa->get_lid());
++    if (extra != nullptr) {
++        list.push(extra);
++    }
++    return kv_caches_aligned(list) ? list : skippy_receipt_kv_list{};
+ }
+ 
+-skippy_receipt_kv_pair skippy_receipt_attention_caches(llama_context * ctx) {
++skippy_receipt_kv_list skippy_receipt_attention_caches(llama_context * ctx) {
+     llama_memory_i * memory = ctx->get_memory();
+     if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) {
+-        return {kv, nullptr};
++        skippy_receipt_kv_list list;
++        list.push(kv);
++        return list;
+     }
+     if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory)) {
+-        return iswa_kv_pair(iswa);
++        return iswa_kv_list(iswa);
++    }
++    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
++        return dsa_kv_list(dsa);
++    }
++    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
++        if (dsa_iswa->get_swa() == nullptr) {
++            return {};
++        }
++        return dsa_kv_list(dsa_iswa->get_dsa(), dsa_iswa->get_swa());
+     }
+     if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
+-        if (idx->get_mem_idx() != nullptr) {
++        if (idx->get_kpool() > 0) {
+             return {};
+         }
++        skippy_receipt_kv_list list;
++        if (idx->get_mem_attn() == nullptr) {
++            return {};
++        }
++        list.push(idx->get_mem_attn());
++        if (idx->get_mem_idx() != nullptr) {
++            list.push(idx->get_mem_idx());
++        }
++        return kv_caches_aligned(list) ? list : skippy_receipt_kv_list{};
+     }
+     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+-        return {hybrid->get_mem_attn(), nullptr};
++        skippy_receipt_kv_list list;
++        list.push(hybrid->get_mem_attn());
++        return list;
+     }
+     if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
+-        return iswa_kv_pair(hybrid_iswa->get_mem_attn());
++        return iswa_kv_list(hybrid_iswa->get_mem_attn());
+     }
+     return {};
+ }
+ 
+-skippy_receipt_kv_context_pair skippy_receipt_attention_contexts(const llama_memory_context_i * mctx) {
++skippy_receipt_kv_context_list skippy_receipt_attention_contexts(const llama_memory_context_i * mctx) {
++    skippy_receipt_kv_context_list list;
+     if (const auto * kv = dynamic_cast<const llama_kv_cache_context *>(mctx)) {
+-        return {kv, nullptr};
++        list.push(kv);
++        return list;
+     }
+     if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa_context *>(mctx)) {
+-        return {iswa->get_base(), iswa->get_swa()};
++        list.push(iswa->get_base());
++        list.push(iswa->get_swa());
++        return list;
++    }
++    if (const auto * dsa = dynamic_cast<const llama_kv_cache_dsa_context *>(mctx)) {
++        list.push(dsa->get_mla());
++        list.push(dsa->get_lid());
++        return list;
++    }
++    if (const auto * dsa_iswa = dynamic_cast<const llama_kv_cache_dsa_iswa_context *>(mctx)) {
++        if (const auto * dsa = dsa_iswa->get_dsa()) {
++            list.push(dsa->get_mla());
++            list.push(dsa->get_lid());
++        }
++        list.push(dsa_iswa->get_swa());
++        return list;
++    }
++    if (const auto * hybrid_idx = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx)) {
++        list.push(hybrid_idx->get_attn());
++        if (const auto * idx = hybrid_idx->get_idx()) {
++            list.push(idx);
++        }
++        return list;
+     }
+     if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid_context *>(mctx)) {
+-        return {hybrid->get_attn(), nullptr};
++        list.push(hybrid->get_attn());
++        return list;
+     }
+     if (const auto * hybrid_iswa = dynamic_cast<const llama_memory_hybrid_iswa_context *>(mctx)) {
+-        const auto * attn = hybrid_iswa->get_attn();
+-        if (attn != nullptr) {
+-            return {attn->get_base(), attn->get_swa()};
++        if (const auto * attn = hybrid_iswa->get_attn()) {
++            list.push(attn->get_base());
++            list.push(attn->get_swa());
+         }
++        return list;
+     }
+     return {};
+ }
+@@ -253,6 +327,18 @@ void skippy_receipt_collect_kv_storage(
+     } else if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory)) {
+         collect_one_kv_storage(iswa->get_base(), out);
+         collect_one_kv_storage(iswa->get_swa(), out);
++    } else if (const auto * dsa = dynamic_cast<const llama_kv_cache_dsa *>(memory)) {
++        collect_one_kv_storage(dsa->get_mla(), out);
++        collect_one_kv_storage(dsa->get_lid(), out);
++    } else if (const auto * dsa_iswa = dynamic_cast<const llama_kv_cache_dsa_iswa *>(memory)) {
++        if (const auto * dsa = dsa_iswa->get_dsa()) {
++            collect_one_kv_storage(dsa->get_mla(), out);
++            collect_one_kv_storage(dsa->get_lid(), out);
++        }
++        collect_one_kv_storage(dsa_iswa->get_swa(), out);
++    } else if (const auto * hybrid_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory)) {
++        collect_one_kv_storage(hybrid_idx->get_mem_attn(), out);
++        collect_one_kv_storage(hybrid_idx->get_mem_idx(), out);
+     } else if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid *>(memory)) {
+         collect_one_kv_storage(hybrid->get_mem_attn(), out);
+     } else if (const auto * hybrid_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(memory)) {
+diff --git a/src/skippy/receipts_token_axis.h b/src/skippy/receipts_token_axis.h
+index 28f46a27e..6545ec1f2 100644
+--- a/src/skippy/receipts_token_axis.h
++++ b/src/skippy/receipts_token_axis.h
+@@ -37,6 +37,7 @@ inline bool mixes_tokens(ggml_op op) {
+         case GGML_OP_GATED_DELTA_NET:
+         case GGML_OP_GATED_DELTA_NET_AT:
+         case GGML_OP_LIGHTNING_INDEXER:
++        case GGML_OP_TOP_K_MASK:
+             return true;
+         default:
+             return false;
+-- 
+2.54.0
+

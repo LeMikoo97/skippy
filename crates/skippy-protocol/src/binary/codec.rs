@@ -585,48 +585,20 @@ fn read_stage_message_inner(
     };
     let chat_sampling_metadata = if (state.flags & super::state_flags::CHAT_SAMPLING_METADATA) != 0
     {
-        let declared_len = read_u32(&mut reader)?;
-        admit_frame_bytes(
+        Some(read_chat_sampling_metadata(
+            &mut reader,
             &frame_budget,
             &mut frame_used,
-            std::mem::size_of::<u32>() + declared_len as usize,
-            "chat sampling metadata length exceeds frame budget",
-        )?;
-        let len = checked_u32_len(
-            declared_len,
-            MAX_STAGE_CHAT_SAMPLING_METADATA_BYTES,
-            "chat sampling metadata length exceeds maximum",
-        )?;
-        let mut bytes = vec![0_u8; len];
-        reader.read_exact(&mut bytes)?;
-        Some(
-            String::from_utf8(bytes)
-                .map_err(|_| invalid_data("chat sampling metadata is not UTF-8"))?,
-        )
+        )?)
     } else {
         None
     };
     let trace_context = if (state.flags & super::state_flags::TRACE_CONTEXT) != 0 {
-        admit_frame_bytes(
+        Some(read_trace_context(
+            &mut reader,
             &frame_budget,
             &mut frame_used,
-            super::types::STAGE_TRACE_CONTEXT_WIRE_BYTES,
-            "trace context exceeds frame budget",
-        )?;
-        let mut raw = [0_u8; super::types::STAGE_TRACE_CONTEXT_WIRE_BYTES];
-        reader.read_exact(&mut raw)?;
-        let trace_bytes: [u8; 16] = raw[..16].try_into().expect("slice length is 16");
-        let span_bytes: [u8; 8] = raw[16..24].try_into().expect("slice length is 8");
-        if u128::from_be_bytes(trace_bytes) == 0 {
-            return Err(invalid_data("trace context trace_id must be non-zero"));
-        }
-        if u64::from_be_bytes(span_bytes) == 0 {
-            return Err(invalid_data("trace context span_id must be non-zero"));
-        }
-        Some(
-            super::types::StageTraceContext::new(trace_bytes, span_bytes, raw[24])
-                .ok_or_else(|| invalid_data("invalid trace context"))?,
-        )
+        )?)
     } else {
         None
     };
@@ -746,6 +718,53 @@ fn read_stage_message_inner(
         readout_tokens,
         raw_bytes: Vec::new(),
     })
+}
+
+fn read_chat_sampling_metadata(
+    reader: &mut impl Read,
+    frame_budget: &Option<usize>,
+    frame_used: &mut usize,
+) -> io::Result<String> {
+    let declared_len = read_u32(&mut *reader)?;
+    admit_frame_bytes(
+        frame_budget,
+        frame_used,
+        std::mem::size_of::<u32>() + declared_len as usize,
+        "chat sampling metadata length exceeds frame budget",
+    )?;
+    let len = checked_u32_len(
+        declared_len,
+        MAX_STAGE_CHAT_SAMPLING_METADATA_BYTES,
+        "chat sampling metadata length exceeds maximum",
+    )?;
+    let mut bytes = vec![0_u8; len];
+    reader.read_exact(&mut bytes)?;
+    String::from_utf8(bytes).map_err(|_| invalid_data("chat sampling metadata is not UTF-8"))
+}
+
+fn read_trace_context(
+    reader: &mut impl Read,
+    frame_budget: &Option<usize>,
+    frame_used: &mut usize,
+) -> io::Result<super::types::StageTraceContext> {
+    admit_frame_bytes(
+        frame_budget,
+        frame_used,
+        super::types::STAGE_TRACE_CONTEXT_WIRE_BYTES,
+        "trace context exceeds frame budget",
+    )?;
+    let mut raw = [0_u8; super::types::STAGE_TRACE_CONTEXT_WIRE_BYTES];
+    reader.read_exact(&mut raw)?;
+    let trace_bytes: [u8; 16] = raw[..16].try_into().expect("slice length is 16");
+    let span_bytes: [u8; 8] = raw[16..24].try_into().expect("slice length is 8");
+    if u128::from_be_bytes(trace_bytes) == 0 {
+        return Err(invalid_data("trace context trace_id must be non-zero"));
+    }
+    if u64::from_be_bytes(span_bytes) == 0 {
+        return Err(invalid_data("trace context span_id must be non-zero"));
+    }
+    super::types::StageTraceContext::new(trace_bytes, span_bytes, raw[24])
+        .ok_or_else(|| invalid_data("invalid trace context"))
 }
 
 fn validate_activation_frame_header(

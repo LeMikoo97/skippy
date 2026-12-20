@@ -278,21 +278,76 @@ pub(in crate::runner) fn run_binary_split(args: BinarySplitConfig) -> Result<Bin
     };
     let stage0 = StageModel::open(&stage0_resolution.path, &stage0_config)
         .context("failed to open stage 0")?;
-    let tokens = stage0
-        .tokenize(&args.prompt, true)
-        .context("failed to tokenize prompt")?;
-    let token_id = *tokens.first().context("prompt produced no tokens")?;
-    let mut session0 = stage0
-        .create_session()
-        .context("failed to create stage 0 session")?;
-    let (_boundary_prediction, boundary) = session0
-        .decode_step_frame(token_id, None, 0)
-        .context("stage 0 failed to produce activation frame")?;
-    if boundary.payload.is_empty() {
-        bail!("stage 0 produced an empty activation frame");
-    }
+    let (mut session0, token_id, boundary) = initial_stage0_decode(&stage0, &args.prompt)?;
     let activation_width = activation_width(&boundary)?;
 
+    let (_stage1, mut stream) = start_split_worker(&args, &runtime_plans, stage1_spec)?;
+    let request_id = 1;
+    let session_id = 1;
+    send_generation_config(&mut stream, request_id, session_id, 1)
+        .context("send binary generation config")?;
+    let message = binary_decode_message(BinaryDecodeMessageArgs {
+        token_id,
+        decode_step: 0,
+        source_stage_index: 0,
+        boundary: &boundary,
+        request_id,
+        session_id,
+    })?;
+    write_stage_message(&mut stream, &message).context("send binary decode")?;
+    let reply = recv_reply(&mut stream).context("receive binary prediction reply")?;
+    ensure_reply_kind(&reply, WireReplyKind::PredictedToken)?;
+    let native_mtp = native_mtp_sideband_report(&reply);
+    let (second_predicted_token, native_mtp_verification_compute_us) = if args
+        .native_mtp_verification
+    {
+        let verification_timer = Instant::now();
+        let (_boundary_prediction, second_boundary) = session0
+            .decode_step_frame(reply.predicted, None, 0)
+            .context("stage 0 failed to produce second activation frame")?;
+        let second_message = binary_decode_message(BinaryDecodeMessageArgs {
+            token_id: reply.predicted,
+            decode_step: 1,
+            source_stage_index: 0,
+            boundary: &second_boundary,
+            request_id,
+            session_id,
+        })?;
+        write_stage_message(&mut stream, &second_message).context("send second binary decode")?;
+        let second_reply =
+            recv_reply(&mut stream).context("receive second binary prediction reply")?;
+        ensure_reply_kind(&second_reply, WireReplyKind::PredictedToken)?;
+        (
+            Some(second_reply.predicted),
+            Some(elapsed_us(verification_timer)),
+        )
+    } else {
+        (None, None)
+    };
+    write_stage_message(&mut stream, &StageWireMessage::stop()).context("send binary stop")?;
+
+    Ok(BinarySplitResult {
+        token_id,
+        predicted_token: reply.predicted,
+        second_predicted_token,
+        native_mtp,
+        native_mtp_verification_compute_us,
+        activation_width,
+        boundary_producer_stage_index: boundary.desc.producer_stage_index,
+        boundary_layer_start: boundary.desc.layer_start,
+        boundary_layer_end: boundary.desc.layer_end,
+        boundary_token_count: boundary.desc.token_count,
+        boundary_payload_bytes: boundary.desc.payload_bytes,
+        boundary_wire_payload_bytes: message.activation.len(),
+        stage_models: vec![stage0_resolution.report, stage1_resolution.report],
+    })
+}
+
+fn start_split_worker(
+    args: &BinarySplitConfig,
+    runtime_plans: &[skippy_runtime::GgufStageRuntimePlan],
+    stage1_spec: PackageStageSpec,
+) -> Result<(crate::support::ChildGuard, std::net::TcpStream)> {
     let run_id = generate_run_id();
     let model_id = args.model_identity.model_id.clone();
     let config_path = temp_config_path_for(&run_id, "stage-1");
@@ -368,7 +423,7 @@ pub(in crate::runner) fn run_binary_split(args: BinarySplitConfig) -> Result<Bin
         .context("topology path is not valid UTF-8")?
         .to_string();
     let max_inflight = args.max_inflight.to_string();
-    let (_stage1, mut stream) =
+    let (stage1, stream) =
         spawn_stage_until_ready(args.stage1_bind_addr, args.startup_timeout_secs, || {
             let mut stage_command =
                 crate::stage_process::command(&args.stage_server_bin, args.startup_timeout_secs);
@@ -387,63 +442,29 @@ pub(in crate::runner) fn run_binary_split(args: BinarySplitConfig) -> Result<Bin
             stage_command
         })
         .context("stage 1 binary server did not become ready")?;
-    let request_id = 1;
-    let session_id = 1;
-    send_generation_config(&mut stream, request_id, session_id, 1)
-        .context("send binary generation config")?;
-    let message = binary_decode_message(BinaryDecodeMessageArgs {
-        token_id,
-        decode_step: 0,
-        source_stage_index: 0,
-        boundary: &boundary,
-        request_id,
-        session_id,
-    })?;
-    write_stage_message(&mut stream, &message).context("send binary decode")?;
-    let reply = recv_reply(&mut stream).context("receive binary prediction reply")?;
-    ensure_reply_kind(&reply, WireReplyKind::PredictedToken)?;
-    let native_mtp = native_mtp_sideband_report(&reply);
-    let (second_predicted_token, native_mtp_verification_compute_us) = if args
-        .native_mtp_verification
-    {
-        let verification_timer = Instant::now();
-        let (_boundary_prediction, second_boundary) = session0
-            .decode_step_frame(reply.predicted, None, 0)
-            .context("stage 0 failed to produce second activation frame")?;
-        let second_message = binary_decode_message(BinaryDecodeMessageArgs {
-            token_id: reply.predicted,
-            decode_step: 1,
-            source_stage_index: 0,
-            boundary: &second_boundary,
-            request_id,
-            session_id,
-        })?;
-        write_stage_message(&mut stream, &second_message).context("send second binary decode")?;
-        let second_reply =
-            recv_reply(&mut stream).context("receive second binary prediction reply")?;
-        ensure_reply_kind(&second_reply, WireReplyKind::PredictedToken)?;
-        (
-            Some(second_reply.predicted),
-            Some(elapsed_us(verification_timer)),
-        )
-    } else {
-        (None, None)
-    };
-    write_stage_message(&mut stream, &StageWireMessage::stop()).context("send binary stop")?;
+    Ok((stage1, stream))
+}
 
-    Ok(BinarySplitResult {
-        token_id,
-        predicted_token: reply.predicted,
-        second_predicted_token,
-        native_mtp,
-        native_mtp_verification_compute_us,
-        activation_width,
-        boundary_producer_stage_index: boundary.desc.producer_stage_index,
-        boundary_layer_start: boundary.desc.layer_start,
-        boundary_layer_end: boundary.desc.layer_end,
-        boundary_token_count: boundary.desc.token_count,
-        boundary_payload_bytes: boundary.desc.payload_bytes,
-        boundary_wire_payload_bytes: message.activation.len(),
-        stage_models: vec![stage0_resolution.report, stage1_resolution.report],
-    })
+pub(super) fn initial_stage0_decode(
+    stage0: &StageModel,
+    prompt: &str,
+) -> Result<(
+    skippy_runtime::StageSession,
+    i32,
+    skippy_runtime::ActivationFrame,
+)> {
+    let tokens = stage0
+        .tokenize(prompt, true)
+        .context("failed to tokenize prompt")?;
+    let token_id = *tokens.first().context("prompt produced no tokens")?;
+    let mut session0 = stage0
+        .create_session()
+        .context("failed to create stage 0 session")?;
+    let (_boundary_prediction, boundary) = session0
+        .decode_step_frame(token_id, None, 0)
+        .context("stage 0 failed to produce activation frame")?;
+    if boundary.payload.is_empty() {
+        bail!("stage 0 produced an empty activation frame");
+    }
+    Ok((session0, token_id, boundary))
 }

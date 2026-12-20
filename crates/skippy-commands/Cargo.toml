@@ -46,3 +46,6 @@ tokio = { version = "1", features = ["rt", "time", "macros", "fs"] }
 [dev-dependencies]
 serial_test = "4"
 tempfile = "3"
+
+[lints]
+workspace = true

@@ -745,41 +745,28 @@ pub struct SamplingConfig {
     pub indexed_draw: bool,
 }
 
-/// Reasoning-token limit resolved after the prompt establishes the effective
-/// output allowance. Explicit token counts are only bounded by the overall
-/// generation/context limit; semantic and fallback levels reserve half of the
-/// output allowance for the visible answer.
+/// Reasoning-token cap for the sampler.
+///
+/// The budget counts reasoning tokens in each reasoning block. It does not
+/// depend on the output allowance or on any client-facing effort level: the
+/// overall generation/context limit still ends the turn, and an operator or
+/// request chooses the cap itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReasoningBudget {
+    /// No cap: reasoning runs until the model ends it or the turn ends.
     #[default]
     Unrestricted,
+    /// Force the end of reasoning after this many reasoning tokens. Zero
+    /// forces it immediately, which is how a disabled budget reaches the
+    /// sampler.
     Explicit(u32),
-    Capped(u32),
-    Resolved(i32),
 }
 
 impl ReasoningBudget {
-    pub fn resolve_for_output(&mut self, max_output_tokens: usize) {
-        let resolved = match *self {
-            Self::Unrestricted => -1,
-            Self::Explicit(tokens) => i32::try_from(tokens).unwrap_or(i32::MAX),
-            Self::Capped(tokens) => {
-                let reserved = max_output_tokens / 2;
-                i32::try_from((tokens as usize).min(reserved)).unwrap_or(i32::MAX)
-            }
-            Self::Resolved(tokens) => tokens,
-        };
-        *self = Self::Resolved(resolved);
-    }
-
     fn native_tokens(self) -> Result<i32> {
         match self {
             Self::Unrestricted => Ok(-1),
             Self::Explicit(tokens) => Ok(i32::try_from(tokens).unwrap_or(i32::MAX)),
-            Self::Resolved(tokens) => Ok(tokens),
-            Self::Capped(_) => Err(anyhow!(
-                "reasoning budget must be resolved against the output limit before sampling"
-            )),
         }
     }
 }
@@ -861,11 +848,6 @@ impl SamplingConfig {
         self.penalty_last_n = penalty_window(self.penalty_last_n).min(limit);
         self.dry.penalty_last_n = penalty_window(self.dry.penalty_last_n).min(limit);
         self
-    }
-
-    pub fn resolve_reasoning_budget(&mut self, max_output_tokens: u32) {
-        self.reasoning_budget
-            .resolve_for_output(max_output_tokens as usize);
     }
 
     pub(crate) fn as_raw(&self) -> Result<RawSamplingConfig> {
@@ -1476,34 +1458,12 @@ mod kv_page_descriptor_tests {
     }
 
     #[test]
-    fn reasoning_budget_resolution_distinguishes_explicit_levels_and_unrestricted() {
-        let mut explicit = ReasoningBudget::Explicit(8_192);
-        explicit.resolve_for_output(4_096);
-        assert_eq!(explicit, ReasoningBudget::Resolved(8_192));
-
-        let mut semantic = ReasoningBudget::Capped(8_192);
-        semantic.resolve_for_output(4_096);
-        assert_eq!(semantic, ReasoningBudget::Resolved(2_048));
-
-        let mut small_fallback = ReasoningBudget::Capped(4_096);
-        small_fallback.resolve_for_output(31);
-        assert_eq!(small_fallback, ReasoningBudget::Resolved(15));
-
-        let mut disabled = ReasoningBudget::Explicit(0);
-        disabled.resolve_for_output(8_192);
-        assert_eq!(disabled, ReasoningBudget::Resolved(0));
-
-        let mut unrestricted = ReasoningBudget::Unrestricted;
-        unrestricted.resolve_for_output(8_192);
-        assert_eq!(unrestricted, ReasoningBudget::Resolved(-1));
-    }
-
-    #[test]
-    fn resolved_reasoning_budget_reaches_native_sampling_abi() {
+    fn reasoning_budget_reaches_native_sampling_abi() {
         for (budget, expected) in [
-            (ReasoningBudget::Resolved(-1), -1),
-            (ReasoningBudget::Resolved(0), 0),
-            (ReasoningBudget::Resolved(1_024), 1_024),
+            (ReasoningBudget::Unrestricted, -1),
+            (ReasoningBudget::Explicit(0), 0),
+            (ReasoningBudget::Explicit(1_024), 1_024),
+            (ReasoningBudget::Explicit(8_192), 8_192),
         ] {
             let raw = SamplingConfig {
                 reasoning_budget: budget,

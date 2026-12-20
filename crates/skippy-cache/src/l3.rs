@@ -60,7 +60,7 @@ const ROOT_LOCK_FILE: &str = ".owner.lock";
 /// 64-row window. Evicting exactly to the cap means a full cache pays that on
 /// every commit; leaving headroom amortises it over the writes that fill the
 /// headroom back up.
-const EVICTION_LOW_WATER_PERCENT: u64 = 85;
+const EVICTION_LOW_WATER_PERCENT: u64 = skippy_protocol::LowWaterPercent::DEFAULT.get() as u64;
 /// On-disk format version stamped into every manifest. A released change to
 /// the layout bumps this and makes older entries misses, never migrations.
 ///
@@ -1988,7 +1988,7 @@ impl HandoffSegmentStore {
     /// already-absent manifest. `count_eviction` moves the removal counter
     /// that telemetry publishes as budget evictions; an operator clear passes
     /// false because nothing about pool pressure selected the record.
-    fn remove_manifest_if_unpinned(
+    pub(super) fn remove_manifest_if_unpinned(
         &self,
         key: &str,
         context: &str,
@@ -2028,6 +2028,7 @@ impl HandoffSegmentStore {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
+        let _admission = self.lock_admission();
         self.invalidate_usage();
         self.invalidate_model_usage();
         let mut removed = Vec::new();
@@ -2295,6 +2296,7 @@ impl HandoffSegmentStore {
     }
 
     fn clear_model_inner(&self, model_identity: Option<&str>) -> Result<u64> {
+        let _admission = self.lock_admission();
         // Files are about to be removed or rewritten in bulk.
         self.invalidate_usage();
         self.invalidate_model_usage();

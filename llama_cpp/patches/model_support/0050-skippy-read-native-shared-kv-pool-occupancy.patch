@@ -1,0 +1,62 @@
+From: MeshLLM Contributors <meshllm@users.noreply.github.com>
+Subject: [PATCH] skippy: read native shared KV pool occupancy
+
+diff --git a/include/skippy/state.h b/include/skippy/state.h
+index 4447d35fc..60f7a2a98 100644
+--- a/include/skippy/state.h
++++ b/include/skippy/state.h
+@@ -33,6 +33,13 @@ LLAMA_API uint32_t skippy_model_memory_cache_capabilities(const struct skippy_mo
+ /** @brief Cells in the model's KV pool, the capacity admission shares among its lanes; 0 before a context exists. */
+ LLAMA_API uint32_t skippy_model_kv_pool_cells(const struct skippy_model * model);
+ 
++/** @brief Reads aggregate used and total cells across the model's unified attention pools.
++ * Includes resident prefixes. Returns false when no shared attention pool is available.
++ * Serialize this read with any operation that mutates the model's attention memory.
++ */
++LLAMA_API bool skippy_model_shared_kv_usage(
++        const struct skippy_model * model, uint64_t * used, uint64_t * total);
++
+ /**
+  * @brief Keeps freed recurrent checkpoint buffers for later saves, up to `max_bytes`, and allocates all of them now.
+  *
+diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
+index 3cc2dcf1a..3a2d38d55 100644
+--- a/src/skippy/state_memory.cpp
++++ b/src/skippy/state_memory.cpp
+@@ -170,6 +170,36 @@ extern "C" uint32_t skippy_model_kv_pool_cells(const skippy_model * model) {
+     return model && model->ctx ? model->ctx->n_ctx() : 0;
+ }
+ 
++extern "C" bool skippy_model_shared_kv_usage(
++        const skippy_model * model, uint64_t * used, uint64_t * total) {
++    if (!model || !model->ctx || !model->ctx->get_cparams().kv_unified || !used || !total) {
++        return false;
++    }
++    try {
++        uint64_t used_cells = 0;
++        uint64_t total_cells = 0;
++        for (const auto * cache : skippy_memory_attention_caches(model->ctx->get_memory())) {
++            // Composite attention can allocate a bookkeeping tier with no KV layers.
++            if (cache->get_size() == 0 || cache->get_layer_ids().empty()) {
++                continue;
++            }
++            if (cache->get_n_stream() != 1) {
++                return false;
++            }
++            used_cells += cache->get_used_cells();
++            total_cells += cache->get_size();
++        }
++        if (total_cells == 0) {
++            return false;
++        }
++        *used = used_cells;
++        *total = total_cells;
++        return true;
++    } catch (...) {
++        return false;
++    }
++}
++
+ extern "C" uint32_t skippy_model_memory_cache_capabilities(const skippy_model * model) {
+     uint32_t capabilities = model && model->ctx
+             ? model->ctx->admit_skippy_cache_capabilities(

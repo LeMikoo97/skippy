@@ -45,6 +45,7 @@ impl StageOpenAiBackend {
                 let decoder_start = runtime
                     .encode_prompt(&session_id, prompt_token_ids)
                     .map_err(openai_backend_error)?;
+                runtime.refresh_shared_kv_usage();
                 let prompt_ms = prompt_started.elapsed().as_secs_f64() * 1_000.0;
                 let predicted_started = Instant::now();
                 if max_tokens > 0 {
@@ -59,6 +60,7 @@ impl StageOpenAiBackend {
                         .map_err(openai_backend_error)?
                         .0;
                     for generated in 0..max_tokens {
+                        runtime.refresh_shared_kv_usage();
                         if cancellation
                             .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
                         {

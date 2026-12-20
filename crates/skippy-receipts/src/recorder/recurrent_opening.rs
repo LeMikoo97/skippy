@@ -53,10 +53,11 @@ pub(super) fn region_plan(
     layers: &Range<u32>,
     state_layers: &BTreeSet<u32>,
 ) -> Result<Option<RegionPlan>> {
-    let Some(pick) = picks
-        .iter()
-        .find(|p| layers.contains(&p.layer) && state_layers.contains(&p.layer))
-    else {
+    let Some(pick) = picks.iter().find(|p| {
+        p.position >= turn.position_start
+            && layers.contains(&p.layer)
+            && state_layers.contains(&p.layer)
+    }) else {
         return Ok(None);
     };
     let step = computing_step(written, pick.position)?;

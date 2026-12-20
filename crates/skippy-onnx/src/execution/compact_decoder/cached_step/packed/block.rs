@@ -143,13 +143,7 @@ pub(in crate::execution::compact_decoder::cached_step) fn assemble(
     let steps = config.steps.get();
     let source = fs::read_to_string(&export.mil).context("read append-only decoder MIL")?;
     let flat = mil::flat(&source)?;
-    ensure!(
-        flat.inputs.keys().copied().collect::<BTreeSet<_>>()
-            == body.input_names.values().map(String::as_str).collect()
-            && flat.outputs.iter().copied().collect::<BTreeSet<_>>()
-                == body.output_names.values().map(String::as_str).collect(),
-        "device decoder does not match the guarded body boundary"
-    );
+    validate_decoder_boundary(&flat, body)?;
     let alias = |semantic: &str| -> Result<(&str, &[usize])> {
         let name = body
             .input_names
@@ -241,41 +235,24 @@ pub(in crate::execution::compact_decoder::cached_step) fn assemble(
         .parent()
         .context("missing exported body directory")?
         .join("weights/weight.bin");
-    if config.compress_body {
-        let count = weights::pack_expanded(
-            &flat,
-            columns,
-            &original,
-            &weights.join("decoder-packed.bin"),
-            &mut writer,
-            &mut shared,
-        )?;
-        ensure!(
-            count > 0,
-            "decoder has no eligible expanded projection matrices"
-        );
-        tracing::debug!(target: "mesh_onnx::device_block", count, "packed expanded decoder matrices");
-    }
+    pack_weights(
+        &flat,
+        columns,
+        &original,
+        &weights,
+        &mut writer,
+        &mut shared,
+        config.compress_body,
+    )?;
     let full_scores = output(logits, &[1, 1, body.vocabulary])?;
-    let (scores_output, verifier, score_branch) = match config.scoring {
-        #[cfg(test)]
-        Scoring::ExplicitTokens => (full_scores, None, false),
-        Scoring::Verify {
-            allowed,
-            eos,
-            score_branch,
-        } => {
-            let hidden = rescore::tied_projection(body, &flat.ops, full_scores)?;
-            let verifier = head::Head::new(
-                &mut writer,
-                &weights.join("verifier.bin"),
-                &body.token_table,
-                allowed,
-                eos,
-            )?;
-            (hidden, Some(verifier), score_branch)
-        }
-    };
+    let (scores_output, verifier, score_branch) = prepare_scoring(
+        &mut writer,
+        &weights,
+        body,
+        &flat.ops,
+        full_scores,
+        config.scoring,
+    )?;
     let fixed = |inputs: &mut Vec<_>, index| {
         let mut ports = BTreeMap::from([
             (
@@ -334,11 +311,130 @@ pub(in crate::execution::compact_decoder::cached_step) fn assemble(
             scores.push(state);
         }
     }
-    let score_names = scores.iter().map(String::as_str);
-    let mut outputs = if let Some(verifier) = &verifier {
-        let states = concat(&mut writer, score_names, &[steps, columns], 0);
-        let verification = verifier.verify(&mut writer, &states, steps, false)?;
-        let exact = pair(&mut writer, &verification.choice, steps);
+    let outputs = emit_outputs(
+        &mut writer,
+        body,
+        manifest,
+        &banks,
+        verifier.as_ref(),
+        BlockScores {
+            states: scores,
+            proposed,
+            score_branch,
+        },
+    )?;
+
+    fs::copy(original, weights.join("weight.bin"))?;
+    write_program(
+        &directory.path().join("model.mil"),
+        &flat.header,
+        writer,
+        &inputs,
+        &outputs,
+    )?;
+    Ok(Artifact {
+        directory,
+        inputs,
+        outputs,
+    })
+}
+
+fn validate_decoder_boundary(flat: &mil::Flat<'_>, body: &body::Body) -> Result<()> {
+    ensure!(
+        flat.inputs.keys().copied().collect::<BTreeSet<_>>()
+            == body.input_names.values().map(String::as_str).collect()
+            && flat.outputs.iter().copied().collect::<BTreeSet<_>>()
+                == body.output_names.values().map(String::as_str).collect(),
+        "device decoder does not match the guarded body boundary"
+    );
+    Ok(())
+}
+
+fn pack_weights<'a>(
+    flat: &mil::Flat<'a>,
+    columns: usize,
+    original: &Path,
+    weights: &Path,
+    writer: &mut Writer,
+    shared: &mut BTreeMap<&'a str, String>,
+    compress: bool,
+) -> Result<()> {
+    if compress {
+        let count = weights::pack_expanded(
+            flat,
+            columns,
+            original,
+            &weights.join("decoder-packed.bin"),
+            writer,
+            shared,
+        )?;
+        ensure!(
+            count > 0,
+            "decoder has no eligible expanded projection matrices"
+        );
+        tracing::debug!(target: "mesh_onnx::device_block", count, "packed expanded decoder matrices");
+    }
+    Ok(())
+}
+
+fn prepare_scoring<'a>(
+    writer: &mut Writer,
+    weights: &Path,
+    body: &body::Body,
+    ops: &[mil::Op<'a>],
+    full_scores: &'a str,
+    scoring: Scoring<'_>,
+) -> Result<(&'a str, Option<head::Head>, bool)> {
+    let prepared = match scoring {
+        #[cfg(test)]
+        Scoring::ExplicitTokens => (full_scores, None, false),
+        Scoring::Verify {
+            allowed,
+            eos,
+            score_branch,
+        } => {
+            let hidden = rescore::tied_projection(body, ops, full_scores)?;
+            let verifier = head::Head::new(
+                writer,
+                &weights.join("verifier.bin"),
+                &body.token_table,
+                allowed,
+                eos,
+            )?;
+            (hidden, Some(verifier), score_branch)
+        }
+    };
+    Ok(prepared)
+}
+
+struct BlockScores {
+    states: Vec<String>,
+    proposed: Vec<String>,
+    score_branch: bool,
+}
+
+fn emit_outputs(
+    writer: &mut Writer,
+    body: &body::Body,
+    manifest: &Manifest,
+    banks: &[Bank<'_>],
+    verifier: Option<&head::Head>,
+    scores: BlockScores,
+) -> Result<Vec<Port<()>>> {
+    let BlockScores {
+        states,
+        mut proposed,
+        score_branch,
+    } = scores;
+    let steps = states.len();
+    let columns = body.token_table.columns;
+    let vocabulary = body.vocabulary;
+    let [_, heads, _, depth] = manifest.cache_shape;
+    let score_names = states.iter().map(String::as_str);
+    let mut outputs = if let Some(verifier) = verifier {
+        let states = concat(writer, score_names, &[steps, columns], 0);
+        let verification = verifier.verify(writer, &states, steps, false)?;
+        let exact = pair(writer, &verification.choice, steps);
         let draft = if steps == 1 {
             // Use a distinct output binding for the identical serial choice.
             writer.emit(&tensor("fp16", &[1, 2]), "identity", &[("x", &exact)])
@@ -351,12 +447,7 @@ pub(in crate::execution::compact_decoder::cached_step) fn assemble(
                 &[("x", &exact), ("begin", &begin), ("size", &size)],
             );
             proposed.push(last);
-            concat(
-                &mut writer,
-                proposed.iter().map(String::as_str),
-                &[steps, 2],
-                0,
-            )
+            concat(writer, proposed.iter().map(String::as_str), &[steps, 2], 0)
         };
         let mut output = vec![
             result_port(exact, [steps, 2]),
@@ -368,21 +459,27 @@ pub(in crate::execution::compact_decoder::cached_step) fn assemble(
         }
         output
     } else {
-        let shape = [1, steps, body.vocabulary];
-        vec![result_port(
-            concat(&mut writer, score_names, &shape, 1),
-            shape,
-        )]
+        let shape = [1, steps, vocabulary];
+        vec![result_port(concat(writer, score_names, &shape, 1), shape)]
     };
     for bank in banks {
         let shape = vec![1, heads, steps, depth];
-        let name = concat(&mut writer, bank.rows.iter().map(String::as_str), &shape, 2);
+        let name = concat(writer, bank.rows.iter().map(String::as_str), &shape, 2);
         outputs.push(result_port(name, shape));
     }
 
-    fs::copy(original, weights.join("weight.bin"))?;
-    let mut file = BufWriter::new(fs::File::create(directory.path().join("model.mil"))?);
-    for line in &flat.header {
+    Ok(outputs)
+}
+
+fn write_program(
+    path: &Path,
+    header: &[&str],
+    writer: Writer,
+    inputs: &[Port<Input>],
+    outputs: &[Port<()>],
+) -> Result<()> {
+    let mut file = BufWriter::new(fs::File::create(path)?);
+    for line in header {
         writeln!(file, "{line}")?;
     }
     let signature = inputs
@@ -399,11 +496,7 @@ pub(in crate::execution::compact_decoder::cached_step) fn assemble(
         .join(", ");
     writeln!(file, "}} -> ({results});\n}}")?;
     file.flush()?;
-    Ok(Artifact {
-        directory,
-        inputs,
-        outputs,
-    })
+    Ok(())
 }
 
 fn result_port(name: String, shape: impl Into<Vec<usize>>) -> Port<()> {

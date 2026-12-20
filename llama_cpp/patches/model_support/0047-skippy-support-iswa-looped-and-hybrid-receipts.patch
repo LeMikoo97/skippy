@@ -1,0 +1,2332 @@
+From a5219522631e79fc5f011182d99202dbbdc22a35 Mon Sep 17 00:00:00 2001
+From: Skippy Contributors <dev@skippy.local>
+Date: Fri, 18 Dec 2026 21:00:00 +0000
+Subject: [PATCH] skippy: support ISWA, looped, and hybrid-recurrent receipts
+
+Extend receipt recording, replay, and auditing to cover:
+- ISWA and hybrid-ISWA KV caches (retain SWA cells for receipt reads
+  and route cache row reads and cell layout across base and SWA),
+- looped trunks and cross-layer residual inputs (re-anchor pass
+  restarts, commit cross-layer residuals, map visits to cache slots,
+  and add skippy_model_open_for_receipt_audit with graph pruning),
+- attention relative-position bias tables, ALiBi max_bias, per-head
+  output gates, and waiting for computed attention constant nodes,
+- mixed KV + recurrent layers (multi-write short-conv state extraction
+  and separating attention vs recurrent outputs in region evaluation),
+- CUDA replay and exact-F32 parity (preserve record output flags in
+  replay, request exact F32 accumulation on non-weight and F32-weight
+  matmuls, disable cuBLAS TF32 on GGML_PREC_F32, and skip loop-ctrl
+  fusion when exact F32 accumulation is requested).
+---
+ ggml/src/ggml-cuda/fusion.cu         |   6 +
+ ggml/src/ggml-cuda/ggml-cuda.cu      |  19 +-
+ include/skippy/receipts.h            |  31 +++
+ src/llama-context.cpp                |  18 +-
+ src/llama-graph.cpp                  |   2 +-
+ src/llama-kv-cache.cpp               |   6 +-
+ src/llama-kv-cache.h                 |   5 +
+ src/llama-model.h                    |   6 +
+ src/models/inkling2-loop.cpp         |  17 ++
+ src/models/inkling2.cpp              |   8 +-
+ src/models/models.h                  |   1 +
+ src/skippy/model_loading.cpp         |  97 ++++++++
+ src/skippy/receipts.cpp              | 104 ++++++---
+ src/skippy/receipts_attention.cpp    |  66 +++++-
+ src/skippy/receipts_attention.h      |   6 +
+ src/skippy/receipts_glue.cpp         |  16 +-
+ src/skippy/receipts_graph.cpp        | 303 +++++++++++++++++++++----
+ src/skippy/receipts_internal.h       |  32 ++-
+ src/skippy/receipts_layers.cpp       | 325 +++++++++++++++++++++++++--
+ src/skippy/receipts_layers.h         |  11 +-
+ src/skippy/receipts_mixing_state.cpp |  91 +++++++-
+ src/skippy/receipts_readback.cpp     |  17 +-
+ src/skippy/receipts_state.cpp        |  61 ++++-
+ src/skippy/receipts_token_axis.cpp   |   1 +
+ 24 files changed, 1114 insertions(+), 135 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index ca5ce4daa..dd36f5247 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1690,6 +1690,12 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
+         return 0;
+     }
+ 
++    if (ggml_prec_get_acc(down) == GGML_PREC_F32 ||
++        ggml_prec_get_acc(nd[4]) == GGML_PREC_F32 ||
++        ggml_prec_get_acc(nd[8]) == GGML_PREC_F32) {
++        return 0;
++    }
++
+     // the down product is written by the first kernel and read by the second, so the output must not overlap it
+     const int outs[] = { i + 3, i + n - 1 };
+     if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, 2) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2) ||
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1fe2e1a48..290b14250 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2148,7 +2148,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
+     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
+     //     probably because the internal kernel selection logic is suboptimal.
+-    if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
++    const bool exact_f32 = compute_type == GGML_TYPE_F32 && ggml_prec_get_acc(dst) == GGML_PREC_F32;
++    const cublasGemmAlgo_t gemm_algo = exact_f32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
++    if (exact_f32) {
++        CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_DEFAULT_MATH));
++    }
++    if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1 && !exact_f32) {
+         CUBLAS_CHECK(
+             cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ne01, ne11, ne10,
+@@ -2163,7 +2168,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                            src1_ptr, cu_data_type_b, s11,
+                     beta,   dst_ptr, cu_data_type,   ldc,
+                     cu_compute_type,
+-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++                    gemm_algo));
+     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
+         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
+         const int64_t sma = ne02 == 1 ? s03 : s02;
+@@ -2179,7 +2184,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                 beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc, // strideC
+                 ne12*ne13,
+                 cu_compute_type,
+-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++                gemm_algo));
+     } else {
+         // use cublasGemmBatchedEx
+         const int64_t ne23 = ne12*ne13;
+@@ -2217,7 +2222,10 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                 beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
+                 ne23,
+                 cu_compute_type,
+-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++                gemm_algo));
++    }
++    if (exact_f32) {
++        CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_TF32_TENSOR_OP_MATH));
+     }
+ 
+     // Convert output back to F32 if needed
+@@ -2363,7 +2371,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+         return false;
+     }
+-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
++    if (src1->type == GGML_TYPE_F32 && ggml_prec_get_acc(dst) != GGML_PREC_F32 &&
++            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+         return false;
+     }
+diff --git a/include/skippy/receipts.h b/include/skippy/receipts.h
+index fad8dad03..231e6e073 100644
+--- a/include/skippy/receipts.h
++++ b/include/skippy/receipts.h
+@@ -77,6 +77,11 @@ enum skippy_receipt_tensor_kind {
+      * F32, with the index of the MIXING_STATE it replaces.
+      */
+     SKIPPY_RECEIPT_TENSOR_MIXING_STATE_OUT = 11,
++    /**
++     * Replay and glue evaluation: a residual from an earlier layer (`index`
++     * is that earlier layer's index) read by this layer's glue, F32.
++     */
++    SKIPPY_RECEIPT_TENSOR_CROSS_RESIDUAL   = 12,
+ };
+ 
+ /** @brief Flags of a reported tensor. */
+@@ -185,6 +190,15 @@ struct skippy_receipt_attention {
+      * cache, as the CPU and CUDA kernels do.
+      */
+     int32_t q_rounding;
++    /**
++     * Index among the MIXING_INPUT values of a per-token relative-position
++     * bias table `[bias_extent + 1, n_head]` added to each attention logit at
++     * bucket `min(pos_q - pos_k, bias_extent)`, or -1 for none.
++     */
++    int32_t bias_table;
++    int32_t bias_extent;
++    /** Nonzero: ALiBi max bias slope parameter (adds `-m_h * (pos_q - pos_k)`). */
++    float max_bias;
+ };
+ 
+ /**
+@@ -612,6 +626,23 @@ struct skippy_receipt_glue_request {
+     const struct skippy_receipt_glue_value * values;
+ };
+ 
++/**
++ * @brief Opens a model for receipt auditing (glue, entry, and region
++ * evaluations only), loading only the named resident tensors.
++ *
++ * Non-resident tensors keep their metadata with zero allocated weight bytes
++ * and are not read from disk. Glue, entry, and region evaluations prune the
++ * built graph to the requested layer's targets so non-resident tensors are
++ * never read.
++ */
++LLAMA_API enum skippy_status skippy_model_open_for_receipt_audit(
++        const char * path,
++        const struct skippy_runtime_config * config,
++        const char * const * resident_tensor_names,
++        size_t resident_tensor_name_count,
++        struct skippy_model ** out_model,
++        struct skippy_error ** out_error);
++
+ /**
+  * @brief Evaluates the glue of one layer on opened values.
+  *
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a8d2d5abf..311633002 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -739,6 +739,9 @@ void llama_context::resolve_fused_ops(
+         const llama_memory_context_i * mctx,
+         uint32_t n_seqs,
+         const skippy_graph_build_inputs & graph_build_inputs) {
++    if (model.skippy_receipt_audit_only) {
++        return;
++    }
+     const char * func = __func__;
+ 
+     if (model.arch == LLM_ARCH_GLM_DSA) {
+@@ -943,7 +946,7 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
+     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+ 
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+-    {
++    if (!model.skippy_receipt_audit_only) {
+         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr,
+                 graph_build_inputs);
+@@ -972,7 +975,11 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
+     }
+ 
+     // reserve with tg (token generation) graph to get the number of splits and nodes
+-    if (cparams.training) {
++    if (model.skippy_receipt_audit_only) {
++        graph_has_logits = false;
++        n_splits_tg = 0;
++        n_nodes_tg  = 0;
++    } else if (cparams.training) {
+         // no tg graph for training
+         n_splits_tg = n_splits_pp;
+         n_nodes_tg  = n_nodes_pp;
+@@ -989,7 +996,7 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
+     }
+ 
+     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+-    {
++    if (!model.skippy_receipt_audit_only) {
+         // TODO: the worst case graph is not always reached for `n_seqs > 1`
+         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
+         ggml_cgraph * gf = nullptr;
+@@ -2708,7 +2715,8 @@ int llama_context::decode(
+         }
+ 
+         // extract logits
+-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
++        const bool skip_extract = receipt_capture && receipt_capture->pruned;
++        if (!skip_extract && logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+@@ -2723,7 +2731,7 @@ int llama_context::decode(
+         }
+ 
+         // extract embeddings
+-        if (embd.data && t_embd && n_outputs > 0) {
++        if (!skip_extract && embd.data && t_embd && n_outputs > 0) {
+             ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+             GGML_ASSERT(backend_embd != nullptr);
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 94a92a45e..1648ee81f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -220,7 +220,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+         ggml_backend_tensor_set(mixed_embd,   ubatch->embd,  0, ggml_nbytes(mixed_embd));
+     }
+ 
+-    if (scale_rows) {
++    if (scale_rows && scale_rows->buffer) {
+         const int64_t n_tokens = ubatch->n_tokens;
+ 
+         std::vector<float> data(n_tokens);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index d571c4ad0..463febed6 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -622,7 +622,7 @@ void llama_kv_cache::release_free_chunks(uint32_t stream) {
+     // skippy receipts: a cache whose turns are recorded keeps the pages of its freed
+     // chunks. A freed cell holds its rows until a ubatch writes it, and the opening of a
+     // recent turn reads them there; a released page would read as zeros.
+-    if (!release_pages || receipt_memory_observer) {
++    if (!release_pages || receipt_memory_observer || receipt_keep_swa_cells) {
+         return;
+     }
+     skippy_trace::scope trace("llama.kv_release_cells");
+@@ -1533,7 +1533,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(
+             head_cur = 0;
+         }
+ 
+-        if (n_stream == 1 && n_swa == 0) {
++        if (n_stream == 1 && (n_swa == 0 || receipt_keep_swa_cells)) {
+             res.idxs[s] = find_chunked_cells(ubatch, cells, head_cur, pinned,
+                     (size_t) seq_to_stream[seq_id] * cells.size());
+             if (res.idxs[s].size() < n_tokens) {
+@@ -1597,7 +1597,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(
+                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
+ 
+                         // SWA mask
+-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
++                        if (!receipt_keep_swa_cells && llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                             can_use = true;
+                         }
+                     }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 223d319d4..4c492b51b 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -400,6 +400,11 @@ public:
+     std::vector<uint32_t> receipt_forced_cells;
+     uint32_t receipt_forced_n_kv = 0;
+ 
++    // skippy receipts: when set on the SWA half of an ISWA cache, keeps its cell
++    // allocation identical to the non-SWA half (no early reuse of masked SWA cells,
++    // same chunked placement, and no page release while receipts may read freed cells).
++    bool receipt_keep_swa_cells = false;
++
+     // skippy receipts: replaces the empty cells whose rows a recent turn's
+     // opening may still read, by row of the cache tensors (stream * size +
+     // cell); a ubatch is placed in other cells while it fits there. Safe while the cache computes: find_slot reads a snapshot.
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 598d32eca..5e79d2db9 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1100,6 +1100,12 @@ struct llama_model {
+ 
+     // The model file counts a repeated layer once, even when each pass has separate memory.
+     virtual int n_layer_phys() const { return hparams.n_layer(); }
++    virtual int layer_for_visit(int visit) const { return visit; }
++
++    // True when opened via skippy_model_open_for_receipt_audit with only a
++    // subset of tensors resident; defers graph reservation until receipt graph
++    // pruning removes non-resident layers.
++    bool skippy_receipt_audit_only = false;
+ 
+     // apply Hadamard transform to the lightning indexer keys
+     virtual bool lid_k_hdmd() const { return false; }
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index c12a41820..0ff736bbb 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -4,6 +4,23 @@ int llama_model_inkling2_loop::layer_phys(int il) const {
+     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+ }
+ 
++int llama_model_inkling2_loop::layer_for_visit(int visit) const {
++    const int start = static_cast<int>(core_start);
++    const int end   = static_cast<int>(core_end);
++    const int n_core = end - start;
++    const int core_visits = static_cast<int>(n_passes) * n_core;
++    if (visit < start) {
++        return visit;
++    }
++    if (visit < start + core_visits) {
++        const int rel = visit - start;
++        const int pass = rel / n_core;
++        const int off  = rel % n_core;
++        return pass == 0 ? start + off : n_phys + (pass - 1) * n_core + off;
++    }
++    return end + (visit - start - core_visits);
++}
++
+ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
+     llama_model_inkling2::load_arch_hparams(ml);
+ 
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 524154c74..7533ef74d 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -425,11 +425,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+     ggml_build_forward_expand(gf, cur);
+     cb(cur, "l_out", il);
+ 
++    // Final residual-bank mix runs inside the last layer block so receipt layer
++    // boundaries cover output_res_query cleanly.
++    if (res->t_layer_inp[n_layer - 1] != nullptr) {
++        cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
++    }
++
+     return cur;
+ }
+ 
+ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
+-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
++    (void) blocks;
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 
+     // DSpark target features: the last one is the final norm output of every token
+diff --git a/src/models/models.h b/src/models/models.h
+index 77078a3e4..c57517b51 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2900,6 +2900,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+     void post_arch_tensors(llama_model_loader & ml) override;
+ 
+     int n_layer_phys() const override { return n_phys; }
++    int layer_for_visit(int visit) const override;
+     int layer_phys(int il) const;
+ 
+     int      n_phys     = 0;
+diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
+index e294ba646..8fc58c007 100644
+--- a/src/skippy/model_loading.cpp
++++ b/src/skippy/model_loading.cpp
+@@ -1339,4 +1339,101 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
+     return skippy_success(out_error);
+ }
+ 
++enum skippy_status skippy_model_open_for_receipt_audit(
++        const char * path,
++        const struct skippy_runtime_config * config,
++        const char * const * resident_tensor_names,
++        size_t resident_tensor_name_count,
++        struct skippy_model ** out_model,
++        struct skippy_error ** out_error) {
++    if (path == nullptr || out_model == nullptr ||
++            resident_tensor_names == nullptr || resident_tensor_name_count == 0) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                "path, out_model, and non-empty resident_tensor_names are required");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    *out_model = nullptr;
++
++    llama_model_loader_stage_selection selection;
++    selection.layer_start = 0;
++    selection.layer_end = 0;
++    for (size_t i = 0; i < resident_tensor_name_count; ++i) {
++        if (resident_tensor_names[i] == nullptr || resident_tensor_names[i][0] == '\0') {
++            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident tensor names must be non-empty");
++            return SKIPPY_STATUS_INVALID_ARGUMENT;
++        }
++        selection.resident_tensor_names.emplace(resident_tensor_names[i]);
++    }
++
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    if (config != nullptr) {
++        skippy_apply_model_load_memory_config(config, mparams);
++    }
++
++    llama_backend_init();
++    if (!ggml_backend_reg_count()) {
++        ggml_backend_load_all();
++    }
++    std::vector<ggml_backend_dev_t> selected_devices;
++    enum skippy_status device_status = skippy_apply_selected_backend_device(config, mparams, selected_devices, out_error);
++    if (device_status != SKIPPY_STATUS_OK) {
++        return device_status;
++    }
++
++    llama_model * model = nullptr;
++    if (!skippy_contain_native_failure(out_error, [&] {
++            model = llama_model_load_from_file_with_selection(path, mparams, &selection);
++        })) {
++        return SKIPPY_STATUS_MODEL_ERROR;
++    }
++    if (model == nullptr) {
++        skippy_set_error(out_error, SKIPPY_STATUS_MODEL_ERROR, "failed to load llama model for receipt audit");
++        return SKIPPY_STATUS_MODEL_ERROR;
++    }
++    model->skippy_receipt_audit_only = true;
++
++    auto * stage_model = new skippy_model();
++    stage_model->model = model;
++    stage_model->ctx = nullptr;
++    stage_model->executable = false;
++    stage_model->config = config != nullptr ? *config : skippy_runtime_config_default();
++    stage_model->config.resident_tensor_names = nullptr;
++    stage_model->config.resident_tensor_name_count = 0;
++    stage_model->config.execution_contract = nullptr;
++    stage_model->config.activation_import_identities = nullptr;
++    stage_model->config.activation_import_identity_count = 0;
++    stage_model->config.activation_import_bindings = nullptr;
++    stage_model->config.activation_export_identities = nullptr;
++    stage_model->config.activation_export_identity_count = 0;
++    stage_model->config.activation_export_bindings = nullptr;
++
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx = config != nullptr && config->ctx_size > 0 ? static_cast<uint32_t>(config->ctx_size) : 256u;
++    cparams.n_batch = config != nullptr && config->n_batch > 0 ? static_cast<uint32_t>(config->n_batch) : 256u;
++    cparams.n_ubatch = config != nullptr && config->n_ubatch > 0 ? static_cast<uint32_t>(config->n_ubatch) : cparams.n_batch;
++    cparams.n_threads = config != nullptr && config->n_threads > 0 ? config->n_threads : skippy_default_thread_count();
++    cparams.n_threads_batch = config != nullptr && config->n_threads_batch > 0 ? config->n_threads_batch : cparams.n_threads;
++    cparams.n_seq_max = 2;
++    cparams.kv_unified = true;
++    cparams.swa_full = true;
++    cparams.offload_kqv = false;
++    cparams.op_offload = false;
++    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++    cparams.n_rs_seq = 0;
++    if (config != nullptr) {
++        if (config->cache_type_k >= 0) {
++            cparams.type_k = static_cast<ggml_type>(config->cache_type_k);
++        }
++        if (config->cache_type_v >= 0) {
++            cparams.type_v = static_cast<ggml_type>(config->cache_type_v);
++        }
++    }
++    stage_model->receipt_ctx_params = cparams;
++    stage_model->has_receipt_ctx_params = true;
++    stage_model->receipt_scratch = skippy_receipt_new_scratch();
++    *out_model = stage_model;
++    return skippy_success(out_error);
++}
++
+ } // extern "C"
+diff --git a/src/skippy/receipts.cpp b/src/skippy/receipts.cpp
+index c0c13d90c..24a846709 100644
+--- a/src/skippy/receipts.cpp
++++ b/src/skippy/receipts.cpp
+@@ -56,8 +56,8 @@ bool skippy_receipt_stage_input(const skippy_model & model, ggml_type & type, in
+ 
+ namespace {
+ 
+-llama_kv_cache * plain_kv_cache(llama_context * ctx) {
+-    return skippy_receipt_attention_cache(ctx);
++skippy_receipt_kv_pair receipt_kv_caches(llama_context * ctx) {
++    return skippy_receipt_attention_caches(ctx);
+ }
+ 
+ }  // namespace
+@@ -72,13 +72,17 @@ enum skippy_status skippy_model_set_receipt_recorder(
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "model with a context is required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    llama_kv_cache * kv = plain_kv_cache(model->ctx);
++    const skippy_receipt_kv_pair kv = receipt_kv_caches(model->ctx);
+     if (on_ubatch == nullptr && on_memory == nullptr) {
+         model->ctx->set_receipt_capture(nullptr);
+         model->receipt_recorder.reset();
+-        if (kv != nullptr) {
+-            kv->receipt_memory_observer = nullptr;
+-            kv->receipt_pin({});
++        if (kv) {
++            kv.primary->receipt_memory_observer = nullptr;
++            kv.primary->receipt_pin({});
++            if (kv.secondary != nullptr) {
++                kv.secondary->receipt_keep_swa_cells = false;
++                kv.secondary->receipt_pin({});
++            }
+         }
+         return skippy_success(out_error);
+     }
+@@ -86,7 +90,7 @@ enum skippy_status skippy_model_set_receipt_recorder(
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "both receipt callbacks are required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    if (kv == nullptr) {
++    if (!kv) {
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "receipts need a plain KV cache");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+@@ -96,7 +100,10 @@ enum skippy_status skippy_model_set_receipt_recorder(
+     capture->f32_matmuls = skippy_receipt_needs_f32_matmuls(model->model);
+     capture->f32_attention = skippy_receipt_needs_f32_attention(model->model);
+     std::weak_ptr<skippy_receipt_capture> reports = capture;
+-    kv->receipt_memory_observer = [on_memory, user_data, reports](
++    if (kv.secondary != nullptr) {
++        kv.secondary->receipt_keep_swa_cells = true;
++    }
++    kv.primary->receipt_memory_observer = [on_memory, user_data, reports](
+             int32_t op, llama_seq_id seq, llama_seq_id seq_dst, llama_pos p0, llama_pos p1) {
+         const skippy_receipt_memory_event event = {op, seq, seq_dst, p0, p1};
+         // the ubatches before the event are reported first
+@@ -183,6 +190,7 @@ enum skippy_status ensure_scratch(
+     if (params.n_ctx == 0 || needed_ctx < params.n_ctx) {
+         params.n_ctx = needed_ctx;
+     }
++    params.swa_full = true;
+     params.cb_eval = skippy_receipt_eval;
+     params.cb_eval_user_data = scratch.capture.get();
+     params.samplers = nullptr;
+@@ -199,7 +207,8 @@ enum skippy_status ensure_scratch(
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to create the receipt replay context");
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
+-    if (plain_kv_cache(scratch.ctx) == nullptr) {
++    const skippy_receipt_kv_pair scratch_kv = receipt_kv_caches(scratch.ctx);
++    if (!scratch_kv) {
+         // not kept: a later call would take it for a replay context
+         llama_free(scratch.ctx);
+         scratch.ctx = nullptr;
+@@ -213,10 +222,14 @@ enum skippy_status ensure_scratch(
+             // mark advances, or hands the pages of its free chunks back, would wipe the seeded
+             // rows at the first ubatch and leave the cells above the mark as they were allocated.
+             // So the replay cache is zeroed once, here, and keeps its pages.
+-            plain_kv_cache(scratch.ctx)->clear_eagerly();
++            scratch_kv.primary->clear_eagerly();
++            if (scratch_kv.secondary != nullptr) {
++                scratch_kv.secondary->receipt_keep_swa_cells = true;
++                scratch_kv.secondary->clear_eagerly();
++            }
+             scratch.capture->windows =
+                     skippy_receipt_attention_windows(model->model, scratch.ctx->get_cparams().causal_attn);
+-            scratch.cells = plain_kv_cache(scratch.ctx)->get_size();
++            scratch.cells = scratch_kv.primary->get_size();
+             scratch.ctx->set_receipt_capture(scratch.capture);
+             match_stage_outputs(model, scratch.ctx);
+         })) {
+@@ -276,7 +289,7 @@ std::string step_error(const skippy_model * model, const skippy_receipt_replay_s
+ enum skippy_status replay_decode(
+         skippy_model * model,
+         llama_context * ctx,
+-        llama_kv_cache * kv,
++        const skippy_receipt_kv_pair & kv,
+         const skippy_receipt_replay_step & step,
+         skippy_error ** out_error) {
+     int32_t rc = 0;
+@@ -312,12 +325,20 @@ enum skippy_status replay_decode(
+         llama_batch batch = {
+             step.n_tokens, tokens.data(), nullptr, positions.data(), n_seq_id.data(), seq_ids.data(), logits.data(),
+         };
+-        kv->receipt_forced_cells.assign(step.cell, step.cell + n);
+-        kv->receipt_forced_n_kv = step.n_kv;
++        kv.primary->receipt_forced_cells.assign(step.cell, step.cell + n);
++        kv.primary->receipt_forced_n_kv = step.n_kv;
++        if (kv.secondary != nullptr) {
++            kv.secondary->receipt_forced_cells.assign(step.cell, step.cell + n);
++            kv.secondary->receipt_forced_n_kv = step.n_kv;
++        }
+         rc = ctx->decode(batch, inputs);
+     });
+-    kv->receipt_forced_cells.clear();
+-    kv->receipt_forced_n_kv = 0;
++    kv.primary->receipt_forced_cells.clear();
++    kv.primary->receipt_forced_n_kv = 0;
++    if (kv.secondary != nullptr) {
++        kv.secondary->receipt_forced_cells.clear();
++        kv.secondary->receipt_forced_n_kv = 0;
++    }
+     if (!contained) {
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
+@@ -335,7 +356,9 @@ bool valid_anchors(const std::vector<int32_t> & layers, const skippy_receipt_rep
+     }
+     for (size_t i = 0; i < n_anchors; ++i) {
+         const auto & a = anchors[i];
+-        const bool kind = a.kind == SKIPPY_RECEIPT_TENSOR_RESIDUAL || a.kind == SKIPPY_RECEIPT_TENSOR_MIXING_OUTPUT;
++        const bool kind = a.kind == SKIPPY_RECEIPT_TENSOR_RESIDUAL ||
++                          a.kind == SKIPPY_RECEIPT_TENSOR_MIXING_OUTPUT ||
++                          a.kind == SKIPPY_RECEIPT_TENSOR_CROSS_RESIDUAL;
+         if (!kind || a.values == nullptr || a.len <= 0 || a.step >= n_steps ||
+                 steps[a.step].kind != SKIPPY_RECEIPT_REPLAY_DECODE ||
+                 !std::binary_search(layers.begin(), layers.end(), a.layer)) {
+@@ -392,14 +415,14 @@ enum skippy_status replay_receipt(
+         return status;
+     }
+     llama_context * ctx = scratch->ctx;
+-    llama_kv_cache * kv = plain_kv_cache(ctx);
++    const skippy_receipt_kv_pair kv = receipt_kv_caches(ctx);
+     llama_memory_t memory = ctx->get_memory();
+     // checked before anything changes the cache: its operations assert on a
+     // sequence it does not hold
+     const uint32_t n_seq_max = llama_n_seq_max(ctx);
+     const uint32_t n_batch = ctx->n_batch();
+     std::string invalid;
+-    if (kv == nullptr) {
++    if (!kv) {
+         invalid = "the replay context has no plain KV cache";
+     } else if (seq < 0 || static_cast<uint32_t>(seq) >= n_seq_max) {
+         invalid = "the replayed sequence " + std::to_string(seq) + " is not a sequence of the context";
+@@ -530,8 +553,8 @@ enum skippy_status skippy_model_seed_receipt_replay(
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+     auto scratch = model->receipt_scratch;
+-    llama_kv_cache * live = plain_kv_cache(model->ctx);
+-    if (!scratch || live == nullptr) {
++    const skippy_receipt_kv_pair live = receipt_kv_caches(model->ctx);
++    if (!scratch || !live) {
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "the model cannot replay receipts");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+@@ -549,7 +572,15 @@ enum skippy_status skippy_model_seed_receipt_replay(
+         std::vector<llama_pos> positions(pos, pos + n_seeded);
+         // the stage context may still be computing its last ubatch
+         model->ctx->synchronize();
+-        seeded = plain_kv_cache(scratch->ctx)->receipt_seed_from(*live, seq, wanted, positions, error);
++        const skippy_receipt_kv_pair dst = receipt_kv_caches(scratch->ctx);
++        if (!dst || (dst.secondary != nullptr) != (live.secondary != nullptr)) {
++            error = "the replay and stage KV cache layouts differ";
++            return;
++        }
++        seeded = dst.primary->receipt_seed_from(*live.primary, seq, wanted, positions, error);
++        if (seeded && dst.secondary != nullptr) {
++            seeded = dst.secondary->receipt_seed_from(*live.secondary, seq, wanted, positions, error);
++        }
+     });
+     if (!contained) {
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+@@ -616,12 +647,12 @@ enum skippy_status skippy_model_read_receipt_rows(
+                 "model, layer, a sequence of the context, cells and callback are required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    llama_kv_cache * kv = plain_kv_cache(model->ctx);
+-    if (kv == nullptr) {
++    const skippy_receipt_kv_pair kv = receipt_kv_caches(model->ctx);
++    if (!kv) {
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "receipts need a plain KV cache");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+-    const uint32_t kv_size = kv->get_size();
++    const uint32_t kv_size = kv.primary->get_size();
+     for (size_t j = 0; j < n_cells; ++j) {
+         if (cells[j] >= kv_size) {
+             skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "a cell past the end of the cache");
+@@ -629,7 +660,7 @@ enum skippy_status skippy_model_read_receipt_rows(
+         }
+     }
+     // the cache tensors hold the streams one after another
+-    const size_t first_row = static_cast<size_t>(kv->get_stream(seq)) * kv_size;
++    const size_t first_row = static_cast<size_t>(kv.primary->get_stream(seq)) * kv_size;
+     auto recorder = model->receipt_recorder.lock();
+     if (!recorder) {
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "the receipt recorder is not installed");
+@@ -740,8 +771,8 @@ enum skippy_status skippy_model_pin_receipt_cells(
+                 "model with a context, streams and cells are required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    llama_kv_cache * kv = plain_kv_cache(model->ctx);
+-    if (kv == nullptr) {
++    const skippy_receipt_kv_pair kv = receipt_kv_caches(model->ctx);
++    if (!kv) {
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "receipts need a plain KV cache");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+@@ -750,17 +781,20 @@ enum skippy_status skippy_model_pin_receipt_cells(
+     const bool contained = skippy_contain_native_failure(out_error, [&] {
+         std::vector<bool> pinned;
+         if (n_cells > 0) {
+-            pinned.assign(static_cast<size_t>(kv->get_size()) * kv->get_n_stream(), false);
++            pinned.assign(static_cast<size_t>(kv.primary->get_size()) * kv.primary->get_n_stream(), false);
+             for (size_t i = 0; i < n_cells; ++i) {
+-                if (streams[i] >= kv->get_n_stream() || cells[i] >= kv->get_size()) {
++                if (streams[i] >= kv.primary->get_n_stream() || cells[i] >= kv.primary->get_size()) {
+                     bounds_error = "cell " + std::to_string(cells[i]) + " of stream " +
+                             std::to_string(streams[i]) + " is outside the KV cache";
+                     return;
+                 }
+-                pinned[static_cast<size_t>(streams[i]) * kv->get_size() + cells[i]] = true;
++                pinned[static_cast<size_t>(streams[i]) * kv.primary->get_size() + cells[i]] = true;
+             }
+         }
+-        kv->receipt_pin(std::move(pinned));
++        if (kv.secondary != nullptr) {
++            kv.secondary->receipt_pin(pinned);
++        }
++        kv.primary->receipt_pin(std::move(pinned));
+     });
+     if (!contained) {
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+@@ -780,12 +814,12 @@ enum skippy_status skippy_model_receipt_kv_streams(
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "model with a context and an output are required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    llama_kv_cache * kv = plain_kv_cache(model->ctx);
+-    if (kv == nullptr) {
++    const skippy_receipt_kv_pair kv = receipt_kv_caches(model->ctx);
++    if (!kv) {
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "receipts need a plain KV cache");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
+-    *out_streams = kv->get_n_stream();
++    *out_streams = kv.primary->get_n_stream();
+     return skippy_success(out_error);
+ }
+ 
+diff --git a/src/skippy/receipts_attention.cpp b/src/skippy/receipts_attention.cpp
+index e8d5fe245..c650edf06 100644
+--- a/src/skippy/receipts_attention.cpp
++++ b/src/skippy/receipts_attention.cpp
+@@ -107,8 +107,14 @@ void follow_output(ggml_cgraph * gf, const ggml_tensor * node, const skippy_rece
+             op.output_rotation_input = next->src[0];
+             op.output_rotation_n = static_cast<int32_t>(next->src[0]->ne[0]);
+             t = next;
+-        } else if (op.output_gate < 0 && next->op == GGML_OP_MUL && ggml_are_same_shape(next->src[0], next->src[1])) {
++        } else if (op.output_gate < 0 && next->op == GGML_OP_MUL) {
+             const ggml_tensor * gate = next->src[0] == t ? next->src[1] : next->src[0];
++            const bool same_shape = ggml_are_same_shape(next->src[0], next->src[1]);
++            const bool per_head = !same_shape && t->ne[0] == op.head_dim_v && t->ne[1] == op.n_head &&
++                    gate->ne[0] == 1 && gate->ne[1] == op.n_head && gate->ne[2] == t->ne[2] && gate->ne[3] == t->ne[3];
++            if (!same_shape && !per_head) {
++                return;
++            }
+             op.output_gate = index_where(plan.mixing_inputs, [&](const ggml_tensor * x) { return x == gate; });
+             if (op.output_gate < 0 || gate == t) {
+                 return;
+@@ -121,6 +127,47 @@ void follow_output(ggml_cgraph * gf, const ggml_tensor * node, const skippy_rece
+     op.output = -1;
+ }
+ 
++// Unwraps a CPU dense relative-position bias mask produced by
++// llm_graph_context::build_attn_mha (cast(add(cont(permute(reshape(get_rows(cont(permute(table)), indices)))), kq_mask)))
++// back to `table` ([extent + 1, n_head, n_tokens]), or returns nullptr.
++const ggml_tensor * dense_bias_table(const ggml_tensor * mask) {
++    if (mask == nullptr) {
++        return nullptr;
++    }
++    const ggml_tensor * t = mask;
++    if (t->op == GGML_OP_CPY || t->op == GGML_OP_CONT) {
++        // ggml_cast lowers to CPY or UNARY/CAST depending on ggml version
++        t = t->src[0];
++    }
++    if (t != nullptr && t->op == GGML_OP_UNARY) {
++        t = t->src[0];
++    }
++    if (t == nullptr || t->op != GGML_OP_ADD) {
++        return nullptr;
++    }
++    // find the branch coming from GET_ROWS(..., bias_indices)
++    for (int side = 0; side < 2; ++side) {
++        const ggml_tensor * b = t->src[side];
++        for (int hop = 0; b != nullptr && hop < 6 && b->op != GGML_OP_GET_ROWS; ++hop) {
++            if (b->op == GGML_OP_CONT || b->op == GGML_OP_PERMUTE || b->op == GGML_OP_RESHAPE || b->op == GGML_OP_VIEW) {
++                b = b->src[0];
++            } else {
++                b = nullptr;
++            }
++        }
++        if (b != nullptr && b->op == GGML_OP_GET_ROWS && b->src[0] != nullptr) {
++            const ggml_tensor * tbl = b->src[0];
++            // unwrap cont(permute(bias_table, 1, 0, 2, 3))
++            if (tbl->op == GGML_OP_CONT && tbl->src[0] != nullptr && tbl->src[0]->op == GGML_OP_PERMUTE &&
++                    tbl->src[0]->src[0] != nullptr) {
++                return tbl->src[0]->src[0];
++            }
++            return tbl;
++        }
++    }
++    return nullptr;
++}
++
+ skippy_receipt_attention_op describe(ggml_cgraph * gf, const ggml_tensor * node, const skippy_receipt_layer_plan & plan,
+         const skippy_receipt_attention_window & window, const constant_set & constants) {
+     skippy_receipt_attention_op op;
+@@ -142,14 +189,13 @@ skippy_receipt_attention_op describe(ggml_cgraph * gf, const ggml_tensor * node,
+     float params[3];
+     std::memcpy(params, node->op_params, sizeof(params));
+     op.scale = params[0];
++    op.max_bias = params[1];
+     op.softcap = params[2];
+     op.window = window;
+     if (op.k_store < 0 || op.v_store < 0 || op.k_store == op.v_store) {
+         op.error = "attention reads K or V rows the layer does not store";
+     } else if (op.output < 0) {
+         op.error = "the attention output passes through other ops before it leaves the token-mixing region";
+-    } else if (params[1] != 0.0f) {
+-        op.error = "attention with positional biases (ALiBi)";
+     } else if (window.kind < 0) {
+         op.error = "an attention mask the check cannot follow";
+     } else if (k->ne[0] != q->ne[0] || op.n_head <= 0 || op.n_head_kv <= 0 || op.n_head % op.n_head_kv != 0 || q->ne[3] != 1) {
+@@ -163,6 +209,15 @@ skippy_receipt_attention_op describe(ggml_cgraph * gf, const ggml_tensor * node,
+             op.sinks_input = sinks;
+         }
+     }
++    const ggml_tensor * bias = node->src[6] != nullptr ? node->src[6] : dense_bias_table(node->src[3]);
++    if (op.error.empty() && bias != nullptr) {
++        op.bias_table = index_where(plan.mixing_inputs, [&](const ggml_tensor * t) { return t == bias; });
++        if (op.bias_table < 0 || bias->ne[0] < 2 || bias->ne[1] != op.n_head || bias->ne[3] != 1) {
++            op.error = "attention relative-position bias the check cannot follow";
++        } else {
++            op.bias_extent = static_cast<int32_t>(bias->ne[0] - 1);
++        }
++    }
+     return op;
+ }
+ 
+@@ -171,8 +226,9 @@ skippy_receipt_attention_op describe(ggml_cgraph * gf, const ggml_tensor * node,
+ std::vector<skippy_receipt_attention_window> skippy_receipt_attention_windows(const llama_model * model, bool causal) {
+     const llama_hparams & hparams = model->hparams;
+     std::vector<skippy_receipt_attention_window> windows(hparams.n_layer());
+-    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+-        auto & window = windows[il];
++    for (uint32_t visit = 0; visit < hparams.n_layer(); ++visit) {
++        auto & window = windows[visit];
++        const int32_t il = model->layer_for_visit(static_cast<int32_t>(visit));
+         if (!causal) {
+             window.kind = -1;
+         } else if (hparams.is_swa(il)) {
+diff --git a/src/skippy/receipts_attention.h b/src/skippy/receipts_attention.h
+index 23fb6a936..fd3a6b16d 100644
+--- a/src/skippy/receipts_attention.h
++++ b/src/skippy/receipts_attention.h
+@@ -53,6 +53,12 @@ struct skippy_receipt_attention_op {
+     const ggml_tensor * output_rotation_input = nullptr;
+     // a ggml type q is rounded to before its dot with K, or -1
+     int32_t q_rounding = -1;
++    // a per-token relative-position bias table [bias_extent + 1, n_head] among
++    // the mixing inputs, or -1 for none
++    int32_t bias_table = -1;
++    int32_t bias_extent = 0;
++    // ALiBi max_bias, or 0 for none
++    float max_bias = 0.0f;
+     // why the check cannot follow the op; empty when it can
+     std::string error;
+ };
+diff --git a/src/skippy/receipts_glue.cpp b/src/skippy/receipts_glue.cpp
+index 93fe3133a..8256e6476 100644
+--- a/src/skippy/receipts_glue.cpp
++++ b/src/skippy/receipts_glue.cpp
+@@ -55,11 +55,18 @@ enum skippy_status ensure_context(skippy_model * model, skippy_receipt_eval_cont
+     }
+     eval.capture = std::make_shared<skippy_receipt_capture>();
+     eval.capture->mode = kind == eval_kind::columns ? skippy_receipt_mode::glue : skippy_receipt_mode::region;
++    eval.capture->replan = model->model->skippy_receipt_audit_only;
++    for (const auto & entry : model->model->tensors_by_name) {
++        if (entry.second != nullptr) {
++            eval.capture->model_weights.insert(entry.second);
++        }
++    }
+     llama_context_params params = model->receipt_ctx_params;
+     // a recurrent memory keeps a state per sequence, so a region of many
+     // positions holds one sequence of them
+     params.n_seq_max = kind == eval_kind::columns ? columns : REGION_SEQUENCES;
+     params.kv_unified = true;
++    params.swa_full = true;
+     params.n_ctx = std::max<uint32_t>(256, columns);
+     params.n_batch = std::max<uint32_t>(params.n_batch, columns);
+     params.n_ubatch = std::max<uint32_t>(params.n_ubatch, columns);
+@@ -85,11 +92,15 @@ enum skippy_status ensure_context(skippy_model * model, skippy_receipt_eval_cont
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to create the receipt glue context");
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
+-    if (skippy_receipt_attention_cache(eval.ctx) == nullptr) {
++    const skippy_receipt_kv_pair eval_kv = skippy_receipt_attention_caches(eval.ctx);
++    if (!eval_kv) {
+         eval.release();
+         skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "the glue context has no plain KV cache");
+         return SKIPPY_STATUS_UNSUPPORTED;
+     }
++    if (eval_kv.secondary != nullptr) {
++        eval_kv.secondary->receipt_keep_swa_cells = true;
++    }
+     if (!skippy_contain_native_failure(out_error, [&] {
+             eval.capture->windows = skippy_receipt_attention_windows(model->model, eval.ctx->get_cparams().causal_attn);
+             eval.columns = columns;
+@@ -136,7 +147,7 @@ std::string glue_values_error(const skippy_receipt_glue_request & request, eval_
+     for (size_t i = 0; i < request.n_values; ++i) {
+         const skippy_receipt_glue_value & v = request.values[i];
+         const bool glue = v.kind == SKIPPY_RECEIPT_TENSOR_MATMUL_OUTPUT || v.kind == SKIPPY_RECEIPT_TENSOR_MIXING_OUTPUT ||
+-                          v.kind == SKIPPY_RECEIPT_TENSOR_SELECTION;
++                          v.kind == SKIPPY_RECEIPT_TENSOR_SELECTION || v.kind == SKIPPY_RECEIPT_TENSOR_CROSS_RESIDUAL;
+         const bool region = v.kind == SKIPPY_RECEIPT_TENSOR_MIXING_INPUT || v.kind == SKIPPY_RECEIPT_TENSOR_MIXING_STATE;
+         const ggml_type type = v.kind == SKIPPY_RECEIPT_TENSOR_SELECTION ? GGML_TYPE_I32 : GGML_TYPE_F32;
+         if (!(glue || (kind == eval_kind::sequence && region)) || v.index < 0 || v.len < 0 || v.ggml_type != type) {
+@@ -356,6 +367,7 @@ enum skippy_status eval_columns(skippy_model * model, skippy_receipt_mode mode,
+     if (capture.mode != mode || capture.layers != layers) {
+         capture.mode = mode;
+         capture.layers = std::move(layers);
++        capture.replan = model->model->skippy_receipt_audit_only;
+         // the next ubatch rebuilds its graph for this evaluation
+         ctx->set_receipt_capture(eval.capture);
+     }
+diff --git a/src/skippy/receipts_graph.cpp b/src/skippy/receipts_graph.cpp
+index 8af3fdc34..d6d7b10ab 100644
+--- a/src/skippy/receipts_graph.cpp
++++ b/src/skippy/receipts_graph.cpp
+@@ -41,7 +41,8 @@ bool selects_state(const std::string & name) {
+     return starts_with(name, "attention.") || starts_with(name, "recurrent.");
+ }
+ 
+-skippy_receipt_graph_facts graph_facts(const llm_graph_result & res, int64_t n_tokens, int64_t n_seqs) {
++skippy_receipt_graph_facts graph_facts(const skippy_receipt_capture & capture, const llm_graph_result & res,
++        int64_t n_tokens, int64_t n_seqs) {
+     skippy_receipt_graph_facts facts;
+     facts.n_tokens = n_tokens;
+     facts.n_seqs = n_seqs;
+@@ -60,6 +61,22 @@ skippy_receipt_graph_facts graph_facts(const llm_graph_result & res, int64_t n_t
+     for (const auto & entry : layers) {
+         facts.layers.push_back(entry.second);
+     }
++    // Looped trunks (e.g. inkling2_loop) restart each pass from an earlier block
++    // exit while feeding the previous pass's exit as a bank message. Re-anchor
++    // such a pass-boundary entry to the previous visit's exit so receipt layers
++    // form a contiguous residual chain; the restarted prelude tensor is then
++    // bound as a cross-layer residual input.
++    for (size_t i = 1; i < facts.layers.size(); ++i) {
++        if (facts.layers[i].entry != facts.layers[i - 1].exit && facts.layers[i - 1].exit != nullptr) {
++            const bool reenters = std::any_of(facts.layers.begin(), facts.layers.begin() + static_cast<ptrdiff_t>(i),
++                    [&](const skippy_receipt_graph_facts::layer_bounds & earlier) {
++                        return earlier.entry == facts.layers[i].entry;
++                    });
++            if (reenters) {
++                facts.layers[i].entry = facts.layers[i - 1].exit;
++            }
++        }
++    }
+     // Persistent tensors a graph of the context writes are state. One that
+     // no cache holds and no graph node writes is a constant of the context:
+     // it has no per-token data and is the same for every request, and a
+@@ -90,15 +107,23 @@ skippy_receipt_graph_facts graph_facts(const llm_graph_result & res, int64_t n_t
+             facts.client_inputs.insert(binding.tensor);
+         } else if (name == "output.indices") {
+             facts.output_indices.insert(binding.tensor);
+-        } else if (name == "attention.key_indices" || name == "attention.value_indices") {
++        } else if (name == "attention.key_indices" || name == "attention.value_indices" ||
++                   name == "attention.base.key_indices" || name == "attention.base.value_indices" ||
++                   name == "attention.swa.key_indices" || name == "attention.swa.value_indices") {
+             facts.cell_indices.insert(binding.tensor);
+         } else if (selects_state(name)) {
+             facts.state_selectors.insert(binding.tensor);
+         }
+     }
+-    facts.is_weight = [](const ggml_tensor * t) {
+-        return t->op == GGML_OP_NONE && t->buffer != nullptr &&
+-               ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++    facts.is_weight = [&capture](const ggml_tensor * t) {
++        if (t->op != GGML_OP_NONE) {
++            return false;
++        }
++        if (t->buffer != nullptr &&
++                ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++            return true;
++        }
++        return capture.model_weights.count(t) != 0;
+     };
+     return facts;
+ }
+@@ -161,6 +186,9 @@ void add_glue(skippy_receipt_capture & capture, const skippy_receipt_layer_plan
+         // a first stage computes its entry from tokens; the opened residual replaces it
+         capture.substitutes.push_back({entry, plan.entry.axis, SKIPPY_RECEIPT_TENSOR_RESIDUAL, 0});
+     }
++    for (const auto & cr : plan.cross_residuals) {
++        capture.substitutes.push_back({cr.second.tensor, cr.second.axis, SKIPPY_RECEIPT_TENSOR_CROSS_RESIDUAL, cr.first});
++    }
+     add_matmuls(capture, plan, false);
+     for (size_t i = 0; i < plan.matmuls.size(); ++i) {
+         capture.substitutes.push_back(
+@@ -217,21 +245,72 @@ void add_state_left(skippy_receipt_capture & capture, const skippy_receipt_state
+     capture.targets.push_back(target);
+ }
+ 
++// Returns true if any node reachable backward from `roots` (stopping at
++// `substitutes`) reads a non-recurrent persistent state tensor (KV cache).
++bool reads_kv_cache(const std::vector<const ggml_tensor *> & roots,
++        const std::vector<skippy_receipt_substitute> & substitutes,
++        const skippy_receipt_graph_facts & facts) {
++    std::unordered_set<const ggml_tensor *> stopped;
++    for (const auto & s : substitutes) {
++        stopped.insert(s.node);
++        stopped.insert(root_of(s.node));
++    }
++    std::unordered_set<const ggml_tensor *> seen;
++    std::vector<const ggml_tensor *> stack = roots;
++    while (!stack.empty()) {
++        const ggml_tensor * t = stack.back();
++        stack.pop_back();
++        if (t == nullptr || !seen.insert(t).second || stopped.count(t) != 0) {
++            continue;
++        }
++        const ggml_tensor * r = root_of(t);
++        if (facts.state_storage.count(r) != 0 && facts.recurrent_storage.count(r) == 0) {
++            return true;
++        }
++        if (t->view_src != nullptr) {
++            stack.push_back(t->view_src);
++        }
++        for (int i = 0; i < GGML_MAX_SRC; ++i) {
++            if (t->src[i] != nullptr && !(t->op == GGML_OP_CPY && i == 1)) {
++                stack.push_back(t->src[i]);
++            }
++        }
++    }
++    return false;
++}
++
+ // A region evaluation computes the recurrent token mixing from opened
+-// inputs and states. The weight matmuls and selections take zeros: nothing
+-// the mixing reads depends on them once its inputs are given.
+-std::string add_region(skippy_receipt_capture & capture, const skippy_receipt_layer_plan & plan) {
++// inputs and states. The weight matmuls, selections and (on mixed layers)
++// attention outputs take zeros: nothing the recurrent mixing reads depends
++// on them once its inputs are given.
++std::string add_region(skippy_receipt_capture & capture, const skippy_receipt_layer_plan & plan,
++        const skippy_receipt_graph_facts & facts) {
+     const int32_t layer = plan.layer;
+-    if (!plan.stores.empty()) {
+-        return "the token mixing of layer " + std::to_string(layer) + " reads a KV cache";
+-    }
+     if (plan.states.empty()) {
+         return "layer " + std::to_string(layer) + " keeps no recurrent state";
+     }
++    std::unordered_set<int32_t> attn_outputs;
++    for (const auto & op : capture.attention) {
++        if (op.layer != layer) {
++            continue;
++        }
++        if (!op.error.empty()) {
++            return "attention in mixed layer " + std::to_string(layer) + ": " + op.error;
++        }
++        if (op.output >= 0) {
++            attn_outputs.insert(op.output);
++        }
++    }
++    if (!plan.stores.empty() && attn_outputs.empty()) {
++        return "the token mixing of layer " + std::to_string(layer) + " reads a KV cache";
++    }
+     ggml_tensor * entry = plan.entry.tensor;
+     if ((entry->flags & GGML_TENSOR_FLAG_INPUT) == 0 && entry->view_src == nullptr) {
+         capture.substitutes.push_back({entry, plan.entry.axis, SKIPPY_RECEIPT_TENSOR_RESIDUAL, 0});
+     }
++    for (const auto & cr : plan.cross_residuals) {
++        capture.substitutes.push_back({cr.second.tensor, cr.second.axis, SKIPPY_RECEIPT_TENSOR_CROSS_RESIDUAL, cr.first});
++    }
+     for (size_t i = 0; i < plan.matmuls.size(); ++i) {
+         capture.substitutes.push_back(
+                 {plan.matmuls[i].node, plan.matmuls[i].output.axis, SKIPPY_RECEIPT_TENSOR_MATMUL_OUTPUT, static_cast<int32_t>(i)});
+@@ -240,11 +319,18 @@ std::string add_region(skippy_receipt_capture & capture, const skippy_receipt_la
+         const auto & s = plan.selections[i];
+         capture.substitutes.push_back({s.node, s.output.axis, SKIPPY_RECEIPT_TENSOR_SELECTION, static_cast<int32_t>(i)});
+     }
++    for (size_t i = 0; i < plan.mixing_outputs.size(); ++i) {
++        if (attn_outputs.count(static_cast<int32_t>(i)) != 0) {
++            const auto & out = plan.mixing_outputs[i];
++            capture.substitutes.push_back({out.tensor, out.axis, SKIPPY_RECEIPT_TENSOR_MIXING_OUTPUT, static_cast<int32_t>(i)});
++        }
++    }
+     // after the matmuls: an input may view a matmul's output
+     for (size_t i = 0; i < plan.mixing_inputs.size(); ++i) {
+         const auto & in = plan.mixing_inputs[i];
+         capture.substitutes.push_back({in.tensor, in.axis, SKIPPY_RECEIPT_TENSOR_MIXING_INPUT, static_cast<int32_t>(i)});
+     }
++    std::vector<const ggml_tensor *> region_roots;
+     for (size_t i = 0; i < plan.states.size(); ++i) {
+         const auto & state = plan.states[i];
+         const auto index = static_cast<int32_t>(i);
+@@ -253,9 +339,20 @@ std::string add_region(skippy_receipt_capture & capture, const skippy_receipt_la
+         }
+         capture.substitutes.push_back({state.read.tensor, state.read.axis, SKIPPY_RECEIPT_TENSOR_MIXING_STATE, index});
+         add_state_left(capture, state, layer, index);
++        for (ggml_tensor * w : state.writes) {
++            capture.region_writes.push_back(w);
++            region_roots.push_back(w);
++        }
+     }
+     for (size_t i = 0; i < plan.mixing_outputs.size(); ++i) {
++        if (attn_outputs.count(static_cast<int32_t>(i)) != 0) {
++            continue;
++        }
+         add_value(capture, plan.mixing_outputs[i], layer, SKIPPY_RECEIPT_TENSOR_MIXING_OUTPUT, static_cast<int32_t>(i));
++        region_roots.push_back(plan.mixing_outputs[i].tensor);
++    }
++    if (reads_kv_cache(region_roots, capture.substitutes, facts)) {
++        return "the token mixing of layer " + std::to_string(layer) + " reads a KV cache";
+     }
+     return {};
+ }
+@@ -268,6 +365,13 @@ void add_anchor_nodes(skippy_receipt_capture & capture, const skippy_receipt_lay
+     if (entry->op != GGML_OP_NONE && (entry->flags & GGML_TENSOR_FLAG_INPUT) == 0) {
+         capture.anchor_nodes.push_back({entry, plan.entry.axis, SKIPPY_RECEIPT_TENSOR_RESIDUAL, 0, plan.layer});
+     }
++    for (const auto & cr : plan.cross_residuals) {
++        ggml_tensor * t = cr.second.tensor;
++        if (t->op != GGML_OP_NONE && (t->flags & GGML_TENSOR_FLAG_INPUT) == 0) {
++            capture.anchor_nodes.push_back(
++                    {t, cr.second.axis, SKIPPY_RECEIPT_TENSOR_CROSS_RESIDUAL, cr.first, plan.layer});
++        }
++    }
+     for (size_t i = 0; i < plan.mixing_outputs.size(); ++i) {
+         const auto & out = plan.mixing_outputs[i];
+         capture.anchor_nodes.push_back(
+@@ -288,7 +392,7 @@ ggml_tensor * stage_logits(const skippy_receipt_capture & capture, llm_graph_res
+ }
+ 
+ std::string select_targets(skippy_receipt_capture & capture, const std::vector<skippy_receipt_layer_plan> & plans,
+-        ggml_tensor * logits) {
++        ggml_tensor * logits, const skippy_receipt_graph_facts & facts) {
+     if (capture.mode == skippy_receipt_mode::record) {
+         for (const auto & plan : plans) {
+             add_committed(capture, plan);
+@@ -316,6 +420,9 @@ std::string select_targets(skippy_receipt_capture & capture, const std::vector<s
+         if (capture.mode == skippy_receipt_mode::replay) {
+             add_committed(capture, plan);
+             if (!capture.committed_only) {
++                for (const auto & cr : plan.cross_residuals) {
++                    add_value(capture, cr.second, plan.layer, SKIPPY_RECEIPT_TENSOR_CROSS_RESIDUAL, cr.first);
++                }
+                 add_matmuls(capture, plan, true);
+                 for (size_t i = 0; i < plan.selections.size(); ++i) {
+                     add_value(capture, plan.selections[i].output, plan.layer, SKIPPY_RECEIPT_TENSOR_SELECTION,
+@@ -324,7 +431,7 @@ std::string select_targets(skippy_receipt_capture & capture, const std::vector<s
+                 add_anchor_nodes(capture, plan);
+             }
+         } else if (capture.mode == skippy_receipt_mode::region) {
+-            const std::string error = add_region(capture, plan);
++            const std::string error = add_region(capture, plan, facts);
+             if (!error.empty()) {
+                 return error;
+             }
+@@ -345,10 +452,11 @@ std::string select_targets(skippy_receipt_capture & capture, const std::vector<s
+     return {};
+ }
+ 
+-// The attention ops of the layers a replay or glue evaluation reports.
++// The attention ops of the layers a replay, glue or region evaluation reports.
+ void describe_attention(skippy_receipt_capture & capture, llm_graph_result & res,
+         const std::vector<skippy_receipt_layer_plan> & plans, const skippy_receipt_graph_facts & facts) {
+-    if (capture.mode != skippy_receipt_mode::replay && capture.mode != skippy_receipt_mode::glue) {
++    if (capture.mode != skippy_receipt_mode::replay && capture.mode != skippy_receipt_mode::glue &&
++            capture.mode != skippy_receipt_mode::region) {
+         return;
+     }
+     for (const auto & plan : plans) {
+@@ -366,18 +474,48 @@ void describe_attention(skippy_receipt_capture & capture, llm_graph_result & res
+     }
+ }
+ 
++void keep_alive(ggml_tensor * t) {
++    ggml_set_output(t);
++    for (ggml_tensor * root = t->view_src; root != nullptr; root = root->view_src) {
++        ggml_set_output(root);
++    }
++}
++
++void preserve_record_flags(const std::vector<skippy_receipt_layer_plan> & plans) {
++    for (const auto & plan : plans) {
++        keep_alive(plan.entry.tensor);
++        for (const auto & in : plan.mixing_inputs) {
++            keep_alive(in.tensor);
++        }
++        for (const auto & out : plan.mixing_outputs) {
++            keep_alive(out.tensor);
++        }
++        for (const auto & st : plan.states) {
++            keep_alive(st.read.tensor);
++        }
++    }
++    if (!plans.empty()) {
++        keep_alive(plans.back().exit.tensor);
++    }
++}
++
+ std::string find_targets(skippy_receipt_capture & capture, llm_graph_result & res, int64_t n_tokens, int64_t n_seqs) {
+     std::vector<skippy_receipt_layer_plan> plans;
+-    const skippy_receipt_graph_facts facts = graph_facts(res, n_tokens, n_seqs);
++    const skippy_receipt_graph_facts facts = graph_facts(capture, res, n_tokens, n_seqs);
+     std::string error = skippy_receipt_classify(res.get_gf(), facts, plans);
+     if (!error.empty()) {
+         return error;
+     }
+-    error = select_targets(capture, plans, stage_logits(capture, res, plans));
++    describe_attention(capture, res, plans, facts);
++    error = select_targets(capture, plans, stage_logits(capture, res, plans), facts);
+     if (!error.empty()) {
+         return error;
+     }
+-    describe_attention(capture, res, plans, facts);
++    if (capture.mode == skippy_receipt_mode::replay) {
++        // Keep the same output-tensor flags across every layer as recording so
++        // backends pick identical op fusions during replay.
++        preserve_record_flags(plans);
++    }
+     const auto & imports = res.get_skippy_activation_imports();
+     if (imports.size() > 1) {
+         return "a stage with more than one activation import";
+@@ -401,22 +539,16 @@ std::string find_targets(skippy_receipt_capture & capture, llm_graph_result & re
+     return {};
+ }
+ 
+-void keep_alive(ggml_tensor * t) {
+-    ggml_set_output(t);
+-    for (ggml_tensor * root = t->view_src; root != nullptr; root = root->view_src) {
+-        ggml_set_output(root);
+-    }
+-}
+-
+-// Replay and glue: stop once every reported tensor is computed.
++// Replay and glue: stop once every reported tensor and attention constant node is computed.
+ void stop_after_targets(skippy_receipt_capture & capture, ggml_cgraph * gf) {
+     std::set<const ggml_tensor *> nodes;
+     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+         nodes.insert(ggml_graph_node(gf, i));
+     }
+-    for (const auto & target : capture.targets) {
+-        // a state a region leaves is in its storage once the write has run
+-        const ggml_tensor * t = target.after != nullptr ? target.after : target.tensor;
++    auto wait_for = [&](const ggml_tensor * t) {
++        if (t == nullptr) {
++            return;
++        }
+         if (nodes.count(t) == 0) {
+             t = root_of(t);
+         }
+@@ -424,6 +556,14 @@ void stop_after_targets(skippy_receipt_capture & capture, ggml_cgraph * gf) {
+         if (nodes.count(t) != 0) {
+             capture.stop_after.insert(t);
+         }
++    };
++    for (const auto & target : capture.targets) {
++        // a state a region leaves is in its storage once the write has run
++        wait_for(target.after != nullptr ? target.after : target.tensor);
++    }
++    for (const auto & op : capture.attention) {
++        wait_for(op.sinks_input);
++        wait_for(op.output_rotation_input);
+     }
+ }
+ 
+@@ -469,12 +609,9 @@ void bound_selections(skippy_receipt_capture & capture, ggml_cgraph * gf) {
+ // allocation, so the reserve graph is substituted the same way.
+ void substitute(skippy_receipt_capture & capture) {
+     for (const auto & s : capture.substitutes) {
+-        // a substituted view (of a rotation product) holds its value in the
+-        // product, which then computes nothing either
+-        for (ggml_tensor * node : {s.node, s.node->view_src}) {
+-            if (node == nullptr) {
+-                continue;
+-            }
++        // a substituted view holds its value in its root chain, which then
++        // computes nothing either
++        for (ggml_tensor * node = s.node; node != nullptr; node = node->view_src) {
+             node->op = GGML_OP_NONE;
+             for (auto & src : node->src) {
+                 src = nullptr;
+@@ -485,6 +622,58 @@ void substitute(skippy_receipt_capture & capture) {
+     }
+ }
+ 
++// Rebuilds `gf` in-place to contain only the nodes reachable backward from the
++// reported targets, region writes, attention constants, and graph inputs. This
++// lets glue, region, and entry evaluations run one layer of an unsplit graph
++// (such as a looped trunk) without touching other layers' weights or nodes.
++void prune_graph_to_targets(skippy_receipt_capture & capture, ggml_cgraph * gf) {
++    std::vector<ggml_tensor *> inputs;
++    std::unordered_set<const ggml_tensor *> seen_inputs;
++    auto collect_input = [&](ggml_tensor * t) {
++        if (t != nullptr && (t->flags & GGML_TENSOR_FLAG_INPUT) != 0 && t->op == GGML_OP_NONE &&
++                seen_inputs.insert(t).second) {
++            inputs.push_back(t);
++        }
++    };
++    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++        ggml_tensor * node = ggml_graph_node(gf, i);
++        collect_input(node);
++        collect_input(node->view_src);
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            collect_input(node->src[s]);
++        }
++    }
++    ggml_graph_clear(gf);
++    for (ggml_tensor * leaf : inputs) {
++        ggml_build_forward_expand(gf, leaf);
++    }
++    for (const auto & s : capture.substitutes) {
++        ggml_tensor * root = const_cast<ggml_tensor *>(root_of(s.node));
++        ggml_build_forward_expand(gf, root);
++        if (s.node != root) {
++            ggml_build_forward_expand(gf, s.node);
++        }
++    }
++    for (ggml_tensor * w : capture.region_writes) {
++        ggml_build_forward_expand(gf, w);
++    }
++    for (const auto & target : capture.targets) {
++        if (target.after != nullptr) {
++            ggml_build_forward_expand(gf, const_cast<ggml_tensor *>(target.after));
++        } else {
++            ggml_build_forward_expand(gf, target.tensor);
++        }
++    }
++    for (const auto & op : capture.attention) {
++        if (op.sinks_input != nullptr) {
++            ggml_build_forward_expand(gf, const_cast<ggml_tensor *>(op.sinks_input));
++        }
++        if (op.output_rotation_input != nullptr) {
++            ggml_build_forward_expand(gf, const_cast<ggml_tensor *>(op.output_rotation_input));
++        }
++    }
++}
++
+ // Keeps where the graph's stored rows sit in the cache, for an attention
+ // check that reads them once the graph is gone.
+ void remember_cache_rows(skippy_receipt_capture & capture) {
+@@ -528,20 +717,46 @@ void force_f32_attention(ggml_cgraph * gf) {
+     }
+ }
+ 
++// Non-weight MUL_MAT nodes inside layer glue (such as padded relative-bias
++// projections or residual-bank mixes) and F32 weight matmuls (such as routers
++// and low-rank loop gates) are compared against the CPU auditor's exact f32
++// evaluation; request exact f32 accumulation so TF32 tensor-core or fused paths
++// stay bit-consistent between recording, replay, and audit.
++void force_f32_glue_matmuls(ggml_cgraph * gf, const skippy_receipt_capture & capture) {
++    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++        ggml_tensor * node = ggml_graph_node(gf, i);
++        if (node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr) {
++            continue;
++        }
++        const ggml_tensor * w = node->src[0];
++        const bool is_weight = w->op == GGML_OP_NONE &&
++                ((w->buffer != nullptr &&
++                  ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) ||
++                 capture.model_weights.count(w) != 0);
++        if (!is_weight || w->type == GGML_TYPE_F32) {
++            ggml_prec_set_acc(node, GGML_PREC_F32);
++        }
++    }
++}
++
+ void mark(skippy_receipt_capture & capture, llm_graph_result & res, int64_t n_tokens, int64_t n_seqs) {
+     if (capture.f32_matmuls) {
+         force_f32_matmuls(res.get_gf());
++    } else {
++        force_f32_glue_matmuls(res.get_gf(), capture);
+     }
+     if (capture.f32_attention) {
+         force_f32_attention(res.get_gf());
+     }
+     capture.targets.clear();
+     capture.state_views.clear();
++    capture.region_writes.clear();
+     capture.substitutes.clear();
+     capture.anchor_nodes.clear();
+     capture.attention.clear();
+     capture.unchecked_weights.clear();
+     capture.input = nullptr;
++    capture.pruned = false;
+     capture.stop_after.clear();
+     // a new graph has new targets, which the device may be able to hash
+     capture.digest_refused = false;
+@@ -549,6 +764,7 @@ void mark(skippy_receipt_capture & capture, llm_graph_result & res, int64_t n_to
+     if (!capture.graph_error.empty()) {
+         capture.targets.clear();
+         capture.state_views.clear();
++        capture.region_writes.clear();
+         capture.substitutes.clear();
+         capture.anchor_nodes.clear();
+         capture.attention.clear();
+@@ -559,6 +775,11 @@ void mark(skippy_receipt_capture & capture, llm_graph_result & res, int64_t n_to
+         bound_selections(capture, res.get_gf());
+         substitute(capture);
+     }
++    if (capture.mode == skippy_receipt_mode::glue || capture.mode == skippy_receipt_mode::region ||
++            capture.mode == skippy_receipt_mode::entry) {
++        prune_graph_to_targets(capture, res.get_gf());
++        capture.pruned = true;
++    }
+     if (capture.mode != skippy_receipt_mode::record) {
+         stop_after_targets(capture, res.get_gf());
+     }
+@@ -651,7 +872,7 @@ void write_anchors(skippy_receipt_capture & capture, const ggml_tensor * t) {
+ using substitute_roots = std::map<ggml_tensor *, std::vector<uint8_t>>;
+ 
+ ggml_tensor * substitute_root(const skippy_receipt_substitute & s) {
+-    return s.node->view_src != nullptr ? s.node->view_src : s.node;
++    return const_cast<ggml_tensor *>(root_of(s.node));
+ }
+ 
+ // The first id of `n` opened ids that is no row of what the selection
+@@ -689,9 +910,12 @@ std::string fill_substitutes(const skippy_receipt_capture & capture, const skipp
+         const int64_t len = column_len(s.node, s.axis);
+         const ggml_type type = reported_type(s.node->type);
+         std::vector<uint8_t> & buffer = roots.at(substitute_root(s));
+-        if (value == nullptr && s.kind == SKIPPY_RECEIPT_TENSOR_MIXING_OUTPUT) {
+-            // every mixing output is committed, so an opening always has it
+-            return "no opened value for " + std::string(s.node->name);
++        if (value == nullptr &&
++                (s.kind == SKIPPY_RECEIPT_TENSOR_MIXING_OUTPUT || s.kind == SKIPPY_RECEIPT_TENSOR_CROSS_RESIDUAL)) {
++            // every mixing output and cross-layer residual is committed, so an opening always has it
++            if (capture.mode != skippy_receipt_mode::region) {
++                return "no opened value for " + std::string(s.node->name);
++            }
+         }
+         if (value == nullptr || value->values == nullptr) {
+             // nothing was opened (a row the layer did not keep): zeros
+@@ -744,6 +968,7 @@ void skippy_receipt_mark_reserve_graph(
+     reserve.n_vocab = capture.n_vocab;
+     reserve.f32_matmuls = capture.f32_matmuls;
+     reserve.f32_attention = capture.f32_attention;
++    reserve.model_weights = capture.model_weights;
+     mark(reserve, res, n_tokens, n_seqs);
+     capture.replan = !reserve.graph_error.empty();
+ }
+diff --git a/src/skippy/receipts_internal.h b/src/skippy/receipts_internal.h
+index fd1bd8bcb..6ed508171 100644
+--- a/src/skippy/receipts_internal.h
++++ b/src/skippy/receipts_internal.h
+@@ -199,10 +199,18 @@ struct skippy_receipt_capture {
+     // region: the states the current graph leaves, as views of their storage
+     // that targets point to; a deque, so they stay where they are
+     std::deque<ggml_tensor> state_views;
++    // region: all state-writing nodes that must remain in a pruned region graph
++    std::vector<ggml_tensor *> region_writes;
+     std::vector<skippy_receipt_substitute> substitutes;
+     std::vector<std::string> unchecked_weights;
+     ggml_tensor * input = nullptr;
+     std::string graph_error;
++    // glue/region/entry: every tensor owned by the model (including
++    // non-resident weight tensors in a partial audit load)
++    std::unordered_set<const ggml_tensor *> model_weights;
++    // the graph was pruned to a single layer's targets (glue/region/entry), so
++    // the context skips extracting logits/embeddings from pruned nodes
++    bool pruned = false;
+     // the reserve graph had no receipt tensors to mark
+     bool replan = false;
+     // set by a glue evaluation that cannot use its opened values
+@@ -398,10 +406,26 @@ void skippy_receipt_state_event(skippy_receipt_capture & capture, const skippy_r
+ class llama_kv_cache;
+ class llama_kv_cache_context;
+ 
+-// The plain KV cache of a context's memory: the memory itself, or the
+-// attention cache of hybrid memory. nullptr for any other memory.
+-llama_kv_cache * skippy_receipt_attention_cache(llama_context * ctx);
+-const llama_kv_cache_context * skippy_receipt_attention_context(const llama_memory_context_i * mctx);
++// The KV cache(s) of a context's memory: a single plain cache (directly or
++// inside non-indexed hybrid memory), or a synchronized (base, SWA) pair from
++// an ISWA cache (directly or inside hybrid-ISWA memory) whose two halves have
++// the same cell capacity and stream count. Empty for any other memory.
++struct skippy_receipt_kv_pair {
++    llama_kv_cache * primary = nullptr;
++    llama_kv_cache * secondary = nullptr;
++
++    explicit operator bool() const { return primary != nullptr; }
++};
++
++struct skippy_receipt_kv_context_pair {
++    const llama_kv_cache_context * primary = nullptr;
++    const llama_kv_cache_context * secondary = nullptr;
++
++    explicit operator bool() const { return primary != nullptr; }
++};
++
++skippy_receipt_kv_pair skippy_receipt_attention_caches(llama_context * ctx);
++skippy_receipt_kv_context_pair skippy_receipt_attention_contexts(const llama_memory_context_i * mctx);
+ 
+ // Imports a state the recorder reported into `seq` of a context with
+ // hybrid memory.
+diff --git a/src/skippy/receipts_layers.cpp b/src/skippy/receipts_layers.cpp
+index efb52d03c..585e992d8 100644
+--- a/src/skippy/receipts_layers.cpp
++++ b/src/skippy/receipts_layers.cpp
+@@ -27,7 +27,8 @@ bool is_selection_op(ggml_op op) {
+ // Ops that may combine per-token values with persistent state or other
+ // values nothing commits, and so start a token-mixing region.
+ bool may_read_other_tokens(ggml_op op) {
+-    return mixes_tokens(op) || op == GGML_OP_MUL_MAT || op == GGML_OP_SOFT_MAX || op == GGML_OP_CONCAT;
++    return mixes_tokens(op) || op == GGML_OP_MUL_MAT || op == GGML_OP_SOFT_MAX || op == GGML_OP_CONCAT ||
++           op == GGML_OP_GET_ROWS;
+ }
+ 
+ class classifier : private token_axis_rules {
+@@ -41,6 +42,7 @@ public:
+ 
+     std::string run(std::vector<skippy_receipt_layer_plan> & plans) {
+         classify_outside_layers();
++        prev_residuals_.clear();
+         int32_t previous = -1;
+         for (const auto & bounds : facts_.layers) {
+             if (bounds.exit != nullptr && node_index(bounds.exit) < 0) {
+@@ -57,6 +59,9 @@ public:
+             if (!error.empty()) {
+                 return "layer " + std::to_string(bounds.layer) + ": " + error;
+             }
++            if (bounds.entry != nullptr && prev_residuals_.count(bounds.entry) == 0) {
++                prev_residuals_[bounds.entry] = bounds.layer;
++            }
+             plans.push_back(std::move(plan));
+         }
+         if (plans.empty()) {
+@@ -70,13 +75,27 @@ private:
+     std::unordered_map<const ggml_tensor *, int> index_;
+     // every node as seen from outside any layer
+     std::vector<value_info> outside_;
++    // committed residual tensors from earlier layers -> source layer index
++    std::unordered_map<const ggml_tensor *, int32_t> prev_residuals_;
+ 
+     // the layer being classified
+     bool in_layer_ = false;
++    bool prepass_ = false;
++    int lo_ = -1;
+     const ggml_tensor * entry_ = nullptr;
+     value_info entry_info_;
+     std::unordered_map<const ggml_tensor *, value_info> local_;
++    std::unordered_map<const ggml_tensor *, value_info> cross_cache_;
++    std::unordered_map<int32_t, skippy_receipt_value> cross_used_;
++    std::unordered_set<const ggml_tensor *> region_nodes_;
++    std::unordered_set<const ggml_tensor *> early_outputs_;
++    std::unordered_set<const ggml_tensor *> pre_from_attn_;
++    std::unordered_set<const ggml_tensor *> stays_taint_;
++    std::unordered_set<const ggml_tensor *> clean_axis_taint_;
+     skippy_receipt_layer_plan * plan_ = nullptr;
++    size_t layer_weight_bytes_ = 0;
++    size_t unchecked_all_bytes_ = 0;
++    size_t unchecked_non_recr_bytes_ = 0;
+     std::string error_;
+ 
+     // A model weight. A constant of the context is none, wherever it is kept.
+@@ -134,6 +153,82 @@ private:
+         return {value_class::opaque, AXIS_LOST, true};
+     }
+ 
++    // Resolves a node computed before this layer if it is pure per-token glue
++    // (no weights, no state, no token mixing) over earlier committed residuals.
++    value_info resolve_cross_node(const ggml_tensor * t) const {
++        if (t == nullptr) {
++            return uncommitted();
++        }
++        if (t == entry_) {
++            return entry_info_;
++        }
++        const auto local_it = local_.find(t);
++        if (local_it != local_.end()) {
++            return local_it->second;
++        }
++        const auto cached = cross_cache_.find(t);
++        if (cached != cross_cache_.end()) {
++            return cached->second;
++        }
++        const auto prev = prev_residuals_.find(t);
++        if (prev != prev_residuals_.end()) {
++            if (t->ne[2] == 1 && t->ne[3] == 1) {
++                const int axis = single_ || t->ne[1] == 1 ? AXIS_SINGLE : 1;
++                const value_info vi = {value_class::clean, axis};
++                const_cast<classifier *>(this)->cross_cache_[t] = vi;
++                if (!prepass_) {
++                    const_cast<classifier *>(this)->cross_used_[prev->second] = {const_cast<ggml_tensor *>(t), axis};
++                }
++                return vi;
++            }
++        }
++        const int idx = node_index(t);
++        if (idx < 0 || idx >= lo_) {
++            return leaf_info(t);
++        }
++        const value_info out_v = outside_[static_cast<size_t>(idx)];
++        if (!(out_v.cls == value_class::opaque && out_v.foreign)) {
++            return out_v;
++        }
++        // Only trace pure per-token glue ops (no weights, no state, no mixing ops).
++        if (mixes_tokens(t->op) || t->op == GGML_OP_SET_ROWS || t->op == GGML_OP_MUL_MAT_ID ||
++                (t->op == GGML_OP_MUL_MAT && is_weight(t->src[0]))) {
++            const_cast<classifier *>(this)->cross_cache_[t] = uncommitted();
++            return uncommitted();
++        }
++        // Check sources recursively; avoid committing partial cross_used_ if this node fails.
++        bool any_clean = false;
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            const ggml_tensor * src = t->src[s];
++            if (src == nullptr || (t->op == GGML_OP_CPY && s == 1 && !is_state(src))) {
++                continue;
++            }
++            if (is_weight(src) || is_state(src)) {
++                const_cast<classifier *>(this)->cross_cache_[t] = uncommitted();
++                return uncommitted();
++            }
++            const value_info si = resolve_cross_node(src);
++            if (si.cls == value_class::clean) {
++                any_clean = true;
++            } else if (si.cls != value_class::constant) {
++                const_cast<classifier *>(this)->cross_cache_[t] = uncommitted();
++                return uncommitted();
++            }
++        }
++        if (!any_clean) {
++            const_cast<classifier *>(this)->cross_cache_[t] = uncommitted();
++            return uncommitted();
++        }
++        const axis_rule rule = clean_rule(t);
++        if (rule.kind != axis_rule::per_token) {
++            const_cast<classifier *>(this)->cross_cache_[t] = uncommitted();
++            return uncommitted();
++        }
++        const value_info vi = {value_class::clean, single_ ? AXIS_SINGLE : rule.axis};
++        const_cast<classifier *>(this)->cross_cache_[t] = vi;
++        return vi;
++    }
++
+     value_info info(const ggml_tensor * t) const override {
+         if (in_layer_) {
+             if (t == entry_) {
+@@ -143,6 +238,17 @@ private:
+             if (found != local_.end()) {
+                 return found->second;
+             }
++            if (prev_residuals_.count(t) != 0) {
++                return resolve_cross_node(t);
++            }
++            const int i = node_index(t);
++            if (i >= 0 && i < lo_ && i < static_cast<int>(outside_.size())) {
++                const value_info v = outside_[static_cast<size_t>(i)];
++                if (v.cls == value_class::opaque && v.foreign) {
++                    return resolve_cross_node(t);
++                }
++                return v;
++            }
+         }
+         const int i = node_index(t);
+         if (i >= 0 && i < static_cast<int>(outside_.size())) {
+@@ -206,7 +312,7 @@ private:
+         }
+         m.input = {x, axis};
+         m.output = {node, axis};
+-        if (in_layer_) {
++        if (in_layer_ && !prepass_) {
+             plan_->matmuls.push_back(m);
+         }
+         return {value_class::clean, axis};
+@@ -229,6 +335,9 @@ private:
+             return {value_class::taint, AXIS_LOST};
+         }
+         if (si.cls != value_class::clean) {
++            if (prepass_ && si.cls == value_class::taint) {
++                return {value_class::opaque, AXIS_LOST};
++            }
+             // A stored row is committed as stored, and the client checks it
+             // against the row it computes from the layer's glue. It cannot
+             // compute a row from inside a token-mixing region, from state,
+@@ -252,7 +361,7 @@ private:
+             fail(std::string("cannot follow tokens into cache write ") + node->name);
+             return uncommitted();
+         }
+-        if (in_layer_) {
++        if (in_layer_ && !prepass_) {
+             skippy_receipt_store store;
+             store.node = node;
+             store.rows = rows;
+@@ -264,6 +373,10 @@ private:
+ 
+     value_info classify(ggml_tensor * node) {
+         const ggml_tensor * src0 = node->src[0];
++        if (node->op == GGML_OP_FILL) {
++            // FILL overwrites its tensor with a scalar constant in op_params
++            return {value_class::constant, AXIS_LOST};
++        }
+         if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && is_weight(src0)) {
+             return weight_matmul(node);
+         }
+@@ -423,14 +536,53 @@ private:
+     }
+ 
+     void find_regions(int lo, int hi, const ggml_tensor * exit) {
++        // Count intra-layer consumers so single-use permute+cont adapters feeding
++        // an indexed bias GET_ROWS can be folded into the attention mixing region,
++        // keeping the bias_table mixing input identical across CPU and CUDA.
++        std::unordered_map<const ggml_tensor *, int> use_count;
++        for (int i = lo + 1; i <= hi; ++i) {
++            const ggml_tensor * node = ggml_graph_node(gf_, i);
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                if (node->src[s] != nullptr) {
++                    use_count[node->src[s]]++;
++                }
++            }
++        }
++        for (int i = lo + 1; i <= hi; ++i) {
++            ggml_tensor * node = ggml_graph_node(gf_, i);
++            if (node->op != GGML_OP_GET_ROWS || region_nodes_.count(node) == 0) {
++                continue;
++            }
++            ggml_tensor * cont = node->src[0];
++            if (cont == nullptr || cont->op != GGML_OP_CONT || use_count[cont] != 1 ||
++                    local_.count(cont) == 0 || local_[cont].cls != value_class::clean) {
++                continue;
++            }
++            ggml_tensor * perm = cont->src[0];
++            if (perm == nullptr || perm->op != GGML_OP_PERMUTE || use_count[perm] != 1 ||
++                    local_.count(perm) == 0 || local_[perm].cls != value_class::clean) {
++                continue;
++            }
++            ggml_tensor * tbl = perm->src[0];
++            if (tbl != nullptr && info(tbl).cls == value_class::clean && readable_axis(info(tbl).axis)) {
++                region_nodes_.insert(cont);
++                region_nodes_.insert(perm);
++                local_[cont].cls = value_class::taint;
++                local_[perm].cls = value_class::taint;
++            }
++        }
++
+         std::unordered_set<const ggml_tensor *> unchecked;
++        std::unordered_set<const ggml_tensor *> non_recurrent_unchecked;
+         std::unordered_set<const ggml_tensor *> layer_weights;
+         std::unordered_set<const ggml_tensor *> seen_inputs;
+         std::unordered_set<const ggml_tensor *> seen_sources;
++        std::unordered_set<const ggml_tensor *> seen_non_recr_sources;
+         std::vector<ggml_tensor *> inputs;
+         for (int i = lo + 1; i <= hi; ++i) {
+             ggml_tensor * node = ggml_graph_node(gf_, i);
+-            const bool taint = local_[node].cls == value_class::taint;
++            const bool taint = region_nodes_.count(node) != 0;
++            const bool attn_region = pre_from_attn_.count(node) != 0;
+             for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                 ggml_tensor * src = node->src[s];
+                 if (src == nullptr) {
+@@ -442,11 +594,17 @@ private:
+                 if (!taint) {
+                     continue;
+                 }
++                if (region_nodes_.count(src) != 0 && early_outputs_.count(src) == 0) {
++                    continue;
++                }
+                 const value_info si = info(src);
+                 if (si.cls == value_class::constant || si.cls == value_class::opaque) {
+                     // a weight applied to state before the region reads it
+                     // is as unchecked as one the region reads itself
+                     collect_weights(src, unchecked, seen_sources);
++                    if (attn_region) {
++                        collect_weights(src, non_recurrent_unchecked, seen_non_recr_sources);
++                    }
+                 } else if (si.cls == value_class::clean && seen_inputs.insert(src).second) {
+                     if (!readable_axis(si.axis)) {
+                         fail(std::string("cannot follow tokens into token-mixing input ") + src->name);
+@@ -462,33 +620,47 @@ private:
+             plan_->mixing_inputs.push_back({t, info(t).axis});
+         }
+         std::unordered_set<const ggml_tensor *> seen_outputs;
++        std::vector<skippy_receipt_value> outputs;
++        for (int i = lo + 1; i <= hi; ++i) {
++            ggml_tensor * node = ggml_graph_node(gf_, i);
++            if (early_outputs_.count(node) != 0 && seen_outputs.insert(node).second) {
++                outputs.push_back({node, local_[node].axis});
++            }
++        }
+         for (const auto & m : plan_->matmuls) {
+             if (info(m.input.tensor).cls != value_class::taint) {
+                 continue;
+             }
+             const skippy_receipt_value out = region_output(m.input.tensor);
+             if (seen_outputs.insert(out.tensor).second) {
+-                plan_->mixing_outputs.push_back(out);
++                outputs.push_back(out);
+             }
+         }
++        std::stable_sort(outputs.begin(), outputs.end(), [this](const skippy_receipt_value & a, const skippy_receipt_value & b) {
++            return node_index(a.tensor) < node_index(b.tensor);
++        });
++        plan_->mixing_outputs = std::move(outputs);
+         if (info(exit).cls == value_class::taint) {
+             fail("token mixing reaches the layer output without a weight matmul");
+         }
+         size_t total = 0;
+-        size_t hidden = 0;
++        size_t hidden_all = 0;
++        size_t hidden_non_recurrent = 0;
+         for (const ggml_tensor * w : layer_weights) {
+             total += ggml_nbytes(w);
+         }
+         for (const ggml_tensor * w : unchecked) {
+-            hidden += ggml_nbytes(w);
++            hidden_all += ggml_nbytes(w);
+             plan_->unchecked_weights.push_back(w);
+         }
++        for (const ggml_tensor * w : non_recurrent_unchecked) {
++            hidden_non_recurrent += ggml_nbytes(w);
++        }
+         std::sort(plan_->unchecked_weights.begin(), plan_->unchecked_weights.end(),
+                 [](const ggml_tensor * a, const ggml_tensor * b) { return std::string(a->name) < b->name; });
+-        if (static_cast<double>(hidden) > SKIPPY_RECEIPT_MAX_UNCHECKED_WEIGHTS * static_cast<double>(total)) {
+-            fail("token-mixing ops read " + std::to_string(hidden) + " of the layer's " + std::to_string(total) +
+-                    " weight bytes, more than receipts leave unchecked");
+-        }
++        layer_weight_bytes_ = total;
++        unchecked_all_bytes_ = hidden_all;
++        unchecked_non_recr_bytes_ = hidden_non_recurrent;
+     }
+ 
+     void find_routers_and_selections(int lo, int hi) {
+@@ -532,7 +704,7 @@ private:
+ 
+     void find_states(int lo, int hi) {
+         skippy_receipt_state_scan scan;
+-        scan.in_region = [this](const ggml_tensor * t) { return info(t).cls == value_class::taint; };
++        scan.in_region = [this](const ggml_tensor * t) { return region_nodes_.count(t) != 0; };
+         scan.storage = &facts_.recurrent_storage;
+         scan.n_seqs = facts_.n_seqs;
+         const std::string error = skippy_receipt_find_states(gf_, lo, hi, scan, plan_->states);
+@@ -541,6 +713,97 @@ private:
+         }
+     }
+ 
++    // Pre-pass to identify recurrent taint nodes that must stay inside a
++    // token-mixing region (feeding another mixing op, a state write, or a
++    // multi-taint merge) vs nodes that can cleanly exit into per-token glue.
++    void analyze_recurrent_exits(int lo, int hi) {
++        pre_from_attn_.clear();
++        stays_taint_.clear();
++        clean_axis_taint_.clear();
++
++        prepass_ = true;
++        local_.clear();
++        cross_cache_.clear();
++        std::unordered_set<const ggml_tensor *> pre_taint;
++        for (int i = lo + 1; i <= hi; ++i) {
++            ggml_tensor * node = ggml_graph_node(gf_, i);
++            const value_info vi = classify(node);
++            local_[node] = vi;
++            if (vi.cls != value_class::taint) {
++                continue;
++            }
++            pre_taint.insert(node);
++            bool from_attn = node->op == GGML_OP_FLASH_ATTN_EXT;
++            int taint_srcs = 0;
++            bool has_clean_same_shape = false;
++            bool inherits_clean_axis = false;
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                const ggml_tensor * src = node->src[s];
++                if (src == nullptr || (node->op == GGML_OP_CPY && s == 1 && !is_state(src))) {
++                    continue;
++                }
++                if (pre_from_attn_.count(src) != 0) {
++                    from_attn = true;
++                }
++                const value_info si = info(src);
++                if (si.cls == value_class::taint) {
++                    if (clean_axis_taint_.count(src) != 0) {
++                        inherits_clean_axis = true;
++                    } else {
++                        ++taint_srcs;
++                    }
++                } else if (si.cls == value_class::clean &&
++                        src->ne[0] == node->ne[0] && src->ne[1] == node->ne[1] &&
++                        src->ne[2] == node->ne[2] && src->ne[3] == node->ne[3]) {
++                    has_clean_same_shape = true;
++                }
++            }
++            if (from_attn) {
++                pre_from_attn_.insert(node);
++            }
++            const bool is_recr_write =
++                    (node->op == GGML_OP_SET_ROWS && node->src[2] != nullptr &&
++                     facts_.recurrent_storage.count(root_of(node->src[2])) != 0) ||
++                    (node->op == GGML_OP_CPY && node->src[1] != nullptr &&
++                     facts_.recurrent_storage.count(root_of(node->src[1])) != 0);
++            if (mixes_tokens(node->op) || is_recr_write || taint_srcs >= 2) {
++                stays_taint_.insert(node);
++            }
++            if (!mixes_tokens(node->op) && !is_recr_write) {
++                const bool binary_op = node->op == GGML_OP_ADD || node->op == GGML_OP_SUB ||
++                                       node->op == GGML_OP_MUL || node->op == GGML_OP_DIV;
++                if ((binary_op && has_clean_same_shape) || inherits_clean_axis) {
++                    clean_axis_taint_.insert(node);
++                }
++            }
++        }
++        // Propagate stays_taint and pre_from_attn backward across pre_taint edges
++        // (e.g., dense_bias_mask feeding FLASH_ATTN_EXT is part of attention).
++        for (int i = hi; i > lo; --i) {
++            const ggml_tensor * node = ggml_graph_node(gf_, i);
++            const bool st = stays_taint_.count(node) != 0;
++            const bool fa = pre_from_attn_.count(node) != 0;
++            if (!st && !fa) {
++                continue;
++            }
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                const ggml_tensor * src = node->src[s];
++                if (src != nullptr && pre_taint.count(src) != 0) {
++                    if (st) {
++                        stays_taint_.insert(src);
++                    }
++                    if (fa) {
++                        pre_from_attn_.insert(src);
++                    }
++                }
++            }
++        }
++        prepass_ = false;
++        error_.clear();
++        local_.clear();
++        cross_cache_.clear();
++    }
++
+     std::string classify_layer(const skippy_receipt_graph_facts::layer_bounds & bounds,
+             skippy_receipt_layer_plan & plan) {
+         if (bounds.entry == nullptr || bounds.exit == nullptr) {
+@@ -557,31 +820,67 @@ private:
+         }
+         plan.layer = bounds.layer;
+         plan_ = &plan;
++        lo_ = lo;
+         error_.clear();
+         local_.clear();
++        cross_cache_.clear();
++        cross_used_.clear();
++        region_nodes_.clear();
++        early_outputs_.clear();
+         in_layer_ = true;
+         entry_ = entry;
+         entry_info_ = {value_class::clean, single_ || entry->ne[1] == 1 ? AXIS_SINGLE : 1};
+         plan.entry = {bounds.entry, entry_info_.axis};
++
++        analyze_recurrent_exits(lo, hi);
++
+         for (int i = lo + 1; i <= hi; ++i) {
+             ggml_tensor * node = ggml_graph_node(gf_, i);
+-            local_[node] = classify(node);
++            value_info vi = classify(node);
++            if (vi.cls == value_class::taint) {
++                region_nodes_.insert(node);
++                if (pre_from_attn_.count(node) == 0 && stays_taint_.count(node) == 0 &&
++                        node->view_src == nullptr && clean_axis_taint_.count(node) != 0 &&
++                        readable_axis(vi.axis)) {
++                    early_outputs_.insert(node);
++                    vi.cls = value_class::clean;
++                }
++            }
++            local_[node] = vi;
+         }
+         const value_info exit = info(bounds.exit);
+         if (exit.cls != value_class::clean || !readable_axis(exit.axis)) {
+             fail("the block exit is not a per-token value the client computes");
+         }
+         plan.exit = {bounds.exit, exit.axis};
++        for (const auto & kv : cross_used_) {
++            plan.cross_residuals.push_back(kv);
++        }
++        std::sort(plan.cross_residuals.begin(), plan.cross_residuals.end(),
++                [](const auto & a, const auto & b) { return a.first < b.first; });
+         if (error_.empty()) {
+             find_regions(lo, hi, bounds.exit);
+         }
+         if (error_.empty()) {
+             find_states(lo, hi);
+         }
++        if (error_.empty()) {
++            // Weights read by recurrent token-mixing ops are checked by
++            // eval_receipt_region when the layer commits recurrent state;
++            // enforce the unchecked-weight budget on weights no check covers.
++            const size_t unchecked_budget_bytes =
++                    plan.states.empty() ? unchecked_all_bytes_ : unchecked_non_recr_bytes_;
++            if (static_cast<double>(unchecked_budget_bytes) >
++                    SKIPPY_RECEIPT_MAX_UNCHECKED_WEIGHTS * static_cast<double>(layer_weight_bytes_)) {
++                fail("token-mixing ops read " + std::to_string(unchecked_budget_bytes) + " of the layer's " +
++                        std::to_string(layer_weight_bytes_) + " weight bytes, more than receipts leave unchecked");
++            }
++        }
+         if (error_.empty()) {
+             find_routers_and_selections(lo, hi);
+         }
+         in_layer_ = false;
++        lo_ = -1;
+         plan_ = nullptr;
+         return error_;
+     }
+diff --git a/src/skippy/receipts_layers.h b/src/skippy/receipts_layers.h
+index 4d87c6753..6ca76891a 100644
+--- a/src/skippy/receipts_layers.h
++++ b/src/skippy/receipts_layers.h
+@@ -75,9 +75,13 @@ struct skippy_receipt_state {
+     // canonical storage of the state
+     const ggml_tensor * storage = nullptr;
+     skippy_receipt_value read;
+-    // the node that writes the state back (a CPY or SET_ROWS into the
+-    // storage), null when the region writes nothing back
++    // the last node in graph order that writes the most recent state snapshot
++    // back (a CPY or SET_ROWS into the storage), null when none
+     ggml_tensor * write = nullptr;
++    // all nodes that write the most recent state snapshot back (for example,
++    // separate channel-slice convolutions updating disjoint sub-ranges of one
++    // state row), in graph order
++    std::vector<ggml_tensor *> writes;
+     // Where the write leaves the most recent state of each sequence. A
+     // region may also write rollback snapshots of earlier states, in any
+     // order of rows; they lie after the most recent one in the storage. The
+@@ -106,6 +110,9 @@ struct skippy_receipt_layer_plan {
+     std::vector<skippy_receipt_selection> selections;
+     // recurrent states the token-mixing regions read and write
+     std::vector<skippy_receipt_state> states;
++    // committed residuals from earlier layers read by this layer's glue
++    // (source_layer, value), sorted by source_layer
++    std::vector<std::pair<int32_t, skippy_receipt_value>> cross_residuals;
+     // weights read inside token-mixing regions, which nothing checks
+     std::vector<const ggml_tensor *> unchecked_weights;
+ };
+diff --git a/src/skippy/receipts_mixing_state.cpp b/src/skippy/receipts_mixing_state.cpp
+index b7e159633..0dd0fdf4b 100644
+--- a/src/skippy/receipts_mixing_state.cpp
++++ b/src/skippy/receipts_mixing_state.cpp
+@@ -117,6 +117,13 @@ skippy_receipt_state_slice left_slice(const ggml_tensor * dst, int64_t n_seqs) {
+ std::string skippy_receipt_find_states(ggml_cgraph * gf, int lo, int hi, const skippy_receipt_state_scan & scan,
+         std::vector<skippy_receipt_state> & states) {
+     states.clear();
++    struct write_span {
++        size_t snap_base = 0; // offset rounded down to a multiple of storage row
++        size_t sub_start = 0; // byte offset within the row
++        size_t sub_end = 0;   // byte end within the row
++        bool merged = false;
++    };
++    std::vector<write_span> spans;
+     std::unordered_map<const ggml_tensor *, size_t> by_storage;
+     std::unordered_set<const ggml_tensor *> seen;
+     for (int i = lo + 1; i <= hi; ++i) {
+@@ -125,17 +132,72 @@ std::string skippy_receipt_find_states(ggml_cgraph * gf, int lo, int hi, const s
+             continue;
+         }
+         if (const ggml_tensor * dst = written_destination(node, *scan.storage)) {
+-            const auto found = by_storage.find(root_of(dst));
++            const ggml_tensor * storage = root_of(dst);
++            const auto found = by_storage.find(storage);
+             if (found == by_storage.end()) {
+                 return std::string("token-mixing node ") + node->name + " writes a state its region did not read";
+             }
+-            // of several writes, the one that reaches the start of the
+-            // storage's snapshots leaves the most recent state
+             auto & state = states[found->second];
++            auto & span = spans[found->second];
+             const skippy_receipt_state_slice left = left_slice(dst, scan.n_seqs);
+-            if (state.write == nullptr || left.offset < state.left.offset) {
++            const size_t row = storage->nb[1];
++            const size_t element = ggml_type_size(storage->type);
++            if (row == 0 || element == 0 || left.axis < 0) {
++                if (state.write == nullptr) {
++                    state.write = node;
++                    state.writes.push_back(node);
++                    state.left = left;
++                }
++                continue;
++            }
++            const size_t snap_base = (left.offset / row) * row;
++            const size_t sub_start = left.offset % row;
++            size_t sub_extent = element;
++            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++                if (left.ne[d] > 1 && left.nb[d] < row) {
++                    sub_extent += static_cast<size_t>(left.ne[d] - 1) * left.nb[d];
++                }
++            }
++            const size_t sub_end = sub_start + sub_extent;
++            if (state.write == nullptr || snap_base < span.snap_base) {
++                // a write to an earlier snapshot group replaces rollback snapshots
+                 state.write = node;
++                state.writes.clear();
++                state.writes.push_back(node);
+                 state.left = left;
++                span = {snap_base, sub_start, sub_end, false};
++            } else if (snap_base == span.snap_base) {
++                // multiple writes updating disjoint sub-ranges of the same snapshot row
++                state.write = node;
++                state.writes.push_back(node);
++                if (sub_start != span.sub_start || sub_end != span.sub_end) {
++                    span.sub_start = std::min(span.sub_start, sub_start);
++                    span.sub_end = std::max(span.sub_end, sub_end);
++                    span.merged = true;
++                    const size_t merged_bytes = span.sub_end - span.sub_start;
++                    skippy_receipt_state_slice combined;
++                    combined.offset = span.snap_base + span.sub_start;
++                    combined.ne[0] = static_cast<int64_t>(merged_bytes / element);
++                    combined.nb[0] = element;
++                    if (scan.n_seqs > 1) {
++                        combined.ne[1] = scan.n_seqs;
++                        combined.nb[1] = row;
++                        combined.ne[2] = 1;
++                        combined.nb[2] = row * static_cast<size_t>(scan.n_seqs);
++                        combined.ne[3] = 1;
++                        combined.nb[3] = combined.nb[2];
++                        combined.axis = 1;
++                    } else {
++                        combined.ne[1] = 1;
++                        combined.nb[1] = merged_bytes;
++                        combined.ne[2] = 1;
++                        combined.nb[2] = merged_bytes;
++                        combined.ne[3] = 1;
++                        combined.nb[3] = merged_bytes;
++                        combined.axis = SKIPPY_RECEIPT_AXIS_SINGLE;
++                    }
++                    state.left = combined;
++                }
+             }
+             continue;
+         }
+@@ -147,15 +209,32 @@ std::string skippy_receipt_find_states(ggml_cgraph * gf, int lo, int hi, const s
+             if (storage == nullptr) {
+                 continue;
+             }
++            const auto existing = by_storage.find(storage);
++            if (existing != by_storage.end()) {
++                // multiple views slicing the same gathered state row (e.g. channel-sliced convolutions):
++                // promote the read to their common root tensor holding the full state row
++                auto & state = states[existing->second];
++                auto * common = const_cast<ggml_tensor *>(root_of(src));
++                if (common != root_of(state.read.tensor)) {
++                    return std::string("cannot follow the sequences of state ") + src->name;
++                }
++                const int32_t root_axis = sequence_axis(common, scan.n_seqs);
++                if (root_axis < 0) {
++                    return std::string("cannot follow the sequences of state ") + common->name;
++                }
++                state.read = {common, root_axis};
++                continue;
++            }
+             const int32_t axis = sequence_axis(src, scan.n_seqs);
+-            if (by_storage.count(storage) != 0 || axis < 0) {
++            if (axis < 0) {
+                 return std::string("cannot follow the sequences of state ") + src->name;
+             }
+             by_storage[storage] = states.size();
+             skippy_receipt_state state;
+             state.storage = storage;
+             state.read = {src, axis};
+-            states.push_back(state);
++            states.push_back(std::move(state));
++            spans.emplace_back();
+         }
+     }
+     return {};
+diff --git a/src/skippy/receipts_readback.cpp b/src/skippy/receipts_readback.cpp
+index af0a43019..2c2063df0 100644
+--- a/src/skippy/receipts_readback.cpp
++++ b/src/skippy/receipts_readback.cpp
+@@ -386,17 +386,25 @@ std::string describe(skippy_receipt_capture & capture, const llama_ubatch & ubat
+     std::vector<size_t> & offset = capture.readback.offsets;
+     copies.clear();
+     roots.clear();
+-    const auto * kv = skippy_receipt_attention_context(mctx);
++    const skippy_receipt_kv_context_pair kv = skippy_receipt_attention_contexts(mctx);
+     const uint32_t n = ubatch.n_tokens;
+-    if (kv == nullptr || !kv->get_receipt_cells(rec.cell, rec.row) || rec.cell.size() != n) {
++    if (!kv || !kv.primary->get_receipt_cells(rec.cell, rec.row) || rec.cell.size() != n) {
+         return "receipts need a plain KV cache";
+     }
++    if (kv.secondary != nullptr) {
++        std::vector<uint32_t> swa_cell;
++        std::vector<uint32_t> swa_row;
++        if (!kv.secondary->get_receipt_cells(swa_cell, swa_row) || swa_cell != rec.cell || swa_row != rec.row ||
++                kv.secondary->get_n_kv() != kv.primary->get_n_kv()) {
++            return "SWA and non-SWA KV caches have different cells";
++        }
++    }
+     if (ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.output == nullptr) {
+         return "the ubatch has no positions, sequences or output flags";
+     }
+     rec.step = capture.step;
+     rec.n_tokens = n;
+-    rec.n_kv = kv->get_n_kv();
++    rec.n_kv = kv.primary->get_n_kv();
+     rec.token.resize(n);
+     rec.seq.resize(n);
+     rec.pos.resize(n);
+@@ -534,6 +542,9 @@ std::vector<skippy_receipt_attention> attention_reports(skippy_receipt_capture &
+         report.output_rotation_n = op.output_rotation_n;
+         report.output_rotation = op.output_rotation.empty() ? nullptr : op.output_rotation.data();
+         report.q_rounding = op.q_rounding;
++        report.bias_table = op.bias_table;
++        report.bias_extent = op.bias_extent;
++        report.max_bias = op.max_bias;
+         reports.push_back(report);
+     }
+     return reports;
+diff --git a/src/skippy/receipts_state.cpp b/src/skippy/receipts_state.cpp
+index 18a9713cf..fc34f5595 100644
+--- a/src/skippy/receipts_state.cpp
++++ b/src/skippy/receipts_state.cpp
+@@ -18,8 +18,10 @@
+ #include "llama-context.h"
+ #include "llama-io.h"
+ #include "llama-kv-cache.h"
++#include "llama-kv-cache-iswa.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-idx.h"
++#include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+ 
+ #include <cstring>
+@@ -85,8 +87,17 @@ private:
+ };
+ 
+ llama_memory_recurrent * recurrent_memory(llama_context & ctx) {
+-    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx.get_memory());
+-    return hybrid != nullptr ? hybrid->get_mem_recr() : nullptr;
++    llama_memory_i * memory = ctx.get_memory();
++    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
++        return hybrid->get_mem_recr();
++    }
++    if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
++        return hybrid_iswa->get_mem_recr();
++    }
++    if (auto * recr = dynamic_cast<llama_memory_recurrent *>(memory)) {
++        return recr;
++    }
++    return nullptr;
+ }
+ 
+ // Reports the state `seq` holds now, or no bytes when it cannot be read.
+@@ -123,30 +134,58 @@ std::shared_ptr<skippy_receipt_capture> installed_recorder(skippy_model * model,
+ 
+ }  // namespace
+ 
+-llama_kv_cache * skippy_receipt_attention_cache(llama_context * ctx) {
++static skippy_receipt_kv_pair iswa_kv_pair(llama_kv_cache_iswa * iswa) {
++    if (iswa == nullptr) {
++        return {};
++    }
++    llama_kv_cache * base = iswa->get_base();
++    llama_kv_cache * swa = iswa->get_swa();
++    if (base == nullptr || swa == nullptr || base->get_size() != swa->get_size() ||
++            base->get_n_stream() != swa->get_n_stream()) {
++        return {};
++    }
++    return {base, swa};
++}
++
++skippy_receipt_kv_pair skippy_receipt_attention_caches(llama_context * ctx) {
+     llama_memory_i * memory = ctx->get_memory();
+     if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) {
+-        return kv;
++        return {kv, nullptr};
++    }
++    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory)) {
++        return iswa_kv_pair(iswa);
+     }
+     if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
+         if (idx->get_mem_idx() != nullptr) {
+-            return nullptr;
++            return {};
+         }
+     }
+     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+-        return hybrid->get_mem_attn();
++        return {hybrid->get_mem_attn(), nullptr};
+     }
+-    return nullptr;
++    if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
++        return iswa_kv_pair(hybrid_iswa->get_mem_attn());
++    }
++    return {};
+ }
+ 
+-const llama_kv_cache_context * skippy_receipt_attention_context(const llama_memory_context_i * mctx) {
++skippy_receipt_kv_context_pair skippy_receipt_attention_contexts(const llama_memory_context_i * mctx) {
+     if (const auto * kv = dynamic_cast<const llama_kv_cache_context *>(mctx)) {
+-        return kv;
++        return {kv, nullptr};
++    }
++    if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa_context *>(mctx)) {
++        return {iswa->get_base(), iswa->get_swa()};
+     }
+     if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid_context *>(mctx)) {
+-        return hybrid->get_attn();
++        return {hybrid->get_attn(), nullptr};
+     }
+-    return nullptr;
++    if (const auto * hybrid_iswa = dynamic_cast<const llama_memory_hybrid_iswa_context *>(mctx)) {
++        const auto * attn = hybrid_iswa->get_attn();
++        if (attn != nullptr) {
++            return {attn->get_base(), attn->get_swa()};
++        }
++    }
++    return {};
+ }
+ 
+ void skippy_receipt_begin_batch(skippy_receipt_capture & capture, llama_context & ctx, const llama_batch_ext & batch) {
+diff --git a/src/skippy/receipts_token_axis.cpp b/src/skippy/receipts_token_axis.cpp
+index e0af3744e..3bfd291ef 100644
+--- a/src/skippy/receipts_token_axis.cpp
++++ b/src/skippy/receipts_token_axis.cpp
+@@ -355,6 +355,7 @@ axis_rule token_axis_rules::clean_rule(const ggml_tensor * node) const {
+         case GGML_OP_ARGSORT:
+         case GGML_OP_TOP_K:
+         case GGML_OP_CUMSUM:
++        case GGML_OP_POOL_1D:
+             return along_rows(node);
+         case GGML_OP_SOFT_MAX:
+             if (node->src[1] != nullptr) {
+-- 
+2.54.0
+

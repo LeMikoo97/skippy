@@ -139,8 +139,7 @@ fn canonical_output_limit_wins_by_presence_including_null() {
     assert_eq!(in_progress(&turn)["max_output_tokens"], 64);
 }
 
-#[test]
-fn numeric_controls_inherit_and_children_override_or_clear_them() {
+fn numeric_controls_parent() -> (Arc<ResponseStore>, serde_json::Value) {
     let store = Arc::new(ResponseStore::default());
     let mut parent = json!({
         "model":"m",
@@ -150,7 +149,12 @@ fn numeric_controls_inherit_and_children_override_or_clear_them() {
     });
     let parent_turn = ResponsesTurn::prepare(&mut parent, continuation(&store)).unwrap();
     let parent_response = parent_turn.finish_chat_completion(&completed_chat("answer"));
+    (store, parent_response)
+}
 
+#[test]
+fn numeric_controls_inherit_and_children_override_or_clear_them() {
+    let (store, parent_response) = numeric_controls_parent();
     let mut inherited = json!({
         "previous_response_id":parent_response["id"],
         "input":"next",
@@ -188,7 +192,11 @@ fn numeric_controls_inherit_and_children_override_or_clear_them() {
     assert!(alias_clear["max_tokens"].is_null());
     assert!(alias_clear["top_logprobs"].is_null());
     assert!(alias_clear.get("logprobs").is_none());
+}
 
+#[test]
+fn responses_child_resolves_aliases_and_canonical_null() {
+    let (store, parent_response) = numeric_controls_parent();
     let mut n_predict_override = json!({
         "previous_response_id":parent_response["id"],
         "input":"next",

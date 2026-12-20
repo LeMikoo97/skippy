@@ -5,6 +5,9 @@
 
 pub mod binary_transport;
 pub mod compute_meter;
+pub use frontend::{
+    CacheTierSnapshot, RuntimeMetricsSnapshot, RuntimeMetricsSource, SharedKvPoolSnapshot,
+};
 pub mod embedded;
 pub mod file_identity;
 pub mod frontend;

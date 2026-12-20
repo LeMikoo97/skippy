@@ -298,248 +298,29 @@ pub fn state_handoff(args: StateHandoffArgs) -> Result<()> {
     Ok(())
 }
 fn run_binary_state_handoff(args: BinaryStateHandoffConfig) -> Result<BinaryStateHandoffResult> {
-    let tokenize_started = Instant::now();
-    if args.state_layer_start >= args.state_layer_end || args.state_layer_end > args.layer_end {
-        bail!(
-            "state handoff range {}..{} must be non-empty and within 0..{}",
-            args.state_layer_start,
-            args.state_layer_end,
-            args.layer_end
-        );
+    let prepared = prepare_state_handoff(&args)?;
+    if !prepared.use_binary_control {
+        return run_local_state_handoff(&args, prepared);
     }
-    if args.cache_hit_repeats == 0 {
-        bail!("cache_hit_repeats must be greater than zero");
-    }
-    if args.cachegen_gate {
-        if args.binary_control
-            || args.state_payload_kind != StatePayloadKind::KvRecurrent
-            || args.state_layer_start != 0
-            || args.state_layer_end != args.layer_end
-            || args.synthetic_input_activation
-        {
-            bail!(
-                "--cachegen-gate requires a local full-model --state-payload-kind kv-recurrent handoff"
-            );
-        }
-        if args.cachegen_continuation_steps == 0 {
-            bail!("--cachegen-continuation-steps must be greater than zero");
-        }
-        if !(0.0..=1.0).contains(&args.cachegen_min_token_agreement) {
-            bail!("--cachegen-min-token-agreement must be between 0 and 1");
-        }
-        if args.cachegen_max_p99_decode_regression < 0.0 {
-            bail!("--cachegen-max-p99-decode-regression must be non-negative");
-        }
-    }
-    let include_embeddings = args.state_layer_start == 0;
-    let include_output = args.state_layer_end == args.layer_end;
-    let stage_spec = PackageStageSpec {
-        topology_id: "correctness-state-handoff",
-        stage_id: stage_id_for_index(args.state_stage_index),
-        stage_index: args.state_stage_index,
-        layer_start: args.state_layer_start,
-        layer_end: args.state_layer_end,
+    let PreparedStateHandoff {
+        stage_spec,
+        stage_resolution,
+        input_resolution,
+        prefix,
+        continuation,
+        benchmark_prompt_text,
+        prefill_input,
+        decode_input,
+        tokenize_ms,
+        stage_activation_width,
         include_embeddings,
         include_output,
-    };
-    let stage_resolution = stage_model_resolution(
-        &args.model,
-        args.stage_model.as_ref(),
-        args.stage_load_mode,
-        &args.model_identity,
-        stage_spec,
-    )?;
-    let lane_count = effective_state_handoff_lane_count(&args);
-    let runtime_plan = stage_runtime_plan_for_range(
-        args.stage_load_mode,
-        &args.model,
-        &stage_resolution.path,
-        (args.state_layer_start, args.state_layer_end),
-        args.layer_end,
-        args.ctx_size,
-        lane_count,
-    )?;
-    let use_binary_control = args.binary_control
-        && include_output
-        && args.state_payload_kind == StatePayloadKind::FullState;
-    let tokenizer_source = state_tokenizer_source(use_binary_control, include_embeddings);
-    // A local source stage already owns the vocabulary. Reopening the same
-    // large model only for tokenization can leave its Metal mapping resident
-    // long enough to overlap the source-stage load and exhaust host memory.
-    let local_model = if tokenizer_source == StateTokenizerSource::LocalStage {
-        Some(open_local_state_model(
-            &args,
-            &stage_resolution,
-            runtime_plan.clone(),
-        )?)
-    } else {
-        None
-    };
-    let separate_tokenizer = if tokenizer_source == StateTokenizerSource::SeparateModel {
-        let (tokenizer_path, tokenizer_config) = tokenizer_model_for_state_handoff(&args)?;
-        Some(
-            StageModel::open(&tokenizer_path, &tokenizer_config).with_context(|| {
-                format!(
-                    "failed to open tokenizer model {}",
-                    tokenizer_path.display()
-                )
-            })?,
-        )
-    } else {
-        None
-    };
-    let tokenizer = local_model
-        .as_ref()
-        .or(separate_tokenizer.as_ref())
-        .expect("state handoff always selects a tokenizer source");
-    let tokens = state_handoff_tokens(tokenizer, &args.prompt, args.prefix_token_count)
-        .context("failed to tokenize state handoff prompt")?;
-    let split = args.prefix_token_count.unwrap_or(tokens.len() - 1);
-    let prefix = tokens[..split].to_vec();
-    let continuation = tokens[split];
-    let benchmark_prompt_text = tokenizer
-        .detokenize(&tokens[..=split])
-        .context("failed to detokenize state handoff benchmark prompt")?;
-    drop(separate_tokenizer);
-    let tokenize_ms = elapsed_ms(tokenize_started);
-    let input_started = Instant::now();
-    let input_resolution = if args.state_layer_start == 0 || args.synthetic_input_activation {
-        None
-    } else {
-        Some(stage_model_resolution(
-            &args.model,
-            args.stage_model.as_ref(),
-            args.stage_load_mode,
-            &args.model_identity,
-            PackageStageSpec {
-                topology_id: "correctness-state-handoff",
-                stage_id: stage_id_for_index(args.state_stage_index.saturating_sub(1)),
-                stage_index: args.state_stage_index.saturating_sub(1),
-                layer_start: 0,
-                layer_end: args.state_layer_start,
-                include_embeddings: true,
-                include_output: false,
-            },
-        )?)
-    };
-    let (prefill_input, decode_input, stage_activation_width) =
-        build_state_handoff_inputs(&args, input_resolution.as_ref(), &prefix, continuation)
-            .context("build state handoff input activations")?;
-    let input_build_ms = elapsed_ms(input_started);
-    if !use_binary_control {
-        return run_local_state_handoff(
-            &args,
-            stage_resolution,
-            input_resolution,
-            local_model,
-            prefix,
-            continuation,
-            benchmark_prompt_text,
-            prefill_input,
-            decode_input,
-            tokenize_ms + input_build_ms,
-            stage_activation_width,
-            include_embeddings,
-            include_output,
-            runtime_plan,
-        );
-    }
+        runtime_plan,
+        ..
+    } = prepared;
 
-    let run_id = generate_run_id();
-    let model_id = args.model_identity.model_id.clone();
-    let source_config_path = temp_config_path_for(&run_id, "state-source");
-    let restore_config_path = temp_config_path_for(&run_id, "state-restore");
-    let source_config = json!({
-        "run_id": run_id,
-        "topology_id": "correctness-state-handoff",
-        "model_id": model_id,
-        "model_path": stage_server_model_path(
-            &args.model,
-            args.stage_model.as_ref(),
-            args.stage_load_mode,
-            stage_spec,
-        )?,
-        "stage_id": "state-source",
-        "stage_index": args.state_stage_index,
-        "layer_start": args.state_layer_start,
-        "layer_end": args.state_layer_end,
-        "ctx_size": args.ctx_size,
-        "n_batch": args.n_batch,
-        "n_ubatch": args.n_ubatch,
-        "n_gpu_layers": args.n_gpu_layers,
-        "cache_type_k": cache_type_name(args.cache_type_k)?,
-        "cache_type_v": cache_type_name(args.cache_type_v)?,
-        "flash_attn_type": protocol_flash_attn(args.flash_attn),
-        "resident_tensor_names": runtime_plan.resident_tensor_names.clone(),
-        "execution_contract": runtime_plan.execution_contract.clone(),
-        "activation_import_identities": runtime_plan.activation_import_identities.clone(),
-        "activation_import_bindings": runtime_plan.activation_import_bindings.clone(),
-        "activation_export_identities": runtime_plan.activation_export_identities.clone(),
-        "activation_export_bindings": runtime_plan.activation_export_bindings.clone(),
-        "load_mode": protocol_load_mode(args.stage_load_mode),
-        "bind_addr": args.source_bind_addr,
-        "upstream": {
-            "stage_id": "driver",
-            "stage_index": 0,
-            "endpoint": "driver"
-        },
-        "downstream": null
-    });
-    let restore_config = json!({
-        "run_id": run_id,
-        "topology_id": "correctness-state-handoff",
-        "model_id": model_id,
-        "model_path": stage_server_model_path(
-            &args.model,
-            args.stage_model.as_ref(),
-            args.stage_load_mode,
-            stage_spec,
-        )?,
-        "stage_id": "state-restore",
-        "stage_index": args.state_stage_index,
-        "layer_start": args.state_layer_start,
-        "layer_end": args.state_layer_end,
-        "ctx_size": args.ctx_size,
-        "n_batch": args.n_batch,
-        "n_ubatch": args.n_ubatch,
-        "n_gpu_layers": args.n_gpu_layers,
-        "cache_type_k": cache_type_name(args.cache_type_k)?,
-        "cache_type_v": cache_type_name(args.cache_type_v)?,
-        "flash_attn_type": protocol_flash_attn(args.flash_attn),
-        "resident_tensor_names": runtime_plan.resident_tensor_names,
-        "execution_contract": runtime_plan.execution_contract,
-        "activation_import_identities": runtime_plan.activation_import_identities,
-        "activation_import_bindings": runtime_plan.activation_import_bindings,
-        "activation_export_identities": runtime_plan.activation_export_identities,
-        "activation_export_bindings": runtime_plan.activation_export_bindings,
-        "load_mode": protocol_load_mode(args.stage_load_mode),
-        "bind_addr": args.restore_bind_addr,
-        "upstream": {
-            "stage_id": "driver",
-            "stage_index": 0,
-            "endpoint": "driver"
-        },
-        "downstream": null
-    });
-    fs::write(
-        &source_config_path,
-        serde_json::to_vec_pretty(&source_config)?,
-    )
-    .with_context(|| format!("failed to write {}", source_config_path.display()))?;
-    fs::write(
-        &restore_config_path,
-        serde_json::to_vec_pretty(&restore_config)?,
-    )
-    .with_context(|| format!("failed to write {}", restore_config_path.display()))?;
-
-    let source_config_arg = source_config_path
-        .to_str()
-        .context("source config path is not valid UTF-8")?
-        .to_string();
-    let restore_config_arg = restore_config_path
-        .to_str()
-        .context("restore config path is not valid UTF-8")?
-        .to_string();
+    let (source_config_arg, restore_config_arg) =
+        write_state_handoff_configs(&args, stage_spec, &runtime_plan)?;
     let max_inflight = args.max_inflight.to_string();
     let (source, mut source_stream) =
         spawn_stage_until_ready(args.source_bind_addr, args.startup_timeout_secs, || {
@@ -680,7 +461,7 @@ fn run_binary_state_handoff(args: BinaryStateHandoffConfig) -> Result<BinaryStat
             None,
             None,
         ),
-        tokenize_ms: tokenize_ms + input_build_ms,
+        tokenize_ms,
         source_prefill_ms,
         source_export_ms,
         source_decode_ms,
@@ -699,6 +480,276 @@ fn run_binary_state_handoff(args: BinaryStateHandoffConfig) -> Result<BinaryStat
         stage_models,
     })
 }
+
+struct PreparedStateHandoff {
+    stage_spec: PackageStageSpec,
+    stage_resolution: StageModelResolution,
+    input_resolution: Option<StageModelResolution>,
+    local_model: Option<StageModel>,
+    prefix: Vec<i32>,
+    continuation: i32,
+    benchmark_prompt_text: String,
+    prefill_input: Option<ActivationFrame>,
+    decode_input: Option<ActivationFrame>,
+    tokenize_ms: f64,
+    stage_activation_width: i32,
+    include_embeddings: bool,
+    include_output: bool,
+    use_binary_control: bool,
+    runtime_plan: GgufStageRuntimePlan,
+}
+
+fn prepare_state_handoff(args: &BinaryStateHandoffConfig) -> Result<PreparedStateHandoff> {
+    let tokenize_started = Instant::now();
+    if args.state_layer_start >= args.state_layer_end || args.state_layer_end > args.layer_end {
+        bail!(
+            "state handoff range {}..{} must be non-empty and within 0..{}",
+            args.state_layer_start,
+            args.state_layer_end,
+            args.layer_end
+        );
+    }
+    if args.cache_hit_repeats == 0 {
+        bail!("cache_hit_repeats must be greater than zero");
+    }
+    if args.cachegen_gate {
+        if args.binary_control
+            || args.state_payload_kind != StatePayloadKind::KvRecurrent
+            || args.state_layer_start != 0
+            || args.state_layer_end != args.layer_end
+            || args.synthetic_input_activation
+        {
+            bail!(
+                "--cachegen-gate requires a local full-model --state-payload-kind kv-recurrent handoff"
+            );
+        }
+        if args.cachegen_continuation_steps == 0 {
+            bail!("--cachegen-continuation-steps must be greater than zero");
+        }
+        if !(0.0..=1.0).contains(&args.cachegen_min_token_agreement) {
+            bail!("--cachegen-min-token-agreement must be between 0 and 1");
+        }
+        if args.cachegen_max_p99_decode_regression < 0.0 {
+            bail!("--cachegen-max-p99-decode-regression must be non-negative");
+        }
+    }
+    let include_embeddings = args.state_layer_start == 0;
+    let include_output = args.state_layer_end == args.layer_end;
+    let stage_spec = PackageStageSpec {
+        topology_id: "correctness-state-handoff",
+        stage_id: stage_id_for_index(args.state_stage_index),
+        stage_index: args.state_stage_index,
+        layer_start: args.state_layer_start,
+        layer_end: args.state_layer_end,
+        include_embeddings,
+        include_output,
+    };
+    let stage_resolution = stage_model_resolution(
+        &args.model,
+        args.stage_model.as_ref(),
+        args.stage_load_mode,
+        &args.model_identity,
+        stage_spec,
+    )?;
+    let lane_count = effective_state_handoff_lane_count(args);
+    let runtime_plan = stage_runtime_plan_for_range(
+        args.stage_load_mode,
+        &args.model,
+        &stage_resolution.path,
+        (args.state_layer_start, args.state_layer_end),
+        args.layer_end,
+        args.ctx_size,
+        lane_count,
+    )?;
+    let use_binary_control = args.binary_control
+        && include_output
+        && args.state_payload_kind == StatePayloadKind::FullState;
+    let tokenizer_source = state_tokenizer_source(use_binary_control, include_embeddings);
+    // A local source stage already owns the vocabulary. Reopening the same
+    // large model only for tokenization can leave its Metal mapping resident
+    // long enough to overlap the source-stage load and exhaust host memory.
+    let local_model = if tokenizer_source == StateTokenizerSource::LocalStage {
+        Some(open_local_state_model(
+            args,
+            &stage_resolution,
+            runtime_plan.clone(),
+        )?)
+    } else {
+        None
+    };
+    let separate_tokenizer = if tokenizer_source == StateTokenizerSource::SeparateModel {
+        let (tokenizer_path, tokenizer_config) = tokenizer_model_for_state_handoff(args)?;
+        Some(
+            StageModel::open(&tokenizer_path, &tokenizer_config).with_context(|| {
+                format!(
+                    "failed to open tokenizer model {}",
+                    tokenizer_path.display()
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let tokenizer = local_model
+        .as_ref()
+        .or(separate_tokenizer.as_ref())
+        .expect("state handoff always selects a tokenizer source");
+    let tokens = state_handoff_tokens(tokenizer, &args.prompt, args.prefix_token_count)
+        .context("failed to tokenize state handoff prompt")?;
+    let split = args.prefix_token_count.unwrap_or(tokens.len() - 1);
+    let prefix = tokens[..split].to_vec();
+    let continuation = tokens[split];
+    let benchmark_prompt_text = tokenizer
+        .detokenize(&tokens[..=split])
+        .context("failed to detokenize state handoff benchmark prompt")?;
+    drop(separate_tokenizer);
+    let tokenize_ms = elapsed_ms(tokenize_started);
+    let input_started = Instant::now();
+    let input_resolution = if args.state_layer_start == 0 || args.synthetic_input_activation {
+        None
+    } else {
+        Some(stage_model_resolution(
+            &args.model,
+            args.stage_model.as_ref(),
+            args.stage_load_mode,
+            &args.model_identity,
+            PackageStageSpec {
+                topology_id: "correctness-state-handoff",
+                stage_id: stage_id_for_index(args.state_stage_index.saturating_sub(1)),
+                stage_index: args.state_stage_index.saturating_sub(1),
+                layer_start: 0,
+                layer_end: args.state_layer_start,
+                include_embeddings: true,
+                include_output: false,
+            },
+        )?)
+    };
+    let (prefill_input, decode_input, stage_activation_width) =
+        build_state_handoff_inputs(args, input_resolution.as_ref(), &prefix, continuation)
+            .context("build state handoff input activations")?;
+    let input_build_ms = elapsed_ms(input_started);
+    Ok(PreparedStateHandoff {
+        stage_spec,
+        stage_resolution,
+        input_resolution,
+        local_model,
+        prefix,
+        continuation,
+        benchmark_prompt_text,
+        prefill_input,
+        decode_input,
+        tokenize_ms: tokenize_ms + input_build_ms,
+        stage_activation_width,
+        include_embeddings,
+        include_output,
+        use_binary_control,
+        runtime_plan,
+    })
+}
+
+fn write_state_handoff_configs(
+    args: &BinaryStateHandoffConfig,
+    stage_spec: PackageStageSpec,
+    runtime_plan: &GgufStageRuntimePlan,
+) -> Result<(String, String)> {
+    let run_id = generate_run_id();
+    let model_id = args.model_identity.model_id.clone();
+    let source_config_path = temp_config_path_for(&run_id, "state-source");
+    let restore_config_path = temp_config_path_for(&run_id, "state-restore");
+    let source_config = json!({
+        "run_id": run_id,
+        "topology_id": "correctness-state-handoff",
+        "model_id": model_id,
+        "model_path": stage_server_model_path(
+            &args.model,
+            args.stage_model.as_ref(),
+            args.stage_load_mode,
+            stage_spec,
+        )?,
+        "stage_id": "state-source",
+        "stage_index": args.state_stage_index,
+        "layer_start": args.state_layer_start,
+        "layer_end": args.state_layer_end,
+        "ctx_size": args.ctx_size,
+        "n_batch": args.n_batch,
+        "n_ubatch": args.n_ubatch,
+        "n_gpu_layers": args.n_gpu_layers,
+        "cache_type_k": cache_type_name(args.cache_type_k)?,
+        "cache_type_v": cache_type_name(args.cache_type_v)?,
+        "flash_attn_type": protocol_flash_attn(args.flash_attn),
+        "resident_tensor_names": runtime_plan.resident_tensor_names.clone(),
+        "execution_contract": runtime_plan.execution_contract.clone(),
+        "activation_import_identities": runtime_plan.activation_import_identities.clone(),
+        "activation_import_bindings": runtime_plan.activation_import_bindings.clone(),
+        "activation_export_identities": runtime_plan.activation_export_identities.clone(),
+        "activation_export_bindings": runtime_plan.activation_export_bindings.clone(),
+        "load_mode": protocol_load_mode(args.stage_load_mode),
+        "bind_addr": args.source_bind_addr,
+        "upstream": {
+            "stage_id": "driver",
+            "stage_index": 0,
+            "endpoint": "driver"
+        },
+        "downstream": null
+    });
+    let restore_config = json!({
+        "run_id": run_id,
+        "topology_id": "correctness-state-handoff",
+        "model_id": model_id,
+        "model_path": stage_server_model_path(
+            &args.model,
+            args.stage_model.as_ref(),
+            args.stage_load_mode,
+            stage_spec,
+        )?,
+        "stage_id": "state-restore",
+        "stage_index": args.state_stage_index,
+        "layer_start": args.state_layer_start,
+        "layer_end": args.state_layer_end,
+        "ctx_size": args.ctx_size,
+        "n_batch": args.n_batch,
+        "n_ubatch": args.n_ubatch,
+        "n_gpu_layers": args.n_gpu_layers,
+        "cache_type_k": cache_type_name(args.cache_type_k)?,
+        "cache_type_v": cache_type_name(args.cache_type_v)?,
+        "flash_attn_type": protocol_flash_attn(args.flash_attn),
+        "resident_tensor_names": runtime_plan.resident_tensor_names,
+        "execution_contract": runtime_plan.execution_contract,
+        "activation_import_identities": runtime_plan.activation_import_identities,
+        "activation_import_bindings": runtime_plan.activation_import_bindings,
+        "activation_export_identities": runtime_plan.activation_export_identities,
+        "activation_export_bindings": runtime_plan.activation_export_bindings,
+        "load_mode": protocol_load_mode(args.stage_load_mode),
+        "bind_addr": args.restore_bind_addr,
+        "upstream": {
+            "stage_id": "driver",
+            "stage_index": 0,
+            "endpoint": "driver"
+        },
+        "downstream": null
+    });
+    fs::write(
+        &source_config_path,
+        serde_json::to_vec_pretty(&source_config)?,
+    )
+    .with_context(|| format!("failed to write {}", source_config_path.display()))?;
+    fs::write(
+        &restore_config_path,
+        serde_json::to_vec_pretty(&restore_config)?,
+    )
+    .with_context(|| format!("failed to write {}", restore_config_path.display()))?;
+
+    let source_config_arg = source_config_path
+        .to_str()
+        .context("source config path is not valid UTF-8")?
+        .to_string();
+    let restore_config_arg = restore_config_path
+        .to_str()
+        .context("restore config path is not valid UTF-8")?
+        .to_string();
+    Ok((source_config_arg, restore_config_arg))
+}
+
 pub(in crate::runner) fn state_handoff_tokens(
     tokenizer: &StageModel,
     prompt: &str,
@@ -732,23 +783,92 @@ pub(in crate::runner) fn state_handoff_tokens(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+fn prefill_local_handoff_source(
+    source: &mut StageSession,
+    prefix: &[i32],
+    prefill_input: Option<&ActivationFrame>,
+) -> Result<f64> {
+    let source_prefill_started = Instant::now();
+    if let Some(frame) = prefill_input {
+        source
+            .prefill_chunk_frame(prefix, Some(frame), 0)
+            .context("local state handoff source prefill failed")?;
+    } else {
+        source
+            .prefill_chunked(prefix)
+            .context("local state handoff source prefill failed")?;
+    }
+    Ok(elapsed_ms(source_prefill_started))
+}
+
+struct LocalRestoreMeasurements {
+    roundtrip_state_payload: LocalStatePayload,
+    restored_predicted_token: i32,
+    restored_output: ActivationFrame,
+    restore_import_ms: f64,
+    restore_export_ms: f64,
+    restore_decode_ms: f64,
+}
+
+fn measure_local_restore(
+    model: &StageModel,
+    args: &BinaryStateHandoffConfig,
+    state_payload: &LocalStatePayload,
+    prefix: &[i32],
+    continuation: i32,
+    decode_input: Option<&ActivationFrame>,
+) -> Result<LocalRestoreMeasurements> {
+    let restore_import_started = Instant::now();
+    let mut restore =
+        create_local_cache_hit_session(model, args, state_payload, prefix.len() as u64, prefix)
+            .context("local state handoff restore import failed")?;
+    let restore_import_ms = elapsed_ms(restore_import_started);
+
+    let restore_export_started = Instant::now();
+    let roundtrip_state_payload =
+        if args.borrow_resident_hits && args.state_payload_kind == StatePayloadKind::ResidentKv {
+            state_payload.clone()
+        } else {
+            export_local_state_payload(model, &mut restore, args, prefix.len() as u64)
+                .context("local state handoff restore export failed")?
+        };
+    let restore_export_ms = elapsed_ms(restore_export_started);
+
+    let restore_decode_started = Instant::now();
+    let (restored_predicted_token, restored_output) = restore
+        .decode_step_frame(continuation, decode_input, 0)
+        .context("local state handoff restore decode failed")?;
+    let restore_decode_ms = elapsed_ms(restore_decode_started);
+    Ok(LocalRestoreMeasurements {
+        roundtrip_state_payload,
+        restored_predicted_token,
+        restored_output,
+        restore_import_ms,
+        restore_export_ms,
+        restore_decode_ms,
+    })
+}
+
 fn run_local_state_handoff(
     args: &BinaryStateHandoffConfig,
-    stage_resolution: StageModelResolution,
-    input_resolution: Option<StageModelResolution>,
-    local_model: Option<StageModel>,
-    prefix: Vec<i32>,
-    continuation: i32,
-    benchmark_prompt_text: String,
-    prefill_input: Option<ActivationFrame>,
-    decode_input: Option<ActivationFrame>,
-    tokenize_ms: f64,
-    activation_width: i32,
-    include_embeddings: bool,
-    include_output: bool,
-    runtime_plan: GgufStageRuntimePlan,
+    prepared: PreparedStateHandoff,
 ) -> Result<BinaryStateHandoffResult> {
+    let PreparedStateHandoff {
+        stage_resolution,
+        input_resolution,
+        local_model,
+        prefix,
+        continuation,
+        benchmark_prompt_text,
+        prefill_input,
+        decode_input,
+        tokenize_ms,
+        stage_activation_width: activation_width,
+        include_embeddings,
+        include_output,
+        runtime_plan,
+        ..
+    } = prepared;
     let model = match local_model {
         Some(model) => model,
         None => open_local_state_model(args, &stage_resolution, runtime_plan)?,
@@ -775,17 +895,8 @@ fn run_local_state_handoff(
     let mut source = model
         .create_session()
         .context("failed to create local state handoff source session")?;
-    let source_prefill_started = Instant::now();
-    if prefill_input.is_some() {
-        source
-            .prefill_chunk_frame(&prefix, prefill_input.as_ref(), 0)
-            .context("local state handoff source prefill failed")?;
-    } else {
-        source
-            .prefill_chunked(&prefix)
-            .context("local state handoff source prefill failed")?;
-    }
-    let source_prefill_ms = elapsed_ms(source_prefill_started);
+    let source_prefill_ms =
+        prefill_local_handoff_source(&mut source, &prefix, prefill_input.as_ref())?;
 
     let source_export_started = Instant::now();
     let state_payload = export_local_state_payload(&model, &mut source, args, prefix.len() as u64)
@@ -817,50 +928,21 @@ fn run_local_state_handoff(
         None
     };
 
-    let (
+    let LocalRestoreMeasurements {
         roundtrip_state_payload,
         restored_predicted_token,
         restored_output,
         restore_import_ms,
         restore_export_ms,
         restore_decode_ms,
-    ) = {
-        let restore_import_started = Instant::now();
-        let mut restore = create_local_cache_hit_session(
-            &model,
-            args,
-            &state_payload,
-            prefix.len() as u64,
-            &prefix,
-        )
-        .context("local state handoff restore import failed")?;
-        let restore_import_ms = elapsed_ms(restore_import_started);
-
-        let restore_export_started = Instant::now();
-        let roundtrip_state_payload = if args.borrow_resident_hits
-            && args.state_payload_kind == StatePayloadKind::ResidentKv
-        {
-            state_payload.clone()
-        } else {
-            export_local_state_payload(&model, &mut restore, args, prefix.len() as u64)
-                .context("local state handoff restore export failed")?
-        };
-        let restore_export_ms = elapsed_ms(restore_export_started);
-
-        let restore_decode_started = Instant::now();
-        let (restored_predicted_token, restored_output) = restore
-            .decode_step_frame(continuation, decode_input.as_ref(), 0)
-            .context("local state handoff restore decode failed")?;
-        let restore_decode_ms = elapsed_ms(restore_decode_started);
-        (
-            roundtrip_state_payload,
-            restored_predicted_token,
-            restored_output,
-            restore_import_ms,
-            restore_export_ms,
-            restore_decode_ms,
-        )
-    };
+    } = measure_local_restore(
+        &model,
+        args,
+        &state_payload,
+        &prefix,
+        continuation,
+        decode_input.as_ref(),
+    )?;
     let mut cache_hit_import_ms = vec![restore_import_ms];
     let mut cache_hit_decode_ms = vec![restore_decode_ms];
     let predicted_token_matches = source_predicted_token == restored_predicted_token;

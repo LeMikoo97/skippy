@@ -230,6 +230,8 @@ struct FakeReplayer {
     seed: RefCell<Option<ReplaySeed>>,
     /// Every replay: its seed's cells and its steps' captures.
     runs: RefCell<Vec<Run>>,
+    /// Every replay's seeded recurrent state bytes (or `None`).
+    seed_states: RefCell<Vec<Option<Vec<u8>>>>,
     layers: RefCell<Vec<u32>>,
     replays: Cell<u32>,
     /// Reads of stored rows.
@@ -256,6 +258,7 @@ impl FakeReplayer {
             steps: RefCell::default(),
             seed: RefCell::default(),
             runs: RefCell::default(),
+            seed_states: RefCell::default(),
             layers: RefCell::default(),
             replays: Cell::new(0),
             row_reads: Cell::new(0),
@@ -288,6 +291,9 @@ impl Replayer for FakeReplayer {
             seed.map(ReplaySeed::indices).unwrap_or_default(),
             steps.iter().map(step_capture).collect(),
         ));
+        self.seed_states
+            .borrow_mut()
+            .push(seed.and_then(|s| s.state.as_deref()).map(<[u8]>::to_vec));
         *self.layers.borrow_mut() = layers.to_vec();
         self.replays.set(self.replays.get() + 1);
         let name = match scope {

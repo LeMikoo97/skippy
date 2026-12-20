@@ -455,7 +455,7 @@ fn omitted_max_tokens_with_embedded_default_is_bounded() {
 }
 
 #[test]
-fn qwen35_incident_path_gets_bounded_output_and_native_reasoning_budget() {
+fn qwen35_incident_path_gets_the_default_reasoning_budget() {
     let request: GenerationRequest = serde_json::from_value::<ChatCompletionRequest>(json!({
         "model": "unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
         "messages": [{"role": "user", "content": "hello"}]
@@ -465,14 +465,12 @@ fn qwen35_incident_path_gets_bounded_output_and_native_reasoning_budget() {
     let output_limit = GenerationTokenLimit::from_request(None, DEFAULT_EMBEDDED_MAX_TOKENS)
         .resolve(128, 32_000)
         .unwrap();
-    let mut sampling =
+    let sampling =
         chat_sampling_config(&request, &EmbeddedOpenAiRequestDefaults::default()).unwrap();
-
-    sampling.resolve_reasoning_budget(output_limit);
-    let wire = wire_sampling_config(&sampling).expect("resolved sampling wire payload");
+    let wire = wire_sampling_config(&sampling).expect("sampling wire payload");
 
     assert_eq!(output_limit, 8_192);
-    assert_eq!(wire.reasoning_budget_tokens, 4_096);
+    assert_eq!(wire.reasoning_budget_tokens, 8_192);
 }
 
 #[test]

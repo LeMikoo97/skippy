@@ -91,7 +91,7 @@ stop = ["END"]
 [chat]
 system_prompt = "Answer clearly and concisely."
 reasoning = "auto"
-reasoning_budget = "auto"
+reasoning_budget = 8192
 
 [api]
 bind_addr = "127.0.0.1:9337"
@@ -485,7 +485,7 @@ serving settings, a stage config flushes only when it says so.
 | `--sample-threads` | `sample_threads` | Threads that sample one decode wave: 0 as many as the wave and the hardware allow, 1 the scheduler thread alone, N at most N |
 | `--batch-policy` | `batch_policy` | Algorithm that forms the scheduler's batches: arrival_order (default), prompt_order, shortest_first, or co_finish |
 | `--batch-prefill-prompts` | `batch_prefill_prompts` | How many prompts one batch prefills: all, or at most N; unset, all under arrival_order and 1 under prompt_order |
-| `--batch-prefill-wait` | `batch_prefill_wait` | How long a batch that holds a prompt waits for more requests: wave for a full set of lanes (default under arrival_order and prompt_order), or active for the sessions already running (default under shortest_first and co_finish, whose step planner groups prompts itself) |
+| `--batch-prefill-wait` | `batch_prefill_wait` | How long a batch that holds a prompt waits for more requests: wave for a full set of lanes, or active for the sessions already running; unset, wave while idle and active while requests are generating tokens under arrival_order and prompt_order, and active under shortest_first and co_finish (whose step planner groups prompts itself) |
 | `--batch-mixing` | `batch_mixing` | Whether a batch may hold prompt chunks and generated tokens together: mixed (default), or separate for one kind per batch |
 | `--batch-wait-sessions` | `batch_wait_sessions` | Which sessions a batch waits for: runtime (default) for every session the runtime holds, or direct for only the prompts in their chunked prefill and the requests generating tokens |
 | `--batch-prefill-chunk` | `batch_prefill_chunk` | How many prompt tokens one step takes: microbatch (default) for one microbatch, or adaptive for up to a whole batch while no other request is generating tokens and batch-prefill-shared-tokens while some are; single-stage servers with cooperative admission only |
@@ -553,7 +553,7 @@ overrides this with a fixed positive millisecond ceiling.
 |---|---|---|
 | `--reasoning-format` | `reasoning_format` | Reasoning format: auto, none, deepseek, deepseek-legacy, hidden |
 | `--reasoning` | `reasoning` | Reasoning default: auto, enabled, disabled |
-| `--reasoning-budget` | `reasoning_budget` | JSON: "auto", "unrestricted", {"tokens":N}, or {"effort":"high"} |
+| `--reasoning-budget` | `reasoning_budget` | Reasoning tokens allowed per reasoning block. An integer: 0 disables thinking, -1 is unrestricted. Default 8192 |
 | `--chat-template-kwargs` | `chat_template_kwargs` | JSON template arguments; @file loads JSON |
 | `--prefill-assistant` | `prefill_assistant` | JSON assistant string or message object; @file loads JSON |
 | `--json-schema` | `json_schema` | Default structured-output JSON schema; @file loads JSON |
@@ -569,6 +569,15 @@ observed effort choices in `thinking.efforts`. If the template has a binary
 control and advertises `["none", "high"]`, use `reasoning.effort: "none"`
 for Off and `reasoning.effort: "high"` for On in `POST /v1/responses`.
 Use the model's advertised values when it has additional effort levels.
+
+A reasoning effort level selects the template's own effort value; it does not
+choose a reasoning-token limit. `reasoning_budget` is the only reasoning-token
+control: Skippy caps each reasoning block at that many reasoning tokens, and the
+request's output limit still ends the turn. The built-in default is 8192 tokens.
+A request can set its own budget with `reasoning.max_tokens` (Chat Completions
+and Responses) or the legacy `reasoning_budget_tokens`, `thinking_budget_tokens`,
+`reasoning_budget`, or `thinking_budget` fields; an operator's
+`--reasoning-budget` sets the default for requests that omit one.
 
 ### [speculative]
 

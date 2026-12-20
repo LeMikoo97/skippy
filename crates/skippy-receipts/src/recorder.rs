@@ -645,6 +645,7 @@ impl Recorder {
             let p = first.entry(seq).or_insert(pos);
             *p = (*p).min(pos);
         }
+        let mut turn_start_states: BTreeMap<i32, Arc<[u8]>> = BTreeMap::new();
         for (&seq, &pos) in &first {
             let log = &mut state.seqs.entry(seq).or_default().live;
             if log.prefix.is_none() {
@@ -654,6 +655,12 @@ impl Recorder {
                 log.missed = false;
                 let end = u32::try_from(pos).unwrap_or(0);
                 log.prefix = Some(state.cells.prefix(seq, end).map_err(|e| format!("{e:#}")));
+                if pos > 0
+                    && let Some(Ok(turn_state)) = &log.state
+                    && let Some(bytes) = &turn_state.bytes
+                {
+                    turn_start_states.insert(seq, Arc::clone(bytes));
+                }
             }
             log.push_event(Event::Ubatch(record.clone()));
             log.cache_types.extend(&cache_types);
@@ -684,7 +691,9 @@ impl Recorder {
                 }
             });
         }
-        state.cells.write_ubatch(&record, committed);
+        state
+            .cells
+            .write_ubatch_with_states(&record, committed, &turn_start_states);
         state.enforce_window(self.window_bytes, now);
         state.shed_live(self.window_bytes);
     }

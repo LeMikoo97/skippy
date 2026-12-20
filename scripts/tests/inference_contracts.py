@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from lib import inference_checks, inference_ladder, inference_metal, inference_throughput, inference_probe
 from lib.inference_inputs import fixture
+from lib.inference_outcome import INFRASTRUCTURE, InfrastructureError, classify
 from lib.jy_qualification import Pilot, PilotHTTPError, placement
 
 
@@ -162,13 +163,23 @@ class ThroughputTests(unittest.TestCase):
                           self.prefix + "throughput-probe.json"])
         sleep.assert_called_once_with(inference_throughput.ARTIFACT_RETRY_DELAY)
 
+    def test_receipt_can_arrive_after_the_original_retry_window(self):
+        path = self.prefix + "qualification.json"
+        receipt = {"status": "passed"}
+        pilot = Mock(spec=Pilot)
+        pilot.api.side_effect = [PilotHTTPError(path, 404, "artifact not found")] * 12 + [receipt]
+        with patch.object(inference_throughput.time, "sleep") as sleep:
+            self.assertEqual(inference_throughput.fetch_artifact(pilot, self.run_id, "qualification.json"), receipt)
+        self.assertEqual(sleep.call_count, 12)
+
     def test_persistent_404_stops_and_names_the_artifact(self):
         path = self.prefix + "qualification.json"
         pilot = Mock(spec=Pilot)
         pilot.api.side_effect = PilotHTTPError(path, 404, "artifact not found")
         with patch.object(inference_throughput.time, "sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, r"run_test/qualification\.json: JY HTTP 404"):
+            with self.assertRaisesRegex(InfrastructureError, r"run_test/qualification\.json: JY HTTP 404") as failure:
                 inference_throughput.fetch_artifact(pilot, self.run_id, "qualification.json")
+        self.assertEqual(classify(failure.exception), INFRASTRUCTURE)
         self.assertEqual(pilot.api.call_count, inference_throughput.ARTIFACT_RETRIES + 1)
         self.assertEqual(sleep.call_count, inference_throughput.ARTIFACT_RETRIES)
 

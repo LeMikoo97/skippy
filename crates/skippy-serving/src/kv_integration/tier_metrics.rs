@@ -11,6 +11,7 @@ use std::sync::{
 use skippy_cache::{L2Tier, L3Tier, UnifiedRadixCache, UnifiedRadixCacheStats};
 
 use super::{KvLifecycleEvent, KvStageIntegration, RadixExactEntry, RadixResidentEntry};
+use crate::CacheTierSnapshot;
 use crate::telemetry::log_events::{self, KvAdmissionShortfall, KvEviction, KvLookup, KvTier};
 use crate::telemetry::resource_metrics::kv_tiers::{
     self, KvTierReading, KvTierSource, L1Reading, L2Reading, L3Reading, RecordQueueReading,
@@ -72,6 +73,34 @@ pub(super) fn register(integration: &KvStageIntegration) {
         records_dropped: Arc::downgrade(&integration.exact_state_records_dropped),
         last_l1: Mutex::new(L1Reading::default()),
     }));
+}
+
+impl KvStageIntegration {
+    pub(crate) fn tier_snapshots(&self) -> (Option<CacheTierSnapshot>, Option<CacheTierSnapshot>) {
+        let memory = self.l2.as_ref().map(|tier| {
+            let reading = l2(tier.tier());
+            CacheTierSnapshot {
+                used_bytes: Some(reading.bytes),
+                budget_bytes: reading.budget_bytes,
+                hits: reading.hits,
+                misses: reading.misses,
+                bytes_read: None,
+                bytes_written: None,
+            }
+        });
+        let disk = self.l3.as_ref().map(|tier| {
+            let reading = l3(tier);
+            CacheTierSnapshot {
+                used_bytes: reading.used_bytes,
+                budget_bytes: reading.budget_bytes,
+                hits: reading.hits,
+                misses: reading.misses,
+                bytes_read: Some(reading.bytes_read),
+                bytes_written: Some(reading.bytes_written),
+            }
+        });
+        (memory, disk)
+    }
 }
 
 /// Count an L1 decision for the tier gauges.

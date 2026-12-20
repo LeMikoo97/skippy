@@ -264,37 +264,9 @@ pub fn start(
     runtime: Arc<Mutex<RuntimeState>>,
 ) -> Result<()> {
     check_listen(&options)?;
-    // a registry that cannot be read leaves the placement unknown
-    let block_count = lock_runtime(&runtime).model.block_count();
-    let backend = skippy_runtime::backend_devices().map_or_else(
-        |_| "unknown".to_string(),
-        |devices| audited_backend::stage_backend(config, &devices, block_count),
-    );
-    let rocm = matches!(
-        skippy_receipts::rounding_profiles::BackendFamily::of(&backend),
-        Some(skippy_receipts::rounding_profiles::BackendFamily::Rocm)
-    );
-    let unaudited = kv_cache::unaudited(config)
-        .or_else(|| audited_backend::unaudited(&backend))
-        .or_else(|| rocm.then(rocm_env::unaudited).flatten())
-        .or_else(|| audited_weights::unaudited(config, &backend));
-    if let Some(reason) = unaudited {
-        tracing::warn!(
-            stage = config.stage_index,
-            "receipts stay off for this stage, which serves without them: {reason}"
-        );
-        // an operator who asked for receipts sees why the stage issues none
-        let _ = skippy_events::diagnostics::emit(
-            skippy_events::diagnostics::ServingDiagnostic::Warning {
-                message: "Receipts stay off for this model stage".to_string(),
-                context: Some(format!(
-                    "stage_id={} model_id={} reason={reason}",
-                    config.stage_id, config.model_id
-                )),
-            },
-        );
+    let Some(backend) = audited_receipt_backend(config, &runtime) else {
         return Ok(());
-    }
+    };
     let seed = options.signing_key.unwrap_or_else(|| {
         let mut seed = [0u8; 32];
         rand::Rng::fill_bytes(&mut rand::rng(), &mut seed);
@@ -306,13 +278,25 @@ pub fn start(
         hex::encode(signing_key.verifying_key().as_bytes())
     );
     // the residual width, which every stage of the chain shares
-    let width = lock_runtime(&runtime)
-        .output_activation_boundary()
-        .and_then(|boundary| boundary.primary_token_width("output").ok())
-        .and_then(|width| usize::try_from(width).ok());
+    let (width, layer_range) = {
+        let state = lock_runtime(&runtime);
+        let width = state
+            .output_activation_boundary()
+            .and_then(|boundary| boundary.primary_token_width("output").ok())
+            .and_then(|width| usize::try_from(width).ok());
+        let layer_end = if config.layer_start == 0 && config.downstream.is_none() {
+            state
+                .model
+                .executed_layer_visits()
+                .unwrap_or(config.layer_end)
+        } else {
+            config.layer_end
+        };
+        (width, config.layer_start..layer_end)
+    };
     let receipts = Arc::new(StageReceipts::new(
         config.stage_index,
-        config.layer_start..config.layer_end,
+        layer_range.clone(),
         backend,
         next_stage(options.downstream.as_deref(), config)?,
         options.claimed_model,
@@ -340,19 +324,20 @@ pub fn start(
             .receipt_replayer()
             .kv_streams()
             .context("read how the KV cache lays out its cells")?;
-        receipts.reports.recorder().set_kv_streams(if streams > 1 {
-            KvStreams::PerSequence
-        } else {
+        receipts.reports.recorder().set_kv_streams(if streams == 1 {
             KvStreams::Shared
+        } else {
+            KvStreams::PerSequence
         });
         // pins for challenges are a share of a stream's cells: of the pool
         // the model allocated, which a pool setting can make smaller than
-        // the context of every lane together
+        // the context of every lane together. Pure-recurrent stages report 0
+        // streams and hold no KV cells to pin.
         let pool = state.model.kv_pool_cells().unwrap_or(config.ctx_size);
         receipts
             .reports
             .recorder()
-            .set_pin_budget(pool / streams.max(1));
+            .set_pin_budget(pool.checked_div(streams).unwrap_or(0));
         let recurrent = state
             .model
             .set_receipt_recorder(Arc::new(native::RecorderSink::new(&receipts)))
@@ -377,6 +362,44 @@ pub fn start(
         config.layer_end
     );
     Ok(())
+}
+
+fn audited_receipt_backend(
+    config: &StageConfig,
+    runtime: &Arc<Mutex<RuntimeState>>,
+) -> Option<String> {
+    // a registry that cannot be read leaves the placement unknown
+    let block_count = lock_runtime(runtime).model.block_count();
+    let backend = skippy_runtime::backend_devices().map_or_else(
+        |_| "unknown".to_string(),
+        |devices| audited_backend::stage_backend(config, &devices, block_count),
+    );
+    let rocm = matches!(
+        skippy_receipts::rounding_profiles::BackendFamily::of(&backend),
+        Some(skippy_receipts::rounding_profiles::BackendFamily::Rocm)
+    );
+    let unaudited = kv_cache::unaudited(config)
+        .or_else(|| audited_backend::unaudited(&backend))
+        .or_else(|| rocm.then(rocm_env::unaudited).flatten())
+        .or_else(|| audited_weights::unaudited(config, &backend));
+    if let Some(reason) = unaudited {
+        tracing::warn!(
+            stage = config.stage_index,
+            "receipts stay off for this stage, which serves without them: {reason}"
+        );
+        // an operator who asked for receipts sees why the stage issues none
+        let _ = skippy_events::diagnostics::emit(
+            skippy_events::diagnostics::ServingDiagnostic::Warning {
+                message: "Receipts stay off for this model stage".to_string(),
+                context: Some(format!(
+                    "stage_id={} model_id={} reason={reason}",
+                    config.stage_id, config.model_id
+                )),
+            },
+        );
+        return None;
+    }
+    Some(backend)
 }
 
 /// The receipts route a node serves on its OpenAI surface, for clients that

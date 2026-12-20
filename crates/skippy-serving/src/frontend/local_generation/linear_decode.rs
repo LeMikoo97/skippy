@@ -355,12 +355,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accepted_proposal_tokens_are_pending_on_the_next_query() {
-        let source = Arc::new(PendingTokenIngress::default());
-        let config =
-            LinearProposalIngressConfig::new(source.clone(), Duration::from_secs(1), 4).unwrap();
-        let stage_config = StageConfig {
+    fn linear_proposal_test_config() -> StageConfig {
+        StageConfig {
             run_id: "linear-proposal-test".to_string(),
             topology_id: "linear-proposal-test".to_string(),
             model_id: "linear-proposal-test".to_string(),
@@ -408,7 +404,15 @@ mod tests {
             upstream: None,
             downstream: None,
             ..StageConfig::default()
-        };
+        }
+    }
+
+    #[test]
+    fn accepted_proposal_tokens_are_pending_on_the_next_query() {
+        let source = Arc::new(PendingTokenIngress::default());
+        let config =
+            LinearProposalIngressConfig::new(source.clone(), Duration::from_secs(1), 4).unwrap();
+        let stage_config = linear_proposal_test_config();
         let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(1)));
         let speculative = SpeculativeDecodeConfig::default();
         let telemetry = Telemetry::new(None, 1, stage_config.clone(), TelemetryLevel::Off);
