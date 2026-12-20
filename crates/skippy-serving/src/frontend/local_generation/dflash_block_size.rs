@@ -42,6 +42,13 @@ fn adaptive_enabled_by(setting: Option<&str>) -> bool {
     setting != Some("0")
 }
 
+/// Whether a request that sizes windows after drafting holds its draft's
+/// feature rows back until the next block is drafted. On by default;
+/// `SKIPPY_DFLASH_HOLD_INGEST=0` injects them after every decode.
+pub(super) fn hold_ingest_enabled() -> bool {
+    adaptive_enabled_by(std::env::var("SKIPPY_DFLASH_HOLD_INGEST").ok().as_deref())
+}
+
 /// How a single-node request sizes its DFlash windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WindowSizing {

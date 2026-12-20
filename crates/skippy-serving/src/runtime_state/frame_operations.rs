@@ -539,6 +539,14 @@ impl RuntimeState {
             .dflash_propose(anchor, max_tokens)
     }
 
+    /// Holds back a session's DFlash feature rows until its next proposal,
+    /// or stops doing so. Without the session or a draft this does nothing.
+    pub(crate) fn dflash_hold_ingest(&mut self, session_id: &str, hold: bool) {
+        if let Some(lane) = self.sessions.get_mut(session_id) {
+            lane.session.dflash_hold_ingest(hold);
+        }
+    }
+
     /// Whether this stage drafts DFlash blocks for a split target.
     pub(crate) fn dflash_drafts(&self) -> bool {
         #[cfg(test)]

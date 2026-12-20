@@ -37,6 +37,9 @@ def chat(prompt, max_tokens):
     return json.load(urllib.request.urlopen(req, timeout=1800))
 chat("Say hi.", 16)
 tok = sec = dn = da = 0
+# speculation detail a server may report: windows verified and their time, blocks drafted and their time
+DETAIL = ("speculative_windows", "verify_window_verify_elapsed_ms", "speculative_draft_blocks", "speculative_draft_propose_ms")
+detail = dict.fromkeys(DETAIL, 0)
 NP = int(os.environ.get("CODE_BENCH_PROMPTS", len(PROMPTS))); NT = int(os.environ.get("CODE_BENCH_TOKENS", 512))
 for i, p in enumerate(PROMPTS[:NP]):
     t = time.time(); r = chat(p, NT); wall = time.time() - t
@@ -49,5 +52,7 @@ for i, p in enumerate(PROMPTS[:NP]):
            "draft_n": tm.get("draft_n"), "draft_accepted": tm.get("draft_n_accepted")}
     print("INKLING_CODE " + json.dumps(row), flush=True)
     tok += n; sec += ms / 1000; dn += tm.get("draft_n") or 0; da += tm.get("draft_n_accepted") or 0
+    for k in DETAIL: detail[k] += tm.get(k) or 0
 print("INKLING_CODE_SUMMARY " + json.dumps({"tag": tag, "tokens": tok, "decode_tps": round(tok / sec, 2) if sec else None,
-      "draft_n": dn, "draft_accepted": da, "acceptance": round(da / dn, 3) if dn else None}), flush=True)
+      "draft_n": dn, "draft_accepted": da, "acceptance": round(da / dn, 3) if dn else None,
+      **{k: round(v, 1) for k, v in detail.items() if v}}), flush=True)
