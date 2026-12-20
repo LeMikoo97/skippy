@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 13:49:43 +1100
+Subject: [PATCH] metal: depth mix normalizes the current state itself
+
+The RMS norm (no gain) of the current state in front of each inkling2 depth
+mix joins the fused kernel: it reads the raw row, sums its squares in the same
+pass as the scores, and scales that state's score and share of the output.
+About 96 dispatches a decoded token. Greedy output can move at rounding level.
+GGML_METAL_DEPTH_MIX_NORM_OFF turns it off.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  2 +-
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 32 ++++++++++++++++++-----
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  2 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 14 ++++++++--
+ ggml/src/ggml-metal/kernels/misc.metal    | 30 ++++++++++++++++++---
+ 5 files changed, 67 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index e42d5098b..789896b4e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2741,7 +2741,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_m
+     }
+ 
+     // per simdgroup partial scores (8 x 32) and the probabilities (32)
+-    res.smem = (8*32 + 32)*sizeof(float);
++    res.smem = (8*32 + 32 + 8)*sizeof(float); // + the current state's squared-norm partials
+ 
+     return res;
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 88a232c7d..73d1c7154 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -907,14 +907,21 @@ static bool ggml_metal_fusion_check_depth_mix(
+     }
+ 
+     const int n = (int) fusion->ops.size();
+-    if (n != 4 && n != 5) {
++    // a leading RMS_NORM: the current state's norm, done in the kernel (GGML_METAL_DEPTH_MIX_NORM_OFF turns it off)
++    static const bool norm_off = getenv("GGML_METAL_DEPTH_MIX_NORM_OFF") != nullptr;
++    const ggml_tensor * rms = nodes[0]->op == GGML_OP_RMS_NORM ? nodes[0] : nullptr;
++    const int off = rms ? 1 : 0;
++    if (rms && norm_off) {
++        return false;
++    }
++    if (n - off != 4 && n - off != 5) {
+         return false;
+     }
+ 
+     const ggml_tensor * cat  = nullptr;
+     const ggml_tensor * cont = nullptr;
+     const ggml_tensor * mm_s = nullptr;
+-    for (int j = 0; j < n - 2; ++j) {
++    for (int j = off; j < n - 2; ++j) {
+         switch (nodes[j]->op) {
+             case GGML_OP_CONCAT:  cat  = nodes[j]; break;
+             case GGML_OP_CONT:    cont = nodes[j]; break;
+@@ -924,9 +931,17 @@ static bool ggml_metal_fusion_check_depth_mix(
+     }
+     const ggml_tensor * sm   = nodes[n - 2];
+     const ggml_tensor * mm_o = nodes[n - 1];
+-    if (!cont || !mm_s || sm->op != GGML_OP_SOFT_MAX || mm_o->op != GGML_OP_MUL_MAT || (n == 5 && !cat)) {
++    if (!cont || !mm_s || sm->op != GGML_OP_SOFT_MAX || mm_o->op != GGML_OP_MUL_MAT || (n - off == 5 && !cat)) {
+         return false;
+     }
++    if (rms) {
++        // one raw current-state row per token, normalized without a gain, read only by the concat
++        const ggml_tensor * x = rms->src[0];
++        if (!cat || cat->src[1] != rms || rms->ne[1] != 1 || x->type != GGML_TYPE_F32 ||
++            x->nb[0] != sizeof(float) || x->ne[0] != rms->ne[0] || x->ne[1] != 1 || x->ne[2] != rms->ne[2] || x->ne[3] != 1) {
++            return false;
++        }
++    }
+ 
+     // states: the matrix both the scores and the transposed copy read
+     const ggml_tensor * states = mm_s->src[0];
+@@ -971,8 +986,8 @@ static bool ggml_metal_fusion_check_depth_mix(
+     // view the CONT reads is part of it too (it sits just before the CONT in the graph), else the
+     // concat counts as read outside and never joins (GGML_METAL_DEPTH_MIX_CONCAT_OFF restores that)
+     static const bool concat_off = getenv("GGML_METAL_DEPTH_MIX_CONCAT_OFF") != nullptr;
+-    int raw_idxs[6];
+-    ggml_op ops[6];
++    int raw_idxs[7];
++    ggml_op ops[7];
+     int n_raw = 0;
+     for (int j = 0; j < n; ++j) {
+         const int gi = node_idxs[idx + j];
+@@ -995,7 +1010,7 @@ static bool ggml_metal_fusion_check_depth_mix(
+ 
+     if (mode == GGML_METAL_FUSION_FULL) {
+         const ggml_tensor * a = cat ? cat->src[0] : states;
+-        const ggml_tensor * b = cat ? cat->src[1] : states;
++        const ggml_tensor * b = rms ? rms->src[0] : cat ? cat->src[1] : states;
+         if (!a->data || !b->data || !q->data || !mm_o->data) {
+             return false;
+         }
+@@ -1921,6 +1936,9 @@ static const std::vector<ggml_op> ops_depth_mix_a = { GGML_OP_CONCAT, GGML_OP_CO
+ static const std::vector<ggml_op> ops_depth_mix_b = { GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+ static const std::vector<ggml_op> ops_depth_mix_c = { GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+ static const std::vector<ggml_op> ops_depth_mix_d = { GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
++// with the RMS norm of the current state in front (read raw, normalized in the kernel)
++static const std::vector<ggml_op> ops_depth_mix_na = { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
++static const std::vector<ggml_op> ops_depth_mix_nb = { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+ static const std::vector<ggml_op> ops_situ = {
+     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_SCALE,
+     GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL
+@@ -2098,6 +2116,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_CTL_BLEND, ops_ctl_blend_a, {}, true, ggml_metal_fusion_check_ctl_blend },
+     { GGML_METAL_FUSION_CTL_BLEND, ops_ctl_blend_b, {}, true, ggml_metal_fusion_check_ctl_blend },
+ 
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_na, {}, true, ggml_metal_fusion_check_depth_mix },
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_nb, {}, true, ggml_metal_fusion_check_depth_mix },
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_a, {}, true, ggml_metal_fusion_check_depth_mix },
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_b, {}, true, ggml_metal_fusion_check_depth_mix },
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_c, {}, true, ggml_metal_fusion_check_depth_mix },
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 69862902d..aef720379 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -862,6 +862,8 @@ typedef struct {
+     uint64_t nbq2;   // query token stride, 0 when the queries are shared
+     uint64_t nb1;    // out query stride
+     uint64_t nb2;    // out token stride
++    int32_t  b_norm; // the one b row is the raw state: RMS-normalize it (no gain) as it is read
++    float    b_eps;
+ } ggml_metal_kargs_depth_mix;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 5c65f524d..65e518058 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -531,7 +531,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+         case GGML_OP_NORM:
+         case GGML_OP_RMS_NORM:
+             {
+-                n_fuse = ggml_metal_op_norm(ctx, idx);
++                n_fuse = ctx->use_fusion() ? ggml_metal_op_depth_mix(ctx, idx) : 1;
++                if (n_fuse == 1) {
++                    n_fuse = ggml_metal_op_norm(ctx, idx);
++                }
+             } break;
+         case GGML_OP_ROPE:
+         case GGML_OP_ROPE_BACK:
+@@ -7250,8 +7253,13 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
+ 
+     const ggml_tensor * states = mm_s->src[0];
+     const ggml_tensor * q      = mm_s->src[1];
++    const ggml_tensor * rms    = ctx->node(idx)->op == GGML_OP_RMS_NORM ? ctx->node(idx) : nullptr;
+     const ggml_tensor * a      = cat ? cat->src[0] : states;
+-    const ggml_tensor * b      = cat ? cat->src[1] : states;
++    const ggml_tensor * b      = rms ? rms->src[0] : cat ? cat->src[1] : states;
++    float b_eps = 0.0f;
++    if (rms) {
++        memcpy(&b_eps, rms->op_params, sizeof(float));
++    }
+ 
+     // the encode loop pre-checked the leading node only, check the rest of the chain
+     for (int i = 1; i < n_fuse; ++i) {
+@@ -7280,6 +7288,8 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
+         /*.nbq2  =*/ q->ne[2] == 1 ? 0 : q->nb[2],
+         /*.nb1   =*/ out->nb[1],
+         /*.nb2   =*/ out->nb[2],
++        /*.b_norm =*/ rms ? 1 : 0,
++        /*.b_eps  =*/ b_eps,
+     };
+ 
+     auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index d8f7e4314..d5b804021 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -713,6 +713,7 @@ kernel void kernel_depth_mix_f32(
+         acc[s] = 0.0f;
+     }
+ 
++    float ssb = 0.0f; // the raw b row's sum of squares, with b_norm
+     for (int e = tpitg; e < E; e += ntg) {
+         const float qe = q[e];
+         for (int s = 0; s < S; ++s) {
+@@ -721,10 +722,15 @@ kernel void kernel_depth_mix_f32(
+                 : (device const float *) (src_b + (s - args.n_a)*args.nbb1 + it*args.nbb2);
+             acc[s] += row[e]*qe;
+         }
++        if (args.b_norm) {
++            const float be = ((device const float *) (src_b + it*args.nbb2))[e];
++            ssb += be*be;
++        }
+     }
+ 
+-    threadgroup float * part = shmem;          // [8][32]
+-    threadgroup float * prob = shmem + 8*32;   // [32]
++    threadgroup float * part = shmem;              // [8][32]
++    threadgroup float * prob = shmem + 8*32;       // [32]
++    threadgroup float * ssp  = shmem + 8*32 + 32;  // [8]
+     const int nsg = (ntg + 31)/32;
+ 
+     for (int s = 0; s < S; ++s) {
+@@ -733,14 +739,30 @@ kernel void kernel_depth_mix_f32(
+             part[sgitg*32 + s] = v;
+         }
+     }
++    if (args.b_norm) {
++        const float v = simd_sum(ssb);
++        if (tiisg == 0) {
++            ssp[sgitg] = v;
++        }
++    }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
++    // the b row's RMS scale: its score and its share of the output scale with it
++    float rb = 1.0f;
++    if (args.b_norm) {
++        float ss = 0.0f;
++        for (int g = 0; g < nsg; ++g) {
++            ss += ssp[g];
++        }
++        rb = 1.0f/sqrt(ss/E + args.b_eps);
++    }
++
+     if (tpitg < S) {
+         float sum = 0.0f;
+         for (int g = 0; g < nsg; ++g) {
+             sum += part[g*32 + tpitg];
+         }
+-        prob[tpitg] = sum*args.scale;
++        prob[tpitg] = (args.b_norm && tpitg == S - 1 ? sum*rb : sum)*args.scale;
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+@@ -763,7 +785,7 @@ kernel void kernel_depth_mix_f32(
+             device const float * row = s < args.n_a
+                 ? (device const float *) (src_a + s*args.nba1 + it*args.nba2)
+                 : (device const float *) (src_b + (s - args.n_a)*args.nbb1 + it*args.nbb2);
+-            v += (p[s]*inv)*row[e];
++            v += (p[s]*inv*(args.b_norm && s == S - 1 ? rb : 1.0f))*row[e];
+         }
+         out[e] = v;
+     }
+-- 
+2.54.0 (Apple Git-157)
+
