@@ -62,3 +62,4 @@
 0062-models-inkling2-adds-the-sink-logits-before-the-bias.patch
 0063-models-inkling2-reads-the-conv-history-of-a-steady-d.patch
 0064-models-inkling2-folds-the-conv-taps-of-a-one-token-d.patch
+0065-models-inkling2-runs-the-short-conv-of-a-verify-batch-as-one-step.patch
