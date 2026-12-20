@@ -1,0 +1,133 @@
+From: MeshLLM Contributors <meshllm@users.noreply.github.com>
+Subject: [PATCH] skippy: require steady decode to reuse its graph
+
+Every causal graph-contract family now runs eight single-token decodes and
+fails unless the graph is reused after the first, so an input class without
+can_reuse() cannot ship. llama4's log-form attention temperature input is
+reusable like the power form: set_input recomputes it from positions.
+---
+ src/CMakeLists.txt                          |  4 ++
+ src/llama-graph.cpp                         |  4 +-
+ src/skippy/tests/graph_contract_cases.cmake |  5 ++
+ src/skippy/tests/graph_reuse.cpp            | 66 +++++++++++++++++++++
+ 4 files changed, 77 insertions(+), 2 deletions(-)
+ create mode 100644 src/skippy/tests/graph_reuse.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 41840fa5d..914932612 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -418,6 +418,10 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     target_compile_features(skippy-graph-contract-models PRIVATE cxx_std_17)
+     target_link_libraries(skippy-graph-contract-models PRIVATE llama)
+     add_dependencies(skippy-noalloc-graph-planning skippy-graph-contract-models)
++    add_executable(skippy-graph-reuse skippy/tests/graph_reuse.cpp)
++    target_compile_features(skippy-graph-reuse PRIVATE cxx_std_17)
++    target_link_libraries(skippy-graph-reuse PRIVATE llama)
++    add_dependencies(skippy-noalloc-graph-planning skippy-graph-reuse)
+     include(skippy/tests/graph_contract_cases.cmake)
+ 
+     foreach(LFM_FAMILY lfm2 lfm2-vl)
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 7d706f393..05a631c10 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -401,8 +401,8 @@ void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
+ }
+ 
+ bool llm_graph_input_attn_temp::can_reuse(const llm_graph_params & params) {
+-    // only the power form opts in; the log form keeps no reuse
+-    return attn_temp_pow && attn_scale != nullptr && attn_scale->ne[2] == params.ubatch.n_tokens;
++    // both forms are recomputed from positions in set_input; only the shape matters
++    return attn_scale != nullptr && attn_scale->ne[2] == params.ubatch.n_tokens;
+ }
+ 
+ void llm_graph_input_pos_bucket::set_input(const llama_ubatch * ubatch) {
+diff --git a/src/skippy/tests/graph_contract_cases.cmake b/src/skippy/tests/graph_contract_cases.cmake
+index ee5f27b10..467e19dfe 100644
+--- a/src/skippy/tests/graph_contract_cases.cmake
++++ b/src/skippy/tests/graph_contract_cases.cmake
+@@ -8,6 +8,11 @@ function(skippy_contract_case family arch layers width mtp mode)
+     add_test(NAME skippy_graph_contract_${family} COMMAND skippy-graph-contract-models
+         "${contract_dir}/graph-contract.gguf" ${mode})
+     set_tests_properties(skippy_graph_contract_${family} PROPERTIES FIXTURES_REQUIRED contract-${family} TIMEOUT 900)
++    if(mode MATCHES "^causal")
++        add_test(NAME skippy_graph_reuse_${family} COMMAND skippy-graph-reuse
++            "${contract_dir}/graph-contract.gguf")
++        set_tests_properties(skippy_graph_reuse_${family} PROPERTIES FIXTURES_REQUIRED contract-${family} TIMEOUT 900)
++    endif()
+ endfunction()
+ 
+ skippy_contract_case(qwen3-dense qwen3 28 1024 0 causal)
+diff --git a/src/skippy/tests/graph_reuse.cpp b/src/skippy/tests/graph_reuse.cpp
+new file mode 100644
+index 000000000..5edfd460d
+--- /dev/null
++++ b/src/skippy/tests/graph_reuse.cpp
+@@ -0,0 +1,66 @@
++// Steady single-token decode must reuse its graph. An input class without
++// can_reuse() keeps output correct but rebuilds the whole graph on the CPU for
++// every token, so this fails the family instead of letting it ship slow.
++#include "llama.h"
++
++#include <cstdio>
++#include <vector>
++
++int main(int argc, char ** argv) {
++    if (argc != 2) {
++        std::fprintf(stderr, "usage: %s model.gguf\n", argv[0]);
++        return 2;
++    }
++    llama_backend_init();
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    llama_model * model = llama_model_load_from_file(argv[1], mparams);
++    if (!model) {
++        return 2;
++    }
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx   = 256;
++    cparams.n_batch = 64;
++    cparams.no_perf = false;
++    llama_context * ctx = llama_init_from_model(model, cparams);
++    if (!ctx) {
++        return 2;
++    }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++    const int steps   = 8;
++
++    std::vector<llama_token> prompt = { 1, 5, 9, 13 };
++    llama_batch batch = llama_batch_init(64, 0, 1);
++    auto decode = [&](const llama_token * tokens, int n, int pos0) {
++        batch.n_tokens = n;
++        for (int i = 0; i < n; ++i) {
++            batch.token[i]     = tokens[i] % n_vocab;
++            batch.pos[i]       = pos0 + i;
++            batch.n_seq_id[i]  = 1;
++            batch.seq_id[i][0] = 0;
++            batch.logits[i]    = i == n - 1;
++        }
++        return llama_decode(ctx, batch) == 0;
++    };
++    if (!decode(prompt.data(), (int) prompt.size(), 0)) {
++        return 2;
++    }
++    for (int i = 0; i < steps; ++i) {
++        llama_token next = (llama_token) (7 + 3 * i);
++        if (!decode(&next, 1, (int) prompt.size() + i)) {
++            return 2;
++        }
++    }
++    const int reused = llama_perf_context(ctx).n_reused;
++    llama_batch_free(batch);
++    llama_free(ctx);
++    llama_model_free(model);
++    // The first single-token step builds the decode graph; the rest must reuse it.
++    if (reused < steps - 1) {
++        std::fprintf(stderr, "graph reused %d of %d single-token decodes\n", reused, steps - 1);
++        return 1;
++    }
++    std::printf("graph reused %d of %d single-token decodes\n", reused, steps - 1);
++    return 0;
++}

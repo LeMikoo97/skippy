@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/lfm2.cpp b/src/models/lfm2.cpp
-index 3e6e8c1a07e88f165a66bb556bed6d5fcb21f2fb..6f45553cee7e84920b55a210c81b59ba46821df5 100644
+index 5da839e73a8b7959448e870158f7c1f896930b80..78da07a226ecc7a440722f97dcf977802a5bd61e 100644
 --- a/src/models/lfm2.cpp
 +++ b/src/models/lfm2.cpp
 @@ -208,6 +208,8 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
@@ -29,7 +29,7 @@ index 3e6e8c1a07e88f165a66bb556bed6d5fcb21f2fb..6f45553cee7e84920b55a210c81b59ba
      }
  
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
-@@ -353,6 +356,8 @@ llama_model_lfm2::graph_decision::graph_decision(const llm_graph_params & params
+@@ -357,6 +360,8 @@ llama_model_lfm2::graph_decision::graph_decision(const llm_graph_params & params
      res->add_input(std::move(inp_conv));
  
      for (int il = 0; il < n_layer_enc; ++il) {
@@ -38,7 +38,7 @@ index 3e6e8c1a07e88f165a66bb556bed6d5fcb21f2fb..6f45553cee7e84920b55a210c81b59ba
          const auto & layer = model.layers[il];
  
          ggml_tensor * inpL = cur;
-@@ -412,6 +417,7 @@ llama_model_lfm2::graph_decision::graph_decision(const llm_graph_params & params
+@@ -416,6 +421,7 @@ llama_model_lfm2::graph_decision::graph_decision(const llm_graph_params & params
  
          cur = ggml_add(ctx0, cur, ffn_out);
          cb(cur, "l_out", il);

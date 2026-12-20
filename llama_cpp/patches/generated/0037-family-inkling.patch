@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/inkling.cpp b/src/models/inkling.cpp
-index 3fdbfa1c466c2cd0481376b8ef1e2cc072f0b2e4..7317dfc6f37f03aac6f85e9c3b3bb044a777f86d 100644
+index f8b423930335cf4118b457d87b4bd9f39f3f9a9b..129d17e9bd09a687ec607b03f58899851d9c27d9 100644
 --- a/src/models/inkling.cpp
 +++ b/src/models/inkling.cpp
-@@ -649,8 +649,11 @@ llama_model_inkling::graph::graph(const llama_model & model, const llm_graph_par
+@@ -664,8 +664,11 @@ llama_model_inkling::graph::graph(const llama_model & model, const llm_graph_par
      ggml_build_forward_expand(gf, cur);
  
      for (int il = 0; il < n_layer; ++il) {
