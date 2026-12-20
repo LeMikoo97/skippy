@@ -58,3 +58,4 @@
 0058-models-inkling2-build-mix-queries-before-the-chain.patch
 0059-models-pad-the-inkling2-relative-bias-weights-once.patch
 0060-models-inkling2-adds-each-l2-clip-at-once.patch
+0061-models-inkling2-fuses-the-short-conv-of-a-one-row-decode.patch
