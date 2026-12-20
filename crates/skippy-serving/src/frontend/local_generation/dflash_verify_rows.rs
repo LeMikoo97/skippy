@@ -23,8 +23,8 @@
 //! is verified: what its best window is expected to commit, less what the
 //! draft and the window cost at the going rate. Blocks pay very unevenly (one
 //! that lands repays more than ten that are declined), so drafting goes on
-//! while the recent average is positive and stops for a few tokens at a time
-//! when it is not. `SKIPPY_DFLASH_CHOOSER=0` returns to pausing on the
+//! until the advantages of about the last fifty blocks sum to a loss, and
+//! then stops for 8 to 64 tokens at a time. `SKIPPY_DFLASH_CHOOSER=0` returns to pausing on the
 //! measured rate of the cycles that drafted, and `SKIPPY_DFLASH_DRAFT_GATE=0`
 //! drafts on every step.
 
@@ -55,14 +55,17 @@ const PROBE_MEMORY_CYCLES: f64 = 2.5;
 /// further loss doubles it up to [`MAX_PAUSE_TOKENS`].
 const FIRST_PAUSE_TOKENS: usize = 16;
 const MAX_PAUSE_TOKENS: usize = 128;
-/// Weight kept per drafted block by the average advantage of drafting.
-const GATE_DECAY: f64 = 0.8;
-/// The advantage, in tokens, a request assumes before its first block.
-const GATE_START_ADVANTAGE: f64 = 1.0;
-/// Plain tokens decoded after the average advantage turns negative; each
-/// probe that does not pay doubles it up to [`GATE_MAX_PAUSE_TOKENS`].
-const GATE_FIRST_PAUSE_TOKENS: usize = 4;
-const GATE_MAX_PAUSE_TOKENS: usize = 32;
+/// Weight kept per drafted block by the running advantage of drafting:
+/// about the last fifty blocks count.
+const GATE_DECAY: f64 = 0.98;
+/// The advantage, in tokens, drafting is credited with when a request starts
+/// and whenever it resumes: what it may lose before it stops again.
+const GATE_CREDIT_TOKENS: f64 = 2.0;
+/// Plain tokens decoded once drafting has lost its credit; each further loss
+/// with no block worth verifying in between doubles it up to
+/// [`GATE_MAX_PAUSE_TOKENS`].
+const GATE_FIRST_PAUSE_TOKENS: usize = 8;
+const GATE_MAX_PAUSE_TOKENS: usize = 64;
 /// Windows remembered per row count; their median prices that count, so a
 /// window that also built its graph does not.
 const RECENT_ROW_SAMPLES: usize = 5;
@@ -146,25 +149,27 @@ const MAX_RECENT_ROWS: usize = 64;
 
 /// Weighs drafting against plain steps from the expected advantage of the
 /// blocks drafted so far.
+///
+/// Most blocks are declined and a few repay many times their draft, and on
+/// recorded requests neither the last block nor the last few said which the
+/// next would be. So drafting stops only on the evidence of many blocks: when
+/// their decayed advantages sum to a loss.
 #[derive(Clone, Copy, Debug)]
 struct DraftGate {
-    /// Decayed mean advantage of a drafted block over a plain step, in
-    /// tokens at the going rate.
-    advantage: f64,
+    /// Decayed sum of the advantages of drafted blocks over plain steps, in
+    /// tokens at the going rate, on top of the credit.
+    balance: f64,
     /// Plain tokens still to decode before a block is drafted again.
     pause_tokens: usize,
     next_pause_tokens: usize,
-    /// The next block is the probe that ends a pause.
-    probing: bool,
 }
 
 impl Default for DraftGate {
     fn default() -> Self {
         Self {
-            advantage: GATE_START_ADVANTAGE,
+            balance: GATE_CREDIT_TOKENS,
             pause_tokens: 0,
             next_pause_tokens: GATE_FIRST_PAUSE_TOKENS,
-            probing: false,
         }
     }
 }
@@ -180,29 +185,15 @@ impl DraftGate {
 
     /// Records the expected advantage of the block just drafted.
     fn observe(&mut self, advantage: f64) {
-        if self.probing {
-            self.probing = false;
-            if advantage > 0.0 {
-                // The text changed: start over from this block.
-                self.advantage = advantage * (1.0 - GATE_DECAY);
-                self.next_pause_tokens = GATE_FIRST_PAUSE_TOKENS;
-            } else {
-                self.pause();
-            }
-            return;
-        }
-        self.advantage = self.advantage * GATE_DECAY + advantage * (1.0 - GATE_DECAY);
-        if self.advantage < 0.0 {
-            self.pause();
-        } else if advantage > 0.0 {
+        if advantage > 0.0 {
             self.next_pause_tokens = GATE_FIRST_PAUSE_TOKENS;
         }
-    }
-
-    fn pause(&mut self) {
-        self.pause_tokens = self.next_pause_tokens;
-        self.next_pause_tokens = (self.next_pause_tokens * 2).min(GATE_MAX_PAUSE_TOKENS);
-        self.probing = true;
+        self.balance = self.balance * GATE_DECAY + advantage;
+        if self.balance < 0.0 {
+            self.pause_tokens = self.next_pause_tokens;
+            self.next_pause_tokens = (self.next_pause_tokens * 2).min(GATE_MAX_PAUSE_TOKENS);
+            self.balance = GATE_CREDIT_TOKENS;
+        }
     }
 }
 
@@ -853,47 +844,49 @@ mod tests {
     }
 
     #[test]
-    fn declined_blocks_stop_drafting_for_a_few_tokens_at_a_time() {
+    fn a_run_of_declined_blocks_stops_drafting_for_longer_each_time() {
         let mut rows = weighed_rows("/test/rows-gate-declined.gguf");
-        // A block nobody would verify costs its draft: 4 of 16 ms.
+        // A block nobody would verify costs its draft, a quarter of a token:
+        // the credit of two tokens lasts a little over eight of them.
         let mut declined = 0;
         while rows.wants_draft() {
             assert_eq!(rows.rows_for(&[0.05; 7], 7), 1);
             declined += 1;
-            assert!(declined < 20, "drafting never paused");
+            assert!(declined < 40, "drafting never paused");
         }
-        assert!(declined >= 5, "paused after {declined} declined blocks");
+        assert!((8..=12).contains(&declined), "{declined} declined blocks");
         assert_eq!(weighed_plain_run(&mut rows), GATE_FIRST_PAUSE_TOKENS - 1);
 
-        // Each probe that is declined too doubles the pause.
-        assert_eq!(rows.rows_for(&[0.05; 7], 7), 1);
-        assert_eq!(weighed_plain_run(&mut rows), 2 * GATE_FIRST_PAUSE_TOKENS);
-        for _ in 0..6 {
-            rows.rows_for(&[0.05; 7], 7);
-            weighed_plain_run(&mut rows);
+        let mut pauses = Vec::new();
+        for _ in 0..4 {
+            while rows.wants_draft() {
+                rows.rows_for(&[0.05; 7], 7);
+            }
+            pauses.push(weighed_plain_run(&mut rows) + 1);
         }
-        rows.rows_for(&[0.05; 7], 7);
-        assert_eq!(weighed_plain_run(&mut rows), GATE_MAX_PAUSE_TOKENS);
+        assert_eq!(pauses, [16, 32, 64, 64]);
     }
 
     #[test]
-    fn one_block_worth_verifying_resumes_drafting() {
+    fn one_block_worth_verifying_resets_the_pause() {
         let mut rows = weighed_rows("/test/rows-gate-resume.gguf");
-        while rows.wants_draft() {
-            rows.rows_for(&[0.05; 7], 7);
+        for _ in 0..2 {
+            while rows.wants_draft() {
+                rows.rows_for(&[0.05; 7], 7);
+            }
+            weighed_plain_run(&mut rows);
         }
-        weighed_plain_run(&mut rows);
         assert_eq!(rows.rows_for(&[0.99; 7], 7), 8);
-        assert!(rows.wants_draft());
-        // One confident block repays several declined ones.
-        for _ in 0..3 {
-            rows.rows_for(&[0.05; 7], 7);
-            assert!(rows.wants_draft());
-        }
         assert_eq!(
             rows.gate.unwrap().next_pause_tokens,
             GATE_FIRST_PAUSE_TOKENS
         );
+        // One confident block repays more than ten declined ones.
+        for _ in 0..10 {
+            assert!(rows.wants_draft());
+            rows.rows_for(&[0.05; 7], 7);
+        }
+        assert!(rows.wants_draft());
     }
 
     #[test]
@@ -901,7 +894,7 @@ mod tests {
         let mut rows = weighed_rows("/test/rows-gate-mixed.gguf");
         for block in 0..200 {
             assert!(rows.wants_draft(), "paused at block {block}");
-            let confidence = if block % 6 == 0 { 0.99 } else { 0.05 };
+            let confidence = if block % 12 == 0 { 0.99 } else { 0.05 };
             rows.rows_for(&[confidence; 7], 7);
         }
     }

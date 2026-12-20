@@ -355,9 +355,9 @@ time, where the chance of each draft is learned from how often drafts of
 that confidence and depth were accepted. Windows come in three sizes (half
 the block, three quarters, all of it), which with the plain step are the
 shapes a speculative context keeps a graph for;
-`SKIPPY_DFLASH_ROW_LADDER=0` allows every size. Drafting goes on while the
-expected advantage of recent blocks over plain steps is positive and stops
-for 4 to 32 tokens at a time when it is not; `SKIPPY_DFLASH_DRAFT_GATE=0`
+`SKIPPY_DFLASH_ROW_LADDER=0` allows every size. Drafting goes on until the
+expected advantages of about the last fifty blocks over plain steps sum to a
+loss, and then stops for 8 to 64 tokens at a time; `SKIPPY_DFLASH_DRAFT_GATE=0`
 drafts on every step, and `SKIPPY_DFLASH_CHOOSER=0` returns to pausing on
 the measured rate of the steps that drafted. The next block is drafted while
 the tokens of a step are emitted; `SKIPPY_DFLASH_DRAFT_OVERLAP=0` drafts it
