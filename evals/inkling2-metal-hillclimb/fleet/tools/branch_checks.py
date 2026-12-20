@@ -20,7 +20,7 @@ import sys
 
 DST = '/Users/jdumay/skippy-fleet-hillclimb/sync-main'
 ALLOWED = ('evals/inkling2-metal-hillclimb/', 'llama_cpp/patches/', 'evals/inkling2-metal-hillclimb/job/read_bundle.sh',
-           'scripts/bootstrap_tools.sh')
+           'scripts/bootstrap_tools.sh', 'crates/skippy-api/src/native-recipe.json')   # the recipe digest of the queue (1619c004)
 
 
 def git(*a, inp=None):
