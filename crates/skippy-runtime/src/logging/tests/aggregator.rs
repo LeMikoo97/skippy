@@ -240,6 +240,26 @@ fn aggregator_records_measured_buffers_for_snapshot_api() {
 }
 
 #[test]
+fn aggregator_counts_parked_decode_graphs_once_within_the_compute_line() {
+    // The compute line is the whole context: the reserved scheduler and the
+    // schedulers of its parked decode graphs. The line that says how much of
+    // it the parked graphs hold adds nothing to the measured footprint.
+    let mut aggregator = NativeLogAggregator::default();
+    aggregator.process_line("sched_reserve:       MTL0 compute buffer size =   675.83 MiB");
+    aggregator.process_line(
+        "sched_reserve:       MTL0 parked decode graphs =    96.00 MiB of it (3 graphs of up to 9 tokens)",
+    );
+    assert_eq!(
+        aggregator.measured_snapshot(),
+        MeasuredNativeBuffers {
+            compute_mib: Some(675.83),
+            kv_mib: None,
+            host_memory_observed: false,
+        }
+    );
+}
+
+#[test]
 fn aggregator_sums_measured_buffers_across_devices() {
     // One buffer line is printed per backend device: on multi-GPU the
     // measured footprint must SUM across devices (a per-kind max would

@@ -353,6 +353,25 @@ metadata and the actual runtime backend, and verifies the chosen draft.
 When `HF_HUB_OFFLINE=1` or `--print-effective-config` is set, draft preparation
 only considers cached assets. Explicit speculative options take precedence.
 
+A context reuses its decode graph while every step has the shape of the one
+before it. Speculative decoding alternates plain steps with verify windows of
+several sizes, and each change of shape builds the graph again. A context
+opened with a speculative plan can keep the graphs of a few other small
+shapes allocated, each in a scheduler of its own, so a step of one of those
+shapes runs without building its graph. It does so where the model's graph
+builder asks for them (Inkling 2 asks for three) and every device shares the
+host's memory; a context without a speculative plan, and a model on a
+discrete GPU, keep the live graph only. The kept graphs hold ubatches of up
+to the plan's largest verify window, 16 tokens at most.
+
+The schedulers of the kept graphs are reserved when the context opens, each
+for the largest ubatch it may hold. Their bytes are part of the compute
+buffer size the context logs and reports, which is what memory planning
+charges after a first load, and decoding adds nothing to them.
+`LLAMA_GRAPH_SLOTS=<n>` overrides the count for every context, up to 8, and
+`LLAMA_GRAPH_SLOTS=0` turns the graphs off. `LLAMA_GRAPH_SLOT_TOKENS=<n>`
+overrides the largest ubatch.
+
 Live K/V precision is independent of weight quantization. Supported explicit
 values are `f16`, `q8_0`, and `q4_0`. Quantized V requires compatible Flash
 Attention and model geometry; incompatible explicit choices fail at runtime.
