@@ -7,8 +7,8 @@ candidate has run at all. That failure belongs to the lab, not the candidate.
 
 Leftover page cache and fragmented memory also slow a large model by 7-12%
 on an otherwise identical Spark (measured 2026-12-04 with Qwen3.8-Flash-Next:
-29.5-33.2 tok/s as found, 32.6-33.3 after a reset). So qualification resets
-memory first: drop the page cache and compact, which takes a few seconds.
+29.5-33.2 tok/s as found, 32.6-33.3 after a reset). Qualification drops the
+page cache and compacts after staging the model, before initializing CUDA.
 
 Native execution exits with HOST_UNAVAILABLE_EXIT when the host never becomes
 ready, so the controller records the leg as an infrastructure outcome and

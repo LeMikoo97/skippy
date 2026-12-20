@@ -139,10 +139,8 @@ def execute(profile, key, mode):
     if os.geteuid() == 0:
         raise ValueError("native inference must not execute as root")
     # The previous job's processes may still be releasing unified memory.
-    # Start every leg from the same memory state: leftover page cache and
-    # fragmentation slow a large model by up to 12% on an identical Spark.
-    reset_memory()
-    wait_until_ready(sum(file["size"] for file in inputs["files"]) + 16 * 1024**3)
+    required_memory = sum(file["size"] for file in inputs["files"]) + 16 * 1024**3
+    wait_until_ready(required_memory)
     peer_context = PeerControl.from_environment(sha, key, profile) if mode == "split" else nullcontext()
     with (
         peer_context as peer,
@@ -151,6 +149,10 @@ def execute(profile, key, mode):
         if peer is not None:
             peer.phase = "preparing"
         model = admit(key, inputs)
+        # Staging the fixture fills the page cache. Reclaim and compact
+        # afterward, before split planning or serving initializes CUDA.
+        reset_memory()
+        wait_until_ready(required_memory)
         coordinate = f'{inputs["repo"]}@{inputs["revision"]}'
         context = 4096 if profile == "pr" else 65536
         # A persistent runner's default L3 can warm the next job's uncached probe.

@@ -141,7 +141,7 @@ class ExecuteTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("lib.inference_failure.resources", return_value={}))
 
-    def test_control_precedes_model_admission_and_split_planning(self):
+    def test_split_control_and_memory_reset_bracket_model_admission(self):
         execute = run_path(str(Path(__file__).resolve().parents[1] / "inference-execute.py"))["execute"]
         for role in ("leader", "worker"):
             for blocked in ("admit", "prepare_split"):
@@ -149,6 +149,9 @@ class ExecuteTests(unittest.TestCase):
                     local = PeerControl(identity(role), "127.0.0.1", "", port=0)
                     other = "worker" if role == "leader" else "leader"
                     observer = PeerControl(identity(other), "127.0.0.1", "", port=0)
+                    calls = Mock()
+                    calls.admit.return_value = Path("fixture.gguf")
+
                     def preparation(*_args):
                         self.assertTrue(hasattr(local, "server"), f"control must open before {blocked}")
                         observer.peer_url = f"http://127.0.0.1:{local.port}"
@@ -162,9 +165,10 @@ class ExecuteTests(unittest.TestCase):
                     overrides = {
                         "authority": lambda: (SHA, "GB10"),
                         "plan": lambda *_: {"rows": [{"id": "fixture-split"}]},
-                        "record": Mock(), "wait_until_ready": Mock(), "reset_memory": Mock(),
+                        "record": Mock(), "wait_until_ready": calls.wait_until_ready,
+                        "reset_memory": calls.reset_memory,
                         "fixture": lambda _: {"files": [{"size": 1}], "repo": "Fixture/Model", "revision": "b" * 40},
-                        "admit": Mock(return_value=Path("fixture.gguf")),
+                        "admit": calls.admit,
                         "prepare_split": Mock(return_value=[]), "start": start,
                         "PeerControl": Mock(from_environment=Mock(return_value=local)),
                     }
@@ -174,6 +178,10 @@ class ExecuteTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "stop during preparation"):
                             execute("pr", "fixture", "split")
                     start.assert_not_called()
+                    expected = ["wait_until_ready"]
+                    if blocked == "prepare_split":
+                        expected += ["admit", "reset_memory", "wait_until_ready"]
+                    self.assertEqual([entry[0] for entry in calls.mock_calls], expected)
                     port_available("127.0.0.1", local.port)
 
     def test_leader_control_is_served_during_nightly_and_release_numerical_checks(self):
