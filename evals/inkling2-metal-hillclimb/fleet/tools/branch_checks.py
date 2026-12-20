@@ -9,7 +9,8 @@ Runs against the review worktree (sync-main/) and reads every file from HEAD (`g
   3. python3 (ast.parse) on every *.py the branch adds or changes against the base;
   4. every *.json and *.jsonl added or changed parses (a .jsonl holds one object per non-empty line);
   5. scope: the branch differs from the base only under evals/inkling2-metal-hillclimb/, llama_cpp/patches/, and the two lab
-     scripts job/read_bundle.sh and scripts/bootstrap_tools.sh; nothing under .github/, crates/, skippy-api-rs/, skippy_api/.
+     scripts job/read_bundle.sh and scripts/bootstrap_tools.sh, plus the native recipe of the queue and the fifteen serving
+     files of PR #570's serving commits (PR570_SERVING); nothing under .github/, skippy-api-rs/, skippy_api/.
 Reads only. Prints one line per check; exit 0 when every check passes, 1 otherwise.
 """
 import ast
@@ -21,6 +22,16 @@ import sys
 DST = '/Users/jdumay/skippy-fleet-hillclimb/sync-main'
 ALLOWED = ('evals/inkling2-metal-hillclimb/', 'llama_cpp/patches/', 'evals/inkling2-metal-hillclimb/job/read_bundle.sh',
            'scripts/bootstrap_tools.sh', 'crates/skippy-api/src/native-recipe.json')   # the recipe digest of the queue (1619c004)
+# PR #570's six serving commits (DFlash drafter), cherry-picked at aba4cac5: every file they touch, by name
+PR570_SERVING = (
+    'crates/llama-spec-bench/src/dflash.rs', 'crates/llama-spec-bench/src/main.rs',
+    'crates/skippy-runtime/src/config.rs', 'crates/skippy-runtime/src/dflash.rs', 'crates/skippy-runtime/src/dflash/readout.rs',
+    'crates/skippy-runtime/src/logging.rs', 'crates/skippy-runtime/src/logging/tests/aggregator.rs',
+    'crates/skippy-serving/src/frontend/local_generation.rs', 'crates/skippy-serving/src/frontend/local_generation/dflash_block_size.rs',
+    'crates/skippy-serving/src/frontend/local_generation/dflash_decode.rs', 'crates/skippy-serving/src/frontend/local_generation/dflash_verify_rows.rs',
+    'crates/skippy-serving/src/frontend/speculative.rs', 'crates/skippy-serving/src/runtime_state/frame_operations.rs',
+    'docs/SERVING_SETTINGS.md',
+)
 
 
 def git(*a, inp=None):
@@ -116,7 +127,7 @@ def main():
     print('4 json / jsonl parse    %s - %d file(s) (%d jsonl)%s' % (
         'PASS' if not bad else 'FAIL', len(js), sum(f.endswith('.jsonl') for f in js), '' if not bad else ': ' + ', '.join(bad[:5])))
     ok &= not bad
-    outside = sorted(f for f in files if not f.startswith(ALLOWED))
+    outside = sorted(f for f in files if not f.startswith(ALLOWED) and f not in PR570_SERVING)
     err = None
     if outside:
         err = 'outside the allowed paths: ' + ', '.join(outside[:6])
