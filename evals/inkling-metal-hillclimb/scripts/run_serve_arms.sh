@@ -2,6 +2,7 @@
 # Skippy serve decode over named arms, each on the coding and the prose prompts, interleaved by
 # round on one machine. INKLING_ARMS is ';'-separated "name|strategy|ENV=value ENV=value", where
 # strategy is off or dflash (maternion Q8_0 draft) and the variables are set for that arm's server.
+# Even rounds run the arms in reverse, so a machine that slows as it warms does not favour an arm.
 # Default arms: off, DFlash with block lengths chosen before drafting and rollback slots stored on
 # one-row decodes, and DFlash as built. INKLING_ROUNDS rounds (default 2). Prints
 # INKLING_ARM_SUMMARY per arm and prompt set with decode tok/s, acceptance and drafted/accepted
@@ -45,7 +46,7 @@ arm() { local name="$1" strategy="$2" envs="$3" r="$4" set
 for r in $(seq 1 "$ROUNDS"); do
   while IFS='|' read -r name strategy envs; do
     [[ -n "$name" ]] && arm "$name" "$strategy" "$envs" "$r" </dev/null
-  done < <(printf '%s\n' "$ARMS" | tr ';' '\n')
+  done < <(printf '%s\n' "$ARMS" | tr ';' '\n' | if (( r % 2 )); then cat; else tail -r; fi)
 done
 python3 - "$OUT/serve_arms.txt" "$OUT/texts" <<'PY'
 import json, pathlib, statistics, sys
