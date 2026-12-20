@@ -49,6 +49,19 @@ struct Args {
     /// Treat the draft as a DFlash/DFlash2 block drafter attached to the target.
     #[arg(long)]
     dflash: bool,
+    /// A prompt given as whitespace-separated token ids, to replay the exact
+    /// prompt a server rendered. Repeatable.
+    #[arg(long)]
+    prompt_tokens_file: Vec<PathBuf>,
+    /// The DFlash draft forgets the prompt before its last N tokens, as it
+    /// does when the target restores that prefix from a cache.
+    #[arg(long)]
+    dflash_cold_suffix: Option<usize>,
+    /// Append one line per DFlash window to this file: prompt id, target
+    /// position, drafts, accepted drafts, and draft, verify and trim
+    /// milliseconds.
+    #[arg(long)]
+    dflash_window_log: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +69,8 @@ struct PromptCase {
     id: String,
     category: Option<String>,
     prompt: String,
+    /// The prompt's token ids, when it was given as ids instead of text.
+    tokens: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -294,9 +309,12 @@ struct Baseline {
 }
 
 fn run_baseline(args: &Args, target: &StageModel, prompt: &PromptCase) -> Result<Baseline> {
-    let target_tokens = target
-        .tokenize(&prompt.prompt, true)
-        .with_context(|| format!("target tokenize prompt {}", prompt.id))?;
+    let target_tokens = match &prompt.tokens {
+        Some(tokens) => tokens.clone(),
+        None => target
+            .tokenize(&prompt.prompt, true)
+            .with_context(|| format!("target tokenize prompt {}", prompt.id))?,
+    };
     if target_tokens.is_empty() {
         bail!("prompt {} produced no tokens", prompt.id);
     }
@@ -389,6 +407,7 @@ fn run_prompt_pair(
     } = baseline;
     // An attached DFlash draft reads target hidden states, not draft tokens.
     let tokenizer_match = match draft {
+        Some(_) if prompt.tokens.is_some() => true,
         Some(draft) => {
             let draft_tokens = draft
                 .tokenize(&prompt.prompt, true)
@@ -402,6 +421,9 @@ fn run_prompt_pair(
         prompt_tokens: &target_tokens,
         max_new_tokens: args.max_new_tokens,
         window: args.speculative_window,
+        cold_suffix: args.dflash_cold_suffix,
+        window_log: args.dflash_window_log.as_deref(),
+        id: &prompt.id,
     };
     let speculative = match draft {
         Some(draft) => generate_speculative(target, draft, run),
@@ -451,9 +473,7 @@ fn generate_baseline(
 ) -> Result<Generation> {
     let mut session = model.create_session()?;
     let prefill_started = Instant::now();
-    if prompt_tokens.len() > 1 {
-        session.prefill_chunk(&prompt_tokens[..prompt_tokens.len() - 1])?;
-    }
+    prefill(&mut session, &prompt_tokens[..prompt_tokens.len() - 1])?;
     let prefill_ms = elapsed_ms(prefill_started);
     let mut current = *prompt_tokens.last().expect("checked non-empty prompt");
     let mut generated = Vec::with_capacity(max_new_tokens);
@@ -480,10 +500,25 @@ fn generate_baseline(
     })
 }
 
+/// Prefills `tokens` in chunks the session's batch holds, so a prompt longer
+/// than one batch runs.
+pub(crate) fn prefill(session: &mut StageSession, tokens: &[i32]) -> Result<()> {
+    let batch = session.batch_size()?.max(1);
+    for chunk in tokens.chunks(batch) {
+        session.prefill_chunk(chunk)?;
+    }
+    Ok(())
+}
+
 struct SpeculativeRun<'a> {
     prompt_tokens: &'a [i32],
     max_new_tokens: usize,
     window: usize,
+    /// DFlash only: the draft forgets the prompt before its last N tokens.
+    cold_suffix: Option<usize>,
+    /// DFlash only: where to append one line per window.
+    window_log: Option<&'a Path>,
+    id: &'a str,
 }
 
 fn generate_speculative(
@@ -494,9 +529,10 @@ fn generate_speculative(
     let mut target_session = target.create_session()?;
     let mut draft_session = draft.create_session()?;
     let target_prefill_started = Instant::now();
-    if run.prompt_tokens.len() > 1 {
-        target_session.prefill_chunk(&run.prompt_tokens[..run.prompt_tokens.len() - 1])?;
-    }
+    prefill(
+        &mut target_session,
+        &run.prompt_tokens[..run.prompt_tokens.len() - 1],
+    )?;
     let target_prefill_ms = elapsed_ms(target_prefill_started);
     let draft_prefill_started = Instant::now();
     reset_draft_to_context(&mut draft_session, run.prompt_tokens)?;
@@ -730,6 +766,22 @@ fn prompt_cases(args: &Args) -> Result<Vec<PromptCase>> {
             id: format!("cli-{index}"),
             category: Some("cli".to_string()),
             prompt: prompt.clone(),
+            tokens: None,
+        });
+    }
+    for (index, path) in args.prompt_tokens_file.iter().enumerate() {
+        let contents =
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let tokens = contents
+            .split_whitespace()
+            .map(|id| id.parse::<i32>())
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("parse token ids in {}", path.display()))?;
+        prompts.push(PromptCase {
+            id: format!("tokens-{index}"),
+            category: Some("tokens".to_string()),
+            prompt: String::new(),
+            tokens: Some(tokens),
         });
     }
 
@@ -748,6 +800,7 @@ fn prompt_cases(args: &Args) -> Result<Vec<PromptCase>> {
             id: "default".to_string(),
             category: Some("smoke".to_string()),
             prompt: "What is the capital of France?".to_string(),
+            tokens: None,
         });
     }
     if let Some(prompt_id) = args.prompt_id.as_ref() {
@@ -780,6 +833,7 @@ fn read_prompt_corpus(path: &Path) -> Result<Vec<PromptCase>> {
                 id: format!("line-{}", line_index + 1),
                 category: Some("plain".to_string()),
                 prompt: line.to_string(),
+                tokens: None,
             });
         }
     }
@@ -809,6 +863,7 @@ fn prompt_case_from_value(value: &Value, line_index: usize) -> Result<PromptCase
         id,
         category,
         prompt: prompt.to_string(),
+        tokens: None,
     })
 }
 

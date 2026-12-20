@@ -1328,6 +1328,13 @@ impl StageSession {
         }))
     }
 
+    /// Drops the rows this session's draft holds, as a target restored from a
+    /// cache does: the draft drafts from the rows decoded afterwards. For
+    /// measuring what a restore costs the draft.
+    pub fn dflash_restart_draft(&mut self) {
+        self.dflash_after_replace();
+    }
+
     /// Holds back the feature rows of this session's next target decode until
     /// its next proposal, instead of injecting them right after the decode. A
     /// split final stage uses this to send stage 0 its verdict before it
