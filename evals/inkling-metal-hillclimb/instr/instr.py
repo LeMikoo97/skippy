@@ -46,6 +46,7 @@ if len(sys.argv) > 3:
 # llama-bench: GI_BENCH_RS_SEQ=n gives the context n recurrent rollback slots, as a speculative verify has
 p=root+'/tools/llama-bench/llama-bench.cpp'; s=open(p).read()
 a='cparams.swa_full        = false;'
+if a not in s: a='cparams.swa_full        = getenv("GI_SWA_FULL") != nullptr && atoi(getenv("GI_SWA_FULL")) != 0;' # replaced above
 assert a in s
 s=s.replace(a, a+'\n        if (getenv("GI_BENCH_RS_SEQ")) { cparams.n_rs_seq = (uint32_t) atoi(getenv("GI_BENCH_RS_SEQ")); }\n        if (getenv("GI_BENCH_SWA_FULL")) { cparams.swa_full = true; }',1)
 open(p,'w').write(s); print("llama-bench rollback switch added")
