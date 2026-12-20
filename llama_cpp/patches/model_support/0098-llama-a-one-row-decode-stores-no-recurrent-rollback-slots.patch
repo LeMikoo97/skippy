@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 22:34:01 +1100
+Subject: [PATCH] llama: a one-row decode stores no recurrent rollback slots
+
+A context with rollback slots (n_rs_seq > 0) stored the conv history of
+every ubatch through the slot path: a slot order, a strided window view and
+a set_rows per conv layer. A one-row ubatch can only be rolled back by zero
+tokens, and its slot 0 is the cell a context without rollback writes, so it
+now takes the plain copy. Serial steps between verify windows then cost what
+they cost without speculation. LLAMA_RS_SINGLE_ROW_STORE=0 keeps the slots.
+
+The verify rollback test interleaves one-token decodes with its windows,
+and checks that a context without rollback decodes the same tokens. The
+graph planning test expects the plain store for one row per sequence.
+---
+ src/llama-graph.cpp                         | 11 +++++++++--
+ src/llama-graph.h                           |  4 ++++
+ src/skippy/tests/noalloc_graph_planning.cpp |  6 ++++--
+ src/skippy/tests/verify_rollback.cpp        | 21 ++++++++++++++++++---
+ 4 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 7d706f393..b3fb79cc6 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5239,6 +5239,13 @@ ggml_tensor * llm_graph_context::build_rs(
+                     get_state_rows, in_place, from_cache);
+ }
+ 
++bool llm_graph_context::conv_store_has_slots(int64_t n_seq_tokens) const {
++    // one row can only be rolled back by zero tokens (see rs_max), and slot 0 is the cell a context
++    // without rollback writes, so its store is the plain one; LLAMA_RS_SINGLE_ROW_STORE=0 keeps the slots
++    static const bool single_row_off = getenv("LLAMA_RS_SINGLE_ROW_STORE") && getenv("LLAMA_RS_SINGLE_ROW_STORE")[0] == '0';
++    return cparams.n_rs_seq != 0 && (n_seq_tokens > 1 || single_row_off);
++}
++
+ void llm_graph_context::build_conv_state_store(
+         llm_graph_input_rs * inp,
+         ggml_tensor * s,
+@@ -5255,7 +5262,7 @@ void llm_graph_context::build_conv_state_store(
+     const size_t row_size  = s->nb[1];
+     const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+ 
+-    if (cparams.n_rs_seq == 0) {
++    if (!conv_store_has_slots(n)) {
+         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
+                 n_cols, channels, n_seqs,
+                 conv_x->nb[1], conv_x->nb[2],
+@@ -5320,7 +5327,7 @@ void llm_graph_context::build_conv_state_store(
+     const size_t row_size  = s->nb[1];
+     const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+ 
+-    if (cparams.n_rs_seq == 0) {
++    if (!conv_store_has_slots(n)) {
+         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
+                 n_cols, channels, n_seqs,
+                 conv_x->nb[1], conv_x->nb[2],
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 0f4888a3a..2fed4cc48 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1852,6 +1852,10 @@ struct llm_graph_context {
+             const llm_graph_get_rows_fn & get_state_rows = nullptr,
+                    bool   gathered = false) const; // gathered: always read a copy, never the cache
+ 
++    // whether a ubatch of n_seq_tokens rows per sequence stores rollback slots beside its conv history:
++    // never without n_rs_seq, and not for one row, whose only slot is the cell itself
++    bool conv_store_has_slots(int64_t n_seq_tokens) const;
++
+     // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
+     // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch
+     void build_conv_state_store(
+diff --git a/src/skippy/tests/noalloc_graph_planning.cpp b/src/skippy/tests/noalloc_graph_planning.cpp
+index d9960454a..9e81f513b 100644
+--- a/src/skippy/tests/noalloc_graph_planning.cpp
++++ b/src/skippy/tests/noalloc_graph_planning.cpp
+@@ -685,7 +685,8 @@ static bool check_state_effects(
+                         continue;
+                     }
+                     const ggml_tensor * write = effect.effect_node;
+-                    const bool valid = write != nullptr && (rollback_depth == 0 ?
++                    // One row per sequence has no rollback slot beside its cell.
++                    const bool valid = write != nullptr && (rollback_depth == 0 || expected_conv_slots == 1 ?
+                             write->op == GGML_OP_CPY :
+                             write->op == GGML_OP_SET_ROWS && write->src[0] && write->src[1] && write->src[2] &&
+                             write->src[0]->ne[1] == static_cast<int64_t>(expected_conv_slots) &&
+@@ -729,7 +730,8 @@ static bool check_state_effects(
+         for (const auto & effect : effects) {
+             if (effect.storage != owner.storage || effect.access != skippy_state_access::write) { continue; }
+             const ggml_tensor * node = effect.effect_node;
+-            const bool batched_conv = rollback_depth > 0 && owner.kind == skippy_state_kind::recurrent_conv &&
++            const bool batched_conv = rollback_depth > 0 && expected_conv_slots > 1 &&
++                    owner.kind == skippy_state_kind::recurrent_conv &&
+                     layer_classes[owner.layer] == layer_state_class::recurrent && effect.write_ordinal == 2;
+             const ggml_op expected = effect.write_ordinal == 0 ? GGML_OP_FILL :
+                     batched_conv ? GGML_OP_SET_ROWS : GGML_OP_CPY;
+diff --git a/src/skippy/tests/verify_rollback.cpp b/src/skippy/tests/verify_rollback.cpp
+index 0f683b21f..5f08abcb0 100644
+--- a/src/skippy/tests/verify_rollback.cpp
++++ b/src/skippy/tests/verify_rollback.cpp
+@@ -153,7 +153,10 @@ enum class Rollback {
+     native,
+ };
+ 
+-void speculate(skippy_model * model, const Reference & reference_run, Rollback want) {
++// With `serial_steps`, a one-token decode follows every other window: a
++// one-row decode stores no rollback slots, and the window after it must still
++// read and roll back the state it left.
++void speculate(skippy_model * model, const Reference & reference_run, Rollback want, bool serial_steps = false) {
+     const std::vector<llama_token> & expected = reference_run.tokens;
+     skippy_session * session = create(model);
+     prefill(session, std::vector<llama_token>(PROMPT.begin(), PROMPT.end() - 1));
+@@ -194,6 +197,11 @@ void speculate(skippy_model * model, const Reference & reference_run, Rollback w
+             check_rolled_back_state(session, reference_run);
+         }
+         current = predicted[accepted];
++        if (serial_steps && step % 2 == 1) {
++            current = decode(session, current);
++            CHECK(current == expected[committed.size()]);
++            committed.push_back(current);
++        }
+     }
+     // A decode after the last window must still match.
+     CHECK(decode(session, current) == expected[committed.size()]);
+@@ -680,8 +688,10 @@ int main(int argc, char ** argv) {
+     skippy_model * deep = open(argv[1], WINDOW + 2, swa_full);
+     const auto deep_reference = reference(deep);
+     const auto & expected = deep_reference.tokens;
+-    speculate(deep, deep_reference,
+-            native_rollback ? Rollback::native : sliding_window ? Rollback::checkpointed : Rollback::in_place);
++    const Rollback deep_rollback =
++            native_rollback ? Rollback::native : sliding_window ? Rollback::checkpointed : Rollback::in_place;
++    speculate(deep, deep_reference, deep_rollback);
++    speculate(deep, deep_reference, deep_rollback, true);
+     if (native_rollback) {
+         // Pipelined windows would need a rollback past the last decode.
+         rollback_past_last_decode_is_refused(deep, expected);
+@@ -689,6 +699,10 @@ int main(int argc, char ** argv) {
+         speculate_pipelined(deep, deep_reference);
+     }
+     release(deep);
++    // Rollback slots change where state is stored, never what is decoded.
++    skippy_model * plain = open(argv[1], 0, swa_full);
++    CHECK(reference(plain).tokens == expected);
++    release(plain);
+     // Shallower than a window: every rejected window restores a host checkpoint.
+     skippy_model * shallow = open(argv[1], 1, swa_full);
+     auto shallow_reference = reference(shallow);
+@@ -698,6 +712,7 @@ int main(int argc, char ** argv) {
+         rollback_deeper_than_snapshots_is_refused(shallow, expected);
+     } else {
+         speculate(shallow, shallow_reference, Rollback::checkpointed);
++        speculate(shallow, shallow_reference, Rollback::checkpointed, true);
+         speculate_pipelined(shallow, shallow_reference);
+     }
+     release(shallow);
+-- 
+2.54.0 (Apple Git-157)
+

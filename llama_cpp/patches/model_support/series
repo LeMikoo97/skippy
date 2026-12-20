@@ -95,3 +95,14 @@
 0095-models-inkling2-build-mix-queries-before-the-chain.patch
 0096-models-pad-the-inkling2-relative-bias-weights-once.patch
 0097-models-inkling2-adds-each-l2-clip-at-once.patch
+0098-llama-a-one-row-decode-stores-no-recurrent-rollback-slots.patch
+0099-metal-fuse-the-control-gates-and-their-blend.patch
+0100-metal-fuse-the-control-gate-input.patch
+0101-metal-fuse-a-per-channel-scale-into-the-l2-clip.patch
+0102-metal-a-packed-fusion-run-ends-at-a-pattern-boundary.patch
+0103-models-inkling2-fuses-the-short-conv-of-a-one-row-decode.patch
+0104-llama-small-decode-graphs-of-several-shapes-can-stay-allocated.patch
+0105-models-inkling2-adds-each-control-blend-right-after.patch
+0106-models-inkling2-adds-the-sink-logits-before-the-bias.patch
+0107-models-inkling2-reads-the-conv-history-of-a-steady-d.patch
+0108-models-inkling2-folds-the-conv-taps-of-a-one-token-d.patch

@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 00:45:02 +1100
+Subject: [PATCH] models: inkling2 adds each control blend right after its
+ gates
+
+control() added its two gates to the graph at once but left the blend to its
+first reader, so the three controls of a looped attention layer put their
+gates ahead of all three blends. The blend is now added with the gates: a
+whole control is one run of nodes, which a backend can fuse from the
+projection to the blended output. INKLING2_CTRL_RUN_DISABLE=1 keeps the old
+order.
+---
+ src/models/inkling2.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index b7cb812c3..9b497d71b 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -472,7 +472,15 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
+     ggml_build_forward_expand(gf, forget);
+     ggml_build_forward_expand(gf, gain);
+ 
+-    return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
++    ggml_tensor * res = ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
++
++    // the blend right after its gates, so a whole control is one run of nodes a backend can fuse;
++    // INKLING2_CTRL_RUN_DISABLE=1 leaves the blend where its first reader adds it
++    static const bool run_off = getenv("INKLING2_CTRL_RUN_DISABLE") != nullptr;
++    if (!run_off) {
++        ggml_build_forward_expand(gf, res);
++    }
++    return res;
+ }
+ 
+ void llama_model_inkling2::graph::build_inputs() {
+-- 
+2.54.0 (Apple Git-157)
+

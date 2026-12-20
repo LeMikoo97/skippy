@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 00:45:03 +1100
+Subject: [PATCH] models: inkling2 adds the sink logits before the bias
+ table
+
+The relative-bias table and the sub of the sink logits fuse on Metal when
+they are consecutive, but the sink projection was added between them and
+the pair only met when the backend's reorder happened to move it away. The
+sinks are now added first, so the table and its sub are always one run.
+---
+ src/models/inkling2.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 9b497d71b..dfcbbb5b4 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -592,6 +592,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+ 
+         ggml_tensor * rel_w = il < (int64_t) mi.rel_pad.size() && mi.rel_pad[il] ? mi.rel_pad[il] :
+                 ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
++        // the sinks first, so the table and its sub are consecutive and a backend can fuse them
++        ggml_build_forward_expand(gf, sinks);
+         ggml_tensor * table = ggml_mul_mat(ctx0, rel_w, Rcur);
+ 
+         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+-- 
+2.54.0 (Apple Git-157)
+

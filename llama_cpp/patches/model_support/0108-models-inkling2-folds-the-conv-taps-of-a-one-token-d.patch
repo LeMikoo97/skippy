@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 01:02:16 +1100
+Subject: [PATCH] models: inkling2 folds the conv taps of a one-token
+ decode into the weight
+
+The K and V convs of a full-attention layer add input-dependent taps per
+head: after the static conv, each lag multiplies a window column by its tap
+and adds the product. A one-token decode ran that as a concat, a state copy,
+the conv and a copy, a mul and an add per lag: 16 nodes a backend computes
+one by one, per conv.
+
+(w + t)*x = w*x + t*x, so for one token the taps can join the conv weight
+and one conv does it all, on the path the other convs of a one-row decode
+already take (one ssm_conv_update, its state store and its residual, which
+backends fuse). The taps must then come out in window order, the last lag
+first. A copy of each tap projection with the rows of every head reversed
+gives that order for free: it is built once per physical layer in a device
+weights buffer (32 rows each).
+
+Batches of several tokens keep the per-lag terms, as do contexts with an
+adapter, and projections with a scale or a rotation attached. The sum
+rounds differently than the separate terms, so logits differ in the last
+bits between the two paths. INKLING2_CONV_FOLD_DISABLE=1 keeps the per-lag
+terms everywhere.
+---
+ src/models/inkling2-loop.cpp |   2 +
+ src/models/inkling2.cpp      | 114 +++++++++++++++++++++++++++++++++--
+ src/models/models.h          |  11 +++-
+ 3 files changed, 121 insertions(+), 6 deletions(-)
+
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index a55c895d7..6af16ef82 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -4,6 +4,7 @@
+ void inkling2_ensure_attn_batch(const llama_model_inkling2 & m);
+ void inkling2_ensure_moe_soa(const llama_model_inkling2 & m);
+ void inkling2_ensure_rel_pad(const llama_model_inkling2 & m);
++void inkling2_ensure_conv_taps(const llama_model_inkling2 & m);
+ 
+ #include <mutex>
+ #include <vector>
+@@ -191,6 +192,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+     inkling2_ensure_moe_soa(m); // the base ctor body does not run for this builder
+     inkling2_ensure_ctrl_gf(m);
+     inkling2_ensure_rel_pad(m);
++    inkling2_ensure_conv_taps(m);
+     const int start = m.core_start;
+     const int end   = m.core_end;
+ 
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index d1e27bb87..0b42fed5d 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -5,6 +5,7 @@
+ #include "ggml-backend.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstring>
+ #include <map>
+ #include <mutex>
+@@ -16,6 +17,81 @@ llama_model_inkling2::~llama_model_inkling2() {
+     if (attn_bat_ctx) { ggml_free(attn_bat_ctx); attn_bat_ctx = nullptr; }
+     if (rel_pad_buf) { ggml_backend_buffer_free(rel_pad_buf); rel_pad_buf = nullptr; }
+     if (rel_pad_ctx) { ggml_free(rel_pad_ctx); rel_pad_ctx = nullptr; }
++    if (conv_taps_buf) { ggml_backend_buffer_free(conv_taps_buf); conv_taps_buf = nullptr; }
++    if (conv_taps_ctx) { ggml_free(conv_taps_ctx); conv_taps_ctx = nullptr; }
++}
++
++// the input-dependent taps of a full-attention layer's K and V convs come out of their projection
++// in lag order, and lag l scales the window column n_conv - 1 - l. A copy of each projection with
++// the rows of every head reversed gives the taps in window order, so a one-token decode can add
++// them to the conv weight ((w + t)*x = w*x + t*x) and run one conv instead of a term per lag.
++// built once per physical layer in a device weights buffer; INKLING2_CONV_FOLD_DISABLE=1 or any
++// failure leaves the entries null and convolve() keeps the per-lag terms.
++void inkling2_ensure_conv_taps(const llama_model_inkling2 & m) {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++
++    if (!m.conv_taps.empty()) return;
++    m.conv_taps.assign(m.layers.size(), std::array<ggml_tensor *, 2>{ nullptr, nullptr });
++
++    if (getenv("INKLING2_CONV_FOLD_DISABLE")) return;
++
++    const int64_t n_conv = m.hparams.n_shortconv_l_cache;
++
++    std::map<const ggml_tensor *, ggml_tensor *> reversed_of;
++    for (const auto & l : m.layers) {
++        for (const ggml_tensor * w : { l.attn_k_conv_proj, l.attn_v_conv_proj }) {
++            if (!w || !w->buffer) continue;
++            if (!w->data) return; // a no_alloc model (the memory-fit dry run)
++            if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[1] % n_conv != 0) return;
++            reversed_of[w] = nullptr;
++        }
++    }
++    if (reversed_of.empty()) return;
++
++    const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(reversed_of.begin()->first->buffer));
++    if (!dev) return;
++
++    ggml_init_params ip = { ggml_tensor_overhead()*(reversed_of.size() + 8), nullptr, /*.no_alloc =*/ true };
++    m.conv_taps_ctx = ggml_init(ip);
++    if (!m.conv_taps_ctx) return;
++
++    for (auto & kv : reversed_of) {
++        kv.second = ggml_new_tensor_2d(m.conv_taps_ctx, kv.first->type, kv.first->ne[0], kv.first->ne[1]);
++        ggml_set_name(kv.second, kv.first->name);
++    }
++
++    m.conv_taps_buf = ggml_backend_alloc_ctx_tensors_from_buft(m.conv_taps_ctx, ggml_backend_dev_buffer_type(dev));
++    if (!m.conv_taps_buf) {
++        ggml_free(m.conv_taps_ctx); m.conv_taps_ctx = nullptr;
++        LLAMA_LOG_WARN("inkling2: conv taps in window order skipped (buffer alloc failed)\n");
++        return;
++    }
++    ggml_backend_buffer_set_usage(m.conv_taps_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    for (const auto & kv : reversed_of) {
++        const ggml_tensor * w = kv.first;
++        const size_t  row    = w->nb[1];
++        const int64_t n_rows = w->ne[1];
++
++        std::vector<uint8_t> src(ggml_nbytes(w));
++        std::vector<uint8_t> dst(src.size());
++        ggml_backend_tensor_get(w, src.data(), 0, src.size());
++        for (int64_t r = 0; r < n_rows; ++r) {
++            // row lag + n_conv*head moves to (n_conv - 1 - lag) + n_conv*head
++            const int64_t lag = r % n_conv;
++            const int64_t to  = r - lag + (n_conv - 1 - lag);
++            memcpy(dst.data() + to*row, src.data() + r*row, row);
++        }
++        ggml_backend_tensor_set(kv.second, dst.data(), 0, dst.size());
++    }
++    for (size_t il = 0; il < m.layers.size(); ++il) {
++        const ggml_tensor * ws[2] = { m.layers[il].attn_k_conv_proj, m.layers[il].attn_v_conv_proj };
++        for (int j = 0; j < 2; ++j) {
++            auto it = reversed_of.find(ws[j]);
++            m.conv_taps[il][j] = it == reversed_of.end() ? nullptr : it->second;
++        }
++    }
+ }
+ 
+ // ggml_pad(attn_rel_bias, 0, 1) is a constant: build it once per physical layer in a device weights
+@@ -448,7 +524,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+         ggml_tensor * history,
+         llm_graph_input_rs * inp,
+         int64_t offset,
+-        int il) {
++        int il,
++        bool folded) {
+     const int64_t n_conv       = hparams.n_shortconv_l_cache;
+     const int64_t n_channels   = cur->ne[0];
+     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+@@ -464,8 +541,17 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+     // without rollback slots or dynamic taps, one ssm_conv_update does the concat, the conv and the
+     // next state; the store right after it lets a backend write that state straight into the cell.
+     // A one-row ubatch of a context with rollback has no slots to store either.
++    // folded: dynamic holds the taps of one token in window order (see fold_taps()), so they add to the
++    // weight of every channel of their head and the conv with the sum is the static conv plus every tap term
+     static const bool conv_update_off = getenv("INKLING_CONV_UPDATE") && getenv("INKLING_CONV_UPDATE")[0] == '0';
+-    if (!conv_update_off && !dynamic && !conv_store_has_slots(n_seq_tokens) && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight)) {
++    if (!conv_update_off && (!dynamic || folded) && !conv_store_has_slots(n_seq_tokens) && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight)) {
++        if (dynamic) {
++            const int64_t n_heads = dynamic->ne[0]/n_conv;
++            weight = ggml_add(ctx0,
++                    ggml_reshape_3d(ctx0, weight,  n_conv, n_channels/n_heads, n_heads),
++                    ggml_reshape_3d(ctx0, dynamic, n_conv, 1,                  n_heads));
++            weight = ggml_reshape_2d(ctx0, weight, n_conv, n_channels);
++        }
+         ggml_tensor * step = ggml_ssm_conv_update(ctx0, past, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs), weight, false);
+ 
+         const int64_t n_state = (n_conv - 1)*n_channels;
+@@ -479,10 +565,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+         state_write(skippy_state_kind::recurrent_conv, state, write, il);
+ 
+         ggml_tensor * out = ggml_view_2d(ctx0, step, n_channels, n_tokens, ggml_row_size(step->type, n_channels), 0);
+-        out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf(n_conv + 1));
++        out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+         ggml_build_forward_expand(gf, out);
+         return out;
+     }
++    GGML_ASSERT(!folded);
+ 
+     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
+     x = ggml_concat(ctx0, past, x, 0);
+@@ -649,10 +736,26 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             Rcur   = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_rel, inputs[0]), hparams.n_relative, n_head, n_tokens);
+             sinks  = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
+         }
++        // the taps of a one-token decode fold into the conv weight when the projection in window order is there
++        // and convolve() takes its one-conv path (same conditions as there)
++        auto fold_taps = [&](int j, const ggml_tensor * weight, ggml_tensor * proj) -> ggml_tensor * {
++            // the copy carries the projection's rows only: no adapter, scale or rotation that is keyed on it
++            if (!proj || !loras->empty() || get_weight_scale(proj) || get_input_scale(proj) || (hdmd && hdmd->rot.count(proj))) {
++                return nullptr;
++            }
++            static const bool conv_update_off = getenv("INKLING_CONV_UPDATE") && getenv("INKLING_CONV_UPDATE")[0] == '0';
++            if (is_swa || n_tokens != 1 || conv_store_has_slots(ubatch.n_seq_tokens) || il >= (int64_t) mi.conv_taps.size() ||
++                conv_update_off || weight->type != GGML_TYPE_F32 || !ggml_is_contiguous(weight)) {
++                return nullptr;
++            }
++            return mi.conv_taps[il][j];
++        };
++        ggml_tensor * k_taps = fold_taps(0, layer.attn_k_conv, layer.attn_k_conv_proj);
++        ggml_tensor * v_taps = fold_taps(1, layer.attn_v_conv, layer.attn_v_conv_proj);
+         ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0, il);
++                is_swa ? nullptr : build_lora_mm(k_taps ? k_taps : layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0, il, k_taps != nullptr);
+         ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa, il);
++                is_swa ? nullptr : build_lora_mm(v_taps ? v_taps : layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa, il, v_taps != nullptr);
+ 
+         Qcur = clip(Qcur, layer.attn_q_clip, hparams.f_qk_clip);
+         Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
+@@ -777,6 +880,7 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
+     inkling2_ensure_rel_pad(static_cast<const llama_model_inkling2 &>(model));
+     inkling2_ensure_attn_batch(static_cast<const llama_model_inkling2 &>(model));
+     inkling2_ensure_moe_soa(static_cast<const llama_model_inkling2 &>(model));
++    inkling2_ensure_conv_taps(static_cast<const llama_model_inkling2 &>(model));
+     build_inputs();
+ 
+     ggml_tensor * cur = build_inp_embd(model.tok_embd);
+diff --git a/src/models/models.h b/src/models/models.h
+index 3663af697..12c8f4ea9 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -5,6 +5,7 @@
+ #include "llama-model-loader.h"
+ 
+ // note: almost all graphs require at least sqrtf, so include cmath globally
++#include <array>
+ #include <cmath>
+ #include <map>
+ 
+@@ -2874,6 +2875,13 @@ struct llama_model_inkling2 : public llama_model_base {
+     mutable ggml_context *             rel_pad_ctx = nullptr;
+     mutable ggml_backend_buffer_t      rel_pad_buf = nullptr;
+ 
++    // attn_k_conv_proj and attn_v_conv_proj per physical layer with the rows of each head in
++    // window order (the last lag first), built once at first graph build: a one-token decode adds
++    // these taps to the conv weight and runs one conv; a null entry keeps the per-lag terms
++    mutable std::vector<std::array<ggml_tensor *, 2>> conv_taps;
++    mutable ggml_context *                             conv_taps_ctx = nullptr;
++    mutable ggml_backend_buffer_t                      conv_taps_buf = nullptr;
++
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+@@ -2887,7 +2895,8 @@ struct llama_model_inkling2 : public llama_model_base {
+                 ggml_tensor * history,
+                 llm_graph_input_rs * inp,
+                 int64_t offset,
+-                int il);
++                int il,
++                bool folded = false);
+         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+ 
+     protected:
+-- 
+2.56.1
+
