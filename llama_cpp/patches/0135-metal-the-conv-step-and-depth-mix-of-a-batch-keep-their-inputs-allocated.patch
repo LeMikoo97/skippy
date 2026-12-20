@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 04:05:01 +1100
+Subject: [PATCH] metal: the conv step and depth mix of a batch keep their
+ inputs allocated
+
+The fused conv step and the fused depth mix of a batch read their inputs
+for a later token after they wrote their outputs for an earlier one. Both
+chains have views between their nodes, so the raw pattern match that adds
+allocation dependencies never saw them: the allocator could free an input
+at its last reader inside the chain and hand its memory to one of the
+chain's outputs. The encoder declines a fusion whose output overlaps an
+input, but not one whose output starts at the input's own address.
+
+The batch forms of both chains (several tokens, rollback slots or taps for
+the conv; the queries' repeat or the query-major copy for the mix) now keep
+every input allocated until the chain's last node. One-token graphs are
+left as they were.
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 70 +++++++++++++++++++++++
+ 1 file changed, 70 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 104ffd4c8..0cab41d82 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -2508,6 +2508,74 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
+     }
+ }
+ 
++// the conv step and the depth mix of a batch run as one kernel over a chain with views between its nodes, which
++// the raw match above never sees. Each of their kernels reads its inputs for a later token after it wrote its
++// outputs for an earlier one, so every input of the chain stays allocated until the chain's last node: the
++// allocator then cannot hand an input's memory to one of the outputs.
++static void ggml_metal_fusion_add_batch_alloc_deps(
++        void * user_data,
++        void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
++        ggml_cgraph * gf) {
++    std::vector<int> idxs;
++    idxs.reserve(gf->n_nodes);
++    for (int i = 0; i < gf->n_nodes; ++i) {
++        if (!ggml_op_is_empty(gf->nodes[i]->op)) {
++            idxs.push_back(i);
++        }
++    }
++
++    for (int k = 0; k < (int) idxs.size(); ++k) {
++        const ggml_tensor * first = gf->nodes[idxs[k]];
++        const bool conv = first->op == GGML_OP_SSM_CONV_UPDATE &&
++            (first->src[1]->ne[1] > 1 || first->src[3] != nullptr || ggml_get_op_params_i32(first, 1) > 1);
++        const bool mix  = first->op == GGML_OP_RMS_NORM || first->op == GGML_OP_CONCAT;
++        if (!conv && !mix) {
++            continue;
++        }
++
++        int n = 1;
++        const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), k, GGML_METAL_FUSION_STRUCTURAL, &n);
++        if (!fusion || n < 2) {
++            continue;
++        }
++        if (conv && fusion->id != GGML_METAL_FUSION_SSM_CONV_UPDATE_EPI && fusion->id != GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE) {
++            continue;
++        }
++        if (mix) {
++            // only the batch forms: with the queries' repeat or the query-major copy
++            bool batch = gf->nodes[idxs[k + n - 1]]->op == GGML_OP_CONT;
++            for (int j = 0; j < n; ++j) {
++                batch = batch || gf->nodes[idxs[k + j]]->op == GGML_OP_REPEAT;
++            }
++            if (fusion->id != GGML_METAL_FUSION_DEPTH_MIX || !batch) {
++                continue;
++            }
++        }
++
++        ggml_tensor * last = gf->nodes[idxs[k + n - 1]];
++        auto in_chain = [&](const ggml_tensor * t) {
++            for (; t; t = t->view_src) {
++                for (int j = 0; j < n; ++j) {
++                    if (t == gf->nodes[idxs[k + j]]) {
++                        return true;
++                    }
++                }
++            }
++            return false;
++        };
++        for (int j = 0; j < n; ++j) {
++            ggml_tensor * node = gf->nodes[idxs[k + j]];
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                ggml_tensor * src = node->src[s];
++                if (src && !in_chain(src)) {
++                    add_alloc_dep(user_data, src, last);
++                }
++            }
++        }
++        k += n - 1;
++    }
++}
++
+ void ggml_metal_fusion_add_alloc_deps(
+         void * user_data,
+         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
+@@ -2531,6 +2599,8 @@ void ggml_metal_fusion_add_alloc_deps(
+             i += best_raw - 1;
+         }
+     }
++
++    ggml_metal_fusion_add_batch_alloc_deps(user_data, add_alloc_dep, gf);
+ }
+ 
+ // ---- shared fusion info ---------------------------------------------------
+-- 
+2.54.0 (Apple Git-157)
+

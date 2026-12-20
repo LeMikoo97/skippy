@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 03:48:41 +1100
+Subject: [PATCH] models: inkling2 lays the depth mix of a batch out by query
+
+For a batch, mix() repeats its queries right after the states and returns
+the mixes as [n_embd, n_tokens, n_queries], one copy placed right after the
+output, so mix_query() is a plain view for any batch size and a backend can
+fuse the repeat and the copy into the mix. A mix with one query has that
+layout already. INKLING2_MIX_ROWS_DISABLE=1 restores the token-major result
+and the copy per query.
+---
+ src/models/inkling2.cpp | 31 +++++++++++++++++++++++++++----
+ 1 file changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index f95835f82..86ab87137 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -426,24 +426,47 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+     }
+ 
+     // one token needs no copy of the queries
++    // a batch repeats them per token, right after the states: the repeat then sits inside the run of the states,
++    // scores, softmax and output, and a backend that fuses the run reads the queries unrepeated.
++    // INKLING2_MIX_ROWS_DISABLE=1 repeats them first and copies each query's mix out of a token-major result
++    static const bool rows_off = getenv("INKLING2_MIX_ROWS_DISABLE") != nullptr;
++    if (n_tokens != 1 && !rows_off) {
++        ggml_build_forward_expand(gf, states);
++    }
+     ggml_tensor * queries = n_tokens == 1 ? query :
+         ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+-    // the queries first, so the states, scores, softmax and output stay one run a backend can fuse
++    // the queries before the scores, so the scores, softmax and output stay one run a backend can fuse
+     ggml_build_forward_expand(gf, queries);
+ 
+     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+ 
+     // [n_embd, n_queries, n_tokens]: each query's mix is a contiguous row, so a caller takes one as a view
+-    return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
++    ggml_tensor * mixed = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
++    if (n_tokens == 1 || rows_off) {
++        return mixed;
++    }
++    // a batch: [n_embd, n_tokens, n_queries], so each query's mix of the batch is a contiguous block. One query
++    // is that layout already; more are one copy, right after the output so a backend can write it in that order
++    if (query->ne[1] == 1) {
++        return ggml_reshape_3d(ctx0, mixed, n_embd, n_tokens, 1);
++    }
++    mixed = ggml_cont(ctx0, ggml_permute(ctx0, mixed, 0, 2, 1, 3));
++    ggml_build_forward_expand(gf, mixed);
++    return mixed;
+ }
+ 
+-// query j of a mix() result as [n_embd, n_tokens]: a plain view for one token, else one row-wise copy
++// query j of a mix() result as [n_embd, n_tokens]: a plain view of its row for one token or of its block of a
++// batch (see mix())
+ ggml_tensor * llama_model_inkling2::graph::mix_query(ggml_tensor * mixed, int64_t j) {
+     if (n_tokens == 1) {
+         return ggml_view_2d(ctx0, mixed, n_embd, 1, mixed->nb[1], j*mixed->nb[1]);
+     }
+-    return ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]));
++    static const bool rows_off = getenv("INKLING2_MIX_ROWS_DISABLE") != nullptr;
++    if (rows_off) {
++        return ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]));
++    }
++    return ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[1], j*mixed->nb[2]);
+ }
+ 
+ // causal short convolution with a residual; dynamic adds input-dependent taps per head
+-- 
+2.54.0 (Apple Git-157)
+

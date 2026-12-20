@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 03:48:40 +1100
+Subject: [PATCH] ggml: ssm_conv_update keeps rollback states and takes
+ per-token taps
+
+ggml_ssm_conv_update does the concat, the conv and the next state of a conv
+step in one op, but only for a context that keeps one state per sequence and
+a weight that is the same for every token. A batch that can be rolled back
+needs the state before each of its last tokens, and a conv with
+input-dependent taps has a weight per token, so such a batch ran the unfused
+chain: a concat, the store of every slot with its own slot order, the conv,
+a copy, a product and a sum per tap, and the residual.
+
+ggml_ssm_conv_update_ext takes both. After the conv output its result holds
+n_slots states per sequence, slot k being the state k tokens before the end,
+and optional taps add to the weight of each token per head. The CPU kernel
+and the Metal kernel that walks a channel's tokens in turn implement it; the
+CUDA backend declines it, so a graph builder asks the device first.
+
+On Metal the store of the slots joins the conv as it does for one state: the
+kernel writes each slot straight into its cells of the cache
+(GGML_METAL_CONV_SLOTS_OFF turns that off), and the residual chain of the
+conv, which fused for one token only, now fuses for up to 16
+(GGML_METAL_CONV_EPI_ROWS_OFF keeps it to one).
+---
+ ggml/include/ggml.h                       |  15 +++
+ ggml/src/ggml-cpu/ops.cpp                 |  22 +++-
+ ggml/src/ggml-cuda/ggml-cuda.cu           |   4 +-
+ ggml/src/ggml-metal/ggml-metal-device.m   |   4 +-
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp |  42 ++++++-
+ ggml/src/ggml-metal/ggml-metal-impl.h     |   7 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  35 ++++--
+ ggml/src/ggml-metal/kernels/ssm.metal     |  32 +++++-
+ ggml/src/ggml.c                           |  45 ++++++++
+ tests/test-backend-ops.cpp                | 130 ++++++++++++++++++++++
+ 10 files changed, 315 insertions(+), 21 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index de9da1a1f..c09740741 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2351,6 +2351,21 @@ extern "C" {
+             struct ggml_tensor  * c,
+             bool                  silu);
+ 
++    // ggml_ssm_conv_update for a batch that can be rolled back, with optional per-token taps.
++    // after the conv output the result holds n_slots states per sequence, laid out
++    // [d_conv - 1, n_slots, d_inner, n_s]: slot k is the state k tokens before the end of the batch,
++    // so slot 0 is the next state (1 <= n_slots <= n_t). taps, when given, add to the conv weight of
++    // each token: channel i of token t convolves with c[j, i] + taps[j + d_conv*(i/(d_inner/n_heads)), t]
++    //   taps : [d_conv*n_heads, n_t, n_s]
++    GGML_API struct ggml_tensor * ggml_ssm_conv_update_ext(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * s,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * c,
++            struct ggml_tensor  * taps,
++            int                   n_slots,
++            bool                  silu);
++
+     GGML_API struct ggml_tensor * ggml_ssm_scan(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * s,
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 26264a95a..c4d389626 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9,6 +9,7 @@
+ #include "vec.h"
+ 
+ #include <algorithm>
++#include <functional>
+ #include <cfloat>
+ #include <cmath>
+ #include <numeric>
+@@ -10161,13 +10162,18 @@ void ggml_compute_forward_ssm_conv_update(
+     const int64_t n_s  = src_x->ne[2];
+     const bool    silu = ggml_get_op_params_i32(dst, 0) != 0;
+ 
++    // ggml_ssm_conv_update_ext: the states of the last n_slots tokens, and per-token taps on the weight
++    const ggml_tensor * src_t = dst->src[3]; // {d_conv*n_heads, n_t, n_s} or none
++    const int64_t n_slots     = std::max<int64_t>(1, ggml_get_op_params_i32(dst, 1));
++    const int64_t n_per_head  = src_t ? nr/(src_t->ne[0]/nc) : nr;
++
+     // slices of whole vector widths, so that silu rounds every value as the silu op does on whole rows
+     const int64_t dr  = GGML_PAD((nr + params->nth - 1)/params->nth, 16);
+     const int64_t ir0 = std::min(nr, dr*params->ith);
+     const int64_t ir1 = std::min(nr, ir0 + dr);
+ 
+     float * out    = (float *) dst->data;
+-    float * states = out + nr*n_t*n_s; // {d_conv - 1, d_inner, n_s}
++    float * states = out + nr*n_t*n_s; // {d_conv - 1, n_slots, d_inner, n_s}
+ 
+     std::vector<int64_t> rows(ir1 - ir0);
+     std::iota(rows.begin(), rows.end(), ir0);
+@@ -10178,6 +10184,7 @@ void ggml_compute_forward_ssm_conv_update(
+ 
+     // a row's state, then its inputs
+     std::vector<float> window(nc - 1 + n_t);
++    std::vector<float> weight(nc);
+ 
+     std::for_each(seqs.begin(), seqs.end(), [&](int64_t is) {
+         std::for_each(rows.begin(), rows.end(), [&](int64_t ir) {
+@@ -10188,10 +10195,19 @@ void ggml_compute_forward_ssm_conv_update(
+                 return *(const float *) ((const char *) src_x->data + ir*src_x->nb[0] + it*src_x->nb[1] + is*src_x->nb[2]);
+             });
+             std::for_each(tokens.begin(), tokens.end(), [&](int64_t it) {
+-                const float sum = std::inner_product(c, c + nc, window.begin() + it, 0.0f);
++                const float * w = c;
++                if (src_t) {
++                    const float * t = (const float *) ((const char *) src_t->data + it*src_t->nb[1] + is*src_t->nb[2]) + nc*(ir/n_per_head);
++                    std::transform(c, c + nc, t, weight.begin(), std::plus<float>());
++                    w = weight.data();
++                }
++                const float sum = std::inner_product(w, w + nc, window.begin() + it, 0.0f);
+                 out[ir + nr*(it + n_t*is)] = sum;
+             });
+-            std::copy(window.begin() + n_t, window.end(), states + (nc - 1)*(ir + nr*is));
++            // slot k: the state k tokens before the end
++            for (int64_t k = 0; k < n_slots; ++k) {
++                std::copy(window.begin() + n_t - k, window.end() - k, states + (nc - 1)*(k + n_slots*(ir + nr*is)));
++            }
+         });
+         if (silu && ir1 > ir0) {
+             std::for_each(tokens.begin(), tokens.end(), [&](int64_t it) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 290b14250..500e4cec7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4774,7 +4774,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         }
+         case GGML_OP_SSM_CONV_UPDATE:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+-                   op->src[2]->type == GGML_TYPE_F32 && ggml_cuda_ssm_conv_update_supports_conv_size(op->src[2]->ne[0]);
++                   op->src[2]->type == GGML_TYPE_F32 && ggml_cuda_ssm_conv_update_supports_conv_size(op->src[2]->ne[0]) &&
++                   // ggml_ssm_conv_update_ext (rollback slots, per-token taps) has no kernel here
++                   ggml_get_op_params_i32(op, 1) <= 1 && op->src[3] == nullptr;
+         case GGML_OP_CONT:
+             return true;
+         case GGML_OP_SOFT_MAX:
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 35388cc3f..fc79f0a82 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2342,8 +2342,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+             return has_simdgroup_reduction;
+         case GGML_OP_SSM_CONV_UPDATE:
+             // the kernel keeps a row's window of at most 16 in registers
++            // ggml_ssm_conv_update_ext: any slot count, taps in F32
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+-                   op->src[2]->type == GGML_TYPE_F32 && op->src[2]->ne[0] >= 2 && op->src[2]->ne[0] <= 16;
++                   op->src[2]->type == GGML_TYPE_F32 && op->src[2]->ne[0] >= 2 && op->src[2]->ne[0] <= 16 &&
++                   (op->src[3] == NULL || (op->src[3]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[3])));
+         case GGML_OP_RWKV_WKV6:
+         case GGML_OP_RWKV_WKV7:
+             return true;
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 62d73a3fe..0a658a226 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -414,7 +414,41 @@ static bool ggml_metal_fusion_check_ssm_conv_update_cache(
+         return false;
+     }
+ 
++    // ggml_ssm_conv_update_ext keeps the states of its last n_slots tokens: the cache rows are then the cells
++    // [d_conv - 1, slot, channel, sequence] of the slots, each channel's states contiguous
++    const int64_t n_slots = std::max<int64_t>(1, ggml_get_op_params_i32(conv, 1));
++    const int64_t slots_ne[GGML_MAX_DIMS] = { nc - 1, n_slots, nr, n_s };
+     const int64_t expected_ne[GGML_MAX_DIMS] = { n_embd_r, n_s, 1, 1 };
++    if (std::equal(slots_ne, slots_ne + GGML_MAX_DIMS, dst->ne) && !std::equal(expected_ne, expected_ne + GGML_MAX_DIMS, dst->ne)) {
++        static const bool slots_off = getenv("GGML_METAL_CONV_SLOTS_OFF") != nullptr;
++        if (slots_off || dst->type != GGML_TYPE_F32 || dst->nb[0] != ggml_type_size(GGML_TYPE_F32) ||
++            !std::equal(slots_ne, slots_ne + GGML_MAX_DIMS, src->ne)) {
++            return false;
++        }
++        if (mode == GGML_METAL_FUSION_FULL) {
++            if (dst->data == nullptr || s->data == nullptr) {
++                return false;
++            }
++            // a channel's thread reads its states before it writes its slots: the states may be slot 0 of the
++            // same cells, with the other slots clear of them, or lie outside the slots altogether
++            const size_t  row    = ggml_row_size(GGML_TYPE_F32, nc - 1);
++            const char * s_lo   = (const char *) s->data;
++            const char * s_hi   = s_lo + (n_s - 1)*s->nb[2] + (nr - 1)*s->nb[1] + row;
++            const char * dst_lo = (const char *) dst->data;
++            const char * dst_hi = dst_lo + (n_slots - 1)*dst->nb[1] + (nr - 1)*dst->nb[2] + (n_s - 1)*dst->nb[3] + row;
++            const bool   overlaps = s_lo < dst_hi && dst_lo < s_hi;
++            const bool   in_place = s_lo == dst_lo && s->nb[1] == dst->nb[2] && s->nb[2] == dst->nb[3] &&
++                                    (n_slots == 1 || dst->nb[1] >= (size_t) (s_hi - s_lo));
++            if (overlaps && !in_place) {
++                return false;
++            }
++        }
++        return true;
++    }
++    if (n_slots != 1) {
++        return false;
++    }
++
+     if (dst->type != GGML_TYPE_F32 ||
+         !std::equal(expected_ne, expected_ne + GGML_MAX_DIMS, dst->ne) ||
+         dst->nb[0] != ggml_type_size(GGML_TYPE_F32)) {
+@@ -462,8 +496,12 @@ static bool ggml_metal_fusion_check_ssm_conv_update_epi(
+     const ggml_tensor * res  = n == 5 ? nodes[4] : nullptr;
+ 
+     const ggml_tensor * x = conv->src[1];
+-    const int64_t nr = conv->src[2]->ne[1];
+-    if (x->ne[1] != 1 || x->ne[2] != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) {
++    // every result of the chain holds the whole batch, [channels, tokens, sequences]
++    const int64_t nr = conv->src[2]->ne[1]*x->ne[1]*x->ne[2];
++    // a few tokens run on the kernel that walks a channel's tokens in turn; GGML_METAL_CONV_EPI_ROWS_OFF keeps
++    // the chain to one token
++    static const bool rows_off = getenv("GGML_METAL_CONV_EPI_ROWS_OFF") != nullptr;
++    if (x->ne[1] > (rows_off ? 1 : 16) || (rows_off && x->ne[2] != 1) || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) {
+         return false;
+     }
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 81d5eb56d..3b36706df 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1164,6 +1164,13 @@ typedef struct {
+     uint64_t offs_next; // of the first next state in the next-state buffer
+     int32_t  epi;       // 0: write the conv output; 1: (x + conv)*epi_scale; 2: that plus a residual
+     float    epi_scale;
++    // ggml_ssm_conv_update_ext
++    int32_t  n_slots;   // states kept: slot k is the state k tokens before the end
++    int32_t  n_per_head; // channels that share a tap row; 0: no taps
++    uint64_t nb_slot;   // between a channel's slots
++    uint64_t nb_chan;   // between the channels of a slot
++    uint64_t nb_t1;     // between the taps of two tokens
++    uint64_t nb_t2;     // between the taps of two sequences
+ } ggml_metal_kargs_ssm_conv_update;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 8aa596441..b74d31b6d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2071,11 +2071,26 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+     const int64_t n_t = x->ne[1];
+     const int64_t n_s = x->ne[2];
+ 
++    // ggml_ssm_conv_update_ext: the states of the last n_slots tokens, and per-token taps on the weight
++    const ggml_tensor * taps    = op->src[3];
++    const int64_t       n_slots = std::max<int64_t>(1, ggml_get_op_params_i32(op, 1));
++
+     // the next states follow the conv output in the result, unless the kernel writes them straight into the
+     // cache rows of the cpy it is fused with (see GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE)
+     ggml_metal_buffer_id bid_next  = ggml_metal_get_buffer_id(op);
+-    uint64_t             nb_next   = ggml_row_size(GGML_TYPE_F32, (nc - 1)*nr);
++    uint64_t             nb_slot   = ggml_row_size(GGML_TYPE_F32, nc - 1);
++    uint64_t             nb_chan   = ggml_row_size(GGML_TYPE_F32, (nc - 1)*n_slots);
++    uint64_t             nb_next   = ggml_row_size(GGML_TYPE_F32, (nc - 1)*n_slots*nr);
+     uint64_t             offs_next = ggml_row_size(GGML_TYPE_F32, nr*n_t*n_s);
++    // the cache rows of a fused cpy: one row of states per sequence, or [d_conv - 1, slot, channel, sequence]
++    auto next_in_cache = [&](const ggml_tensor * cache) {
++        const bool slots = cache->ne[2] != 1 || cache->ne[3] != 1;
++        bid_next  = ggml_metal_get_buffer_id(cache);
++        nb_slot   = slots ? cache->nb[1] : 0;
++        nb_chan   = slots ? cache->nb[2] : ggml_row_size(GGML_TYPE_F32, nc - 1);
++        nb_next   = slots ? cache->nb[3] : cache->nb[1];
++        offs_next = 0;
++    };
+     int                  n_fuse    = 1;
+     int32_t              epi       = 0;
+     float                epi_scale = 1.0f;
+@@ -2099,9 +2114,7 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+                 }
+             }
+ 
+-            bid_next  = ggml_metal_get_buffer_id(cache);
+-            nb_next   = cache->nb[1];
+-            offs_next = 0;
++            next_in_cache(cache);
+             n_fuse    = n;
+             epi       = res ? 2 : 1;
+             memcpy(&epi_scale, (const float *) scl->op_params + 0, sizeof(float));
+@@ -2118,9 +2131,7 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+         } else if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE) {
+             const ggml_tensor * cache = ctx->node(idx + 1)->src[1];
+ 
+-            bid_next  = ggml_metal_get_buffer_id(cache);
+-            nb_next   = cache->nb[1];
+-            offs_next = 0;
++            next_in_cache(cache);
+             n_fuse    = 2;
+ 
+             ctx->count_fusions(fusion);
+@@ -2144,9 +2155,16 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+         /*.offs_next =*/ offs_next,
+         /*.epi       =*/ epi,
+         /*.epi_scale =*/ epi_scale,
++        /*.n_slots    =*/ (int32_t) n_slots,
++        /*.n_per_head =*/ taps ? (int32_t) (nr/(taps->ne[0]/nc)) : 0,
++        /*.nb_slot    =*/ nb_slot,
++        /*.nb_chan    =*/ nb_chan,
++        /*.nb_t1      =*/ taps ? taps->nb[1] : 0,
++        /*.nb_t2      =*/ taps ? taps->nb[2] : 0,
+     };
+ 
+-    if (n_t > 1 && nc >= 2 && nc <= 16) {
++    // the multi-token kernel writes the conv output and one next state only
++    if (n_t > 1 && nc >= 2 && nc <= 16 && epi == 0 && n_slots == 1 && !taps) {
+         const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+         auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_update_mt(lib, op);
+         if (pipeline.pipeline &&
+@@ -2178,6 +2196,7 @@ int ggml_metal_op_ssm_conv_update(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, bid_next,                     5);
+     ggml_metal_encoder_set_buffer  (enc, bid_epi,                      6);
+     ggml_metal_encoder_set_buffer  (enc, bid_res,                      7);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(taps ? taps : c), 8);
+ 
+     const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), (int) std::min<int64_t>(256, nr));
+ 
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index c1bf3879a..4c490cf1c 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -85,6 +85,7 @@ kernel void kernel_ssm_conv_update_f32(
+         device       char * next,
+         device      float * epi_dst,
+         device const float * epi_res,
++        device const char * taps,
+         uint3   tgpig[[threadgroup_position_in_grid]],
+         ushort3 tpitg[[thread_position_in_threadgroup]],
+         ushort3   ntg[[threads_per_threadgroup]]) {
+@@ -101,19 +102,32 @@ kernel void kernel_ssm_conv_update_f32(
+     device const float * s = (device const float *) (src0 + ir*args.nb01 + is*args.nb02);
+     device const char  * x = src1 + ir*args.nb10 + is*args.nb12;
+     device       float * y = dst + ir + args.nr*args.n_t*is;
+-    device       float * n = (device float *) (next + args.offs_next + is*args.nb_next) + (nc - 1)*ir;
++    device       char  * n = next + args.offs_next + is*args.nb_next + ir*args.nb_chan;
+ 
+     float window[16];
+     for (int j = 0; j < nc - 1; ++j) {
+         window[j] = s[j];
+     }
+ 
++    float w[16];
++    for (int j = 0; j < nc; ++j) {
++        w[j] = c[j];
++    }
++
+     for (int64_t t = 0; t < args.n_t; ++t) {
+         window[nc - 1] = *((device const float *) (x + t*args.nb11));
+ 
+         float sumf = 0.0f;
+-        for (int j = 0; j < nc; ++j) {
+-            sumf += window[j]*c[j];
++        if (args.n_per_head > 0) {
++            // ggml_ssm_conv_update_ext: the taps of this token add to the weight
++            device const float * tp = (device const float *) (taps + t*args.nb_t1 + is*args.nb_t2) + nc*(ir/args.n_per_head);
++            for (int j = 0; j < nc; ++j) {
++                sumf += window[j]*(w[j] + tp[j]);
++            }
++        } else {
++            for (int j = 0; j < nc; ++j) {
++                sumf += window[j]*w[j];
++            }
+         }
+         const float conv_out = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+         if (args.epi == 0) {
+@@ -130,10 +144,16 @@ kernel void kernel_ssm_conv_update_f32(
+         for (int j = 0; j < nc - 1; ++j) {
+             window[j] = window[j + 1];
+         }
+-    }
+ 
+-    for (int j = 0; j < nc - 1; ++j) {
+-        n[j] = window[j];
++        // slot k holds the state k tokens before the end; the states are read in full above, so a slot
++        // may be the row they came from
++        const int64_t k = args.n_t - 1 - t;
++        if (k < args.n_slots) {
++            device float * nk = (device float *) (n + k*args.nb_slot);
++            for (int j = 0; j < nc - 1; ++j) {
++                nk[j] = window[j];
++            }
++        }
+     }
+ }
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 0ecd61029..f27ef644f 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5807,6 +5807,51 @@ struct ggml_tensor * ggml_ssm_conv_update(
+     return result;
+ }
+ 
++// ggml_ssm_conv_update_ext
++
++struct ggml_tensor * ggml_ssm_conv_update_ext(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * s,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * c,
++        struct ggml_tensor  * taps,
++        int                   n_slots,
++        bool                  silu) {
++    GGML_ASSERT(ggml_is_matrix(c));
++    GGML_ASSERT(s->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32);
++
++    const int64_t d_conv  = c->ne[0];
++    const int64_t d_inner = c->ne[1];
++    const int64_t n_t     = x->ne[1];
++    const int64_t n_s     = x->ne[2];
++
++    GGML_ASSERT(d_conv >= 2);
++    GGML_ASSERT(n_slots >= 1 && n_slots <= n_t);
++    GGML_ASSERT(s->ne[0] == d_conv - 1 && s->ne[1] == d_inner && s->ne[2] == n_s && s->ne[3] == 1);
++    GGML_ASSERT(x->ne[0] == d_inner && x->ne[3] == 1);
++    GGML_ASSERT(s->nb[0] == sizeof(float) && s->nb[1] == s->ne[0]*sizeof(float));
++    GGML_ASSERT(x->nb[0] == sizeof(float));
++    GGML_ASSERT(ggml_is_contiguous(c));
++    if (taps) {
++        GGML_ASSERT(taps->type == GGML_TYPE_F32 && ggml_is_contiguous(taps));
++        GGML_ASSERT(taps->ne[0] % d_conv == 0 && d_inner % (taps->ne[0]/d_conv) == 0);
++        GGML_ASSERT(taps->ne[1] == n_t && taps->ne[2] == n_s && taps->ne[3] == 1);
++    }
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t*n_s + (d_conv - 1)*n_slots*n_s);
++
++    ggml_set_op_params_i32(result, 0, silu ? 1 : 0);
++    ggml_set_op_params_i32(result, 1, n_slots);
++
++    result->op     = GGML_OP_SSM_CONV_UPDATE;
++    result->src[0] = s;
++    result->src[1] = x;
++    result->src[2] = c;
++    result->src[3] = taps;
++
++    return result;
++}
++
+ // ggml_ssm_scan
+ 
+ struct ggml_tensor * ggml_ssm_scan(
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 04fa47e6d..9eee4b529 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6080,6 +6080,118 @@ struct test_ssm_conv_update_cache : public test_case {
+     }
+ };
+ 
++// ggml_ssm_conv_update_ext: the states of the last n_slots tokens, and per-token taps on the weight (n_heads > 0)
++struct test_ssm_conv_update_ext : public test_case {
++    const int64_t d_conv;
++    const int64_t d_inner;
++    const int64_t n_t;
++    const int64_t n_s;
++    const int64_t n_slots;
++    const int64_t n_heads;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SSM_CONV_UPDATE_EXT";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR6(d_conv, d_inner, n_t, n_s, n_slots, n_heads);
++    }
++
++    test_ssm_conv_update_ext(int64_t d_conv = 4, int64_t d_inner = 64, int64_t n_t = 2, int64_t n_s = 1, int64_t n_slots = 2, int64_t n_heads = 0)
++        : d_conv(d_conv), d_inner(d_inner), n_t(n_t), n_s(n_s), n_slots(n_slots), n_heads(n_heads) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1, d_inner, n_s);
++        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
++        ggml_tensor * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
++        ggml_tensor * t = n_heads > 0 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv*n_heads, n_t, n_s) : nullptr;
++        return ggml_ssm_conv_update_ext(ctx, s, x, c, t, (int) n_slots, false);
++    }
++};
++
++// the short conv of a batch that can be rolled back, as the inkling2 graph builds it: ggml_ssm_conv_update_ext,
++// a CPY of its states into the rollback slots of the cache (slot k of a sequence is `size` cache rows after its
++// slot 0), then the conv's residual and scale and, with res, the residual after it. The Metal backend runs the
++// chain as one kernel that writes the slots straight into the cache.
++struct test_ssm_conv_slots : public test_case {
++    const int64_t d_conv;
++    const int64_t d_inner;
++    const int64_t n_t;
++    const int64_t n_s;
++    const int64_t n_slots;
++    const int64_t n_heads;
++    const bool    res;
++
++    std::vector<ggml_tensor *> verify;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SSM_CONV_SLOTS";
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
++
++    std::string vars() override {
++        return VARS_TO_STR7(d_conv, d_inner, n_t, n_s, n_slots, n_heads, res);
++    }
++
++    test_ssm_conv_slots(int64_t d_conv = 4, int64_t d_inner = 64, int64_t n_t = 2, int64_t n_s = 1, int64_t n_slots = 2, int64_t n_heads = 0, bool res = false)
++        : d_conv(d_conv), d_inner(d_inner), n_t(n_t), n_s(n_s), n_slots(n_slots), n_heads(n_heads), res(res) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        verify.clear();
++        const int64_t n_cols   = d_conv - 1;
++        const int64_t n_embd_r = n_cols*(d_inner + 8); // the conv's channels start 8 channels into a cell
++        const int64_t size     = n_s + 2;              // cells per slot
++        const int64_t head     = 1;
++        const int64_t K        = n_slots + 1;          // the context keeps one more slot than the batch writes
++
++        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd_r, size*K);
++        ggml_tensor * past  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_cols, d_inner, n_s);
++        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t*n_s);
++        ggml_tensor * c     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
++        ggml_tensor * t     = n_heads > 0 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv*n_heads, n_t, n_s) : nullptr;
++        ggml_tensor * r     = res ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t*n_s) : nullptr;
++        ggml_set_name(cache, "cache");
++        ggml_set_name(past,  "past");
++        ggml_set_name(x,     "x");
++        ggml_set_name(c,     "c");
++
++        ggml_tensor * step = ggml_ssm_conv_update_ext(ctx, past, ggml_reshape_3d(ctx, x, d_inner, n_t, n_s), c, t, (int) n_slots, false);
++
++        ggml_tensor * states = ggml_view_4d(ctx, step, n_cols, n_slots, d_inner, n_s,
++                ggml_row_size(step->type, n_cols), ggml_row_size(step->type, n_cols*n_slots), ggml_row_size(step->type, n_cols*n_slots*d_inner),
++                ggml_row_size(step->type, d_inner*n_t*n_s));
++        ggml_tensor * slots = ggml_view_4d(ctx, cache, n_cols, n_slots, d_inner, n_s,
++                (size_t) size*cache->nb[1], ggml_row_size(cache->type, n_cols), cache->nb[1],
++                head*cache->nb[1] + ggml_row_size(cache->type, 8*n_cols));
++        ggml_tensor * write = ggml_cpy(ctx, states, slots);
++        if (gf) {
++            ggml_build_forward_expand(gf, write);
++        }
++
++        ggml_tensor * out = ggml_view_2d(ctx, step, d_inner, n_t*n_s, ggml_row_size(step->type, d_inner), 0);
++        out = ggml_scale(ctx, ggml_add(ctx, x, out), 0.5f);
++        if (r) {
++            out = ggml_add(ctx, r, out);
++        }
++        ggml_set_name(out, "out");
++        if (gf) {
++            ggml_build_forward_expand(gf, out);
++        }
++        verify.push_back(out);
++
++        // the cells as written, read back after the store
++        ggml_tensor * stored = ggml_cont(ctx, write);
++        ggml_set_name(stored, "stored");
++        verify.push_back(stored);
++
++        return ggml_add(ctx, ggml_sum(ctx, out), ggml_sum(ctx, stored));
++    }
++};
++
+ // GGML_OP_CONCAT(conv_state, transpose(x), 0) + optional GGML_OP_CPY(state_out) + GGML_OP_SSM_CONV + optional GGML_OP_UNARY(SILU)
+ struct test_ssm_conv_concat_fusion : public test_case {
+     const ggml_type type;
+@@ -14123,6 +14235,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_ssm_conv_update_cache(4, 1000, 1, 3, 2));
+     test_cases.emplace_back(new test_ssm_conv_update_cache(4, 256, 3, 2, 0));
+     test_cases.emplace_back(new test_ssm_conv_update_cache(4, 8192, 1, 16, 5));
++    // rollback slots and per-token taps (ggml_ssm_conv_update_ext): {d_conv, d_inner, n_t, n_s, n_slots, n_heads}
++    test_cases.emplace_back(new test_ssm_conv_update_ext(4, 64, 1, 1, 1, 0));
++    test_cases.emplace_back(new test_ssm_conv_update_ext(4, 64, 2, 1, 2, 0));
++    test_cases.emplace_back(new test_ssm_conv_update_ext(4, 2304, 8, 1, 8, 0));
++    test_cases.emplace_back(new test_ssm_conv_update_ext(4, 1024, 6, 1, 3, 8));
++    test_cases.emplace_back(new test_ssm_conv_update_ext(4, 1024, 1, 1, 1, 8));
++    test_cases.emplace_back(new test_ssm_conv_update_ext(3, 256, 5, 3, 4, 4));
++    test_cases.emplace_back(new test_ssm_conv_update_ext(2, 96, 16, 2, 1, 0));
++    // the same with the store into the cache slots and the residual chain: {..., res}
++    for (bool res : {false, true}) {
++        test_cases.emplace_back(new test_ssm_conv_slots(4, 2304, 2, 1, 2, 0, res));
++        test_cases.emplace_back(new test_ssm_conv_slots(4, 2304, 8, 1, 8, 0, res));
++        test_cases.emplace_back(new test_ssm_conv_slots(4, 1024, 3, 1, 3, 8, res));
++        test_cases.emplace_back(new test_ssm_conv_slots(4, 1024, 16, 1, 8, 8, res));
++        test_cases.emplace_back(new test_ssm_conv_slots(4, 1024, 1, 1, 1, 8, res));
++        test_cases.emplace_back(new test_ssm_conv_slots(3, 256, 5, 2, 4, 4, res));
++        test_cases.emplace_back(new test_ssm_conv_slots(4, 256, 20, 1, 8, 0, res)); // past the fused token count
++    }
+ 
+     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
+     // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
+-- 
+2.54.0 (Apple Git-157)
+

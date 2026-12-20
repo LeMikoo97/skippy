@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 03:48:40 +1100
+Subject: [PATCH] models: inkling2 runs the short conv of a verify batch as one
+ step
+
+A batch of several rows in a context with rollback slots built every short
+conv from a concat, a slot order, a store per slot, the conv and its
+residual, and the K and V convs of a full-attention layer added a copy, a
+product and a sum per tap on top. Batches of up to 16 rows now take
+build_conv_step_store(): one op per conv, with the taps in window order
+handed to it as a per-token weight. A two-row verify batch then issues as
+many conv dispatches as a one-row decode. Longer batches and devices
+without a kernel for the op keep the chain.
+---
+ src/models/inkling2.cpp | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index cb669cc20..f95835f82 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -476,7 +476,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+     // folded: dynamic holds the taps of one token in window order (see fold_taps()), so they add to the
+     // weight of every channel of their head and the conv with the sum is the static conv plus every tap term
+     static const bool conv_update_off = getenv("INKLING_CONV_UPDATE") && getenv("INKLING_CONV_UPDATE")[0] == '0';
+-    if (!conv_update_off && (!dynamic || folded) && !conv_store_has_slots(n_seq_tokens) && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight)) {
++    if (!conv_update_off && (!dynamic || (folded && n_tokens == 1)) && !conv_store_has_slots(n_seq_tokens) && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight)) {
+         if (dynamic) {
+             const int64_t n_heads = dynamic->ne[0]/n_conv;
+             weight = ggml_add(ctx0,
+@@ -501,6 +501,19 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+         ggml_build_forward_expand(gf, out);
+         return out;
+     }
++    // a short batch with rollback slots or with taps: one conv step that keeps the state before each of its last
++    // tokens and adds each token's taps to the weight (folded: dynamic holds them in window order)
++    if (!conv_update_off && (!dynamic || folded) && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight) &&
++            conv_step_ext(n_seq_tokens, n_conv, il)) {
++        ggml_tensor * taps = dynamic ? ggml_reshape_3d(ctx0, dynamic, dynamic->ne[0], n_seq_tokens, n_seqs) : nullptr;
++        ggml_tensor * step = build_conv_step_store(inp, state, past, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs),
++                weight, taps, offset*(n_conv - 1)*ggml_element_size(state), il);
++
++        ggml_tensor * out = ggml_view_2d(ctx0, step, n_channels, n_tokens, ggml_row_size(step->type, n_channels), 0);
++        out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
++        ggml_build_forward_expand(gf, out);
++        return out;
++    }
+     GGML_ASSERT(!folded);
+ 
+     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
+@@ -672,8 +685,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+                 return nullptr;
+             }
+             static const bool conv_update_off = getenv("INKLING_CONV_UPDATE") && getenv("INKLING_CONV_UPDATE")[0] == '0';
+-            if (is_swa || n_tokens != 1 || conv_store_has_slots(ubatch.n_seq_tokens) || il >= (int64_t) mi.conv_taps.size() ||
+-                conv_update_off || weight->type != GGML_TYPE_F32 || !ggml_is_contiguous(weight)) {
++            // one token without rollback slots adds them to the weight itself, any other short batch hands them
++            // to the conv step (see convolve())
++            const bool one_token = n_tokens == 1 && !conv_store_has_slots(ubatch.n_seq_tokens);
++            if (is_swa || il >= (int64_t) mi.conv_taps.size() ||
++                conv_update_off || weight->type != GGML_TYPE_F32 || !ggml_is_contiguous(weight) ||
++                (!one_token && !conv_step_ext(ubatch.n_seq_tokens, hparams.n_shortconv_l_cache, il))) {
+                 return nullptr;
+             }
+             return mi.conv_taps[il][j];
+-- 
+2.54.0 (Apple Git-157)
+
