@@ -61,3 +61,4 @@
 0061-models-inkling2-adds-each-control-blend-right-after-.patch
 0062-models-inkling2-adds-the-sink-logits-before-the-bias.patch
 0063-models-inkling2-reads-the-conv-history-of-a-steady-d.patch
+0064-models-inkling2-folds-the-conv-taps-of-a-one-token-d.patch
