@@ -37,7 +37,7 @@ use crate::{RuntimeConfig, StageModel, StageSession, ensure_ok, write_native_log
 
 use context::{DraftContext, IngestPlan};
 use draft_batch::{DraftBatch, target_feature_row};
-use readout::{BlockLayout, argmax_token, walk_dflash2_lattice};
+use readout::{BlockLayout, LatticeWalk, argmax_token, walk_dflash2_lattice};
 #[cfg(target_os = "macos")]
 use skippy_ane::dflash::AneDraft;
 #[cfg(target_os = "macos")]
@@ -109,9 +109,13 @@ pub struct DFlashDraftInfo {
 }
 
 /// Draft tokens for the position after the session's last committed token.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DFlashProposal {
     pub tokens: Vec<i32>,
+    /// The draft's probability for each token given the tokens before it,
+    /// one per token. Empty when the draft reports none: only a DFlash2
+    /// selector scores its candidates.
+    pub confidences: Vec<f32>,
     /// Draft time for this block: the block decode, plus the feature rows of
     /// the last decode when their injection was deferred to it.
     pub proposal_compute_us: u64,
@@ -623,15 +627,19 @@ impl DFlashDraft {
         anchor_position: i32,
         anchor: i32,
         max_tokens: usize,
-    ) -> Result<Vec<i32>> {
+    ) -> Result<LatticeWalk> {
         let draft_tokens = max_tokens.min(self.info.max_draft_tokens);
         if draft_tokens == 0 {
-            return Ok(Vec::new());
+            return Ok(LatticeWalk::default());
         }
         #[cfg(target_os = "macos")]
         if let Some(ane) = self.ane.as_mut() {
             ane.truncate(seq_id, anchor_position);
-            return ane.propose(seq_id, anchor_position, anchor, draft_tokens);
+            let tokens = ane.propose(seq_id, anchor_position, anchor, draft_tokens)?;
+            return Ok(LatticeWalk {
+                tokens,
+                confidences: Vec::new(),
+            });
         }
         let ctx = self
             .native_ctx
@@ -663,7 +671,7 @@ impl DFlashDraft {
         tokens
     }
 
-    fn read_block(&self, ctx: NonNull<Opaque>, draft_tokens: usize) -> Result<Vec<i32>> {
+    fn read_block(&self, ctx: NonNull<Opaque>, draft_tokens: usize) -> Result<LatticeWalk> {
         if self.info.variant == DFlashVariant::DFlash2 {
             let lattice = unsafe { (self.api.get_embeddings_nextn)(ctx.as_ptr()) };
             if lattice.is_null() {
@@ -691,7 +699,10 @@ impl DFlashDraft {
             let logits = unsafe { std::slice::from_raw_parts(logits.cast_const(), self.n_vocab) };
             tokens.push(argmax_token(logits).context("draft logits row is empty")?);
         }
-        Ok(tokens)
+        Ok(LatticeWalk {
+            tokens,
+            confidences: Vec::new(),
+        })
     }
 }
 
@@ -1242,30 +1253,31 @@ impl StageSession {
         if !link.context.can_propose(anchor_position) {
             return Ok(Some(DFlashProposal {
                 tokens: Vec::new(),
+                confidences: Vec::new(),
                 proposal_compute_us: elapsed_us(started),
             }));
         }
         let position = i32::try_from(anchor_position).context("anchor position exceeds i32")?;
         let propose_started = Instant::now();
-        let tokens = link.with_draft(|draft, seq_id| {
-            let tokens = draft.propose(seq_id, position, anchor, max_tokens);
-            if tokens.is_err() {
+        let block = link.with_draft(|draft, seq_id| {
+            let block = draft.propose(seq_id, position, anchor, max_tokens);
+            if block.is_err() {
                 draft.clear(seq_id);
             }
-            tokens
+            block
         });
-        let tokens = match tokens {
-            Some(Ok(tokens)) => {
+        let block = match block {
+            Some(Ok(block)) => {
                 // The draft dropped its rows past the anchor.
                 link.context.truncated(anchor_position);
-                Some(tokens)
+                Some(block)
             }
             Some(Err(error)) => {
                 write_native_log_note(format!(
                     "dflash proposal failed, draft context cleared: {error:#}"
                 ));
                 link.context.cleared(anchor_position);
-                Some(Vec::new())
+                Some(LatticeWalk::default())
             }
             None => None,
         };
@@ -1273,8 +1285,9 @@ impl StageSession {
             .stats
             .propose_us
             .saturating_add(elapsed_us(propose_started));
-        Ok(tokens.map(|tokens| DFlashProposal {
-            tokens,
+        Ok(block.map(|block| DFlashProposal {
+            tokens: block.tokens,
+            confidences: block.confidences,
             proposal_compute_us: elapsed_us(started),
         }))
     }
