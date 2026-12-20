@@ -680,7 +680,8 @@ mod tests {
     fn the_going_rate_is_never_below_plain_decoding() {
         let mut rows = rows("/test/rows-going-rate.gguf");
         assert!((rows.going_rate().unwrap() - PLAIN_RATE).abs() < 1e-12);
-        rows.finish_cycle(CycleKind::Plain, 1, 50_000.0, Instant::now());
+        // A slow stretch of two tokens, which times no plain step.
+        rows.finish_cycle(CycleKind::Plain, 2, 100_000.0, Instant::now());
         assert!((rows.going_rate().unwrap() - PLAIN_RATE).abs() < 1e-12);
         rows.finish_cycle(CycleKind::Window, 8, 40_000.0, Instant::now());
         assert!(rows.going_rate().unwrap() > PLAIN_RATE);
