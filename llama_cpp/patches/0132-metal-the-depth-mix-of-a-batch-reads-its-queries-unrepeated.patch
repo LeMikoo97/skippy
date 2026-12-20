@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 03:48:40 +1100
+Subject: [PATCH] metal: the depth mix of a batch reads its queries unrepeated
+
+The inkling2 depth mix scores a stack of states against a few learned
+queries. For a batch the graph repeats the queries per token, because the
+scores' mul_mat needs matching batch dimensions, and the result comes out
+token-major, so each query's rows of the batch are strided and were copied
+out one query at a time.
+
+The fused kernel already reads the queries with a per-token stride of zero
+and writes its output through two strides. The pattern now also takes the
+repeat, when it sits among the states and only the scores read it, and a
+trailing copy of the output with its query and token axes swapped: the
+kernel reads the queries from the repeat's source and writes the copy's
+layout, so both nodes cost nothing. GGML_METAL_DEPTH_MIX_ROWS_OFF leaves
+them to their own kernels.
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 76 ++++++++++++++++++---
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 16 +++--
+ tests/test-backend-ops.cpp                | 83 +++++++++++++++++++++++
+ 3 files changed, 160 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 0a658a226..1b90cf17d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -1175,7 +1175,14 @@ static bool ggml_metal_fusion_check_depth_mix(
+         return false;
+     }
+ 
+-    const int n = (int) fusion->ops.size();
++    const int n_all = (int) fusion->ops.size();
++    // a trailing CONT: the output copied query-major, [E, T, Q], so each query's rows of a batch are one
++    // plain view; the kernel writes that layout itself. A REPEAT among the states: the queries repeated per
++    // token for the scores' mul_mat, which the kernel reads unrepeated. GGML_METAL_DEPTH_MIX_ROWS_OFF turns
++    // both off
++    static const bool rows_off = getenv("GGML_METAL_DEPTH_MIX_ROWS_OFF") != nullptr;
++    const ggml_tensor * perm = n_all >= 5 && nodes[n_all - 1]->op == GGML_OP_CONT && nodes[n_all - 2]->op == GGML_OP_MUL_MAT ? nodes[n_all - 1] : nullptr;
++    const int n = perm ? n_all - 1 : n_all;
+     // a leading RMS_NORM: the current state's norm, done in the kernel (GGML_METAL_DEPTH_MIX_NORM_OFF turns it off)
+     static const bool norm_off = getenv("GGML_METAL_DEPTH_MIX_NORM_OFF") != nullptr;
+     const ggml_tensor * rms = nodes[0]->op == GGML_OP_RMS_NORM ? nodes[0] : nullptr;
+@@ -1183,24 +1190,30 @@ static bool ggml_metal_fusion_check_depth_mix(
+     if (rms && norm_off) {
+         return false;
+     }
+-    if (n - off != 4 && n - off != 5) {
+-        return false;
+-    }
+ 
+     const ggml_tensor * cat  = nullptr;
+     const ggml_tensor * cont = nullptr;
+     const ggml_tensor * mm_s = nullptr;
++    const ggml_tensor * rep  = nullptr;
+     for (int j = off; j < n - 2; ++j) {
+         switch (nodes[j]->op) {
+             case GGML_OP_CONCAT:  cat  = nodes[j]; break;
+             case GGML_OP_CONT:    cont = nodes[j]; break;
+             case GGML_OP_MUL_MAT: mm_s = nodes[j]; break;
++            case GGML_OP_REPEAT:  rep  = nodes[j]; break;
+             default: return false;
+         }
+     }
++    const int n_core = n - off - (rep ? 1 : 0);
++    if (n_core != 4 && n_core != 5) {
++        return false;
++    }
++    if ((perm || rep) && rows_off) {
++        return false;
++    }
+     const ggml_tensor * sm   = nodes[n - 2];
+     const ggml_tensor * mm_o = nodes[n - 1];
+-    if (!cont || !mm_s || sm->op != GGML_OP_SOFT_MAX || mm_o->op != GGML_OP_MUL_MAT || (n - off == 5 && !cat)) {
++    if (!cont || !mm_s || sm->op != GGML_OP_SOFT_MAX || mm_o->op != GGML_OP_MUL_MAT || (n_core == 5 && !cat)) {
+         return false;
+     }
+     if (rms) {
+@@ -1234,6 +1247,25 @@ static bool ggml_metal_fusion_check_depth_mix(
+     const int64_t E = states->ne[0];
+     const int64_t S = states->ne[1];
+     const int64_t T = states->ne[2];
++    if (rep) {
++        // the scores read the repeat, and the repeat one set of queries for all tokens
++        const ggml_tensor * q0 = rep->src[0];
++        if (q != rep || q0->type != GGML_TYPE_F32 || !ggml_is_contiguous(q0) || q0->ne[0] != E || q0->ne[1] != rep->ne[1] ||
++            q0->ne[2] != 1 || q0->ne[3] != 1 || rep->ne[0] != E || rep->ne[2] != T || rep->ne[3] != 1) {
++            return false;
++        }
++        q = q0;
++    }
++    const ggml_tensor * pv = nullptr;
++    if (perm) {
++        // the copy reads the output with its query and token axes swapped
++        pv = perm->src[0];
++        if (!pv || pv->op != GGML_OP_PERMUTE || pv->src[0] != mm_o || perm->type != GGML_TYPE_F32 || !ggml_is_contiguous(perm) ||
++            pv->ne[0] != E || pv->ne[1] != T || pv->ne[2] != mm_o->ne[1] || pv->ne[3] != 1 ||
++            pv->nb[1] != mm_o->nb[2] || pv->nb[2] != mm_o->nb[1]) {
++            return false;
++        }
++    }
+     if (states->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || mm_o->type != GGML_TYPE_F32 ||
+         !ggml_is_contiguous(states) || states->ne[3] != 1 || S < 1 || S > 32 ||
+         q->ne[0] != E || q->nb[0] != sizeof(float) || q->ne[3] != 1 || (q->ne[2] != 1 && q->ne[2] != T) ||
+@@ -1255,10 +1287,10 @@ static bool ggml_metal_fusion_check_depth_mix(
+     // view the CONT reads is part of it too (it sits just before the CONT in the graph), else the
+     // concat counts as read outside and never joins (GGML_METAL_DEPTH_MIX_CONCAT_OFF restores that)
+     static const bool concat_off = getenv("GGML_METAL_DEPTH_MIX_CONCAT_OFF") != nullptr;
+-    int raw_idxs[7];
+-    ggml_op ops[7];
++    int raw_idxs[10];
++    ggml_op ops[10];
+     int n_raw = 0;
+-    for (int j = 0; j < n; ++j) {
++    for (int j = 0; j < n_all; ++j) {
+         const int gi = node_idxs[idx + j];
+         if (cat && !concat_off && nodes[j] == cont) {
+             for (int k = gi - 1; k >= 0 && k >= gi - 4; --k) {
+@@ -1269,10 +1301,25 @@ static bool ggml_metal_fusion_check_depth_mix(
+                 }
+             }
+         }
++        if (perm && nodes[j] == perm) {
++            // the permuted view sits between the output and its copy
++            bool found = false;
++            for (int k = gi - 1; k > node_idxs[idx + j - 1]; --k) {
++                if (gf->nodes[k] == pv) {
++                    raw_idxs[n_raw] = k;
++                    ops[n_raw++] = GGML_OP_PERMUTE;
++                    found = true;
++                    break;
++                }
++            }
++            if (!found) {
++                return false;
++            }
++        }
+         raw_idxs[n_raw] = gi;
+         ops[n_raw++] = nodes[j]->op;
+     }
+-    const int outputs[1] = { node_idxs[idx + n - 1] };
++    const int outputs[1] = { node_idxs[idx + n_all - 1] };
+     if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, n_raw, ops, outputs, 1)) {
+         return false;
+     }
+@@ -1280,7 +1327,7 @@ static bool ggml_metal_fusion_check_depth_mix(
+     if (mode == GGML_METAL_FUSION_FULL) {
+         const ggml_tensor * a = cat ? cat->src[0] : states;
+         const ggml_tensor * b = rms ? rms->src[0] : cat ? cat->src[1] : states;
+-        if (!a->data || !b->data || !q->data || !mm_o->data) {
++        if (!a->data || !b->data || !q->data || !(perm ? perm : mm_o)->data) {
+             return false;
+         }
+     }
+@@ -2214,6 +2261,11 @@ static const std::vector<ggml_op> ops_depth_mix_c = { GGML_OP_CONT, GGML_OP_MUL_
+ static const std::vector<ggml_op> ops_depth_mix_d = { GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+ // with the RMS norm of the current state in front (read raw, normalized in the kernel)
+ static const std::vector<ggml_op> ops_depth_mix_na = { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
++// a batch: the queries' REPEAT among the states, and the output's query-major CONT
++static const std::vector<ggml_op> ops_depth_mix_nar  = { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
++static const std::vector<ggml_op> ops_depth_mix_narp = { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT, GGML_OP_CONT };
++static const std::vector<ggml_op> ops_depth_mix_ar   = { GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
++static const std::vector<ggml_op> ops_depth_mix_arp  = { GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT, GGML_OP_CONT };
+ static const std::vector<ggml_op> ops_depth_mix_nb = { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+ static const std::vector<ggml_op> ops_situ = {
+     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_SCALE,
+@@ -2398,6 +2450,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_CTL_UP, ops_ctl_up_a, {}, true, ggml_metal_fusion_check_ctl_up },
+     { GGML_METAL_FUSION_CTL_UP, ops_ctl_up_b, {}, true, ggml_metal_fusion_check_ctl_up },
+ 
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_narp, {}, true, ggml_metal_fusion_check_depth_mix },
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_nar,  {}, true, ggml_metal_fusion_check_depth_mix },
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_arp,  {}, true, ggml_metal_fusion_check_depth_mix },
++    { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_ar,   {}, true, ggml_metal_fusion_check_depth_mix },
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_na, {}, true, ggml_metal_fusion_check_depth_mix },
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_nb, {}, true, ggml_metal_fusion_check_depth_mix },
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_a, {}, true, ggml_metal_fusion_check_depth_mix },
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index b74d31b6d..b3257dba9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -7548,18 +7548,24 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
+         return 1;
+     }
+ 
++    // a batch may end in the output's query-major copy and hold the queries' repeat (see the fusion check)
++    const bool tail = n_fuse >= 5 && ctx->node(idx + n_fuse - 1)->op == GGML_OP_CONT && ctx->node(idx + n_fuse - 2)->op == GGML_OP_MUL_MAT;
++    const int  n_mm = tail ? n_fuse - 1 : n_fuse;
++
+     const ggml_tensor * cat  = nullptr;
+     const ggml_tensor * mm_s = nullptr;
+-    for (int j = 0; j < n_fuse - 2; ++j) {
++    const ggml_tensor * rep  = nullptr;
++    for (int j = 0; j < n_mm - 2; ++j) {
+         const ggml_tensor * n = ctx->node(idx + j);
+         if (n->op == GGML_OP_CONCAT)  { cat  = n; }
+         if (n->op == GGML_OP_MUL_MAT) { mm_s = n; }
++        if (n->op == GGML_OP_REPEAT)  { rep  = n; }
+     }
+-    const ggml_tensor * sm  = ctx->node(idx + n_fuse - 2);
++    const ggml_tensor * sm  = ctx->node(idx + n_mm - 2);
+     ggml_tensor       * out = ctx->node(idx + n_fuse - 1);
+ 
+     const ggml_tensor * states = mm_s->src[0];
+-    const ggml_tensor * q      = mm_s->src[1];
++    const ggml_tensor * q      = rep ? rep->src[0] : mm_s->src[1];
+     const ggml_tensor * rms    = ctx->node(idx)->op == GGML_OP_RMS_NORM ? ctx->node(idx) : nullptr;
+     const ggml_tensor * a      = cat ? cat->src[0] : states;
+     const ggml_tensor * b      = rms ? rms->src[0] : cat ? cat->src[1] : states;
+@@ -7593,8 +7599,8 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
+         /*.nbb2  =*/ b->nb[2],
+         /*.nbq1  =*/ q->nb[1],
+         /*.nbq2  =*/ q->ne[2] == 1 ? 0 : q->nb[2],
+-        /*.nb1   =*/ out->nb[1],
+-        /*.nb2   =*/ out->nb[2],
++        /*.nb1   =*/ tail ? out->nb[2] : out->nb[1],
++        /*.nb2   =*/ tail ? out->nb[1] : out->nb[2],
+         /*.b_norm =*/ rms ? 1 : 0,
+         /*.b_eps  =*/ b_eps,
+     };
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 9eee4b529..34bc58c61 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5108,6 +5108,82 @@ struct test_depth_mix : public test_case {
+     }
+ };
+ 
++// the depth mix of a batch as Inkling 2's mix() builds it: the queries repeated per token right after the states,
++// the output [n, Q, T] and, for more than one query, its query-major copy [n, T, Q] that each query's rows are
++// read from as one view. The Metal backend runs the whole run as one kernel that reads the queries unrepeated
++// and writes the copy's layout.
++struct test_depth_mix_rows : public test_case {
++    const int64_t n, B, Q, T;
++
++    std::vector<ggml_tensor *> verify;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "DEPTH_MIX_ROWS";
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
++
++    std::string vars() override {
++        return VARS_TO_STR4(n, B, Q, T);
++    }
++
++    test_depth_mix_rows(int64_t n = 2304, int64_t B = 8, int64_t Q = 3, int64_t T = 2)
++        : n(n), B(B), Q(Q), T(T) {}
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        verify.clear();
++        ggml_tensor * stack = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, B, T);
++        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T);
++        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, Q);
++        ggml_set_name(stack, "stack");
++        ggml_set_name(cur, "cur");
++        ggml_set_name(query, "query");
++
++        ggml_tensor * norm   = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, cur, n, 1, T), 1e-6f);
++        ggml_tensor * states = ggml_concat(ctx, stack, norm, 1);
++        if (gf) {
++            ggml_build_forward_expand(gf, states);
++        }
++        ggml_tensor * queries = ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
++        if (gf) {
++            ggml_build_forward_expand(gf, queries);
++        }
++        ggml_tensor * scores = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
++        ggml_tensor * mixed  = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
++        if (Q == 1) {
++            mixed = ggml_reshape_3d(ctx, mixed, n, T, 1);
++        } else {
++            mixed = ggml_cont(ctx, ggml_permute(ctx, mixed, 0, 2, 1, 3));
++        }
++        ggml_set_name(mixed, "mixed");
++        if (gf) {
++            ggml_build_forward_expand(gf, mixed);
++        }
++        verify.push_back(mixed);
++
++        // each query's rows of the batch, read as one view
++        ggml_tensor * out = nullptr;
++        for (int64_t j = 0; j < Q; ++j) {
++            ggml_tensor * one = ggml_scale(ctx, ggml_view_2d(ctx, mixed, n, T, mixed->nb[1], j*mixed->nb[2]), (float) (j + 2));
++            verify.push_back(one);
++            out = out ? ggml_add(ctx, out, one) : one;
++        }
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            init_tensor_uniform(t, -3.0f, 3.0f);
++        }
++    }
++};
++
+ // the loop controller of Inkling 2 as control() builds it: one rms_norm of [cur; msg], the rank r down projection, the gain
+ // and forget projections and (cur - tanh(forget)*cur) + tanh(gain)*msg
+ struct test_loop_ctrl : public test_case {
+@@ -13010,6 +13086,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
+         test_cases.emplace_back(new test_depth_mix(100, 2, 2, T));
+     }
++    for (int64_t T : { 2, 3, 8, 40 }) {
++        for (int64_t Q : { 1, 3, 4 }) {
++            test_cases.emplace_back(new test_depth_mix_rows(2304, 5, Q, T));
++        }
++        test_cases.emplace_back(new test_depth_mix_rows(2304, 1, 3, T));
++        test_cases.emplace_back(new test_depth_mix_rows(100, 12, 2, T));
++    }
+     for (int64_t T : { 1, 4, 8 }) {
+         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
+     }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 03:48:40 +1100
+Subject: [PATCH] metal: the token limit of the control gate input fusion can
+ be set
+
+GGML_METAL_CTL_DOWN_MAX_TOKENS moves the batch size up to which the control
+gate input runs as one kernel (default 4, as before).
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 1b90cf17d..104ffd4c8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -1023,7 +1023,9 @@ static bool ggml_metal_fusion_check_ctl_down(
+         return false;
+     }
+     // every threadgroup sums the squares of its token's rows again: past a few tokens the three kernels are cheaper
+-    if (T > 4) {
++    // (GGML_METAL_CTL_DOWN_MAX_TOKENS moves the limit)
++    static const int64_t max_tokens = getenv("GGML_METAL_CTL_DOWN_MAX_TOKENS") ? atoi(getenv("GGML_METAL_CTL_DOWN_MAX_TOKENS")) : 4;
++    if (T > max_tokens) {
+         return false;
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
