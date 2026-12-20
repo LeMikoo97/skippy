@@ -48,3 +48,5 @@
 0048-skippy-generalize-receipt-support.patch
 0049-skippy-support-dsa-sparse-indexer-receipts.patch
 0050-skippy-read-native-shared-kv-pool-occupancy.patch
+0051-models-let-custom-graph-inputs-opt-into-graph-reuse.patch
+0052-skippy-require-steady-decode-to-reuse-its-graph.patch

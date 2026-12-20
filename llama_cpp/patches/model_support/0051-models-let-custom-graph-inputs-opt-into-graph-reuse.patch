@@ -1,0 +1,92 @@
+From: MeshLLM Contributors <meshllm@users.noreply.github.com>
+Subject: [PATCH] models: let custom graph inputs opt into graph reuse
+
+inkling, granite-switch, lfm2 (conv mask) and tiny-voca added graph inputs
+without can_reuse, so the base default (false) rebuilt the whole graph on
+every decode step. Each now checks its n_tokens-shaped tensors; ubatch
+shape, sequences and n_outputs are already checked by allow_reuse, and
+KV-derived sizes by the attention inputs.
+---
+ src/models/granite-switch.cpp |  9 +++++++++
+ src/models/inkling.cpp        | 13 +++++++++++++
+ src/models/lfm2.cpp           |  4 ++++
+ src/models/tiny-voca.cpp      |  4 ++++
+ 4 files changed, 30 insertions(+)
+
+diff --git a/src/models/granite-switch.cpp b/src/models/granite-switch.cpp
+index 03b06c4b6..5bd23e3f7 100644
+--- a/src/models/granite-switch.cpp
++++ b/src/models/granite-switch.cpp
+@@ -154,6 +154,16 @@ public:
+ 
+     void set_input(const llama_ubatch * ubatch) override;
+ 
++    bool can_reuse(const llm_graph_params & params) override {
++        const int64_t n_tokens = params.ubatch.n_tokens;
++        bool res = true;
++        // A null tensor is one this graph never built, so it has no shape to check.
++        for (const ggml_tensor * t : { sub_tokens, router_ksig, router_vval, router_q }) {
++            if (t) { res &= t->ne[0] == n_tokens; }
++        }
++        return res;
++    }
++
+     ggml_tensor * sub_tokens  = nullptr; // I32 [n_tokens] adapter-substituted token ids
+     ggml_tensor * router_ksig = nullptr; // F32 [n_tokens] router K signal (+/-gain)
+     ggml_tensor * router_vval = nullptr; // F32 [n_tokens] router V value (adapter slot / 0)
+diff --git a/src/models/inkling.cpp b/src/models/inkling.cpp
+index 7317dfc6f..a2b51df75 100644
+--- a/src/models/inkling.cpp
++++ b/src/models/inkling.cpp
+@@ -201,6 +201,21 @@ public:
+         }
+     }
+ 
++    // Shapes follow n_tokens; the attention input's own check covers n_kv and
++    // the KV cell lists these indices are built from.
++    bool can_reuse(const llm_graph_params & params) override {
++        // Not a probe: set_input() reads mctx, so a reused graph must point at
++        // this step's memory context (same as llm_graph_input_attn_kv).
++        mctx = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
++        const int64_t n_tokens = params.ubatch.n_tokens;
++        bool res = true;
++        if (tau)         { res &= tau->ne[2] == n_tokens; }
++        if (rel_idx)     { res &= rel_idx->ne[1] == n_tokens; }
++        if (rel_idx_swa) { res &= rel_idx_swa->ne[1] == n_tokens; }
++        if (shexp_idx)   { res &= shexp_idx->ne[1] == n_tokens; }
++        return res;
++    }
++
+     ggml_tensor * tau         = nullptr; // F32 [1, 1, n_tokens]
+     ggml_tensor * rel_idx     = nullptr; // I32 [n_kv_base, n_tokens]
+     ggml_tensor * rel_idx_swa = nullptr; // I32 [n_kv_swa, n_tokens]
+diff --git a/src/models/lfm2.cpp b/src/models/lfm2.cpp
+index 6f45553ce..78da07a22 100644
+--- a/src/models/lfm2.cpp
++++ b/src/models/lfm2.cpp
+@@ -321,6 +321,10 @@ public:
+         ggml_backend_tensor_set(right, data_right.data(), 0, ggml_nbytes(right));
+     }
+ 
++    bool can_reuse(const llm_graph_params & params) override {
++        return left->ne[1] == params.ubatch.n_tokens && right->ne[1] == params.ubatch.n_tokens;
++    }
++
+     ggml_tensor * left  = nullptr; // F32 [1, n_tokens]
+     ggml_tensor * right = nullptr; // F32 [1, n_tokens]
+ };
+diff --git a/src/models/tiny-voca.cpp b/src/models/tiny-voca.cpp
+index 8d2214c1a..e99cc3d6b 100644
+--- a/src/models/tiny-voca.cpp
++++ b/src/models/tiny-voca.cpp
+@@ -75,6 +75,10 @@ public:
+         ggml_backend_tensor_set(idx, rows.data(), 0, ggml_nbytes(idx));
+     }
+ 
++    bool can_reuse(const llm_graph_params & params) override {
++        return idx->ne[0] == (int64_t) d_conv * params.ubatch.n_tokens;
++    }
++
+     ggml_tensor * idx = nullptr; // I32 [d_conv * n_tokens]
+     const int d_conv;
+ };

@@ -250,8 +250,8 @@ run_native_tests() {
   # fixtures the same way (qwen4exp timed out sharing the machine), so the
   # parallel suite skips all of them and a serial pass admits the contracts
   # and the rollback verifies exactly once.
-  local high_memory_tests='^skippy_(generate_contract|graph_contract)_(qwen4exp|nemotron)$|^skippy_verify_rollback_(qwen4exp|lfm2|glm5-next|deepseek4)$'
-  local high_memory_contracts='^skippy_(graph_contract_(qwen4exp|nemotron)|verify_rollback_(qwen4exp|lfm2|glm5-next|deepseek4))$'
+  local high_memory_tests='^skippy_(generate_contract|graph_contract|graph_reuse)_(qwen4exp|nemotron)$|^skippy_verify_rollback_(qwen4exp|lfm2|glm5-next|deepseek4)$'
+  local high_memory_contracts='^skippy_(graph_contract_(qwen4exp|nemotron)|graph_reuse_(qwen4exp|nemotron)|verify_rollback_(qwen4exp|lfm2|glm5-next|deepseek4))$'
   local result=0
   ctest "${NATIVE_TEST_ARGS[@]}" -E "$high_memory_tests" || result=$?
   CTEST_PARALLEL_LEVEL=1 ctest "${NATIVE_TEST_ARGS[@]}" -R "$high_memory_contracts" || return $?
