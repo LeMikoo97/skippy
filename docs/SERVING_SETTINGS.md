@@ -342,7 +342,11 @@ DFlash GGUF trained for that target, and a runtime that exports the upstream
 draft-context API, under Itanium or MSVC C++ names. It drafts for greedy and sampled
 requests; requests that ask for logprobs decode normally. Block length adapts
 to measured verify cost and acceptance, up to `--dflash-max-tokens`;
-`SKIPPY_DFLASH_ADAPTIVE=0` is an off switch that pins blocks at the cap. DSpark
+`SKIPPY_DFLASH_ADAPTIVE=0` is an off switch that pins blocks at the cap. A
+request asks its draft for no more than the block the draft returns;
+`SKIPPY_DFLASH_LEARN_BLOCK=0` is the off switch. `SKIPPY_DFLASH_TRACE=<file>`
+appends one line per decode step of every DFlash request, with what the step
+drafted, accepted and cost. DSpark
 drafts (DFlash with a Markov head) run the same way. LiliCorr drafts are rejected
 unless `SKIPPY_DFLASH_LILICORR_HEADLESS=1`, which runs one as plain DFlash without
 its correlation head. An explicit `--dflash-max-tokens` requires
@@ -352,6 +356,14 @@ catalog can select a compatible DFlash draft. The resolver uses target
 metadata and the actual runtime backend, and verifies the chosen draft.
 When `HF_HUB_OFFLINE=1` or `--print-effective-config` is set, draft preparation
 only considers cached assets. Explicit speculative options take precedence.
+
+A context reuses its decode graph while every step has the shape of the one
+before it. Speculative decoding alternates plain steps with verify windows of
+several sizes, and each change of shape builds the graph again.
+`LLAMA_GRAPH_SLOTS=<n>` keeps up to `n` graphs of other small shapes (16
+tokens or fewer) allocated, each in a scheduler of its own, so a step of one
+of those shapes runs without building its graph. It is off by default: the
+parked schedulers add memory after load that the memory plan does not count.
 
 Live K/V precision is independent of weight quantization. Supported explicit
 values are `f16`, `q8_0`, and `q4_0`. Quantized V requires compatible Flash

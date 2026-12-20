@@ -49,6 +49,31 @@ const MAX_BACKOFF_TOKENS: usize = 64;
 const ADAPTIVE_PROBE_INTERVAL: usize = 16;
 const ADAPTIVE_PROBE_DRAFTS: usize = 2;
 
+/// Writes one line per decode step of a DFlash request to the file named by
+/// `SKIPPY_DFLASH_TRACE`, for profiling: where each step started on a
+/// process-wide clock, what it drafted and accepted, and what it cost. A
+/// serial step's cost is the gap to the next line. Off unless the variable
+/// is set.
+fn trace_step(line: impl FnOnce() -> String) {
+    use std::io::Write;
+    static TRACE: std::sync::OnceLock<Option<(std::sync::Mutex<std::fs::File>, Instant)>> =
+        std::sync::OnceLock::new();
+    let trace = TRACE.get_or_init(|| {
+        let path = std::env::var_os("SKIPPY_DFLASH_TRACE")?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        Some((std::sync::Mutex::new(file), Instant::now()))
+    });
+    if let Some((file, started)) = trace
+        && let Ok(mut file) = file.lock()
+    {
+        let _ = writeln!(file, "{} {}", started.elapsed().as_micros(), line());
+    }
+}
+
 /// Request-local DFlash bounds and counters.
 pub(super) struct DFlashDecodeState {
     max_draft_tokens: usize,
@@ -259,6 +284,26 @@ pub(super) fn dflash_block_limit(max_draft_tokens: usize, remaining_tokens: usiz
     max_draft_tokens.min(remaining_tokens.saturating_sub(1))
 }
 
+/// Whether a request learns its draft's block length from the blocks it gets.
+/// `SKIPPY_DFLASH_LEARN_BLOCK=0` keeps asking for as many drafts as the batch
+/// holds.
+fn learn_block_limit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SKIPPY_DFLASH_LEARN_BLOCK").ok().as_deref() != Some("0"))
+}
+
+/// The most drafts worth asking for after a draft answered a request for
+/// `asked` tokens with `drafted`. A draft fills at most its trained block, so
+/// a shorter block than asked for is its limit: asking for more only makes
+/// the block chooser weigh lengths that never run.
+fn learned_block_limit(max_draft_tokens: usize, asked: usize, drafted: usize) -> usize {
+    if drafted > 0 && drafted < asked {
+        max_draft_tokens.min(drafted)
+    } else {
+        max_draft_tokens
+    }
+}
+
 fn record_window(
     stats: &mut InferenceSpeculativeStats,
     draft_tokens: usize,
@@ -317,6 +362,7 @@ impl StageOpenAiBackend {
                     runtime.dflash_hold_ingest(&scheduler_session_id, hold_ingest);
                     Ok(batch_size)
                 })?;
+        trace_step(|| format!("request prompt_tokens={}", request.prompt_token_ids.len()));
         Ok(dflash.capped_to_batch(batch_size))
     }
 
@@ -343,6 +389,7 @@ impl StageOpenAiBackend {
         // The adaptive choosers already weigh misses against serial steps.
         if dflash.adaptive.is_none() && dflash.rows.is_none() && dflash.backoff.take_serial_token()
         {
+            trace_step(|| format!("serial backoff n={}", state.decoded_tokens));
             return Ok(DFlashSpanProgress::NotUsed);
         }
         let max_draft_tokens = dflash.max_draft_tokens;
@@ -353,6 +400,7 @@ impl StageOpenAiBackend {
         }
         // A block is drafted whole or not at all; its window is sized below.
         if limit == 0 || dflash.rows.as_mut().is_some_and(|rows| !rows.wants_draft()) {
+            trace_step(|| format!("serial chosen n={}", state.decoded_tokens));
             return Ok(DFlashSpanProgress::NotUsed);
         }
         let propose_started = Instant::now();
@@ -374,6 +422,11 @@ impl StageOpenAiBackend {
                     .as_ref()
                     .is_some_and(|proposal| !proposal.tokens.is_empty()),
             );
+            if let Some(drafted) = proposal.as_ref().map(|proposal| proposal.tokens.len())
+                && learn_block_limit_enabled()
+            {
+                dflash.max_draft_tokens = learned_block_limit(max_draft_tokens, limit, drafted);
+            }
             if let (Some(rows), Some(proposal)) = (dflash.rows.as_mut(), proposal.as_ref()) {
                 rows.drafted(draft_micros);
                 let chosen = rows.rows_for(&proposal.confidences, proposal.tokens.len());
@@ -381,11 +434,23 @@ impl StageOpenAiBackend {
             }
         }
         let Some(mut proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty()) else {
+            trace_step(|| {
+                format!(
+                    "serial no-draft n={} draft_us={draft_micros:.0}",
+                    state.decoded_tokens
+                )
+            });
             return Ok(DFlashSpanProgress::NotUsed);
         };
         if let Some(drafts) = verify_drafts {
             // No draft is worth a row: this token is a plain step.
             if drafts == 0 {
+                trace_step(|| {
+                    format!(
+                        "serial no-rows n={} draft_us={draft_micros:.0}",
+                        state.decoded_tokens
+                    )
+                });
                 return Ok(DFlashSpanProgress::NotUsed);
             }
             proposal.tokens.truncate(drafts);
@@ -435,6 +500,17 @@ impl StageOpenAiBackend {
                 &execution,
             );
             dflash.backoff.record_window(accepted);
+            trace_step(|| {
+                format!(
+                    "window n={} pos={base_position} asked={limit} drafts={} accepted={accepted} committed={} draft_us={draft_micros:.0} verify_us={} repair_us={} span_us={}",
+                    state.decoded_tokens,
+                    proposal.tokens.len(),
+                    execution.committed_tokens.len(),
+                    execution.verification_elapsed_us,
+                    execution.repair_elapsed_us,
+                    propose_started.elapsed().as_micros(),
+                )
+            });
             if let Some(adaptive) = dflash.adaptive.as_mut() {
                 adaptive.record(
                     verify_inputs.len(),
@@ -542,6 +618,18 @@ mod tests {
         assert_eq!(dflash_block_limit(15, 4), 3);
         assert_eq!(dflash_block_limit(15, 1), 0);
         assert_eq!(dflash_block_limit(15, 0), 0);
+    }
+
+    #[test]
+    fn a_shorter_block_than_asked_for_becomes_the_limit() {
+        // The batch allows 2047 drafts; the draft's block holds 7.
+        assert_eq!(learned_block_limit(2047, 254, 7), 7);
+        // A full answer, or none at all, says nothing about the draft's limit.
+        assert_eq!(learned_block_limit(7, 7, 7), 7);
+        assert_eq!(learned_block_limit(2047, 4, 4), 2047);
+        assert_eq!(learned_block_limit(2047, 254, 0), 2047);
+        // The limit only ever tightens.
+        assert_eq!(learned_block_limit(5, 5, 3), 3);
     }
 
     #[test]
