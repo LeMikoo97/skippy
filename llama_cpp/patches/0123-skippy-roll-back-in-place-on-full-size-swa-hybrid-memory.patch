@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 17:38:42 +1100
+Subject: [PATCH] skippy: roll back verify windows in place on hybrid ISWA
+ memory with a full-size SWA cache
+
+The in-place rule refused every llama_memory_hybrid_iswa because a sliding
+window drops rows the rollback point still sees. With a full-size SWA cache
+no row slides out, so such memory now rolls back in place like any recurrent
+memory. Inkling 2 Mini speculative verify then needs no host checkpoint and
+no replay decode on trim (28 ms a window before).
+---
+ src/skippy/activation.cpp | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
+index 885b602e9..23d91dfdc 100644
+--- a/src/skippy/activation.cpp
++++ b/src/skippy/activation.cpp
+@@ -91,14 +91,26 @@ bool skippy_memory_needs_verify_checkpoint(llama_memory_t memory) {
+ // the recurrent state through the snapshots, but the SWA cache can only be
+ // serialized as it stands at the window's end, which omits the rows that
+ // slid out of the window and are still visible from the rollback point.
+-// Such memory takes its host checkpoint before the window decodes instead.
++// Such memory takes its host checkpoint before the window decodes instead,
++// unless its SWA cache is full-size: then no row slides out, the cache as it
++// stands holds every row the rollback point sees, and the window rolls back in
++// place like any recurrent memory (no checkpoint, no replay on trim).
++static bool skippy_swa_cache_is_full_size(llama_memory_hybrid_iswa * memory) {
++    const llama_kv_cache_iswa * attn = memory->get_mem_attn();
++    if (attn == nullptr || attn->get_base() == nullptr || attn->get_swa() == nullptr) {
++        return false;
++    }
++    return attn->get_swa()->get_size() >= attn->get_base()->get_size();
++}
++
+ bool skippy_verify_window_can_roll_back_in_place(
+         const skippy_session * session,
+         size_t token_count) {
+     if (session == nullptr || session->ctx == nullptr) {
+         return false;
+     }
+-    if (dynamic_cast<llama_memory_hybrid_iswa *>(session->ctx->get_memory()) != nullptr) {
++    if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(session->ctx->get_memory());
++            hybrid != nullptr && !skippy_swa_cache_is_full_size(hybrid)) {
+         return false;
+     }
+     const uint32_t n_rs_seq = session->ctx->get_cparams().n_rs_seq;
+-- 
+2.54.0 (Apple Git-157)
+
