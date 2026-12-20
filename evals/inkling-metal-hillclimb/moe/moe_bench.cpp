@@ -5,6 +5,8 @@
 // so that the experts of a visit are not in the system cache.
 //   moe-bench ROUTES.txt[.gz] [layers=8] [batches=32] [reps=5] [warmup=3]
 // Prints MOE_BENCH lines: ms per graph (all 48 visits) median / mean over reps x batches.
+// MOE_BENCH_ARMS="A:;B:NAME=1,OTHER=2;..." runs the arms interleaved graph by graph (the order rotating every batch), for
+// switches the backend reads at encode time, and prints one MOE_BENCH line per arm with the median ratio to the first arm.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -18,6 +20,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <map>
 #include <vector>
 
 static const int N_EMBD = 2304, N_FF = 1152, N_EXPERT = 128;
@@ -134,6 +137,33 @@ int main(int argc, char ** argv) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (auto & f : xin) f = nd(rng);
 
+    struct arm { std::string name; std::vector<std::pair<std::string, std::string>> env; std::vector<double> ms; double cs = 0; };
+    std::vector<arm> arms;
+    {
+        const char * spec = getenv("MOE_BENCH_ARMS");
+        std::string sp = spec ? spec : "default:";
+        size_t p = 0;
+        while (p <= sp.size()) {
+            size_t q = sp.find(';', p); if (q == std::string::npos) q = sp.size();
+            std::string a = sp.substr(p, q - p); p = q + 1;
+            if (a.empty()) continue;
+            arm ar; size_t c = a.find(':'); ar.name = a.substr(0, c);
+            std::string rest = c == std::string::npos ? "" : a.substr(c + 1);
+            size_t r = 0;
+            while (r < rest.size()) {
+                size_t e = rest.find(',', r); if (e == std::string::npos) e = rest.size();
+                std::string kv = rest.substr(r, e - r); r = e + 1;
+                size_t eq = kv.find('=');
+                if (eq != std::string::npos) ar.env.push_back({kv.substr(0, eq), kv.substr(eq + 1)});
+            }
+            arms.push_back(ar);
+        }
+    }
+    auto use_arm = [&](const arm & a) {
+        for (auto & o : arms) for (auto & kv : o.env) unsetenv(kv.first.c_str());
+        for (auto & kv : a.env) setenv(kv.first.c_str(), kv.second.c_str(), 1);
+    };
+
     auto run = [&](const std::vector<int32_t> & b) {
         for (int v = 0; v < visits; v++) ggml_backend_tensor_set(ids[v], b.data() + v*k*used, 0, sizeof(int32_t)*k*used);
         ggml_backend_tensor_set(x0, xin.data(), 0, sizeof(float)*xin.size());
@@ -141,18 +171,31 @@ int main(int argc, char ** argv) {
         ggml_backend_graph_compute(be, gf);
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     };
-    for (int w = 0; w < warmup; w++) run(batches[w % batches.size()]);
-    std::vector<double> ms;
-    for (int r = 0; r < reps; r++) for (auto & b : batches) ms.push_back(run(b));
+    for (auto & a : arms) { use_arm(a); for (int w = 0; w < warmup; w++) run(batches[w % batches.size()]); }
+    const size_t na = arms.size();
+    std::vector<std::vector<double>> ratio(na);
+    size_t it = 0;
+    for (int r = 0; r < reps; r++) for (auto & b : batches) {
+        std::vector<double> t(na);
+        for (size_t j = 0; j < na; j++) { const size_t i = (j + it) % na; use_arm(arms[i]); t[i] = run(b); arms[i].ms.push_back(t[i]); }
+        for (size_t i = 0; i < na; i++) ratio[i].push_back(t[i]/t[0]);
+        it++;
+    }
     // a checksum of the last output, so that an arm that breaks the result shows up
-    std::vector<float> out(N_EMBD*k);
-    run(batches[0]);
-    ggml_backend_tensor_get(x, out.data(), 0, sizeof(float)*out.size());
-    double cs = 0; for (size_t i = 0; i < out.size(); i++) cs += std::isfinite(out[i]) ? out[i]*std::sin(0.37*(double) i) : 1e9;
-    std::sort(ms.begin(), ms.end());
-    double mean = 0; for (double m : ms) mean += m; mean /= ms.size();
-    printf("MOE_BENCH kind=%s k=%d batches=%zu union=%.2f layers=%d reps=%d ms_median=%.3f ms_mean=%.3f ms_p10=%.3f ms_p90=%.3f checksum=%.4f\n",
-        kind, k, batches.size(), uni, n_layers, reps, ms[ms.size()/2], mean, ms[ms.size()/10], ms[(ms.size()*9)/10], cs);
+    for (auto & a : arms) {
+        use_arm(a);
+        std::vector<float> out(N_EMBD*k);
+        run(batches[0]);
+        ggml_backend_tensor_get(x, out.data(), 0, sizeof(float)*out.size());
+        for (size_t i = 0; i < out.size(); i++) a.cs += std::isfinite(out[i]) ? out[i]*std::sin(0.37*(double) i) : 1e9;
+    }
+    for (size_t i = 0; i < na; i++) {
+        auto & a = arms[i]; auto ms = a.ms; auto rr = ratio[i];
+        std::sort(ms.begin(), ms.end()); std::sort(rr.begin(), rr.end());
+        double mean = 0; for (double m : ms) mean += m; mean /= ms.size();
+        printf("MOE_BENCH arm=%s kind=%s k=%d batches=%zu union=%.2f layers=%d reps=%d ms_median=%.3f ms_mean=%.3f ms_p10=%.3f ms_p90=%.3f ratio_median=%.4f checksum=%.4f\n",
+            a.name.c_str(), kind, k, batches.size(), uni, n_layers, reps, ms[ms.size()/2], mean, ms[ms.size()/10], ms[(ms.size()*9)/10], rr[rr.size()/2], a.cs);
+    }
 
     ggml_gallocr_free(ga); ggml_free(gctx); ggml_backend_buffer_free(wbuf); ggml_free(wctx); ggml_backend_free(be);
     return 0;

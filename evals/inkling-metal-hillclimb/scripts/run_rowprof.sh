@@ -35,10 +35,12 @@ if [[ "${ROWPROF_MOE:-0}" == 1 ]]; then
   r=0
   while [[ $r -lt "${ROWPROF_MOE_ROUNDS:-3}" ]]; do
     r=$((r + 1))
-    for arm in $ARMS; do
-      e="$(arm_env $arm)"
+    # ROWPROF_MOE_ARMS (the MOE_BENCH_ARMS of moe_bench.cpp, no spaces): arms interleaved graph by graph in one process
+    MARMS="$ARMS"; [[ -n "${ROWPROF_MOE_ARMS:-}" ]] && MARMS=X
+    for arm in $MARMS; do
+      if [[ $arm == X ]]; then e="MOE_BENCH_ARMS=$ROWPROF_MOE_ARMS"; else e="$(arm_env $arm)"; fi
       for rt in ${ROWPROF_MOE_ROUTES:-real-k3 real-k4 real-k6 real-k8 bench-k8}; do
-        env $e "$MB" "$HERE/../data/moe-routes-$rt.txt.gz" ${ROWPROF_MOE_ARGS:-} 2>>"$OUT/moe-bench.err" | sed "s/^MOE_BENCH /MOE_BENCH round=$r arm=$arm routes=$rt /"
+        env $e "$MB" "$HERE/../data/moe-routes-$rt.txt.gz" ${ROWPROF_MOE_ARGS:-} 2>>"$OUT/moe-bench.err" | sed "s/^MOE_BENCH /MOE_BENCH round=$r parm=$arm routes=$rt /"
       done
     done
   done
