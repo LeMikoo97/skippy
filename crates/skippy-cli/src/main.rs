@@ -158,6 +158,10 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
         runtime::prepare_native_runtime(&native_options, automatic_runtime).await?;
     }
     let startup_receipt = native_logs.startup_receipt();
+    // The serve path loads the native runtime later, inside `serve`; keep a handle so the log
+    // callbacks can be installed once that load has happened.
+    #[cfg(feature = "dynamic-native-runtime")]
+    let native_logs_for_serve = native_logs.clone();
     skippy_runtime::logging::set_native_log_sink(native_logs);
     match cli.command {
         Command::Doctor { device_inventory } => runtime::doctor(&native_options, device_inventory),
@@ -186,6 +190,11 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
                 #[cfg(feature = "dynamic-native-runtime")]
                 if needs_native_runtime {
                     runtime::prepare_native_runtime(&native_options, automatic_runtime).await?;
+                    // Installing the sink before the native libraries are loaded does nothing:
+                    // the callbacks can only be set on a loaded library. Install again now that
+                    // serving has loaded it, so native logs reach the diagnostic buffer and the
+                    // startup receipt instead of going raw to stderr.
+                    skippy_runtime::logging::set_native_log_sink(native_logs_for_serve);
                 }
                 Ok(())
             };
