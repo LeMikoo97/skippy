@@ -5,33 +5,253 @@ Subject: [PATCH] skippy: roll back verify windows in place on hybrid ISWA
  memory with a full-size SWA cache
 
 The in-place rule refused every llama_memory_hybrid_iswa because a sliding
-window drops rows the rollback point still sees. With a full-size SWA cache
-no row slides out, so such memory now rolls back in place like any recurrent
-memory. Inkling 2 Mini speculative verify then needs no host checkpoint and
-no replay decode on trim (28 ms a window before).
----
- src/skippy/activation.cpp | 16 ++++++++++++++--
- 1 file changed, 14 insertions(+), 2 deletions(-)
+window hands the cells of rows that slid out to new tokens, and the rollback
+point still sees those rows. A full-size SWA cache has a cell for every
+position, so such memory now rolls back in place like any recurrent memory:
+speculative verify takes no host checkpoint and replays nothing on trim.
 
+The cache is asked whether it is full-size (llama_kv_cache_iswa::get_swa_full).
+Its size does not tell: a windowed SWA cache is padded to 256 cells and comes
+out as large as a small base cache.
+
+A full-size cache still hands a slid-out row's cell to another token when the
+search for free cells reaches it, which a second sequence of a shared cache
+does. A window held in place decodes past its rollback point, so rows the
+rollback point attends to count as slid out while the window is open.
+llama_kv_cache::swa_hold pins a sequence's window to its rollback point for
+that time, and find_slot leaves the rows seen from there in their cells.
+
+When a pipelined decode settles an in-place window into a host checkpoint, the
+SWA cache serialized as it stands at the window's end leaves out the rows that
+slid past its last row. The hold stays instead: the partial state of a held
+sequence carries no SWA rows, the rows stay in their cells until the
+checkpoint and those taken behind it are retired or restored, and a restore
+trims the rejected rows and replays into the cells they leave.
+
+The rollback test runs lfm2 and inkling2 over a windowed SWA cache (every
+window checkpointed) and over a full-size one, where the state after each
+rollback equals, byte for byte, a decode of the accepted prefix alone: with
+windows resolved one at a time, with pipelined pairs through the settled
+checkpoint, past the sliding-window edge, and beside a second sequence that
+decodes into the neighbouring cells.
+---
+ src/CMakeLists.txt                   |  11 +
+ src/llama-kv-cache-iswa.cpp          |   6 +-
+ src/llama-kv-cache-iswa.h            |   6 +
+ src/llama-kv-cache.cpp               |  40 +++
+ src/llama-kv-cache.h                 |  18 ++
+ src/skippy/activation.cpp            |  42 +++-
+ src/skippy/runtime_types.h           |   4 +
+ src/skippy/state.cpp                 |   6 +-
+ src/skippy/tests/verify_rollback.cpp | 359 +++++++++++++++++++++++++--
+ src/skippy/verify_window.cpp         |  80 +++++-
+ src/skippy/verify_window.h           |  13 +-
+ 11 files changed, 546 insertions(+), 39 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5d5d8a749..dabfe8b54 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -448,6 +448,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
+         set_tests_properties(skippy_verify_rollback_${arch} PROPERTIES
+             FIXTURES_REQUIRED verify-rollback-${arch})
+     endfunction()
++    # lfm2 and inkling2 slide their attention window. Over a windowed SWA cache
++    # they checkpoint every window; over a full-size one they roll back in place.
++    function(add_skippy_verify_rollback_full_size_window arch fixture)
++        add_test(NAME skippy_verify_rollback_${arch}_full-size-window COMMAND skippy-verify-rollback
++            "${CMAKE_CURRENT_BINARY_DIR}/verify-rollback-models/${arch}/${fixture}" full-size-window)
++        set_tests_properties(skippy_verify_rollback_${arch}_full-size-window PROPERTIES
++            FIXTURES_REQUIRED verify-rollback-${arch})
++    endfunction()
++    add_skippy_verify_rollback_full_size_window(lfm2 lfm2-dense.gguf)
++    add_skippy_verify_rollback_test(inkling2 inkling2-moe.gguf sliding-window)
++    add_skippy_verify_rollback_full_size_window(inkling2 inkling2-moe.gguf)
+     add_skippy_verify_rollback_test(qwen4exp qwen4exp-moe.gguf)
+     # lfm2's fixture slides its attention window, so it checkpoints every window.
+     add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e0165..216901185 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -47,7 +47,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) : unified(unified) {
++    const  layer_share_cb & share) : unified(unified), swa_full(swa_full) {
+ 
+     // chain filters
+     const layer_filter_cb filter_base = [&](int32_t il) {
+@@ -272,6 +272,10 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
+     return kv_swa.get();
+ }
+ 
++bool llama_kv_cache_iswa::get_swa_full() const {
++    return swa_full;
++}
++
+ //
+ // llama_kv_cache_iswa_context
+ //
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 65aba2af7..8e1215dcb 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -90,8 +90,14 @@ public:
+     llama_kv_cache * get_base() const;
+     llama_kv_cache * get_swa () const;
+ 
++    // whether the SWA cache was created full-size. A windowed SWA cache is
++    // padded and can come out as large as a small base cache, so the sizes
++    // alone leave the two apart.
++    bool get_swa_full() const;
++
+ private:
+     const bool unified;
++    const bool swa_full;
+ 
+     std::unique_ptr<llama_kv_cache> kv_base;
+     std::unique_ptr<llama_kv_cache> kv_swa;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 741c65b0b..1b401b24a 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -555,6 +555,7 @@ void llama_kv_cache::clear(bool data) {
+         v_cells[s].reset();
+         v_heads[s] = 0;
+     }
++    std::fill(swa_holds.begin(), swa_holds.end(), -1);
+ 
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+@@ -566,6 +567,36 @@ void llama_kv_cache::clear(bool data) {
+     release_free_chunks();
+ }
+ 
++void llama_kv_cache::swa_hold(llama_seq_id seq_id, llama_pos pos) {
++    if (other) {
++        other->swa_hold(seq_id, pos);
++        return;
++    }
++    if (seq_id < 0) {
++        return;
++    }
++    if ((size_t) seq_id >= swa_holds.size()) {
++        if (pos < 0) {
++            return;
++        }
++        swa_holds.resize((size_t) seq_id + 1, -1);
++    }
++    swa_holds[seq_id] = pos < 0 ? -1 : pos;
++}
++
++llama_pos llama_kv_cache::swa_hold_pos(llama_seq_id seq_id) const {
++    // a cache that shares its cells follows the holds of their owner
++    if (other) {
++        return other->swa_hold_pos(seq_id);
++    }
++    return seq_id >= 0 && (size_t) seq_id < swa_holds.size() ? swa_holds[seq_id] : -1;
++}
++
++bool llama_kv_cache::swa_row_is_held(const llama_kv_cells & cells, uint32_t idx) const {
++    const llama_pos hold = swa_hold_pos(cells.seq_get(idx));
++    return hold >= 0 && !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(idx), hold);
++}
++
+ void llama_kv_cache::clear_cells_through(uint32_t cell) {
+     if (!clear_lazily || cell < cells_cleared) {
+         return;
+@@ -1502,6 +1533,11 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+                             can_use = true;
+                         }
+                     }
++
++                    // a sequence that may still roll back keeps the rows its rollback point sees
++                    if (can_use && swa_row_is_held(cells, idx)) {
++                        can_use = false;
++                    }
+                 }
+ 
+                 if (can_use) {
+@@ -4064,6 +4100,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+             add_cell = add_cell && !cells.is_empty(i);
+             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
+ 
++            // a held sequence keeps its rows in the cache: its partial state carries none, and
++            // restoring it leaves them where they are
++            add_cell = add_cell && !((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_hold_pos(seq_id) >= 0);
++
+             // check the cell is not SWA-masked
+             if (add_cell && seq_id != -1) {
+                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 1be118c4d..42058f537 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -173,6 +173,17 @@ public:
+     uint64_t get_used_cells() const;
+     uint32_t get_n_swa() const { return n_swa; }
+ 
++    // skippy verify windows: while a sequence may still roll back to end just
++    // before `pos`, its sliding-window rows are judged as seen from there. A
++    // row the rollback point still attends to is then not handed to another
++    // token, however far the sequence has decoded since. The rows stay in
++    // their cells, so a partial state of the sequence written meanwhile
++    // carries none of them and restoring it leaves the cells as they are:
++    // seq_rm of the rejected rows completes the rollback.
++    // A negative `pos` releases the sequence.
++    void swa_hold(llama_seq_id seq_id, llama_pos pos);
++    llama_pos swa_hold_pos(llama_seq_id seq_id) const;
++
+     bool get_has_shift() const;
+ 
+     ggml_type type_k() const;
+@@ -404,6 +415,13 @@ private:
+     // SWA
+     const uint32_t n_swa = 0;
+ 
++    // per sequence: the position swa_hold() pins the sliding window to, or -1
++    std::vector<llama_pos> swa_holds;
++
++    // whether the one sequence of the cell is held and its rollback point
++    // still attends to the cell's row
++    bool swa_row_is_held(const llama_kv_cells & cells, uint32_t idx) const;
++
+     const bool is_indexer = false;
+ 
+     // env: LLAMA_ATTN_ROT_DISABLE
 diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
-index 885b602e9..23d91dfdc 100644
+index 885b602e9..27a9242e6 100644
 --- a/src/skippy/activation.cpp
 +++ b/src/skippy/activation.cpp
-@@ -91,14 +91,26 @@ bool skippy_memory_needs_verify_checkpoint(llama_memory_t memory) {
- // the recurrent state through the snapshots, but the SWA cache can only be
- // serialized as it stands at the window's end, which omits the rows that
- // slid out of the window and are still visible from the rollback point.
+@@ -86,19 +86,33 @@ bool skippy_memory_needs_verify_checkpoint(llama_memory_t memory) {
+ // of pipelined verification, where the next window decodes before this one is
+ // resolved; see skippy_checkpoint_verify_window.
+ //
+-// Sliding-window attention rules it out. When a pipelined decode lands on an
+-// in-place window, the window is settled into a host checkpoint that rewinds
+-// the recurrent state through the snapshots, but the SWA cache can only be
+-// serialized as it stands at the window's end, which omits the rows that
+-// slid out of the window and are still visible from the rollback point.
 -// Such memory takes its host checkpoint before the window decodes instead.
-+// Such memory takes its host checkpoint before the window decodes instead,
-+// unless its SWA cache is full-size: then no row slides out, the cache as it
-+// stands holds every row the rollback point sees, and the window rolls back in
-+// place like any recurrent memory (no checkpoint, no replay on trim).
++// Sliding-window attention needs a full-size SWA cache for it. A windowed
++// cache hands the cells of rows that slid out of the window to the window's
++// own tokens, and those rows are still visible from the rollback point, so
++// such memory takes its host checkpoint before the window decodes instead.
++// The cache reports the setting itself, because a windowed cache is padded
++// and comes out as large as a small base cache.
++//
++// A full-size cache has a cell for every position. While the window is open,
++// skippy_refresh_verify_window_hold keeps the rows its rollback point attends
++// to in their cells: the cache hands none of them to another token. The
++// window then rolls back in place like any recurrent memory (no checkpoint,
++// no replay on trim). When a pipelined decode settles it into a host
++// checkpoint the rows stay held, because the cache serialized as it stands at
++// the window's end leaves out the ones that slid past the last row.
 +static bool skippy_swa_cache_is_full_size(llama_memory_hybrid_iswa * memory) {
 +    const llama_kv_cache_iswa * attn = memory->get_mem_attn();
-+    if (attn == nullptr || attn->get_base() == nullptr || attn->get_swa() == nullptr) {
-+        return false;
-+    }
-+    return attn->get_swa()->get_size() >= attn->get_base()->get_size();
++    return attn != nullptr && attn->get_swa() != nullptr && attn->get_swa_full();
 +}
 +
  bool skippy_verify_window_can_roll_back_in_place(
@@ -46,6 +266,740 @@ index 885b602e9..23d91dfdc 100644
          return false;
      }
      const uint32_t n_rs_seq = session->ctx->get_cparams().n_rs_seq;
+@@ -127,7 +141,7 @@ enum skippy_status skippy_checkpoint_verify_window(
+     // A recorded window that never decoded is gone; one that did must stop
+     // depending on snapshots this window is about to overwrite.
+     if (session->inplace_verify_window.valid && session->n_past == session->inplace_verify_window.token_start) {
+-        session->inplace_verify_window.valid = false;
++        skippy_release_inplace_verify_window(session);
+     }
+     // Only a window opened with nothing else outstanding may roll back in
+     // place. Otherwise windows are pipelined: a trim may land in an earlier
+@@ -146,6 +160,7 @@ enum skippy_status skippy_checkpoint_verify_window(
+                 token_count,
+                 input_desc,
+                 input_payload);
++        skippy_refresh_verify_window_hold(session);
+         // Counted once it resolves: a pipelined decode may still move it
+         // into a host checkpoint.
+         return skippy_success(out_error);
+@@ -156,7 +171,7 @@ enum skippy_status skippy_checkpoint_verify_window(
+     }
+     session->ctx->synchronize();
+     skippy_verify_checkpoint checkpoint = skippy_acquire_verify_checkpoint(session);
+-    status = skippy_copy_verify_state(session, checkpoint.state, out_error);
++    status = skippy_copy_verify_state(session, checkpoint, out_error);
+     if (status != SKIPPY_STATUS_OK) {
+         skippy_recycle_verify_checkpoint(session, std::move(checkpoint));
+         return status;
+@@ -980,6 +995,15 @@ enum skippy_status skippy_restore_verify_prefix(
+     if (checkpoint == nullptr) {
+         return skippy_success(out_error);
+     }
++    // The checkpoint left its sliding-window rows in the cache, which must
++    // still hold them.
++    if (checkpoint->swa_rows_held && !skippy_verify_window_holds_swa_rows(session)) {
++        return skippy_fail_verify_restore(
++                session,
++                SKIPPY_STATUS_RUNTIME_ERROR,
++                "verify-window checkpoint lost its sliding-window rows",
++                out_error);
++    }
+ 
+     const size_t read = llama_state_seq_set_data_ext(
+             session->ctx,
+diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
+index 69fe501db..41fdc3899 100644
+--- a/src/skippy/runtime_types.h
++++ b/src/skippy/runtime_types.h
+@@ -172,6 +172,10 @@ struct skippy_verify_checkpoint {
+     // rollback snapshots holds 1, so it restores to token_start + 1 and
+     // replays only the accepted rows after that.
+     size_t state_offset = 0;
++    // The sliding-window rows of this checkpoint were left in their cells,
++    // held there until the checkpoint is retired or restored; `state` carries
++    // the recurrent state alone.
++    bool swa_rows_held = false;
+     std::vector<uint8_t> state;
+     std::vector<llama_token> token_ids;
+     bool has_activation_input = false;
+diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
+index a36c31925..cc15d58a4 100644
+--- a/src/skippy/state.cpp
++++ b/src/skippy/state.cpp
+@@ -3,6 +3,7 @@
+ #include "skippy/errors.h"
+ #include "skippy/runtime_support.h"
+ #include "skippy/runtime_types.h"
++#include "skippy/verify_window.h"
+ #include "skippy-verify-checkpoint.h"
+ 
+ #include "llama-kv-cache.h"
+@@ -648,7 +649,7 @@ enum skippy_status skippy_retire_verify_checkpoint(
+     skippy_verify_checkpoint & inplace = session->inplace_verify_window;
+     if (inplace.valid && static_cast<uint64_t>(inplace.token_start) == token_start &&
+             inplace.token_count == token_count) {
+-        inplace.valid = false;
++        skippy_release_inplace_verify_window(session);
+         ++session->verify_windows_in_place;
+         return skippy_success(out_error);
+     }
+@@ -658,6 +659,7 @@ enum skippy_status skippy_retire_verify_checkpoint(
+         if (session->verify_checkpoint_pool.size() < 2) {
+             session->verify_checkpoint_pool.push_back(std::move(retired));
+         }
++        skippy_refresh_verify_window_hold(session);
+         return skippy_success(out_error);
+     }
+     // A window that could roll back in place may have taken no checkpoint
+@@ -714,7 +716,7 @@ enum skippy_status skippy_trim_session(
+         // The window resolves here, held in place to the end.
+         ++session->verify_windows_in_place;
+     }
+-    session->inplace_verify_window.valid = false;
++    skippy_release_inplace_verify_window(session);
+     bool restored_verify_prefix = false;
+     enum skippy_status status = skippy_restore_verify_prefix(
+             session,
+diff --git a/src/skippy/tests/verify_rollback.cpp b/src/skippy/tests/verify_rollback.cpp
+index f479a8e4e..0f683b21f 100644
+--- a/src/skippy/tests/verify_rollback.cpp
++++ b/src/skippy/tests/verify_rollback.cpp
+@@ -3,11 +3,22 @@
+ // place through the recurrent rollback snapshots or through a host checkpoint,
+ // and when windows are pipelined: the next window decodes before the previous
+ // one is resolved, and a rejection then lands in the earlier window.
++//
++// Hybrid memory with sliding-window attention rolls back in place only on a
++// full-size SWA cache. There the state after every rollback must equal, byte
++// for byte, the state of a session that decoded the accepted prefix alone,
++// with windows that start before and end past the sliding-window edge.
+ #include "skippy.h"
+ #include "log_gate.h"
+ static const skippy::log_gate::installer skippy_log_gate_installer{};
++#include "../runtime_support.h"
+ #include "../runtime_types.h"
+ 
++#include "llama-context.h"
++#include "llama-kv-cache-iswa.h"
++#include "llama-memory-hybrid-iswa.h"
++#include "llama-model.h"
++
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -19,6 +30,8 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
+ 
+ namespace {
+ 
++void release(skippy_model * model);
++
+ constexpr size_t WINDOW = 5;
+ constexpr size_t GENERATED = 48;
+ // Proposal index rejected in successive windows; -1 accepts every row.
+@@ -32,11 +45,13 @@ void ok(skippy_status status, skippy_error * error) {
+     skippy_error_free(error);
+ }
+ 
+-skippy_model * open(const char * path, uint32_t rollback_tokens) {
++skippy_model * open(const char * path, uint32_t rollback_tokens, int32_t swa_full, int32_t lanes = 1) {
+     auto config = skippy_runtime_config_default();
+     config.selected_backend_device = "CPU";
+     config.ctx_size = 256;
+     config.recurrent_rollback_tokens = rollback_tokens;
++    config.swa_full = swa_full;
++    config.lane_count = lanes;
+     skippy_model * model = nullptr;
+     skippy_error * error = nullptr;
+     ok(skippy_model_open(path, &config, &model, &error), error);
+@@ -72,24 +87,37 @@ size_t partial_state_size(skippy_session * session) {
+     return llama_state_seq_get_size_ext(session->ctx, session->seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+ }
+ 
++// Every byte of the session's sequence state: recurrent state, the attention
++// rows and the sliding-window rows still visible from its last position.
++std::vector<uint8_t> full_state(skippy_session * session) {
++    std::vector<uint8_t> state(llama_state_seq_get_size_ext(session->ctx, session->seq_id, 0));
++    CHECK(!state.empty());
++    CHECK(llama_state_seq_get_data_ext(session->ctx, state.data(), state.size(), session->seq_id, 0) == state.size());
++    return state;
++}
++
+ struct Reference {
+     std::vector<llama_token> tokens;
+     // Partial state size after one-at-a-time decoding, by position.
+     std::vector<size_t> state_sizes;
++
++    void record(skippy_session * session) {
++        const size_t position = static_cast<size_t>(session->n_past);
++        state_sizes.resize(position + 1, 0);
++        state_sizes[position] = partial_state_size(session);
++    }
+ };
+ 
+-Reference reference(skippy_model * model) {
++Reference reference(skippy_model * model, size_t generated = GENERATED + 2 * WINDOW) {
+     skippy_session * session = create(model);
+     prefill(session, std::vector<llama_token>(PROMPT.begin(), PROMPT.end() - 1));
+     Reference result;
+-    result.state_sizes.assign(static_cast<size_t>(session->n_past) + 1, 0);
+-    result.state_sizes[static_cast<size_t>(session->n_past)] = partial_state_size(session);
++    result.record(session);
+     llama_token current = PROMPT.back();
+-    while (result.tokens.size() < GENERATED + 2 * WINDOW) {
++    while (result.tokens.size() < generated) {
+         current = decode(session, current);
+         result.tokens.push_back(current);
+-        result.state_sizes.resize(static_cast<size_t>(session->n_past) + 1, 0);
+-        result.state_sizes[static_cast<size_t>(session->n_past)] = partial_state_size(session);
++        result.record(session);
+     }
+     skippy_error * error = nullptr;
+     ok(skippy_session_free(session, &error), error);
+@@ -110,6 +138,12 @@ void check_rolled_back_state(skippy_session * session, const Reference & expecte
+     }
+ }
+ 
++// The sliding window of the session's SWA cache, 0 without one.
++uint32_t sliding_window(skippy_session * session) {
++    auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(session->ctx->get_memory());
++    return hybrid != nullptr ? hybrid->get_mem_attn()->get_swa()->get_n_swa() : 0;
++}
++
+ // How a rejected window is expected to roll back.
+ enum class Rollback {
+     in_place,      // recurrent rollback snapshots, counted as held in place
+@@ -119,7 +153,8 @@ enum class Rollback {
+     native,
+ };
+ 
+-void speculate(skippy_model * model, const std::vector<llama_token> & expected, Rollback want) {
++void speculate(skippy_model * model, const Reference & reference_run, Rollback want) {
++    const std::vector<llama_token> & expected = reference_run.tokens;
+     skippy_session * session = create(model);
+     prefill(session, std::vector<llama_token>(PROMPT.begin(), PROMPT.end() - 1));
+     const uint64_t prefix = PROMPT.size() - 1;
+@@ -156,6 +191,7 @@ void speculate(skippy_model * model, const std::vector<llama_token> & expected,
+             ok(skippy_retire_verify_checkpoint(session, base, WINDOW, &error), error);
+         } else {
+             ok(skippy_trim_session(session, base + 1 + accepted, &error), error);
++            check_rolled_back_state(session, reference_run);
+         }
+         current = predicted[accepted];
+     }
+@@ -168,7 +204,7 @@ void speculate(skippy_model * model, const std::vector<llama_token> & expected,
+     std::fprintf(stderr, "verify windows: %llu in place, %llu checkpointed\n",
+             static_cast<unsigned long long>(in_place), static_cast<unsigned long long>(checkpointed));
+     switch (want) {
+-        case Rollback::in_place:     CHECK(in_place > 0); break;
++        case Rollback::in_place:     CHECK(in_place > 0 && checkpointed == 0); break;
+         case Rollback::checkpointed: CHECK(checkpointed > 0); break;
+         case Rollback::native:       CHECK(in_place == 0 && checkpointed == 0); break;
+     }
+@@ -349,6 +385,277 @@ void rollback_deeper_than_snapshots_is_refused(skippy_model * model, const std::
+     ok(skippy_session_free(session, &error), error);
+ }
+ 
++// A row's bits may depend on the size of the batch it was decoded in: the
++// CPU kernels here round a row differently in a batch of fewer than four
++// rows. A byte-for-byte comparison therefore keeps every decode on either side
++// at four rows or more: windows of WIDE rows that keep at least five, replays
++// of at least four. Whether that is enough is up to the backend, so each shape
++// is first compared ahead of the sliding-window edge, where a rollback loses
++// no row either way. A difference there turns the byte comparison off and
++// leaves the size and token checks; a difference past the edge fails.
++constexpr size_t WIDE = 8;
++bool batch_size_keeps_bits = true;
++
++bool same_state(skippy_session * session, const std::vector<uint8_t> & want, bool past_edge, const char * what) {
++    if (!batch_size_keeps_bits) {
++        return false;
++    }
++    const std::vector<uint8_t> state = full_state(session);
++    if (state == want) {
++        return true;
++    }
++    if (!past_edge && state.size() == want.size()) {
++        std::fprintf(stderr, "this build rounds rows by batch size (%s at %d): states are compared by size only\n",
++                what, session->n_past);
++        batch_size_keeps_bits = false;
++        return false;
++    }
++    size_t at = 0;
++    while (at < state.size() && at < want.size() && state[at] == want[at]) {
++        ++at;
++    }
++    std::fprintf(stderr, "%s at %d: the state (%zu bytes) differs from a decode of the accepted prefix alone (%zu bytes) at byte %zu\n",
++            what, session->n_past, state.size(), want.size(), at);
++    std::exit(1);
++}
++
++// What a session holds once a window is resolved, decoded without it.
++struct Kept {
++    size_t rows = 0;
++    std::vector<uint8_t> state;
++    size_t partial = 0;
++};
++
++// A session that decodes only the rows each window keeps, each window's as
++// one batch, and never rolls back.
++std::vector<Kept> decode_accepted_prefix(
++        skippy_model * model,
++        const std::vector<llama_token> & expected,
++        const std::vector<int> & rejections) {
++    skippy_session * session = create(model);
++    prefill(session, std::vector<llama_token>(PROMPT.begin(), PROMPT.end() - 1));
++    std::vector<Kept> kept;
++    size_t committed = 0;
++    for (const int reject : rejections) {
++        Kept window;
++        window.rows = reject < 0 ? WIDE : static_cast<size_t>(reject) + 1;
++        CHECK(window.rows >= 5 && committed + WIDE < expected.size());
++        std::vector<llama_token> rows = {committed == 0 ? PROMPT.back() : expected[committed - 1]};
++        for (size_t i = 0; i + 1 < window.rows; ++i) {
++            rows.push_back(expected[committed + i]);
++        }
++        prefill(session, rows);
++        window.state = full_state(session);
++        window.partial = partial_state_size(session);
++        committed += window.rows;
++        kept.push_back(std::move(window));
++    }
++    skippy_error * error = nullptr;
++    ok(skippy_session_free(session, &error), error);
++    return kept;
++}
++
++void check_kept(skippy_session * session, const Kept & kept, bool past_edge, const char * what) {
++    if (partial_state_size(session) != kept.partial) {
++        std::fprintf(stderr, "%s at %d: the partial state is %zu bytes, a decode of the accepted prefix alone holds %zu\n",
++                what, session->n_past, partial_state_size(session), kept.partial);
++        std::exit(1);
++    }
++    same_state(session, kept.state, past_edge, what);
++}
++
++// Rejected proposal by window; -1 accepts every row. The first four windows
++// end at the sliding-window edge of the fixtures and cover every shape the
++// later ones repeat past it.
++const std::vector<int> EXACT_REJECTIONS = {4, 5, 6, -1, 4, 5, 6, -1, 4, 5, 6, -1};
++
++// Windows resolved one at a time, each held in place.
++void exact_state_after_rollback(skippy_model * model, const std::vector<llama_token> & expected) {
++    const auto kept = decode_accepted_prefix(model, expected, EXACT_REJECTIONS);
++    skippy_session * session = create(model);
++    prefill(session, std::vector<llama_token>(PROMPT.begin(), PROMPT.end() - 1));
++    const uint32_t n_swa = sliding_window(session);
++    CHECK(n_swa > 0);
++    size_t committed = 0;
++    size_t rolled_back_past_edge = 0;
++    llama_token current = PROMPT.back();
++    for (size_t step = 0; step < EXACT_REJECTIONS.size(); ++step) {
++        const uint64_t base = static_cast<uint64_t>(session->n_past);
++        // The window's last row no longer sees the oldest one.
++        const bool past_edge = base + WIDE > n_swa;
++        const auto window = window_of(current, expected, committed, WIDE - 1, EXACT_REJECTIONS[step]);
++        const auto predicted = verify(session, window);
++        const size_t accepted = accepted_rows(window, predicted);
++        CHECK(accepted + 1 == kept[step].rows);
++        skippy_error * error = nullptr;
++        if (accepted + 1 == WIDE) {
++            ok(skippy_retire_verify_checkpoint(session, base, WIDE, &error), error);
++        } else {
++            ok(skippy_trim_session(session, base + 1 + accepted, &error), error);
++            rolled_back_past_edge += past_edge;
++        }
++        check_kept(session, kept[step], past_edge, "a window resolved alone");
++        for (size_t i = 0; i <= accepted; ++i) {
++            CHECK(predicted[i] == expected[committed + i]);
++        }
++        committed += accepted + 1;
++        current = predicted[accepted];
++    }
++    CHECK(rolled_back_past_edge >= 4);
++    const RollbackCounts counts = rollback_counts(session);
++    std::fprintf(stderr, "exact verify windows: %llu in place, %llu checkpointed\n",
++            static_cast<unsigned long long>(counts.in_place), static_cast<unsigned long long>(counts.checkpointed));
++    CHECK(counts.checkpointed == 0 && counts.in_place == EXACT_REJECTIONS.size());
++    skippy_error * error = nullptr;
++    ok(skippy_session_free(session, &error), error);
++}
++
++// Pairs of windows where the second decodes before the first is resolved. The
++// first is held in place and settled into a host checkpoint by the second
++// decode; a rejection in it then restores that checkpoint and replays.
++void exact_state_after_pipelined_rollback(skippy_model * model, const std::vector<llama_token> & expected) {
++    const auto kept = decode_accepted_prefix(model, expected, EXACT_REJECTIONS);
++    skippy_session * session = create(model);
++    prefill(session, std::vector<llama_token>(PROMPT.begin(), PROMPT.end() - 1));
++    const uint32_t n_swa = sliding_window(session);
++    CHECK(n_swa > 0);
++    size_t committed = 0;
++    size_t settled_past_edge = 0;
++    llama_token current = PROMPT.back();
++    size_t step = 0;
++    while (step + 1 < EXACT_REJECTIONS.size()) {
++        const int reject = EXACT_REJECTIONS[step];
++        const uint64_t base = static_cast<uint64_t>(session->n_past);
++        const bool past_edge = base + WIDE > n_swa;
++        const auto first = window_of(current, expected, committed, WIDE - 1, reject);
++        // The second window starts at the first one's bonus row and proposes
++        // what follows it; when the first is rejected its rows are discarded.
++        const size_t second_from = committed + WIDE - 1;
++        const int second_reject = reject < 0 ? EXACT_REJECTIONS[step + 1] : -1;
++        const auto second = window_of(expected[second_from], expected, second_from + 1, WIDE - 1, second_reject);
++        const RollbackCounts before = rollback_counts(session);
++        const auto first_predicted = verify(session, first);
++        const auto second_predicted = verify(session, second);
++        const RollbackCounts after = rollback_counts(session);
++        // Both windows end in host checkpoints: the first opened in place and
++        // was settled into one, the second took one before decoding.
++        CHECK(after.in_place == before.in_place && after.checkpointed == before.checkpointed + 2);
++        const size_t first_accepted = accepted_rows(first, first_predicted);
++        CHECK(first_accepted + 1 == kept[step].rows);
++        skippy_error * error = nullptr;
++        if (first_accepted + 1 < WIDE) {
++            ok(skippy_trim_session(session, base + 1 + first_accepted, &error), error);
++            check_kept(session, kept[step], past_edge, "a pipelined pair rejected in its first window");
++            settled_past_edge += past_edge;
++            committed += first_accepted + 1;
++            current = first_predicted[first_accepted];
++            step += 1;
++            continue;
++        }
++        ok(skippy_retire_verify_checkpoint(session, base, WIDE, &error), error);
++        committed += WIDE;
++        CHECK(first_predicted[first_accepted] == second[0]);
++        const size_t second_accepted = accepted_rows(second, second_predicted);
++        CHECK(second_accepted + 1 == kept[step + 1].rows);
++        error = nullptr;
++        if (second_accepted + 1 == WIDE) {
++            ok(skippy_retire_verify_checkpoint(session, base + WIDE, WIDE, &error), error);
++        } else {
++            ok(skippy_trim_session(session, base + WIDE + 1 + second_accepted, &error), error);
++        }
++        // The second window replays its kept rows as the same one batch.
++        check_kept(session, kept[step + 1], true, "a pipelined pair resolved in its second window");
++        committed += second_accepted + 1;
++        current = second_predicted[second_accepted];
++        step += 2;
++    }
++    CHECK(settled_past_edge >= 4);
++    CHECK(decode(session, current) == expected[committed]);
++    // The first window of every pair opened in place.
++    CHECK(skippy_verify_window_can_roll_back_in_place(session, WIDE));
++    skippy_error * error = nullptr;
++    ok(skippy_session_free(session, &error), error);
++}
++
++// Two sessions share one full-size SWA cache. While the first holds a window
++// in place, the second decodes into cells next to rows that have slid out of
++// the window's last position and are still visible from its rollback point.
++// Those rows must survive: the rejected window rolls back onto them.
++void held_rows_survive_another_sequence(const char * path) {
++    skippy_model * model = open(path, WIDE + 2, SKIPPY_TRISTATE_TRUE, 2);
++    const std::vector<llama_token> opening(PROMPT.begin(), PROMPT.end() - 1);
++    constexpr size_t REJECT = 4;
++
++    skippy_session * probe = create(model);
++    const uint32_t n_swa = sliding_window(probe);
++    CHECK(n_swa > 2 * WIDE);
++    skippy_error * error = nullptr;
++    ok(skippy_session_free(probe, &error), error);
++    // The first rows after the opening are the oldest ones the rollback
++    // still sees, and have slid out by the window's last row.
++    const size_t start = opening.size() + n_swa - 6;
++    const size_t alone_rows = start - opening.size();
++    const std::vector<llama_token> expected = reference(model, alone_rows + WIDE).tokens;
++
++    struct Outcome {
++        std::vector<uint8_t> state;
++        size_t partial = 0;
++    };
++    // With `window`, the rows after `start` come from a rejected window the
++    // second session decodes across; without, they are decoded as accepted
++    // and the second session stays as it was.
++    const auto run = [&](bool window) {
++        skippy_session * first = create(model);
++        skippy_session * second = create(model);
++        prefill(first, opening);
++        // The second session's cells sit between the opening and the rest.
++        prefill(second, {2, 11, 6, 8});
++        llama_token current = PROMPT.back();
++        for (size_t i = 0; i < alone_rows; ++i) {
++            current = decode(first, current);
++            CHECK(current == expected[i]);
++        }
++        const auto rows = window_of(current, expected, alone_rows, WIDE - 1, static_cast<int>(REJECT));
++        skippy_error * error = nullptr;
++        if (window) {
++            const auto predicted = verify(first, rows);
++            CHECK(accepted_rows(rows, predicted) == REJECT);
++            // The second session starts over and grows past its old cells,
++            // into the first session's.
++            ok(skippy_session_reset(second, &error), error);
++            prefill(second, {2, 11, 6, 8, 13, 10, 14, 15, 3, 9, 4, 12});
++            error = nullptr;
++            ok(skippy_trim_session(first, start + 1 + REJECT, &error), error);
++            const RollbackCounts counts = rollback_counts(first);
++            CHECK(counts.in_place == 1 && counts.checkpointed == 0);
++        } else {
++            prefill(first, std::vector<llama_token>(rows.begin(), rows.begin() + REJECT + 1));
++        }
++        Outcome outcome;
++        outcome.state = full_state(first);
++        outcome.partial = partial_state_size(first);
++        CHECK(decode(first, expected[alone_rows + REJECT]) == expected[alone_rows + REJECT + 1]);
++        error = nullptr;
++        ok(skippy_session_free(first, &error), error);
++        error = nullptr;
++        ok(skippy_session_free(second, &error), error);
++        return outcome;
++    };
++    const Outcome rolled_back = run(true);
++    const Outcome accepted = run(false);
++    if (rolled_back.partial != accepted.partial) {
++        std::fprintf(stderr, "a window held in place lost sliding-window rows to another sequence: "
++                "partial state %zu bytes, %zu for the accepted prefix alone\n", rolled_back.partial, accepted.partial);
++        std::exit(1);
++    }
++    if (batch_size_keeps_bits && rolled_back.state != accepted.state) {
++        std::fprintf(stderr, "a window held in place beside another sequence left a state that differs "
++                "from a decode of the accepted prefix alone\n");
++        std::exit(1);
++    }
++    release(model);
++}
++
+ void release(skippy_model * model) {
+     skippy_error * error = nullptr;
+     ok(skippy_model_free(model, &error), error);
+@@ -357,17 +664,23 @@ void release(skippy_model * model) {
+ } // namespace
+ 
+ int main(int argc, char ** argv) {
+-    // `sliding-window`: the fixture's attention slides, so no window may roll
+-    // back in place and every one takes a host checkpoint.
++    // `sliding-window`: the fixture's attention slides over a windowed SWA
++    // cache, so no window may roll back in place and every one takes a host
++    // checkpoint.
++    // `full-size-window`: the same attention over a full-size SWA cache, where
++    // every window rolls back in place.
+     // `native-rollback`: the memory rewinds through its own seq_rm.
+-    CHECK(argc == 2 || (argc == 3 && (std::strcmp(argv[2], "sliding-window") == 0 ||
+-                                      std::strcmp(argv[2], "native-rollback") == 0)));
+-    const bool sliding_window = argc == 3 && std::strcmp(argv[2], "sliding-window") == 0;
+-    const bool native_rollback = argc == 3 && std::strcmp(argv[2], "native-rollback") == 0;
+-    skippy_model * deep = open(argv[1], WINDOW + 2);
++    const char * mode = argc == 3 ? argv[2] : "";
++    const bool sliding_window = std::strcmp(mode, "sliding-window") == 0;
++    const bool full_size_window = std::strcmp(mode, "full-size-window") == 0;
++    const bool native_rollback = std::strcmp(mode, "native-rollback") == 0;
++    CHECK(argc == 2 || (argc == 3 && (sliding_window || full_size_window || native_rollback)));
++    const int32_t swa_full = sliding_window ? SKIPPY_TRISTATE_FALSE :
++                             full_size_window ? SKIPPY_TRISTATE_TRUE : SKIPPY_TRISTATE_AUTO;
++    skippy_model * deep = open(argv[1], WINDOW + 2, swa_full);
+     const auto deep_reference = reference(deep);
+     const auto & expected = deep_reference.tokens;
+-    speculate(deep, expected,
++    speculate(deep, deep_reference,
+             native_rollback ? Rollback::native : sliding_window ? Rollback::checkpointed : Rollback::in_place);
+     if (native_rollback) {
+         // Pipelined windows would need a rollback past the last decode.
+@@ -377,16 +690,24 @@ int main(int argc, char ** argv) {
+     }
+     release(deep);
+     // Shallower than a window: every rejected window restores a host checkpoint.
+-    skippy_model * shallow = open(argv[1], 1);
++    skippy_model * shallow = open(argv[1], 1, swa_full);
+     auto shallow_reference = reference(shallow);
+     CHECK(shallow_reference.tokens == expected);
+     if (native_rollback) {
+         // Native rollback has no host checkpoint to fall back on.
+         rollback_deeper_than_snapshots_is_refused(shallow, expected);
+     } else {
+-        speculate(shallow, expected, Rollback::checkpointed);
++        speculate(shallow, shallow_reference, Rollback::checkpointed);
+         speculate_pipelined(shallow, shallow_reference);
+     }
+     release(shallow);
++    if (full_size_window) {
++        skippy_model * wide = open(argv[1], WIDE + 2, swa_full);
++        const auto wide_tokens = reference(wide, (EXACT_REJECTIONS.size() + 1) * WIDE).tokens;
++        exact_state_after_rollback(wide, wide_tokens);
++        exact_state_after_pipelined_rollback(wide, wide_tokens);
++        release(wide);
++        held_rows_survive_another_sequence(argv[1]);
++    }
+     return 0;
+ }
+diff --git a/src/skippy/verify_window.cpp b/src/skippy/verify_window.cpp
+index 1082344aa..def750553 100644
+--- a/src/skippy/verify_window.cpp
++++ b/src/skippy/verify_window.cpp
+@@ -10,8 +10,11 @@
+ #include "skippy/state_memory.h"
+ 
+ #include "llama-context.h"
++#include "llama-kv-cache-iswa.h"
++#include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <algorithm>
+ #include <exception>
+ #include <utility>
+ 
+@@ -37,6 +40,66 @@ skippy_verify_checkpoint skippy_acquire_verify_checkpoint(skippy_session * sessi
+     return checkpoint;
+ }
+ 
++// A full-size SWA cache has a cell for every position, but its cells are still
++// handed out again once their rows slide out of the window of the newest
++// position: to another sequence of a shared cache, or to this one when the
++// search for free cells reaches them. A window held in place decodes past its
++// rollback point, so rows the rollback point attends to count as slid out
++// while the window is open. The hold makes the cache judge them from the
++// rollback point instead.
++//
++// The hold outlives the window when a pipelined decode settles it into a host
++// checkpoint. The checkpoint then carries the recurrent state alone and the
++// rows stay in their cells until it is retired or restored, as do the rows of
++// every checkpoint taken behind it. A restore trims the rejected rows and
++// replays into the cells they leave, the layout an uninterrupted decode has.
++static llama_kv_cache * skippy_verify_swa_cache(const skippy_session * session) {
++    if (session == nullptr || session->ctx == nullptr) {
++        return nullptr;
++    }
++    auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(session->ctx->get_memory());
++    if (hybrid == nullptr || hybrid->get_mem_attn() == nullptr) {
++        return nullptr;
++    }
++    return hybrid->get_mem_attn()->get_swa();
++}
++
++void skippy_refresh_verify_window_hold(skippy_session * session) {
++    llama_kv_cache * swa = skippy_verify_swa_cache(session);
++    if (swa == nullptr) {
++        return;
++    }
++    // The earliest position the sequence may still be rolled back to decode
++    // at. An in-place window's first row is the committed token it started
++    // from, so its deepest rollback decodes the row after it.
++    llama_pos hold = -1;
++    const auto include = [&hold](llama_pos pos) {
++        hold = hold < 0 ? pos : std::min(hold, pos);
++    };
++    if (session->inplace_verify_window.valid) {
++        include(session->inplace_verify_window.token_start + 1);
++    }
++    for (const auto & checkpoint : session->verify_checkpoints) {
++        if (checkpoint.valid && checkpoint.swa_rows_held) {
++            include(checkpoint.token_start + static_cast<llama_pos>(checkpoint.state_offset));
++        }
++    }
++    swa->swa_hold(session->seq_id, hold);
++}
++
++bool skippy_verify_window_holds_swa_rows(const skippy_session * session) {
++    const llama_kv_cache * swa = skippy_verify_swa_cache(session);
++    return swa != nullptr && swa->swa_hold_pos(session->seq_id) >= 0;
++}
++
++void skippy_release_inplace_verify_window(skippy_session * session) {
++    if (session == nullptr) {
++        return;
++    }
++    session->inplace_verify_window.valid = false;
++    skippy_refresh_verify_window_hold(session);
++}
++
+ void skippy_clear_verify_windows(skippy_session * session) {
+     if (session == nullptr) {
+         return;
+@@ -45,7 +108,7 @@ void skippy_clear_verify_windows(skippy_session * session) {
+         skippy_recycle_verify_checkpoint(session, std::move(checkpoint));
+     }
+     session->verify_checkpoints.clear();
+-    session->inplace_verify_window.valid = false;
++    skippy_release_inplace_verify_window(session);
+ }
+ 
+ // Records the replay inputs of a window. The vectors keep their capacity, so a
+@@ -79,8 +142,12 @@ void skippy_record_verify_window_inputs(
+ 
+ enum skippy_status skippy_copy_verify_state(
+         skippy_session * session,
+-        std::vector<uint8_t> & state,
++        skippy_verify_checkpoint & checkpoint,
+         skippy_error ** out_error) {
++    // Under a hold the cache writes no sliding-window rows: they stay in
++    // their cells for this checkpoint as well.
++    checkpoint.swa_rows_held = skippy_verify_window_holds_swa_rows(session);
++    std::vector<uint8_t> & state = checkpoint.state;
+     const size_t state_size = llama_state_seq_get_size_ext(
+             session->ctx,
+             session->seq_id,
+@@ -126,7 +193,7 @@ enum skippy_status skippy_settle_inplace_verify_window(
+         return SKIPPY_STATUS_OK;
+     }
+     if (session->n_past != window_end || window.token_count < 2) {
+-        window.valid = false;
++        skippy_release_inplace_verify_window(session);
+         // Either the window no longer ends the sequence, or it holds no row
+         // that a trim could return to: it stays in place.
+         ++session->verify_windows_in_place;
+@@ -171,7 +238,8 @@ enum skippy_status skippy_settle_inplace_verify_window(
+     session->ctx->synchronize();
+     // Serialize the sequence as if it had rolled back: the state writer reads
+     // the snapshot group named by rs_idx, or the reduced pending count under
+-    // rs_replay, together with the tail position.
++    // rs_replay, together with the tail position. The window holds its
++    // sliding-window rows in their cells, where the checkpoint leaves them.
+     const llama_pos tail_pos = tail->pos;
+     const uint32_t tail_pend = tail->rs_pend;
+     tail->pos = window.token_start;
+@@ -183,7 +251,7 @@ enum skippy_status skippy_settle_inplace_verify_window(
+     enum skippy_status status = SKIPPY_STATUS_OK;
+     try {
+         session->verify_checkpoints.reserve(session->verify_checkpoints.size() + 1);
+-        status = skippy_copy_verify_state(session, checkpoint.state, out_error);
++        status = skippy_copy_verify_state(session, checkpoint, out_error);
+     } catch (const std::exception & error) {
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, error.what());
+         status = SKIPPY_STATUS_RUNTIME_ERROR;
+@@ -209,7 +277,7 @@ enum skippy_status skippy_settle_inplace_verify_window(
+ 
+     checkpoint.valid = true;
+     session->verify_checkpoints.push_back(std::move(checkpoint));
+-    window.valid = false;
++    skippy_release_inplace_verify_window(session);
+     ++session->verify_windows_checkpointed;
+     return SKIPPY_STATUS_OK;
+ }
+diff --git a/src/skippy/verify_window.h b/src/skippy/verify_window.h
+index 45bb92cba..7ecad24a5 100644
+--- a/src/skippy/verify_window.h
++++ b/src/skippy/verify_window.h
+@@ -31,8 +31,17 @@ void skippy_record_verify_window_inputs(
+         const skippy_activation_desc * input_desc,
+         const void * input_payload);
+ 
+-// Serializes the sequence's partial (recurrent) state into `state`.
++// Holds the sliding-window rows that the session's outstanding verify windows
++// may still roll back onto, and frees them once no window needs them. Call
++// after the in-place window or the checkpoints change.
++void skippy_refresh_verify_window_hold(skippy_session * session);
++// Ends the in-place window, however it resolved.
++void skippy_release_inplace_verify_window(skippy_session * session);
++// Whether the session's sliding-window rows are held in their cells.
++bool skippy_verify_window_holds_swa_rows(const skippy_session * session);
++
++// Serializes the sequence's partial (recurrent) state into the checkpoint.
+ enum skippy_status skippy_copy_verify_state(
+         skippy_session * session,
+-        std::vector<uint8_t> & state,
++        skippy_verify_checkpoint & checkpoint,
+         skippy_error ** out_error);
 -- 
 2.54.0 (Apple Git-157)
 
