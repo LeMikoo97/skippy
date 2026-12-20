@@ -1,0 +1,32 @@
+From 18bcbc39c4f1feb5afd6b5dc739031fcafad913e Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 29 Nov 2026 21:31:09 +1100
+Subject: [PATCH] cmake: stamp the embedded metallib source checksum into the
+ asm wrapper
+
+the .s wrapper is constant text (.incbin of the generated .metal), so
+ninja restat and sccache both miss .metal edits on incremental builds
+and keep linking stale kernels; a cksum line in the .s makes any kernel
+source change invalidate the object
+---
+ ggml/src/ggml-metal/CMakeLists.txt | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
+index bcd43abd6..7888ea1fd 100644
+--- a/ggml/src/ggml-metal/CMakeLists.txt
++++ b/ggml/src/ggml-metal/CMakeLists.txt
+@@ -136,6 +136,10 @@ if (GGML_METAL_EMBED_LIBRARY)
+             COMMAND echo .incbin "\"${EMBED}\""                                  >> "${ASM}"
+             COMMAND echo ".globl _ggml_metallib_${kind_sym}_end"                 >> "${ASM}"
+             COMMAND echo "_ggml_metallib_${kind_sym}_end:"                       >> "${ASM}"
++            COMMAND /bin/sh -c "cksum \"${EMBED}\" | sed -e 's|^|// metallib-content |' >> \"${ASM}\""
++            # otherwise constant, so ninja restat and sccache both miss .metal changes and
++            # keep serving stale object files on incremental builds
++            COMMAND /bin/sh -c "cksum \"${EMBED}\" | sed -e 's|^|// metallib-content |' >> \"${ASM}\""
+             DEPENDS ${HEADERS_FOR_SRC} ../ggml-common.h ggml-metal-impl.h
+                     kernels/${kind}.metal
+             COMMENT "Generate embedded Metal library for ${kind}"
+-- 
+2.56.0
+

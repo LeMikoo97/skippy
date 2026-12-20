@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 15 Dec 2026 12:51:53 +1100
+Subject: [PATCH 2/2] models: build the inkling2 mix queries before the chain
+
+For a batch the repeated queries were emitted between the transposed copy and
+the scores, which split the run a backend fuses. Expanding them first keeps
+the mix chain contiguous for verify batches too.
+---
+ src/models/inkling2.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 04e3b5e64..b66c4c4b5 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -293,6 +293,8 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+     // one token needs no copy of the queries
+     ggml_tensor * queries = n_tokens == 1 ? query :
+         ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
++    // the queries first, so the states, scores, softmax and output stay one run a backend can fuse
++    ggml_build_forward_expand(gf, queries);
+ 
+     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 15 Dec 2026 12:05:43 +1100
+Subject: [PATCH] models: build inkling2 control gates before the blend so
+ Metal fuses it
+
+The gain tanh was only reached through the final add, so the graph ran
+tanh(forget), mul, sub, tanh(gain), mul, add and the mul/sub/mul/add blend was
+never adjacent: the Metal control-blend fusion matched nothing on decode.
+Expanding both gates first keeps the four blend ops together.
+---
+ src/models/inkling2.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 38744fd17..04e3b5e64 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -407,6 +407,10 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
+         forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+     }
+ 
++    // both gates first, so the blend's mul/sub/mul/add stay adjacent and the backend can fuse them
++    ggml_build_forward_expand(gf, forget);
++    ggml_build_forward_expand(gf, gain);
++
+     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
