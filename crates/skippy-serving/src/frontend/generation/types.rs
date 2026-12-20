@@ -689,6 +689,16 @@ impl GeneratedText {
                 json!(stats.verification_count),
             ),
         ]);
+        if stats.enabled() {
+            timings.insert(
+                "native_mtp_accept_rate".to_string(),
+                json!(stats.accept_rate()),
+            );
+            timings.insert(
+                "native_mtp_draft_yield".to_string(),
+                json!(stats.draft_yield()),
+            );
+        }
         if let Some(telemetry) = self.native_mtp_decode_telemetry {
             telemetry.insert_response_timings(&mut timings);
         }
@@ -720,5 +730,86 @@ fn tokens_per_second(token_count: u32, elapsed_ms: f64) -> f64 {
         f64::from(token_count) * 1_000.0 / elapsed_ms
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn generated_text_with_mtp(native_mtp_stats: NativeMtpStats) -> GeneratedText {
+        GeneratedText {
+            prompt_tokens: 4,
+            completion_tokens: 8,
+            cache_status: "disabled",
+            cached_prompt_tokens: 0,
+            matched_prefix_tokens: 0,
+            suffix_prefill_tokens: 0,
+            cache_hit_kind: None,
+            native_mtp_stats,
+            native_mtp_decode_telemetry: None,
+            verify_window_pipeline_stats: None,
+            speculative_stats: None,
+            prompt_ms: 20.0,
+            predicted_ms: 100.0,
+            queue_wait_ms: 0.0,
+            restore_ms: 0.0,
+            split_prefix_cache: None,
+            text: "ok".to_string(),
+            finish_reason: FinishReason::Stop,
+            stop_sequence: None,
+            detokenize_ms: 0.0,
+            text_emit_ms: 0.0,
+            eog_check_ms: 0.0,
+            token_logprobs: None,
+            receipt: None,
+            activation_wire: None,
+            generation_stats: None,
+        }
+    }
+
+    #[test]
+    fn timings_expose_native_mtp_accept_rate_and_draft_yield() {
+        let zero_timings = generated_text_with_mtp(NativeMtpStats::default())
+            .timings()
+            .expect("zero timings");
+        assert_eq!(zero_timings.get("native_mtp_accept_rate"), None);
+        assert_eq!(zero_timings.get("native_mtp_draft_yield"), None);
+
+        let unverified_draft_timings = generated_text_with_mtp(NativeMtpStats {
+            drafted_tokens: 4,
+            ..NativeMtpStats::default()
+        })
+        .timings()
+        .expect("unverified draft timings");
+        assert_eq!(
+            unverified_draft_timings.get("native_mtp_accept_rate"),
+            Some(&json!(0.0))
+        );
+        assert_eq!(
+            unverified_draft_timings.get("native_mtp_draft_yield"),
+            Some(&json!(0.0))
+        );
+
+        let timings = generated_text_with_mtp(NativeMtpStats {
+            drafted_tokens: 232,
+            accepted_tokens: 93,
+            rejected_tokens: 50,
+            verification_count: 143,
+            ..NativeMtpStats::default()
+        })
+        .timings()
+        .expect("native MTP timings");
+        assert_eq!(timings.get("draft_n"), Some(&json!(232)));
+        assert_eq!(timings.get("draft_n_accepted"), Some(&json!(93)));
+        assert_eq!(timings.get("native_mtp_rejected"), Some(&json!(50)));
+        assert_eq!(
+            timings.get("native_mtp_accept_rate"),
+            Some(&json!(93.0 / 143.0))
+        );
+        assert_eq!(
+            timings.get("native_mtp_draft_yield"),
+            Some(&json!(93.0 / 232.0))
+        );
     }
 }
