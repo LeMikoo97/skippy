@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 03:48:40 +1100
+Subject: [PATCH] llama: a short batch takes its conv step and rollback slots
+ in one op
+
+build_conv_step_store() builds the conv of a ubatch as one
+ggml_ssm_conv_update_ext and copies its states into the cells of the cache:
+the next state, and in a context with rollback the state before each of the
+last tokens, in the slots build_conv_state_store() fills. conv_step_ext()
+says when a graph may use it: a ubatch of at most 16 rows per sequence, no
+receipt capture, and a device that has a kernel for the op, asked once per
+device and conv size. LLAMA_CONV_STEP_EXT_DISABLE=1 turns it off.
+---
+ src/llama-graph.cpp | 76 +++++++++++++++++++++++++++++++++++++++++++++
+ src/llama-graph.h   | 19 ++++++++++++
+ 2 files changed, 95 insertions(+)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b3fb79cc6..85419a190 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -23,6 +23,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
++#include <map>
++#include <mutex>
+ #include <numeric>
+ #include <random>
+ #include <sstream>
+@@ -5246,6 +5248,80 @@ bool llm_graph_context::conv_store_has_slots(int64_t n_seq_tokens) const {
+     return cparams.n_rs_seq != 0 && (n_seq_tokens > 1 || single_row_off);
+ }
+ 
++bool llm_graph_context::conv_step_ext(int64_t n_seq_tokens, int64_t n_conv, int il) const {
++    static const bool off = getenv("LLAMA_CONV_STEP_EXT_DISABLE") != nullptr;
++    // the kernels walk a channel's tokens in turn, which suits a verify batch and not a prompt
++    if (off || cparams.receipt_capture || n_seq_tokens > 16 || il < 0 || il >= n_layer) {
++        return false;
++    }
++    ggml_backend_dev_t dev = model.dev_layer(il);
++    if (!dev) {
++        return false;
++    }
++    // asked once per device and conv size: a two-token step with two slots and taps
++    static std::mutex mutex;
++    static std::map<std::pair<ggml_backend_dev_t, int64_t>, bool> supported;
++    std::lock_guard<std::mutex> lock(mutex);
++    const auto key = std::make_pair(dev, n_conv);
++    const auto it = supported.find(key);
++    if (it != supported.end()) {
++        return it->second;
++    }
++    ggml_init_params ip = { ggml_tensor_overhead()*8, nullptr, /*.no_alloc =*/ true };
++    ggml_context * probe = ggml_init(ip);
++    bool ok = false;
++    if (probe) {
++        ggml_tensor * ps = ggml_new_tensor_3d(probe, GGML_TYPE_F32, n_conv - 1, 8, 1);
++        ggml_tensor * px = ggml_new_tensor_3d(probe, GGML_TYPE_F32, 8, 2, 1);
++        ggml_tensor * pc = ggml_new_tensor_2d(probe, GGML_TYPE_F32, n_conv, 8);
++        ggml_tensor * pt = ggml_new_tensor_3d(probe, GGML_TYPE_F32, n_conv, 2, 1);
++        ok = ggml_backend_dev_supports_op(dev, ggml_ssm_conv_update_ext(probe, ps, px, pc, pt, 2, false));
++        ggml_free(probe);
++    }
++    return supported[key] = ok;
++}
++
++ggml_tensor * llm_graph_context::build_conv_step_store(
++        llm_graph_input_rs * inp,
++        ggml_tensor * s,
++        ggml_tensor * past,
++        ggml_tensor * x,
++        ggml_tensor * weight,
++        ggml_tensor * taps,
++             size_t   offs,
++                int   il) const {
++    const auto * mctx_cur = inp->mctx;
++
++    const int64_t n_cols   = weight->ne[0] - 1;
++    const int64_t channels = x->ne[0];
++    const int64_t n        = x->ne[1]; // n_seq_tokens
++    const int64_t n_seqs   = x->ne[2];
++
++    const size_t row_size  = s->nb[1];
++    const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
++
++    // a rollback of k tokens reads slot k, and the memory allows k < n only (see build_conv_state_store())
++    const int64_t Kw = conv_store_has_slots(n) ? std::min<int64_t>(n, (int64_t) cparams.n_rs_seq + 1) : 1;
++
++    ggml_tensor * step = ggml_ssm_conv_update_ext(ctx0, past, x, weight, taps, (int) Kw, false);
++
++    // the states as the op lays them out, and the same cells of the cache: slot k of a cell is get_size() rows on
++    ggml_tensor * states = ggml_view_4d(ctx0, step,
++            n_cols, Kw, channels, n_seqs,
++            ggml_row_size(step->type, n_cols), ggml_row_size(step->type, n_cols*Kw), ggml_row_size(step->type, n_cols*Kw*channels),
++            ggml_row_size(step->type, channels*n*n_seqs));
++    ggml_tensor * slots = ggml_view_4d(ctx0, s,
++            n_cols, Kw, channels, n_seqs,
++            (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
++            cell_offs);
++
++    ggml_tensor * write = ggml_cpy(ctx0, states, slots);
++    ggml_build_forward_expand(gf, write);
++    state_write(skippy_state_kind::recurrent_conv, s, write, il);
++
++    return step;
++}
++
+ void llm_graph_context::build_conv_state_store(
+         llm_graph_input_rs * inp,
+         ggml_tensor * s,
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 2fed4cc48..bfd90e92b 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1871,6 +1871,25 @@ struct llm_graph_context {
+             ggml_tensor * conv_x,
+                 int64_t   n_cols,
+                  size_t   offs) const;
++    // whether the conv of a ubatch of n_seq_tokens rows per sequence can be one ggml_ssm_conv_update_ext that also
++    // keeps its rollback slots: a short ubatch, no receipts, and a kernel for the op on the device of layer il.
++    // LLAMA_CONV_STEP_EXT_DISABLE=1 turns it off
++    bool conv_step_ext(int64_t n_seq_tokens, int64_t n_conv, int il) const;
++
++    // the conv of the ubatch and the store of its history in one ggml_ssm_conv_update_ext (see conv_step_ext()):
++    // x {channels, n_seq_tokens, n_seqs} after the history `past` {n_cols, channels, n_seqs}, with optional
++    // per-token taps on the weight. The next state goes to byte offset offs of each ubatch cell of s, and with
++    // rollback slots the state before each of the last tokens goes to its slot, as build_conv_state_store() lays
++    // them out. Returns the step: its first channels*n_seq_tokens*n_seqs values are the conv output
++    ggml_tensor * build_conv_step_store(
++            llm_graph_input_rs * inp,
++            ggml_tensor * s,
++            ggml_tensor * past,
++            ggml_tensor * x,
++            ggml_tensor * weight,
++            ggml_tensor * taps,
++                 size_t   offs,
++                    int   il) const;
+     /** Prepare state and register its read owner and ordered zero/copy writes. */
+     ggml_tensor * build_rs(
+             llm_graph_input_rs * inp,
+-- 
+2.54.0 (Apple Git-157)
+
