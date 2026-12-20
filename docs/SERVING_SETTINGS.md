@@ -342,7 +342,22 @@ DFlash GGUF trained for that target, and a runtime that exports the upstream
 draft-context API, under Itanium or MSVC C++ names. It drafts for greedy and sampled
 requests; requests that ask for logprobs decode normally. Block length adapts
 to measured verify cost and acceptance, up to `--dflash-max-tokens`;
-`SKIPPY_DFLASH_ADAPTIVE=0` is an off switch that pins blocks at the cap. DSpark
+`SKIPPY_DFLASH_ADAPTIVE=0` is an off switch that pins blocks at the cap.
+
+A draft that scores its tokens (DFlash2) is verified by its own confidence:
+each block is drafted whole, and the target verifies the anchor plus the
+prefix of drafts expected to commit the most tokens per unit of measured
+time, where the chance of each draft is learned from how often drafts of
+that confidence and depth were accepted. Windows come in three sizes (half
+the block, three quarters, all of it), which with the plain step are the
+shapes a speculative context keeps a graph for;
+`SKIPPY_DFLASH_ROW_LADDER=0` allows every size. Drafting goes on until the
+expected advantages of about the last fifty blocks over plain steps sum to a
+loss, and then stops for 8 to 64 tokens at a time; `SKIPPY_DFLASH_DRAFT_GATE=0`
+drafts on every step, and `SKIPPY_DFLASH_CHOOSER=0` returns to pausing on
+the measured rate of the steps that drafted. The next block is drafted while
+the tokens of a step are emitted; `SKIPPY_DFLASH_DRAFT_OVERLAP=0` drafts it
+at the start of its own step. DSpark
 drafts (DFlash with a Markov head) run the same way. LiliCorr drafts are rejected
 unless `SKIPPY_DFLASH_LILICORR_HEADLESS=1`, which runs one as plain DFlash without
 its correlation head. An explicit `--dflash-max-tokens` requires
