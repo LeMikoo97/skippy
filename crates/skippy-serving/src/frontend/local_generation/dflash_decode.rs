@@ -442,13 +442,19 @@ impl StageOpenAiBackend {
             });
             return Ok(DFlashSpanProgress::NotUsed);
         };
+        let full_confidences = proposal
+            .confidences
+            .iter()
+            .map(|confidence| format!("{confidence:.3}"))
+            .collect::<Vec<_>>()
+            .join(",");
         if let Some(drafts) = verify_drafts {
             // No draft is worth a row: this token is a plain step.
             if drafts == 0 {
                 trace_step(|| {
                     format!(
-                        "serial no-rows n={} draft_us={draft_micros:.0}",
-                        state.decoded_tokens
+                        "serial no-rows n={} draft_us={draft_micros:.0} conf={}",
+                        state.decoded_tokens, full_confidences
                     )
                 });
                 return Ok(DFlashSpanProgress::NotUsed);
@@ -502,7 +508,7 @@ impl StageOpenAiBackend {
             dflash.backoff.record_window(accepted);
             trace_step(|| {
                 format!(
-                    "window n={} pos={base_position} asked={limit} drafts={} accepted={accepted} committed={} draft_us={draft_micros:.0} verify_us={} repair_us={} span_us={}",
+                    "window n={} pos={base_position} asked={limit} drafts={} accepted={accepted} committed={} draft_us={draft_micros:.0} verify_us={} repair_us={} span_us={} conf={full_confidences}",
                     state.decoded_tokens,
                     proposal.tokens.len(),
                     execution.committed_tokens.len(),
