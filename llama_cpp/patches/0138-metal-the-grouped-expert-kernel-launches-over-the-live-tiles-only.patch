@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 12:00:00 +1100
+Subject: [PATCH] metal: the grouped expert kernel of a small batch launches over the live tiles only
+
+The MMA MUL_MAT_ID kernel of 3-32 tokens (patch 0124) was dispatched over a
+static bound on the expert tiles, n_tokens*n_expert_used/8 +
+n_tokens*n_expert_used - 1 (71 at 8 tokens of top-8), while a verify batch
+of real text has 17 to 30 tiles; the threadgroups past the live tiles read
+the tile count and exit. The mul_mm_id prepass now also writes the
+threadgroup counts of the kernel next to the tile descriptors, and the
+kernel is dispatched indirectly from them.
+
+The MoE expert matmuls of Inkling 2 Mini alone (evals moe_bench), an M5 Pro,
+arms interleaved per graph, with patch 0137, ratio to the static bound:
+  rows               3      4      6      8
+  real text routes   0.994  0.989  0.992  0.991
+  llama-bench routes 0.985  0.979    -    0.979
+
+GGML_METAL_MV_ID_INDIRECT_OFF dispatches the static bound.
+---
+ ggml/src/ggml-metal/ggml-metal-device.h  |  3 +++
+ ggml/src/ggml-metal/ggml-metal-device.m  |  4 ++++
+ ggml/src/ggml-metal/ggml-metal-impl.h    |  1 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp   | 29 +++++++++++++++++++++++++----
+ ggml/src/ggml-metal/kernels/mul_mm.metal |  6 ++++++
+ 5 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 23d1b6a91..b6fe1c525 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -89,6 +89,9 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
+ 
+ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2);
+ 
++// the threadgroup counts are three uint32 that an earlier kernel wrote at buffer
++void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int tptg0, int tptg1, int tptg2);
++
+ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
+ 
+ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index fc79f0a82..f30536039 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1100,6 +1100,10 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int
+     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+ }
+ 
++void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int tptg0, int tptg1, int tptg2) {
++    [encoder->obj dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>) buffer.metal indirectBufferOffset:buffer.offs threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
++}
++
+ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
+     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index bdd81dc02..95913cc18 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -651,6 +651,7 @@ typedef struct {
+     int32_t  ne21; // n_tokens
+     int32_t  ne20;  // n_expert_used
+     uint64_t nb21;
++    int32_t  ind_nx; // > 0: also write the threadgroup counts (ind_nx, tiles, 1) of an indirect dispatch over the tiles
+ } ggml_metal_kargs_mul_mm_id_map0;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index b9b233c69..c5dac0f67 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3350,7 +3350,8 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
+             ggml_metal_op_mul_mat_id_max_tiles(op, ggml_metal_op_mul_mat_id_nr1(op)),
+             ggml_metal_op_mul_mat_id_max_tiles(op, GGML_METAL_MUL_MAT_ID_MMA_NR1));
+ 
+-    return ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles);
++    // + the threadgroup counts of the indirect dispatch of the MMA kernels, written by the prepass
++    return ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles) + 16;
+ }
+ 
+ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
+@@ -3409,6 +3410,18 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_buffer_id bid_ids = bid_tpe;
+         bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
+ 
++        // the prepass writes the threadgroup counts of the MMA kernel at the end of the tile descriptors, so that the kernel is
++        // launched over the live tiles only: the static bound (n_tokens*n_expert_used/8 + n_tokens*n_expert_used - 1 tiles) is
++        // 2 to 4 times the tiles of a verify batch. GGML_METAL_MV_ID_INDIRECT_OFF dispatches the static bound
++        static const bool indirect_off = getenv("GGML_METAL_MV_ID_INDIRECT_OFF") != nullptr;
++
++        ggml_metal_buffer_id bid_ind = bid_ids;
++        bid_ind.offs -= 16;
++
++        auto pipeline_mma = ggml_metal_library_get_pipeline_mul_mv_mma_id(lib, op);
++
++        const int nblk = (ne01 + pipeline_mma.nr0 - 1)/pipeline_mma.nr0;
++
+         {
+             ggml_metal_kargs_mul_mm_id_map0 args = {
+                 ne10,
+@@ -3418,6 +3431,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+                 ne21, // n_tokens
+                 ne20, // n_expert_used
+                 nb21,
++                indirect_off ? 0 : nblk,
+             };
+ 
+             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20, GGML_METAL_MUL_MAT_ID_MMA_NR1);
+@@ -3430,6 +3444,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+             ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+             ggml_metal_encoder_set_buffer  (enc, bid_tpe,  2);
+             ggml_metal_encoder_set_buffer  (enc, bid_ids,  3);
++            ggml_metal_encoder_set_buffer  (enc, bid_ind,  4);
+ 
+             ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+ 
+@@ -3459,7 +3474,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_op_concurrency_reset(ctx);
+ 
+         {
+-            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_id(lib, op);
++            auto & pipeline = pipeline_mma;
+ 
+             ggml_metal_kargs_mul_mv_ext args = {
+                 /*.ne00  =*/ ne00,
+@@ -3505,9 +3520,13 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+ 
+             ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+ 
+-            const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op, GGML_METAL_MUL_MAT_ID_MMA_NR1);
++            if (indirect_off) {
++                const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op, GGML_METAL_MUL_MAT_ID_MMA_NR1);
+ 
+-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 - 1)/pipeline.nr0, max_tiles, 1, 32, pipeline.nsg, 1);
++                ggml_metal_encoder_dispatch_threadgroups(enc, nblk, max_tiles, 1, 32, pipeline.nsg, 1);
++            } else {
++                ggml_metal_encoder_dispatch_threadgroups_indirect(enc, bid_ind, 32, pipeline.nsg, 1);
++            }
+         }
+     } else if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
+         // some Metal matrix data types require aligned pointers
+@@ -3535,6 +3554,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+                 ne21, // n_tokens
+                 ne20, // n_expert_used
+                 nb21,
++                0,
+             };
+ 
+             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20,
+@@ -3551,6 +3571,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+             ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+             ggml_metal_encoder_set_buffer  (enc, bid_tpe,  2);
+             ggml_metal_encoder_set_buffer  (enc, bid_ids,  3);
++            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  4); // unused (ind_nx = 0)
+ 
+             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+ 
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm.metal b/ggml/src/ggml-metal/kernels/mul_mm.metal
+index ce504e2d4..27c0619e7 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm.metal
+@@ -240,6 +240,7 @@ kernel void kernel_mul_mm_id_map0(
+         device  const char * src2,
+         device        char * htpe,
+         device        char * hids,
++        device    uint32_t * hind,
+         threadgroup   char * shmem [[threadgroup(0)]],
+         ushort tpitg[[thread_position_in_threadgroup]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+@@ -319,6 +320,11 @@ kernel void kernel_mul_mm_id_map0(
+         }
+         if (tiisg == 0) {
+             ((device uint32_t *) htpe)[0] = t_all;
++            if (args.ind_nx > 0) {
++                hind[0] = args.ind_nx;
++                hind[1] = t_all;
++                hind[2] = 1;
++            }
+         }
+     }
+ 
