@@ -2,7 +2,7 @@
 # Verify-batch cost by row count. Per-op GPU profile of one k-row batch (k in ROWPROF_ROWS) at
 # each depth in ROWPROF_DEPTHS, per arm, then the wall-time verify curve, arms alternating,
 # ROWPROF_ROUNDS times, then greedy text per arm on five prompts fed in ROWPROF_GREEDY_UBATCH-row
-# batches (default 9 and 4), compared against arm A. Arms are ROWPROF_ENV_A .. ROWPROF_ENV_F, each a space-separated
+# batches (default 9 and 4), compared against arm A. Arms are ROWPROF_ENV_A .. ROWPROF_ENV_L, each a space-separated
 # NAME=value list; unset arms are skipped. GI_BENCH_RS_SEQ=n in an arm gives the context n rollback
 # slots, as a speculative verify has. Written for bash 3.2.
 set +e
@@ -15,15 +15,35 @@ MODELS="${INKLING_MODEL_DIR:-/Users/Shared/inkling-hillclimb/models}"
 M="$MODELS/Inkling-2-Mini-${INKLING_QUANT:-UD-Q4_K_M}.gguf"
 ROWS="${ROWPROF_ROWS:-1 2 3 4 6 8}"; DEPTHS="${ROWPROF_DEPTHS:-1024 4096}"
 ARMS=""
-for a in A B C D E F; do v="ROWPROF_ENV_$a"; [[ -n "${!v:-}" || $a == A ]] && ARMS="$ARMS $a"; done
+for a in A B C D E F G H I J K L; do v="ROWPROF_ENV_$a"; [[ -n "${!v:-}" || $a == A ]] && ARMS="$ARMS $a"; done
 arm_env() { local v="ROWPROF_ENV_$1"; echo "${!v:-ROWPROF_ARM=$1}"; }
 INKLING_MODEL_DIR="$MODELS" bash "$HERE/stage_model.sh" || exit 1
 L="$REPO/.deps/llama.cpp"; W="$REPO/target/inkling-rowprof-src"; mkdir -p "$REPO/target"; rm -rf "$W"; cp -R "$L" "$W"; rm -rf "$W"/build "$W"/build-*
+# an experiment on top of the prepared tree: GI_LLAMA_DIFF_B64 is a gzip'd, base64'd git diff of llama.cpp
+if [[ -n "${GI_LLAMA_DIFF_B64:-}" ]]; then
+  printf '%s' "$GI_LLAMA_DIFF_B64" | base64 -d | gunzip > "$OUT/experiment.diff" && git -C "$W" apply "$OUT/experiment.diff" || { echo "experiment diff does not apply"; exit 1; }
+fi
 python3 "$HERE/../instr/instr.py" "$W" "$HERE/../instr/gi_hdr.m" "$HERE/../instr/gi_prof.m" >/dev/null || exit 1
 cmake -S "$W" -B "$W/build" -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_SERVER=OFF >"$OUT/cmake.log" 2>&1 || exit 1
 cmake --build "$W/build" --target llama-bench llama-completion -j 8 >"$OUT/build.log" 2>&1 || { grep error "$OUT/build.log" | head; exit 1; }
 LB="$W/build/bin/llama-bench"; LC="$W/build/bin/llama-completion"
 for arm in $ARMS; do echo "ROWPROF_ARM $arm env=[$(arm_env $arm)]"; done
+# ROWPROF_MOE=1: the MoE expert matmuls alone (moe/moe_bench.cpp) on recorded routes, arms alternating, ROWPROF_MOE_ROUNDS rounds
+if [[ "${ROWPROF_MOE:-0}" == 1 ]]; then
+  MB="$W/build/bin/moe-bench"
+  c++ -std=c++17 -O2 -I"$W/ggml/include" "$HERE/../moe/moe_bench.cpp" -L"$W/build/bin" -lggml -lggml-base -Wl,-rpath,"$W/build/bin" -o "$MB" > "$OUT/moe-bench-build.log" 2>&1 || { cat "$OUT/moe-bench-build.log"; exit 1; }
+  r=0
+  while [[ $r -lt "${ROWPROF_MOE_ROUNDS:-3}" ]]; do
+    r=$((r + 1))
+    for arm in $ARMS; do
+      e="$(arm_env $arm)"
+      for rt in ${ROWPROF_MOE_ROUTES:-real-k3 real-k4 real-k6 real-k8 bench-k8}; do
+        env $e "$MB" "$HERE/../data/moe-routes-$rt.txt.gz" ${ROWPROF_MOE_ARGS:-} 2>>"$OUT/moe-bench.err" | sed "s/^MOE_BENCH /MOE_BENCH round=$r arm=$arm routes=$rt /"
+      done
+    done
+  done
+  [[ "${ROWPROF_MOE_ONLY:-0}" == 1 ]] && exit 0
+fi
 PARMS="${ROWPROF_PROFILE_ARMS:-$ARMS}" # the arms that get a profile
 if [[ "${ROWPROF_PROFILE:-1}" == 1 ]]; then
   for arm in $PARMS; do
