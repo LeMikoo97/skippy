@@ -304,8 +304,9 @@ impl StageOpenAiBackend {
             return Ok(None);
         };
         let scheduler_session_id = session_id.to_string();
-        // A request that may decode long plain stretches between drafts
-        // feeds the draft their rows in one batch when it drafts again.
+        // When asked to, a request that may decode long plain stretches
+        // between drafts feeds the draft their rows in one batch when it
+        // drafts again.
         let hold_ingest = dflash.rows.is_some() && hold_ingest_enabled();
         let batch_size =
             self.iteration_scheduler
