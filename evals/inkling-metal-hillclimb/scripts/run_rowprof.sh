@@ -2,7 +2,7 @@
 # Verify-batch cost by row count. Per-op GPU profile of one k-row batch (k in ROWPROF_ROWS) at
 # each depth in ROWPROF_DEPTHS, per arm, then the wall-time verify curve, arms alternating,
 # ROWPROF_ROUNDS times, then greedy text per arm on five prompts fed in ROWPROF_GREEDY_UBATCH-row
-# batches, compared against arm A. Arms are ROWPROF_ENV_A .. ROWPROF_ENV_F, each a space-separated
+# batches (default 9 and 4), compared against arm A. Arms are ROWPROF_ENV_A .. ROWPROF_ENV_F, each a space-separated
 # NAME=value list; unset arms are skipped. GI_BENCH_RS_SEQ=n in an arm gives the context n rollback
 # slots, as a speculative verify has. Written for bash 3.2.
 set +e
@@ -34,7 +34,9 @@ if [[ "${ROWPROF_PROFILE:-1}" == 1 ]]; then
   done
   python3 "$HERE/rowprof_table.py" "$OUT" "$PARMS" "$DEPTHS" "$ROWS"
 fi
-for r in $(seq 1 "${ROWPROF_ROUNDS:-3}"); do
+r=0
+while [[ $r -lt "${ROWPROF_ROUNDS:-3}" ]]; do
+  r=$((r + 1))
   for arm in $ARMS; do
     e="$(arm_env $arm)"
     for d in $DEPTHS; do
@@ -59,15 +61,18 @@ if [[ "${ROWPROF_GREEDY:-1}" == 1 && "$ARMS" != " A" ]]; then
   printf '%s' 'Write a Rust function that returns the n-th Fibonacci number without recursion, then a test module for it.' > "$G/p2.txt"
   printf '%s' 'List the main causes of the fall of the Western Roman Empire and say which one historians weigh most.' > "$G/p3.txt"
   printf '%s' 'Write a SQL query that returns the three customers with the highest total order value in 2024, given tables customers(id, name) and orders(id, customer_id, total, created_at). Explain each clause.' > "$G/p4.txt"
-  for ub in ${ROWPROF_GREEDY_UBATCH:-8 3}; do
+  for ub in ${ROWPROF_GREEDY_UBATCH:-9 4}; do
     for arm in $ARMS; do
       e="$(arm_env $arm)"
+      # a ubatch holds the rows a rollback can undo and one more: cap the arm's slots for this ubatch
+      rs=$(printf '%s\n' $e | sed -n 's/^GI_BENCH_RS_SEQ=//p' | tail -n 1)
+      [[ -n "$rs" && "$rs" -gt $((ub - 2)) ]] && e="$e GI_BENCH_RS_SEQ=$((ub - 2))"
       for i in 0 1 2 3 4; do
         env $e "$LC" -m "$M" -ngl 999 -fa on -c 4096 -f "$G/p$i.txt" -n 128 --temp 0 --seed 1 -no-cnv --no-display-prompt -b "$ub" -ub "$ub" > "$G/ub$ub-$arm-p$i.out" 2> "$G/ub$ub-$arm-p$i.err"
       done
     done
   done
-  python3 - "$G" "$ARMS" "${ROWPROF_GREEDY_UBATCH:-8 3}" <<'PY'
+  python3 - "$G" "$ARMS" "${ROWPROF_GREEDY_UBATCH:-9 4}" <<'PY'
 import sys, os
 g, arms, ubs = sys.argv[1], sys.argv[2].split(), sys.argv[3].split()
 for arm in arms[1:]:
