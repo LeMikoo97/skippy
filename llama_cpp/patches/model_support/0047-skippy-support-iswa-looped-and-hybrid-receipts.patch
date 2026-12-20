@@ -62,7 +62,7 @@ index ca5ce4daa..dd36f5247 100644
      const int outs[] = { i + 3, i + n - 1 };
      if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, 2) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2) ||
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1fe2e1a48..290b14250 100644
+index 1fe2e1a48..ddbc2cea0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2148,7 +2148,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
@@ -71,7 +71,7 @@ index 1fe2e1a48..290b14250 100644
      //     probably because the internal kernel selection logic is suboptimal.
 -    if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
 +    const bool exact_f32 = compute_type == GGML_TYPE_F32 && ggml_prec_get_acc(dst) == GGML_PREC_F32;
-+    const cublasGemmAlgo_t gemm_algo = exact_f32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
++    const auto gemm_algo = exact_f32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
 +    if (exact_f32) {
 +        CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_DEFAULT_MATH));
 +    }
