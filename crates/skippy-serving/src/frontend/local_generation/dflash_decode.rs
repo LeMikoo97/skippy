@@ -664,12 +664,19 @@ impl StageOpenAiBackend {
         else {
             return Ok(DFlashSpanProgress::NotUsed);
         };
+        // The repair of a window whose step started the next block waits for
+        // that block: its time is the draft's, already counted there.
+        let mut window_micros =
+            (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64;
         if let Some(next) = state
             .dflash
             .as_mut()
             .and_then(|dflash| dflash.next_draft.as_mut())
         {
             next.emit_micros = Some(execution.emit_elapsed_us as f64);
+            if next.block.is_some() {
+                window_micros = execution.verification_elapsed_us as f64;
+            }
         }
         if let Some(dflash) = state.dflash.as_mut() {
             let accepted = record_window(
@@ -704,7 +711,7 @@ impl StageOpenAiBackend {
             if let Some(rows) = dflash.rows.as_mut() {
                 rows.verified(
                     verify_inputs.len(),
-                    (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
+                    window_micros,
                     &proposal.confidences,
                     proposal.tokens.len(),
                     accepted,
