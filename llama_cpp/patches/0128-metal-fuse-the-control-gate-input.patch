@@ -10,21 +10,23 @@ a CONCAT, an RMS_NORM and a MUL_MAT per control.
 A norm is a scale of its whole row, so one kernel takes the two dots of a
 weight row and the two sums of squares in one pass over both inputs, and
 scales the dots: CONCAT + RMS_NORM + MUL_MAT with one threadgroup per weight
-row and token. The stacked and the normalized rows are never written.
+row and token. The stacked and the normalized rows are never written. Every
+threadgroup sums the squares again, so batches of more than 4 tokens keep
+the three kernels.
 
 192 fewer dispatches per decoded token of the looped model. The scale is
 applied after the dot and not before it, so the result differs in the last
 bits. GGML_METAL_CTL_DOWN_OFF=1 turns the fusion off.
 ---
- ggml/src/ggml-metal/ggml-metal-device.cpp | 17 ++++++
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 17 +++++
  ggml/src/ggml-metal/ggml-metal-device.h   |  1 +
- ggml/src/ggml-metal/ggml-metal-fusion.cpp | 72 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 76 +++++++++++++++++++++++
  ggml/src/ggml-metal/ggml-metal-fusion.h   |  1 +
- ggml/src/ggml-metal/ggml-metal-impl.h     | 10 ++++
- ggml/src/ggml-metal/ggml-metal-ops.cpp    | 61 +++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-impl.h     | 10 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 61 ++++++++++++++++++
  ggml/src/ggml-metal/ggml-metal-ops.h      |  1 +
  ggml/src/ggml-metal/kernels/misc.metal    | 52 ++++++++++++++++
- 8 files changed, 215 insertions(+)
+ 8 files changed, 219 insertions(+)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
 index 001ebf60f..ed307243d 100644
@@ -67,10 +69,10 @@ index c97deadc3..d7f0281e3 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
 diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
-index b8afc7e79..350114f15 100644
+index c9156d7dc..f70914d6a 100644
 --- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
-@@ -896,6 +896,76 @@ static int ggml_metal_fusion_uses_in_span(const ggml_cgraph * gf, int first, int
+@@ -896,6 +896,80 @@ static int ggml_metal_fusion_uses_in_span(const ggml_cgraph * gf, int first, int
      return -1;
  }
  
@@ -121,6 +123,10 @@ index b8afc7e79..350114f15 100644
 +        mm->ne[0] != w->ne[1] || mm->ne[1] != T || mm->ne[2] != 1 || mm->ne[3] != 1 || !ggml_is_contiguous(mm)) {
 +        return false;
 +    }
++    // every threadgroup sums the squares of its token's rows again: past a few tokens the three kernels are cheaper
++    if (T > 4) {
++        return false;
++    }
 +
 +    // the concat is read by the norm, the norm by its reshape and the reshape by the mat-mul; none is an output
 +    const int first = node_idxs[idx];
@@ -147,7 +153,7 @@ index b8afc7e79..350114f15 100644
  // MUL_MAT + TANH + TANH + MUL + (SUB) + MUL + ADD: the gates of the inkling2 control() and their blend.
  //   gf     = mul_mat(w, h)                     w [R, 2E] f32, h [R, T] the rank-R gate input
  //   gain   = tanh(view(gf, E rows))            forget = tanh(view(gf, the other E rows))
-@@ -2043,6 +2113,7 @@ static const std::vector<ggml_op> ops_add_scale  = { GGML_OP_ADD, GGML_OP_SCALE
+@@ -2048,6 +2122,7 @@ static const std::vector<ggml_op> ops_add_scale  = { GGML_OP_ADD, GGML_OP_SCALE
  static const std::vector<ggml_op> ops_situ_tail = { GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL };
  static const std::vector<ggml_op> ops_ctl_blend_a = { GGML_OP_MUL, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_ADD };
  static const std::vector<ggml_op> ops_ctl_blend_b = { GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_ADD };
@@ -155,7 +161,7 @@ index b8afc7e79..350114f15 100644
  static const std::vector<ggml_op> ops_ctl_up_a = {
      GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_ADD,
  };
-@@ -2233,6 +2304,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+@@ -2238,6 +2313,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
      { GGML_METAL_FUSION_CTL_BLEND, ops_ctl_blend_a, {}, true, ggml_metal_fusion_check_ctl_blend },
      { GGML_METAL_FUSION_CTL_BLEND, ops_ctl_blend_b, {}, true, ggml_metal_fusion_check_ctl_blend },
  

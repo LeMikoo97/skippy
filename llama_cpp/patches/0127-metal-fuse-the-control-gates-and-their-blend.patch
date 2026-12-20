@@ -11,7 +11,8 @@ dispatches per control: the mat-mul, two tanh and the fused blend.
 One kernel now computes each output element from its two weight rows of R
 values, so the stacked projection and both gates are never written:
 MUL_MAT + TANH + TANH + MUL + (SUB) + MUL + ADD in either blend order, for
-any number of tokens. The check counts the uses of the projection, its two
+up to 32 tokens. Larger batches keep the mat-mul kernel, which is cheaper
+per row. The check counts the uses of the projection, its two
 views and the two gates itself, since the gates are read through views.
 
 A decoded token of the looped model runs 96 controls: 288 fewer dispatches.
@@ -21,14 +22,14 @@ off; the blend then fuses on its own as before.
 ---
  ggml/src/ggml-metal/ggml-metal-device.cpp |  15 +++
  ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
- ggml/src/ggml-metal/ggml-metal-fusion.cpp | 120 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 125 ++++++++++++++++++++++
  ggml/src/ggml-metal/ggml-metal-fusion.h   |   1 +
  ggml/src/ggml-metal/ggml-metal-impl.h     |  13 +++
  ggml/src/ggml-metal/ggml-metal-ops.cpp    |  79 ++++++++++++++
  ggml/src/ggml-metal/ggml-metal-ops.h      |   1 +
  ggml/src/ggml-metal/kernels/misc.metal    |  44 ++++++++
- tests/test-backend-ops.cpp                |  89 ++++++++++++++++
- 9 files changed, 363 insertions(+)
+ tests/test-backend-ops.cpp                |  89 +++++++++++++++
+ 9 files changed, 368 insertions(+)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
 index cb1fa6298..001ebf60f 100644
@@ -69,10 +70,10 @@ index 4e082c0a2..c97deadc3 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
 diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
-index 73d1c7154..b8afc7e79 100644
+index 73d1c7154..c9156d7dc 100644
 --- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
-@@ -886,6 +886,117 @@ static bool ggml_metal_fusion_check_ctl_blend(
+@@ -886,6 +886,122 @@ static bool ggml_metal_fusion_check_ctl_blend(
      return true;
  }
  
@@ -149,6 +150,11 @@ index 73d1c7154..b8afc7e79 100644
 +        mm->ne[0] < 2*E) {
 +        return false;
 +    }
++    // a thread reads its two weight rows once per token: past a few dozen tokens the mat-mul kernel is cheaper
++    // than the dispatches the fusion saves
++    if (T > 32) {
++        return false;
++    }
 +
 +    for (const ggml_tensor * g : {forget, gain}) {
 +        const ggml_tensor * v = g->src[0];
@@ -190,7 +196,7 @@ index 73d1c7154..b8afc7e79 100644
  // the inkling2 mix() chain, attention over the depth: [CONCAT] + CONT + MUL_MAT + SOFT_MAX + MUL_MAT,
  // with the CONT and the scores MUL_MAT in either order.
  //   states = concat(stack, block) along dim1, [E, S, T] (or a ready stack when there is no CONCAT)
-@@ -1932,6 +2043,12 @@ static const std::vector<ggml_op> ops_add_scale  = { GGML_OP_ADD, GGML_OP_SCALE
+@@ -1932,6 +2048,12 @@ static const std::vector<ggml_op> ops_add_scale  = { GGML_OP_ADD, GGML_OP_SCALE
  static const std::vector<ggml_op> ops_situ_tail = { GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL };
  static const std::vector<ggml_op> ops_ctl_blend_a = { GGML_OP_MUL, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_ADD };
  static const std::vector<ggml_op> ops_ctl_blend_b = { GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_ADD };
@@ -203,7 +209,7 @@ index 73d1c7154..b8afc7e79 100644
  static const std::vector<ggml_op> ops_depth_mix_a = { GGML_OP_CONCAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
  static const std::vector<ggml_op> ops_depth_mix_b = { GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
  static const std::vector<ggml_op> ops_depth_mix_c = { GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
-@@ -2116,6 +2233,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+@@ -2116,6 +2238,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
      { GGML_METAL_FUSION_CTL_BLEND, ops_ctl_blend_a, {}, true, ggml_metal_fusion_check_ctl_blend },
      { GGML_METAL_FUSION_CTL_BLEND, ops_ctl_blend_b, {}, true, ggml_metal_fusion_check_ctl_blend },
  
@@ -414,7 +420,7 @@ index d5b804021..ec19a018d 100644
  //   score_s = scale * dot(state_s, query)       s < S = n_a + n_b <= 32
  //   p       = softmax(score)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index e92dc7407..aa8a7434d 100644
+index e92dc7407..dbc89ae9c 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -5393,6 +5393,90 @@ struct test_depth_mix_fuse : public test_case {
@@ -512,7 +518,7 @@ index e92dc7407..aa8a7434d 100644
      test_cases.emplace_back(new test_situ_tail_fuse({1152, 8, 1}));
      test_cases.emplace_back(new test_situ_tail_fuse({1152, 1, 2}));   // ne[2] > 1: must not fuse
      // gated control blend (inkling2 control()): 4 calls per looped visit
-+    for (int64_t n_tokens : {1, 2, 5}) {
++    for (int64_t n_tokens : {1, 2, 5, 40}) { // the largest runs unfused
 +        test_cases.emplace_back(new test_ctl_gate(2304, 64, n_tokens));
 +    }
 +    test_cases.emplace_back(new test_ctl_gate(100, 8, 3));

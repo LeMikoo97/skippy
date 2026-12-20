@@ -21,7 +21,7 @@ the fusion off; the norm and its scale still fuse.
  6 files changed, 123 insertions(+), 13 deletions(-)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
-index 350114f15..bec2a43c2 100644
+index f70914d6a..d21a777fe 100644
 --- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 @@ -334,6 +334,47 @@ static bool ggml_metal_fusion_check_l2_norm_scale(
@@ -72,7 +72,7 @@ index 350114f15..bec2a43c2 100644
  // SSM_CONV_UPDATE + CPY: the trailing cpy stores the next conv states in the recurrent cache, so the kernel
  // writes them there and the cpy is elided. a thread writes only the state it read, so the cache rows may be
  // the rows the states were read from, but no others.
-@@ -2139,6 +2180,7 @@ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGM
+@@ -2148,6 +2189,7 @@ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGM
  
  static const std::vector<ggml_op> ops_ssm_conv_update_cache = { GGML_OP_SSM_CONV_UPDATE, GGML_OP_CPY };
  static const std::vector<ggml_op> ops_l2_norm_scale = { GGML_OP_L2_NORM, GGML_OP_SCALE };
@@ -80,7 +80,7 @@ index 350114f15..bec2a43c2 100644
  static const std::vector<ggml_op> ops_ssm_conv_update_epi   = { GGML_OP_SSM_CONV_UPDATE, GGML_OP_CPY, GGML_OP_ADD, GGML_OP_SCALE };
  static const std::vector<ggml_op> ops_ssm_conv_update_epi_r = { GGML_OP_SSM_CONV_UPDATE, GGML_OP_CPY, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
  
-@@ -2259,6 +2301,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+@@ -2268,6 +2310,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
      { GGML_METAL_FUSION_SSM_CONV_UPDATE_EPI,   ops_ssm_conv_update_epi,   {}, true, ggml_metal_fusion_check_ssm_conv_update_epi },
      { GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE, ops_ssm_conv_update_cache, {}, true, ggml_metal_fusion_check_ssm_conv_update_cache },
      { GGML_METAL_FUSION_L2_NORM_SCALE,         ops_l2_norm_scale,         {}, false, ggml_metal_fusion_check_l2_norm_scale },
@@ -290,7 +290,7 @@ index db29e5d87..70f624cbf 100644
  }
  
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index aa8a7434d..63cf8d2df 100644
+index dbc89ae9c..04fa47e6d 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -12869,7 +12869,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
