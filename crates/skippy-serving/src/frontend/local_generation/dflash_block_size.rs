@@ -43,10 +43,16 @@ fn adaptive_enabled_by(setting: Option<&str>) -> bool {
 }
 
 /// Whether a request that sizes windows after drafting holds its draft's
-/// feature rows back until the next block is drafted. On by default;
-/// `SKIPPY_DFLASH_HOLD_INGEST=0` injects them after every decode.
+/// feature rows back until the next block is drafted. Off unless
+/// `SKIPPY_DFLASH_HOLD_INGEST=1`: on Inkling 2 Mini with a DFlash2 draft on
+/// Metal it matched injecting after every decode on prose and decoded code
+/// 6% slower.
 pub(super) fn hold_ingest_enabled() -> bool {
-    adaptive_enabled_by(std::env::var("SKIPPY_DFLASH_HOLD_INGEST").ok().as_deref())
+    hold_ingest_enabled_by(std::env::var("SKIPPY_DFLASH_HOLD_INGEST").ok().as_deref())
+}
+
+fn hold_ingest_enabled_by(setting: Option<&str>) -> bool {
+    setting == Some("1")
 }
 
 /// How a single-node request sizes its DFlash windows.
@@ -365,6 +371,13 @@ mod tests {
             accepted: vec![p * 100.0; MAX_TRACKED_POSITIONS],
             reached: vec![100.0; MAX_TRACKED_POSITIONS],
         }
+    }
+
+    #[test]
+    fn held_ingest_is_off_unless_turned_on() {
+        assert!(!hold_ingest_enabled_by(None));
+        assert!(!hold_ingest_enabled_by(Some("0")));
+        assert!(hold_ingest_enabled_by(Some("1")));
     }
 
     #[test]
