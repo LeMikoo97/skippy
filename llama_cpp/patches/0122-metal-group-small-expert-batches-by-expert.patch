@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 16:45:46 +1100
+Subject: [PATCH] metal: group small expert batches by expert from 5 tokens
+
+With 8 or more experts per token, from 5 tokens (a speculative verify) the
+expert matmul uses the grouped mul_mm_id kernel, which reads each chosen
+expert's weights once rather than once per token. Inkling 2 Mini at 1K depth:
+8 rows 42.3 -> 35.7 ms, 12 rows 56.3 -> 42.7 ms; 4 rows unchanged. Greedy
+output can move at rounding level. GGML_METAL_MM_ID_SMALL_OFF turns it off.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 84d771b22..b39618e43 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -48,7 +48,12 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
+     const int64_t ne20 = op->src[2]->ne[0];
+     const int64_t ne21 = op->src[2]->ne[1];
+ 
+-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && (ne21*ne20 >= 128 || ne21 >= 32);
++    // From 5 tokens with 8 or more experts each (a speculative verify), grouping the rows by expert reads
++    // each chosen expert's weights once rather than once per token: 8 rows of Inkling 2 Mini verify in
++    // 36 ms against 42.5 per token. GGML_METAL_MM_ID_SMALL_OFF keeps the per-token kernel below 16 rows.
++    static const bool small_off = getenv("GGML_METAL_MM_ID_SMALL_OFF") != nullptr;
++    const bool small_batch = !small_off && ne20 >= 8 && ne21 >= 5;
++    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && (ne21*ne20 >= 128 || ne21 >= 32 || small_batch);
+ }
+ 
+ int ggml_metal_op_mul_mat_id_nr1(const struct ggml_tensor * op) {
+-- 
+2.54.0 (Apple Git-157)
+
