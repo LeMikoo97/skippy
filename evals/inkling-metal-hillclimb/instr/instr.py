@@ -28,3 +28,9 @@ a='cparams.swa_full        = false;'
 assert a in s
 s=s.replace(a, a+'\n        if (getenv("GI_BENCH_RS_SEQ")) { cparams.n_rs_seq = (uint32_t) atoi(getenv("GI_BENCH_RS_SEQ")); }\n        if (getenv("GI_BENCH_SWA_FULL")) { cparams.swa_full = true; }',1)
 open(p,'w').write(s); print("llama-bench rollback switch added")
+# llama-completion and the other common-params tools take the same rollback switch
+p=root+'/common/common.cpp'; s=open(p).read()
+a='cparams.n_rs_seq          = params.speculative.need_n_rs_seq();'
+assert a in s
+s=s.replace(a, a+'\n    if (getenv("GI_BENCH_RS_SEQ")) { cparams.n_rs_seq = (uint32_t) atoi(getenv("GI_BENCH_RS_SEQ")); }',1)
+open(p,'w').write(s); print("common rollback switch added")
