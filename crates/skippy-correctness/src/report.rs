@@ -110,7 +110,10 @@ pub struct NativeMtpVerificationReport {
     pub rejected_tokens: u64,
     pub pending_tokens: u64,
     pub verification_count: u64,
+    /// Comparison accept rate: `accepted_tokens / (accepted_tokens + rejected_tokens)`.
     pub accept_rate: f64,
+    /// Effective draft yield: `accepted_tokens / drafted_tokens`.
+    pub draft_yield: f64,
     pub byte_identical: bool,
     pub draft_tokens: Vec<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -654,7 +657,10 @@ pub struct NativeMtpOpenAiMetricsReport {
     pub rejected_tokens: u64,
     pub pending_tokens: u64,
     pub verification_count: u64,
+    /// Comparison accept rate: `accepted_tokens / (accepted_tokens + rejected_tokens)`.
     pub accept_rate: f64,
+    /// Effective draft yield: `accepted_tokens / drafted_tokens`.
+    pub draft_yield: f64,
     pub proposal_compute_us: i64,
     pub verification_compute_us: i64,
     pub decode_token_events: u64,
