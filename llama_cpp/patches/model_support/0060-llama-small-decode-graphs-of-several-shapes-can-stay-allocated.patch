@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
-Date: Sun, 20 Dec 2026 22:06:55 +1100
+Date: Mon, 21 Dec 2026 02:30:00 +1100
 Subject: [PATCH] llama: small decode graphs of several shapes can stay
  allocated
 
@@ -10,20 +10,38 @@ the backend's graph optimization) and allocates it again. Speculative decoding
 changes shape all the time: plain steps between verify windows, and windows
 of different sizes.
 
-With LLAMA_GRAPH_SLOTS=<n>, a graph of up to 16 tokens is parked instead of
-dropped when a ubatch of another small shape arrives: it stays allocated in a
+A context can now park the graph of a small ubatch instead of dropping it
+when a ubatch of another small shape arrives: the graph stays allocated in a
 scheduler of its own, and a later ubatch of its shape makes it live again
 when its inputs still match (the same can_reuse check). Larger graphs always
 build in the reserved scheduler. A live graph of under 2048 nodes
 (LLAMA_GRAPH_SLOTS_MIN_NODES) is rebuilt in place, since it costs less to
-build than a parked scheduler costs to keep. Up to n graphs are parked; the
-one live longest ago makes room. A memory update, a reserve and a receipt
-capture drop them all, and a context with an expert cache or pipeline copies
-keeps the live graph only. The compute buffers of the parked schedulers are
-counted in the memory breakdown.
+build than a parked scheduler costs to keep. When every scheduler holds a
+graph, the one live longest ago makes room. A memory update, a reserve and a
+receipt capture make every parked graph stale, and a context with an expert
+cache or pipeline copies keeps the live graph only.
 
-Off by default: the parked schedulers add memory after load that the memory
-plan does not count.
+The schedulers are part of the context's compute memory from load.
+sched_reserve() creates them, and reserves each for the largest ubatch whose
+graph is kept, once as a single sequence and once as one token per sequence,
+so every smaller ubatch fits what is reserved. No decode adds to it: a graph
+that needed more would be counted and logged (get_graph_slot_grow_count).
+The bytes are in memory_breakdown().compute, in the expected sizes of a
+no_alloc context, and in the "compute buffer size" line of each device, with
+a line of their own saying how much of it they are. A reserve after the first
+keeps no more schedulers than the first one did, and a model whose kept
+ubatch builds under LLAMA_GRAPH_SLOTS_MIN_NODES nodes gets none.
+
+How many graphs a context keeps, and the largest ubatch among them, are
+context init options. Skippy sets them for a context opened with a
+speculative plan (a rollback depth of 2 or more): the count is what the
+model's builder asks for (llama_model::parked_decode_graphs, 3 for Inkling 2,
+0 elsewhere), the ubatch is the rollback depth, the plan's largest verify
+window, up to 16 tokens. A model on a device with memory of its own keeps
+the live graph only: the gain was measured on unified memory alone. A context
+without a speculative plan keeps the live graph only. LLAMA_GRAPH_SLOTS=<n>
+overrides the count for every context, 0 turns the graphs off, and
+LLAMA_GRAPH_SLOT_TOKENS overrides the ubatch.
 
 Inkling 2 Mini UD-Q4_K_M on an M5 Max, served with a DFlash2 draft over a
 4.7K-token prompt, q8_0 KV, median ms of a verify window by its rows:
@@ -32,49 +50,91 @@ Inkling 2 Mini UD-Q4_K_M on an M5 Max, served with a DFlash2 draft over a
   other rows, graph built again       35.8  37.4  41.1
   other rows, graph parked (n = 4)    28.4  30.9  35.5
 A plain step after a window takes 26.3 ms built again and 19.7 ms parked,
-as after another plain step.
+as after another plain step. Those runs parked graphs as shapes arrived,
+with LLAMA_GRAPH_SLOTS set for every context of the process.
 
 verify_rollback decodes plain steps and windows of two sizes in turn, and
-runs once more per fixture with the graphs parked.
+checks that the context's compute bytes are what they were at load. It runs
+once more per fixture with the graphs forced on, and once with the Inkling 2
+fixture choosing them itself: that context must reserve three graphs of up to
+its rollback depth, a context of the same model without a rollback depth
+none, and the same context with LLAMA_GRAPH_SLOTS=0 must commit the same
+tokens in less compute memory. sampling_history's check that sampling adds no
+compute bytes after load also runs with the graphs forced on.
 ---
- src/CMakeLists.txt                   |  12 ++
- src/llama-context.cpp                | 174 ++++++++++++++++++++++++++-
- src/llama-context.h                  |  36 ++++++
- src/skippy/tests/verify_rollback.cpp |  60 +++++++++
- 4 files changed, 280 insertions(+), 2 deletions(-)
+ src/CMakeLists.txt                    |  27 +++
+ src/llama-context.cpp                 | 312 +++++++++++++++++++++++++-
+ src/llama-context.h                   |  67 ++++++
+ src/llama-model.h                     |   5 +
+ src/models/models.h                   |   3 +
+ src/skippy/model_loading.cpp          |  20 +-
+ src/skippy/tests/sampling_history.cpp |   9 +-
+ src/skippy/tests/verify_rollback.cpp  | 122 ++++++++++
+ 8 files changed, 556 insertions(+), 9 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index ef91660a1..972a6157b 100644
+index ef91660a1..d5c7b7d1c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -574,10 +574,22 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -574,10 +574,30 @@ if (LLAMA_STAGE_BUILD_TESTS)
          set_tests_properties(skippy_verify_rollback_${arch}_full-size-window PROPERTIES
              FIXTURES_REQUIRED verify-rollback-${arch})
      endfunction()
 +    # The same windows with the graphs of other small shapes kept allocated, however
 +    # few nodes the fixture's graphs have: plain steps and windows of two sizes
-+    # then alternate, each running its parked graph.
-+    function(add_skippy_verify_rollback_parked_graphs arch fixture)
-+        add_test(NAME skippy_verify_rollback_${arch}_parked-graphs COMMAND skippy-verify-rollback
++    # then alternate, each running its parked graph. `forced` asks every context
++    # for three graphs; `default` leaves the choice to the model and its
++    # speculative plan, and requires that they chose to keep them.
++    function(add_skippy_verify_rollback_parked_graphs arch fixture choice)
++        if(choice STREQUAL "forced")
++            set(environment "LLAMA_GRAPH_SLOTS=3;LLAMA_GRAPH_SLOTS_MIN_NODES=0")
++        else()
++            set(environment "LLAMA_GRAPH_SLOTS_MIN_NODES=0;SKIPPY_TEST_PARKED_GRAPHS_BY_DEFAULT=1")
++        endif()
++        add_test(NAME skippy_verify_rollback_${arch}_parked-graphs-${choice} COMMAND skippy-verify-rollback
 +            "${CMAKE_CURRENT_BINARY_DIR}/verify-rollback-models/${arch}/${fixture}" ${ARGN})
-+        set_tests_properties(skippy_verify_rollback_${arch}_parked-graphs PROPERTIES
++        set_tests_properties(skippy_verify_rollback_${arch}_parked-graphs-${choice} PROPERTIES
 +            FIXTURES_REQUIRED verify-rollback-${arch}
-+            ENVIRONMENT "LLAMA_GRAPH_SLOTS=3;LLAMA_GRAPH_SLOTS_MIN_NODES=0")
++            ENVIRONMENT "${environment}")
 +    endfunction()
      add_skippy_verify_rollback_full_size_window(lfm2 lfm2-dense.gguf)
      add_skippy_verify_rollback_test(inkling2 inkling2-moe.gguf sliding-window)
      add_skippy_verify_rollback_full_size_window(inkling2 inkling2-moe.gguf)
      add_skippy_verify_rollback_test(qwen4exp qwen4exp-moe.gguf)
-+    add_skippy_verify_rollback_parked_graphs(qwen4exp qwen4exp-moe.gguf)
-+    add_skippy_verify_rollback_parked_graphs(inkling2 inkling2-moe.gguf full-size-window)
++    add_skippy_verify_rollback_parked_graphs(qwen4exp qwen4exp-moe.gguf forced)
++    add_skippy_verify_rollback_parked_graphs(inkling2 inkling2-moe.gguf forced full-size-window)
++    add_skippy_verify_rollback_parked_graphs(inkling2 inkling2-moe.gguf default full-size-window)
      # lfm2's fixture slides its attention window, so it checkpoints every window.
      add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)
      add_skippy_verify_rollback_test(glm5-next glm5-next-moe.gguf)
+@@ -712,6 +732,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
+             set_tests_properties(skippy_sampling_history_${family}_${mode} PROPERTIES
+                 FIXTURES_REQUIRED ${fixture})
+         endforeach()
++        # Parked decode graphs are compute memory reserved at load like the rest.
++        add_test(NAME skippy_sampling_history_${family}_argmax_parked-graphs
++            COMMAND skippy-sampling-history
++                "${SKIPPY_MODEL_FIXTURE_DIR}/${family}-dense.gguf" argmax ${state})
++        set_tests_properties(skippy_sampling_history_${family}_argmax_parked-graphs PROPERTIES
++            FIXTURES_REQUIRED ${fixture}
++            ENVIRONMENT "LLAMA_GRAPH_SLOTS=3;LLAMA_GRAPH_SLOTS_MIN_NODES=0")
+     endfunction()
+     add_skippy_sampling_history_tests(gemma skippy-model-loader-fixtures dense)
+     if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e1e3db454..50b60aa63 100644
+index e1e3db454..79662ec81 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -717,6 +717,9 @@ llama_context::~llama_context() {
+@@ -400,6 +400,8 @@ llama_context::llama_context(
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+     cparams.sampling_token_only = init_options.sampling_token_only;
++    graph_slots_init       = init_options.graph_slots;
++    graph_slot_tokens_init = init_options.graph_slot_tokens;
+ 
+     // Initialize backend samplers here so they are part of the sampling graph
+     // before the reserve passes run later in this function. This avoids a later
+@@ -717,6 +719,9 @@ llama_context::~llama_context() {
      // wait for any pending asynchronous copies into the output buffers before they are freed
      synchronize();
  
@@ -84,27 +144,77 @@ index e1e3db454..50b60aa63 100644
      // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
      if (!model.no_alloc() && !opt_ctx) {
          for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-@@ -894,6 +897,19 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
+@@ -894,6 +899,30 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
  
      synchronize();
  
 +    // the reserve below sizes the reserved scheduler, and may replace it
 +    graph_slots_clear();
 +    {
-+        // Off unless asked for: every parked scheduler adds its buffers to the context's memory after
-+        // load, which the memory plan does not count. LLAMA_GRAPH_SLOTS is how many graphs are kept.
++        // The context was created with how many graphs it parks and the largest ubatch whose graph is kept.
++        // LLAMA_GRAPH_SLOTS overrides how many, for any context: 0 keeps the live graph only.
++        // LLAMA_GRAPH_SLOT_TOKENS overrides the ubatch size, up to 16 tokens.
 +        // A live graph of under LLAMA_GRAPH_SLOTS_MIN_NODES nodes (2048) is rebuilt in place: it costs
 +        // less to build than a scheduler, with the bookkeeping of a full-size graph, costs to keep.
 +        const char * LLAMA_GRAPH_SLOTS           = getenv("LLAMA_GRAPH_SLOTS");
++        const char * LLAMA_GRAPH_SLOT_TOKENS     = getenv("LLAMA_GRAPH_SLOT_TOKENS");
 +        const char * LLAMA_GRAPH_SLOTS_MIN_NODES = getenv("LLAMA_GRAPH_SLOTS_MIN_NODES");
-+        graph_slots_max       = LLAMA_GRAPH_SLOTS ? (uint32_t) std::clamp(atoi(LLAMA_GRAPH_SLOTS), 0, 8) : 0;
++        const int slots  = LLAMA_GRAPH_SLOTS ? atoi(LLAMA_GRAPH_SLOTS) : (int) std::min(graph_slots_init, GRAPH_SLOTS_MAX);
++        const int tokens = LLAMA_GRAPH_SLOT_TOKENS ? atoi(LLAMA_GRAPH_SLOT_TOKENS) :
++                graph_slot_tokens_init > 0 ? (int) std::min(graph_slot_tokens_init, GRAPH_SLOT_MAX_TOKENS) :
++                (int) GRAPH_SLOT_MAX_TOKENS;
++        graph_slots_max       = (uint32_t) std::clamp(slots, 0, (int) GRAPH_SLOTS_MAX);
++        graph_slot_tokens     = (uint32_t) std::clamp(tokens, 1, (int) GRAPH_SLOT_MAX_TOKENS);
 +        graph_slots_min_nodes = LLAMA_GRAPH_SLOTS_MIN_NODES ? std::max(atoi(LLAMA_GRAPH_SLOTS_MIN_NODES), 0) : 2048;
++        // a later reserve keeps no more graphs than the first one, which sized the context's memory
++        if (graph_slots_decided) {
++            graph_slots_max = std::min(graph_slots_max, graph_slots_first);
++        }
 +    }
 +
      const int64_t t_start_us = ggml_time_us();
  
      const uint32_t n_seqs = cparams.n_seq_max;
-@@ -1208,6 +1224,7 @@ bool llama_context::memory_update(
+@@ -997,6 +1026,17 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
+         n_input_tensors_tg = this->n_input_tensors;
+     }
+ 
++    // the schedulers of the parked graphs, before the last reserve so the reserve graph stays the pp graph
++    if (!model.skippy_receipt_audit_only && !cparams.training) {
++        graph_slots_reserve(mctx.get(), graph_build_inputs);
++    } else {
++        graph_slots_max = 0;
++    }
++    if (!model.skippy_receipt_audit_only) {
++        graph_slots_first   = graph_slots_decided ? std::min(graph_slots_first, graph_slots_max) : graph_slots_max;
++        graph_slots_decided = true;
++    }
++
+     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+     if (!model.skippy_receipt_audit_only) {
+         // TODO: the worst case graph is not always reached for `n_seqs > 1`
+@@ -1025,10 +1065,18 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
+         if (!model.no_alloc()) {
+             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+         }
+-        if (backend_buf_exp_size[i] > 1) {
++        // every scheduler of the context: the memory plan reads this line as the context's compute memory
++        const size_t size_parked = i < graph_slots_size.size() ? graph_slots_size[i] : 0;
++        const size_t size_total  = backend_buf_exp_size[i] + size_parked;
++        if (size_total > 1) {
+             LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+                     ggml_backend_buft_name(buft),
+-                    backend_buf_exp_size[i] / 1024.0 / 1024.0);
++                    size_total / 1024.0 / 1024.0);
++        }
++        if (size_parked > 0) {
++            LLAMA_LOG_INFO("%s: %10s parked decode graphs = %8.2f MiB of it (%u graphs of up to %u tokens)\n", __func__,
++                    ggml_backend_buft_name(buft),
++                    size_parked / 1024.0 / 1024.0, graph_slots_max, graph_slot_tokens);
+         }
+     }
+ 
+@@ -1208,6 +1256,7 @@ bool llama_context::memory_update(
              res->reset();
          }
          gf_res_prev_active = nullptr;
@@ -112,7 +222,7 @@ index e1e3db454..50b60aa63 100644
  
          if (!mctx->apply()) {
              LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
-@@ -1545,6 +1562,7 @@ void llama_context::set_receipt_capture(std::shared_ptr<skippy_receipt_capture>
+@@ -1545,6 +1594,7 @@ void llama_context::set_receipt_capture(std::shared_ptr<skippy_receipt_capture>
      // the next ubatch rebuilds its graph, so the receipt tensors get marked, and
      // the scheduler re-plans its allocation with them kept alive
      gf_res_prev_active = nullptr;
@@ -120,7 +230,7 @@ index e1e3db454..50b60aa63 100644
      sched_need_reserve = true;
  }
  
-@@ -2024,13 +2042,25 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2024,13 +2074,25 @@ llm_graph_result * llama_context::process_ubatch(
      }
  
      auto * res = get_gf_res_prev();
@@ -131,7 +241,7 @@ index e1e3db454..50b60aa63 100644
 +                && res->can_reuse(graph_params(res, ubatch, mctx, gtype, graph_build_inputs));
 +    };
 +    bool reuse = reusable();
-+    if (!reuse && (graph_slots_max > 0 || !sched_is_main)) {
++    if (!reuse && (!graph_slots.empty() || !sched_is_main)) {
 +        // another graph and scheduler may become the live ones
 +        graph_slot_select(ubatch, mctx, gtype, graph_build_inputs);
 +        res   = get_gf_res_prev();
@@ -148,21 +258,28 @@ index e1e3db454..50b60aa63 100644
          //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
          trace.set_detail("reuse");
  
-@@ -2096,6 +2126,7 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2095,7 +2157,17 @@ llm_graph_result * llama_context::process_ubatch(
+         }
          alloc_trace.end();
  
++        if (!sched_is_main && graph_slots_bytes() > graph_slots_bytes_reserved()) {
++            // The reserve covers every ubatch graph_slots_usable() admits, so this is a graph that grew with
++            // something else. The scheduler keeps the larger buffer.
++            ++graph_slot_grow_count;
++            LLAMA_LOG_WARN("%s: a parked graph of %d tokens needed more than was reserved for it: %.2f MiB now held, %.2f MiB reserved\n",
++                    __func__, (int) ubatch.n_tokens,
++                    graph_slots_bytes() / 1024.0 / 1024.0, graph_slots_bytes_reserved() / 1024.0 / 1024.0);
++        }
++
          gf_res_prev_active = res;
 +        gf_live_shape      = graph_slot_shape(ubatch);
      }
  
      // set the input data for the input tensors
-@@ -3307,6 +3338,137 @@ llm_graph_result * llama_context::get_gf_res_prev() {
+@@ -3307,6 +3379,229 @@ llm_graph_result * llama_context::get_gf_res_prev() {
      return gf_res_prev[n_outputs > 0].get();
  }
  
-+// the largest ubatch whose graph is parked: a speculative verify window or a draft block
-+static constexpr uint32_t GRAPH_SLOT_MAX_TOKENS = 16;
-+
 +uint32_t llama_context::graph_slot_shape(const llama_ubatch & ubatch) const {
 +    return ubatch.n_tokens << 2 | (ubatch.token != nullptr ? 2u : 0u) | (n_outputs > 0 ? 1u : 0u);
 +}
@@ -170,8 +287,114 @@ index e1e3db454..50b60aa63 100644
 +bool llama_context::graph_slots_usable(const llama_ubatch & ubatch) const {
 +    // a receipt re-plans the allocation around its tensors, the expert cache and the pipeline copies belong
 +    // to one scheduler, and training allocates outside it
-+    return graph_slots_max > 0 && !graph_reuse_disable && ubatch.n_tokens <= GRAPH_SLOT_MAX_TOKENS
-+            && !receipt_capture && !moe_cache && !sched_params_cur.parallel && opt_ctx == nullptr;
++    return !graph_slots.empty() && !graph_reuse_disable
++            && ubatch.n_tokens <= graph_slot_tokens && ubatch.n_seqs <= graph_slot_seqs
++            && !receipt_capture && opt_ctx == nullptr;
++}
++
++bool llama_context::graph_slots_reserve(
++        const llama_memory_context_i * mctx, const skippy_graph_build_inputs & graph_build_inputs) {
++    graph_slots_size.assign(backend_ptrs.size(), 0);
++    graph_slot_seqs = 0;
++
++    // the expert cache and the pipeline copies belong to one scheduler
++    if (graph_slots_max == 0 || graph_reuse_disable || moe_cache || sched_params_cur.parallel) {
++        graph_slots_max = 0;
++        return true;
++    }
++
++    // The largest ubatch whose graph is kept, as one sequence and as one token per sequence: the scheduler
++    // keeps the larger of the two allocations, and every ubatch in between fits it.
++    graph_slot_tokens = std::min({graph_slot_tokens, cparams.n_ctx, cparams.n_ubatch});
++    const uint32_t n_tokens  = graph_slot_tokens;
++    const uint32_t n_seqs    = std::min(n_tokens, cparams.n_seq_max);
++    const uint32_t n_outputs = std::min(n_tokens, cparams.n_outputs_max);
++
++    const bool no_alloc = model.no_alloc();
++
++    const auto drop = [&]() {
++        graph_slots.clear();
++        graph_slots_size.assign(backend_ptrs.size(), 0);
++        graph_slots_max = 0;
++    };
++
++    for (uint32_t i = 0; i < graph_slots_max; ++i) {
++        graph_slot slot;
++        slot.res = std::make_unique<llm_graph_result>(graph_max_nodes());
++        slot.sched.reset(ggml_backend_sched_new(
++                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
++        ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
++        ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
++
++        std::vector<size_t> sizes(backend_ptrs.size(), 0);
++        int  n_nodes   = 0;
++        bool allocated = true;
++
++        // graph_reserve() reserves the context's scheduler
++        std::swap(sched, slot.sched);
++        for (uint32_t seqs = 1; allocated && seqs <= n_seqs; seqs = seqs < n_seqs ? n_seqs : n_seqs + 1) {
++            std::vector<size_t> measured(backend_ptrs.size(), 0);
++            auto * gf = graph_reserve(n_tokens, seqs, n_outputs, mctx,
++                    no_alloc, no_alloc ? measured.data() : nullptr, graph_build_inputs, false, false);
++            if (gf == nullptr) {
++                allocated = false;
++                break;
++            }
++            n_nodes = std::max(n_nodes, ggml_graph_n_nodes(gf));
++            for (size_t b = 0; b < sizes.size(); ++b) {
++                sizes[b] = std::max(sizes[b], measured[b]);
++            }
++        }
++        std::swap(sched, slot.sched);
++
++        if (!allocated) {
++            LLAMA_LOG_WARN("%s: no compute buffers for parked decode graphs, the context keeps its live graph only\n", __func__);
++            drop();
++            return false;
++        }
++        if (n_nodes < graph_slots_min_nodes) {
++            // no live graph of this model would be parked: each is cheaper to build again
++            drop();
++            return true;
++        }
++
++        for (size_t b = 0; b < sizes.size(); ++b) {
++            if (!no_alloc) {
++                sizes[b] = ggml_backend_sched_get_buffer_size(slot.sched.get(), backend_ptrs[b]);
++            }
++            graph_slots_size[b] += sizes[b];
++        }
++        if (!no_alloc) {
++            graph_slots.push_back(std::move(slot));
++        }
++    }
++
++    graph_slot_seqs = n_seqs;
++    return true;
++}
++
++size_t llama_context::graph_slots_bytes() const {
++    size_t total = 0;
++    for (ggml_backend_t backend : backend_ptrs) {
++        if (!sched_is_main) {
++            total += ggml_backend_sched_get_buffer_size(sched.get(), backend);
++        }
++        for (const auto & slot : graph_slots) {
++            if (!slot.main) {
++                total += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
++            }
++        }
++    }
++    return total;
++}
++
++size_t llama_context::graph_slots_bytes_reserved() const {
++    size_t total = 0;
++    for (const size_t size : graph_slots_size) {
++        total += size;
++    }
++    return total;
 +}
 +
 +void llama_context::graph_slot_swap(graph_slot & slot) {
@@ -230,7 +453,7 @@ index e1e3db454..50b60aa63 100644
 +    }
 +
 +    // Build in a scheduler that does not hold the live graph: one whose parked graph is this shape gone
-+    // stale, an empty one, a new one, or else the one live longest ago.
++    // stale, an empty one, or else the one live longest ago. sched_reserve() made them all.
 +    graph_slot * target = nullptr;
 +    for (auto & slot : graph_slots) {
 +        if (slot.valid && slot.shape == shape) {
@@ -242,17 +465,6 @@ index e1e3db454..50b60aa63 100644
 +        if (target == nullptr && !slot.valid) {
 +            target = &slot;
 +        }
-+    }
-+    if (target == nullptr && graph_slots.size() < graph_slots_max) {
-+        graph_slot slot;
-+        slot.res = std::make_unique<llm_graph_result>(graph_max_nodes());
-+        slot.sched.reset(ggml_backend_sched_new(
-+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-+                sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
-+        ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
-+        ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
-+        graph_slots.push_back(std::move(slot));
-+        target = &graph_slots.back();
 +    }
 +    if (target == nullptr) {
 +        for (auto & slot : graph_slots) {
@@ -294,7 +506,7 @@ index e1e3db454..50b60aa63 100644
  // pack sampler outputs into as few sequences as possible before using sequences without samplers
  static void ubatch_prepare_reserve(
                llama_ubatch                            & ubatch,
-@@ -3451,6 +3613,10 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_t
+@@ -3451,6 +3746,10 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_t
  
      skippy_trace::scope trace("llama.graph_reserve", "tokens", n_tokens);
  
@@ -305,7 +517,14 @@ index e1e3db454..50b60aa63 100644
      if (n_tokens % n_seqs != 0) {
          n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
-@@ -4794,6 +4960,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4788,12 +5087,16 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             ggml_backend_t             backend = backends[i].get();
+             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
+             ret[buft].compute += backend_buf_exp_size[i];
++            ret[buft].compute += i < graph_slots_size.size() ? graph_slots_size[i] : 0;
+         }
+     } else {
+         for (const auto & backend_ptr : backends) {
              ggml_backend_t             backend = backend_ptr.get();
              ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
              ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
@@ -315,7 +534,7 @@ index e1e3db454..50b60aa63 100644
          }
      }
      return ret;
-@@ -4950,6 +5119,7 @@ void llama_context::opt_epoch_iter(
+@@ -4950,6 +5253,7 @@ void llama_context::opt_epoch_iter(
  
              // the optimizer graph is allocated outside sched, so the next decode must rebuild
              gf_res_prev_active = nullptr;
@@ -324,20 +543,37 @@ index e1e3db454..50b60aa63 100644
  
              auto * gf = model.build_graph(gparams);
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 4f9b5558c..35d3825c0 100644
+index 4f9b5558c..75dbb9486 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -368,6 +368,9 @@ public:
+@@ -42,6 +42,11 @@ int64_t llama_decode_input_width(
+ 
+ struct skippy_context_init_options {
+     bool sampling_token_only = false;
++    // Decode graphs of other small shapes kept allocated beside the live one (llama_context::graph_slot):
++    // how many, and the most tokens a ubatch may have for its graph to be kept. Their schedulers are
++    // reserved with the context. 0 graphs keeps the live graph only.
++    uint32_t graph_slots       = 0;
++    uint32_t graph_slot_tokens = 0;
+ };
+ 
+ int skippy_external_decode_observe(llama_context * ctx, const llama_batch & batch);
+@@ -368,6 +373,14 @@ public:
      // live graph result of the most recent schedule, or null before the first build
      llm_graph_result * get_gf_res_prev_active() const;
  
 +    // ubatches that ran a parked graph made live again instead of building theirs
 +    uint64_t get_graph_slot_reuse_count() const { return graph_slot_reuse_count; }
++    // schedulers reserved for parked graphs, and the most tokens a ubatch may have for its graph to be kept
++    uint32_t get_graph_slots() const { return graph_slots_max; }
++    uint32_t get_graph_slot_tokens() const { return graph_slot_tokens; }
++    // graphs that needed more than the scheduler reserved for them held
++    uint64_t get_graph_slot_grow_count() const { return graph_slot_grow_count; }
 +
      // returns the result of ggml_backend_sched_graph_compute_async execution
      ggml_status graph_compute(ggml_cgraph * gf, bool batched);
  
-@@ -582,6 +585,39 @@ private:
+@@ -582,6 +595,60 @@ private:
  
      llm_graph_result * gf_res_prev_active = nullptr;
  
@@ -345,6 +581,9 @@ index 4f9b5558c..35d3825c0 100644
 +    // A context that alternates between a few small shapes (a plain step and verify windows of several sizes,
 +    // or a draft's block and its feature rows) makes a parked graph live again instead of rebuilding it:
 +    // the build, the split with the backend's graph optimization and the allocation are all skipped.
++    //
++    // The schedulers are created by sched_reserve(), each reserved for the largest ubatch whose graph is
++    // kept, so they are part of the context's compute memory from load and no decode adds to it.
 +    struct graph_slot {
 +        llm_graph_result_ptr   res;
 +        ggml_backend_sched_ptr sched;
@@ -354,8 +593,20 @@ index 4f9b5558c..35d3825c0 100644
 +        bool     main     = false; // sched is the scheduler reserved for the worst-case graphs
 +    };
 +    std::vector<graph_slot> graph_slots;
-+    uint32_t graph_slots_max  = 0;    // parked graphs kept; 0 keeps the live graph only (LLAMA_GRAPH_SLOTS)
++    static constexpr uint32_t GRAPH_SLOTS_MAX       = 8;
++    // the largest ubatch whose graph is parked: a speculative verify window or a draft block
++    static constexpr uint32_t GRAPH_SLOT_MAX_TOKENS = 16;
++    uint32_t graph_slots_init       = 0; // graphs and tokens asked for at creation, see skippy_context_init_options
++    uint32_t graph_slot_tokens_init = 0;
++    uint32_t graph_slots_max   = 0;   // parked graphs kept; 0 keeps the live graph only (LLAMA_GRAPH_SLOTS overrides)
++    uint32_t graph_slots_first = 0;   // how many the context's first reserve kept, once graph_slots_decided
++    bool     graph_slots_decided = false;
++    uint32_t graph_slot_tokens = 0;   // the largest ubatch whose graph is kept (LLAMA_GRAPH_SLOT_TOKENS overrides)
++    uint32_t graph_slot_seqs   = 0;   // the most sequences such a ubatch may hold
 +    int      graph_slots_min_nodes = 0; // a live graph of fewer nodes is rebuilt in place instead of parked
++    // bytes reserved for the parked graphs per backend, all schedulers together
++    std::vector<size_t> graph_slots_size;
++    uint64_t graph_slot_grow_count = 0;
 +    uint64_t graph_slots_tick = 0;
 +    uint64_t graph_slot_reuse_count = 0;
 +    uint32_t gf_live_shape    = 0;    // graph_slot_shape() of the ubatch the live graph was built for
@@ -370,6 +621,12 @@ index 4f9b5558c..35d3825c0 100644
 +    // scheduler to build it in that does not hold the live graph, so that graph stays allocated.
 +    void graph_slot_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx,
 +                           llm_graph_type gtype, const skippy_graph_build_inputs & graph_build_inputs);
++    // Creates the schedulers of the parked graphs and reserves each for the largest ubatch whose graph is kept.
++    // Returns false when one could not be allocated; no scheduler is kept then.
++    bool graph_slots_reserve(const llama_memory_context_i * mctx, const skippy_graph_build_inputs & graph_build_inputs);
++    // bytes the schedulers of the parked graphs hold now, and what sched_reserve() reserved for them
++    size_t graph_slots_bytes() const;
++    size_t graph_slots_bytes_reserved() const;
 +    void graph_slots_restore_main(); // the reserved scheduler is live again
 +    void graph_slots_invalidate();   // no parked graph can be reused
 +    void graph_slots_clear();        // back to the reserved scheduler alone
@@ -377,22 +634,138 @@ index 4f9b5558c..35d3825c0 100644
      bool activation_boundary_observed = false;
      bool activation_boundary_stable = true;
      enum ggml_type activation_boundary_type = GGML_TYPE_COUNT;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 5e79d2db9..942235cd9 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1110,6 +1110,11 @@ struct llama_model {
+     // apply Hadamard transform to the lightning indexer keys
+     virtual bool lid_k_hdmd() const { return false; }
+ 
++    // How many decode graphs of other small shapes a context opened for speculative decoding keeps allocated
++    // beside its live one (llama_context::graph_slot). Each one is compute memory reserved at load, so a
++    // builder asks for them only where returning to a kept graph was measured against building it again.
++    virtual uint32_t parked_decode_graphs() const { return 0; }
++
+     // the graph runs the recurrent layers per group of a grouped ubatch, see llama_batch_allocr::split_equal_grouped()
+     virtual bool graph_takes_grouped_ubatches() const { return false; }
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 65ea6975e..9371d4f56 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2838,6 +2838,9 @@ struct llama_model_inkling2 : public llama_model_base {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
++    // A plain step and verify windows of two other sizes: a graph of this model takes 5 to 7 ms to build,
++    // split and allocate again on Metal, a quarter of a step.
++    uint32_t parked_decode_graphs() const override { return 3; }
+     ~llama_model_inkling2() override;
+ 
+     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
+diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
+index 68f3e8bb6..d7fff4c36 100644
+--- a/src/skippy/model_loading.cpp
++++ b/src/skippy/model_loading.cpp
+@@ -607,6 +607,12 @@ static bool skippy_on_integrated_devices(const llama_model & model) {
+             [](const auto & device) { return skippy_device_has_unified_memory(device.dev); });
+ }
+ 
++// Every device of the model shares the host's memory, or the model runs on the CPU.
++static bool skippy_off_discrete_devices(const llama_model & model) {
++    return std::all_of(model.devices.begin(), model.devices.end(),
++            [](const auto & device) { return skippy_device_has_unified_memory(device.dev); });
++}
++
+ static bool skippy_context_capacity(
+         const skippy_runtime_config * config,
+                          uint32_t   lane_count,
+@@ -867,9 +873,17 @@ enum skippy_status skippy_finish_model_open(
+ 
+     skippy_graph_build_inputs graph_build_inputs = skippy_graph_build_inputs_from_config(config);
+     graph_build_inputs.n_rs_resident = n_rs_resident;
+-    const skippy_context_init_options init_options = {
+-        /* .sampling_token_only = */ true,
+-    };
++    skippy_context_init_options init_options;
++    init_options.sampling_token_only = true;
++    // A context opened with a speculative plan alternates between plain steps and verify windows of up to
++    // the planned rollback depth, a new graph shape nearly every time. It keeps the graphs of a few of those
++    // shapes allocated where the model's builder asks for them, reserved here with the rest of its compute
++    // memory. Devices with memory of their own keep the live graph only, as does a context without a plan.
++    // LLAMA_GRAPH_SLOTS overrides the count for every context; 0 turns the graphs off.
++    if (planned_verify_outputs >= 2 && !params.embeddings && skippy_off_discrete_devices(*model)) {
++        init_options.graph_slots       = model->parked_decode_graphs();
++        init_options.graph_slot_tokens = planned_verify_outputs;
++    }
+     skippy_trace::scope context_trace("llama.context_init");
+     context_trace.set_detail("target");
+     stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs, init_options);
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index ef4d045da..5ed521ff8 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -698,7 +698,10 @@ void backend_sampler_avoids_logits_pad_bloat(const skippy_runtime_config & base_
+     skippy_error * error = nullptr;
+     ok(skippy_model_open(fixture_path.c_str(), &config, &model, &error), error);
+ 
++    // Everything the context computes in is reserved when it opens, the schedulers of its parked decode
++    // graphs included: no decode below may add to it.
+     const size_t baseline_compute = total_compute_bytes(model->ctx);
++    const uint32_t parked_graphs = model->ctx->get_graph_slots();
+ 
+     auto * s0 = create(model);
+     auto * s1 = create(model);
+@@ -761,9 +764,11 @@ void backend_sampler_avoids_logits_pad_bloat(const skippy_runtime_config & base_
+     CHECK(count == 2 && indexes[0] == 0 && indexes[1] == 1);
+     CHECK(multi_predicted[0] == expected_row0 && multi_predicted[1] == expected_row1);
+     CHECK(total_compute_bytes(model->ctx) == baseline_compute);
++    CHECK(model->ctx->get_graph_slots() == parked_graphs);
++    CHECK(model->ctx->get_graph_slot_grow_count() == 0);
+ 
+-    std::fprintf(stderr, "sampler compute bytes: baseline=%zu after=%zu (n_vocab=%u n_ubatch=%u)\n",
+-            baseline_compute, after_compute, n_vocab, n_ubatch);
++    std::fprintf(stderr, "sampler compute bytes: baseline=%zu after=%zu (n_vocab=%u n_ubatch=%u, %u parked graphs)\n",
++            baseline_compute, after_compute, n_vocab, n_ubatch, parked_graphs);
+ 
+     release(s0);
+     release(s1);
 diff --git a/src/skippy/tests/verify_rollback.cpp b/src/skippy/tests/verify_rollback.cpp
-index 0f683b21f..182c07c5e 100644
+index 5f08abcb0..e8f6f777f 100644
 --- a/src/skippy/tests/verify_rollback.cpp
 +++ b/src/skippy/tests/verify_rollback.cpp
-@@ -4,6 +4,10 @@
+@@ -4,6 +4,13 @@
  // and when windows are pipelined: the next window decodes before the previous
  // one is resolved, and a rejection then lands in the earlier window.
  //
 +// Plain steps and windows of two sizes in turn must commit those tokens too.
-+// With LLAMA_GRAPH_SLOTS set, each of the three shapes then runs a graph kept
-+// allocated from its last turn instead of one built again.
++// A context that parks decode graphs runs each of the three shapes in a graph
++// kept allocated from its last turn instead of one built again. It reserves
++// the schedulers of those graphs when it opens, and no decode adds to its
++// compute memory. A model whose builder asks for parked graphs gets them for a
++// context opened with a rollback depth, and for no other.
 +//
  // Hybrid memory with sliding-window attention rolls back in place only on a
  // full-size SWA cache. There the state after every rollback must equal, byte
  // for byte, the state of a session that decoded the accepted prefix alone,
-@@ -212,6 +216,61 @@ void speculate(skippy_model * model, const Reference & reference_run, Rollback w
+@@ -81,6 +88,15 @@ llama_token decode(skippy_session * session, llama_token token) {
+ 
+ const std::vector<llama_token> PROMPT = {1, 7, 3, 9, 4, 12, 5};
+ 
++size_t compute_bytes(const skippy_model * model) {
++    size_t total = 0;
++    for (const auto & [buft, data] : model->ctx->memory_breakdown()) {
++        (void) buft;
++        total += data.compute;
++    }
++    return total;
++}
++
+ // Bytes of the session's partial (recurrent and sliding-window) state. Its
+ // size follows how many sliding-window rows the session still holds.
+ size_t partial_state_size(skippy_session * session) {
+@@ -220,6 +236,110 @@ void speculate(skippy_model * model, const Reference & reference_run, Rollback w
      ok(skippy_session_free(session, &error), error);
  }
  
@@ -403,6 +776,8 @@ index 0f683b21f..182c07c5e 100644
 +    prefill(session, std::vector<llama_token>(PROMPT.begin(), PROMPT.end() - 1));
 +    const uint64_t prefix = PROMPT.size() - 1;
 +    const uint64_t reused_before = model->ctx->get_graph_slot_reuse_count();
++    const uint32_t parked_graphs = model->ctx->get_graph_slots();
++    const size_t compute_before = compute_bytes(model);
 +    size_t committed = 0;
 +    llama_token current = PROMPT.back();
 +    const size_t shapes[] = {1, WINDOW, 3};
@@ -440,28 +815,76 @@ index 0f683b21f..182c07c5e 100644
 +        }
 +        current = predicted[accepted];
 +    }
-+    const char * slots = std::getenv("LLAMA_GRAPH_SLOTS");
-+    if (slots != nullptr && std::atoi(slots) >= 2) {
-+        const uint64_t reused = model->ctx->get_graph_slot_reuse_count() - reused_before;
-+        std::fprintf(stderr, "alternating shapes: %llu ubatches ran a parked graph\n",
-+                static_cast<unsigned long long>(reused));
-+        CHECK(reused > 0);
-+    }
++    const uint64_t reused = model->ctx->get_graph_slot_reuse_count() - reused_before;
++    std::fprintf(stderr, "alternating shapes: %llu ubatches ran one of %u parked graphs\n",
++            static_cast<unsigned long long>(reused), parked_graphs);
++    // Two parked graphs and the live one hold the three shapes.
++    CHECK(parked_graphs >= 2 ? reused > 0 : parked_graphs > 0 || reused == 0);
++    // The graphs were built in schedulers reserved with the context.
++    CHECK(model->ctx->get_graph_slots() == parked_graphs);
++    CHECK(model->ctx->get_graph_slot_grow_count() == 0);
++    CHECK(compute_bytes(model) == compute_before);
 +    skippy_error * error = nullptr;
 +    ok(skippy_session_free(session, &error), error);
++}
++
++// What a context reserves for parked graphs follows how it was opened: a
++// rollback depth of `rollback_tokens` keeps graphs of up to that many tokens
++// where the model's builder asks for them, a context without one keeps the
++// live graph only, and LLAMA_GRAPH_SLOTS overrides both. The reserved bytes
++// are in the compute memory the context reports from the moment it opens.
++void parked_graphs_follow_the_speculative_plan(
++        const char * path, skippy_model * speculative, uint32_t rollback_tokens, int32_t swa_full,
++        const std::vector<llama_token> & expected) {
++    const char * forced = std::getenv("LLAMA_GRAPH_SLOTS");
++    const bool by_default = std::getenv("SKIPPY_TEST_PARKED_GRAPHS_BY_DEFAULT") != nullptr;
++    const uint32_t asked = speculative->model->parked_decode_graphs();
++    const uint32_t kept = speculative->ctx->get_graph_slots();
++    if (by_default) {
++        CHECK(forced == nullptr);
++        CHECK(asked > 0);
++    }
++    if (forced == nullptr && std::getenv("LLAMA_GRAPH_SLOTS_MIN_NODES") != nullptr) {
++        CHECK(kept == asked);
++    }
++    if (kept > 0) {
++        CHECK(speculative->ctx->get_graph_slot_tokens() == rollback_tokens);
++    }
++
++    skippy_model * plain = open(path, 0, swa_full);
++    CHECK(forced != nullptr || plain->ctx->get_graph_slots() == 0);
++    release(plain);
++
++    if (forced == nullptr) {
++        // The same context with the graphs turned off: it holds less compute
++        // memory, and commits the same tokens with every graph built again.
++        setenv("LLAMA_GRAPH_SLOTS", "0", 1);
++        skippy_model * rebuilt = open(path, rollback_tokens, swa_full);
++        unsetenv("LLAMA_GRAPH_SLOTS");
++        CHECK(rebuilt->ctx->get_graph_slots() == 0);
++        const size_t with_graphs = compute_bytes(speculative);
++        const size_t without = compute_bytes(rebuilt);
++        std::fprintf(stderr, "parked graphs: %u of up to %u tokens, compute memory %zu bytes, %zu without them\n",
++                kept, speculative->ctx->get_graph_slot_tokens(), with_graphs, without);
++        CHECK(kept > 0 ? with_graphs > without : with_graphs == without);
++        alternate_shapes(rebuilt, expected);
++        CHECK(rebuilt->ctx->get_graph_slot_reuse_count() == 0);
++        release(rebuilt);
++    }
 +}
 +
  std::vector<llama_token> window_of(
          llama_token first,
          const std::vector<llama_token> & expected,
-@@ -687,6 +746,7 @@ int main(int argc, char ** argv) {
+@@ -697,6 +817,8 @@ int main(int argc, char ** argv) {
          rollback_past_last_decode_is_refused(deep, expected);
      } else {
          speculate_pipelined(deep, deep_reference);
 +        alternate_shapes(deep, expected);
++        parked_graphs_follow_the_speculative_plan(argv[1], deep, WINDOW + 2, swa_full, expected);
      }
      release(deep);
-     // Shallower than a window: every rejected window restores a host checkpoint.
+     // Rollback slots change where state is stored, never what is decoded.
 -- 
 2.54.0 (Apple Git-157)
 
