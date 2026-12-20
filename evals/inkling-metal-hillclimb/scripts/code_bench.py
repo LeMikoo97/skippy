@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""8 greedy coding prompts against a running OpenAI-compatible server (Skippy or llama-server).
+"""8 greedy coding (or, with CODE_BENCH_SET=prose, prose) prompts against a running OpenAI-compatible server (Skippy or llama-server).
 Prints one INKLING_CODE line per prompt and a INKLING_CODE_SUMMARY line, and writes each completion
 to OUT_DIR/<tag>-<i>.txt so two arms can be compared for identical greedy text.
   python3 code_bench.py BASE_URL MODEL_ID TAG OUT_DIR [EXTRA_BODY_JSON]"""
@@ -17,6 +17,19 @@ PROMPTS = [
     "Write a SQL query that returns, for each customer, their most recent order and its total, given tables customers(id, name) and orders(id, customer_id, created_at, total).",
     "Write unit tests with pytest for a function slugify(text: str) -> str that lowercases, strips accents, and replaces non-alphanumerics with single hyphens.",
 ]
+PROSE = [
+    "Write a short story about a lighthouse keeper who finds a message in a bottle. About 400 words.",
+    "Explain to a curious teenager why the sky is blue and sunsets are red, in plain conversational language.",
+    "Write a warm, slightly funny wedding toast from a best friend who has known the groom since primary school.",
+    "Describe a walk through an old city market at dawn, with attention to sounds and smells.",
+    "Give a balanced overview of the causes of the First World War for a general reader.",
+    "Write a letter from a grandmother to her grandchild about what she learned from growing a garden.",
+    "Summarise the plot of a made-up detective novel set in a small coastal town, including the twist.",
+    "Write a reflective essay on why people keep diaries, and what is lost when they stop.",
+]
+# CODE_BENCH_SET=prose swaps the coding prompts for prose ones of the same count.
+if os.environ.get("CODE_BENCH_SET") == "prose":
+    PROMPTS = PROSE
 def chat(prompt, max_tokens):
     body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
             "temperature": 0, "seed": 1, "stream": False, **extra}
