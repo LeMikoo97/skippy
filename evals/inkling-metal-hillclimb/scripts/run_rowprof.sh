@@ -24,14 +24,15 @@ cmake -S "$W" -B "$W/build" -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DLLAMA_C
 cmake --build "$W/build" --target llama-bench llama-completion -j 8 >"$OUT/build.log" 2>&1 || { grep error "$OUT/build.log" | head; exit 1; }
 LB="$W/build/bin/llama-bench"; LC="$W/build/bin/llama-completion"
 for arm in $ARMS; do echo "ROWPROF_ARM $arm env=[$(arm_env $arm)]"; done
+PARMS="${ROWPROF_PROFILE_ARMS:-$ARMS}" # the arms that get a profile
 if [[ "${ROWPROF_PROFILE:-1}" == 1 ]]; then
-  for arm in $ARMS; do
+  for arm in $PARMS; do
     e="$(arm_env $arm)"
     for d in $DEPTHS; do for k in $ROWS; do
       env $e GI_OP_PROFILE=1 GI_PROF_ROWS="$k" GI_PROF_SKIP=1 GI_PROF_TOP=400 "$LB" -m "$M" -ngl 999 -fa 1 -p "$k" -n 0 -d "$d" -r "${ROWPROF_PROF_REPS:-4}" 2>&1 | grep -E '^GI_PROF' > "$OUT/opprof_${arm}_d${d}_r${k}.txt"
     done; done
   done
-  python3 "$HERE/rowprof_table.py" "$OUT" "$ARMS" "$DEPTHS" "$ROWS"
+  python3 "$HERE/rowprof_table.py" "$OUT" "$PARMS" "$DEPTHS" "$ROWS"
 fi
 for r in $(seq 1 "${ROWPROF_ROUNDS:-3}"); do
   for arm in $ARMS; do
