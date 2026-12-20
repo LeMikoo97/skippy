@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 00:52:12 +1100
+Subject: [PATCH] metal: a packed fusion run ends at a pattern boundary
+
+ggml_metal_fusion_max chains the patterns that follow each other and returns
+the raw span of the run, capped at GGML_METAL_FUSION_MAX nodes. The cap
+counted matched nodes while the span also holds the views between them, so a
+long run was cut at the cap in the middle of its last pattern. The reorder
+could then part that pattern's nodes, and a command buffer could end between
+them; either way the pattern ran unfused.
+
+A pattern that would end past the span now starts the next run. On the
+looped inkling2 model this restores 3 of the 96 control fusions of a decoded
+token once the per-layer history gather is gone and the runs shift.
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index d21a777fe..62d73a3fe 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -2781,6 +2781,11 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+         if (!fusion || total + len > GGML_METAL_FUSION_MAX) {
+             break;
+         }
++        // the views between the nodes count toward the packed span: a pattern that would end past it starts the
++        // next run, so a run is never cut inside a pattern
++        if (i_f > 0 && idxs[i_f + len - 1] - idx + 1 > GGML_METAL_FUSION_MAX) {
++            break;
++        }
+ 
+         total += len;
+         i_f += len;
+-- 
+2.54.0 (Apple Git-157)
+

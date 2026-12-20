@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 00:45:02 +1100
+Subject: [PATCH] metal: fuse the control gates and their blend
+
+The inkling2 control() projects its rank-R gate input up to a gain and a
+forget row, takes the tanh of each and blends the layer input with the
+message: (cur - forget*cur) + gain*message. On Metal that was four
+dispatches per control: the mat-mul, two tanh and the fused blend.
+
+One kernel now computes each output element from its two weight rows of R
+values, so the stacked projection and both gates are never written:
+MUL_MAT + TANH + TANH + MUL + (SUB) + MUL + ADD in either blend order, for
+up to 32 tokens. Larger batches keep the mat-mul kernel, which is cheaper
+per row. The check counts the uses of the projection, its two
+views and the two gates itself, since the gates are read through views.
+
+A decoded token of the looped model runs 96 controls: 288 fewer dispatches.
+The dot products sum in a different order than the mat-mul kernel, so the
+result differs in the last bits. GGML_METAL_CTL_UP_OFF=1 turns the fusion
+off; the blend then fuses on its own as before.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  15 +++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 125 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  13 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  79 ++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   1 +
+ ggml/src/ggml-metal/kernels/misc.metal    |  44 ++++++++
+ tests/test-backend-ops.cpp                |  89 +++++++++++++++
+ 9 files changed, 368 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index cb1fa6298..001ebf60f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2777,6 +2777,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_blend(ggml_m
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_up(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_ctl_up_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 4e082c0a2..c97deadc3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -182,6 +182,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ_tail
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib, bool vec4);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_sub_bcast(ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_blend          (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_up             (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 73d1c7154..c9156d7dc 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -886,6 +886,122 @@ static bool ggml_metal_fusion_check_ctl_blend(
+     return true;
+ }
+ 
++// the use count of a node of the group, found by its tensor in the raw index span [first, last]; -1 when absent
++static int ggml_metal_fusion_uses_in_span(const ggml_cgraph * gf, int first, int last, const ggml_tensor * t) {
++    for (int k = first; k <= last && k < gf->n_nodes; ++k) {
++        if (gf->nodes[k] == t) {
++            return ggml_node_get_use_count(gf, k);
++        }
++    }
++    return -1;
++}
++
++// MUL_MAT + TANH + TANH + MUL + (SUB) + MUL + ADD: the gates of the inkling2 control() and their blend.
++//   gf     = mul_mat(w, h)                     w [R, 2E] f32, h [R, T] the rank-R gate input
++//   gain   = tanh(view(gf, E rows))            forget = tanh(view(gf, the other E rows))
++//   out    = (cur - forget*cur) + gain*message
++// one kernel computes each output element from its two weight rows; gf and both gates are never
++// materialised. GGML_METAL_CTL_UP_OFF=1 turns the fusion off (the blend then fuses on its own)
++static bool ggml_metal_fusion_check_ctl_up(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    static const bool off = getenv("GGML_METAL_CTL_UP_OFF") != nullptr;
++    if (off) {
++        return false;
++    }
++
++    const ggml_tensor * mm  = nodes[0];
++    const ggml_tensor * add = nodes[6];
++
++    // the blend of the last four nodes, with its own layout and use checks
++    if (!ggml_metal_fusion_check_ctl_blend(fusion, nodes + 3, gf, node_idxs, idx + 3, mode)) {
++        return false;
++    }
++
++    const ggml_tensor * sub = nullptr;
++    const ggml_tensor * muls[2] = { nullptr, nullptr };
++    int n_muls = 0;
++    for (int j = 3; j < 6; ++j) {
++        if (nodes[j]->op == GGML_OP_SUB) {
++            sub = nodes[j];
++        } else {
++            muls[n_muls++] = nodes[j];
++        }
++    }
++    const ggml_tensor * mul_sub = sub->src[0] == muls[0] || sub->src[1] == muls[0] ? muls[0] : muls[1];
++    const ggml_tensor * mul_add = mul_sub == muls[0] ? muls[1] : muls[0];
++    const ggml_tensor * cur     = sub->src[0] == mul_sub ? sub->src[1] : sub->src[0];
++
++    // the two gates: one scales cur in the forget term, the other the message
++    auto is_gate = [&](const ggml_tensor * t) {
++        return t == nodes[1] || t == nodes[2];
++    };
++    const ggml_tensor * forget = mul_sub->src[0] == cur ? mul_sub->src[1] : mul_sub->src[0];
++    const ggml_tensor * gain   = is_gate(mul_add->src[0]) ? mul_add->src[0] : mul_add->src[1];
++    const ggml_tensor * msg    = gain == mul_add->src[0] ? mul_add->src[1] : mul_add->src[0];
++    if (!is_gate(forget) || !is_gate(gain) || forget == gain || is_gate(cur) || is_gate(msg)) {
++        return false;
++    }
++
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * h = mm->src[1];
++    const int64_t E = add->ne[0];
++    const int64_t T = add->ne[1];
++    const int64_t R = w->ne[0];
++    if (w->type != GGML_TYPE_F32 || h->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1 || R < 4 || R > 256 || R % 4 != 0 ||
++        h->ne[0] != R || h->ne[1] != T || h->ne[2] != 1 || h->ne[3] != 1 || h->nb[0] != sizeof(float) ||
++        mm->ne[0] != w->ne[1] || mm->ne[1] != T || mm->ne[2] != 1 || mm->ne[3] != 1 || !ggml_is_contiguous(mm) ||
++        mm->ne[0] < 2*E) {
++        return false;
++    }
++    // a thread reads its two weight rows once per token: past a few dozen tokens the mat-mul kernel is cheaper
++    // than the dispatches the fusion saves
++    if (T > 32) {
++        return false;
++    }
++
++    for (const ggml_tensor * g : {forget, gain}) {
++        const ggml_tensor * v = g->src[0];
++        if (g->op != GGML_OP_UNARY || ggml_get_unary_op(g) != GGML_UNARY_OP_TANH || g->type != GGML_TYPE_F32 ||
++            !v || v->op != GGML_OP_VIEW || v->view_src != mm || v->view_offs % sizeof(float) != 0 ||
++            v->ne[0] != E || v->ne[1] != T || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != sizeof(float) ||
++            (T > 1 && v->nb[1] != mm->nb[1]) || (int64_t) (v->view_offs/sizeof(float)) + E > mm->ne[0]) {
++            return false;
++        }
++    }
++    if (forget->src[0]->view_offs == gain->src[0]->view_offs) {
++        return false;
++    }
++
++    // gf is read by its two views, each view by its tanh and each tanh by the blend; none is an output
++    const int first = node_idxs[idx];
++    const int last  = node_idxs[idx + 6];
++    if (last - first + 1 > GGML_METAL_FUSION_MAX ||
++        ggml_metal_fusion_uses_in_span(gf, first, last, mm) != 2 ||
++        ggml_metal_fusion_uses_in_span(gf, first, last, forget->src[0]) != 1 ||
++        ggml_metal_fusion_uses_in_span(gf, first, last, gain->src[0]) != 1 ||
++        ggml_metal_fusion_uses_in_span(gf, first, last, forget) != 1 ||
++        ggml_metal_fusion_uses_in_span(gf, first, last, gain) != 1) {
++        return false;
++    }
++    for (const ggml_tensor * t : {mm, (const ggml_tensor *) forget->src[0], (const ggml_tensor *) gain->src[0], forget, gain}) {
++        if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++            return false;
++        }
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL && (!w->data || !h->data)) {
++        return false;
++    }
++
++    return true;
++}
++
+ // the inkling2 mix() chain, attention over the depth: [CONCAT] + CONT + MUL_MAT + SOFT_MAX + MUL_MAT,
+ // with the CONT and the scores MUL_MAT in either order.
+ //   states = concat(stack, block) along dim1, [E, S, T] (or a ready stack when there is no CONCAT)
+@@ -1932,6 +2048,12 @@ static const std::vector<ggml_op> ops_add_scale  = { GGML_OP_ADD, GGML_OP_SCALE
+ static const std::vector<ggml_op> ops_situ_tail = { GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL };
+ static const std::vector<ggml_op> ops_ctl_blend_a = { GGML_OP_MUL, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_ADD };
+ static const std::vector<ggml_op> ops_ctl_blend_b = { GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_ADD };
++static const std::vector<ggml_op> ops_ctl_up_a = {
++    GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_ADD,
++};
++static const std::vector<ggml_op> ops_ctl_up_b = {
++    GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_ADD,
++};
+ static const std::vector<ggml_op> ops_depth_mix_a = { GGML_OP_CONCAT, GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+ static const std::vector<ggml_op> ops_depth_mix_b = { GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+ static const std::vector<ggml_op> ops_depth_mix_c = { GGML_OP_CONT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT };
+@@ -2116,6 +2238,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_CTL_BLEND, ops_ctl_blend_a, {}, true, ggml_metal_fusion_check_ctl_blend },
+     { GGML_METAL_FUSION_CTL_BLEND, ops_ctl_blend_b, {}, true, ggml_metal_fusion_check_ctl_blend },
+ 
++    { GGML_METAL_FUSION_CTL_UP, ops_ctl_up_a, {}, true, ggml_metal_fusion_check_ctl_up },
++    { GGML_METAL_FUSION_CTL_UP, ops_ctl_up_b, {}, true, ggml_metal_fusion_check_ctl_up },
++
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_na, {}, true, ggml_metal_fusion_check_depth_mix },
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_nb, {}, true, ggml_metal_fusion_check_depth_mix },
+     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix_a, {}, true, ggml_metal_fusion_check_depth_mix },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 09738526a..60909b655 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -58,6 +58,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_CTL_BLEND,    // MUL + (SUB) + MUL + ADD (gated control blend, either emission order)
+     GGML_METAL_FUSION_DEPTH_MIX,    // [CONCAT] + CONT + MUL_MAT + SOFT_MAX + MUL_MAT (inkling2 mix(): attention over the depth)
+     GGML_METAL_FUSION_MUL_MAT_SUB_BCAST, // MUL_MAT (f32, K <= 64) + SUB of a per-column value (inkling2 relative-bias table)
++    GGML_METAL_FUSION_CTL_UP,       // MUL_MAT + TANH + TANH + MUL + (SUB) + MUL + ADD (inkling2 control(): the gates and their blend)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 9f910d008..650265beb 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -855,6 +855,19 @@ typedef struct {
+     uint64_t dst01;  // output row stride (bytes)
+ } ggml_metal_kargs_ctl_blend;
+ 
++typedef struct {
++    int32_t  ne;     // E: width of cur, message and the output
++    int32_t  nr;     // R: rank of the gate input, a multiple of 4
++    int32_t  nt;     // tokens
++    int32_t  og;     // first weight row of the gain
++    int32_t  of;     // first weight row of the forget
++    uint64_t nb_w;   // weight row stride (bytes)
++    uint64_t nb_h;   // gate input token stride
++    uint64_t nb_c;   // cur token stride
++    uint64_t nb_m;   // message token stride
++    uint64_t nb_d;   // output token stride
++} ggml_metal_kargs_ctl_up;
++
+ typedef struct {
+     int32_t  ne0;    // E: state width
+     int32_t  n_a;    // states read from the stack (a)
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 3ea1f1488..0bbb5c2f7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3106,6 +3106,11 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+         return ggml_metal_op_mul_mat_sub_bcast(ctx, idx);
+     }
+ 
++    // the gates of a control and their blend in one pass
++    if (op->src[0]->type == GGML_TYPE_F32 && ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_CTL_UP) > 1) {
++        return ggml_metal_op_ctl_up_fused(ctx, idx);
++    }
++
+     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
+         return ggml_metal_op_fwht(ctx, idx);
+     }
+@@ -6433,6 +6438,80 @@ int ggml_metal_op_ctl_blend_fused(ggml_metal_op_t ctx, int idx) {
+ 
+ 
+ 
++// MUL_MAT + TANH + TANH + MUL + (SUB) + MUL + ADD in one pass (GGML_METAL_FUSION_CTL_UP)
++int ggml_metal_op_ctl_up_fused(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * mm = ctx->node(idx);
++
++    // locate sub and the muls by op: the emission order differs per build
++    const ggml_tensor * sub = nullptr;
++    const ggml_tensor * muls[2] = { nullptr, nullptr };
++    int n_muls = 0;
++    for (int j = 3; j < 6; ++j) {
++        const ggml_tensor * n = ctx->node(idx + j);
++        if (n->op == GGML_OP_SUB) {
++            sub = n;
++        } else {
++            muls[n_muls++] = n;
++        }
++    }
++    ggml_tensor * add = ctx->node(idx + 6);
++
++    const ggml_tensor * mul_sub = sub->src[0] == muls[0] || sub->src[1] == muls[0] ? muls[0] : muls[1];
++    const ggml_tensor * mul_add = mul_sub == muls[0] ? muls[1] : muls[0];
++
++    auto is_gate = [&](const ggml_tensor * t) {
++        return t == ctx->node(idx + 1) || t == ctx->node(idx + 2);
++    };
++
++    const ggml_tensor * cur    = sub->src[0] == mul_sub ? sub->src[1] : sub->src[0];
++    const ggml_tensor * forget = is_gate(mul_sub->src[0]) && mul_sub->src[0] != cur ? mul_sub->src[0] : mul_sub->src[1];
++    const ggml_tensor * gain   = is_gate(mul_add->src[0]) ? mul_add->src[0] : mul_add->src[1];
++    const ggml_tensor * msg    = gain == mul_add->src[0] ? mul_add->src[1] : mul_add->src[0];
++
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * h = mm->src[1];
++
++    // the encode loop pre-checked the leading mat-mul only, check the rest of the chain
++    for (int i = 1; i < 7; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    ggml_metal_kargs_ctl_up args = {
++        /*.ne   =*/ (int32_t) add->ne[0],
++        /*.nr   =*/ (int32_t) w->ne[0],
++        /*.nt   =*/ (int32_t) add->ne[1],
++        /*.og   =*/ (int32_t) (gain->src[0]->view_offs/sizeof(float)),
++        /*.of   =*/ (int32_t) (forget->src[0]->view_offs/sizeof(float)),
++        /*.nb_w =*/ w->nb[1],
++        /*.nb_h =*/ h->nb[1],
++        /*.nb_c =*/ cur->nb[1],
++        /*.nb_m =*/ msg->nb[1],
++        /*.nb_d =*/ add->nb[1],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_ctl_up(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),   1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(h),   2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur), 3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(msg), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add), 5);
++
++    const int nth = 64;
++    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne + nth - 1)/nth, args.nt, 1, nth, 1, 1);
++
++    return 7;
++}
++
+ int ggml_metal_op_sigmoid_mul_fused(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 87648abac..3ba1e9c77 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -109,6 +109,7 @@ int ggml_metal_op_add_scale_fused    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_situ_tail_fused   (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_situ_fused        (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ctl_blend_fused    (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_ctl_up_fused       (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sigmoid_mul_fused  (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sqr_sum_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index d5b804021..ec19a018d 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -678,6 +678,50 @@ kernel void kernel_ctl_blend_f32(
+     d[i0] = s + t2;
+ }
+ 
++// the gates of inkling2 control() and their blend, one output element per thread:
++//   gain   = tanh(dot(w[og + i], h))     forget = tanh(dot(w[of + i], h))
++//   out[i] = (cur[i] - forget*cur[i]) + gain*message[i]
++// h is the rank-R gate input, so each thread reads two weight rows of R values
++kernel void kernel_ctl_up_f32(
++        constant ggml_metal_kargs_ctl_up & args,
++        device const char * src_w,
++        device const char * src_h,
++        device const char * src_cur,
++        device const char * src_msg,
++        device       char * dst,
++        uint3   tgpig [[threadgroup_position_in_grid]],
++        ushort3 tpitg [[thread_position_in_threadgroup]],
++        ushort3 ntg   [[threads_per_threadgroup]]) {
++    const int i  = tgpig.x*ntg.x + tpitg.x;
++    const int it = tgpig.y;
++    if (i >= args.ne) {
++        return;
++    }
++
++    device const packed_float4 * wg = (device const packed_float4 *) (src_w + (args.og + i)*args.nb_w);
++    device const packed_float4 * wf = (device const packed_float4 *) (src_w + (args.of + i)*args.nb_w);
++    device const packed_float4 * h  = (device const packed_float4 *) (src_h + it*args.nb_h);
++
++    float4 ag = 0.0f;
++    float4 af = 0.0f;
++    for (int k = 0; k < args.nr/4; ++k) {
++        const float4 hk = float4(h[k]);
++        ag += float4(wg[k])*hk;
++        af += float4(wf[k])*hk;
++    }
++    const float g = tanh((ag.x + ag.y) + (ag.z + ag.w));
++    const float f = tanh((af.x + af.y) + (af.z + af.w));
++
++    const float c = ((device const float *) (src_cur + it*args.nb_c))[i];
++    const float m = ((device const float *) (src_msg + it*args.nb_m))[i];
++
++    const float t1 = f*c;
++    const float s  = c - t1;
++    const float t2 = g*m;
++
++    ((device float *) (dst + it*args.nb_d))[i] = s + t2;
++}
++
+ // inkling2 mix(), attention over the depth, for one (query, token) per threadgroup:
+ //   score_s = scale * dot(state_s, query)       s < S = n_a + n_b <= 32
+ //   p       = softmax(score)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index e92dc7407..dbc89ae9c 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5393,6 +5393,90 @@ struct test_depth_mix_fuse : public test_case {
+     }
+ };
+ 
++// the inkling2 control() as the model builds it: the two inputs normalized side by side, a rank-R
++// projection down, one stacked projection up, the tanh gates and the blend. The Metal backend runs
++// the projection up, the gates and the blend as one kernel.
++struct test_ctl_gate : public test_case {
++    const int64_t n_embd;
++    const int64_t rank;
++    const int64_t n_tokens;
++    const bool    shared_gate; // the forget gate has a second reader: the gates must not fuse
++
++    std::vector<ggml_tensor *> verify;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "CTL_GATE";
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
++
++    std::string vars() override {
++        return VARS_TO_STR4(n_embd, rank, n_tokens, shared_gate);
++    }
++
++    double max_nmse_err() override {
++        return 1e-6;
++    }
++
++    test_ctl_gate(int64_t n_embd = 2304, int64_t rank = 64, int64_t n_tokens = 1, bool shared_gate = false)
++        : n_embd(n_embd), rank(rank), n_tokens(n_tokens), shared_gate(shared_gate) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        verify.clear();
++        ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_tensor * msg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_tensor * down = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n_embd, rank);
++        ggml_tensor * up   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, 2*n_embd);
++        ggml_set_name(cur, "cur");
++        ggml_set_name(msg, "msg");
++        ggml_set_name(down, "down");
++        ggml_set_name(up, "up");
++
++        ggml_tensor * gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx, msg, n_embd, 1, n_tokens), 1);
++        gate = ggml_reshape_2d(ctx, ggml_rms_norm(ctx, gate, 1e-6f), 2*n_embd, n_tokens);
++        gate = ggml_mul_mat(ctx, down, gate);
++
++        ggml_tensor * both   = ggml_mul_mat(ctx, up, gate);
++        ggml_tensor * gain   = ggml_tanh(ctx, ggml_view_2d(ctx, both, n_embd, n_tokens, both->nb[1], 0));
++        ggml_tensor * forget = ggml_tanh(ctx, ggml_view_2d(ctx, both, n_embd, n_tokens, both->nb[1], n_embd*ggml_type_size(both->type)));
++        if (gf) {
++            ggml_build_forward_expand(gf, forget);
++            ggml_build_forward_expand(gf, gain);
++        }
++
++        ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
++        ggml_set_name(out, "out");
++        if (gf) {
++            ggml_build_forward_expand(gf, out);
++        }
++        verify.push_back(out);
++
++        if (shared_gate) {
++            ggml_tensor * other = ggml_scale(ctx, forget, 2.0f);
++            ggml_set_name(other, "other");
++            if (gf) {
++                ggml_build_forward_expand(gf, other);
++            }
++            verify.push_back(other);
++            out = ggml_add(ctx, out, other);
++        }
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            const std::string name = ggml_get_name(t);
++            if (name == "down" || name == "up") {
++                init_tensor_uniform(t, -0.05f, 0.05f);
++            } else {
++                init_tensor_uniform(t, -3.0f, 3.0f);
++            }
++        }
++    }
++};
++
+ struct test_ctl_blend_fuse : public test_case {
+     const std::array<int64_t, 3> ne;
+ 
+@@ -12840,6 +12924,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_situ_tail_fuse({1152, 8, 1}));
+     test_cases.emplace_back(new test_situ_tail_fuse({1152, 1, 2}));   // ne[2] > 1: must not fuse
+     // gated control blend (inkling2 control()): 4 calls per looped visit
++    for (int64_t n_tokens : {1, 2, 5, 40}) { // the largest runs unfused
++        test_cases.emplace_back(new test_ctl_gate(2304, 64, n_tokens));
++    }
++    test_cases.emplace_back(new test_ctl_gate(100, 8, 3));
++    test_cases.emplace_back(new test_ctl_gate(2304, 64, 1, true));
+     test_cases.emplace_back(new test_ctl_blend_fuse({2304, 1, 1}));   // c1 shape
+     test_cases.emplace_back(new test_ctl_blend_fuse({2304, 7, 1}));   // emission order B
+     test_cases.emplace_back(new test_ctl_blend_fuse({2304, 1, 2}));   // ne[2] > 1: must not fuse
+-- 
+2.54.0 (Apple Git-157)
+
