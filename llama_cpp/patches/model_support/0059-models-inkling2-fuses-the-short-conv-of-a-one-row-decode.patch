@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 19:06:29 +1100
+Subject: [PATCH] models: inkling2 fuses the short conv of a one-row decode 
+ under rollback
+
+A one-row ubatch stores no rollback slots, so its short convs take the
+ssm_conv_update path of a context without rollback instead of the concat,
+slot store and conv.
+
+The verify rollback test runs on the inkling2 fixture.
+---
+ src/CMakeLists.txt      | 4 ++++
+ src/models/inkling2.cpp | 5 +++--
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 41840fa5d..48a73852f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -570,6 +570,10 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     # lfm2's fixture slides its attention window, so it checkpoints every window.
+     add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)
+     add_skippy_verify_rollback_test(glm5-next glm5-next-moe.gguf)
++    # inkling2 stores its short-conv history per rollback slot, and the fused
++    # conv update of a one-row decode stores none. Its windows are resolved one
++    # at a time, as block drafting resolves them.
++    add_skippy_verify_rollback_test(inkling2 inkling2-moe.gguf serial-windows)
+     # DeepSeek-V4 rewinds its derived compressor state through its own seq_rm,
+     # within the snapshots of the last decode.
+     add_skippy_verify_rollback_test(deepseek4 deepseek4-moe.gguf native-rollback)
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 0244d6cd1..b7cb812c3 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -393,9 +393,10 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
+ 
+     // without rollback slots or dynamic taps, one ssm_conv_update does the concat, the conv and the
+-    // next state; the store right after it lets a backend write that state straight into the cell
++    // next state; the store right after it lets a backend write that state straight into the cell.
++    // A one-row ubatch of a context with rollback has no slots to store either.
+     static const bool conv_update_off = getenv("INKLING_CONV_UPDATE") && getenv("INKLING_CONV_UPDATE")[0] == '0';
+-    if (!conv_update_off && !dynamic && cparams.n_rs_seq == 0 && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight)) {
++    if (!conv_update_off && !dynamic && !conv_store_has_slots(n_seq_tokens) && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight)) {
+         ggml_tensor * step = ggml_ssm_conv_update(ctx0, past, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs), weight, false);
+ 
+         const int64_t n_state = (n_conv - 1)*n_channels;
+-- 
+2.54.0 (Apple Git-157)
+
