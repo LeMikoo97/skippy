@@ -568,6 +568,7 @@ impl StageOpenAiBackend {
         let (proposal, draft_micros) =
             self.dflash_block(session_id, state.current, limit, decided)?;
         let mut verify_drafts = None;
+        let mut advantage = None;
         if let Some(dflash) = state.dflash.as_mut() {
             dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
             dflash.stats.draft_blocks += usize::from(
@@ -584,6 +585,7 @@ impl StageOpenAiBackend {
                 rows.drafted(draft_micros);
                 let chosen = rows.rows_for(&proposal.confidences, proposal.tokens.len());
                 verify_drafts = Some(chosen.saturating_sub(1));
+                advantage = rows.last_advantage();
             }
         }
         let Some(mut proposal) = proposal.filter(|proposal| !proposal.tokens.is_empty()) else {
@@ -606,8 +608,10 @@ impl StageOpenAiBackend {
             if drafts == 0 {
                 trace_step(|| {
                     format!(
-                        "serial no-rows n={} draft_us={draft_micros:.0} conf={}",
-                        state.decoded_tokens, full_confidences
+                        "serial no-rows n={} draft_us={draft_micros:.0} adv={:.3} conf={}",
+                        state.decoded_tokens,
+                        advantage.unwrap_or(f64::NAN),
+                        full_confidences
                     )
                 });
                 return Ok(DFlashSpanProgress::NotUsed);
@@ -677,13 +681,15 @@ impl StageOpenAiBackend {
             dflash.backoff.record_window(accepted);
             trace_step(|| {
                 format!(
-                    "window n={} pos={base_position} asked={limit} drafts={} accepted={accepted} committed={} draft_us={draft_micros:.0} verify_us={} repair_us={} span_us={} conf={full_confidences}",
+                    "window n={} pos={base_position} asked={limit} drafts={} accepted={accepted} committed={} draft_us={draft_micros:.0} verify_us={} repair_us={} span_us={} emit_us={} adv={:.3} conf={full_confidences}",
                     state.decoded_tokens,
                     proposal.tokens.len(),
                     execution.committed_tokens.len(),
                     execution.verification_elapsed_us,
                     execution.repair_elapsed_us,
                     propose_started.elapsed().as_micros(),
+                    execution.emit_elapsed_us,
+                    advantage.unwrap_or(f64::NAN),
                 )
             });
             if let Some(adaptive) = dflash.adaptive.as_mut() {

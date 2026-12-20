@@ -460,6 +460,8 @@ pub(super) struct AdaptiveRows {
     gate: Option<DraftGate>,
     /// Windows come in the three sizes of [`on_row_ladder`].
     ladder: bool,
+    /// Expected advantage of the block last sized, for the step trace.
+    last_advantage: Option<f64>,
 }
 
 impl AdaptiveRows {
@@ -480,7 +482,14 @@ impl AdaptiveRows {
             recent: shared.recent,
             gate: draft_gate_enabled().then(DraftGate::default),
             ladder: row_ladder_enabled(),
+            last_advantage: None,
         }
+    }
+
+    /// Expected advantage over a plain step of the block last sized, in
+    /// tokens at the going rate, when it was weighed.
+    pub(super) fn last_advantage(&self) -> Option<f64> {
+        self.last_advantage
     }
 
     /// Whether drafting is weighed block by block, so the draft decision for
@@ -612,6 +621,7 @@ impl AdaptiveRows {
             self.going_rate(),
             self.windows,
         );
+        self.last_advantage = advantage;
         if let (Some(gate), Some(advantage)) = (self.gate.as_mut(), advantage) {
             gate.observe(advantage);
         }
