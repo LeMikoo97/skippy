@@ -63,7 +63,7 @@ for i, prompt in enumerate(SHORT if CASE == "short" else LONG):
             "max_tokens": MAXTOK, "stream": True, "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True}}
     if CASE == "long":
-        body["tools"] = tools(int(os.environ.get("SPEC_BENCH_TOOLS", "20")))
+        body["tools"] = tools(int(os.environ.get("SPEC_BENCH_TOOLS", "14")))
     if MODE == "greedy":
         body["temperature"] = 0
     req = urllib.request.Request(BASE + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})

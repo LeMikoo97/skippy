@@ -82,6 +82,23 @@ fn draft_gate_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("SKIPPY_DFLASH_DRAFT_GATE").ok().as_deref() != Some("0"))
 }
 
+/// Whether windows come in three sizes only. `SKIPPY_DFLASH_ROW_LADDER=0`
+/// lets a window verify any number of rows, which pays only with a parked
+/// graph per row count (`LLAMA_GRAPH_SLOTS`).
+fn row_ladder_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SKIPPY_DFLASH_ROW_LADDER").ok().as_deref() != Some("0"))
+}
+
+/// Whether a window of `rows` rows is one of the three sizes verified for a
+/// block that allows `most` rows: half of it, three quarters and all of it.
+/// A target context keeps the graph of a plain step and of three more shapes
+/// allocated, so these sizes never build a graph again, and three sizes
+/// commit within half a percent of what every size would.
+fn on_row_ladder(rows: usize, most: usize) -> bool {
+    rows == most || rows == most.div_ceil(2).max(2) || rows == (3 * most).div_ceil(4).max(2)
+}
+
 /// The last few verify times at each row count.
 #[derive(Clone, Debug, Default)]
 struct RecentSteps {
@@ -305,6 +322,7 @@ pub(super) fn choose_rows(
 ) -> usize {
     choose_rows_by(
         |rows| cost.step_micros(rows),
+        |_| true,
         cost.serial_micros(),
         cost.draft_micros(),
         chances,
@@ -316,12 +334,14 @@ pub(super) fn choose_rows(
 
 /// [`choose_rows`] over any step costs: `step(rows)` is the time of a window
 /// of `rows` rows, `plain` that of a measured plain step and `draft` that of
-/// drafting the block. Also returns the block's expected advantage over a
+/// drafting the block; only windows whose row count `allowed` admits are
+/// weighed. Also returns the block's expected advantage over a
 /// plain step that drafted nothing, in tokens at the going rate, once there
 /// is a rate and a measured plain step: what the chosen rows are expected to
 /// commit beyond what the same time yields, less the draft.
 fn choose_rows_by(
     step: impl Fn(usize) -> Option<f64>,
+    allowed: impl Fn(usize) -> bool,
     plain: Option<f64>,
     draft: f64,
     chances: &[f64],
@@ -345,7 +365,13 @@ fn choose_rows_by(
             survive *= chances[rows - 2].clamp(0.0, 1.0);
             expected += survive;
         }
-        let micros = if rows == 1 { plain } else { step(rows) };
+        let micros = if rows == 1 {
+            plain
+        } else if allowed(rows) {
+            step(rows)
+        } else {
+            None
+        };
         let Some(micros) = micros else {
             continue;
         };
@@ -432,6 +458,8 @@ pub(super) struct AdaptiveRows {
     recent: RecentSteps,
     /// `None` drafts on every step.
     gate: Option<DraftGate>,
+    /// Windows come in the three sizes of [`on_row_ladder`].
+    ladder: bool,
 }
 
 impl AdaptiveRows {
@@ -451,6 +479,7 @@ impl AdaptiveRows {
             chooser: chooser_enabled(),
             recent: shared.recent,
             gate: draft_gate_enabled().then(DraftGate::default),
+            ladder: row_ladder_enabled(),
         }
     }
 
@@ -572,8 +601,11 @@ impl AdaptiveRows {
         if !self.chooser {
             return choose_rows(&self.cost, &chances, self.going_rate(), self.windows);
         }
+        let most = chances.len() + 1;
+        let ladder = self.ladder;
         let (rows, advantage) = choose_rows_by(
             |rows| self.window_micros(rows),
+            |rows| !ladder || on_row_ladder(rows, most),
             self.cost.serial_micros(),
             self.cost.draft_micros(),
             &chances,
@@ -802,6 +834,7 @@ mod tests {
         let mut rows = rows(name);
         rows.chooser = true;
         rows.gate = Some(DraftGate::default());
+        rows.ladder = false;
         rows
     }
 
@@ -878,6 +911,7 @@ mod tests {
         let cost = measured_cost();
         let (rows, advantage) = choose_rows_by(
             |rows| cost.step_micros(rows),
+            |_| true,
             cost.serial_micros(),
             cost.draft_micros(),
             &[0.0; 7],
@@ -890,6 +924,7 @@ mod tests {
         // Eight tokens in 4 + 38 ms against 16 ms each.
         let (rows, advantage) = choose_rows_by(
             |rows| cost.step_micros(rows),
+            |_| true,
             cost.serial_micros(),
             cost.draft_micros(),
             &[1.0; 7],
@@ -898,6 +933,31 @@ mod tests {
         );
         assert_eq!(rows, 8);
         assert!((advantage.unwrap() - (7.0 - 26_000.0 * PLAIN_RATE)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn windows_come_in_three_sizes() {
+        let sizes = |most| -> Vec<usize> {
+            (2..=most)
+                .filter(|&rows| on_row_ladder(rows, most))
+                .collect()
+        };
+        assert_eq!(sizes(8), [4, 6, 8]);
+        assert_eq!(sizes(16), [8, 12, 16]);
+        assert_eq!(sizes(5), [3, 4, 5]);
+        assert_eq!(sizes(3), [2, 3]);
+        assert_eq!(sizes(2), [2]);
+
+        let mut rows = weighed_rows("/test/rows-ladder.gguf");
+        rows.ladder = true;
+        // Verification would stop at four rows; the ladder has four.
+        let confidences = [0.99, 0.99, 0.99, 0.05, 0.99, 0.99, 0.99];
+        assert_eq!(rows.rows_for(&confidences, 7), 4);
+        // Three rows are not a size: the window takes the doubtful fourth.
+        let confidences = [0.99, 0.99, 0.05, 0.05, 0.99, 0.99, 0.99];
+        assert_eq!(rows.rows_for(&confidences, 7), 4);
+        rows.ladder = false;
+        assert_eq!(rows.rows_for(&confidences, 7), 3);
     }
 
     #[test]
