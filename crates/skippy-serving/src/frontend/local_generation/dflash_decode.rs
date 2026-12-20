@@ -16,8 +16,8 @@ use crate::frontend::speculative::InferenceSpeculativeStats;
 use crate::frontend::util::openai_backend_error;
 
 use super::dflash_block_size::{
-    Acceptance, BlockCost, WindowSizing, adaptive_enabled, choose_block, record_shared,
-    record_shared_serial, shared_model, window_sizing,
+    Acceptance, BlockCost, WindowSizing, adaptive_enabled, choose_block, hold_ingest_enabled,
+    record_shared, record_shared_serial, shared_model, window_sizing,
 };
 use super::dflash_verify_rows::AdaptiveRows;
 use super::token_generation::DecodeState;
@@ -304,12 +304,17 @@ impl StageOpenAiBackend {
             return Ok(None);
         };
         let scheduler_session_id = session_id.to_string();
+        // A request that may decode long plain stretches between drafts
+        // feeds the draft their rows in one batch when it drafts again.
+        let hold_ingest = dflash.rows.is_some() && hold_ingest_enabled();
         let batch_size =
             self.iteration_scheduler
                 .execute_runtime("dflash-admission", move |runtime| {
-                    runtime
+                    let batch_size = runtime
                         .admit_session_batch_size(&scheduler_session_id)
-                        .map_err(openai_backend_error)
+                        .map_err(openai_backend_error)?;
+                    runtime.dflash_hold_ingest(&scheduler_session_id, hold_ingest);
+                    Ok(batch_size)
                 })?;
         Ok(dflash.capped_to_batch(batch_size))
     }
@@ -363,6 +368,11 @@ impl StageOpenAiBackend {
         let mut verify_drafts = None;
         if let Some(dflash) = state.dflash.as_mut() {
             dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
+            dflash.stats.draft_blocks += usize::from(
+                proposal
+                    .as_ref()
+                    .is_some_and(|proposal| !proposal.tokens.is_empty()),
+            );
             if let (Some(rows), Some(proposal)) = (dflash.rows.as_mut(), proposal.as_ref()) {
                 rows.drafted(draft_micros);
                 let chosen = rows.rows_for(&proposal.confidences, proposal.tokens.len());
