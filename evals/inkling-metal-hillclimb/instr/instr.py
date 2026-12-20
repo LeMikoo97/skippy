@@ -22,3 +22,9 @@ if len(sys.argv) > 3:
     k=s.index(anchor, s.index('enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {'))+len(anchor)
     s=s[:k]+'    if (getenv("GI_OP_PROFILE")) { enum ggml_status gi_st = gi_profile_graph(ctx, gf, ggml_metal_device_get_queue(ctx->dev)); if ((int) gi_st != -100) return gi_st; }\n'+s[k:]
     open(p,'w').write(s); print("profiler added")
+# llama-bench: GI_BENCH_RS_SEQ=n gives the context n recurrent rollback slots, as a speculative verify has
+p=root+'/tools/llama-bench/llama-bench.cpp'; s=open(p).read()
+a='cparams.swa_full        = false;'
+assert a in s
+s=s.replace(a, a+'\n        if (getenv("GI_BENCH_RS_SEQ")) { cparams.n_rs_seq = (uint32_t) atoi(getenv("GI_BENCH_RS_SEQ")); }\n        if (getenv("GI_BENCH_SWA_FULL")) { cparams.swa_full = true; }',1)
+open(p,'w').write(s); print("llama-bench rollback switch added")
