@@ -1,5 +1,5 @@
 {
-  "full_patch_sha256": "156b8f45f1e1cc720bf9ddd67dd4e22408ff65f5bf78dbea2474633026714c09",
+  "full_patch_sha256": "d4ce3c844dcf3896aff9ffa1f95d3dbb1b0ec1eea4e93973681172f95f161abb",
   "generator_version": "0.5.0",
   "schema_version": 1,
   "shards": [
@@ -335,7 +335,7 @@
         "granite-switch"
       ],
       "file": "0033-family-granite-switch.patch",
-      "sha256": "e7fb15b7a09430e08f0ac43622cf41ad6695ddf5c22b2c8b6f6ded137d68b734",
+      "sha256": "1895c25e7703e5c0d17cf8730d0b18bcef6304d7a81129be32933421c80e7c72",
       "sources": [
         "src/models/granite-switch.cpp"
       ]
@@ -375,7 +375,7 @@
         "inkling"
       ],
       "file": "0037-family-inkling.patch",
-      "sha256": "d7d0bf3dc90249f36655b55282e7feb48ceefdd439a3630ebab2f9e3d7124e22",
+      "sha256": "f64f401fb533371c984121737ca058b220f32e660a1c5cf65a026b91786d7359",
       "sources": [
         "src/models/inkling.cpp"
       ]
@@ -457,7 +457,7 @@
         "lfm2-vl"
       ],
       "file": "0045-family-lfm2--lfm2-moe--lfm2-vl.patch",
-      "sha256": "3e5ab556f54b2e8e08a04a2d7e0d145b5bc8024496ddd4a72ccd2b129aaae0c6",
+      "sha256": "335605c0f7e1a7fcdbff82c7c34328c4376984b47aadb72a9e5c39faac8d7c2a",
       "sources": [
         "src/models/lfm2.cpp"
       ]
@@ -821,7 +821,7 @@
     {
       "families": [],
       "file": "0081-family-unmapped.patch",
-      "sha256": "1a68ec43776d25382f4d0189f82555ab02a484079cd24efedd732116a55c8331",
+      "sha256": "c7972b933147c46a22e53b78902fae4161cba828a12fd7217e35db066c0558a3",
       "sources": [
         "src/models/arctic.cpp",
         "src/models/baichuan.cpp",
