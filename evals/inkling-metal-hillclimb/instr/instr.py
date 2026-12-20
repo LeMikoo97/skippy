@@ -9,7 +9,28 @@ s=s.replace('[cmd_buf commit];','gi_track(cmd_buf); [cmd_buf commit];')
 open(p,'w').write(s)
 p=root+'/ggml/src/ggml-metal/ggml-metal.cpp'; s=open(p).read()
 s=s.replace('ggml_backend_metal_set_n_cb(backend, 1);','ggml_backend_metal_set_n_cb(backend, getenv("GGML_METAL_N_CB") ? atoi(getenv("GGML_METAL_N_CB")) : 1);')
-open(p,'w').write(s); print("instrumented")
+open(p,'w').write(s)
+# llama-bench hardcodes a windowed sliding-window cache; GI_SWA_FULL=1 gives it the full-size one a server uses
+p=root+'/tools/llama-bench/llama-bench.cpp'; s=open(p).read()
+a='cparams.swa_full        = false;'
+if a in s:
+    s=s.replace(a,'cparams.swa_full        = getenv("GI_SWA_FULL") != nullptr && atoi(getenv("GI_SWA_FULL")) != 0;')
+    open(p,'w').write(s)
+# flash attention experiments for few-row batches (rows >= 2): GI_FA_VEC_Q / GI_FA_VEC_NE set the queries per
+# threadgroup and the vector width of the small-batch kernel instead of the tuned table, GI_FA_VEC_MAX_ROWS the
+# row count from which the batched kernels take over (20 by default)
+p=root+'/ggml/src/ggml-metal/ggml-metal-tuning.cpp'; s=open(p).read()
+a='    if (g_override_set) {\n        return g_override_cfg;\n    }\n'
+if a in s:
+    s=s.replace(a, a+'    if (ne01 >= 2 && getenv("GI_FA_VEC_Q")) {\n        return { (int8_t) atoi(getenv("GI_FA_VEC_Q")), (int8_t) (getenv("GI_FA_VEC_NE") ? atoi(getenv("GI_FA_VEC_NE")) : 4) };\n    }\n')
+    s='#include <cstdlib>\n'+s
+    open(p,'w').write(s)
+p=root+'/ggml/src/ggml-metal/ggml-metal-ops.cpp'; s=open(p).read()
+a='    return (ne01 < 20) && (ne00 % 32 == 0);'
+if a in s:
+    s=s.replace(a,'    return (ne01 < (getenv("GI_FA_VEC_MAX_ROWS") ? atoi(getenv("GI_FA_VEC_MAX_ROWS")) : 20)) && (ne00 % 32 == 0);')
+    open(p,'w').write(s)
+print("instrumented")
 if len(sys.argv) > 3:
     p=root+'/ggml/src/ggml-metal/ggml-metal-context.m'; s=open(p).read()
     prof=open(sys.argv[3]).read()

@@ -1,0 +1,937 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 02:00:00 +1100
+Subject: [PATCH] metal: few-row flash attention reads the K/V cache once for all rows
+
+A batch of 2-16 rows (a speculative verify) over a long cache paid for its
+K/V once per two query rows and once per query head: the vec kernel takes two
+queries of one head per threadgroup, and with grouped-query attention three
+heads read the same keys. kernel_flash_attn_ext_mrow gives a threadgroup one
+K/V head, a 32nd of the cache blocks and all the rows of all the query heads
+that share the head, up to 24 "fused" rows. A block of 32 cells is
+dequantized once to threadgroup memory, scored against every fused row and
+folded into their outputs with simdgroup 8x8 matrices (float scores,
+probabilities and outputs); four simdgroups per 8 fused rows split the cells
+for Q*K^T and the value dimensions for P*V. The partial results of the
+workgroups go through kernel_flash_attn_ext_vec_reduce, as the vec kernel's do.
+The blocks no row sees are found in one pass over the mask and skipped, and a
+block whose mask is all zero skips its mask reads.
+
+It takes F16 and Q8_0 caches with 128-dim heads, a mask shared by the heads,
+sinks, softcap and the indexed bias; K/V row lists, ALiBi and one-row decodes
+stay on the vec kernel. A Q8_0 cache takes it from 2 rows, an F16 cache (which
+the vec kernel reads without a copy) from 4 rows and 1024 cells.
+GGML_METAL_FA_MROW_DISABLE=1 turns it off.
+
+Per call on an M5 Pro, 8 K/V heads x 3 query heads, rows 2/4/8/16 (vec kernel
+in brackets). Q8_0 cache; one row costs 202 us at 16640 cells:
+    256 cells      21  25  37   64 us  [ 30  33  40   65]
+   1280 cells      38  49  67  124 us  [ 44  60 105  187]
+   4352 cells      76  98 142  258 us  [100 164 338  634]
+  16640 cells     228 305 443  838 us  [330 510 944 1884]
+  16640 cells, 1024 visible
+                   44  53  74  139 us  [ 54  93 173  332]
+F16 cache, rows 4/8/16:
+   1280 cells          52  72  120 us  [     52  88  167]
+   4352 cells         111 150  256 us  [    139 267  498]
+  16640 cells         336 451  833 us  [    400 729 1404]
+At 8 rows and 16640 Q8_0 cells the two products are about 190 us (816 M
+multiply-adds), the softmax 80 us and the dequantization 70 us. The error
+against the CPU reference is the vec kernel's (NMSE 2e-7 for F16, 2e-6 for
+Q8_0).
+
+test-backend-ops gains 2-16 row cases over 1500-16640 keys.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  41 +++
+ ggml/src/ggml-metal/ggml-metal-device.h   |  10 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  32 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 214 +++++++++++++
+ ggml/src/ggml-metal/kernels/fa_aux.metal  | 490 ++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp                |  18 ++
+ 6 files changed, 805 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index cb1fa6298..91083ee00 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2117,6 +2117,47 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_mrow(
++        ggml_metal_library_t lib,
++        const ggml_tensor * op,
++        bool    has_mask,
++        bool    has_sinks,
++        bool    has_scap,
++        int32_t nfptg,
++        int32_t nshare,
++        int32_t nwg) {
++    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
++
++    char base[256];
++    char name[256];
++
++    const int32_t dk = (int32_t) op->src[1]->ne[0];
++    const int32_t dv = (int32_t) op->src[2]->ne[0];
++
++    const bool has_ibias = ggml_flash_attn_ext_has_indexed_bias(op);
++
++    snprintf(base, 256, "kernel_flash_attn_ext_mrow_%s_dk%d_dv%d_f%d_w%d", ggml_type_name(op->src[1]->type), dk, dv, nfptg, nshare);
++    snprintf(name, 256, "%s_mask=%d_sinks=%d_scap=%d_ibias=%d_nwg=%d", base, has_mask, has_sinks, has_scap, has_ibias, nwg);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT_MROW + 0);
++        ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_MROW + 1);
++        ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT_MROW + 2);
++        ggml_metal_cv_set_bool(cv, has_ibias, FC_FLASH_ATTN_EXT_MROW + 3);
++
++        ggml_metal_cv_set_int32(cv, nwg, FC_FLASH_ATTN_EXT_MROW + 10);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
+         ggml_metal_library_t lib,
+         const ggml_tensor * op,
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 4e082c0a2..fd6cc32f6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -225,6 +225,16 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
+         bool has_bias,
+         bool has_scap);
+ 
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_mrow(
++        ggml_metal_library_t lib,
++        const struct ggml_tensor * op,
++        bool    has_mask,
++        bool    has_sinks,
++        bool    has_scap,
++        int32_t nfptg,
++        int32_t nshare,
++        int32_t nwg);
++
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
+         ggml_metal_library_t lib,
+         const struct ggml_tensor * op,
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 9f910d008..326670d93 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -132,6 +132,7 @@
+ #define FC_MUL_MV_MMA                  2300
+ #define FC_TOP_K_MASK                  2400
+ #define FC_GROUP_NORM                  2500
++#define FC_FLASH_ATTN_EXT_MROW         2600
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+@@ -527,6 +528,37 @@ typedef struct {
+     int32_t  ib_nb2;     // table query stride, in floats
+ } ggml_metal_kargs_flash_attn_ext_vec;
+ 
++// few-row flash attention that reads the K/V cache once for all rows (kernel_flash_attn_ext_mrow)
++typedef struct {
++    int32_t  ne01;
++    int32_t  ne03;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    int32_t  ne11;
++    int32_t  ne_12_3;
++    uint64_t nb11;
++    uint64_t nb12;
++    uint64_t nb13;
++    uint64_t nb21;
++    uint64_t nb22;
++    uint64_t nb23;
++    int32_t  ne33;
++    uint64_t nb31;
++    uint64_t nb33;
++    int32_t  ne1;
++    int32_t  ne2;
++    int32_t  ne3;
++    float    scale;
++    float    logit_softcap;
++    int32_t  gqa;        // query heads per K/V head
++    int32_t  nrpt;       // query rows per threadgroup
++    int32_t  ib_n_bins;
++    int32_t  ib_n_keys;
++    int32_t  ib_nb1;
++    int32_t  ib_nb2;
++} ggml_metal_kargs_flash_attn_ext_mrow;
++
+ typedef struct {
+     int32_t  ne30;
+     int32_t  ne31;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 3ea1f1488..7e4bc2e02 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -4104,6 +4104,133 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
+     return k_size + v_size;
+ }
+ 
++// few-row flash attention that reads the K/V cache once for all rows (kernel_flash_attn_ext_mrow)
++// - a threadgroup takes a K/V head and all the rows of all the query heads that share it
++// - GGML_METAL_FA_MROW_DISABLE=1 turns the path off
++// - GGML_METAL_FA_MROW="rows_min,rows_max,kv_min" overrides the batch sizes and the shortest cache, for tuning
++struct ggml_metal_fa_mrow_cfg {
++    bool    use  = false;
++    int32_t gqa  = 1;  // query heads per K/V head
++    int32_t nrpt = 0;  // query rows per threadgroup
++    int32_t F    = 0;  // fused rows per threadgroup (kernel instantiation)
++    int32_t W    = 1;  // shares of the fused rows: 4*W simdgroups per threadgroup
++    size_t  smem = 0;
++};
++
++static ggml_metal_fa_mrow_cfg ggml_metal_op_flash_attn_ext_mrow_cfg(const ggml_tensor * op, const ggml_metal_device_props * props_dev) {
++    ggml_metal_fa_mrow_cfg res;
++
++    constexpr int32_t C = 32; // cache items per step
++
++    struct env_t {
++        bool disable  = false;
++        int  rows_min = 0;
++        int  rows_max = 16;
++        int  kv_min   = 0;
++    };
++    static const env_t env = [] {
++        env_t e;
++        const char * d = getenv("GGML_METAL_FA_MROW_DISABLE");
++        e.disable = d != nullptr && atoi(d) != 0;
++        if (const char * c = getenv("GGML_METAL_FA_MROW")) {
++            int v[3] = {0, 0, 0};
++            sscanf(c, "%d,%d,%d", &v[0], &v[1], &v[2]);
++            if (v[0] > 0) { e.rows_min = v[0]; }
++            if (v[1] > 0) { e.rows_max = v[1]; }
++            if (v[2] > 0) { e.kv_min   = v[2]; }
++        }
++        return e;
++    }();
++
++    if (env.disable) {
++        return res;
++    }
++
++    const ggml_tensor * q = op->src[0];
++    const ggml_tensor * k = op->src[1];
++    const ggml_tensor * v = op->src[2];
++    const ggml_tensor * m = op->src[3];
++
++    // K/V row lists and ALiBi stay on the vec kernel
++    float max_bias;
++    memcpy(&max_bias, ((const int32_t *) op->op_params) + 1, sizeof(max_bias));
++
++    if (op->src[5] != nullptr || max_bias != 0.0f) {
++        return res;
++    }
++
++    if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) {
++        return res;
++    }
++
++    if (q->ne[0] != 128 || k->ne[0] != 128 || v->ne[0] != 128) {
++        return res;
++    }
++
++    const int64_t ne01 = q->ne[1];
++    const int64_t ne11 = k->ne[1];
++
++    // where it beats the vec kernel on an M5 Pro: a Q8_0 cache from 2 rows at any length, an F16
++    // cache (which the vec kernel reads without dequantizing) from 4 rows and 1024 cells
++    const bool is_f16 = k->type == GGML_TYPE_F16;
++
++    const int64_t rows_min = env.rows_min > 0 ? env.rows_min : (is_f16 ? 4 : 2);
++    const int64_t kv_min   = env.kv_min   > 0 ? env.kv_min   : (is_f16 ? 1024 : 256);
++
++    // the temp buffer of the workgroup results holds up to 32 rows
++    if (ne01 < rows_min || ne01 > env.rows_max || ne01 > 32 || ne11 < kv_min || ne11 < C) {
++        return res;
++    }
++
++    if (q->ne[2] % k->ne[2] != 0 || q->ne[3] % k->ne[3] != 0) {
++        return res;
++    }
++
++    // one mask for all the heads, covering every row and key
++    if (m && (m->ne[2] != 1 || m->ne[1] < ne01 || m->ne[0] < ne11)) {
++        return res;
++    }
++
++    res.gqa = (int32_t) (q->ne[2]/k->ne[2]);
++
++    // fused rows per threadgroup: 8, 16 or 24 (the threadgroup memory bounds them), in as many
++    // threadgroups of equal size as the rows need
++    constexpr int32_t F_max = 24;
++
++    if (res.gqa > F_max) {
++        return res;
++    }
++
++    const int32_t nrpt_max = F_max/res.gqa;
++    const int32_t n_groups = (int32_t) ((ne01 + nrpt_max - 1)/nrpt_max);
++
++    res.nrpt = (int32_t) ((ne01 + n_groups - 1)/n_groups);
++
++    const int32_t nf = res.nrpt*res.gqa;
++
++    res.F = nf <= 8 ? 8 : nf <= 16 ? 16 : 24;
++    res.W = res.F/8;
++
++    // shared memory: queries [F, DK], keys [C, DK] and values [C, DV] of a step, scores [F, C] (float),
++    //                row scales [F/8, 8, 8] + [F] (float), a flag (4 ints), block flags [2, 256]
++    res.smem = GGML_PAD(
++            sizeof(ggml_fp16_t)*res.F*128 +
++            sizeof(ggml_fp16_t)*C*(128 + 128) +
++            sizeof(float)*res.F*C +
++            sizeof(float)*(res.F/8)*64 +
++            sizeof(float)*res.F +
++            sizeof(int32_t)*4 +
++            2*256, 16);
++
++    if (res.smem > props_dev->max_theadgroup_memory_size) {
++        return res;
++    }
++
++    res.use = true;
++
++    return res;
++}
++
+ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -4247,6 +4374,93 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_buffer_id bid_kv_f16 = bid_tmp;
+     bid_kv_f16.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op);
+ 
++    // few rows: read K/V once for all the rows of all the heads of a K/V head
++    // a device that cannot run the kernel's threadgroup size stays on the vec kernel
++    const auto mrow = ggml_metal_op_flash_attn_ext_mrow_cfg(op, props_dev);
++
++    const int32_t mrow_nwg = 32;
++
++    auto mrow_pipeline = mrow.use
++        ? ggml_metal_library_get_pipeline_flash_attn_ext_mrow(lib, op, has_mask, has_sinks, has_scap, mrow.F, mrow.W, mrow_nwg)
++        : ggml_metal_pipeline_with_params{};
++
++    if (mrow.use && 4*mrow.W*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(mrow_pipeline)) {
++        assert(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
++
++        GGML_ASSERT(ne01*ne02*ne03 == ne1*ne2*ne3);
++        GGML_ASSERT((uint64_t) ne1*ne2*ne3 <= (1u << 31));
++
++        const int32_t nwg = mrow_nwg;
++
++        ggml_metal_kargs_flash_attn_ext_mrow args = {
++            /*.ne01          =*/ ne01,
++            /*.ne03          =*/ ne03,
++            /*.nb01          =*/ nb01,
++            /*.nb02          =*/ nb02,
++            /*.nb03          =*/ nb03,
++            /*.ne11          =*/ ne11,
++            /*.ne_12_3       =*/ ne13,
++            /*.nb11          =*/ nb11,
++            /*.nb12          =*/ nb12,
++            /*.nb13          =*/ nb13,
++            /*.nb21          =*/ nb21,
++            /*.nb22          =*/ nb22,
++            /*.nb23          =*/ nb23,
++            /*.ne33          =*/ has_mask ? ne33 : 1,
++            /*.nb31          =*/ has_mask ? nb31 : 0,
++            /*.nb33          =*/ has_mask ? nb33 : 0,
++            /*.ne1           =*/ ne1,
++            /*.ne2           =*/ ne2,
++            /*.ne3           =*/ ne3,
++            /*.scale         =*/ scale,
++            /*.logit_softcap =*/ logit_softcap,
++            /*.gqa           =*/ mrow.gqa,
++            /*.nrpt          =*/ mrow.nrpt,
++            /*.ib_n_bins     =*/ ib_n_bins,
++            /*.ib_n_keys     =*/ ib_n_keys,
++            /*.ib_nb1        =*/ ib_nb1,
++            /*.ib_nb2        =*/ ib_nb2,
++        };
++
++        ggml_metal_encoder_set_pipeline(enc, mrow_pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, bid_src0,     1);
++        ggml_metal_encoder_set_buffer  (enc, bid_src1,     2);
++        ggml_metal_encoder_set_buffer  (enc, bid_src2,     3);
++        ggml_metal_encoder_set_buffer  (enc, bid_src3,     4);
++        ggml_metal_encoder_set_buffer  (enc, bid_src4,     5);
++        ggml_metal_encoder_set_buffer  (enc, bid_tmp,      6);
++        ggml_metal_encoder_set_buffer  (enc, bid_ib_table, 7);
++        ggml_metal_encoder_set_buffer  (enc, bid_ib_idx,   8);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, mrow.smem, 0);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + mrow.nrpt - 1)/mrow.nrpt, ne12, ne03*nwg, 32, 4*mrow.W, 1);
++
++        // sync the 2 kernels
++        ggml_metal_op_concurrency_reset(ctx);
++
++        // reduce the results from the workgroups
++        {
++            const int32_t nrows = ne1*ne2*ne3;
++
++            ggml_metal_kargs_flash_attn_ext_vec_reduce args0 = {
++                nrows,
++            };
++
++            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(lib, op, ne20, nwg);
++
++            ggml_metal_encoder_set_pipeline(enc, pipeline0);
++            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
++
++            ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 32*nwg, 1, 1);
++        }
++
++        return 1;
++    }
++
+     // sparse path: gather the finite mask entries into index lists and run the vec kernels over them
+     const int n_kv_max_sparse = ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
+     const bool use_sparse = n_kv_max_sparse > 0;
+diff --git a/ggml/src/ggml-metal/kernels/fa_aux.metal b/ggml/src/ggml-metal/kernels/fa_aux.metal
+index 6fe47470f..3177f17f4 100644
+--- a/ggml/src/ggml-metal/kernels/fa_aux.metal
++++ b/ggml/src/ggml-metal/kernels/fa_aux.metal
+@@ -403,6 +403,496 @@ kernel void kernel_flash_attn_ext_vec_reduce(
+ #undef DV
+ }
+ 
++// Few-row flash attention that reads the K/V cache once for all query rows.
++//
++// A small batch (a speculative verify of 2-16 rows) over a long cache is bound by the K/V reads
++// and by the per-row overheads: the vec kernel reads every key and value once per two query rows
++// and per query head. Here one threadgroup takes a K/V head, a share of the cache blocks
++// (workgroup iwg of NWG, like the vec kernel) and all the "fused" rows that attend to it: up to
++// F = rows x heads-per-K/V-head (GQA) queries. Each block of C = 32 cells is dequantized once to
++// threadgroup memory, scored against all the fused rows and folded into their outputs with
++// simdgroup 8x8 matrices. The per-workgroup partial results go through
++// kernel_flash_attn_ext_vec_reduce.
++//
++// 4*W simdgroups share a block: for Q*K^T a simdgroup takes 8 of the cells and one of W shares
++// of the fused rows, for P*V a quarter of the value dimensions of its rows, whose running
++// outputs it keeps in registers. Fused row j = g*nrpt + r (query head g of the K/V head, query
++// row r).
++constant bool    FC_flash_attn_ext_mrow_has_mask  [[function_constant(FC_FLASH_ATTN_EXT_MROW + 0)]];
++constant bool    FC_flash_attn_ext_mrow_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_MROW + 1)]];
++constant bool    FC_flash_attn_ext_mrow_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_MROW + 2)]];
++constant bool    FC_flash_attn_ext_mrow_has_ibias [[function_constant(FC_FLASH_ATTN_EXT_MROW + 3)]];
++constant int32_t FC_flash_attn_ext_mrow_nwg       [[function_constant(FC_FLASH_ATTN_EXT_MROW + 10)]];
++
++template<
++    typename T,     // Q, K and V types in threadgroup memory
++    typename kd4_t, // K/V type in device memory
++    short nl,       // 4-element groups per K/V device element
++    void (*deq)(device const kd4_t *, short, thread typename value_type_4<T>::type &),
++    short DK,       // K head size
++    short DV,       // V head size
++    short F,        // fused query rows per threadgroup
++    short W>        // shares of the fused rows
++kernel void kernel_flash_attn_ext_mrow(
++        constant ggml_metal_kargs_flash_attn_ext_mrow & args,
++        device const char * q,
++        device const char * k,
++        device const char * v,
++        device const char * mask,
++        device const char * sinks,
++        device       char * dst,
++        device const char * ib_table,
++        device const char * ib_idx,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    using T4   = typename value_type_4<T>::type;
++    using T8x8 = typename value_type_8x8<T>::type;
++
++    constexpr short NSG = 4*W;
++    constexpr short C   = 32;        // cache items per step
++    constexpr short NW  = N_SIMDWIDTH;
++    constexpr short NT  = NW*NSG;
++    constexpr short NQ  = F/NSG;     // fused rows per simdgroup in the softmax
++    constexpr short FR  = F/8;       // 8-row tiles
++    constexpr short RT  = FR/W;      // 8-row tiles per simdgroup
++    constexpr short DK4 = DK/4;
++    constexpr short DV4 = DV/4;
++    constexpr short DK8 = DK/8;
++    constexpr short DVS = DV/4;      // value dimensions per simdgroup
++    constexpr short NO  = DVS/8;     // output tiles per simdgroup and row tile
++    constexpr short NB  = 256;       // blocks per workgroup with a visibility flag
++
++    static_assert(C == NW, "one cell per lane in the softmax");
++    static_assert(F % 8 == 0 && F % NSG == 0 && FR % W == 0, "F must be divisible by 8 and by the simdgroups");
++    static_assert(DK % 32 == 0 && DV % 32 == 0, "head sizes must be divisible by 32");
++    static_assert(4*F*DV <= 2*C*(DK + DV), "the final outputs reuse the K/V staging memory");
++
++#define NWG (FC_flash_attn_ext_mrow_nwg)
++
++    const int iwg  = tgpig[2]%NWG;
++    const int iq3  = tgpig[2]/NWG;
++    const int ikv2 = tgpig[1];
++    const int iq1  = tgpig[0]*args.nrpt;
++
++    const int G  = args.gqa;                            // query heads per K/V head
++    const int RP = args.nrpt;                           // query rows per threadgroup
++    const int nr = min(RP, args.ne01 - iq1);            // query rows of this threadgroup
++
++    const short tiitg = sgitg*NW + tiisg;
++
++    // this simdgroup's row tiles, and its 8 cells (Q*K^T) or value dimensions (P*V)
++    const short r0 = (sgitg%W)*RT;
++    const short sx = sgitg/W;
++
++    threadgroup T     * sq = (threadgroup T     *) shmem;         // [F, DK]    queries
++    threadgroup T     * sk = sq + F*DK;                           // [C, DK]    keys of the step
++    threadgroup T     * sv = sk + C*DK;                           // [C, DV]    values of the step
++    threadgroup float * so = (threadgroup float *) sk;            // [F, DV]    outputs, at the end
++    threadgroup float * ss = (threadgroup float *) (sv + C*DV);   // [F, C]     scores, then probabilities
++    threadgroup float * sd = ss + F*C;                            // [FR, 8, 8] diagonal row scales of O
++    threadgroup float * sr = sd + FR*64;                          // [F]        final row scales
++    threadgroup int   * sf = (threadgroup int   *) (sr + F);      // [4]        last step that rescaled O
++    threadgroup uchar * sb = (threadgroup uchar *) (sf + 4);      // [2, NB]    blocks with a visible key, with a mask value != 0
++
++    {
++        const int ikv3 = iq3/(args.ne03/args.ne_12_3);
++
++        k += ikv2*args.nb12 + ikv3*args.nb13;
++        v += ikv2*args.nb22 + ikv3*args.nb23;
++    }
++
++    // with softcap the scale is small (scale/softcap), so it is applied to the scores to keep the precision of Q
++    const float qscale = FC_flash_attn_ext_mrow_has_scap ? 1.0f : args.scale;
++
++    // load the queries of all fused rows, with the scale folded in
++    for (int i = tiitg; i < F*DK4; i += NT) {
++        const int j = i/DK4;
++        const int g = j/RP;
++        const int r = j%RP;
++
++        float4 q4 = 0.0f;
++        if (g < G && r < nr) {
++            q4 = ((device const float4 *) (q + (iq1 + r)*args.nb01 + (ikv2*G + g)*args.nb02 + iq3*args.nb03))[i%DK4];
++        }
++
++        ((threadgroup T4 *) sq)[i] = (T4) (q4*qscale);
++    }
++
++    for (int i = tiitg; i < FR*64; i += NT) {
++        sd[i] = 0.0f;
++    }
++
++    for (int i = tiitg; i < 2*NB; i += NT) {
++        sb[i] = 0;
++    }
++
++    if (tiitg == 0) {
++        sf[0] = 0;
++    }
++
++    // the mask rows of this threadgroup's query rows (one mask for all heads)
++    device const half * pm0 = (device const half *) (mask + iq1*args.nb31 + (iq3%args.ne33)*args.nb33);
++    const int64_t nm1 = args.nb31/sizeof(half);
++
++    // the blocks of this workgroup: iwg, iwg + NWG, ...
++    // the last block of the cache is moved back to end at ne11 (the host guarantees ne11 >= C);
++    // its cells below ic0*C belong to the block before and are left out
++    const int nblk = (args.ne11 + C - 1)/C;
++    const int nbw  = min((int) NB, (nblk - iwg + NWG - 1)/NWG);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // flag the blocks with a key that any of the rows sees, and those whose mask is not all zero
++    // (the others skip the mask reads): one (block, row) pair per thread, so that the mask is read
++    // in one pass
++    if (FC_flash_attn_ext_mrow_has_mask) {
++        for (int i = tiitg; i < nbw*nr; i += NT) {
++            const int b  = i/nr;
++            const int r  = i%nr;
++            const int lo = (iwg + b*NWG)*C;
++            const int n  = min((int) C, args.ne11 - lo);
++
++            device const half * p = pm0 + r*nm1 + lo;
++
++            bool vis = false;
++            bool nz  = n < C;
++            if (n == C) {
++                FOR_UNROLL (short c = 0; c < C/4; ++c) {
++                    const half4 m4 = ((device const packed_half4 *) p)[c];
++
++                    vis = vis || any(m4 > -MAXHALF);
++                    nz  = nz  || any(m4 != 0.0h);
++                }
++            } else {
++                for (int c = 0; c < n; ++c) {
++                    vis = vis || p[c] > -MAXHALF;
++                    nz  = nz  || p[c] != 0.0h;
++                }
++            }
++
++            if (vis) {
++                sb[b] = 1;
++            }
++            if (nz) {
++                sb[NB + b] = 1;
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++// advance ic0 to the next block with a visible key, or to nblk
++#define FA_MROW_NEXT(ic0)                                                                   \
++    if (FC_flash_attn_ext_mrow_has_mask) {                                                  \
++        while (ic0 < nblk && (ic0 - iwg)/NWG < NB && sb[(ic0 - iwg)/NWG] == 0) {            \
++            ic0 += NWG;                                                                     \
++        }                                                                                   \
++    }
++
++// dequantize C cells of a K/V head, D4 groups of 4 elements each, to threadgroup memory
++// what costs is the wait for the cache, so the pieces are spread over the threads: 32 consecutive
++// elements per iteration (a q8_0 block, its bytes read 8 at a time)
++#define FA_MROW_STAGE(dst_, src_, nb1_, D4_, ic_)                                 \
++    if (is_same<kd4_t, block_q8_0>::value) {                                      \
++        for (int i_ = tiitg; i_ < C*(D4_/8); i_ += NT) {                          \
++            const int   c_ = i_/(D4_/8);                                          \
++            const short e_ = i_%(D4_/8);                                          \
++            device const block_q8_0 * b_ = (device const block_q8_0 *) (src_ + (uint64_t) (ic_ + c_)*nb1_) + e_; \
++            const float d_ = b_->d;                                               \
++            device const packed_ushort4 * w_ = (device const packed_ushort4 *) b_->qs; \
++            threadgroup T4 * o_ = (threadgroup T4 *) dst_ + c_*D4_ + 8*e_;        \
++            FOR_UNROLL (short u_ = 0; u_ < 4; ++u_) {                             \
++                const ushort4 x_ = w_[u_];                                        \
++                const short4  l_ = short4(x_ << 8) >> 8;                          \
++                const short4  h_ = short4(x_) >> 8;                               \
++                o_[2*u_ + 0] = (T4) (float4(l_[0], h_[0], l_[1], h_[1])*d_);      \
++                o_[2*u_ + 1] = (T4) (float4(l_[2], h_[2], l_[3], h_[3])*d_);      \
++            }                                                                     \
++        }                                                                         \
++    } else {                                                                      \
++        for (int i_ = tiitg; i_ < C*(D4_/8); i_ += NT) {                          \
++            const int   c_ = i_/(D4_/8);                                          \
++            const short e_ = i_%(D4_/8);                                          \
++            device const kd4_t * p_ = (device const kd4_t *) (src_ + (uint64_t) (ic_ + c_)*nb1_); \
++            threadgroup T4 * o_ = (threadgroup T4 *) dst_ + c_*D4_ + 8*e_;        \
++            FOR_UNROLL (short u_ = 0; u_ < 8; ++u_) {                             \
++                T4 reg_;                                                          \
++                deq(p_ + (8*e_ + u_)/nl, (8*e_ + u_)%nl, reg_);                   \
++                o_[u_] = reg_;                                                    \
++            }                                                                     \
++        }                                                                         \
++    }
++
++    // the fused rows whose softmax this simdgroup runs
++    device const half    * pm[NQ];
++    device const float   * ib_t[NQ];
++    device const int32_t * ib_b[NQ];
++    int  hid[NQ];
++    int  rid[NQ];
++    bool live[NQ];
++
++    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
++        const int j = jj*NSG + sgitg;
++
++        live[jj] = j/RP < G && j%RP < nr;
++
++        const int g = min(j/RP, G - 1);
++        const int r = min(j%RP, nr - 1);
++        const int h = ikv2*G + g;
++
++        pm[jj]  = pm0 + r*nm1;
++        hid[jj] = h;
++        rid[jj] = iq3*args.ne2*args.ne1 + h + (iq1 + r)*args.ne1;
++
++        const int64_t qr = (int64_t) iq3*args.ne01 + iq1 + r;
++
++        ib_t[jj] = (device const float   *) ib_table + qr*args.ib_nb2 + (int64_t) h*args.ib_nb1;
++        ib_b[jj] = (device const int32_t *) ib_idx   + qr*args.ib_n_keys;
++    }
++
++    float M[NQ];
++    float S[NQ];
++
++    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
++        M[jj] = -FLT_MAX/2;
++        S[jj] = 0.0f;
++    }
++
++    // the O matrix from the paper: this simdgroup's DVS value dimensions of all fused rows
++    simdgroup_float8x8 mo[RT*NO];
++
++    FOR_UNROLL (short i = 0; i < RT*NO; ++i) {
++        mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++    }
++
++    int ic0 = iwg;
++
++    FA_MROW_NEXT(ic0);
++
++    if (ic0 < nblk) {
++        const int ic = min(ic0*C, args.ne11 - C);
++
++        FA_MROW_STAGE(sk, k, args.nb11, DK4, ic);
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int it = 1; ic0 < nblk; ++it) {
++        const int lo = ic0*C;
++        const int ic = min(lo, args.ne11 - C);
++
++        // the mask of the block is all zero
++        const bool mask0 = (ic0 - iwg)/NWG < NB && sb[NB + (ic0 - iwg)/NWG] == 0;
++
++        // the values of the step
++        FA_MROW_STAGE(sv, v, args.nb21, DV4, ic);
++
++        // Q*K^T: 8 cells per simdgroup
++        {
++            simdgroup_float8x8 mqk[RT];
++
++            FOR_UNROLL (short r = 0; r < RT; ++r) {
++                mqk[r] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++            }
++
++            threadgroup const T * pk = sk + 8*sx*DK;
++            threadgroup const T * pq = sq + 8*r0*DK;
++
++            for (short i = 0; i < DK8; ++i) {
++                T8x8 mk;
++                simdgroup_load(mk, pk + 8*i, DK, 0, true); // transpose
++
++                FOR_UNROLL (short r = 0; r < RT; ++r) {
++                    T8x8 mq;
++                    simdgroup_load(mq, pq + 8*r*DK + 8*i, DK);
++
++                    simdgroup_multiply_accumulate(mqk[r], mq, mk, mqk[r]);
++                }
++            }
++
++            FOR_UNROLL (short r = 0; r < RT; ++r) {
++                simdgroup_store(mqk[r], ss + 8*(r0 + r)*C + 8*sx, C);
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // online softmax: one cell per lane
++        FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
++            const short j   = jj*NSG + sgitg;
++            const int   key = ic + tiisg;
++            const bool  ok  = live[jj] && key >= lo;
++
++            float s = ss[j*C + tiisg];
++
++            if (FC_flash_attn_ext_mrow_has_scap) {
++                s = args.logit_softcap*precise::tanh(s*args.scale);
++            }
++
++            if (FC_flash_attn_ext_mrow_has_mask) {
++                const half mv = mask0 ? 0.0h : pm[jj][key];
++
++                if (FC_flash_attn_ext_mrow_has_ibias) {
++                    s += (float) fa_ibias_add(mv, ib_t[jj], ib_b[jj], key, args.ib_n_keys, args.ib_n_bins);
++                } else {
++                    s += (float) mv;
++                }
++            }
++
++            const float m = simd_max(ok ? max(M[jj], s) : M[jj]);
++
++            // lazy rescaling: move the running max only when it grows by more than 8
++            float ms = 1.0f;
++
++            if (m > M[jj] + 8.0f) {
++                ms    = exp(M[jj] - m);
++                M[jj] = m;
++
++                if (tiisg == 0) {
++                    sf[0] = it;
++                }
++            }
++
++            const float p = ok ? exp(s - M[jj]) : 0.0f;
++
++            // the P matrix from the paper
++            ss[j*C + tiisg] = p;
++
++            S[jj] = S[jj]*ms + simd_sum(p);
++
++            if (tiisg == 0) {
++                sd[(j/8)*64 + (j%8)*9] = ms;
++            }
++        }
++
++        // the keys of the next step
++        int ic0n = ic0 + NWG;
++
++        FA_MROW_NEXT(ic0n);
++
++        if (ic0n < nblk) {
++            const int icn = min(ic0n*C, args.ne11 - C);
++
++            FA_MROW_STAGE(sk, k, args.nb11, DK4, icn);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // O = diag(ms)*O + P*V: DVS value dimensions per simdgroup
++        {
++            if (sf[0] == it) {
++                FOR_UNROLL (short r = 0; r < RT; ++r) {
++                    simdgroup_float8x8 md;
++                    simdgroup_load(md, sd + (r0 + r)*64, 8);
++
++                    FOR_UNROLL (short c = 0; c < NO; ++c) {
++                        simdgroup_float8x8 t;
++                        simdgroup_multiply(t, md, mo[r*NO + c]);
++                        mo[r*NO + c] = t;
++                    }
++                }
++            }
++
++            threadgroup const T * pv = sv + DVS*sx;
++
++            for (short cg = 0; cg < C/8; ++cg) {
++                simdgroup_float8x8 mp[RT];
++
++                FOR_UNROLL (short r = 0; r < RT; ++r) {
++                    simdgroup_load(mp[r], ss + 8*(r0 + r)*C + 8*cg, C);
++                }
++
++                FOR_UNROLL (short c = 0; c < NO; ++c) {
++                    T8x8 mv;
++                    simdgroup_load(mv, pv + 8*cg*DV + 8*c, DV);
++
++                    FOR_UNROLL (short r = 0; r < RT; ++r) {
++                        simdgroup_multiply_accumulate(mo[r*NO + c], mp[r], mv, mo[r*NO + c]);
++                    }
++                }
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        ic0 = ic0n;
++    }
++
++#undef FA_MROW_NEXT
++#undef FA_MROW_STAGE
++
++    // the partial results of all workgroups are interleaved, followed by their S and M
++    const int64_t nrows = (int64_t) args.ne3*args.ne2*args.ne1;
++
++    device float * dst0 = (device float *) dst;
++    device float * dst1 = (device float *) dst + nrows*DV*NWG;
++
++    // the sink joins the first workgroup
++    const bool sink = FC_flash_attn_ext_mrow_has_sinks && iwg == 0;
++
++    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
++        const short j = jj*NSG + sgitg;
++
++        float ms = 1.0f;
++
++        if (sink) {
++            const float s = ((device const float *) sinks)[hid[jj]];
++            const float m = max(M[jj], s);
++
++            ms = exp(M[jj] - m);
++
++            S[jj] = S[jj]*ms + exp(s - m);
++            M[jj] = m;
++        }
++
++        if (tiisg == 0) {
++            sr[j] = ms;
++
++            if (live[jj]) {
++                dst1[(int64_t) rid[jj]*(2*NWG) + 2*iwg + 0] = S[jj];
++                dst1[(int64_t) rid[jj]*(2*NWG) + 2*iwg + 1] = M[jj];
++            }
++        }
++    }
++
++    FOR_UNROLL (short r = 0; r < RT; ++r) {
++        FOR_UNROLL (short c = 0; c < NO; ++c) {
++            simdgroup_store(mo[r*NO + c], so + 8*(r0 + r)*DV + DVS*sx + 8*c, DV);
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int i = tiitg; i < F*DV4; i += NT) {
++        const int j = i/DV4;
++        const int e = i%DV4;
++        const int g = j/RP;
++        const int r = j%RP;
++
++        if (g < G && r < nr) {
++            const int64_t row = (int64_t) iq3*args.ne2*args.ne1 + ikv2*G + g + (int64_t) (iq1 + r)*args.ne1;
++
++            ((device float4 *) dst0)[row*DV4*NWG + e*NWG + iwg] = ((threadgroup float4 *) so)[i]*sr[j];
++        }
++    }
++
++#undef NWG
++}
++
++typedef decltype(kernel_flash_attn_ext_mrow<half, half4, 1, dequantize_f16_t4, 128, 128, 8, 1>) flash_attn_ext_mrow_t;
++
++#define FA_MROW_INST(F, W) \
++    template [[host_name("kernel_flash_attn_ext_mrow_f16_dk128_dv128_f"  #F "_w" #W)]] kernel flash_attn_ext_mrow_t kernel_flash_attn_ext_mrow<half, half4,      1, dequantize_f16_t4,  128, 128, F, W>; \
++    template [[host_name("kernel_flash_attn_ext_mrow_q8_0_dk128_dv128_f" #F "_w" #W)]] kernel flash_attn_ext_mrow_t kernel_flash_attn_ext_mrow<half, block_q8_0, 8, dequantize_q8_0_t4, 128, 128, F, W>;
++
++FA_MROW_INST(8,  1)
++FA_MROW_INST(16, 2)
++FA_MROW_INST(24, 3)
++
++#undef FA_MROW_INST
++
+ constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
+ 
+ template<
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index e92dc7407..0c87ffc0c 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15739,6 +15739,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
+     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
+ 
++    // few rows over a long cache: a backend may read K/V once for all the rows of the heads that
++    // share a K/V head. causal rows see prefixes of different lengths; 4099 and 2500 keys leave a
++    // partial last block
++    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++        for (int64_t nb : {2, 3, 4, 8, 9, 16}) {
++            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 4099, nb, 1, 33, false, true, type, 0.0f, false, true));
++        }
++        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 16640, 8, 1, 33, false, true, type, 0.0f, false, true));
++        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 2500,  5, 2, 17, false, true,  type));
++        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 2500,  8, 2, 17, false, false, type, 10.0f));
++        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 2500,  8, 1, 17, false, true,  type, 0.0f, true));
++        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 1, 4096, 16, 1, 17, false, true,  type));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {3, 1}, 4096, 8, true,  true,  0, 0, GGML_PREC_F32, type, type));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {2, 2}, 3000, 6, false, false, 0, 0, GGML_PREC_F32, type, type));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 8192, 2, true,  false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 1500, 6, true,  true,  0, 0, GGML_PREC_F32, type, type));
++    }
++
+     // the same op over lists of consecutive runs in blocks of 32 entries
+     for (auto layout : { test_flash_attn_ext_kv_rows_runs::LAYOUT_CONSECUTIVE,
+                          test_flash_attn_ext_kv_rows_runs::LAYOUT_RUNS_PADDED,

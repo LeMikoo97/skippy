@@ -8,6 +8,9 @@ static void gi_prof_dump(void) {
     for (int a=1;a<n;a++){int v=idx[a],b=a-1; while(b>=0&&gi_t[idx[b]]<gi_t[v]){idx[b+1]=idx[b];b--;} idx[b+1]=v;}
     fprintf(stderr,"GI_PROF graphs=%ld total_gpu_ms_per_graph=%.3f\n", gi_graphs, gi_graphs? tot*1e3/gi_graphs:0);
     for (int a=0;a<n && a<60;a++){int i=idx[a]; fprintf(stderr,"GI_PROF %7.1fus/graph %5.1f%% n/graph=%5.1f  %s\n", gi_t[i]*1e6/gi_graphs, gi_t[i]/tot*100, (double)gi_c[i]/gi_graphs, gi_k[i]);}
+    // raw totals per key, for runs that mix graph shapes (a prefill to depth, then decode steps)
+    if (getenv("GI_OP_PROFILE_RAW")) for (int a=0;a<n;a++){int i=idx[a]; if (strstr(gi_k[i], getenv("GI_OP_PROFILE_RAW"))) fprintf(stderr,"GI_PROF_RAW calls=%ld total_ms=%.3f us_per_call=%.2f  %s\n", gi_c[i], gi_t[i]*1e3, gi_t[i]*1e6/gi_c[i], gi_k[i]);}
+    if (getenv("GI_OP_PROFILE_RAW")) fprintf(stderr,"GI_PROF_RAW_ALL graphs=%ld total_ms=%.3f\n", gi_graphs, tot*1e3);
 }
 static void gi_prof_add(const char * key, double dt) {
     unsigned h=5381; for (const char*p=key;*p;p++) h=h*33+(unsigned char)*p;
@@ -32,6 +35,12 @@ static enum ggml_status gi_profile_graph(ggml_metal_t ctx, struct ggml_cgraph * 
         const struct ggml_tensor * s0 = t->src[0];
         char key[160];
         snprintf(key,sizeof key,"%s%s%s src0=[%lld,%lld,%lld] dst=[%lld,%lld] fused=%d", ggml_op_desc(t), s0?" ":"", s0?ggml_type_name(s0->type):"", s0?(long long)s0->ne[0]:0, s0?(long long)s0->ne[1]:0, s0?(long long)s0->ne[2]:0,(long long)t->ne[0],(long long)t->ne[1], res);
+        if (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[1]) {
+            // attention cost follows the K/V cells it walks: key by their count and type, by the bias bins and
+            // by the layer kind (the sliding-window layers' bias indices are named for it)
+            size_t kl = strlen(key);
+            snprintf(key+kl,sizeof key-kl," kv=%lld %s bins=%lld swa=%d", (long long)t->src[1]->ne[1], ggml_type_name(t->src[1]->type), t->src[6]?(long long)t->src[6]->ne[0]:0LL, t->src[7] && strstr(t->src[7]->name, "swa") ? 1 : 0);
+        }
         double dt = cb.GPUEndTime - cb.GPUStartTime;
         if (dt > 0) gi_prof_add(key, dt);
         for (int c = 0; c < res && i < gf->n_nodes; ) { i++; while (i < gf->n_nodes && GI_EMPTY(gf->nodes[i])) i++; c++; }
