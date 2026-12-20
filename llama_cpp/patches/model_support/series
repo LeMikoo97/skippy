@@ -59,3 +59,4 @@
 0059-models-inkling2-fuses-the-short-conv-of-a-one-row-decode.patch
 0060-llama-small-decode-graphs-of-several-shapes-can-stay-allocated.patch
 0061-models-inkling2-adds-each-control-blend-right-after-.patch
+0062-models-inkling2-adds-the-sink-logits-before-the-bias.patch
