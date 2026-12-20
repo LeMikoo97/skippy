@@ -1,0 +1,881 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 22:13:56 +1100
+Subject: [PATCH] llama: sliding-window layers attend to the window's run of
+ cells
+
+A full-size sliding-window cache keeps the cells that left the window, so
+that a speculative verify can roll back in place. The sliding-window layers
+of the relative-bias hybrid input (inkling2) still built their mask, their
+bias distances and their K/V views over all n_kv cells and masked everything
+outside the window: each of those layer visits read the whole context, and
+the host filled two [n_kv, n_tokens] inputs per step.
+
+The cache now reports the run of consecutive cells that holds every cell the
+window leaves visible to the tokens of the ubatch, found from the per-sequence
+position index without walking the cache. The layers take K/V views of that
+run, and the mask and distances cover its cells only. The run starts and ends
+on the n_kv padding with a cell to spare below, so a sequence that decodes
+token by token keeps one graph until the run moves by a padding. Cells of
+other sequences inside the run stay masked, so sequences that interleave in
+a unified cache and rows at different positions get the same attention as
+before. When no run is shorter than n_kv (a windowed cache, a short context,
+scattered cells) the layers attend to the whole view as before. Global
+layers are unchanged.
+
+Measured on an M5 Pro with a q8_0 cache (per-op GPU time, 40 sliding-window
+layer visits per step): the Metal kernel already skips fully masked blocks,
+so the masked cells cost a one-row decode 0.02 ms per token at 4K depth and
+0.13 ms at 16K (31.4 -> 28.2 us per visit), and an 8-row batch 0.36 ms at 4K
+and 2.3 ms at 16K (161 -> 104 us per visit). A cache restored from a saved
+state holds only the window's rows and gains nothing. The depth cost that
+remains is the global layers reading the whole context.
+
+LLAMA_SWA_WINDOW_DISABLE turns it off.
+
+Tests: skippy_swa_window_inkling2 decodes one sequence and two interleaved
+sequences on a full-size cache and compares every logit with the switch set,
+and the mask and distances cell by cell with those over the whole cache.
+test-backend-ops gains indexed-bias FLASH_ATTN_EXT cases whose K/V are views
+of a run of cells in the middle of a cache.
+---
+ src/CMakeLists.txt              |  11 ++
+ src/llama-graph.cpp             |  48 ++++--
+ src/llama-graph.h               |   6 +
+ src/llama-kv-cache.cpp          | 112 +++++++++++-
+ src/llama-kv-cache.h            |  31 +++-
+ src/llama-kv-cells.h            |  18 ++
+ src/skippy/tests/swa_window.cpp | 290 ++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp      |  64 +++++++
+ 8 files changed, 555 insertions(+), 25 deletions(-)
+ create mode 100644 src/skippy/tests/swa_window.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index dabfe8b54..d20b9fc92 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -431,6 +431,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     set_tests_properties(skippy_generate_gemma_fixture PROPERTIES
+         FIXTURES_SETUP skippy-model-loader-fixtures)
+ 
++    # The sliding-window layers attend to the run of cells that holds the window
++    # of a full-size cache: same logits as attention over the whole cache.
++    add_executable(skippy-swa-window skippy/tests/swa_window.cpp)
++    target_include_directories(skippy-swa-window PRIVATE .)
++    target_compile_features(skippy-swa-window PRIVATE cxx_std_17)
++    target_link_libraries(skippy-swa-window PRIVATE llama)
++    add_test(NAME skippy_swa_window_inkling2 COMMAND skippy-swa-window
++        "${CMAKE_CURRENT_BINARY_DIR}/verify-rollback-models/inkling2/inkling2-moe.gguf")
++    set_tests_properties(skippy_swa_window_inkling2 PROPERTIES
++        FIXTURES_REQUIRED verify-rollback-inkling2)
++
+     add_executable(skippy-verify-rollback skippy/tests/verify_rollback.cpp)
+     target_include_directories(skippy-verify-rollback PRIVATE .)
+     target_compile_features(skippy-verify-rollback PRIVATE cxx_std_17)
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index a166447f0..2fbee7502 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -72,8 +72,10 @@ static ggml_tensor * build_attn_inp_kq_mask(
+         const llama_kv_cache_context * mctx,
+         const llama_ubatch & ubatch,
+         const llama_cparams & cparams,
+-        bool force_f16 = false) {
+-    const auto n_kv     = mctx->get_n_kv();
++        bool force_f16 = false,
++        uint32_t n_kv_window = 0) {
++    // n_kv_window: the mask covers a run of that many cells instead of all n_kv, see llama_kv_cache::get_kv_window
++    const auto n_kv     = n_kv_window ? n_kv_window : mctx->get_n_kv();
+     const auto n_tokens = ubatch.n_tokens;
+     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+ 
+@@ -91,8 +93,9 @@ static bool can_reuse_kq_mask(
+         ggml_tensor * kq_mask,
+         const llama_kv_cache_context * mctx,
+         const llama_ubatch & ubatch,
+-        const llama_cparams & cparams) {
+-    const auto n_kv     = mctx->get_n_kv();
++        const llama_cparams & cparams,
++        uint32_t n_kv_window = 0) {
++    const auto n_kv     = n_kv_window ? n_kv_window : mctx->get_n_kv();
+     const auto n_tokens = ubatch.n_tokens;
+     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+ 
+@@ -1638,7 +1641,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+     }
+ 
+     if (self_rel_pos_swa->buffer) {
+-        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
++        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa, inp_attn->self_attn_mask_swa.first);
+     }
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+@@ -1683,9 +1686,14 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
+     }
+ 
+-    res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
++    // the K/V views of the sliding-window layers start at the first cell of the window
++    const auto window = attn_ctx->get_swa()->get_kv_window();
+ 
+-    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
++    res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams, window.n);
++    res &= inp_attn->self_attn_mask_swa.first    == window.first;
++    res &= inp_attn->self_attn_mask_swa.n_window == window.n;
++
++    res &= self_rel_pos_swa->ne[0] == (window.n ? window.n : attn_ctx->get_swa()->get_n_kv());
+     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+ 
+     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+@@ -4589,7 +4597,9 @@ static ggml_tensor * build_attn_iswa_impl(
+             float     kq_scale,
+             int       il,
+         ggml_tensor * bias_table = nullptr,
+-        ggml_tensor * bias_indices = nullptr) {
++        ggml_tensor * bias_indices = nullptr,
++        uint32_t      kv_first = 0,
++        uint32_t      kv_n_window = 0) {
+     ggml_context * ctx0 = gctx.ctx0;
+     ggml_cgraph  * gf   = gctx.gf;
+ 
+@@ -4655,9 +4665,15 @@ static ggml_tensor * build_attn_iswa_impl(
+         gctx.state_write(skippy_state_kind::kv_value, v_write, v_write, il);
+     }
+ 
++    // the mask covers a run of cells instead of the first n_kv (see llama_kv_cache::get_kv_window)
++    const bool use_window = kv_n_window != 0;
++    GGML_ASSERT(!use_window || (!use_kv_cur && !kv_rows && kq_mask && kq_mask->ne[0] == (int64_t) kv_n_window));
++
++    const llama_kv_cache::kv_window window = { kv_first, kv_n_window };
++
+     ggml_tensor * q = q_cur;
+-    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
++    ggml_tensor * k = use_kv_cur ? k_cur : use_window ? mctx_cur->get_k(ctx0, il, window) : mctx_cur->get_k(ctx0, il);
++    ggml_tensor * v = use_kv_cur ? v_cur : use_window ? mctx_cur->get_v(ctx0, il, window) : mctx_cur->get_v(ctx0, il);
+ 
+     gctx.state_read(skippy_state_kind::kv_key,   k, il);
+     gctx.state_read(skippy_state_kind::kv_value, v, il);
+@@ -5458,11 +5474,17 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+         inp_attn->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+     }
+ 
++    // a full-size sliding-window cache keeps the cells that left the window: the layers attend to
++    // the run of cells that holds the window instead of masking the rest of the n_kv cells
++    const auto window = attn_ctx->get_swa()->get_kv_window();
++
+     {
+         inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
+         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
+ 
+-        inp_attn->self_attn_mask_swa.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
++        inp_attn->self_attn_mask_swa.raw   = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams, false, window.n);
++        inp_attn->self_attn_mask_swa.first    = window.first;
++        inp_attn->self_attn_mask_swa.n_window = window.n;
+     }
+ 
+     inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
+@@ -5478,7 +5500,7 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+     ggml_set_input(inp->self_rel_pos);
+     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+ 
+-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
++    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->get_attn()->self_attn_mask_swa.raw->ne[0], ubatch.n_tokens);
+     ggml_set_input(inp->self_rel_pos_swa);
+     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+ 
+@@ -5506,7 +5528,7 @@ ggml_tensor * llm_graph_context::build_attn(
+     ggml_tensor * indices = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+ 
+     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, nullptr, attn_mask.raw, nullptr,
+-            sinks, nullptr, kq_scale, il, bias_table, indices);
++            sinks, nullptr, kq_scale, il, bias_table, indices, attn_mask.first, attn_mask.n_window);
+ }
+ 
+ void llm_graph_context::build_dense_out(
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 6e12da792..b76c5d7c3 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -478,6 +478,11 @@ struct llm_attn_mask {
+     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
+     uint32_t      n_kv = 0;
+ 
++    // without rows: n_window != 0 when the mask columns are the cells [first, first + n_window) of the
++    // cache, the run its K/V views cover, instead of the first n_kv (see llama_kv_cache::get_kv_window)
++    uint32_t first    = 0;
++    uint32_t n_window = 0;
++
+     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
+     bool block_uniform = false;
+ };
+@@ -915,6 +920,7 @@ public:
+ // hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
+ // the KQ masks are always dense (rows == nullptr) and are filled from the same cells as the distances, so that the bias
+ // gathered by distance lines up with the mask
++// the sliding-window layers attend to the run of cells that holds the window, when the cache has one shorter than n_kv
+ class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
+ public:
+     llm_graph_input_mem_hybrid_iswa_rel(
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 1b401b24a..4babac1ad 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -3037,7 +3037,75 @@ uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const
+     return pos_max + 1;
+ }
+ 
+-ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
++llama_kv_cache::kv_window llama_kv_cache::get_kv_window(const llama_ubatch & ubatch, uint32_t n_kv) const {
++    // LLAMA_SWA_WINDOW_DISABLE keeps the attention of the sliding-window layers over all n_kv cells
++    const bool disabled = getenv("LLAMA_SWA_WINDOW_DISABLE") != nullptr;
++
++    // one stream, so that a cell index is a row of the K/V tensors; the transposed V of the
++    // non-flash attention has no per-cell rows to offset
++    if (disabled || n_stream != 1 || v_trans ||
++        n_swa == 0 || swa_type != LLAMA_SWA_TYPE_STANDARD ||
++        ubatch.n_tokens == 0 || ubatch.pos == nullptr || ubatch.seq_id == nullptr) {
++        return {};
++    }
++
++    const uint32_t n_pad = 256; // the padding of get_n_kv()
++
++    if (n_kv <= 2*n_pad) {
++        return {};
++    }
++
++    const auto & cells = v_cells[0];
++
++    // the min position of the ubatch for each of its sequences, like the mask
++    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
++    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
++
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        const llama_seq_id seq_id = ubatch.seq_id[i][0];
++
++        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch.pos[i]);
++    }
++
++    // a token at p1 sees the cells of its sequence with p1 - n_swa < p0, whatever the causality:
++    // the cells of each sequence from its min position less the window onwards cover them all
++    uint32_t lo = UINT32_MAX;
++    uint32_t hi = 0;
++
++    bool found = false;
++    for (llama_seq_id seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
++        if (seq_pos_min[seq_id] == INT32_MAX) {
++            continue;
++        }
++
++        const llama_pos p_min = seq_pos_min[seq_id] < (llama_pos) n_swa ? 0 : seq_pos_min[seq_id] - (llama_pos) n_swa + 1;
++
++        found = cells.seq_cell_range(seq_id, p_min, lo, hi) || found;
++    }
++
++    if (!found || hi >= n_kv) {
++        return {};
++    }
++
++    // whole paddings, with a cell to spare below: a sequence that decodes token by token in
++    // consecutive cells then keeps the same length while it crosses a padding, and the graph
++    // is reused until `first` moves
++    kv_window res;
++    res.first = lo == 0 ? 0 : ((lo - 1)/n_pad)*n_pad;
++    res.n     = std::min<uint32_t>(GGML_PAD(hi + 1, n_pad), n_kv) - res.first;
++
++    if (res.n >= n_kv) {
++        return {};
++    }
++
++    return res;
++}
++
++void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
++    set_input_relative_pos(dst, ubatch, extent, 0);
++}
++
++ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t first) const {
+     auto * k = graph_k_storage(ctx, il);
+ 
+     const uint64_t kv_size      = get_size();
+@@ -3052,11 +3120,11 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
+             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
+             ggml_row_size(k->type, n_embd_k_gqa),
+             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
+-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
++            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0 + ggml_row_size(k->type, n_embd_k_gqa)*first);
+     return result;
+ }
+ 
+-ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
++ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t first) const {
+     auto * v = graph_v_storage(ctx, il);
+ 
+     const uint64_t kv_size      = get_size();
+@@ -3074,10 +3142,13 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
+                 ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
+                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
+                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
+-                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
++                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0 + ggml_row_size(v->type, n_embd_v_gqa)*first);
+         return result;
+     }
+ 
++    // a cell is not a row of the transposed layout
++    GGML_ASSERT(first == 0);
++
+     // note: v->nb[1] > v->nb[2]
+     ggml_tensor * result = ggml_view_4d(ctx, v,
+             n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v(il), ns,
+@@ -3364,6 +3435,9 @@ struct args_set_input_attn_mask {
+     // cell of each mask column per stream, nullptr if the columns are the cells
+     const int32_t * rows;
+ 
++    // without rows: the cell of the first mask column (see llama_kv_cache::get_kv_window)
++    uint32_t first;
++
+     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
+     bool block_uniform;
+ };
+@@ -3472,7 +3546,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+                 }
+ 
+                 // cell of the column, negative for padding
+-                const int32_t j = rows ? rows[c] : (int32_t) c;
++                const int32_t j = rows ? rows[c] : (int32_t) (args.first + c);
+ 
+                 if (j < 0 || cells.is_empty(j)) {
+                     goto skip;
+@@ -3638,6 +3712,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+             /*.n_stream         =*/ n_stream,
+             /*.n_tps            =*/ n_tps,
+             /*.rows             =*/ rows,
++            /*.first            =*/ rows ? 0 : attn_mask.first,
+             /*.block_uniform    =*/ attn_mask.block_uniform,
+         };
+ 
+@@ -3836,14 +3911,16 @@ bool llama_kv_cache::has_cell_ext() const {
+     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+ }
+ 
+-void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
++void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t first) const {
+     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+     const int64_t n_kv = dst->ne[0];
+     std::vector<int32_t> data(n_kv * ubatch->n_tokens);
+     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+         const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
++        GGML_ASSERT(first + n_kv <= (int64_t) cells.size());
+         for (int64_t j = 0; j < n_kv; ++j) {
+-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
++            const uint32_t c = first + j;
++            const int64_t distance = cells.is_empty(c) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(c);
+             data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+         }
+     }
+@@ -4974,6 +5051,7 @@ bool llama_kv_cache_context::apply() {
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
++    kv_win    = kv->get_kv_window(ubatches[i_cur], n_kv);
+ 
+     return true;
+ }
+@@ -5031,6 +5109,22 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
+     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+ }
+ 
++llama_kv_cache::kv_window llama_kv_cache_context::get_kv_window() const {
++    return kv_win;
++}
++
++void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
++    kv->set_input_relative_pos(dst, ubatch, extent, 0);
++}
++
++ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il, const llama_kv_cache::kv_window & window) const {
++    return kv->get_k(ctx, il, window.n, sinfos[i_cur], window.first);
++}
++
++ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il, const llama_kv_cache::kv_window & window) const {
++    return kv->get_v(ctx, il, window.n, sinfos[i_cur], window.first);
++}
++
+ ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
+     return kv->get_k_scale(il);
+ }
+@@ -5104,8 +5198,8 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
+     kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
+ }
+ 
+-void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+-    kv->set_input_relative_pos(dst, ubatch, extent);
++void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t first) const {
++    kv->set_input_relative_pos(dst, ubatch, extent, first);
+ }
+ 
+ void llama_kv_cache_context::set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 42058f537..150c37da8 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -259,9 +259,23 @@ public:
+     // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
+     uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+ 
+-    // get views of the current state of the cache
+-    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+-    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
++    // a run of consecutive cells that holds every cell the sliding window leaves visible to the
++    // tokens of a ubatch: attention over it reads the same cells as attention over the n_kv
++    // cells of the cache, the others are all masked
++    // n == 0: no such run is shorter than n_kv (or the cache does not qualify), use the whole view
++    struct kv_window {
++        uint32_t first = 0; // first cell, a multiple of the n_kv padding
++        uint32_t n     = 0; // number of cells, a multiple of the n_kv padding
++    };
++
++    kv_window get_kv_window(const llama_ubatch & ubatch, uint32_t n_kv) const;
++
++    // set_input_relative_pos() for a kv_window: column c of dst is the cell first + c
++    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t first) const;
++
++    // get views of the current state of the cache: n_kv cells starting at cell `first`
++    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t first = 0) const;
++    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t first = 0) const;
+     ggml_tensor * get_k_idx(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+ 
+     ggml_tensor * get_k_scale(int32_t il) const;
+@@ -566,9 +580,17 @@ public:
+     ggml_type type_k() const;
+     ggml_type type_v() const;
+ 
++    // see llama_kv_cache::get_kv_window, for the current ubatch
++    llama_kv_cache::kv_window get_kv_window() const;
++    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t first) const;
++
+     // get views of the current state of the cache
+     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
+     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
++
++    // views of the cells of a kv_window
++    ggml_tensor * get_k(ggml_context * ctx, int32_t il, const llama_kv_cache::kv_window & window) const;
++    ggml_tensor * get_v(ggml_context * ctx, int32_t il, const llama_kv_cache::kv_window & window) const;
+     ggml_tensor * get_k_idx(ggml_context * ctx, int32_t il) const;
+ 
+     // State storage and cache ownership used by native planning and execution.
+@@ -646,4 +668,7 @@ private:
+ 
+     // see llama_kv_cache::get_n_kv_rows
+     uint32_t n_kv_rows = 0;
++
++    // see llama_kv_cache::get_kv_window
++    llama_kv_cache::kv_window kv_win;
+ };
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index d30090efd..f69197efd 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -628,6 +628,24 @@ public:
+         return seq_pos[seq_id].begin()->first;
+     }
+ 
++    // widen [lo, hi] to the cells that contain seq_id at a position >= p_min
++    // walks only those cells; returns false if there are none
++    bool seq_cell_range(llama_seq_id seq_id, llama_pos p_min, uint32_t & lo, uint32_t & hi) const {
++        assert(seq_id >= 0);
++        assert(seq_id < LLAMA_MAX_SEQ);
++
++        const auto & sp = seq_pos[seq_id];
++
++        bool found = false;
++        for (auto it = sp.lower_bound({ p_min, 0 }); it != sp.end(); ++it) {
++            lo = std::min(lo, it->second);
++            hi = std::max(hi, it->second);
++            found = true;
++        }
++
++        return found;
++    }
++
+     // the maximum position of sequence seq_id currently present in any of the cells
+     // return -1 if the sequence is not present
+     llama_pos seq_pos_max(llama_seq_id seq_id) const {
+diff --git a/src/skippy/tests/swa_window.cpp b/src/skippy/tests/swa_window.cpp
+new file mode 100644
+index 000000000..897557515
+--- /dev/null
++++ b/src/skippy/tests/swa_window.cpp
+@@ -0,0 +1,290 @@
++// The sliding-window layers of a hybrid model with a relative attention bias
++// attend to the run of cells that holds the window when the sliding-window
++// cache is full size, instead of masking the rest of the cache. The logits must
++// equal those of attention over the whole cache (LLAMA_SWA_WINDOW_DISABLE):
++// one sequence decoded past several paddings of the cache, rows of one batch at
++// different positions, and two sequences that share a unified cache, interleave
++// their cells and end at different times.
++#include "llama.h"
++
++#include "llama-batch.h"
++#include "llama-context.h"
++#include "llama-graph.h"
++#include "llama-kv-cache-iswa.h"
++#include "llama-memory-hybrid-iswa.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#define CHECK(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "CHECK failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::exit(1); } } while (0)
++
++namespace {
++
++struct Row {
++    llama_token  token;
++    llama_pos    pos;
++    llama_seq_id seq;
++};
++
++struct Run {
++    std::vector<float> logits;  // every row of every batch
++    size_t windowed = 0;        // batches whose sliding-window layers ran over a window
++    size_t batches  = 0;
++    size_t visible  = 0;        // unmasked (row, cell) pairs of those batches
++};
++
++// The mask and the bias distances over a window are the columns [first, first + n)
++// of those over the whole cache, and every column outside is masked there.
++size_t check_window_inputs(const llama_kv_cache * kv, const llama_ubatch & ubatch, uint32_t n_kv,
++        const llama_kv_cache::kv_window & window) {
++    const int64_t n_tokens = ubatch.n_tokens;
++    const uint32_t extent  = kv->get_n_swa();
++
++    ggml_init_params params = { ggml_tensor_overhead()*8, nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++    CHECK(ctx != nullptr);
++
++    llm_attn_mask whole;
++    whole.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_kv, n_tokens, 1, 1);
++    llm_attn_mask part;
++    part.raw      = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, window.n, n_tokens, 1, 1);
++    part.first    = window.first;
++    part.n_window = window.n;
++    ggml_tensor * rel_whole = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_tokens);
++    ggml_tensor * rel_part  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, window.n, n_tokens);
++
++    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++    CHECK(backend != nullptr);
++    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    CHECK(buffer != nullptr);
++
++    kv->set_input_attn_mask(whole, &ubatch, true);
++    kv->set_input_attn_mask(part,  &ubatch, true);
++    kv->set_input_relative_pos(rel_whole, &ubatch, extent);
++    kv->set_input_relative_pos(rel_part,  &ubatch, extent, window.first);
++
++    const float   * mask_whole = (const float *) whole.raw->data;
++    const float   * mask_part  = (const float *) part.raw->data;
++    const int32_t * dist_whole = (const int32_t *) rel_whole->data;
++    const int32_t * dist_part  = (const int32_t *) rel_part->data;
++
++    size_t visible = 0;
++    for (int64_t i = 0; i < n_tokens; ++i) {
++        for (uint32_t c = 0; c < n_kv; ++c) {
++            const float   mask = mask_whole[i*n_kv + c];
++            const int32_t dist = dist_whole[i*n_kv + c];
++            if (c >= window.first && c < window.first + window.n) {
++                CHECK(mask_part[i*window.n + c - window.first] == mask);
++                CHECK(dist_part[i*window.n + c - window.first] == dist);
++                visible += mask == 0.0f;
++            } else {
++                CHECK(mask == -INFINITY);
++            }
++        }
++    }
++    // every row sees at least itself
++    CHECK(visible >= (size_t) n_tokens);
++
++    ggml_backend_buffer_free(buffer);
++    ggml_backend_free(backend);
++    ggml_free(ctx);
++    return visible;
++}
++
++llama_token token_at(llama_seq_id seq, llama_pos pos, int32_t n_vocab) {
++    const uint32_t x = (uint32_t) pos*2654435761u + (uint32_t) seq*40503u + 12345u;
++    return (llama_token) (3 + (x >> 8) % (uint32_t) (n_vocab - 3));
++}
++
++llama_kv_cache * swa_cache(llama_context * ctx) {
++    auto * memory = dynamic_cast<llama_memory_hybrid_iswa *>(llama_get_memory(ctx));
++    CHECK(memory != nullptr);
++    return memory->get_mem_attn()->get_swa();
++}
++
++void decode(llama_context * ctx, const std::vector<Row> & rows, int32_t n_vocab, Run & run) {
++    llama_batch batch = llama_batch_init((int32_t) rows.size(), 0, 1);
++    for (size_t i = 0; i < rows.size(); ++i) {
++        batch.token[i]     = rows[i].token;
++        batch.pos[i]       = rows[i].pos;
++        batch.n_seq_id[i]  = 1;
++        batch.seq_id[i][0] = rows[i].seq;
++        batch.logits[i]    = 1;
++    }
++    batch.n_tokens = (int32_t) rows.size();
++    CHECK(llama_decode(ctx, batch) == 0);
++
++    for (size_t i = 0; i < rows.size(); ++i) {
++        const float * logits = llama_get_logits_ith(ctx, (int32_t) i);
++        CHECK(logits != nullptr);
++        run.logits.insert(run.logits.end(), logits, logits + n_vocab);
++    }
++
++    // the window of the cells as the batch left them, for a ubatch of the same rows
++    {
++        std::vector<llama_pos>      pos(rows.size());
++        std::vector<llama_seq_id>   seq(rows.size());
++        std::vector<llama_seq_id *> seq_ptr(rows.size());
++        for (size_t i = 0; i < rows.size(); ++i) {
++            pos[i]     = rows[i].pos;
++            seq[i]     = rows[i].seq;
++            seq_ptr[i] = &seq[i];
++        }
++        llama_ubatch ubatch = {};
++        ubatch.n_tokens = (uint32_t) rows.size();
++        ubatch.pos      = pos.data();
++        ubatch.seq_id   = seq_ptr.data();
++
++        const auto * kv = swa_cache(ctx);
++        llama_kv_cache::slot_info sinfo;
++        sinfo.s0 = 0;
++        sinfo.s1 = 0;
++        sinfo.strm = { 0 };
++        sinfo.idxs.resize(1);
++        const uint32_t n_kv   = kv->get_n_kv(sinfo);
++        const auto     window = kv->get_kv_window(ubatch, n_kv);
++        CHECK(window.n == 0 || window.first + window.n <= n_kv);
++        CHECK(window.n == 0 || window.n < n_kv);
++        if (window.n != 0) {
++            run.visible += check_window_inputs(kv, ubatch, n_kv, window);
++        }
++        run.windowed += window.n != 0;
++        run.batches  += 1;
++    }
++
++    llama_batch_free(batch);
++}
++
++Run scenario(llama_model * model, bool disable, bool two_sequences) {
++    if (disable) {
++        setenv("LLAMA_SWA_WINDOW_DISABLE", "1", 1);
++    } else {
++        unsetenv("LLAMA_SWA_WINDOW_DISABLE");
++    }
++
++    auto params = llama_context_default_params();
++    params.n_ctx           = 2048;
++    params.n_batch         = 64;
++    params.n_ubatch        = 64;
++    params.n_seq_max       = two_sequences ? 2 : 1;
++    params.kv_unified      = true;
++    params.swa_full        = true;
++    params.n_threads       = 4;
++    params.n_threads_batch = 4;
++    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++
++    llama_context * ctx = llama_init_from_model(model, params);
++    CHECK(ctx != nullptr);
++
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++
++    Run run;
++
++    const auto chunk = [&](llama_seq_id seq, llama_pos from, llama_pos to) {
++        std::vector<Row> rows;
++        for (llama_pos p = from; p < to; ++p) {
++            rows.push_back({ token_at(seq, p, n_vocab), p, seq });
++        }
++        decode(ctx, rows, n_vocab, run);
++    };
++
++    if (!two_sequences) {
++        // prefill in chunks, across three paddings of the cache
++        llama_pos n = 0;
++        for (; n + 48 <= 800; n += 48) {
++            chunk(0, n, n + 48);
++        }
++        // token by token across a padding: the window moves by a whole padding
++        for (; n < 1040; ++n) {
++            chunk(0, n, n + 1);
++        }
++        // rows of one batch at consecutive positions, like a verify window
++        chunk(0, n, n + 8);
++        n += 8;
++        for (int i = 0; i < 12; ++i, ++n) {
++            chunk(0, n, n + 1);
++        }
++        chunk(0, n, n + 3);
++    } else {
++        // two sequences that grow at different rates share the cells of one cache
++        llama_pos n0 = 0;
++        llama_pos n1 = 0;
++        for (int step = 0; step < 14; ++step) {
++            chunk(0, n0, n0 + 40);
++            n0 += 40;
++            chunk(1, n1, n1 + 24);
++            n1 += 24;
++        }
++        // one batch with rows of both sequences at different positions
++        for (int step = 0; step < 300; ++step) {
++            std::vector<Row> rows;
++            rows.push_back({ token_at(0, n0, n_vocab), n0, 0 });
++            rows.push_back({ token_at(1, n1, n_vocab), n1, 1 });
++            n0 += 1;
++            n1 += 1;
++            if (step % 7 == 0) {
++                rows.push_back({ token_at(1, n1, n_vocab), n1, 1 });
++                n1 += 1;
++            }
++            decode(ctx, rows, n_vocab, run);
++        }
++        // the first sequence ends: the other one keeps decoding beside its cells
++        CHECK(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
++        for (int step = 0; step < 40; ++step, ++n1) {
++            chunk(1, n1, n1 + 1);
++        }
++    }
++
++    llama_free(ctx);
++    return run;
++}
++
++void compare(const char * name, const Run & window, const Run & whole) {
++    CHECK(window.logits.size() == whole.logits.size());
++    CHECK(window.batches == whole.batches);
++    CHECK(whole.windowed == 0);
++    // the scenarios are long enough for most batches to run over a window
++    CHECK(window.windowed*2 > window.batches);
++
++    double max_diff = 0.0;
++    for (size_t i = 0; i < window.logits.size(); ++i) {
++        CHECK(std::isfinite(window.logits[i]));
++        max_diff = std::max(max_diff, (double) std::fabs(window.logits[i] - whole.logits[i]));
++    }
++    std::printf("%s: %zu of %zu batches over a window with %zu visible cells, %zu logits, max difference %g\n",
++            name, window.windowed, window.batches, window.visible, window.logits.size(), max_diff);
++    CHECK(max_diff <= 1e-4);
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    if (argc != 2) {
++        std::fprintf(stderr, "usage: %s MODEL.gguf\n", argv[0]);
++        return 2;
++    }
++
++    llama_backend_init();
++    llama_log_set([](ggml_log_level level, const char * text, void *) {
++        if (level >= GGML_LOG_LEVEL_ERROR) {
++            std::fputs(text, stderr);
++        }
++    }, nullptr);
++
++    auto mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    llama_model * model = llama_model_load_from_file(argv[1], mparams);
++    CHECK(model != nullptr);
++
++    compare("one sequence",  scenario(model, false, false), scenario(model, true, false));
++    compare("two sequences", scenario(model, false, true),  scenario(model, true, true));
++
++    llama_model_free(model);
++    llama_backend_free();
++    return 0;
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index e92dc7407..0e3886d3c 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11210,6 +11210,61 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
+     }
+ };
+ 
++// GGML_OP_FLASH_ATTN_EXT with an indexed bias over a run of cells in the middle of a KV cache:
++// K and V are views of the cells [first, first + kv) in the cache layout [hs, nh, cell], as a
++// sliding-window layer reads the window of a full-size cache.
++struct test_flash_attn_ext_indexed_bias_window : public test_flash_attn_ext_indexed_bias {
++    const int64_t n_cells; // cells of the cache
++    const int64_t first;   // first cell of the run
++
++    std::string vars() override {
++        return test_flash_attn_ext_indexed_bias::vars() + "," + VARS_TO_STR2(n_cells, first);
++    }
++
++    test_flash_attn_ext_indexed_bias_window(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_bins,
++                                            ggml_type type_KV, int64_t n_cells, int64_t first)
++        : test_flash_attn_ext_indexed_bias(hs, nh, gqa, kv, nb, 1, n_bins, false, true, type_KV, 0.0f, false, true),
++          n_cells(n_cells), first(first) {
++        GGML_ASSERT(first + kv <= n_cells);
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, 1);
++        ggml_set_name(q, "q");
++
++        ggml_tensor * k0 = ggml_new_tensor_2d(ctx, type_KV, hs*nh, n_cells);
++        ggml_tensor * v0 = ggml_new_tensor_2d(ctx, type_KV, hs*nh, n_cells);
++        ggml_set_name(k0, "k0");
++        ggml_set_name(v0, "v0");
++
++        const size_t nb1 = ggml_row_size(type_KV, hs);
++        const size_t nb2 = ggml_row_size(type_KV, hs*nh);
++
++        ggml_tensor * k = ggml_permute(ctx, ggml_view_4d(ctx, k0, hs, nh, kv, 1, nb1, nb2, nb2*n_cells, nb2*first), 0, 2, 1, 3);
++        ggml_tensor * v = ggml_permute(ctx, ggml_view_4d(ctx, v0, hs, nh, kv, 1, nb1, nb2, nb2*n_cells, nb2*first), 0, 2, 1, 3);
++
++        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
++        ggml_set_name(m, "m");
++
++        ggml_tensor * table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb);
++        ggml_set_name(table, "table");
++
++        ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb);
++        ggml_set_name(indices, "indices");
++
++        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
++        ggml_set_name(s, "s");
++
++        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
++        ggml_flash_attn_ext_add_sinks(out, s);
++        ggml_flash_attn_ext_add_indexed_bias(out, table, indices);
++        ggml_prec_set_acc(out, GGML_PREC_F32);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++};
++
+ // GGML_OP_FLASH_ATTN_EXT over the row lists a unified KV pool produces once a sequence's
+ // cells sit together: runs of consecutive cells laid out in blocks of 32 list entries.
+ // A backend may read such a block straight from the cache instead of gathering it, and
+@@ -15739,6 +15794,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
+     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
+ 
++    // the same op over a run of cells in the middle of a cache (the window of a full-size sliding-window cache)
++    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++        for (int64_t nb : {1, 2, 8, 64}) {
++            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window( 64, 4, 3, 1280, nb, 1025, type, 4096, 2816));
++        }
++        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 1536, 8, 1025, type, 4096, 2560));
++        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window( 64, 4, 3, 1000, 8,   33, type, 3000, 2000));
++    }
++
+     // the same op over lists of consecutive runs in blocks of 32 entries
+     for (auto layout : { test_flash_attn_ext_kv_rows_runs::LAYOUT_CONSECUTIVE,
+                          test_flash_attn_ext_kv_rows_runs::LAYOUT_RUNS_PADDED,

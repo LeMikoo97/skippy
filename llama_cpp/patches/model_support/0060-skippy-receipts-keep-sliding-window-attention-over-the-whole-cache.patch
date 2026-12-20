@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 20 Dec 2026 22:30:51 +1100
+Subject: [PATCH] skippy: receipts keep sliding-window attention over the whole
+ cache
+
+Receipts follow tokens through attention over the dense mask of the whole
+cache: the classifier, the replay and the attention opening read mask
+columns as cache cells. While a context captures receipts, and while a
+replay forces n_kv, the sliding-window layers of the relative-bias hybrid
+input keep their mask, distances and K/V views over all n_kv cells instead
+of the run of cells that holds the window.
+---
+ src/llama-graph.cpp    | 14 ++++++++++++--
+ src/llama-kv-cache.cpp |  5 +++++
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f507690cd..36dd7b102 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -109,6 +109,16 @@ static bool can_reuse_kq_mask(
+     return res;
+ }
+ 
++// the run of cells the sliding-window layers attend to, see llama_kv_cache::get_kv_window
++// receipts follow tokens through attention over the whole cache
++static llama_kv_cache::kv_window attn_kv_window(const llama_kv_cache_context * mctx, const llama_cparams & cparams) {
++    if (cparams.receipt_capture) {
++        return {};
++    }
++
++    return mctx->get_kv_window();
++}
++
+ static bool can_reuse_attn_mask(
+         const llm_attn_mask & attn_mask,
+         const llama_kv_cache_context * mctx,
+@@ -1700,7 +1710,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+     }
+ 
+     // the K/V views of the sliding-window layers start at the first cell of the window
+-    const auto window = attn_ctx->get_swa()->get_kv_window();
++    const auto window = attn_kv_window(attn_ctx->get_swa(), params.cparams);
+ 
+     res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams, window.n);
+     res &= inp_attn->self_attn_mask_swa.first    == window.first;
+@@ -5550,7 +5560,7 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+ 
+     // a full-size sliding-window cache keeps the cells that left the window: the layers attend to
+     // the run of cells that holds the window instead of masking the rest of the n_kv cells
+-    const auto window = attn_ctx->get_swa()->get_kv_window();
++    const auto window = attn_kv_window(attn_ctx->get_swa(), cparams);
+ 
+     {
+         inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 747f565bc..b9a6bd2e3 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -3343,6 +3343,11 @@ llama_kv_cache::kv_window llama_kv_cache::get_kv_window(const llama_ubatch & uba
+         return {};
+     }
+ 
++    // a receipt replay forces the n_kv of the recorded step
++    if (receipt_forced_n_kv != 0) {
++        return {};
++    }
++
+     const auto & cells = v_cells[0];
+ 
+     // the min position of the ubatch for each of its sequences, like the mask

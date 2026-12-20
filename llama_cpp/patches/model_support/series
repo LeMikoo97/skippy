@@ -57,3 +57,4 @@
 0057-models-pad-the-inkling2-relative-bias-weights-once.patch
 0058-models-inkling2-adds-each-l2-clip-at-once.patch
 0059-models-inkling2-fuses-the-short-conv-of-a-one-row-decode.patch
+0060-skippy-receipts-keep-sliding-window-attention-over-the-whole-cache.patch
