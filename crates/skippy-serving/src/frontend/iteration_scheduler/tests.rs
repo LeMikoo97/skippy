@@ -2176,3 +2176,61 @@ fn begin_shutdown_bounds_runtime_lock_wait_to_deadline() {
     );
     assert_eq!(shutdown_flush_events(&observer).len(), 1);
 }
+
+#[test]
+fn a_dropped_pending_operation_still_runs() {
+    let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(1)));
+    let config = StageConfig::default();
+    let telemetry = Telemetry::new(
+        None,
+        1,
+        config.clone(),
+        crate::telemetry::TelemetryLevel::Off,
+    );
+    let scheduler = IterationScheduler::new(runtime, &config, 8, true, None, telemetry).unwrap();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ran);
+    let pending = scheduler
+        .start_runtime("dropped-pending", move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(7)
+        })
+        .unwrap();
+    drop(pending);
+    // Operations run in queue order, so the dropped one ran before this.
+    scheduler
+        .execute_runtime("dropped-pending-barrier", |_| Ok(()))
+        .unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert!(scheduler.shutdown_and_join(Duration::from_secs(5)));
+}
+
+#[test]
+fn waiting_on_an_operation_the_scheduler_dropped_is_a_backend_error() {
+    let (commands, receiver) = std_mpsc::sync_channel(2);
+    let scheduler = IterationScheduler {
+        shared: Arc::new(IterationSchedulerShared {
+            commands,
+            max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            uses_step_planner: false,
+            direct_sessions: Arc::default(),
+            owner_count: AtomicUsize::new(1),
+            worker: Mutex::new(None),
+            shutdown_flush: Arc::default(),
+            shutdown_deadline: Arc::default(),
+            drop_shutdown_timeout: DROP_SHUTDOWN_JOIN_TIMEOUT,
+            step_cost: None,
+        }),
+    };
+    let pending = scheduler.start_runtime("never-runs", |_| Ok(7)).unwrap();
+    // A scheduler that stops drops its queued operations unrun.
+    let Ok(SchedulerCommand::ExecuteRuntime(operation)) = receiver.try_recv() else {
+        panic!("the operation never reached the queue");
+    };
+    drop(operation);
+    let error = pending.wait().unwrap_err();
+    assert!(
+        error.to_string().contains("iteration scheduler stopped"),
+        "{error}"
+    );
+}

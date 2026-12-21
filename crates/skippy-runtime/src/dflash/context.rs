@@ -324,4 +324,54 @@ mod tests {
         context.reset_health();
         assert!(context.health().is_clean());
     }
+
+    #[test]
+    fn a_block_drafted_before_the_trim_leaves_the_draft_as_the_trim_alone_does() {
+        // A verify window at 10 with four drafts: the target decoded rows
+        // 10..15 and the draft ingested them. Two drafts were accepted, so
+        // the target keeps 10..13 and the next block's anchor sits at 13;
+        // rows 13 and 14 are the rejected suffix.
+        let verified = || {
+            let mut context = fed_through(10);
+            assert_eq!(
+                context.plan_ingest(10, 15),
+                IngestPlan::Ingest {
+                    truncate_from: None
+                }
+            );
+            context.ingested(15);
+            context
+        };
+
+        // Overlap on: the next block's proposal drops the draft's rows from
+        // its anchor first, then the trim rewinds the draft with the target.
+        let mut overlapped = verified();
+        overlapped.truncated(13);
+        assert!(overlapped.can_propose(13));
+        assert!(!overlapped.can_propose(14), "no rejected row is held");
+        overlapped.truncated(13);
+        // Overlap off: the trim, then the proposal.
+        let mut serial = verified();
+        serial.truncated(13);
+        serial.truncated(13);
+        assert_eq!(overlapped, serial);
+        // The next window's rows follow on without a gap or a redo.
+        assert_eq!(
+            overlapped.plan_ingest(13, 16),
+            IngestPlan::Ingest {
+                truncate_from: None
+            }
+        );
+
+        // A stop while the window's tokens are emitted keeps 10..12: the
+        // trim cuts the block's draft back past its anchor, to where the
+        // target stopped, as it does with no block drafted.
+        let mut stopped = verified();
+        stopped.truncated(13);
+        stopped.truncated(12);
+        let mut stopped_serial = verified();
+        stopped_serial.truncated(12);
+        assert_eq!(stopped, stopped_serial);
+        assert!(stopped.health().is_clean());
+    }
 }
