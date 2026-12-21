@@ -42,19 +42,6 @@ fn adaptive_enabled_by(setting: Option<&str>) -> bool {
     setting != Some("0")
 }
 
-/// Whether a request that sizes windows after drafting holds its draft's
-/// feature rows back until the next block is drafted. Off unless
-/// `SKIPPY_DFLASH_HOLD_INGEST=1`: on Inkling 2 Mini with a DFlash2 draft on
-/// Metal it matched injecting after every decode on prose and decoded code
-/// 6% slower.
-pub(super) fn hold_ingest_enabled() -> bool {
-    hold_ingest_enabled_by(std::env::var("SKIPPY_DFLASH_HOLD_INGEST").ok().as_deref())
-}
-
-fn hold_ingest_enabled_by(setting: Option<&str>) -> bool {
-    setting == Some("1")
-}
-
 /// How a single-node request sizes its DFlash windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WindowSizing {
@@ -68,18 +55,26 @@ pub(super) enum WindowSizing {
     VerifyRows,
 }
 
-/// The sizing `SKIPPY_DFLASH_ADAPTIVE` selects: `0` is [`WindowSizing::Fixed`],
-/// `block` is [`WindowSizing::BlockLength`], anything else, or nothing, is
-/// [`WindowSizing::VerifyRows`].
-pub(super) fn window_sizing() -> WindowSizing {
-    window_sizing_by(std::env::var("SKIPPY_DFLASH_ADAPTIVE").ok().as_deref())
+/// The sizing `SKIPPY_DFLASH_ADAPTIVE` selects for a draft:
+/// `0` is [`WindowSizing::Fixed`], `block` is [`WindowSizing::BlockLength`]
+/// and `rows` is [`WindowSizing::VerifyRows`]. Anything else, or nothing,
+/// sizes windows after drafting only for a draft that reports its confidence
+/// in each token (a DFlash2 selector), and sizes blocks before drafting for
+/// every other draft.
+pub(super) fn window_sizing(reports_confidences: bool) -> WindowSizing {
+    window_sizing_by(
+        std::env::var("SKIPPY_DFLASH_ADAPTIVE").ok().as_deref(),
+        reports_confidences,
+    )
 }
 
-fn window_sizing_by(setting: Option<&str>) -> WindowSizing {
+fn window_sizing_by(setting: Option<&str>, reports_confidences: bool) -> WindowSizing {
     match setting {
         Some("0") => WindowSizing::Fixed,
         Some("block") => WindowSizing::BlockLength,
-        _ => WindowSizing::VerifyRows,
+        Some("rows") => WindowSizing::VerifyRows,
+        _ if reports_confidences => WindowSizing::VerifyRows,
+        _ => WindowSizing::BlockLength,
     }
 }
 
@@ -148,6 +143,10 @@ impl BlockCost {
             return self.serial_micros().or_else(|| self.verify_micros(1));
         }
         match self.by_rows.get(rows) {
+            // `n` windows at one count weigh `1 + DECAY + ... + DECAY^(n-1)`:
+            // one weighs 1.0 and two 1.97, so this threshold (1.88) means
+            // "from the second window on". A lone window is often the one that
+            // built the count's graph, so it does not price the count alone.
             Some(&(weight, time)) if weight >= MIN_ROW_SAMPLES * DECAY.powi(2) => {
                 Some(time / weight)
             }
@@ -374,18 +373,20 @@ mod tests {
     }
 
     #[test]
-    fn held_ingest_is_off_unless_turned_on() {
-        assert!(!hold_ingest_enabled_by(None));
-        assert!(!hold_ingest_enabled_by(Some("0")));
-        assert!(hold_ingest_enabled_by(Some("1")));
-    }
-
-    #[test]
     fn the_setting_selects_how_windows_are_sized() {
-        assert_eq!(window_sizing_by(None), WindowSizing::VerifyRows);
-        assert_eq!(window_sizing_by(Some("1")), WindowSizing::VerifyRows);
-        assert_eq!(window_sizing_by(Some("block")), WindowSizing::BlockLength);
-        assert_eq!(window_sizing_by(Some("0")), WindowSizing::Fixed);
+        use WindowSizing::{BlockLength, Fixed, VerifyRows};
+        // Unset, rows are chosen after drafting only for a draft that scores
+        // its tokens; every other draft keeps block lengths chosen before.
+        assert_eq!(window_sizing_by(None, true), VerifyRows);
+        assert_eq!(window_sizing_by(None, false), BlockLength);
+        assert_eq!(window_sizing_by(Some("1"), true), VerifyRows);
+        assert_eq!(window_sizing_by(Some("1"), false), BlockLength);
+        // Explicit settings apply to every draft.
+        for scores in [true, false] {
+            assert_eq!(window_sizing_by(Some("rows"), scores), VerifyRows);
+            assert_eq!(window_sizing_by(Some("block"), scores), BlockLength);
+            assert_eq!(window_sizing_by(Some("0"), scores), Fixed);
+        }
     }
 
     #[test]

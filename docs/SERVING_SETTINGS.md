@@ -357,8 +357,13 @@ loss, and then stops for 8 to 64 tokens at a time; `SKIPPY_DFLASH_DRAFT_GATE=0`
 drafts on every step, and `SKIPPY_DFLASH_CHOOSER=0` returns to pausing on
 the measured rate of the steps that drafted. The next block is drafted while
 the tokens of a step are emitted; `SKIPPY_DFLASH_DRAFT_OVERLAP=0` drafts it
-at the start of its own step. DSpark
-drafts (DFlash with a Markov head) run the same way. LiliCorr drafts are rejected
+at the start of its own step. `SKIPPY_DFLASH_ADAPTIVE=block` keeps block
+lengths chosen before drafting for a DFlash2 draft too. Every other draft
+keeps them by default and drafts each block at the start of its own step;
+`SKIPPY_DFLASH_ADAPTIVE=rows` sizes its windows after drafting, from
+acceptance by depth, and with it `SKIPPY_DFLASH_DRAFT_OVERLAP=1` drafts its
+next block while a step's tokens are emitted. DSpark
+drafts (DFlash with a Markov head) are among the other drafts. LiliCorr drafts are rejected
 unless `SKIPPY_DFLASH_LILICORR_HEADLESS=1`, which runs one as plain DFlash without
 its correlation head. An explicit `--dflash-max-tokens` requires
 `--speculative-strategy dflash` or a speculative plan with DFlash enabled.

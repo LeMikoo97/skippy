@@ -539,12 +539,12 @@ impl RuntimeState {
             .dflash_propose(anchor, max_tokens)
     }
 
-    /// Holds back a session's DFlash feature rows until its next proposal,
-    /// or stops doing so. Without the session or a draft this does nothing.
-    pub(crate) fn dflash_hold_ingest(&mut self, session_id: &str, hold: bool) {
-        if let Some(lane) = self.sessions.get_mut(session_id) {
-            lane.session.dflash_hold_ingest(hold);
-        }
+    /// Whether the attached DFlash draft reports its confidence in each
+    /// token it drafts. Only a DFlash2 selector scores its candidates.
+    pub(crate) fn dflash_reports_confidences(&self) -> bool {
+        self.model
+            .dflash_info()
+            .is_some_and(|info| info.variant == skippy_runtime::DFlashVariant::DFlash2)
     }
 
     /// Whether this stage drafts DFlash blocks for a split target.
