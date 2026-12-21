@@ -220,7 +220,7 @@ deadline handling.
   session-pool counts before/after execution so concurrent-depth runs can
   separate useful compute, model-lock wait, and non-runtime overhead.
 - Stage configs accept `cache_type_k` and `cache_type_v`, defaulting to `f16`.
-  Metal runtimes with Turbo4 support accept `q8_0` keys and `turbo4` values for
+  CUDA and Metal runtimes with Turbo4 support accept `q8_0` keys and `turbo4` values for
   compatible models with 128-wide attention heads. This opt-in combination
   requires GPU layer placement, KV offload, and dense Flash Attention. It
   excludes KV row lists and tensor splitting.

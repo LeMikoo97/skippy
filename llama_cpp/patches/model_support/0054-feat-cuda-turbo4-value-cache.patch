@@ -1,0 +1,505 @@
+From 1f26b0f0f4eac9f6793396806265e07fe2670276 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 00:52:54 +0000
+Subject: [PATCH] feat(cuda): execute Turbo4 value caches on CUDA
+
+---
+ ggml/src/ggml-cuda/convert.cu       |   9 ++
+ ggml/src/ggml-cuda/fattn-common.cuh |  22 ++++
+ ggml/src/ggml-cuda/fattn.cu         |  19 +++-
+ ggml/src/ggml-cuda/ggml-cuda.cu     |  24 ++++
+ ggml/src/ggml-cuda/turbo4.cu        | 169 ++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/turbo4.cuh       |  21 ++++
+ ggml/src/ggml-turbo4-tables.h       |  23 ++++
+ ggml/src/ggml-turbo4.c              |  22 +---
+ src/llama-kv-cache.cpp              |   7 +-
+ src/skippy/model_load_config.cpp    |   2 +-
+ 10 files changed, 297 insertions(+), 21 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/turbo4.cu
+ create mode 100644 ggml/src/ggml-cuda/turbo4.cuh
+ create mode 100644 ggml/src/ggml-turbo4-tables.h
+
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index 601c632..b977a75 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -1,4 +1,5 @@
+ #include "convert.cuh"
++#include "turbo4.cuh"
+ #include "dequantize.cuh"
+ 
+ #include <cstdint>
+@@ -554,6 +555,10 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
+ 
+ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
+     switch (type) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        case GGML_TYPE_TURBO4_0:
++            return ggml_cuda_turbo4_to_f16;
++#endif
+         case GGML_TYPE_Q1_0:
+             return dequantize_block_cont_cuda<QK1_0, QR1_0, dequantize_q1_0>;
+         case GGML_TYPE_Q2_0:
+@@ -675,6 +680,10 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
+ 
+ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
+     switch (type) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        case GGML_TYPE_TURBO4_0:
++            return ggml_cuda_turbo4_to_f16_strided;
++#endif
+         case GGML_TYPE_F32:
+             return convert_unary_cuda<float>;
+         case GGML_TYPE_Q1_0:
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index c9f212f..dfe741e 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -5,6 +5,7 @@
+ #include "cp-async.cuh"
+ #include "mma.cuh"
+ #include "vecdotq.cuh"
++#include "turbo4.cuh"
+ 
+ #include <cstdint>
+ 
+@@ -970,6 +971,23 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
+     }
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++template <typename T, int ne>
++static __device__ __forceinline__ void dequantize_V_turbo4(const void * vx, void * dst, int64_t i0) {
++    const auto & block = static_cast<const block_turbo4_0 *>(vx)[i0/QK_TURBO4];
++    const float norm = __half2float(block.norm);
++#pragma unroll
++    for (int i = 0; i < ne/2; ++i) {
++        const float2 pair = turbo4_decode_pair(block.qs[(i0 % QK_TURBO4)/2 + i], norm);
++        if constexpr (std::is_same_v<T, half>) {
++            static_cast<half2 *>(dst)[i] = __float22half2_rn(pair);
++        } else {
++            static_cast<float2 *>(dst)[i] = pair;
++        }
++    }
++}
++#endif
++
+ template <ggml_type type_V, typename T, int ne>
+ constexpr __device__ dequantize_V_t get_dequantize_V() {
+     if constexpr (type_V == GGML_TYPE_F16) {
+@@ -988,6 +1006,10 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
+         return dequantize_V_bf16<float, ne>;
+     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
+         return dequantize_V_f8_e4m3<T, ne>;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    } else if constexpr (type_V == GGML_TYPE_TURBO4_0) {
++        return dequantize_V_turbo4<T, ne>;
++#endif
+     } else {
+         static_assert(type_V == -1, "bad type");
+         return nullptr;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 3660a77..301be13 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -452,9 +452,17 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+ typedef void (* fattn_vec_case_t)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ // Vector kernel for the given head size and K/V types, nullptr if its template instance was not compiled:
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0);
++#endif
+ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, const ggml_type type_K_in, const ggml_type type_V_in) {
+     const ggml_type type_K = type_K_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_K_in;
+     const ggml_type type_V = type_V_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_V_in;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (head_size == QK_TURBO4 && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_TURBO4_0) {
++        return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0>;
++    }
++#endif
+     FATTN_VEC_CASES_ALL_D(F16,  F16)
+     FATTN_VEC_CASES_ALL_D(Q4_0, F16)
+     FATTN_VEC_CASES_ALL_D(Q4_1, F16)
+@@ -669,7 +677,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+             return BEST_FATTN_KERNEL_NONE;
+     }
+ 
+-    if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
++    if (V->type == GGML_TYPE_TURBO4_0) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        if (K->type != GGML_TYPE_Q8_0 || Q->ne[0] != QK_TURBO4 ||
++                V->ne[0] != QK_TURBO4 || kv_rows || ggml_flash_attn_ext_has_indexed_bias(dst)) {
++            return BEST_FATTN_KERNEL_NONE;
++        }
++#else
++        return BEST_FATTN_KERNEL_NONE;
++#endif
++    } else if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
+         return BEST_FATTN_KERNEL_NONE;
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ddbc2ce..899f5cc 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -68,6 +68,7 @@
+ #include "ggml-cuda/dsv4-hc.cuh"
+ #include "ggml-cuda/set.cuh"
+ #include "ggml-cuda/set-rows.cuh"
++#include "ggml-cuda/turbo4.cuh"
+ #include "ggml-cuda/pad_reflect_1d.cuh"
+ #include "ggml-cuda/solve_tri.cuh"
+ #include "ggml-cuda/tri.cuh"
+@@ -2711,8 +2712,19 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+             ggml_cuda_op_get_rows_back(ctx, dst);
+             break;
+         case GGML_OP_SET_ROWS:
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            if (dst->type == GGML_TYPE_TURBO4_0) {
++                ggml_cuda_set_rows_turbo4(ctx, dst);
++                break;
++            }
++#endif
+             ggml_cuda_op_set_rows(ctx, dst);
+             break;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        case GGML_OP_TURBO_WHT:
++            ggml_cuda_op_turbo_wht(ctx, dst);
++            break;
++#endif
+         case GGML_OP_SET:
+             ggml_cuda_op_set(ctx, dst);
+             break;
+@@ -4555,8 +4567,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             }
+         case GGML_OP_GET_ROWS_BACK:
+             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1;
++        case GGML_OP_TURBO_WHT:
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
++#else
++            return false;
++#endif
+         case GGML_OP_SET_ROWS:
+             {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                if (op->type == GGML_TYPE_TURBO4_0) {
++                    return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]) &&
++                        (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32);
++                }
++#endif
+                 return (
+                            (
+                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||
+diff --git a/ggml/src/ggml-cuda/turbo4.cu b/ggml/src/ggml-cuda/turbo4.cu
+new file mode 100644
+index 0000000..02fd608
+--- /dev/null
++++ b/ggml/src/ggml-cuda/turbo4.cu
+@@ -0,0 +1,169 @@
++#include "turbo4.cuh"
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "fattn-vec.cuh"
++
++static __device__ __constant__ float signs_1[QK_TURBO4] = GGML_TURBO4_SIGNS_1;
++static __device__ __constant__ float signs_2[QK_TURBO4] = GGML_TURBO4_SIGNS_2;
++
++static __device__ __forceinline__ float4 turbo4_transform(float4 x, int lane, bool inverse) {
++    const float * before = inverse ? signs_2 : signs_1;
++    const float * after  = inverse ? signs_1 : signs_2;
++    x.x *= before[4*lane + 0];
++    x.y *= before[4*lane + 1];
++    x.z *= before[4*lane + 2];
++    x.w *= before[4*lane + 3];
++
++    const float a = x.x + x.y, b = x.x - x.y;
++    const float c = x.z + x.w, d = x.z - x.w;
++    x = make_float4(a + c, b + d, a - c, b - d);
++#pragma unroll
++    for (int step = 1; step < WARP_SIZE; step *= 2) {
++        const float4 peer = make_float4(
++                __shfl_xor_sync(0xffffffff, x.x, step), __shfl_xor_sync(0xffffffff, x.y, step),
++                __shfl_xor_sync(0xffffffff, x.z, step), __shfl_xor_sync(0xffffffff, x.w, step));
++        const float sign = lane & step ? -1.0f : 1.0f;
++        x = make_float4(peer.x + sign*x.x, peer.y + sign*x.y,
++                        peer.z + sign*x.z, peer.w + sign*x.w);
++    }
++
++    constexpr float scale = 0.08838834764831845f;
++    return make_float4(x.x*scale*after[4*lane + 0], x.y*scale*after[4*lane + 1],
++                       x.z*scale*after[4*lane + 2], x.w*scale*after[4*lane + 3]);
++}
++
++static constexpr int warps_per_block = 4;
++
++static __global__ void turbo_wht(const float * src, float * dst, int64_t groups, bool inverse) {
++    const int64_t group = int64_t(blockIdx.x)*warps_per_block + threadIdx.y;
++    if (group < groups) {
++        const int64_t i = group*QK_TURBO4 + 4*threadIdx.x;
++        const float4 x = turbo4_transform(
++            make_float4(src[i + 0], src[i + 1], src[i + 2], src[i + 3]), threadIdx.x, inverse);
++        dst[i + 0] = x.x;
++        dst[i + 1] = x.y;
++        dst[i + 2] = x.z;
++        dst[i + 3] = x.w;
++    }
++}
++
++void ggml_cuda_op_turbo_wht(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const int64_t groups = ggml_nelements(dst)/QK_TURBO4;
++    turbo_wht<<<(groups + warps_per_block - 1)/warps_per_block,
++        dim3(WARP_SIZE, warps_per_block), 0, ctx.stream()>>>(
++        static_cast<const float *>(dst->src[0]->data), static_cast<float *>(dst->data),
++        groups, ggml_get_op_params_i32(dst, 0) == 1);
++}
++
++static __device__ __forceinline__ unsigned quantize_centroid(float x) {
++    if (x < 0.0f) {
++        return x < -0.097164f
++            ? (x < -0.162947f ? unsigned(x >= -0.212203f) : 2 + unsigned(x >= -0.127026f))
++            : (x < -0.046174f ? 4 + unsigned(x >= -0.070671f) : 6 + unsigned(x >= -0.022824f));
++    }
++    return x < 0.097164f
++        ? (x < 0.046174f ? 8 + unsigned(x >= 0.022824f) : 10 + unsigned(x >= 0.070671f))
++        : (x < 0.162947f ? 12 + unsigned(x >= 0.127026f) : 14 + unsigned(x >= 0.212203f));
++}
++
++struct turbo4_rows_layout {
++    int64_t width_blocks, rows, planes, indices_planes, indices_batches;
++    size_t src_row, src_plane, src_batch, ids_row, ids_plane, ids_batch, dst_row, dst_plane, dst_batch;
++};
++
++template <typename index_t>
++static __global__ void turbo4_set_rows(const char * src, const char * ids, char * dst,
++        int64_t groups, turbo4_rows_layout layout) {
++    const int64_t group = int64_t(blockIdx.x)*warps_per_block + threadIdx.y;
++    if (group >= groups) {
++        return;
++    }
++    const int64_t block = group % layout.width_blocks;
++    const int64_t row = group/layout.width_blocks % layout.rows;
++    const int64_t plane = group/layout.width_blocks/layout.rows % layout.planes;
++    const int64_t batch = group/layout.width_blocks/layout.rows/layout.planes;
++    const auto * input = reinterpret_cast<const float *>(
++        src + batch*layout.src_batch + plane*layout.src_plane + row*layout.src_row);
++    const auto * indices = reinterpret_cast<const index_t *>(
++        ids + (batch % layout.indices_batches)*layout.ids_batch + (plane % layout.indices_planes)*layout.ids_plane);
++    const int64_t out_row = indices[row*layout.ids_row/sizeof(index_t)];
++    auto * output = reinterpret_cast<block_turbo4_0 *>(
++        dst + batch*layout.dst_batch + plane*layout.dst_plane + out_row*layout.dst_row) + block;
++
++    const int lane = threadIdx.x;
++    const float * values = input + block*QK_TURBO4 + 4*lane;
++    float4 x = make_float4(values[0], values[1], values[2], values[3]);
++    const float norm = sqrtf(warp_reduce_sum(x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w));
++    const float inv = norm > 1e-10f ? 1.0f/norm : 0.0f;
++    x = turbo4_transform(make_float4(x.x*inv, x.y*inv, x.z*inv, x.w*inv), lane, false);
++    const unsigned codes = quantize_centroid(x.x) | (quantize_centroid(x.y) << 4) |
++        (quantize_centroid(x.z) << 8) | (quantize_centroid(x.w) << 12);
++    output->qs[2*lane + 0] = uint8_t(codes);
++    output->qs[2*lane + 1] = uint8_t(codes >> 8);
++    if (lane == 0) {
++        output->norm = __float2half_rn(norm);
++    }
++}
++
++void ggml_cuda_set_rows_turbo4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * src = dst->src[0];
++    const ggml_tensor * ids = dst->src[1];
++    const int64_t groups = ggml_nelements(src)/QK_TURBO4;
++    const dim3 grid((groups + warps_per_block - 1)/warps_per_block);
++    const dim3 block(WARP_SIZE, warps_per_block);
++    const turbo4_rows_layout layout{
++        src->ne[0]/QK_TURBO4, src->ne[1], src->ne[2], ids->ne[1], ids->ne[2],
++        src->nb[1], src->nb[2], src->nb[3], ids->nb[0], ids->nb[1], ids->nb[2],
++        dst->nb[1], dst->nb[2], dst->nb[3],
++    };
++    if (ids->type == GGML_TYPE_I64) {
++        turbo4_set_rows<int64_t><<<grid, block, 0, ctx.stream()>>>(
++            static_cast<const char *>(src->data), static_cast<const char *>(ids->data),
++            static_cast<char *>(dst->data), groups, layout);
++    } else {
++        turbo4_set_rows<int32_t><<<grid, block, 0, ctx.stream()>>>(
++            static_cast<const char *>(src->data), static_cast<const char *>(ids->data),
++            static_cast<char *>(dst->data), groups, layout);
++    }
++}
++
++template <bool strided>
++static __global__ void turbo4_to_f16(const block_turbo4_0 * src, half2 * dst, int64_t groups,
++        int64_t width_blocks, int64_t ne1, int64_t ne2, int64_t s1, int64_t s2, int64_t s3) {
++    const int64_t group = int64_t(blockIdx.x)*warps_per_block + threadIdx.y;
++    if (group >= groups) {
++        return;
++    }
++    int64_t offset = group;
++    if constexpr (strided) {
++        const int64_t row = group/width_blocks;
++        offset = group % width_blocks + (row % ne1)*s1 + (row/ne1 % ne2)*s2 + (row/ne1/ne2)*s3;
++    }
++    const block_turbo4_0 & packed = src[offset];
++    const float norm = __half2float(packed.norm);
++    const int lane = threadIdx.x;
++    dst[group*(QK_TURBO4/2) + 2*lane + 0] = __float22half2_rn(turbo4_decode_pair(packed.qs[2*lane + 0], norm));
++    dst[group*(QK_TURBO4/2) + 2*lane + 1] = __float22half2_rn(turbo4_decode_pair(packed.qs[2*lane + 1], norm));
++}
++
++void ggml_cuda_turbo4_to_f16(const void * src, half * dst, int64_t n, cudaStream_t stream) {
++    const int64_t groups = n/QK_TURBO4;
++    turbo4_to_f16<false><<<(groups + warps_per_block - 1)/warps_per_block,
++        dim3(WARP_SIZE, warps_per_block), 0, stream>>>(
++        static_cast<const block_turbo4_0 *>(src), reinterpret_cast<half2 *>(dst),
++        groups, 0, 0, 0, 0, 0, 0);
++}
++
++void ggml_cuda_turbo4_to_f16_strided(const void * src, half * dst,
++        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
++        int64_t s1, int64_t s2, int64_t s3, cudaStream_t stream) {
++    const int64_t width_blocks = ne0/QK_TURBO4;
++    const int64_t groups = width_blocks*ne1*ne2*ne3;
++    turbo4_to_f16<true><<<(groups + warps_per_block - 1)/warps_per_block,
++        dim3(WARP_SIZE, warps_per_block), 0, stream>>>(
++        static_cast<const block_turbo4_0 *>(src), reinterpret_cast<half2 *>(dst),
++        groups, width_blocks, ne1, ne2, s1, s2, s3);
++}
++
++DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0);
++#endif
+diff --git a/ggml/src/ggml-cuda/turbo4.cuh b/ggml/src/ggml-cuda/turbo4.cuh
+new file mode 100644
+index 0000000..10c2f72
+--- /dev/null
++++ b/ggml/src/ggml-cuda/turbo4.cuh
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "common.cuh"
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "../ggml-turbo4-tables.h"
++
++static __device__ __constant__ float turbo4_centroids[16] = GGML_TURBO4_CENTROIDS;
++
++static __device__ __forceinline__ float2 turbo4_decode_pair(uint8_t codes, float norm) {
++    return make_float2(norm*turbo4_centroids[codes & 15], norm*turbo4_centroids[codes >> 4]);
++}
++
++void ggml_cuda_op_turbo_wht(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++void ggml_cuda_set_rows_turbo4(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++void ggml_cuda_turbo4_to_f16(const void * src, half * dst, int64_t n, cudaStream_t stream);
++void ggml_cuda_turbo4_to_f16_strided(const void * src, half * dst,
++        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
++        int64_t s1, int64_t s2, int64_t s3, cudaStream_t stream);
++#endif
+diff --git a/ggml/src/ggml-turbo4-tables.h b/ggml/src/ggml-turbo4-tables.h
+new file mode 100644
+index 0000000..51f9a8a
+--- /dev/null
++++ b/ggml/src/ggml-turbo4-tables.h
+@@ -0,0 +1,23 @@
++#pragma once
++
++// Packed Turbo4 values use the same rotation and quantizer on all backends.
++#define GGML_TURBO4_SIGNS_1 { \
++    -1,1,1,-1,-1,1,-1,1,-1,-1,1,1,1,1,1,1,1,-1,1,-1,1,-1,-1,1,1,1,-1,1,1,-1,-1,-1, \
++    -1,1,1,-1,1,1,-1,1,-1,1,1,-1,-1,1,-1,1,1,1,1,-1,-1,-1,-1,-1,1,-1,1,1,1,1,-1,1, \
++    -1,-1,1,-1,-1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,1,-1,-1,1,1,1,-1,-1,1,1,-1,1,1,-1,1,-1, \
++    -1,1,1,-1,1,-1,1,-1,1,1,1,1,-1,1,-1,1,1,-1,1,1,-1,-1,-1,-1,-1,1,1,-1,1,1,-1,1 \
++}
++
++#define GGML_TURBO4_SIGNS_2 { \
++    1,1,1,1,-1,1,1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,-1,-1,1,-1,1,-1,1,-1,-1,1,-1,1,1,1, \
++    1,1,-1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,1,-1,1,-1,1,1,1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1, \
++    1,-1,1,-1,-1,-1,-1,1,-1,1,-1,1,-1,-1,1,1,-1,1,-1,1,1,-1,1,-1,-1,-1,-1,1,-1,-1,1,-1, \
++    1,-1,1,1,1,-1,-1,1,-1,1,-1,1,1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,-1,-1,1,-1 \
++}
++
++#define GGML_TURBO4_CENTROIDS { \
++    -0.241529f, -0.182877f, -0.143016f, -0.111036f, \
++    -0.083292f, -0.058050f, -0.034299f, -0.011349f, \
++    0.011349f,  0.034299f,  0.058050f,  0.083292f, \
++    0.111036f,  0.143016f,  0.182877f,  0.241529f \
++}
+diff --git a/ggml/src/ggml-turbo4.c b/ggml/src/ggml-turbo4.c
+index 72b4af1..92a4113 100644
+--- a/ggml/src/ggml-turbo4.c
++++ b/ggml/src/ggml-turbo4.c
+@@ -1,4 +1,5 @@
+ #include "ggml-quants.h"
++#include "ggml-turbo4-tables.h"
+ #include "ggml-impl.h"
+ 
+ #include <assert.h>
+@@ -6,19 +7,9 @@
+ #include <string.h>
+ 
+ // Turbo4 KV codec extracted from ebae20eb; packed values stay in the rotated domain.
+-static const float turbo_cpu_s1[128] = {
+-    -1,1,1,-1,-1,1,-1,1,-1,-1,1,1,1,1,1,1,1,-1,1,-1,1,-1,-1,1,1,1,-1,1,1,-1,-1,-1,
+-    -1,1,1,-1,1,1,-1,1,-1,1,1,-1,-1,1,-1,1,1,1,1,-1,-1,-1,-1,-1,1,-1,1,1,1,1,-1,1,
+-    -1,-1,1,-1,-1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,1,-1,-1,1,1,1,-1,-1,1,1,-1,1,1,-1,1,-1,
+-    -1,1,1,-1,1,-1,1,-1,1,1,1,1,-1,1,-1,1,1,-1,1,1,-1,-1,-1,-1,-1,1,1,-1,1,1,-1,1
+-};
++static const float turbo_cpu_s1[128] = GGML_TURBO4_SIGNS_1;
+ 
+-static const float turbo_cpu_s2[128] = {
+-    1,1,1,1,-1,1,1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,-1,-1,1,-1,1,-1,1,-1,-1,1,-1,1,1,1,
+-    1,1,-1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,1,-1,1,-1,1,1,1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,
+-    1,-1,1,-1,-1,-1,-1,1,-1,1,-1,1,-1,-1,1,1,-1,1,-1,1,1,-1,1,-1,-1,-1,-1,1,-1,-1,1,-1,
+-    1,-1,1,1,1,-1,-1,1,-1,1,-1,1,1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,-1,-1,1,-1
+-};
++static const float turbo_cpu_s2[128] = GGML_TURBO4_SIGNS_2;
+ 
+ 
+ static int nearest_centroid_4bit(float val) {
+@@ -118,12 +109,7 @@ void dequantize_row_turbo4_0(const block_turbo4_0 * GGML_RESTRICT x, float * GGM
+     const int d  = QK_TURBO4;
+ 
+     /* Decode in the rotated domain; attention applies the inverse WHT. */
+-    static const float CENTROIDS_4BIT[16] = {
+-        -0.241529f, -0.182877f, -0.143016f, -0.111036f,
+-        -0.083292f, -0.058050f, -0.034299f, -0.011349f,
+-         0.011349f,  0.034299f,  0.058050f,  0.083292f,
+-         0.111036f,  0.143016f,  0.182877f,  0.241529f
+-    };
++    static const float CENTROIDS_4BIT[16] = GGML_TURBO4_CENTROIDS;
+     for (int block = 0; block < nb; block++) {
+         float norm = GGML_FP16_TO_FP32(x[block].norm);
+         float * dst = y + block * d;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 24c1227..09b6ec2 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -310,8 +310,13 @@ llama_kv_cache::llama_kv_cache(
+                     if (hparams.n_embd_head_k(il) != 128 || hparams.n_embd_head_v(il) != 128) {
+                         throw std::runtime_error("Metal Turbo4 attention requires Q, K, and V head widths of 128");
+                     }
++                } else if (strcmp(backend, "CUDA") == 0) {
++                    if (type_k != GGML_TYPE_Q8_0 ||
++                            hparams.n_embd_head_k(il) != 128 || hparams.n_embd_head_v(il) != 128) {
++                        throw std::runtime_error("CUDA Turbo4 attention requires Q8_0 keys and Q, K, and V head widths of 128");
++                    }
+                 } else if (strcmp(backend, "CPU") != 0) {
+-                    throw std::runtime_error("Turbo4 V cache requires CPU or Metal placement");
++                    throw std::runtime_error("Turbo4 V cache requires CPU, CUDA, or Metal placement");
+                 }
+             }
+             buft = ggml_backend_dev_buffer_type(dev);
+diff --git a/src/skippy/model_load_config.cpp b/src/skippy/model_load_config.cpp
+index 97afce1..2ae4b7a 100644
+--- a/src/skippy/model_load_config.cpp
++++ b/src/skippy/model_load_config.cpp
+@@ -103,7 +103,7 @@ enum skippy_status skippy_apply_selected_backend_device(
+     const std::string device_name(config->selected_backend_device);
+     if (device_name == "CPU" || device_name == "CPU0") {
+         if (config->cache_type_v == GGML_TYPE_TURBO4_0) {
+-            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "Turbo4 values require Metal placement; the selected device is CPU");
++            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "Turbo4 values require CUDA or Metal placement; the selected device is CPU");
+             return SKIPPY_STATUS_INVALID_ARGUMENT;
+         }
+         params.devices = nullptr;
+-- 
+2.43.0
+

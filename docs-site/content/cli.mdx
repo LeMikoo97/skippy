@@ -87,7 +87,7 @@ run its full path, such as `skippy models download --help`.
 | `--prompt` | Open an interactive prompt after the public API is ready. Off by default. |
 | `--default-max-tokens N` | Set the default API completion ceiling. Defaults to 8192, bounded by the remaining context. |
 | `--ctx-size N` | Set the context size for a local model. By default, Skippy plans it from available memory and model metadata. |
-| `--kv-cache-type-k TYPE`, `--kv-cache-type-v TYPE` | Set live KV precision. For Turbo4 on Metal, use `q8_0` keys and `turbo4` values with Flash Attention and KV offload enabled. |
+| `--kv-cache-type-k TYPE`, `--kv-cache-type-v TYPE` | Set live KV precision. For Turbo4 on CUDA or Metal, use `q8_0` keys and `turbo4` values with Flash Attention and KV offload enabled. |
 | `--n-gpu-layers N` | Set the number of local model layers to offload. Use `-1` to offload all supported layers. |
 | `--gpu-id ID` | Pin an offloaded local model to a stable GPU ID. Use `doctor --device-inventory` to inspect IDs and visibility. |
 | `--onnx-device DEVICE` | Choose `auto` (default), `cpu`, or `ane`. Auto selects ANE on Apple silicon with Core ML available and CPU otherwise. |
