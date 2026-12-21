@@ -1,0 +1,33 @@
+From c6c17560bc5013ee3e682db9eaba01f516484dd9 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 01:13:26 +0000
+Subject: [PATCH] perf(cuda): use warp shuffles for Turbo4 decode centroids
+
+---
+ ggml/src/ggml-cuda/fattn-common.cuh | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index dfe741e..3e1da91 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -976,9 +976,15 @@ template <typename T, int ne>
+ static __device__ __forceinline__ void dequantize_V_turbo4(const void * vx, void * dst, int64_t i0) {
+     const auto & block = static_cast<const block_turbo4_0 *>(vx)[i0/QK_TURBO4];
+     const float norm = __half2float(block.norm);
++    // The full warp decodes a value row together. Keep one centroid per lane
++    // so different nibbles don't serialize accesses to constant memory.
++    const float centroid = turbo4_centroids[threadIdx.x & 15];
+ #pragma unroll
+     for (int i = 0; i < ne/2; ++i) {
+-        const float2 pair = turbo4_decode_pair(block.qs[(i0 % QK_TURBO4)/2 + i], norm);
++        const uint8_t codes = block.qs[(i0 % QK_TURBO4)/2 + i];
++        const float2 pair = make_float2(
++            norm*__shfl_sync(0xffffffff, centroid, codes & 15),
++            norm*__shfl_sync(0xffffffff, centroid, codes >> 4));
+         if constexpr (std::is_same_v<T, half>) {
+             static_cast<half2 *>(dst)[i] = __float22half2_rn(pair);
+         } else {
+-- 
+2.43.0
+

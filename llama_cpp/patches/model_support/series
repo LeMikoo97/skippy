@@ -53,3 +53,4 @@
 0053-feat-kv-add-turbo4-value-cache-precision-on-metal.patch
 0054-feat-cuda-turbo4-value-cache.patch
 0055-test-cuda-turbo4-centroids.patch
+0056-perf-cuda-turbo4-centroid-shuffle.patch
