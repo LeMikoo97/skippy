@@ -125,6 +125,7 @@ embedding-consumer-qualify *args:
     @python3 scripts/embedding-consumer.py qualify "$@"
 
 lint: llama-prepare
+    @python3 scripts/check-graph-input-reuse.py
     @cargo fmt --all --check
     @CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets -- -D warnings
 

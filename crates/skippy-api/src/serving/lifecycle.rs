@@ -91,6 +91,15 @@ pub enum ServedModel {
     Decision(Arc<dyn InferenceBackend>),
 }
 
+/// Boundaries of one target stage-runtime load attempt, before draft attachment.
+#[derive(Clone, Copy, Debug)]
+pub enum StageRuntimeLoad {
+    Starting,
+    Finished,
+}
+
+type StageRuntimeObserver<'a> = Option<&'a mut dyn FnMut(StageRuntimeLoad)>;
+
 impl ModelLoadRequest {
     /// Load the backend this model's GGUF calls for: its native decision
     /// backend when the metadata names one, otherwise the stage runtime, with
@@ -100,12 +109,33 @@ impl ModelLoadRequest {
         self,
         draft: Option<&crate::speculative::PreparedDraft>,
     ) -> Result<ServedModel> {
-        if let Some(backend) = super::decision_model::open(&self)? {
+        self.load_served_inner(draft, None)
+    }
+
+    /// Load a stage-backed model with synchronous observations around each target load.
+    /// A fallback from a default draft opens a fresh target and reports a new attempt.
+    pub fn load_served_with_stage_observer(
+        self,
+        draft: Option<&crate::speculative::PreparedDraft>,
+        mut observe: impl FnMut(StageRuntimeLoad),
+    ) -> Result<ServedModel> {
+        self.load_served_inner(draft, Some(&mut observe))
+    }
+
+    fn load_served_inner(
+        mut self,
+        draft: Option<&crate::speculative::PreparedDraft>,
+        mut observe: StageRuntimeObserver<'_>,
+    ) -> Result<ServedModel> {
+        if let Some(backend) = super::decision_model::open(&self, observe.is_some())? {
             return Ok(ServedModel::Decision(backend));
         }
         let loaded = match draft {
-            Some(draft) => self.load_with_default_draft(draft),
-            None => self.load(),
+            Some(draft) => self.load_draft_candidate(draft, &mut observe),
+            None => {
+                let mut open_events = std::mem::take(&mut self.open_events);
+                self.load_attempt(&mut open_events, &mut observe)
+            }
         }?;
         Ok(ServedModel::Stage(Box::new(loaded)))
     }
@@ -113,18 +143,26 @@ impl ModelLoadRequest {
     /// Try a verified default DFlash draft, then retry the original plan only
     /// when the runtime cannot attach the draft.
     pub fn load_with_default_draft(
+        self,
+        draft: &crate::speculative::PreparedDraft,
+    ) -> Result<LoadedModelBackend> {
+        self.load_draft_candidate(draft, &mut None)
+    }
+
+    fn load_draft_candidate(
         mut self,
         draft: &crate::speculative::PreparedDraft,
+        observe: &mut StageRuntimeObserver<'_>,
     ) -> Result<LoadedModelBackend> {
         let mut open_events = std::mem::take(&mut self.open_events);
         let mut candidate = self.draft_candidate();
         draft.apply_to(&mut candidate.openai);
         candidate.runtime.config.native_mtp_enabled = false;
         candidate.runtime.mtp_source = skippy_runtime::MtpSource::Disabled;
-        match candidate.load_attempt(&mut open_events) {
+        match candidate.load_attempt(&mut open_events, observe) {
             Err(error) if skippy_serving::DFlashDraftAttachFailed::caused(&error) => {
                 tracing::warn!(%error, provenance = ?draft.provenance(), "default DFlash draft could not attach");
-                self.load_attempt(&mut open_events)
+                self.load_attempt(&mut open_events, observe)
             }
             result => result,
         }
@@ -171,17 +209,22 @@ impl ModelLoadRequest {
     /// returned result settles the load.
     pub fn load(mut self) -> Result<LoadedModelBackend> {
         let mut open_events = std::mem::take(&mut self.open_events);
-        self.load_attempt(&mut open_events)
+        self.load_attempt(&mut open_events, &mut None)
     }
 
-    fn load_attempt(self, open_events: &mut ModelOpenEvents) -> Result<LoadedModelBackend> {
+    fn load_attempt(
+        self,
+        open_events: &mut ModelOpenEvents,
+        observe: &mut StageRuntimeObserver<'_>,
+    ) -> Result<LoadedModelBackend> {
         match open_events {
-            ModelOpenEvents::Disabled => self.load_inner(SkippyRuntimeHandle::load),
+            ModelOpenEvents::Disabled => self.load_inner(SkippyRuntimeHandle::load, observe),
             ModelOpenEvents::Enabled(observer) => {
                 model_open::run_observed(observer.as_mut(), |queue| {
-                    self.load_inner(|options| {
-                        SkippyRuntimeHandle::load_with_open_events(options, queue)
-                    })
+                    self.load_inner(
+                        |options| SkippyRuntimeHandle::load_with_open_events(options, queue),
+                        observe,
+                    )
                 })
             }
         }
@@ -190,6 +233,7 @@ impl ModelLoadRequest {
     fn load_inner(
         mut self,
         load_runtime: impl FnOnce(EmbeddedRuntimeOptions) -> Result<SkippyRuntimeHandle>,
+        observe: &mut StageRuntimeObserver<'_>,
     ) -> Result<LoadedModelBackend> {
         self.size_recurrent_rollback();
         let config = self.runtime.config.clone();
@@ -214,7 +258,14 @@ impl ModelLoadRequest {
             config.clone(),
             settings.level,
         );
-        let runtime = load_runtime(self.runtime).with_context(|| {
+        if let Some(observe) = observe.as_mut() {
+            observe(StageRuntimeLoad::Starting);
+        }
+        let runtime = load_runtime(self.runtime);
+        if let Some(observe) = observe.as_mut() {
+            observe(StageRuntimeLoad::Finished);
+        }
+        let runtime = runtime.with_context(|| {
             format!(
                 "load Skippy runtime for model {} from {:?}",
                 config.model_id, config.model_path

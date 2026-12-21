@@ -55,7 +55,7 @@ skippy serve --settings serve.toml --print-effective-config
 ## Use Turbo4 values on Metal
 
 Turbo4 reduces the memory reserved for the live value cache. Opt in for a
-compatible model with 128-wide attention heads:
+compatible model whose query, key, and value heads are each 128 elements wide:
 
 ```console
 skippy serve --model-path model.gguf --n-gpu-layers=-1 \
@@ -66,7 +66,8 @@ skippy serve --model-path model.gguf --n-gpu-layers=-1 \
 Skippy keeps the values in rotated, packed blocks and uses dense Flash
 Attention for this layout. If a configuration requests KV row lists or tensor
 splitting, turn those settings off before selecting Turbo4. The native runtime
-must advertise Turbo4 support. See the [KV option reference](/configuration/reference/#kv).
+must advertise Turbo4 support. On M3 Ultra, prefer `f16` for accuracy-sensitive
+workloads, especially with long prompts. See the [KV option reference](/configuration/reference/#kv).
 
 ## Serve multiple local models
 

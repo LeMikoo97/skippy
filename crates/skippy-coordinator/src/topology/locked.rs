@@ -205,6 +205,7 @@ mod tests {
             target_decode_tpot_ms: None,
             auto_balance: false,
             placement_objective: Default::default(),
+            pairwise_rtt: None,
             final_layer_kv_bytes_per_token: 0,
         }
     }

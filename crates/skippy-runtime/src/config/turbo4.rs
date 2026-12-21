@@ -21,6 +21,12 @@ pub(super) fn validate_layout(config: &RuntimeConfig) -> Result<(), &'static str
     if config.n_gpu_layers == 0 || config.kv_offload == Some(false) {
         return Err("Turbo4 values require GPU layer placement and KV offload");
     }
+    if matches!(
+        config.selected_backend_device.as_deref(),
+        Some("CPU" | "CPU0")
+    ) {
+        return Err("Turbo4 values require Metal placement; the selected device is CPU");
+    }
     if config.split_mode == SplitMode::Tensor {
         return Err("Turbo4 values do not support tensor splitting");
     }
@@ -70,6 +76,14 @@ mod tests {
             },
             RuntimeConfig {
                 kv_offload: Some(false),
+                ..supported.clone()
+            },
+            RuntimeConfig {
+                selected_backend_device: Some("CPU".into()),
+                ..supported.clone()
+            },
+            RuntimeConfig {
+                selected_backend_device: Some("CPU0".into()),
                 ..supported.clone()
             },
             RuntimeConfig {

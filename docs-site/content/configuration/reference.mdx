@@ -76,7 +76,7 @@ The environment overrides are `SKIPPY_SERVE_ON_DEMAND`,
 | TOML key | Purpose |
 | --- | --- |
 | `ctx_size` | Set the live context capacity |
-| `kv_cache_type_k`, `kv_cache_type_v` | Select `f16`, `q8_0`, or `q4_0` live KV precision. On Metal, `turbo4` values require `q8_0` keys, enabled Flash Attention and KV offload. |
+| `kv_cache_type_k`, `kv_cache_type_v` | Select `f16`, `q8_0`, or `q4_0` live KV precision. On Metal, `turbo4` values require `q8_0` keys, enabled Flash Attention, GPU layer placement with KV offload, and Q, K, and V head widths of exactly 128. Use a native runtime that advertises Turbo4 support, with tensor splitting and `kv_row_attention` disabled. On M3 Ultra, prefer `f16` for accuracy-sensitive workloads with long prompts. |
 | `kv_cache_offload` | Offload supported KV work to the backend |
 | `flash_attention` | Select automatic, enabled, or disabled Flash Attention |
 | `cache_idle_slots` | Limit retained idle sessions |

@@ -35,9 +35,20 @@ pub(crate) struct StartupCapture {
 impl StartupCapture {
     pub(crate) fn new() -> Self {
         Self {
-            active: AtomicBool::new(true),
+            active: AtomicBool::new(false),
             state: Mutex::new(CaptureState::default()),
         }
+    }
+
+    pub(crate) fn start(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        *state = CaptureState::default();
+        self.active.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stop(&self) {
+        let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        self.active.store(false, Ordering::Release);
     }
 
     pub(crate) fn record(&self, text: &str) {
@@ -53,8 +64,8 @@ impl StartupCapture {
 
     pub(crate) fn finish(&self) -> Result<Receipt> {
         ensure!(
-            self.active.swap(false, Ordering::AcqRel),
-            "startup receipt already completed"
+            !self.active.load(Ordering::Acquire),
+            "target startup capture is still active"
         );
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.finish()
@@ -166,15 +177,22 @@ impl CaptureState {
 mod tests {
     use super::*;
 
+    fn start_capture() -> StartupCapture {
+        let capture = StartupCapture::new();
+        capture.start();
+        capture
+    }
+
     const VALID: &str = "load_tensors: offloaded 29/29 layers to GPU\n\
         llama_kv_cache: MTL0 KV buffer size = 224.00 MiB\n";
 
     #[test]
     fn fragments_form_one_receipt_and_capture_stops() -> Result<()> {
-        let capture = StartupCapture::new();
+        let capture = start_capture();
         for part in VALID.as_bytes().chunks(7) {
             capture.record(std::str::from_utf8(part)?);
         }
+        capture.stop();
         let receipt = capture.finish()?;
         assert_eq!(receipt.offloaded_layers, 29);
         assert_eq!(receipt.total_layers, 29);
@@ -197,16 +215,18 @@ mod tests {
             &format!("{VALID}{}", "x".repeat(MAX_LINE_BYTES + 1)),
             &VALID.replace("224.00", "NaN"),
         ] {
-            let capture = StartupCapture::new();
+            let capture = start_capture();
             capture.record(text);
+            capture.stop();
             assert!(capture.finish().is_err(), "{text}");
         }
     }
 
     #[test]
     fn receipt_preserves_cpu_and_partial_offload_for_consumer_rejection() -> Result<()> {
-        let capture = StartupCapture::new();
+        let capture = start_capture();
         capture.record(&VALID.replace("29/29", "28/29").replace("MTL0", "CPU"));
+        capture.stop();
         let receipt = capture.finish()?;
         assert_eq!(receipt.offloaded_layers, 28);
         assert_eq!(receipt.kv_buffers[0].backend_device, "CPU");
@@ -214,23 +234,42 @@ mod tests {
     }
 
     #[test]
+    fn receipt_uses_last_target_attempt_and_excludes_draft_logs() -> Result<()> {
+        let capture = start_capture();
+        capture.record(&VALID.replace("224.00", "100.00"));
+        capture.stop();
+        capture.record(&VALID.replace("29/29", "4/4"));
+        capture.start();
+        capture.record(VALID);
+        capture.stop();
+        capture.record(&VALID.replace("29/29", "5/5"));
+        let receipt = capture.finish()?;
+        assert_eq!(receipt.offloaded_layers, 29);
+        assert_eq!(receipt.kv_buffers.len(), 1);
+        assert_eq!(receipt.kv_buffers[0].allocated_bytes_rounded, 234_881_024);
+        Ok(())
+    }
+
+    #[test]
     fn fragmented_size_field_and_buffer_bound_are_checked() -> Result<()> {
-        let capture = StartupCapture::new();
+        let capture = start_capture();
         capture.record("load_tensors: offloaded 29/29 layers to GPU\n");
         capture.record("llama_kv_cache: MTL0 KV buffer size = 22");
         capture.record("4.");
         capture.record("00 Mi");
         capture.record("B\n");
+        capture.stop();
         assert_eq!(
             capture.finish()?.kv_buffers[0].allocated_bytes_rounded,
             234_881_024
         );
         for count in [MAX_KV_BUFFERS, MAX_KV_BUFFERS + 1] {
-            let capture = StartupCapture::new();
+            let capture = start_capture();
             capture.record("load_tensors: offloaded 29/29 layers to GPU\n");
             for _ in 0..count {
                 capture.record("llama_kv_cache: MTL0 KV buffer size = 1.00 MiB\n");
             }
+            capture.stop();
             assert_eq!(capture.finish().is_ok(), count == MAX_KV_BUFFERS);
         }
         Ok(())

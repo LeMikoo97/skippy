@@ -81,7 +81,7 @@ run its full path, such as `skippy models download --help`.
 | `skippy serve --config FILE` | Serve a prepared JSON stage configuration. For a pipeline, add `--stage-transport binary`, and add `--worker-only` on downstream stages. |
 | `--settings FILE` | Load TOML for one model or a list of models. Each `[[models]]` entry can use a `model` reference or an explicit `model_path`. |
 | `--print-effective-config` | Report resolved settings and where they came from, then exit. |
-| `--native-startup-receipt` | Emit the native KV allocation and layer placement before the ready event. Requires one eagerly loaded local model and `--output jsonl`. |
+| `--native-startup-receipt` | Emit the native KV allocation and layer placement before the ready event. Requires one eagerly loaded local llama model and `--output jsonl`. With a speculative draft, the receipt describes the target model. |
 | `--bind-addr ADDRESS` | Set the public API address, which defaults to `127.0.0.1:9337`. In worker-only mode this overrides the binary stage listener. |
 | `--model-id ID` | Set the model ID the public API advertises and accepts for single-model serving. For a model list, set `id` on the entry. |
 | `--prompt` | Open an interactive prompt after the public API is ready. Off by default. |

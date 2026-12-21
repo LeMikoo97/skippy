@@ -42,7 +42,10 @@ fn is_clef(meta: &GgufCompactMeta) -> bool {
     meta.architecture == "clef"
 }
 
-pub(super) fn open(request: &ModelLoadRequest) -> Result<Option<Arc<dyn InferenceBackend>>> {
+pub(super) fn open(
+    request: &ModelLoadRequest,
+    stage_required: bool,
+) -> Result<Option<Arc<dyn InferenceBackend>>> {
     let config = &request.runtime.config;
     let Some(path) = config.model_path.as_deref().map(Path::new) else {
         return Ok(None);
@@ -50,6 +53,10 @@ pub(super) fn open(request: &ModelLoadRequest) -> Result<Option<Arc<dyn Inferenc
     let Some(meta) = scan_gguf_compact_meta(path).filter(is_clef) else {
         return Ok(None);
     };
+    ensure!(
+        !stage_required,
+        "Clef decision models have no stage runtime to observe"
+    );
     ensure!(
         config.stage_index == 0
             && config.layer_start == 0

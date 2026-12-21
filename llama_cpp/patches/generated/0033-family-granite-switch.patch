@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/granite-switch.cpp b/src/models/granite-switch.cpp
-index ee47217101beaf14aa9a2e73b3c76d392887e7bb..03b06c4b65f163ba4c9f42e8f5509d1b0de17d3f 100644
+index 7b3abebf17eae04f9c6d5228164cfe4146f7456f..52a94107fea54b2c4b18fb7359c9af23f702baff 100644
 --- a/src/models/granite-switch.cpp
 +++ b/src/models/granite-switch.cpp
-@@ -319,6 +319,8 @@ llama_model_granite_switch::graph::graph(const llm_graph_params & params) : llm_
+@@ -329,6 +329,8 @@ llama_model_granite_switch::graph::graph(const llm_graph_params & params) : llm_
      ggml_tensor * cur;
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index ee47217101beaf14aa9a2e73b3c76d392887e7bb..03b06c4b65f163ba4c9f42e8f5509d1b
          res->t_layer_inp[il] = inpL;
  
          ggml_tensor * inpSA = inpL;
-@@ -341,6 +343,7 @@ llama_model_granite_switch::graph::graph(const llm_graph_params & params) : llm_
+@@ -351,6 +353,7 @@ llama_model_granite_switch::graph::graph(const llm_graph_params & params) : llm_
          cur = build_layer_ffn(cur, inpSA, adapter_ids, il);
  
          inpL = cur;

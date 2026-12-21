@@ -121,11 +121,14 @@ aligned with those files instead of treating it as canonical prose.
 
 ABI `0.2.2` adds Turbo4 value-cache support: `GGML_TYPE_TURBO4_0`, the
 `GGML_OP_TURBO_WHT` transform op, the Turbo4 quality and decode-profile
-selection entry points, and the receipt op-table entry for `TURBO_WHT`.
+selection entry points, and receipt token-axis support for inverse `TURBO_WHT`.
 
 ABI `0.2.1` adds the full resident checkpoint export.
 
 ABI `0.2.0` packs embedding inputs into one native decode.
+
+In this repository's ordered model-support queue, patches `0025` through
+`0028` carry the following ABI transitions.
 
 ABI `0.1.91` adds `skippy_model_checkpoint_parts` and `skippy_import_checkpoint`,
 which name and import a stage checkpoint whole, and makes

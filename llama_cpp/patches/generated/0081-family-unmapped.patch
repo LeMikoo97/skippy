@@ -1585,10 +1585,10 @@ index afb6e67725a805cc2a0bd9f14a7ede1fcb03bd0b..ce11a44b501cffa85b6d7a5131b82a29
  
      cur = inpL;
 diff --git a/src/models/tiny-voca.cpp b/src/models/tiny-voca.cpp
-index b4969f3c641f6a264228020c078d2f3107dbdc5e..8d2214c1ab11b7fb8ceaa21f1d5332c3b5187b44 100644
+index 26dca2ce5de7ffd83a986138c82db0d2f060ed4b..e99cc3d6b8354fda146f596c9ef657d53a41aba1 100644
 --- a/src/models/tiny-voca.cpp
 +++ b/src/models/tiny-voca.cpp
-@@ -104,6 +104,8 @@ llama_model_tiny_voca::graph::graph(const llm_graph_params & params) : llm_graph
+@@ -108,6 +108,8 @@ llama_model_tiny_voca::graph::graph(const llm_graph_params & params) : llm_graph
      res->add_input(std::move(inp_conv));
  
      for (int il = 0; il < n_layer; ++il) {
@@ -1597,7 +1597,7 @@ index b4969f3c641f6a264228020c078d2f3107dbdc5e..8d2214c1ab11b7fb8ceaa21f1d5332c3
          const auto & layer = model.layers[il];
  
          cur = build_norm(inpL, layer.attn_norm, layer.attn_norm_b, LLM_NORM, il);
-@@ -153,6 +155,7 @@ llama_model_tiny_voca::graph::graph(const llm_graph_params & params) : llm_graph
+@@ -157,6 +159,7 @@ llama_model_tiny_voca::graph::graph(const llm_graph_params & params) : llm_graph
          cur = ggml_add(ctx0, cur, ffn_inp);
  
          inpL = cur;

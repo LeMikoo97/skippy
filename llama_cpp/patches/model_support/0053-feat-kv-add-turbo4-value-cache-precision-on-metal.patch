@@ -1,4 +1,4 @@
-From e9b9c95a368e07cdaed84617900d1334f66bec9d Mon Sep 17 00:00:00 2001
+From 985573abef540c49dfb03f1e105d00c62b729031 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Sat, 19 Dec 2026 13:03:28 +1100
 Subject: [PATCH] feat(kv): add Turbo4 value-cache precision on Metal
@@ -12,11 +12,7 @@ Metal, behind the FEATURE_TURBO4_KV build option.
 - Turbo4 quality and decode profiles, with Q8 keys stored directly
 - ABI 0.2.2 so the runtime can tell the Turbo4 cache layout apart
 
-The new op raises GGML_OP_COUNT from 103 to 104, so the receipt op table
-count check is updated; TURBO_WHT is not listed there and stays refused.
-
-Validation: the M3 Ultra measurements in the pull request were taken on
-a build carrying the same Turbo4 sources as a ten-patch queue.
+The inverse TURBO_WHT transform stays within each token column.
 ---
  ggml/include/ggml-rpc.h                       |   4 +-
  ggml/include/ggml.h                           |   9 +-
@@ -43,7 +39,7 @@ a build carrying the same Turbo4 sources as a ten-patch queue.
  ggml/src/ggml-metal/kernels/fa_aux.metal      |   2 +
  ggml/src/ggml-metal/kernels/fa_tensor.metal   |  53 +-
  ggml/src/ggml-metal/kernels/fa_turbo4.metal   |  10 +
- .../ggml-metal/kernels/fa_vec_turbo4.metal    | 784 ++++++++++++++++++
+ .../ggml-metal/kernels/fa_vec_turbo4.metal    | 796 ++++++++++++++++++
  ggml/src/ggml-metal/kernels/turbo4.h          | 113 +++
  ggml/src/ggml-metal/kernels/turbo4.metal      | 352 ++++++++
  ggml/src/ggml-quants.c                        |  10 +
@@ -51,22 +47,25 @@ a build carrying the same Turbo4 sources as a ten-patch queue.
  ggml/src/ggml-rpc/ggml-rpc.cpp                |  10 +-
  ggml/src/ggml-turbo4.c                        | 151 ++++
  ggml/src/ggml.c                               |  45 +-
+ ggml/src/gguf.cpp                             |  11 +
  include/skippy/common.h                       |   5 +-
  src/llama-context.cpp                         |   5 +-
  src/llama-graph.cpp                           |  10 +
- src/llama-kv-cache.cpp                        |  43 +-
+ src/llama-kv-cache.cpp                        |  48 +-
  src/skippy/abi.cpp                            |   3 +-
- src/skippy/receipts_token_axis.cpp            |   4 +-
+ src/skippy/model_load_config.cpp              |   4 +
+ src/skippy/receipts_token_axis.cpp            |   5 +-
  tests/test-backend-ops-skippy-turbo4.h        | 214 +++++
  tests/test-backend-ops-turbo4-centroids.h     | 209 +++++
- .../test-backend-ops-turbo4-decode-inverse.h  |  78 ++
+ .../test-backend-ops-turbo4-decode-inverse.h  | 128 +++
  tests/test-backend-ops-turbo4-gqa.h           | 174 ++++
- tests/test-backend-ops-turbo4-write-bytes.h   | 197 +++++
+ tests/test-backend-ops-turbo4-write-bytes.h   | 206 +++++
  tests/test-backend-ops-wht-decode.h           | 103 +++
- tests/test-backend-ops.cpp                    |  27 +
+ tests/test-backend-ops.cpp                    |  61 +-
+ tests/test-gguf.cpp                           |  35 +-
  tests/test-quantize-fns.cpp                   |   8 +
  tests/test-turbo4-codec.h                     |  81 ++
- 48 files changed, 3206 insertions(+), 87 deletions(-)
+ 51 files changed, 3353 insertions(+), 101 deletions(-)
  create mode 100644 ggml/src/ggml-cpu/turbo4.cpp
  create mode 100644 ggml/src/ggml-metal/ggml-metal-turbo4-fusion.h
  create mode 100644 ggml/src/ggml-metal/ggml-metal-turbo4-quartet.h
@@ -435,7 +434,7 @@ index ff62529307..5df260ba2b 100644
              VERBATIM
          )
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index f9434e5042..8fbaae14ac 100644
+index f9434e5042..b7b8588fb2 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
 @@ -173,7 +173,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows(ggml_me
@@ -499,11 +498,11 @@ index f9434e5042..8fbaae14ac 100644
 +    const bool post_scale = turbo4_q8;
 +    const bool eager_rescale = turbo4_q8 && getenv("GGML_METAL_TURBO4_Q8_TENSOR_EAGER_RESCALE") != nullptr;
 +    const bool float_sum = turbo4_q8 && getenv("GGML_METAL_TURBO4_Q8_TENSOR_FLOAT_SUM") != nullptr;
-+    const bool split_p = turbo4_q8 && getenv("GGML_METAL_TURBO4_Q8_TENSOR_SPLIT_P") != nullptr;
 +    const bool probe_shape = turbo4_q8 && dk == 128 && dv == 128;
 +    const bool f32_p = probe_shape && getenv("GGML_METAL_TURBO4_Q8_TENSOR_F32_P") != nullptr;
 +    const bool nsg4 = probe_shape && getenv("GGML_METAL_TURBO4_Q8_TENSOR_NSG4") != nullptr;
-+    GGML_ASSERT(!(f32_p && split_p));
++    // The F32 kernel takes precedence when both precision probes are enabled.
++    const bool split_p = turbo4_q8 && !f32_p && getenv("GGML_METAL_TURBO4_Q8_TENSOR_SPLIT_P") != nullptr;
 +
      const char * type = op->src[1]->type == GGML_TYPE_BF16 ? "bf16" : "f16";
  
@@ -1429,10 +1428,10 @@ index 0000000000..c0e9f855b3
 +template [[host_name("kernel_flash_attn_ext_kf16_vturbo4_dk128_dv128")]] kernel flash_attn_turbo4_t kernel_flash_attn_ext<FA_TYPES, half4x4, 1, dequantize_f16, block_turbo4_0, 8, dequantize_turbo4_0, 128, 128>;
 diff --git a/ggml/src/ggml-metal/kernels/fa_vec_turbo4.metal b/ggml/src/ggml-metal/kernels/fa_vec_turbo4.metal
 new file mode 100644
-index 0000000000..d91444c6a6
+index 0000000000..97a32fd910
 --- /dev/null
 +++ b/ggml/src/ggml-metal/kernels/fa_vec_turbo4.metal
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,796 @@
 +#include "common.h"
 +#include "dequantize.h"
 +#include "turbo4.h"
@@ -1588,6 +1587,8 @@ index 0000000000..d91444c6a6
 +        }
 +        so0[tiisg] += lo0;
 +        so1[tiisg] += lo1;
++        // Finish reading tile probabilities before their slots are reused.
++        simdgroup_barrier(mem_flags::mem_threadgroup);
 +    }
 +
 +    if (tiisg == 0) {
@@ -1608,6 +1609,8 @@ index 0000000000..d91444c6a6
 +            const float b1 = exp(ss1[r*64 + 1] - m1);
 +            const float sum0 = ss0[0]*a0 + ss0[r*64]*b0;
 +            const float sum1 = ss1[0]*a1 + ss1[r*64]*b1;
++            // Every lane needs the old maxima to scale its partial output.
++            simdgroup_barrier(mem_flags::mem_threadgroup);
 +            if (tiisg == 0) {
 +                ss0[0] = sum0;
 +                ss0[1] = m0;
@@ -1851,6 +1854,8 @@ index 0000000000..d91444c6a6
 +        so1[tiisg] += lo1;
 +        so2[tiisg] += lo2;
 +        so3[tiisg] += lo3;
++        // Finish reading tile probabilities before their slots are reused.
++        simdgroup_barrier(mem_flags::mem_threadgroup);
 +    }
 +
 +    if (tiisg == 0) {
@@ -1883,6 +1888,8 @@ index 0000000000..d91444c6a6
 +            const float sum1 = ss1[0]*a1 + ss1[r*32]*b1;
 +            const float sum2 = ss2[0]*a2 + ss2[r*32]*b2;
 +            const float sum3 = ss3[0]*a3 + ss3[r*32]*b3;
++            // Every lane needs the old maxima to scale its partial output.
++            simdgroup_barrier(mem_flags::mem_threadgroup);
 +            if (tiisg == 0) {
 +                ss0[0] = sum0;
 +                ss0[1] = m0;
@@ -2130,6 +2137,8 @@ index 0000000000..d91444c6a6
 +        so1[tiisg] += lo1;
 +        so2[tiisg] += lo2;
 +        so3[tiisg] += lo3;
++        // Finish reading tile probabilities before their slots are reused.
++        simdgroup_barrier(mem_flags::mem_threadgroup);
 +    }
 +
 +    if (tiisg == 0) {
@@ -2162,6 +2171,8 @@ index 0000000000..d91444c6a6
 +            const float sum1 = ss1[0]*a1 + ss1[r*32]*b1;
 +            const float sum2 = ss2[0]*a2 + ss2[r*32]*b2;
 +            const float sum3 = ss3[0]*a3 + ss3[r*32]*b3;
++            // Every lane needs the old maxima to scale its partial output.
++            simdgroup_barrier(mem_flags::mem_threadgroup);
 +            if (tiisg == 0) {
 +                ss0[0] = sum0;
 +                ss0[1] = m0;
@@ -2338,7 +2349,7 @@ index 0000000000..2c6a629217
 +}
 diff --git a/ggml/src/ggml-metal/kernels/turbo4.metal b/ggml/src/ggml-metal/kernels/turbo4.metal
 new file mode 100644
-index 0000000000..e331716ee2
+index 0000000000..698581b6d8
 --- /dev/null
 +++ b/ggml/src/ggml-metal/kernels/turbo4.metal
 @@ -0,0 +1,352 @@
@@ -2362,22 +2373,22 @@ index 0000000000..e331716ee2
 +    const device float * in = src + group_idx * 128;
 +    device float * out = dst + group_idx * 128;
 +
-+    half4 v[32];
++    float4 v[32];
 +    const bool is_inverse = (args.direction == 1);
 +
 +    for (int i = 0; i < 32; i++) {
 +        float4 f = float4(in[i*4], in[i*4+1], in[i*4+2], in[i*4+3]);
-+        half4 s = is_inverse ? turbo_wht_signs2_h4[i] : turbo_wht_signs1_h4[i];
-+        v[i] = half4(f) * s;
++        float4 s = float4(is_inverse ? turbo_wht_signs2_h4[i] : turbo_wht_signs1_h4[i]);
++        v[i] = f * s;
 +    }
 +
 +    for (int i = 0; i < 32; i++) {
-+        half4 a = v[i];
-+        v[i] = half4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w);
++        float4 a = v[i];
++        v[i] = float4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w);
 +    }
 +    for (int i = 0; i < 32; i++) {
-+        half4 a = v[i];
-+        v[i] = half4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
++        float4 a = v[i];
++        v[i] = float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
 +    }
 +    for (int h = 4; h < 128; h *= 2) {
 +        int vec_stride = h / 4;
@@ -2385,17 +2396,17 @@ index 0000000000..e331716ee2
 +            int group_pos = i % (2 * vec_stride);
 +            if (group_pos < vec_stride) {
 +                int partner = i + vec_stride;
-+                half4 a = v[i], b = v[partner];
++                float4 a = v[i], b = v[partner];
 +                v[i]       = a + b;
 +                v[partner] = a - b;
 +            }
 +        }
 +    }
 +
-+    const half4 inv_sqrt = half4(0.08838834764831845h);
++    const float inv_sqrt = 0.08838834764831845f;
 +    for (int i = 0; i < 32; i++) {
-+        half4 s = is_inverse ? turbo_wht_signs1_h4[i] : turbo_wht_signs2_h4[i];
-+        float4 f = float4(v[i] * inv_sqrt * s);
++        float4 s = float4(is_inverse ? turbo_wht_signs1_h4[i] : turbo_wht_signs2_h4[i]);
++        float4 f = v[i] * inv_sqrt * s;
 +        out[i*4]   = f.x;
 +        out[i*4+1] = f.y;
 +        out[i*4+2] = f.z;
@@ -2996,6 +3007,35 @@ index 0ecd610293..d323644f9b 100644
          case GGML_TYPE_Q2_0:    result = quantize_q2_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
          case GGML_TYPE_Q4_0:    result = quantize_q4_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
          case GGML_TYPE_Q4_1:    result = quantize_q4_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
+index 1a57b608e9..c5ae414e18 100644
+--- a/ggml/src/gguf.cpp
++++ b/ggml/src/gguf.cpp
+@@ -719,6 +719,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
+                 ok = false;
+                 break;
+             }
++            if (type == GGML_TYPE_TURBO4_0) {
++                GGML_LOG_ERROR("%s: tensor '%s' uses Turbo4, a live KV cache type\n", __func__, info.t.name);
++                ok = false;
++                break;
++            }
+             info.t.type = ggml_type(type);
+             const size_t  type_size = ggml_type_size(info.t.type);
+             const int64_t blck_size = ggml_blck_size(info.t.type);
+@@ -1659,6 +1664,12 @@ static void gguf_write_out(const struct gguf_context * ctx, writer_t & gw, bool
+     const int64_t n_kv      = gguf_get_n_kv(ctx);
+     const int64_t n_tensors = gguf_get_n_tensors(ctx);
+ 
++    for (const auto & info : ctx->info) {
++        if (info.t.type == GGML_TYPE_TURBO4_0) {
++            throw std::runtime_error("Turbo4 is a live KV cache type and cannot be written to GGUF");
++        }
++    }
++
+     // write header
+     gw.write(GGUF_MAGIC[0]);
+     gw.write(GGUF_MAGIC[1]);
 diff --git a/include/skippy/common.h b/include/skippy/common.h
 index 837d41ff44..c471cc42fb 100644
 --- a/include/skippy/common.h
@@ -3036,7 +3076,7 @@ index e1e3db4545..043744c743 100644
          } else {
              LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index dfa8703ff5..c0445d8a12 100644
+index 07a58a5cee..aa84302460 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -4016,6 +4016,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
@@ -3064,7 +3104,7 @@ index dfa8703ff5..c0445d8a12 100644
          if (v_mla) {
  #if 0
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 463febed6b..0e7db99eac 100644
+index 463febed6b..24c1227372 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -154,6 +154,30 @@ llama_kv_cache::llama_kv_cache(
@@ -3098,20 +3138,25 @@ index 463febed6b..0e7db99eac 100644
      // shared cells view the source cache's K/V tensors, so the cell count
      // follows the source allocation: a fitted target can be smaller than the
      // draft default and oversized views would overflow the source tensors
-@@ -279,6 +303,12 @@ llama_kv_cache::llama_kv_cache(
+@@ -279,6 +303,17 @@ llama_kv_cache::llama_kv_cache(
  
          if (offload) {
              auto * dev = model.dev_layer(il);
 +            if (type_v == GGML_TYPE_TURBO4_0) {
 +                const char * backend = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
-+                if (strcmp(backend, "CPU") != 0 && strcmp(backend, "MTL") != 0) {
++                if (strcmp(backend, "MTL") == 0) {
++                    // Query and key widths are equal for the separate K/V layout.
++                    if (hparams.n_embd_head_k(il) != 128 || hparams.n_embd_head_v(il) != 128) {
++                        throw std::runtime_error("Metal Turbo4 attention requires Q, K, and V head widths of 128");
++                    }
++                } else if (strcmp(backend, "CPU") != 0) {
 +                    throw std::runtime_error("Turbo4 V cache requires CPU or Metal placement");
 +                }
 +            }
              buft = ggml_backend_dev_buffer_type(dev);
  
              dev_name = ggml_backend_dev_name(dev);
-@@ -436,8 +466,10 @@ llama_kv_cache::llama_kv_cache(
+@@ -436,8 +471,10 @@ llama_kv_cache::llama_kv_cache(
                      model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
          }
  
@@ -3123,7 +3168,7 @@ index 463febed6b..0e7db99eac 100644
              n_embd_head_k_all > 0 &&
              ggml_is_quantized(type_k) &&
              hparams.n_embd_head_k() % 64 == 0;
-@@ -450,6 +482,7 @@ llama_kv_cache::llama_kv_cache(
+@@ -450,6 +487,7 @@ llama_kv_cache::llama_kv_cache(
          const bool attn_rot_v =
              !attn_rot_disable &&
              n_embd_head_v_all > 0 &&
@@ -3131,7 +3176,7 @@ index 463febed6b..0e7db99eac 100644
              ggml_is_quantized(type_v) &&
              hparams.n_embd_head_v() % 64 == 0;
  
-@@ -3447,7 +3480,13 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
+@@ -3447,7 +3485,13 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
              v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
          }
  
@@ -3160,21 +3205,44 @@ index 8ac906c9ed..7bb2549660 100644
             SKIPPY_FEATURE_MODEL_INTROSPECTION |
             SKIPPY_FEATURE_STATE_IMPORT_EXPORT |
             SKIPPY_FEATURE_TOKENIZE_DETOKENIZE |
+diff --git a/src/skippy/model_load_config.cpp b/src/skippy/model_load_config.cpp
+index 5a5834038f..97afce1dec 100644
+--- a/src/skippy/model_load_config.cpp
++++ b/src/skippy/model_load_config.cpp
+@@ -102,6 +102,10 @@ enum skippy_status skippy_apply_selected_backend_device(
+ 
+     const std::string device_name(config->selected_backend_device);
+     if (device_name == "CPU" || device_name == "CPU0") {
++        if (config->cache_type_v == GGML_TYPE_TURBO4_0) {
++            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "Turbo4 values require Metal placement; the selected device is CPU");
++            return SKIPPY_STATUS_INVALID_ARGUMENT;
++        }
+         params.devices = nullptr;
+         params.main_gpu = -1;
+         params.n_gpu_layers = 0;
 diff --git a/src/skippy/receipts_token_axis.cpp b/src/skippy/receipts_token_axis.cpp
-index 1c6265f382..1053a03823 100644
+index 1c6265f382..ec264e5273 100644
 --- a/src/skippy/receipts_token_axis.cpp
 +++ b/src/skippy/receipts_token_axis.cpp
-@@ -419,7 +419,9 @@ axis_rule token_axis_rules::dsv4_hc_post(const ggml_tensor * node) const {
+@@ -419,7 +419,8 @@ axis_rule token_axis_rules::dsv4_hc_post(const ggml_tensor * node) const {
  // The new scheduling/training ops remain refused below. Skippy's core patch
  // 0073 adds GATED_DELTA_NET_AT, which mixes tokens like GATED_DELTA_NET, and
  // 0081 adds SSM_CONV_UPDATE, which mixes tokens like SSM_CONV.
 -static_assert(GGML_OP_COUNT == 103, "ggml ops changed: review the receipt op table (see the comment above)");
-+// The Turbo4 patch adds TURBO_WHT, the rotated value-cache transform; it is
-+// not listed and stays refused.
++// TURBO_WHT's inverse rotates groups along the feature axis of attention output.
 +static_assert(GGML_OP_COUNT == 104, "ggml ops changed: review the receipt op table (see the comment above)");
  
  axis_rule token_axis_rules::clean_rule(const ggml_tensor * node) const {
      const ggml_tensor * x = node->src[0];
+@@ -453,6 +454,8 @@ axis_rule token_axis_rules::clean_rule(const ggml_tensor * node) const {
+                 }
+             }
+             return along_rows(node);
++        case GGML_OP_TURBO_WHT:
++            return node->op_params[0] == 1 ? along_rows(node) : unknown_op();
+         case GGML_OP_NORM:
+         case GGML_OP_RMS_NORM:
+         case GGML_OP_L2_NORM:
 diff --git a/tests/test-backend-ops-skippy-turbo4.h b/tests/test-backend-ops-skippy-turbo4.h
 new file mode 100644
 index 0000000000..3b03a4e3a7
@@ -3612,15 +3680,20 @@ index 0000000000..e47d22a856
 +}
 diff --git a/tests/test-backend-ops-turbo4-decode-inverse.h b/tests/test-backend-ops-turbo4-decode-inverse.h
 new file mode 100644
-index 0000000000..9520848f4f
+index 0000000000..5773f92f34
 --- /dev/null
 +++ b/tests/test-backend-ops-turbo4-decode-inverse.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,128 @@
 +#pragma once
 +
 +struct test_turbo4_decode_inverse : public test_skippy_turbo4_attention {
 +    // 0: inverse, 1: live attention output, 2: forward transform, 3: fused/unfused parity.
 +    const int mode;
++    void * fusion_info = nullptr;
++    using fusion_get_t = void * (*)(ggml_backend_dev_t);
++    using fusion_stats_init_t = void (*)(void *);
++    using fusion_stats_get_t = int (*)(void *, const char **, uint64_t *, int);
++    fusion_stats_get_t fusion_stats_get = nullptr;
 +
 +    test_turbo4_decode_inverse(int64_t gqa, int64_t extent, int64_t queries,
 +            std::array<int32_t, 4> permutation, bool masked, int mode, ggml_type key_type)
@@ -3634,6 +3707,8 @@ index 0000000000..9520848f4f
 +
 +    std::string op_desc(ggml_tensor *) override { return "TURBO_WHT"; }
 +    bool run_whole_graph() override { return true; }
++    // The fusion counters are shared by all contexts on the Metal device.
++    bool requires_exclusive_backend() const override { return mode == 3; }
 +
 +    double max_nmse_err() override {
 +        return mode == 3 ? 1e-6 : test_skippy_turbo4_attention::max_nmse_err();
@@ -3656,10 +3731,53 @@ index 0000000000..9520848f4f
 +        return maximum;
 +    }
 +
++    void begin_graph_compare(ggml_backend_t backend) override {
++        fusion_info = nullptr;
++        if (mode != 3) {
++            return;
++        }
++        auto * dev = ggml_backend_get_device(backend);
++        auto * reg = ggml_backend_dev_backend_reg(dev);
++        if (strcmp(ggml_backend_reg_name(reg), "MTL") != 0) {
++            return;
++        }
++        const auto get = (fusion_get_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_get");
++        const auto init = (fusion_stats_init_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_init");
++        const auto reset = (fusion_stats_init_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_reset");
++        fusion_stats_get = (fusion_stats_get_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_get");
++        GGML_ASSERT(get && init && reset && fusion_stats_get);
++        fusion_info = get(dev);
++        GGML_ASSERT(fusion_info);
++        init(fusion_info);
++        reset(fusion_info);
++    }
++
++    bool verify_graph_dispatch(ggml_backend_t) override {
++        if (!fusion_info) {
++            return true;
++        }
++        const int n = fusion_stats_get(fusion_info, nullptr, nullptr, 0);
++        std::vector<const char *> labels(n);
++        std::vector<uint64_t> counts(n);
++        fusion_stats_get(fusion_info, labels.data(), counts.data(), n);
++        for (int i = 0; i < n; ++i) {
++            // Exactly one fusion: the second branch has an intervening copy.
++            if (strcmp(labels[i], "FLASH_ATTN_EXT+TURBO_WHT") == 0 && counts[i] == 1) {
++                return true;
++            }
++        }
++        fprintf(stderr, "expected one Metal Turbo4 decode/inverse fusion\n");
++        return false;
++    }
++
 +    ggml_tensor * build_graph(ggml_context * ctx) override {
 +        auto * attention = test_flash_attn_ext::build_graph(ctx);
 +        ggml_set_name(attention, "attention");
-+        auto * inverse = ggml_turbo_wht(ctx, attention, mode == 2 ? 0 : 1, 128, nullptr);
++        // Exercise the public F32 transform with values outside half's working range.
++        if (mode == 2) {
++            return ggml_turbo_wht(ctx, ggml_scale(ctx, attention, 131072.0f), 0, 128, nullptr);
++        }
++        auto * inverse = ggml_turbo_wht(ctx, attention, 1, 128, nullptr);
 +        if (mode == 1) {
 +            return ggml_add(ctx, inverse, attention);
 +        }
@@ -3876,10 +3994,10 @@ index 0000000000..1155e38af7
 +};
 diff --git a/tests/test-backend-ops-turbo4-write-bytes.h b/tests/test-backend-ops-turbo4-write-bytes.h
 new file mode 100644
-index 0000000000..70a6d997a4
+index 0000000000..52adbcb149
 --- /dev/null
 +++ b/tests/test-backend-ops-turbo4-write-bytes.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,206 @@
 +#pragma once
 +
 +struct test_set_rows_turbo4_bytes : public test_case {
@@ -3943,10 +4061,7 @@ index 0000000000..70a6d997a4
 +        const auto values = input_values();
 +        ggml_backend_tensor_set(ggml_get_tensor(ctx, "byte_src_fast"), values.data(), 0, sizeof(values));
 +        ggml_backend_tensor_set(ggml_get_tensor(ctx, "byte_src_fallback"), values.data(), 0, sizeof(values));
-+        std::array<float, width> dummy;
-+        for (size_t i = 0; i < dummy.size(); ++i) {
-+            dummy[i] = float(int(i%31) - 15)/32.0f;
-+        }
++        const auto dummy = dummy_values();
 +        ggml_backend_tensor_set(ggml_get_tensor(ctx, "byte_src_fallback"), dummy.data(), sizeof(values), sizeof(dummy));
 +        const int64_t indices64[2] = {row, dummy_row()};
 +        const int32_t indices32[2] = {int32_t(row), int32_t(dummy_row())};
@@ -3986,15 +4101,27 @@ index 0000000000..70a6d997a4
 +private:
 +    int64_t dummy_row() const { return (row + 1)%rows; }
 +
++    static std::array<float, width> dummy_values() {
++        std::array<float, width> values = {};
++        for (size_t i = 0; i < values.size(); i += 128) {
++            values[i] = 1.0f;
++        }
++        return values;
++    }
++
 +    bool packed_equal() const {
 +        const size_t row_bytes = ggml_row_size(GGML_TYPE_TURBO4_0, width);
 +        std::vector<uint8_t> a(ggml_nbytes(fast)), b(ggml_nbytes(fallback));
 +        ggml_backend_tensor_get(fast, a.data(), 0, a.size());
 +        ggml_backend_tensor_get(fallback, b.data(), 0, b.size());
++        const auto dummy = dummy_values();
++        std::vector<uint8_t> expected(row_bytes);
++        ggml_quantize_chunk(GGML_TYPE_TURBO4_0, dummy.data(), expected.data(), 0, 1, width, nullptr);
 +        for (int64_t r = 0; r < rows; ++r) {
 +            for (size_t j = 0; j < row_bytes; ++j) {
 +                const uint8_t av = a[r*row_bytes + j], bv = b[r*row_bytes + j];
 +                if ((r == row && av != bv) || (r != row && av != 0) ||
++                    (r == dummy_row() && bv != expected[j]) ||
 +                    (r != row && r != dummy_row() && bv != 0)) {
 +                    fprintf(stderr, "TQ_T4_WRITE_BYTES mismatch row=%lld byte=%zu fast=%u fallback=%u\n",
 +                            (long long) r, j, unsigned(av), unsigned(bv));
@@ -4187,10 +4314,32 @@ index 0000000000..a67920e1cd
 +    }
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index dfe2097fb2..a20574f6da 100644
+index dfe2097fb2..79c398436d 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -10578,6 +10578,13 @@ struct test_flash_attn_ext : public test_case {
+@@ -1362,6 +1362,9 @@ struct test_case {
+     }
+     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
+     virtual bool use_weight_context() { return false; }
++    virtual bool requires_exclusive_backend() const { return false; }
++    virtual void begin_graph_compare(ggml_backend_t) {}
++    virtual bool verify_graph_dispatch(ggml_backend_t) { return true; }
+ 
+     ggml_cgraph * gf = nullptr;
+     ggml_cgraph * gb = nullptr;
+@@ -1631,9 +1634,11 @@ struct test_case {
+         if (fused_nodes_to_verify.size() == 0 && run_whole_graph()) {
+             fused_nodes_to_verify.push_back(out);
+         }
++        begin_graph_compare(backend1);
+         const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
+                                                                run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
+                                                                fused_nodes_to_verify.size());
++        ud.ok = verify_graph_dispatch(backend1) && ud.ok;
+ 
+         if (const int n_repeats = repeat_dispatches(); n_repeats > 0 && ud.ok && cmp_ok) {
+             std::vector<float> ref_out = tensor_to_float(out);
+@@ -10578,6 +10583,13 @@ struct test_flash_attn_ext : public test_case {
      }
  };
  
@@ -4204,7 +4353,7 @@ index dfe2097fb2..a20574f6da 100644
  // large Q values, so the online softmax has to rescale the partial results
  struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
      static constexpr int q_range = 20;
-@@ -12331,6 +12338,26 @@ static const ggml_type other_types[] = {
+@@ -12331,6 +12343,26 @@ static const ggml_type other_types[] = {
  // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
  static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      std::vector<std::unique_ptr<test_case>> test_cases;
@@ -4231,6 +4380,150 @@ index dfe2097fb2..a20574f6da 100644
      std::default_random_engine rng(0);
  
      // unary ops
+@@ -16779,20 +16811,28 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+             my_end = std::min(my_begin + chunk, test_cases.size());
+         };
+ 
++        const auto eval_case = [&](test_case & test, ggml_backend_t b, ggml_backend_t b_cpu) {
++            const test_status_t status = test.eval(b, b_cpu, op_names_filter, output_printer);
++            if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) {
++                return;
++            }
++            tests_run++;
++            if (status == test_status_t::OK) {
++                n_ok++;
++            } else if (status == test_status_t::FAIL) {
++                std::lock_guard<std::mutex> guard(failed_tests_mutex);
++                failed_tests.push_back(test.current_op_name + "(" + test.vars() + ")");
++            }
++        };
++
+         const auto & run_tests = [&](ggml_backend_t b, ggml_backend_t b_cpu) {
+             size_t my_begin, my_end;
+             next_chunk(my_begin, my_end);
+             while (my_begin < test_cases.size()) {
+                 for (size_t i = my_begin; i < my_end; ++i) {
+                     auto & test = test_cases[i];
+-                    test_status_t status = test->eval(b, b_cpu, op_names_filter, output_printer);
+-                    if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) { continue; }
+-                    tests_run++;
+-                    if (status == test_status_t::OK) {
+-                        n_ok++;
+-                    } else if (status == test_status_t::FAIL) {
+-                        std::lock_guard<std::mutex> guard(failed_tests_mutex);
+-                        failed_tests.push_back(test->current_op_name + "(" + test->vars() + ")");
++                    if (parallel_workers <= 1 || !test->requires_exclusive_backend()) {
++                        eval_case(*test, b, b_cpu);
+                     }
+                 }
+                 next_chunk(my_begin, my_end);
+@@ -16836,6 +16876,11 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+             if (workers_started == 0 && !test_cases.empty()) {
+                 return false;
+             }
++            for (auto & test : test_cases) {
++                if (test->requires_exclusive_backend()) {
++                    eval_case(*test, backend, backend_cpu.get());
++                }
++            }
+         }
+ 
+         output_printer->print_summary(test_summary_info(n_ok, tests_run, false));
+diff --git a/tests/test-gguf.cpp b/tests/test-gguf.cpp
+index 6c63ecaeb4..dc617a7bff 100644
+--- a/tests/test-gguf.cpp
++++ b/tests/test-gguf.cpp
+@@ -42,6 +42,7 @@ enum handcrafted_file_type {
+     HANDCRAFTED_TENSORS_NBYTES_TOO_BIG     =  45 + offset_has_tensors,
+     HANDCRAFTED_TENSORS_NBYTES_PAD_WRAP    =  46 + offset_has_tensors,
+     HANDCRAFTED_TENSORS_BAD_TYPE           =  50 + offset_has_tensors,
++    HANDCRAFTED_TENSORS_TURBO4_TYPE        =  51 + offset_has_tensors,
+     HANDCRAFTED_TENSORS_BAD_OFFSET         =  60 + offset_has_tensors,
+     HANDCRAFTED_TENSORS_DUPLICATE_NAME     =  70 + offset_has_tensors,
+     HANDCRAFTED_TENSORS_BAD_ALIGN          =  75 + offset_has_tensors,
+@@ -83,6 +84,7 @@ static std::string handcrafted_file_type_name(const enum handcrafted_file_type h
+         case HANDCRAFTED_TENSORS_NBYTES_TOO_BIG:     return "TENSORS_NBYTES_TOO_BIG";
+         case HANDCRAFTED_TENSORS_NBYTES_PAD_WRAP:    return "TENSORS_NBYTES_PAD_WRAP";
+         case HANDCRAFTED_TENSORS_BAD_TYPE:           return "TENSORS_BAD_TYPE";
++        case HANDCRAFTED_TENSORS_TURBO4_TYPE:         return "TENSORS_TURBO4_TYPE";
+         case HANDCRAFTED_TENSORS_BAD_OFFSET:         return "TENSORS_BAD_OFFSET";
+         case HANDCRAFTED_TENSORS_DUPLICATE_NAME:     return "TENSORS_DUPLICATE_NAME";
+         case HANDCRAFTED_TENSORS_BAD_ALIGN:          return "TENSORS_BAD_ALIGN";
+@@ -124,7 +126,7 @@ static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
+ 
+     for (int i = 0; i < 100; ++i) {
+         const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
+-        if (ggml_type_size(type) == 0) {
++        if (ggml_type_size(type) == 0 || type == GGML_TYPE_TURBO4_0) {
+             continue;
+         }
+ 
+@@ -397,8 +399,10 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
+ 
+     uint64_t offset = 0;
+     for (int i = 0; i < int(tensor_configs.size()); ++i) {
+-        const ggml_type                          type  = hft == HANDCRAFTED_TENSORS_NBYTES_TOO_BIG ? GGML_TYPE_I64 : tensor_configs[i].first;
+-        const std::array<int64_t, GGML_MAX_DIMS> shape = tensor_configs[i].second;
++        const ggml_type type = hft == HANDCRAFTED_TENSORS_NBYTES_TOO_BIG ? GGML_TYPE_I64 :
++                hft == HANDCRAFTED_TENSORS_TURBO4_TYPE ? GGML_TYPE_TURBO4_0 : tensor_configs[i].first;
++        const std::array<int64_t, GGML_MAX_DIMS> shape = hft == HANDCRAFTED_TENSORS_TURBO4_TYPE ?
++                std::array<int64_t, GGML_MAX_DIMS>{128, 1, 1, 1} : tensor_configs[i].second;
+ 
+         std::string name = "my_tensor";
+         if (hft != HANDCRAFTED_TENSORS_DUPLICATE_NAME) {
+@@ -785,6 +789,7 @@ static std::pair<int, int> test_handcrafted_file(const unsigned int seed) {
+         HANDCRAFTED_TENSORS_NBYTES_TOO_BIG,
+         HANDCRAFTED_TENSORS_NBYTES_PAD_WRAP,
+         HANDCRAFTED_TENSORS_BAD_TYPE,
++        HANDCRAFTED_TENSORS_TURBO4_TYPE,
+         HANDCRAFTED_TENSORS_BAD_OFFSET,
+         HANDCRAFTED_TENSORS_DUPLICATE_NAME,
+         HANDCRAFTED_TENSORS_BAD_ALIGN,
+@@ -997,7 +1002,7 @@ static struct random_gguf_context_result get_random_gguf_context(ggml_backend_t
+         const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
+         const size_t type_size = ggml_type_size(type);
+ 
+-        if (type_size == 0) {
++        if (type_size == 0 || type == GGML_TYPE_TURBO4_0) {
+             continue;
+         }
+ 
+@@ -1436,6 +1441,22 @@ static std::pair<int, int> test_gguf_set_kv(ggml_backend_dev_t dev, const unsign
+     return std::make_pair(npass, ntest);
+ }
+ 
++static bool rejects_turbo4_write() {
++    ggml_context * tensors = ggml_init({ggml_tensor_overhead(), nullptr, true});
++    ggml_tensor * tensor = ggml_new_tensor_1d(tensors, GGML_TYPE_TURBO4_0, 128);
++    ggml_set_name(tensor, "live_kv");
++    gguf_context * gguf = gguf_init_empty();
++    gguf_add_tensor(gguf, tensor);
++    FILE * file = tmpfile();
++    const bool rejected = file && !gguf_write_to_file_ptr(gguf, file, true) && ftell(file) == 0;
++    if (file) {
++        fclose(file);
++    }
++    gguf_free(gguf);
++    ggml_free(tensors);
++    return rejected;
++}
++
+ static void print_usage() {
+     printf("usage: test-gguf [seed]\n");
+     printf("  if no seed is unspecified then a random seed is used\n");
+@@ -1454,8 +1475,10 @@ int main(int argc, char ** argv) {
+     ggml_backend_dev_count();
+     fprintf(stderr, "\n");
+ 
+-    int npass = 0;
+-    int ntest = 0;
++    const bool turbo4_rejected = rejects_turbo4_write();
++    printf("Turbo4 GGUF write rejected before writing: %s\n", turbo4_rejected ? "OK" : "FAIL");
++    int npass = turbo4_rejected ? 1 : 0;
++    int ntest = 1;
+     {
+         std::pair<int, int> result = test_handcrafted_file(seed);
+         npass += result.first;
 diff --git a/tests/test-quantize-fns.cpp b/tests/test-quantize-fns.cpp
 index 1542ab6568..260821f03d 100644
 --- a/tests/test-quantize-fns.cpp

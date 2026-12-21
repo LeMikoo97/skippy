@@ -362,20 +362,18 @@ states this constraint rather than advertising a switch to disable it.
 
 `turbo4` is a Metal-only value-cache precision. It requires `q8_0` keys,
 enabled Flash Attention, GPU layer placement with KV offload, and no tensor
-split or `kv_row_attention`; other combinations are rejected at startup.
+split or `kv_row_attention`. Metal requires Q, K, and V attention head widths
+of exactly 128. The loaded native runtime must advertise Turbo4 support.
+Incompatible settings or Metal head widths are rejected at startup.
 It cuts reserved KV memory by 60.5% against `f16` (576 MiB to 227.25 MiB at a
 4096-token context for a Qwen3-8B Q4_K_M model) and is within the decode
 throughput gate of matched `f16` on M6 (105.50%), M4 (105.51%), M5 Pro
 (103.14%), and M3 Ultra (100.13%) at 8K context.
 
-Quality is not certified for accuracy-sensitive workloads on M3 Ultra. The
-GSM8K gate on M3 Ultra measured 76.573% for `q8_0` keys with `turbo4` values
-against 77.786% for `f16`, a deterministic loss of 1.213 percentage points on
-both repeats. The paired difference is not statistically distinguishable from
-zero (McNemar chi-squared 1.52, p = 0.218) and is dominated by the scorer's
-marker rule, but the run also exposed a 0.922x decode cost of the quantized KV
-path at 4096 context. Treat `turbo4` on M3 Ultra as a documented limitation,
-not a promoted configuration.
+For accuracy-sensitive workloads on M3 Ultra, prefer `f16`, especially with
+long prompts. On the Qwen3-8B Q4_K_M GSM8K evaluation, Turbo4 scored 1024 of
+1319 against 1026 for `f16` at 4K context on both repeats. With roughly 87K
+prefix tokens, Turbo4 scored 71.97% against 75.00% for `f16` over 660 questions.
 
 `prefix_cache = "auto"` follows the model's prefix-cache policy; `on` enables
 lookup/record, `off` disables reuse, and `record` only records state. Automatic
@@ -444,7 +442,7 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | CLI flag | TOML key | Purpose |
 |---|---|---|
 | `--kv-cache-type-k` | `kv_cache_type_k` | Live key-cache precision: f16, q8_0, q4_0 |
-| `--kv-cache-type-v` | `kv_cache_type_v` | Live value-cache precision: f16, q8_0, q4_0, turbo4 (requires q8_0 keys, enabled Flash Attention, KV offload, and Metal; not recommended for accuracy-sensitive workloads on M3 Ultra) |
+| `--kv-cache-type-v` | `kv_cache_type_v` | Live value-cache precision: f16, q8_0, q4_0, turbo4 (see the Turbo4 Metal requirements and M3 Ultra quality guidance above) |
 | `--flash-attention` | `flash_attention` | Flash Attention: auto, enabled, disabled |
 | `--kv-cache-offload` | `kv_cache_offload` | Offload live KV memory to the backend |
 | `--swa-full` | `swa_full` | Use a full cache window for sliding-window attention |

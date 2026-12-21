@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use skippy_api::serving::{
     ModelOpenEvent, ModelOpenEventKind, ModelOpenEvents, ModelOpenObservation,
-    ModelOpenProgressUnit,
+    ModelOpenProgressUnit, StageRuntimeLoad,
 };
 use skippy_commands::console::{self, OutputMode};
 use tokio::{process::Command, sync::oneshot, task::JoinHandle};
@@ -56,9 +56,15 @@ pub async fn run(
     }
     crate::model_source::resolve(&mut args.public).await?;
     if let Some(speech) = crate::speech::detect(&args)? {
+        if args.native_startup_receipt {
+            bail!("--native-startup-receipt is unavailable for Whisper serving");
+        }
         return crate::speech::serve(args, speech).await;
     }
     if crate::onnx::bundle(&args.public)?.is_some() {
+        if args.native_startup_receipt {
+            bail!("--native-startup-receipt is unavailable for ONNX serving");
+        }
         return crate::onnx::serve(args).await;
     }
     prepare_native.await?;
@@ -72,10 +78,13 @@ pub(crate) fn validate(args: &ServeCommandArgs) -> Result<()> {
     if args.native_startup_receipt
         && (args.stage_transport.is_some()
             || !args.local_models.is_empty()
+            || crate::residency::options(&args.public).is_some()
             || args.print_effective_config
             || console::mode() != OutputMode::Jsonl)
     {
-        bail!("--native-startup-receipt requires single-model local serving with --output jsonl");
+        bail!(
+            "--native-startup-receipt requires one eagerly loaded local model with --output jsonl"
+        );
     }
     args.public.settings.validate_mode(args)?;
     crate::residency::validate(args)?;
@@ -133,9 +142,6 @@ async fn serve_public(
     let startup_timeout = Duration::from_secs(args.public.startup_timeout_secs.max(1));
     console::status("🧠 Preparing model")?;
     let residency = crate::residency::options(&args.public);
-    if residency.is_some() && startup_receipt.is_some() {
-        bail!("--native-startup-receipt requires eager model loading");
-    }
     let settings = args.public.settings.clone();
     let discover_draft = args.public.speculative_config.is_none();
     let mut options = conversion::local_openai_options(args.public)?;
@@ -170,10 +176,18 @@ async fn serve_public(
     let (shutdown, shutdown_requested) = track_shutdown_request(async move {
         tokio::select! { _ = shutdown => {}, _ = stopped => {} }
     });
+    let capture_target = startup_receipt.clone();
     let server = async move {
         let (bind_addr, request) = options.into_request()?;
         let _admin = crate::kv_cache::start_admin(request.l3_manager.as_ref()).await?;
-        let served = request.load_served(draft.as_ref())?;
+        let served = if let Some(capture) = capture_target {
+            request.load_served_with_stage_observer(draft.as_ref(), |phase| match phase {
+                StageRuntimeLoad::Starting => capture.start(),
+                StageRuntimeLoad::Finished => capture.stop(),
+            })?
+        } else {
+            request.load_served(draft.as_ref())?
+        };
         served.serve_http_with_shutdown(bind_addr, shutdown).await
     };
     serve_with_readiness(
