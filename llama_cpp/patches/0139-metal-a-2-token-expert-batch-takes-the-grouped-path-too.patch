@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 12:00:00 +1100
+Subject: [PATCH] metal: a 2-token expert batch takes the grouped path too
+
+With the dot-product path for small NVFP4 tiles (patch 0137), the grouped
+MUL_MAT_ID beats the per-token mat-vec kernel at 2 tokens as well: in real
+text the 2 tokens of a verify share 3 of their 16 experts on average, and
+the grouped path reads those once. The grouped range now starts at 2 tokens.
+
+Inkling 2 Mini UD-Q4_K_M, an M5 Pro, 2-row verify with 7 rollback slots at
+depth 1024, 3 alternating rounds (llama-bench tokens): MUL_MAT_ID 13.26 ->
+12.26 ms per graph, verify 30.94 -> 29.91 ms; the MoE expert matmuls alone
+on routes of real text (evals moe_bench) 6.5% faster. Greedy text at 2-row
+batches is unchanged on 5 prompts. GGML_METAL_MV_ID_GROUPED_MIN=3 keeps 2
+tokens on the mat-vec kernel.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 969fc1894..969e9e8e5 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -248,13 +248,14 @@ static bool ggml_metal_mul_mm_id_map0_ne20_ok(int64_t ne20) {
+     }
+ }
+ 
+-// from 3 to 32 tokens (a speculative verify), each threadgroup computes 8*nt output rows for every token routed to one expert
++// from 2 to 32 tokens (a speculative verify), each threadgroup computes 8*nt output rows for every token routed to one expert
+ // (up to 8, in the tiles of the mul_mm_id prepass) on 8x8 simdgroup matrices, reading the expert's weights once rather than once
+-// per token as the per-token mat-vec kernel does, and without the mostly empty 32/64-row tiles of mul_mm_id. At 2 tokens the
+-// mat-vec kernel is faster for NVFP4. GGML_METAL_MV_ID_GROUPED_OFF turns it off; GGML_METAL_MV_ID_GROUPED_MIN/MAX move the range
++// per token as the per-token mat-vec kernel does, and without the mostly empty 32/64-row tiles of mul_mm_id; small NVFP4 tiles
++// take a dot-product path (kernel_mul_mv_mma_id_nvfp4d_f32), which also makes 2 tokens faster than the mat-vec kernel.
++// GGML_METAL_MV_ID_GROUPED_OFF turns it off; GGML_METAL_MV_ID_GROUPED_MIN/MAX move the range (MIN=3 keeps 2 tokens on the mat-vec)
+ bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op) {
+     static const bool    off      = getenv("GGML_METAL_MV_ID_GROUPED_OFF") != nullptr;
+-    static const int64_t rows_min = getenv("GGML_METAL_MV_ID_GROUPED_MIN") ? atoi(getenv("GGML_METAL_MV_ID_GROUPED_MIN")) : 3;
++    static const int64_t rows_min = getenv("GGML_METAL_MV_ID_GROUPED_MIN") ? atoi(getenv("GGML_METAL_MV_ID_GROUPED_MIN")) : 2;
+     static const int64_t rows_max = getenv("GGML_METAL_MV_ID_GROUPED_MAX") ? atoi(getenv("GGML_METAL_MV_ID_GROUPED_MAX")) : 32;
+ 
+     const ggml_tensor * src0 = op->src[0];

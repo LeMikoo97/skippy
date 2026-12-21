@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 12:00:00 +1100
+Subject: [PATCH] metal: small NVFP4 expert tiles take a dot-product path
+
+The grouped MUL_MAT_ID of 3-32 tokens (patch 0124) runs every expert tile
+on 8x8 MMA. In a speculative verify of real text most experts serve one or
+two tokens (3 to 8 tokens: 1.4 to 2.1 entries per expert on average), so
+most of the MMA work multiplies padding columns, and the kernel was bound by
+that work rather than by the expert bytes. For NVFP4, a tile of at most 2
+entries now takes a dot-product path: a simdgroup takes 4 rows, a lane one
+16-weight sub-block of every 8th block, decodes it once and multiplies it
+with the row of every entry. The tiles that stay on MMA decode the weights
+from two 32-bit loads and the E2M1 bit trick of kernel_mul_mv_nvfp4_f32
+instead of byte loads and constant-table lookups (the same values).
+
+The MoE expert matmuls of Inkling 2 Mini alone (evals moe_bench, 48 visits,
+recorded routes), an M5 Pro, ms per graph, arms interleaved per graph:
+  routes        rows 3   rows 4   rows 6   rows 8
+  real text     21.81    25.35    33.41    38.47  before
+                17.25    20.19    26.90    31.53  after
+  llama-bench   18.74    20.42      -      27.90  before
+                15.45    17.24      -      23.73  after
+The table-free decode alone is 5% of that; a dot path up to 1, 3, 4 or 8
+entries was slower than up to 2. 1-2 tokens keep the mat-vec path.
+GGML_METAL_MV_ID_DOT_MAX sets the tile size (0 turns the dot path off);
+GGML_METAL_MV_ID_NVFP4_TABLE goes back to the generic MMA kernel.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp    |   7 ++++++-
+ ggml/src/ggml-metal/ggml-metal-impl.h        |   3 ++-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp       |  12 +++++++++---
+ ggml/src/ggml-metal/kernels/mul_mv_mma.metal | 136 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp                   |   5 +++++
+ 5 files changed, 158 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index bf3513ab7..60945c143 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1054,7 +1054,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_id(gg
+     // the specialized kernels unroll over a compile-time row length
+     const int ne00_fc = ggml_metal_mul_mv_mma_kind(tsrc0, 1) != GGML_METAL_MMA_KIND_GEN ? (int) ne00 : 0;
+ 
+-    snprintf(base, 256, "kernel_mul_mv_mma_id_%s_f32_nt%d", ggml_type_name(tsrc0), nt);
++    // NVFP4: the table-free decode and the dot-product path for small tiles (kernel_mul_mv_mma_id_nvfp4d_f32);
++    // GGML_METAL_MV_ID_NVFP4_TABLE keeps the generic MMA kernel
++    static const bool nvfp4_table = getenv("GGML_METAL_MV_ID_NVFP4_TABLE") != nullptr;
++    const bool nvfp4d = tsrc0 == GGML_TYPE_NVFP4 && !nvfp4_table;
++
++    snprintf(base, 256, "kernel_mul_mv_mma_id_%s%s_f32_nt%d", ggml_type_name(tsrc0), nvfp4d ? "d" : "", nt);
+     snprintf(name, 256, "%s_nsg=%d_ne00=%d", base, nsg, ne00_fc);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 81863d25c..bdd81dc02 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -637,9 +637,10 @@ typedef struct {
+ 
+ // the dst layout of a MUL_MAT_ID that the few-row MMA kernels run over the expert tiles of kernel_mul_mm_id_map0
+ typedef struct {
+-    int32_t  ne20; // n_expert_used
++    int32_t  ne20;   // n_expert_used
+     uint64_t nb1;
+     uint64_t nb2;
++    int32_t  nr_dot; // the NVFP4 tiles of at most this many entries take the dot-product path (kernel_mul_mv_mma_id_nvfp4d_f32)
+ } ggml_metal_kargs_mul_mv_mma_id;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 3abed1715..b9b233c69 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3482,10 +3482,16 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+                 /*.r3    =*/ 1,
+             };
+ 
++            // the NVFP4 tiles of at most this many entries take the dot-product path (see kernel_mul_mv_mma_id_nvfp4d_f32): at 3 to 8
++            // tokens of real text 1.4 to 2.1 entries per expert on average, where the 8-column MMA tile is mostly padding. 2 was
++            // fastest for Inkling 2 Mini on an M5 Pro (1 to 8 tried); GGML_METAL_MV_ID_DOT_MAX sets it, 0 turns the path off
++            static const int nr_dot = getenv("GGML_METAL_MV_ID_DOT_MAX") ? atoi(getenv("GGML_METAL_MV_ID_DOT_MAX")) : 2;
++
+             ggml_metal_kargs_mul_mv_mma_id args_id = {
+-                /*.ne20 =*/ ne20,
+-                /*.nb1  =*/ nb1,
+-                /*.nb2  =*/ nb2,
++                /*.ne20   =*/ ne20,
++                /*.nb1    =*/ nb1,
++                /*.nb2    =*/ nb2,
++                /*.nr_dot =*/ nr_dot,
+             };
+ 
+             ggml_metal_encoder_set_pipeline(enc, pipeline);
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+index 5bc7a7f90..482088837 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+@@ -786,6 +786,138 @@ kernel void kernel_mul_mv_mma_id_gen(MUL_MV_MMA_ID_ARGS) {
+     mul_mv_mma_gen_impl<NT, 1, block_q, nl, dequantize_func>(args, src0, src1, dst, dst, map, shmem, tgpig, tiisg, sgitg);
+ }
+ 
++// the E2M1 value in the low nibble of n, scaled by 2^-14, without a lookup table (as kernel_mul_mv_nvfp4_f32)
++static inline half mul_mv_mma_e2m1(uint32_t n) {
++    const half c = as_type<half>(ushort((n & 7) << 9));
++    return (n & 8) ? -c : c;
++}
++
++// the low (hi = 0) or high (hi = 4) nibbles of the 4 bytes of w, in byte order, times d
++static inline float4 mul_mv_mma_e2m1_4(uint32_t w, short hi, float d) {
++    w >>= hi;
++    return d*float4(mul_mv_mma_e2m1(w), mul_mv_mma_e2m1(w >> 8), mul_mv_mma_e2m1(w >> 16), mul_mv_mma_e2m1(w >> 24));
++}
++
++// dequantize_nvfp4 from two 32-bit loads and the decode above, rather than 16 byte loads and constant-table lookups with
++// lane-dependent indices; the same values. weights 0..3 are the low nibbles of word 0, 4..7 of word 1, 8..11 the high nibbles
++// of word 0, 12..15 of word 1
++static inline void dequantize_nvfp4_words(device const block_nvfp4 * xb, short il, thread float4x4 & reg) {
++    device const uint32_t * pw = (device const uint32_t *) (xb->qs + 8*il);
++
++    const uint32_t w0 = pw[0];
++    const uint32_t w1 = pw[1];
++
++    const float d = ue4m3_to_fp32(xb->d[il])*16384.0f;
++
++    reg[0] = mul_mv_mma_e2m1_4(w0, 0, d);
++    reg[1] = mul_mv_mma_e2m1_4(w1, 0, d);
++    reg[2] = mul_mv_mma_e2m1_4(w0, 4, d);
++    reg[3] = mul_mv_mma_e2m1_4(w1, 4, d);
++}
++
++// an NVFP4 expert tile of NE or fewer entries: most experts of a small batch serve one or two tokens, and the 8x8 MMA tile then
++// spends most of its work on padding columns. a simdgroup takes 4 rows; lane l takes the 16-weight sub-block l % 4 of every
++// 8th block from l / 4, decodes it once for the 4 rows and multiplies it with the src1 row of every entry
++template<short NE>
++inline void mul_mv_id_nvfp4_dot(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        thread const mul_mv_mma_id & map,
++        const int r0,
++        ushort tiisg) {
++    const int nb = args.ne00/QK_NVFP4;
++
++    const short ib0 = tiisg/4;
++    const short sb  = tiisg%4;
++
++    device const float * y[NE];
++    FOR_UNROLL (short e = 0; e < NE; ++e) {
++        const int id = map.ids[min((int) e, map.nr - 1)];
++        y[e] = (device const float *) (src1 + (uint64_t) ((id % map.ne20) % args.ne11)*args.nb11 + (uint64_t) (id / map.ne20)*args.nb12) + 16*sb;
++    }
++
++    device const block_nvfp4 * x[4];
++    FOR_UNROLL (short r = 0; r < 4; ++r) {
++        x[r] = (device const block_nvfp4 *) (src0 + (uint64_t) map.im*args.nb02 + (uint64_t) min(r0 + r, args.ne01 - 1)*args.nb01);
++    }
++
++    float sum[4][NE];
++    FOR_UNROLL (short r = 0; r < 4; ++r) {
++        FOR_UNROLL (short e = 0; e < NE; ++e) {
++            sum[r][e] = 0.0f;
++        }
++    }
++
++    for (int ib = ib0; ib < nb; ib += 8) {
++        float4 w[4][4];
++        FOR_UNROLL (short r = 0; r < 4; ++r) {
++            float4x4 reg;
++            dequantize_nvfp4_words(x[r] + ib, sb, reg);
++            FOR_UNROLL (short j = 0; j < 4; ++j) {
++                w[r][j] = reg[j];
++            }
++        }
++
++        FOR_UNROLL (short e = 0; e < NE; ++e) {
++            if (e >= map.nr) {
++                break;
++            }
++            device const float4 * y4 = (device const float4 *) (y[e] + ib*QK_NVFP4);
++
++            const float4 v0 = y4[0];
++            const float4 v1 = y4[1];
++            const float4 v2 = y4[2];
++            const float4 v3 = y4[3];
++
++            FOR_UNROLL (short r = 0; r < 4; ++r) {
++                sum[r][e] += (dot(v0, w[r][0]) + dot(v1, w[r][1])) + (dot(v2, w[r][2]) + dot(v3, w[r][3]));
++            }
++        }
++    }
++
++    FOR_UNROLL (short e = 0; e < NE; ++e) {
++        if (e >= map.nr) {
++            break;
++        }
++        const int id = map.ids[e];
++        device float * d = (device float *) (dst + (uint64_t) (id % map.ne20)*map.nb1 + (uint64_t) (id / map.ne20)*map.nb2);
++        FOR_UNROLL (short r = 0; r < 4; ++r) {
++            const float s = simd_sum(sum[r][e]);
++            if (tiisg == 0 && r0 + r < args.ne01) {
++                d[r0 + r] = s;
++            }
++        }
++    }
++}
++
++// NVFP4 MUL_MAT_ID over the expert tiles: the tiles of at most args_id.nr_dot entries take the dot-product path above (when the
++// threadgroup has 4 rows per simdgroup), the others the MMA path with the table-free decode
++template<short NT>
++kernel void kernel_mul_mv_mma_id_nvfp4d_f32(MUL_MV_MMA_ID_ARGS) {
++    mul_mv_mma_id map;
++    if (!mul_mv_mma_id_map(args_id, htpe, hids, tgpig, map)) {
++        return;
++    }
++
++    if (8*NT == 4*FC_mul_mv_mma_nsg && map.nr <= args_id.nr_dot) {
++        const int r0 = tgpig.x*(8*NT) + sgitg*4;
++        if (map.nr == 1) {
++            mul_mv_id_nvfp4_dot<1>(args, src0, src1, dst, map, r0, tiisg);
++        } else if (map.nr == 2) {
++            mul_mv_id_nvfp4_dot<2>(args, src0, src1, dst, map, r0, tiisg);
++        } else if (map.nr <= 4) {
++            mul_mv_id_nvfp4_dot<4>(args, src0, src1, dst, map, r0, tiisg);
++        } else {
++            mul_mv_id_nvfp4_dot<8>(args, src0, src1, dst, map, r0, tiisg);
++        }
++        return;
++    }
++
++    mul_mv_mma_gen_impl<NT, 1, block_nvfp4, 4, dequantize_nvfp4_words>(args, src0, src1, dst, dst, map, shmem, tgpig, tiisg, sgitg);
++}
++
+ #undef MUL_MV_MMA_ID_ARGS
+ 
+ typedef decltype(kernel_mul_mv_mma_id_blk<4, mul_mv_mma_q4_0>) mul_mv_mma_id_t;
+@@ -806,3 +938,7 @@ template [[host_name("kernel_mul_mv_mma_id_" tname "_f32_nt4")]] kernel mul_mv_m
+ MUL_MV_MMA_ID_GEN("nvfp4", block_nvfp4, 4,     dequantize_nvfp4)
+ 
+ #undef MUL_MV_MMA_ID_GEN
++
++template [[host_name("kernel_mul_mv_mma_id_nvfp4d_f32_nt1")]] kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_nvfp4d_f32<1>;
++template [[host_name("kernel_mul_mv_mma_id_nvfp4d_f32_nt2")]] kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_nvfp4d_f32<2>;
++template [[host_name("kernel_mul_mv_mma_id_nvfp4d_f32_nt4")]] kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_nvfp4d_f32<4>;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 59939e9f5..1ecf61594 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14759,6 +14759,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 200, 12, 512));
+     }
++    // Metal NVFP4 expert tiles of 1-2 entries (dot-product path), 3-4 and 5-8 entries, rows not a multiple of 16, 1 and 2 simdgroups
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 16, 4, false, 200, 4, 1152));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 4, true,  2304, 8, 2304));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 4, false, 72, 8, 512));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 2, false, 40, 3, 128));
+     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
