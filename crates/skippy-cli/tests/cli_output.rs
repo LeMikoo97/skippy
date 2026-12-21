@@ -56,8 +56,8 @@ fn receipt_rejects_residency_before_model_resolution() {
             .args(residency)
             .output()
             .unwrap();
-        assert!(!output.status.success());
-        let error = String::from_utf8_lossy(&output.stderr);
+        let event = terminal_jsonl_error(&output);
+        let error = event["data"]["message"].as_str().unwrap();
         assert!(error.contains("one eagerly loaded local model"), "{error}");
     }
 }
@@ -84,8 +84,8 @@ fn receipt_rejects_non_llama_backends_before_loading() {
             .arg(path)
             .output()
             .unwrap();
-        assert!(!output.status.success());
-        let error = String::from_utf8_lossy(&output.stderr);
+        let event = terminal_jsonl_error(&output);
+        let error = event["data"]["message"].as_str().unwrap();
         assert!(
             error.contains(&format!("unavailable for {backend} serving")),
             "{error}"
@@ -279,6 +279,16 @@ fn jsonl_error_is_terminal_versioned_event() {
         .args(["--output", "jsonl", "serve"])
         .output()
         .unwrap();
+    let event = terminal_jsonl_error(&output);
+    assert!(
+        event["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("provide --model")
+    );
+}
+
+fn terminal_jsonl_error(output: &std::process::Output) -> serde_json::Value {
     assert!(!output.status.success());
     assert!(output.stderr.is_empty());
     let lines = output
@@ -291,12 +301,7 @@ fn jsonl_error_is_terminal_versioned_event() {
     assert_eq!(event["schema_version"], 1);
     assert_eq!(event["sequence"], lines.len());
     assert_eq!(event["type"], "error");
-    assert!(
-        event["data"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("provide --model")
-    );
+    event
 }
 
 #[test]
