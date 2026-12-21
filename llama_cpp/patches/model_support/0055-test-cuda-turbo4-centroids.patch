@@ -1,0 +1,52 @@
+From e54e20b9d532c53c3db3ab7522251d1f892aecf0 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 21 Dec 2026 01:03:29 +0000
+Subject: [PATCH] test(cuda): check Turbo4 centroid attention against the CUDA
+ rounding bound
+
+---
+ tests/test-backend-ops-turbo4-centroids.h | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/tests/test-backend-ops-turbo4-centroids.h b/tests/test-backend-ops-turbo4-centroids.h
+index e47d22a..022d7d7 100644
+--- a/tests/test-backend-ops-turbo4-centroids.h
++++ b/tests/test-backend-ops-turbo4-centroids.h
+@@ -13,6 +13,7 @@ struct test_turbo4_centroids : public test_case {
+     ggml_tensor * output = nullptr;
+     std::vector<uint8_t> packed_before;
+     bool target_metal = false;
++    bool target_cuda = false;
+     bool target_supported = false;
+ 
+     test_turbo4_centroids(ggml_type key_type, int gqa, int64_t kv, bool permuted, int norm_set)
+@@ -60,7 +61,8 @@ struct test_turbo4_centroids : public test_case {
+         GGML_ASSERT(device);
+         const char * backend = ggml_backend_reg_name(ggml_backend_dev_backend_reg(device));
+         target_metal = strcmp(backend, "MTL") == 0;
+-        target_supported = target_metal || strcmp(backend, "CPU") == 0;
++        target_cuda = strcmp(backend, "CUDA") == 0;
++        target_supported = target_metal || target_cuda || strcmp(backend, "CPU") == 0;
+         GGML_ASSERT(ggml_row_size(GGML_TYPE_TURBO4_0, width) == 66);
+         for (int64_t h = 0; h < kv_heads; ++h) {
+             for (int64_t t = 0; t < kv; ++t) {
+@@ -123,10 +125,15 @@ struct test_turbo4_centroids : public test_case {
+                     const float full = centroids()[c]*ggml_fp16_to_fp32(norm);
+                     const float half = canonical_half(c, norm);
+                     const float expected = target_metal ? half : full;
++                    // CUDA tile/MMA can round V and its weighted product to F16
++                    // before softmax normalization. The single selected entry
++                    // has weight 1/8 before normalization.
++                    const float cuda_error = fabsf(full)*0x1p-10f + 0x1p-21f;
++                    const bool cuda_match = target_cuda && fabsf(a[i] - full) <= cuda_error;
+                     if (!std::isfinite(b[i]) || b[i] != full) {
+                         ++cpu_mismatches;
+                     }
+-                    if (!std::isfinite(a[i]) || a[i] != expected) {
++                    if (!std::isfinite(a[i]) || (a[i] != expected && !cuda_match)) {
+                         ++mismatches[phase];
+                         const bool edge = (norm > 0 && norm < 0x0400) || (half != 0.0f && fabsf(half) < 0x1p-14f);
+                         boundary[phase] += edge;
+-- 
+2.43.0
+
